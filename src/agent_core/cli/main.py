@@ -186,13 +186,13 @@ def skill_install(
         bool, typer.Option("--enable", help="Enable for your new general chats.")
     ] = False,
 ) -> None:
-    """Install one operator skill from a local directory."""
+    """Install one skill package from a local directory."""
     try:
         result = asyncio.run(_install_skill(folder, enable))
     except ConfigurationError as exc:
         typer.echo(str(exc), err=True)
         raise typer.Exit(4) from exc
-    except (AgentCoreError, OSError) as exc:
+    except (AgentCoreError, OSError, ValueError) as exc:
         typer.echo(str(exc), err=True)
         raise typer.Exit(1) from exc
     typer.echo(json.dumps(result))

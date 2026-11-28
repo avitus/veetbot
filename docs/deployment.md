@@ -465,7 +465,7 @@ working run, ADR-0324; leave off until an Apple client that supports it is
 released), `AGENT_MEMORY_API_ENABLED` (the `/v1/memories`
 routes), `AGENT_PERSONA_API_ENABLED` (the persona routes),
 `AGENT_THREAD_FOLDERS_API_ENABLED` (the chat-folder routes),
-`AGENT_SKILL_AUTHORING_ENABLED` (the `skill.manage` tool),
+`AGENT_SKILL_AUTHORING_ENABLED` (offers `skill.manage` in general chat for owner-requested skill creation and revision),
 `AGENT_SKILL_BACKGROUND_REVIEW_ENABLED` (background skill review, which needs
 skill authoring on), `AGENT_CODE_TOOLS_ENABLED` (Veetbot reads the running
 release's source, ADR-0281) and `AGENT_CODE_MODE_ENABLED` (code mode, ADR-0342);
@@ -2356,3 +2356,25 @@ The owner's 424-page car manual, failed three times on 2026-10-23, is the
 first production case: run the retry, then read the maintenance journal for
 the error class if it fails again.
 
+
+
+### Owner-managed skill directory
+
+Create a private directory owned by the service account on persistent storage.
+For the packaged systemd units, run the following as an administrator.
+
+```sh
+install -d -m 0700 -o veetbot -g veetbot /var/lib/veetbot/skills
+```
+
+Set
+`AGENT_MANAGED_SKILLS_ROOT=/var/lib/veetbot/skills` in the server environment.
+Enable `AGENT_SKILL_AUTHORING_ENABLED=1` under the skill authoring rollout
+policy and grant the owner `skill.write` for feedback-driven edits. Reload the
+updated units and restart the API and workers with the same directory mounted.
+For a custom location, include it in the units' writable paths.
+
+As the service account, install a local folder with `agent skill install /path/to/weekly-review --enable`,
+or ask Veetbot to create a procedure in chat. Open a new general chat to use
+an approved revision. Back up the private directory alongside the database
+and skill archive store. See the [skills guide](plan/skills.md#server-managed-skills).

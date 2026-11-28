@@ -57,7 +57,9 @@ class InMemorySkillRepository:
     ) -> SkillRevision:
         if source is SkillSource.MCP:
             raise ConflictError("MCP prompt skills are read-only and session scoped")
-        if (source is SkillSource.AGENT) != (authored_by is not None):
+        if source is not SkillSource.MANAGED and (source is SkillSource.AGENT) != (
+            authored_by is not None
+        ):
             raise ValueError("authoring provenance must be present only for agent skills")
         validated = self._validator.validate(package)
         key = (tenant_id, validated.manifest.name)
@@ -94,7 +96,7 @@ class InMemorySkillRepository:
                 raise ConflictError("skill source cannot change across revisions")
             if (
                 reuse_identical
-                and source is SkillSource.OPERATOR
+                and source in {SkillSource.OPERATOR, SkillSource.MANAGED}
                 and revisions
                 and revisions[-1].status is SkillStatus.ACTIVE
                 and revisions[-1].content_sha256 == validated.content_sha256
@@ -145,6 +147,11 @@ class InMemorySkillRepository:
         names = self._chat_skills.setdefault((principal.tenant_id, principal.principal_id), [])
         if name not in names:
             names.append(name)
+
+    async def disable_for_chat(self, principal: Principal, name: str) -> None:
+        names = self._chat_skills.get((principal.tenant_id, principal.principal_id), [])
+        if name in names:
+            names.remove(name)
 
     async def enabled_for_chat(self, principal: Principal) -> list[str]:
         return list(self._chat_skills.get((principal.tenant_id, principal.principal_id), []))

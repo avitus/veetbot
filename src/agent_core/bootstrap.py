@@ -792,6 +792,7 @@ from agent_core.scheduling.drafts import ScheduleDrafter, ScheduleDraftInterpret
 from agent_core.scheduling.materializer import ScheduleMaterializer
 from agent_core.scheduling.worker import ScheduleWorker
 from agent_core.skills.catalog import SkillCatalogService
+from agent_core.skills.library import ManagedSkillLibrary
 from agent_core.skills.package import SkillPackageValidator, package_from_directory
 from agent_core.titles.generator import ConversationTitleGenerator
 from agent_core.titles.profiles import TitleProfiles
@@ -1286,25 +1287,36 @@ class Composition:
         Callable[[int, ReliabilityThresholds], Awaitable[ReliabilityReport]] | None
     ) = None
 
+    managed_skills: ManagedSkillLibrary | None = None
+
     async def install_skill(self, folder: Path, *, enable: bool) -> dict[str, object]:
-        """Install one operator package and optionally select it for this owner's chats."""
+        """Install one package and optionally select it for this owner's chats."""
         require_scope(self.principal, "skill.write")
         package = package_from_directory(folder.absolute())
-        async with self.uow_factory() as uow:
-            revision = await uow.skills.install(
-                self.principal.tenant_id,
-                package,
-                SkillSource.OPERATOR,
-                None,
-                None,
-                reuse_identical=True,
+        if self.managed_skills is not None:
+            revision = await self.managed_skills.change(
+                package.directory_name, package, expected=None, author=None, enable=enable
             )
-            name = revision.manifest.name
-            if enable:
-                await uow.skills.enable_for_chat(self.principal, name)
-            enabled = name in await uow.skills.enabled_for_chat(self.principal)
+            async with self.uow_factory() as uow:
+                enabled = package.directory_name in await uow.skills.enabled_for_chat(
+                    self.principal
+                )
+        else:
+            async with self.uow_factory() as uow:
+                revision = await uow.skills.install(
+                    self.principal.tenant_id,
+                    package,
+                    SkillSource.OPERATOR,
+                    None,
+                    None,
+                    reuse_identical=True,
+                )
+                name = revision.manifest.name
+                if enable:
+                    await uow.skills.enable_for_chat(self.principal, name)
+                enabled = name in await uow.skills.enabled_for_chat(self.principal)
         return {
-            "name": name,
+            "name": revision.manifest.name,
             "version": revision.manifest.version,
             "revision": revision.revision,
             "enabled": enabled,
@@ -5045,9 +5057,14 @@ async def _compose(
             maximum_loaded=int(skill_bodies_config["max_items"]),
             maximum_body_tokens=int(skill_bodies_config["max_tokens"]),
         )
+        managed_skills = (
+            ManagedSkillLibrary(settings.managed_skills_root, principal, uow_factory)
+            if settings.managed_skills_root is not None
+            else None
+        )
         registry.register(SkillLoadTool(skill_catalogs))
         if settings.skill_authoring_enabled:
-            registry.register(SkillManageTool(uow_factory, skill_store))
+            registry.register(SkillManageTool(uow_factory, skill_store, library=managed_skills))
         resolved_model = ResolvedModel(
             provider="fake",
             model="scripted",
@@ -6073,6 +6090,7 @@ async def _compose(
             activate_session=mcp_runtime.activate_session,
             close_session=close_session,
             on_session_closed=consolidate_closed_session,
+            managed_chat_refs=managed_skills.chat_refs if managed_skills else None,
             trajectory_artifacts=trajectory_artifact_store,
             general_artifacts=general_artifact_store,
             model_settings=model_settings_catalog,
@@ -6727,6 +6745,7 @@ async def _compose(
                 cockpit_local_outbox=local_outbox,
                 mcp=mcp_runtime,
                 skill_catalogs=skill_catalogs,
+                managed_skills=managed_skills,
                 skill_reviews=skill_reviews,
                 tool_pipeline=pipeline,
                 memory=memory_service,
@@ -7514,6 +7533,7 @@ async def build(
         *(["image.generate", "video.generate"] if media_enabled else []),
         WORKING_STATE_TOOL_NAME,
         SKILL_LOAD_TOOL_NAME,
+        *([SkillManageTool.spec.name] if effective_settings.skill_authoring_enabled else []),
         TOOL_CALL_TOOL_NAME,
         # ADR-0261: an unindexed deferral; the capture marker advertises it.
         CAPTURE_READER_TOOL_NAME,
@@ -7603,6 +7623,7 @@ async def build(
             "artifact.build",
             "artifact.read_guide",
             "memory.learn",
+            SkillManageTool.spec.name,
             "workspace.write_text",
             # A JSON read is a narrower web.fetch, chosen once the model knows
             # the answer is JSON; it waits in the index (ADR-0258).
@@ -7644,7 +7665,14 @@ async def build(
         ),
         name="Milestone 9 Agent",
         instructions=DEFAULT_AGENT_INSTRUCTIONS
-        + (CODE_MODE_AGENT_INSTRUCTIONS if SANDBOX_RUN_CODE_TOOL_NAME in agent_tools else ""),
+        + (CODE_MODE_AGENT_INSTRUCTIONS if SANDBOX_RUN_CODE_TOOL_NAME in agent_tools else "")
+        + (
+            " When the owner asks you to save a skill or revise a procedure based on feedback, "
+            "use skill.manage with the requested changes. For a revision, use the current "
+            "revision number and preserve unrelated instructions and files."
+            if SkillManageTool.spec.name in agent_tools
+            else ""
+        ),
         model_policy=effective_model_policy,
         enabled_tools=agent_tools,
         enabled_skills=list(enabled_skills or []),

@@ -127,6 +127,7 @@ class Settings:
     trajectory_export_enabled: bool = False
     # ADR-0324: a follow-up joins the working run instead of a 409.
     run_steering_enabled: bool = False
+    managed_skills_root: Path | None = None
     skill_authoring_enabled: bool = False
     skill_background_review_enabled: bool = False
     # Observe-only: the advisor is consulted and recorded and no decision changes,
@@ -2210,6 +2211,10 @@ def _load_settings(
     apns_key_id = values.get("APNS_KEY_ID", "").strip() or None
     apns_team_id = values.get("APNS_TEAM_ID", "").strip() or None
     apns_topic = values.get("APNS_TOPIC", "").strip() or None
+    skills_directory = values.get("AGENT_MANAGED_SKILLS_ROOT", "").strip()
+    managed_skills_root = Path(skills_directory) if skills_directory else None
+    if managed_skills_root is not None and not managed_skills_root.is_absolute():
+        raise ConfigurationError("AGENT_MANAGED_SKILLS_ROOT requires an absolute directory path")
     artifact_root = Path(values.get("AGENT_ARTIFACT_ROOT", ".agent/artifacts")).expanduser()
     auth_tenant_id = values.get("AUTH_TENANT_ID", "").strip()
     auth_principal_id = values.get("AUTH_PRINCIPAL_ID", "").strip()
@@ -2359,6 +2364,7 @@ def _load_settings(
         interpolation=MappingProxyType(interpolation),
         trajectory_export_enabled=trajectory_export_enabled,
         run_steering_enabled=run_steering_enabled,
+        managed_skills_root=managed_skills_root,
         skill_authoring_enabled=skill_authoring_enabled,
         skill_background_review_enabled=skill_background_review_enabled,
         policy_advisory_observe_enabled=policy_advisory_observe_enabled,

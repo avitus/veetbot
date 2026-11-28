@@ -91,7 +91,12 @@ CHAT_SKILL_OWNER = "chat_skill_owner"
 def chat_skill_variant(agent: AgentSpec, principal: Principal, names: list[str]) -> AgentSpec:
     """Add the owner's floating references after the deployed agent's configured pins."""
     configured = {ref.partition("@")[0] for ref in agent.enabled_skills}
-    additions = [name for name in names if name not in configured]
+    additions = []
+    for ref in names:
+        name = ref.partition("@")[0]
+        if name not in configured:
+            additions.append(ref)
+            configured.add(name)
     if not additions:
         return agent
     owner = [principal.tenant_id, principal.principal_id]

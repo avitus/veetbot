@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from sqlalchemy import select, update
+from sqlalchemy import delete, select, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -58,7 +58,9 @@ class PostgresSkillRepository:
     ) -> SkillRevision:
         if source is SkillSource.MCP:
             raise ConflictError("MCP prompt skills are read-only and session scoped")
-        if (source is SkillSource.AGENT) != (authored_by is not None):
+        if source is not SkillSource.MANAGED and (source is SkillSource.AGENT) != (
+            authored_by is not None
+        ):
             raise ValueError("authoring provenance must be present only for agent skills")
         validated = self._validator.validate(package)
         if authored_by is not None:
@@ -136,7 +138,7 @@ class PostgresSkillRepository:
             raise SkillRevisionConflict(current_revision)
         if (
             reuse_identical
-            and source is SkillSource.OPERATOR
+            and source in {SkillSource.OPERATOR, SkillSource.MANAGED}
             and latest is not None
             and latest.status == SkillStatus.ACTIVE.value
             and latest.content_sha256 == validated.content_sha256
@@ -193,6 +195,15 @@ class PostgresSkillRepository:
             pg_insert(ChatSkillRow)
             .values(tenant_id=principal.tenant_id, principal_id=principal.principal_id, name=name)
             .on_conflict_do_nothing(index_elements=["tenant_id", "principal_id", "name"])
+        )
+
+    async def disable_for_chat(self, principal: Principal, name: str) -> None:
+        await self._session.execute(
+            delete(ChatSkillRow).where(
+                ChatSkillRow.tenant_id == principal.tenant_id,
+                ChatSkillRow.principal_id == principal.principal_id,
+                ChatSkillRow.name == name,
+            )
         )
 
     async def enabled_for_chat(self, principal: Principal) -> list[str]:

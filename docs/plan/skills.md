@@ -1601,3 +1601,24 @@ the authoring loop.
 8. **Resolved for Milestone 10A:** the threshold is defined under
    [Rollout evidence](#rollout-evidence). Case 27 remains the deterministic
    mechanism gate; the paired capability evidence decides tenant activation.
+
+## Server-managed skills
+
+Set `AGENT_MANAGED_SKILLS_ROOT` to a private, persistent directory such as
+`/var/lib/veetbot/skills`. In this mode the installer copies the package into
+`<root>/<name>/`. It retains the usual `--enable` selection. A valid new
+package placed directly in this directory becomes available to the owner on
+opening a general chat. Managed packages carry external-untrusted content
+trust. Each name must be distinct from builtin, operator and existing
+agent-authored identities in the tenant.
+
+With foreground skill authoring enabled, tell Veetbot, for example, “Update
+weekly-review so decisions appear first.” The owner reviews the change in
+chat. A patch preserves the package's references and templates. A newly
+authored skill is enabled automatically. An archive removes the folder and
+its selection. New chats pin the updated version and existing chats keep
+their recorded package bytes. All clients of one deployment share the
+library. Back up the folder to preserve editable packages and include the
+database and archive store to preserve revision history.
+
+See [ADR-0361](../adr/0361-manage-skills-from-owner-feedback.md).

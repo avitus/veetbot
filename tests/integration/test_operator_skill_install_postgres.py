@@ -19,8 +19,15 @@ from tests.integration.m2_support import database_settings
 pytestmark = pytest.mark.integration
 
 
-async def test_install_into_running_server(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
-    settings = replace(database_settings(), artifact_root=tmp_path / "archives")
+@pytest.mark.parametrize("managed", [False, True])
+async def test_install_into_running_server(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, managed: bool
+) -> None:
+    settings = replace(
+        database_settings(),
+        artifact_root=tmp_path / "archives",
+        managed_skills_root=tmp_path / "library" if managed else None,
+    )
     monkeypatch.setattr(bootstrap, "load_settings", lambda: settings)
     folder = tmp_path / "weekly-review"
     folder.mkdir()
