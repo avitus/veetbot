@@ -1,3 +1,3 @@
 """Schema revision shipped with this application build."""
 
-EXPECTED_REVISION = "b4e8c1a7d924"
+EXPECTED_REVISION = "87c6d4a82195"

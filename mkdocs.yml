@@ -499,4 +499,5 @@ nav:
       - "ADR-0357 — Open generated HTML pages beside a Mac chat": adr/0357-generated-page-window.md
       - "ADR-0358 — One approval for a MagicPath design request": adr/0358-magicpath-design-request-approval.md
       - "ADR-0359 — Edit selected footage on the Final Cut Mac": adr/0359-mac-final-cut-editing.md
+      - "ADR-0360 — Install a shared skill folder for general chats": adr/0360-operator-skill-installation.md
   - Changelog: changelog.md

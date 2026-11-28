@@ -158,6 +158,27 @@ carries the evidence for the claim Section 30.5 makes rollout
 conditional on, and so that the evidence travels with the thing it is
 evidence for.
 
+### Install a skill from Git
+
+Run the command in Veetbot's configured operator environment with the skill
+folder available locally. Choose a checkout you trust, since installed operator
+skills are trusted configuration. For example, after cloning your library:
+
+```sh
+agent skill install ~/my-skills/weekly-review --enable
+```
+
+This requires `skill.write`. Without `--enable`, the command installs the
+package and preserves your current selection. With it, new general chats on
+every client connected to this deployment can select the skill, subject to the
+catalog limits below. Existing chats keep their pins.
+
+After pulling from Git, rerun the command to import your edits. It reports the
+name, manifest version, revision and owner enablement as JSON. Identical contents
+at the active head reuse that revision. Changes to any package file create a
+revision. Git's administrative `.git` entries stay outside the package.
+See [ADR-0360](../adr/0360-operator-skill-installation.md).
+
 ### `SKILL.md` and its front matter
 
 The manifest is YAML front matter, exactly as Milestone 8's example
@@ -1554,15 +1575,8 @@ the authoring loop.
    procedures. It is not chosen because nothing in the plan asks for
    per-agent skill ownership and adding it would make skills the
    only tenant-scoped resource with a sub-tenant owner.
-3. Should there be a catalog surface — `GET /v1/skills`, or an
-   `agent skill` command? Neither exists here, deliberately: the
-   Milestone 5 route table was fourteen routes and the CLI is twelve commands,
-   both closed for 0.1, and the substrate needs neither. ADR-0050's later
-   session list and delete routes do not add a skill catalog. But an
-   operator who has to read PostgreSQL to find out what an agent
-   knows will not audit it, and the authoring milestone makes that
-   worse rather than better. The likely answer is a CLI command at
-   Milestone 10 and no route until a client needs one.
+3. **Resolved for operator installation.** ADR-0360 adds the installation CLI.
+   The read-only catalog surface remains deferred.
 4. Is 3,000 tokens the right body limit? It is derived from the
    two-body cap rather than from any procedure anyone has written,
    which is the wrong direction for a number to come from. The

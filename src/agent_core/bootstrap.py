@@ -312,6 +312,7 @@ from agent_core.api.call_ingress import create_call_ingress
 from agent_core.application.approval_service import ApprovalService
 from agent_core.application.artifact_writer import ArtifactWriterFactory
 from agent_core.application.attachments import StoredAttachmentResolver
+from agent_core.application.authorization import require_scope
 from agent_core.application.browser_continuation import BrowserContinuationService
 from agent_core.application.browser_follow_consent import BrowserFollowConsentAuthorizer
 from agent_core.application.browser_grants import ConfiguredBrowserStandingAuthorizer
@@ -791,7 +792,7 @@ from agent_core.scheduling.drafts import ScheduleDrafter, ScheduleDraftInterpret
 from agent_core.scheduling.materializer import ScheduleMaterializer
 from agent_core.scheduling.worker import ScheduleWorker
 from agent_core.skills.catalog import SkillCatalogService
-from agent_core.skills.package import SkillPackageValidator
+from agent_core.skills.package import SkillPackageValidator, package_from_directory
 from agent_core.titles.generator import ConversationTitleGenerator
 from agent_core.titles.profiles import TitleProfiles
 from agent_core.titles.titling import ConversationTitlePass, request_title_after_run
@@ -1284,6 +1285,30 @@ class Composition:
     reliability_check: (
         Callable[[int, ReliabilityThresholds], Awaitable[ReliabilityReport]] | None
     ) = None
+
+    async def install_skill(self, folder: Path, *, enable: bool) -> dict[str, object]:
+        """Install one operator package and optionally select it for this owner's chats."""
+        require_scope(self.principal, "skill.write")
+        package = package_from_directory(folder.absolute())
+        async with self.uow_factory() as uow:
+            revision = await uow.skills.install(
+                self.principal.tenant_id,
+                package,
+                SkillSource.OPERATOR,
+                None,
+                None,
+                reuse_identical=True,
+            )
+            name = revision.manifest.name
+            if enable:
+                await uow.skills.enable_for_chat(self.principal, name)
+            enabled = name in await uow.skills.enabled_for_chat(self.principal)
+        return {
+            "name": name,
+            "version": revision.manifest.version,
+            "revision": revision.revision,
+            "enabled": enabled,
+        }
 
     def start_mcp_discovery_warmup(self) -> asyncio.Task[None]:
         """Remember this tenant's MCP catalogs in the background (ADR-0131).

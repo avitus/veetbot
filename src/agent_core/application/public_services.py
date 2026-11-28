@@ -51,9 +51,11 @@ from agent_core.application.script_request_grants import ScriptRequestGrantResol
 from agent_core.application.session_service import bootstrap_session
 from agent_core.application.surfaces import PreparedSurfaceSubmission
 from agent_core.domain.agents import (
+    CHAT_SKILL_OWNER,
     AgentSpec,
     Principal,
     chat_model_variant,
+    chat_skill_variant,
     run_limits_for_session,
 )
 from agent_core.domain.approval_copy import legacy_approval_reason
@@ -509,13 +511,15 @@ class PublicSessionService:
             agent = await uow.agents.get_version(
                 self._default_agent.id, self._default_agent.version
             )
-            if self._model_settings is None:
-                return agent
-            # ADR-0119: a new app chat starts on the owner's chat model.
-            choice = self._model_settings.effective_chat(
-                await uow.model_settings.current(principal)
+            variant = agent
+            if self._model_settings is not None:
+                choice = self._model_settings.effective_chat(
+                    await uow.model_settings.current(principal)
+                )
+                variant = chat_model_variant(agent, choice.model_policy)
+            variant = chat_skill_variant(
+                variant, principal, await uow.skills.enabled_for_chat(principal)
             )
-            variant = chat_model_variant(agent, choice.model_policy)
             if variant is not agent:
                 await uow.agents.put(variant)
             return variant
@@ -523,7 +527,11 @@ class PublicSessionService:
             requested = UUID(agent_id)
         except ValueError as exc:
             raise NotFoundError("agent not found") from exc
-        return await uow.agents.latest_version(requested)
+        agent = await uow.agents.latest_version(requested)
+        owner = agent.metadata.get(CHAT_SKILL_OWNER)
+        if owner is not None and owner != [principal.tenant_id, principal.principal_id]:
+            raise NotFoundError("agent not found")
+        return agent
 
     async def create(
         self,

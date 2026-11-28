@@ -2879,7 +2879,7 @@ required_tools:
 
 ...
 ```
-Only load skill metadata into ordinary context. Load full instructions and files after skill selection.
+Operators can install a package directory with `agent skill install <folder>` and enable it for their new general chats with `--enable` (ADR-0360). Only load skill metadata into ordinary context. Load full instructions and files after skill selection.
 
 Skills are also the substrate for agent self-improvement: the agent can author and refine its own procedural-memory skills under governance. See Section 30 and ADR-0013.
 
