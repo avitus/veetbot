@@ -6,6 +6,7 @@ import hashlib
 import io
 import os
 import re
+import stat
 import tarfile
 from pathlib import Path, PurePosixPath
 
@@ -192,29 +193,39 @@ def package_from_directory(root: Path) -> SkillPackage:
         raise _refuse("package.directory", "package root must be a directory")
     members: list[SkillPackageMember] = []
     total_bytes = 0
-    for directory, names, files in os.walk(root, followlinks=False):
-        directory_path = Path(directory)
+
+    def raise_walk_error(error: OSError) -> None:
+        raise error
+
+    for directory, names, files, directory_fd in os.fwalk(
+        root, onerror=raise_walk_error, follow_symlinks=False
+    ):
+        # A shared repository may be a checkout or a linked Git worktree.
+        names[:] = [name for name in names if name != ".git"]
         for name in [*names, *files]:
-            candidate = directory_path / name
-            relative = candidate.relative_to(root).as_posix()
-            if candidate.is_symlink():
-                if len(members) >= MAX_FILES:
-                    raise _refuse(
-                        "package.file_count", f"package must contain 1 to {MAX_FILES} files"
-                    )
+            if name == ".git":
+                continue
+            relative = (Path(directory) / name).relative_to(root).as_posix()
+            mode = os.stat(name, dir_fd=directory_fd, follow_symlinks=False).st_mode
+            if stat.S_ISDIR(mode):
+                continue
+            if len(members) >= MAX_FILES:
+                raise _refuse("package.file_count", f"package must contain 1 to {MAX_FILES} files")
+            if stat.S_ISLNK(mode):
                 members.append(SkillPackageMember(path=relative, kind="symlink"))
-            elif candidate.is_file():
-                if len(members) >= MAX_FILES:
-                    raise _refuse(
-                        "package.file_count", f"package must contain 1 to {MAX_FILES} files"
-                    )
-                remaining = MAX_PACKAGE_BYTES - total_bytes
-                with candidate.open("rb") as source:
-                    data = source.read(remaining + 1)
-                if len(data) > remaining:
-                    raise _refuse("package.bytes", "package exceeds 1 MiB")
-                total_bytes += len(data)
-                members.append(SkillPackageMember(path=relative, data=data))
+                continue
+            if not stat.S_ISREG(mode):
+                raise _refuse("package.member", f"{relative!r} must be a regular file")
+            remaining = MAX_PACKAGE_BYTES - total_bytes
+            flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+            with os.fdopen(os.open(name, flags, dir_fd=directory_fd), "rb") as source:
+                if not stat.S_ISREG(os.fstat(source.fileno()).st_mode):
+                    raise _refuse("package.member", f"{relative!r} must be a regular file")
+                data = source.read(remaining + 1)
+            if len(data) > remaining:
+                raise _refuse("package.bytes", "package exceeds 1 MiB")
+            total_bytes += len(data)
+            members.append(SkillPackageMember(path=relative, data=data))
     return SkillPackage(directory_name=root.name, members=tuple(members))
 
 

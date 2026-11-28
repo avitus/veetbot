@@ -1167,7 +1167,7 @@ in [memory-formation-and-consolidation.md](memory-formation-and-consolidation.md
 [the deployment guide](../deployment.md).
 
 Later subject documents add nouns on the same terms, each owned where its
-subject is designed: `agent knowledge` in
+subject is designed: `agent skill` in [skills.md](skills.md), `agent knowledge` in
 [knowledge-documents.md](knowledge-documents.md), `agent persona` in
 [persona-surface.md](persona-surface.md), `agent surface` in
 [inbound-surfaces.md](inbound-surfaces.md), `agent people` in

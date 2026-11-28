@@ -947,6 +947,18 @@ class SkillRow(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
 
 
+class ChatSkillRow(Base):
+    __tablename__ = "chat_skills"
+    __table_args__ = (
+        ForeignKeyConstraint(["tenant_id", "name"], ["skills.tenant_id", "skills.name"]),
+    )
+
+    tenant_id: Mapped[str] = mapped_column(Text, primary_key=True)
+    principal_id: Mapped[str] = mapped_column(Text, primary_key=True)
+    name: Mapped[str] = mapped_column(Text, primary_key=True)
+    position: Mapped[int] = mapped_column(BigInteger, Identity())
+
+
 class SkillRevisionRow(Base):
     __tablename__ = "skill_revisions"
     __table_args__ = (

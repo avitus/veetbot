@@ -6,6 +6,8 @@ import difflib
 import hashlib
 from typing import Any, cast
 
+from agent_core.domain.agents import Principal, owned_by
+from agent_core.domain.approvals import ApprovalPresentation
 from agent_core.domain.errors import (
     ConflictError,
     NotFoundError,
@@ -19,6 +21,7 @@ from agent_core.domain.policies import (
     SideEffectClass,
     TrustLevel,
 )
+from agent_core.domain.runs import Run, RunKind
 from agent_core.domain.skills import (
     SKILL_NAME_PATTERN,
     AuthoringContext,
@@ -37,6 +40,7 @@ from agent_core.domain.tools import (
 )
 from agent_core.ports.persistence import UnitOfWorkFactory
 from agent_core.ports.skills import SkillPackageStore
+from agent_core.skills.library import ManagedSkillLibrary
 from agent_core.skills.package import read_archive_members
 
 SKILL_MANAGE_TOOL_NAME = "skill.manage"
@@ -161,7 +165,10 @@ class SkillManageTool:
     spec = ToolSpec(
         name=SKILL_MANAGE_TOOL_NAME,
         version="1.0.0",
-        description="Create, revise, patch, or archive an agent-authored skill package.",
+        description=(
+            "Create, replace, patch, or archive a skill. A patch updates SKILL.md "
+            "and preserves supporting files."
+        ),
         input_schema=INPUT_SCHEMA,
         output_schema=OUTPUT_SCHEMA,
         side_effect=SideEffectClass.EXTERNAL_WRITE,
@@ -174,12 +181,33 @@ class SkillManageTool:
         output_trust=TrustLevel.INTERNAL_TOOL,
     )
 
-    def __init__(self, uow_factory: UnitOfWorkFactory, store: SkillPackageStore) -> None:
+    def __init__(
+        self,
+        uow_factory: UnitOfWorkFactory,
+        store: SkillPackageStore,
+        *,
+        library: ManagedSkillLibrary | None = None,
+    ) -> None:
         self._uow_factory = uow_factory
         self._store = store
+        self._library = library
+
+    async def approval_view_in_session(
+        self, arguments: dict[str, Any], *, principal: Principal, run: Run, **_: object
+    ) -> ApprovalPresentation:
+        if self._library is not None and not owned_by(self._library.owner, principal):
+            return ApprovalPresentation(
+                summary="The server skill library belongs to its configured owner.", arguments={}
+            )
+        summary, view = await self.approval_view(
+            arguments,
+            tenant_id=principal.tenant_id,
+            include_managed=self._library is not None and run.kind is RunKind.INTERACTIVE,
+        )
+        return ApprovalPresentation(summary=summary, arguments=view)
 
     async def approval_view(
-        self, arguments: dict[str, Any], *, tenant_id: str
+        self, arguments: dict[str, Any], *, tenant_id: str, include_managed: bool = False
     ) -> tuple[str, dict[str, Any]]:
         """Present the concrete bounded package change instead of opaque raw arguments."""
 
@@ -187,13 +215,17 @@ class SkillManageTool:
         name = str(arguments["name"])
         expected = arguments.get("expected_revision")
         current_revision = 0
+        managed = include_managed and operation == "create"
         before_members: dict[str, bytes] = {}
         if operation != "create":
             try:
                 async with self._uow_factory() as uow:
                     current = await uow.skills.resolve(tenant_id, SkillRef(name=name))
                 current_revision = current.revision
-                if current.source is SkillSource.AGENT:
+                managed = include_managed and current.source is SkillSource.MANAGED
+                if current.source is SkillSource.AGENT or (
+                    include_managed and current.source is SkillSource.MANAGED
+                ):
                     archive = await self._store.archive_bytes(current.package_key)
                     before_members = {
                         member.path: member.data for member in read_archive_members(archive)
@@ -201,7 +233,11 @@ class SkillManageTool:
             except (NotFoundError, SkillValidationError):
                 before_members = {}
         files = arguments.get("files", {})
-        after_members = dict(before_members) if operation in {"patch", "archive"} else {}
+        after_members = (
+            dict(before_members)
+            if operation == "patch" or (operation == "archive" and not managed)
+            else {}
+        )
         if operation != "archive" and arguments.get("skill_markdown") is not None:
             after_members["SKILL.md"] = str(arguments["skill_markdown"]).encode("utf-8")
         if isinstance(files, dict):
@@ -213,8 +249,9 @@ class SkillManageTool:
                     after_members[path] = raw_data.encode("utf-8")
         diff, diff_truncated = _bounded_diff(name, expected, before_members, after_members)
         proposed_revision = current_revision if operation == "archive" else current_revision + 1
+        source = "server-managed" if managed else "agent-authored"
         return (
-            f"{operation.capitalize()} agent-authored skill {name}"
+            f"{operation.capitalize()} {source} skill {name}"
             + ("" if expected is None else f" from revision {expected}"),
             {
                 "operation": operation,
@@ -304,7 +341,44 @@ class SkillManageTool:
                     "background reviews must load the current skill revision before writing",
                 )
 
+        managed = self._library is not None and context.run_kind == "interactive"
+        if (
+            managed
+            and self._library is not None
+            and not owned_by(self._library.owner, context.principal)
+        ):
+            return _failure(
+                ToolFailureKind.PERMISSION,
+                "skill.owner_required",
+                "The server library belongs to its configured owner.",
+            )
         try:
+            if managed and operation != "create":
+                async with self._uow_factory() as uow:
+                    target = await uow.skills.resolve(
+                        context.tenant_id, SkillRef(name=name, revision=expected_revision)
+                    )
+                managed = target.source is SkillSource.MANAGED
+            if managed and self._library is not None:
+                package = (
+                    None
+                    if operation == "archive"
+                    else await self._package(operation, name, arguments, context, managed=True)
+                )
+                await context.mark_effect_sent()
+                revision = await self._library.change(
+                    name,
+                    package,
+                    expected=expected_revision or 0,
+                    author=AuthoringContext(
+                        run_id=context.run_id,
+                        principal_id=context.principal.principal_id,
+                        invocation_id=context.invocation_id,
+                        idempotency_key=context.idempotency_key,
+                    ),
+                    enable=operation == "create",
+                )
+                return _result(operation, revision)
             if operation == "archive":
                 return await self._archive(name, cast(int, expected_revision), context)
             package = await self._package(operation, name, arguments, context)
@@ -351,12 +425,19 @@ class SkillManageTool:
         name: str,
         arguments: dict[str, Any],
         context: ToolExecutionContext,
+        *,
+        managed: bool = False,
     ) -> SkillPackage:
         current_members: dict[str, bytes] = {}
         if operation in {"edit", "patch"}:
             async with self._uow_factory() as uow:
-                current = await uow.skills.resolve(context.tenant_id, SkillRef(name=name))
-            if current.source is not SkillSource.AGENT:
+                current = await uow.skills.resolve(
+                    context.tenant_id,
+                    SkillRef(
+                        name=name, revision=arguments["expected_revision"] if managed else None
+                    ),
+                )
+            if current.source is not (SkillSource.MANAGED if managed else SkillSource.AGENT):
                 raise ConflictError(
                     "only agent-authored skills may be changed by skill.manage",
                     reason="skill.source_immutable",

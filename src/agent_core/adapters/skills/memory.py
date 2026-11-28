@@ -6,6 +6,7 @@ import asyncio
 from dataclasses import dataclass
 from uuid import UUID
 
+from agent_core.domain.agents import Principal
 from agent_core.domain.errors import ConflictError, NotFoundError, SkillRevisionConflict
 from agent_core.domain.policies import TrustLevel
 from agent_core.domain.skills import (
@@ -41,6 +42,7 @@ class InMemorySkillRepository:
         self._ids = ids
         self._identities: dict[tuple[str, str], _SkillIdentity] = {}
         self._revisions: dict[tuple[str, str], list[SkillRevision]] = {}
+        self._chat_skills: dict[tuple[str, str], list[str]] = {}
         self._lock = asyncio.Lock()
 
     async def install(
@@ -50,10 +52,14 @@ class InMemorySkillRepository:
         source: SkillSource,
         expected_revision: int | None,
         authored_by: AuthoringContext | None,
+        *,
+        reuse_identical: bool = False,
     ) -> SkillRevision:
         if source is SkillSource.MCP:
             raise ConflictError("MCP prompt skills are read-only and session scoped")
-        if (source is SkillSource.AGENT) != (authored_by is not None):
+        if source is not SkillSource.MANAGED and (source is SkillSource.AGENT) != (
+            authored_by is not None
+        ):
             raise ValueError("authoring provenance must be present only for agent skills")
         validated = self._validator.validate(package)
         key = (tenant_id, validated.manifest.name)
@@ -88,6 +94,14 @@ class InMemorySkillRepository:
                 identity = _SkillIdentity(id=self._ids.new_id(), source=source)
             elif identity.source is not source:
                 raise ConflictError("skill source cannot change across revisions")
+            if (
+                reuse_identical
+                and source in {SkillSource.OPERATOR, SkillSource.MANAGED}
+                and revisions
+                and revisions[-1].status is SkillStatus.ACTIVE
+                and revisions[-1].content_sha256 == validated.content_sha256
+            ):
+                return revisions[-1].model_copy(deep=True)
             revision_number = current_revision + 1
             stored = await self._store.put(
                 tenant_id,
@@ -128,6 +142,19 @@ class InMemorySkillRepository:
             self._identities[key] = identity
             self._revisions.setdefault(key, []).append(revision)
             return revision.model_copy(deep=True)
+
+    async def enable_for_chat(self, principal: Principal, name: str) -> None:
+        names = self._chat_skills.setdefault((principal.tenant_id, principal.principal_id), [])
+        if name not in names:
+            names.append(name)
+
+    async def disable_for_chat(self, principal: Principal, name: str) -> None:
+        names = self._chat_skills.get((principal.tenant_id, principal.principal_id), [])
+        if name in names:
+            names.remove(name)
+
+    async def enabled_for_chat(self, principal: Principal) -> list[str]:
+        return list(self._chat_skills.get((principal.tenant_id, principal.principal_id), []))
 
     async def resolve(self, tenant_id: str, ref: SkillRef) -> SkillRevision:
         revisions = self._revisions.get((tenant_id, ref.name), [])

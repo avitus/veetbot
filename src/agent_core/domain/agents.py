@@ -85,6 +85,31 @@ class Principal(BaseModel):
     scopes: set[str] = Field(default_factory=set)
 
 
+CHAT_SKILL_OWNER = "chat_skill_owner"
+
+
+def chat_skill_variant(agent: AgentSpec, principal: Principal, names: list[str]) -> AgentSpec:
+    """Add the owner's floating references after the deployed agent's configured pins."""
+    configured = {ref.partition("@")[0] for ref in agent.enabled_skills}
+    additions = []
+    for ref in names:
+        name = ref.partition("@")[0]
+        if name not in configured:
+            additions.append(ref)
+            configured.add(name)
+    if not additions:
+        return agent
+    owner = [principal.tenant_id, principal.principal_id]
+    variant = agent.model_copy(
+        update={
+            "id": uuid5(agent.id, "chat-skills:" + json.dumps(owner)),
+            "enabled_skills": [*agent.enabled_skills, *additions],
+            "metadata": {**agent.metadata, CHAT_SKILL_OWNER: owner},
+        }
+    )
+    return variant.model_copy(update={"version": content_addressed_agent_version(variant)})
+
+
 class OwnedRecord(Protocol):
     """Any record stamped with the tenant and principal that own it."""
 

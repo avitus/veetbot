@@ -12,6 +12,7 @@ from __future__ import annotations
 from dataclasses import replace
 from pathlib import Path
 
+import pytest
 import yaml
 
 from agent_core.bootstrap import build
@@ -37,13 +38,16 @@ def _skill_markdown(name: str) -> str:
     return f"---\n{metadata}---\nApply the durable authoring procedure."
 
 
+@pytest.mark.parametrize("managed", [False, True])
 async def test_postgres_authoring_approval_parks_resumes_and_records_provenance(
     tmp_path: Path,
+    managed: bool,
 ) -> None:
     settings = replace(
         database_settings(),
         skill_authoring_enabled=True,
         artifact_root=tmp_path / "artifacts",
+        managed_skills_root=tmp_path / "skills" if managed else None,
     )
     proposed = FakeModelScript(
         turns=[
@@ -112,7 +116,10 @@ async def test_postgres_authoring_approval_parks_resumes_and_records_provenance(
 
     assert completed.status is RunStatus.COMPLETED
     assert completed.final_message == "The skill proposal was approved."
-    assert revision.source is SkillSource.AGENT
+    assert revision.source is (SkillSource.MANAGED if managed else SkillSource.AGENT)
+    if managed:
+        source = tmp_path / "skills" / "durable-authoring" / "SKILL.md"
+        assert source.read_text() == _skill_markdown("durable-authoring")
     assert revision.revision == 1
     assert revision.authored_by_run_id == run_id
     assert revision.authored_by_principal_id == composition.principal.principal_id

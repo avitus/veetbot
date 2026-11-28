@@ -2,11 +2,16 @@
 
 from __future__ import annotations
 
-from sqlalchemy import select, update
+from sqlalchemy import delete, select, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from agent_core.adapters.persistence.sqlalchemy_models import SkillRevisionRow, SkillRow
+from agent_core.adapters.persistence.sqlalchemy_models import (
+    ChatSkillRow,
+    SkillRevisionRow,
+    SkillRow,
+)
+from agent_core.domain.agents import Principal
 from agent_core.domain.errors import ConflictError, NotFoundError, SkillRevisionConflict
 from agent_core.domain.policies import TrustLevel
 from agent_core.domain.skills import (
@@ -48,10 +53,14 @@ class PostgresSkillRepository:
         source: SkillSource,
         expected_revision: int | None,
         authored_by: AuthoringContext | None,
+        *,
+        reuse_identical: bool = False,
     ) -> SkillRevision:
         if source is SkillSource.MCP:
             raise ConflictError("MCP prompt skills are read-only and session scoped")
-        if (source is SkillSource.AGENT) != (authored_by is not None):
+        if source is not SkillSource.MANAGED and (source is SkillSource.AGENT) != (
+            authored_by is not None
+        ):
             raise ValueError("authoring provenance must be present only for agent skills")
         validated = self._validator.validate(package)
         if authored_by is not None:
@@ -127,6 +136,14 @@ class PostgresSkillRepository:
         current_revision = 0 if latest is None else latest.revision
         if expected_revision is not None and current_revision != expected_revision:
             raise SkillRevisionConflict(current_revision)
+        if (
+            reuse_identical
+            and source in {SkillSource.OPERATOR, SkillSource.MANAGED}
+            and latest is not None
+            and latest.status == SkillStatus.ACTIVE.value
+            and latest.content_sha256 == validated.content_sha256
+        ):
+            return self._to_domain(identity, latest)
         revision_number = current_revision + 1
         stored = await self._store.put(tenant_id, identity.id, revision_number, validated.archive)
         if stored.created:
@@ -172,6 +189,34 @@ class PostgresSkillRepository:
             )
         ).one()
         return self._to_domain(identity, row)
+
+    async def enable_for_chat(self, principal: Principal, name: str) -> None:
+        await self._session.execute(
+            pg_insert(ChatSkillRow)
+            .values(tenant_id=principal.tenant_id, principal_id=principal.principal_id, name=name)
+            .on_conflict_do_nothing(index_elements=["tenant_id", "principal_id", "name"])
+        )
+
+    async def disable_for_chat(self, principal: Principal, name: str) -> None:
+        await self._session.execute(
+            delete(ChatSkillRow).where(
+                ChatSkillRow.tenant_id == principal.tenant_id,
+                ChatSkillRow.principal_id == principal.principal_id,
+                ChatSkillRow.name == name,
+            )
+        )
+
+    async def enabled_for_chat(self, principal: Principal) -> list[str]:
+        return list(
+            await self._session.scalars(
+                select(ChatSkillRow.name)
+                .where(
+                    ChatSkillRow.tenant_id == principal.tenant_id,
+                    ChatSkillRow.principal_id == principal.principal_id,
+                )
+                .order_by(ChatSkillRow.position)
+            )
+        )
 
     async def resolve(self, tenant_id: str, ref: SkillRef) -> SkillRevision:
         statement = (
