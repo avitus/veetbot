@@ -2374,7 +2374,10 @@ policy and grant the owner `skill.write` for feedback-driven edits. Reload the
 updated units and restart the API and workers with the same directory mounted.
 For a custom location, include it in the units' writable paths.
 
-As the service account, install a local folder with `agent skill install /path/to/weekly-review --enable`,
+Run the installer as the service account with the same database, owner identity, scopes and
+`AGENT_MANAGED_SKILLS_ROOT` as the API. The CLI reads its process environment and local
+`.env`. For example, export `AGENT_MANAGED_SKILLS_ROOT=/var/lib/veetbot/skills` in the
+configured operator shell and run `agent skill install /path/to/weekly-review --enable`,
 or ask Veetbot to create a procedure in chat. Open a new general chat to use
 an approved revision. Back up the private directory alongside the database
 and skill archive store. See the [skills guide](plan/skills.md#server-managed-skills).

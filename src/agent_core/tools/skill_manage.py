@@ -21,6 +21,7 @@ from agent_core.domain.policies import (
     SideEffectClass,
     TrustLevel,
 )
+from agent_core.domain.runs import Run, RunKind
 from agent_core.domain.skills import (
     SKILL_NAME_PATTERN,
     AuthoringContext,
@@ -192,14 +193,16 @@ class SkillManageTool:
         self._library = library
 
     async def approval_view_in_session(
-        self, arguments: dict[str, Any], *, principal: Principal, **_: object
+        self, arguments: dict[str, Any], *, principal: Principal, run: Run, **_: object
     ) -> ApprovalPresentation:
         if self._library is not None and not owned_by(self._library.owner, principal):
             return ApprovalPresentation(
                 summary="The server skill library belongs to its configured owner.", arguments={}
             )
         summary, view = await self.approval_view(
-            arguments, tenant_id=principal.tenant_id, include_managed=self._library is not None
+            arguments,
+            tenant_id=principal.tenant_id,
+            include_managed=self._library is not None and run.kind is RunKind.INTERACTIVE,
         )
         return ApprovalPresentation(summary=summary, arguments=view)
 

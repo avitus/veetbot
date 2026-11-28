@@ -29,4 +29,9 @@ def upgrade() -> None:
 
 
 def downgrade() -> None:
+    # Hold concurrent writes and inspect all tenants. A refusal rolls the DDL back.
+    op.execute("LOCK TABLE chat_skills IN ACCESS EXCLUSIVE MODE")
+    op.execute("ALTER TABLE chat_skills DISABLE ROW LEVEL SECURITY")
+    if op.get_bind().scalar(sa.text("SELECT EXISTS (SELECT 1 FROM chat_skills)")):
+        raise RuntimeError("Export and clear saved chat skill selections before downgrade.")
     op.drop_table("chat_skills")

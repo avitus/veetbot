@@ -6,6 +6,7 @@ import asyncio
 import json
 from dataclasses import replace
 from pathlib import Path
+from uuid import UUID
 
 import pytest
 from typer.testing import CliRunner
@@ -46,6 +47,17 @@ async def test_install_into_running_server(
         owner = server.principal
         other = owner.model_copy(update={"principal_id": "someone-else"})
         assert await asyncio.to_thread(install) == 1
+
+        def create_cli_session() -> UUID:
+            result = CliRunner().invoke(app, ["session", "create"])
+            assert result.exit_code == 0, (result.output, result.exception)
+            return UUID(result.stdout.strip())
+
+        cli_session = await asyncio.to_thread(create_cli_session)
+        body, _ = await server.skill_catalogs.load(
+            cli_session, owner, folder.name, "notes.txt", (), frozenset()
+        )
+        assert body.content == "First notes."
         initial = await server.services.sessions.create(owner, "general", {})
         assert [p.revision for p in server.skill_catalogs.current(initial.id).pins] == [1]
         assert await asyncio.to_thread(install) == 1
@@ -67,3 +79,23 @@ async def test_install_into_running_server(
             initial.id, owner, folder.name, "notes.txt", (), frozenset()
         )
         assert body.content == "First notes."
+
+
+async def test_downgrade_preserves_saved_chat_skill_selection(tmp_path: Path) -> None:
+    from tests.integration.test_cockpit_store_postgres_m35 import _alembic
+
+    settings = replace(database_settings(), artifact_root=tmp_path / "archives")
+    folder = tmp_path / "weekly-review"
+    folder.mkdir()
+    (folder / "SKILL.md").write_text(
+        "---\nname: weekly-review\nversion: 1.0.0\ndescription: Review.\n---\nRead notes."
+    )
+    async with build(settings=settings, storage="postgres") as app:
+        await app.install_skill(folder, enable=True)
+        try:
+            with pytest.raises(RuntimeError, match="saved chat skill selections"):
+                _alembic("downgrade", "b4e8c1a7d924")
+        finally:
+            _alembic("upgrade", "head")
+        async with app.uow_factory() as uow:
+            assert await uow.skills.enabled_for_chat(app.principal) == ["weekly-review"]

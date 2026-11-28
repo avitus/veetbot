@@ -103,8 +103,9 @@ async def test_owner_can_use_a_folder_copied_to_the_server(tmp_path: Path) -> No
         assert [pin.revision for pin in app.skill_catalogs.current(next_session.id).pins] == [2]
 
 
+@pytest.mark.parametrize("late_edit", ["none", "before-swap", "restored-during-recovery"])
 async def test_import_feedback_conflict_archive_and_crash_recovery(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, late_edit: str
 ) -> None:
     from uuid import uuid4
 
@@ -156,6 +157,8 @@ async def test_import_feedback_conflict_archive_and_crash_recovery(
         rename = Path.rename
 
         def interrupted(path: Path, target: Path) -> Path:
+            if late_edit == "before-swap" and path == folder:
+                (folder / "notes.txt").write_text("Late edit.")
             if path == root / ".pending-change" / "new":
                 raise OSError("Simulated process interruption")
             return rename(path, target)
@@ -164,7 +167,15 @@ async def test_import_feedback_conflict_archive_and_crash_recovery(
             patch.setattr(Path, "rename", interrupted)
             with pytest.raises(OSError, match="interruption"):
                 await library.change(folder.name, new, expected=2, author=who, enable=False)
+        if late_edit == "restored-during-recovery":
+            folder.mkdir()
+            (folder / "notes.txt").write_text("Late edit.")
         assert await library.chat_refs(owner) == ["weekly-review@3"]
+        if late_edit != "none":
+            [recovered] = root.glob(".recovered-*/weekly-review/notes.txt")
+            assert recovered.read_text() == "Late edit."
+        else:
+            assert not list(root.glob(".recovered-*"))
         assert (folder / "SKILL.md").read_text().endswith("Revised.")
         assert (checkout / "SKILL.md").read_text().endswith("Original.")
         replay = await library.change(folder.name, new, expected=2, author=who, enable=False)
@@ -184,7 +195,7 @@ async def test_library_refuses_foreign_authoring_and_linked_destinations(tmp_pat
     from agent_core.adapters.skills.stores import InMemorySkillPackageStore
     from agent_core.domain.errors import SkillValidationError
     from agent_core.tools.skill_manage import SkillManageTool
-    from tests.contract.support import tool_context
+    from tests.contract.support import run, tool_context
 
     root = tmp_path / "skills"
     outside = tmp_path / "private"
@@ -201,7 +212,7 @@ async def test_library_refuses_foreign_authoring_and_linked_destinations(tmp_pat
             update={"principal_id": "other-owner", "scopes": {"skill.write"}}
         )
         arguments = {"operation": "archive", "name": "weekly-review", "expected_revision": 1}
-        view = await tool.approval_view_in_session(arguments, principal=other)
+        view = await tool.approval_view_in_session(arguments, principal=other, run=run())
         assert view.arguments == {}
         result = await tool.execute(
             arguments, replace(tool_context(), principal=other, tenant_id=other.tenant_id)
@@ -214,3 +225,23 @@ async def test_library_refuses_foreign_authoring_and_linked_destinations(tmp_pat
             )
         assert (root / "weekly-review").is_symlink()
         assert list(outside.iterdir()) == []
+
+
+async def test_background_approval_identifies_private_authoring_destination(tmp_path: Path) -> None:
+    from agent_core.adapters.skills.stores import InMemorySkillPackageStore
+    from agent_core.domain.runs import RunKind
+    from agent_core.tools.skill_manage import SkillManageTool
+    from tests.contract.support import run
+
+    async with build(
+        settings=replace(memory_settings(), managed_skills_root=tmp_path), storage="memory"
+    ) as app:
+        tool = SkillManageTool(
+            app.uow_factory, InMemorySkillPackageStore(), library=app.managed_skills
+        )
+        card = await tool.approval_view_in_session(
+            {"operation": "create", "name": "weekly-review"},
+            principal=app.principal,
+            run=run().model_copy(update={"kind": RunKind.SKILL_REVIEW}),
+        )
+        assert "agent-authored skill" in card.summary

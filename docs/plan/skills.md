@@ -1619,6 +1619,9 @@ authored skill is enabled automatically. An archive removes the folder and
 its selection. New chats pin the updated version and existing chats keep
 their recorded package bytes. All clients of one deployment share the
 library. Back up the folder to preserve editable packages and include the
-database and archive store to preserve revision history.
+database and archive store to preserve revision history. If a manual edit or
+restore overlaps a folder swap, Veetbot keeps the displaced files under
+`<root>/.recovered-*/<name>/` and logs the location. Inspect those files and
+copy any desired changes back into the live skill folder.
 
 See [ADR-0361](../adr/0361-manage-skills-from-owner-feedback.md).
