@@ -98,7 +98,10 @@ and creates a private, constant-rate MOV. If the working master does not yet
 exist, inspection encodes only the requested frames and matching audio on the
 editing grid. The scratch movie uses an FFmpeg file-size limit of 256 MiB or
 one quarter of available space, whichever is smaller. The worker discards
-it after extracting the range. Rendering a timeline retains the working MOV. That working file keeps
+it after extracting the range. Each folder grant can retain up to 2,048
+excerpt ranges and 8 GiB of review files. At capacity, existing ranges
+remain playable and available for recommendations. A new range that would
+exceed the limit is discarded. Rendering a timeline retains the working MOV. That working file keeps
 the source dimensions and natural sound, and starts at zero. The preview and
 Final Cut both use it. Keep the working files and originals available for
 existing projects. A rescan retains earlier cut ranges while their originals

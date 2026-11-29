@@ -229,3 +229,38 @@ def test_inspection_preserves_free_disk_space_before_converting(
     with original.open("rb") as stream, pytest.raises(ValueError, match="Free space"):
         media.prepare_copy(stream.fileno(), clip, path, excerpt_first=0)
     assert not path.exists()
+
+
+def test_review_quota_preserves_published_excerpts_and_refuses_new_work(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from final_cut import editor as worker
+
+    folder = tmp_path / "footage"
+    folder.mkdir()
+    (folder / "take.mov").touch()
+    editor = Editor(tmp_path / "state", 1234)
+    grant = editor.select(folder)["grant"]
+    clip = _clip(folder, "take.mov", "24", 48, grant)
+    write_json(editor.state / grant / "clips.json", {clip.id: clip.model_dump()})
+    encoded = []
+
+    def render(
+        directory: int, shots: list[Shot], clips: dict[str, Clip], movie: Path, *, proxy: bool
+    ) -> None:
+        encoded.append(shots[0].first)
+        movie.write_bytes(b"fixture")
+
+    monkeypatch.setattr(media, "render", render)
+    monkeypatch.setattr(media, "sheet", lambda *args: None)
+    monkeypatch.setattr(worker, "REVIEW_CACHE_BYTES", 6, raising=False)
+    first = Shot(clip=clip.id, first=0, end=24)
+    with pytest.raises(ValueError, match="review cache"):
+        editor.excerpt(grant, first, False)
+    assert not list((editor.state / grant).glob("*/excerpt.mp4"))
+    monkeypatch.setattr(worker, "REVIEW_CACHE_BYTES", 7)
+    preview = editor.excerpt(grant, first, False)
+    assert editor.excerpt(grant, first, False) == preview
+    with pytest.raises(ValueError, match="review cache"):
+        editor.excerpt(grant, Shot(clip=clip.id, first=24, end=48), False)
+    assert encoded == [0, 0]

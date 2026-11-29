@@ -30,6 +30,29 @@ DTD = Path(
 )
 
 
+# Keep completed inspection evidence usable while bounding automatic local work.
+REVIEW_CACHE_BYTES = 8 * 1024**3
+REVIEW_CACHE_RANGES = 2048
+
+
+def review_size(directory: Path) -> int:
+    return sum(entry.stat(follow_symlinks=False).st_size for entry in directory.iterdir())
+
+
+def check_review_capacity(project: Path, addition: int = 1) -> None:
+    size = 0
+    count = 0
+    for entry in project.iterdir():
+        if len(entry.name) == 32 and (entry / "excerpt.mp4").is_file():
+            count += 1
+            size += review_size(entry)
+    if count >= REVIEW_CACHE_RANGES or size + addition > REVIEW_CACHE_BYTES:
+        raise ValueError(
+            "The local review cache for this selection is full. Use the reviewed ranges "
+            "or select a smaller folder for a new review."
+        )
+
+
 def write_json(path: Path, value: Any) -> None:
     with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as output:
         output.write(json.dumps(value, sort_keys=True).encode())
@@ -137,10 +160,10 @@ class Editor:
             raise ValueError("Use a private state directory owned by this Mac account.")
 
     @contextlib.contextmanager
-    def grant_lock(self, grant: str | None = None) -> Iterator[None]:
+    def grant_lock(self, grant: str | None = None, *, exclusive: bool = False) -> Iterator[None]:
         """Serialize grant rotation against short publication and handoff steps."""
         with (self.state / "grant.lock").open("a+b") as lock:
-            media.acquire_lock(lock, fcntl.LOCK_EX if grant is None else fcntl.LOCK_SH)
+            media.acquire_lock(lock, fcntl.LOCK_EX if grant is None or exclusive else fcntl.LOCK_SH)
             if grant is not None:
                 self.active(grant)
             yield
@@ -349,6 +372,7 @@ class Editor:
         dest = project / hashlib.sha256(cache_key.encode()).hexdigest()[:32]
         with self.directory(grant) as (fd, _), media.source(fd, c.name, c.fingerprint):
             if not dest.exists():
+                check_review_capacity(project)
                 with tempfile.TemporaryDirectory(dir=project) as tmp:
                     work = Path(tmp)
                     with (
@@ -372,9 +396,11 @@ class Editor:
                         notes = observations(work, self.model, shot.first, fps, bool(c.channels))
                         write_json(work / "notes.json", notes)
                         write_json(work / "range.json", shot.model_dump())
-                    with self.grant_lock(grant):
-                        media.media_time_left()
-                        work.rename(dest)
+                    with self.grant_lock(grant, exclusive=True):
+                        if not dest.exists():
+                            check_review_capacity(project, review_size(work))
+                            media.media_time_left()
+                            work.rename(dest)
         self.active(grant)
         result: dict[str, Any] = {
             "excerpt": self.url(grant, dest / "excerpt.mp4"),
