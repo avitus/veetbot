@@ -103,7 +103,7 @@ def test_selection_and_replacement_are_fenced_by_current_coverage(
             channels=0,
         )
 
-    def decode(fd: int, clip: Clip, sheet: Path) -> dict[str, object]:
+    def decode(fd: int, clip: Clip, sheet: Path, *args: object) -> dict[str, object]:
         started.set()
         assert release.wait(5)
         raise ValueError("A decoder diagnostic containing a private filename")
@@ -134,3 +134,110 @@ def test_selection_and_replacement_are_fenced_by_current_coverage(
     with pytest.raises(ValueError, match="revoked"):
         dispatch(editor, rank, picker)
     editor.coverage.thread.join(5)
+
+
+def test_failed_row_retries_after_backoff_and_preserves_completed_sheet(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from final_cut.editor import write_json
+
+    editor = Editor(tmp_path / "private", 59381)
+    folder = tmp_path / "raw"
+    folder.mkdir()
+    source = folder / "clip.mov"
+    source.touch()
+    grant = editor.select(folder)["grant"]
+    cid = "b" * 32
+    clip = Clip(
+        id=cid,
+        name=source.name,
+        fingerprint=media.fingerprint(source.stat()),
+        fps="30",
+        frames=3,
+        origin=0,
+        width=32,
+        height=32,
+        channels=0,
+    )
+    monkeypatch.setattr(editor, "clips", lambda _: {cid: clip})
+    inv = {"grant": grant, "clips": [{"id": cid}], "unsupported": 0}
+
+    def fail(*args: object) -> None:
+        raise ValueError("Decode failed")
+
+    monkeypatch.setattr(scanner, "sample", fail)
+    first = editor.coverage.inspect(inv)
+    assert editor.coverage.thread
+    editor.coverage.thread.join(5)
+    directory = editor.state / grant / first["report"].split("/")[-2]
+    path = directory / "coverage.json"
+    report = json.loads(path.read_bytes())
+    report["clips"][cid]["retry_after"] = 0
+    write_json(path, report)
+    completed: dict[str, object] = {"sheet": cid + ".jpg", "source_frames": [0, 1, 2]}
+
+    def success(fd: int, clip: Clip, path: Path, *args: object) -> dict[str, object]:
+        path.write_bytes(b"sheet")
+        return completed
+
+    monkeypatch.setattr(scanner, "sample", success)
+    editor.coverage.inspect(inv)
+    editor.coverage.thread.join(5)
+    assert editor.coverage.inspect(inv)["sampled_clips"] == 1
+    monkeypatch.setattr(scanner, "sample", fail)
+    editor.coverage._scan(grant, directory, [clip], threading.Event())
+    assert json.loads(path.read_bytes())["clips"][cid] == completed
+    old = directory
+    editor.coverage.inspect({**inv, "clips": []})
+    assert not old.exists()
+
+
+def test_long_scan_budgets_both_children_and_includes_final_frame(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from collections.abc import Callable
+
+    seen: list[int] = []
+
+    def decode(args: list[str], fd: int, seconds: int, active: Callable[[], None]) -> bytes:
+        seen.append(seconds)
+        if args[0] == "ffprobe":
+            return b"0\n1800\n3600\n"
+        assert r"eq(n\,2)" in args[args.index("-vf") + 1]
+        return bytes(3 * 160 * 90 * 3)
+
+    monkeypatch.setattr(scanner, "_decode", decode)
+    clip = Clip(
+        id="a" * 32,
+        name="source.mov",
+        fingerprint="test",
+        fps="30",
+        frames=108001,
+        origin=0,
+        width=32,
+        height=32,
+        channels=0,
+    )
+    with (tmp_path / "source.mov").open("w+b") as source:
+        row = scanner.sample(source.fileno(), clip, tmp_path / "sheet.jpg", lambda: None)
+    assert len(seen) == 2 and min(seen) >= 3600
+    assert row["source_frames"][-1] == 2
+
+
+def test_scan_cancels_and_reaps_a_decoder_when_the_grant_closes(tmp_path: Path) -> None:
+    import os
+    import sys
+
+    marker = tmp_path / "pid"
+    script = "import os,time,sys;open(sys.argv[1],'w').write(str(os.getpid()));time.sleep(60)"
+
+    def check_active() -> None:
+        if marker.exists():
+            raise scanner.ScanCancelledError
+
+    with (tmp_path / "source").open("w+b") as source, pytest.raises(scanner.ScanCancelledError):
+        scanner._decode(
+            [sys.executable, "-c", script, str(marker)], source.fileno(), 10, check_active
+        )
+    with pytest.raises(ProcessLookupError):
+        os.kill(int(marker.read_text()), 0)

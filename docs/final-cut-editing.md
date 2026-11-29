@@ -33,8 +33,13 @@ The scan measures still-frame coverage. Playback-speed review, audio, camera
 shake and editorial ranking require a separate excerpt pass. The worker checks
 current coverage before recommending highlights or creating a rough cut. Earlier
 cut versions can still be revised. Completed samples survive worker restarts.
-A changed folder gets a fresh report. If a decode fails, restore the source or
-free local disk space, then reselect the folder to retry.
+The Mac retains the current coverage snapshot, with at most 256 sheets of
+512 KiB each. When a different snapshot starts, the worker expires older
+coverage reports and sheets. Saved cuts and excerpt evidence remain available
+under their existing permissions. Long clips get a decode budget based on their
+duration and frame count. Changing the selection cancels an active decode.
+If a scan fails, restore the source or free local disk space. Ask for inventory
+again after a minute to retry unfinished clips under the same folder grant.
 
 Open the preview link in the Mac chat. Ask, “Hold the opening shot two
 seconds longer and cut the last interview answer.” Each revision returns

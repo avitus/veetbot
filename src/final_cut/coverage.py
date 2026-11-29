@@ -8,8 +8,13 @@ import itertools
 import json
 import math
 import os
+import re
+import shutil
+import subprocess
 import tempfile
 import threading
+import time
+from collections.abc import Callable
 from fractions import Fraction
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -38,9 +43,50 @@ def sample_positions(times: list[int]) -> list[int]:
     return sorted(selected)
 
 
-def sample(fd: int, clip: Clip, sheet: Path) -> dict[str, Any]:
+_MAX_SHEET_BYTES = 512 * 1024
+_RETRY_SECONDS = 60
+
+
+class ScanCancelledError(Exception):
+    """The inventory changed or the source grant closed."""
+
+
+def _decode(argv: list[str], fd: int, seconds: int, check_active: Callable[[], None]) -> bytes:
+    """Bound the background child independently of socket request deadlines."""
+    check_active()
+    deadline = time.monotonic() + seconds
+    with subprocess.Popen(
+        argv,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
+        env=media.environment(),
+        pass_fds=(fd,),
+    ) as child:
+        try:
+            while True:
+                check_active()
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise ValueError("Footage scan timed out.")
+                try:
+                    data, _ = child.communicate(timeout=min(1, remaining))
+                    break
+                except subprocess.TimeoutExpired:
+                    continue
+            if child.returncode:
+                raise ValueError("Footage decoder failed.")
+            return data
+        finally:
+            if child.poll() is None:
+                child.kill()
+                child.wait()
+
+
+def sample(fd: int, clip: Clip, sheet: Path, check_active: Callable[[], None]) -> dict[str, Any]:
     args = media.source_args(fd)
-    packets = media.run(
+    seconds = max(180, 2 * math.ceil(clip.frames / Fraction(clip.fps)), math.ceil(clip.frames / 4))
+    packets = _decode(
         [
             "ffprobe",
             "-v",
@@ -54,7 +100,9 @@ def sample(fd: int, clip: Clip, sheet: Path) -> dict[str, Any]:
             "csv=p=0",
             *args,
         ],
-        (fd,),
+        fd,
+        seconds,
+        check_active,
     )
     times = sorted(
         round(Fraction(line.split(b",")[0].decode()) * 1_000_000)
@@ -65,8 +113,13 @@ def sample(fd: int, clip: Clip, sheet: Path) -> dict[str, Any]:
     os.lseek(fd, 0, os.SEEK_SET)
     select = "+".join(f"eq(n\\,{i})" for i in positions)
     width, height = 160, 90
-    frames = media.ffmpeg(
+    frames = _decode(
         [
+            "ffmpeg",
+            "-nostdin",
+            "-hide_banner",
+            "-v",
+            "error",
             "-xerror",
             "-threads",
             "2",
@@ -91,7 +144,9 @@ def sample(fd: int, clip: Clip, sheet: Path) -> dict[str, Any]:
             "rawvideo",
             "pipe:1",
         ],
-        (fd,),
+        fd,
+        seconds,
+        check_active,
     )
     stride = width * height * 3
     if len(frames) != stride * len(positions):
@@ -109,6 +164,8 @@ def sample(fd: int, clip: Clip, sheet: Path) -> dict[str, Any]:
         )
         draw.text((x + 2, y + height), f"{frame}   {times[frame] / 1e6:.3f}s", fill="white")
     canvas.save(sheet, "JPEG", quality=82)
+    if sheet.stat().st_size > _MAX_SHEET_BYTES:
+        raise ValueError("Coverage sheet exceeds its storage limit.")
     return {
         "source_frames": positions,
         "timestamps_us": [times[i] for i in positions],
@@ -119,6 +176,25 @@ def sample(fd: int, clip: Clip, sheet: Path) -> dict[str, Any]:
     }
 
 
+def _sampled(directory: Path, row: dict[str, Any]) -> bool:
+    return "source_frames" in row and (directory / row["sheet"]).is_file()
+
+
+def _expire_old_reports(state: Path, current: Path) -> None:
+    # Only the worker creates a coverage.json in this private, reserved artifact layout.
+    for report in state.glob("*/*/coverage.json"):
+        directory = report.parent
+        project = directory.parent
+        if (
+            directory != current
+            and not project.is_symlink()
+            and not directory.is_symlink()
+            and re.fullmatch(r"[0-9a-f]{32}", project.name)
+            and re.fullmatch(r"[0-9a-f]{32}", directory.name)
+        ):
+            shutil.rmtree(directory)
+
+
 class FolderCoverage:
     """One decoder job per worker. The socket thread owns job scheduling."""
 
@@ -127,7 +203,7 @@ class FolderCoverage:
         self.thread: threading.Thread | None = None
         self.cancel = threading.Event()
         self.snapshot = ""
-        self.failed_snapshot = ""
+        self.storage_retry: tuple[str, float] = ("", 0)
 
     def inspect(self, inventory: dict[str, Any]) -> dict[str, Any]:
         from final_cut.editor import write_json
@@ -140,7 +216,15 @@ class FolderCoverage:
         ).hexdigest()[:32]
         directory = self.editor.state / grant / snapshot
         path = directory / "coverage.json"
-        with self.editor.grant_lock(grant):
+        if self.snapshot != snapshot:
+            self.cancel.set()
+        # Only the socket thread starts jobs. If a job is running at this point, this
+        # inventory never schedules another from a potentially stale report read.
+        idle = self.thread is None or not self.thread.is_alive()
+        with self.editor.grant_lock(grant, exclusive=True):
+            if idle and self.snapshot != snapshot:
+                _expire_old_reports(self.editor.state, directory)
+                self.snapshot = snapshot
             directory.mkdir(exist_ok=True, mode=0o700)
             if path.exists():
                 report = json.loads(path.read_bytes())
@@ -153,30 +237,26 @@ class FolderCoverage:
                 }
                 write_json(path, report)
         rows = report["clips"]
-        sampled = {
-            cid: row
-            for cid, row in rows.items()
-            if "source_frames" in row and (directory / row["sheet"]).is_file()
-        }
+        sampled = {cid: row for cid, row in rows.items() if _sampled(directory, row)}
         failures = [cid for cid, row in rows.items() if "error" in row]
         pending = [cid for cid in ids if cid not in sampled and cid not in failures]
-        if self.snapshot != snapshot:
-            self.cancel.set()
-        storage_failure = self.failed_snapshot == snapshot
-        if pending and not storage_failure and not (self.thread and self.thread.is_alive()):
+        now = time.time()
+        retry = [cid for cid in failures if rows[cid].get("retry_after", 0) <= now]
+        work = pending + retry
+        storage_failure = self.storage_retry[0] == snapshot and self.storage_retry[1] > now
+        if work and idle and not storage_failure:
             clips = self.editor.clips(grant)
-            self.snapshot = snapshot
             self.cancel = threading.Event()
             self.thread = threading.Thread(
                 target=self._scan,
-                args=(grant, directory, [clips[cid] for cid in pending], self.cancel),
+                args=(grant, directory, [clips[cid] for cid in work], self.cancel),
                 daemon=True,
                 name="footage-scan",
             )
             self.thread.start()
         status = (
             "scanning"
-            if pending
+            if work
             else ("incomplete" if failures or unsupported or not ids else "complete")
         )
         if storage_failure:
@@ -201,8 +281,8 @@ class FolderCoverage:
             "next_step": {
                 "scanning": "The Mac is scanning. Call inventory again before choosing highlights.",
                 "incomplete": (
-                    "Check disk space and the report. Restore unreadable sources and "
-                    "reselect the folder to retry."
+                    "Check disk space and the report. Restore unreadable sources and call "
+                    "inventory again after one minute to retry."
                 ),
                 "complete": "Review candidate excerpts with audio before choosing highlights.",
             }[status],
@@ -212,6 +292,14 @@ class FolderCoverage:
         self, grant: str, directory: Path, clips: list[Clip], cancel: threading.Event
     ) -> None:
         from final_cut.editor import write_json
+
+        def check_active() -> None:
+            if cancel.is_set():
+                raise ScanCancelledError
+            try:
+                self.editor.active(grant)
+            except ValueError as exc:
+                raise ScanCancelledError from exc
 
         path = directory / "coverage.json"
         try:
@@ -224,23 +312,27 @@ class FolderCoverage:
                         sheet = Path(scratch) / "sheet.jpg"
                         try:
                             with media.source(fd, clip.name, clip.fingerprint) as source:
-                                row = sample(source.fileno(), clip, sheet)
+                                row = sample(source.fileno(), clip, sheet, check_active)
                             with media.source(fd, clip.name, clip.fingerprint):
                                 pass
                         except (OSError, ValueError, ArithmeticError):
                             row = {
-                                "error": "Source changed or failed to decode. Restore it and retry."
+                                "error": "Source changed or failed to decode. Restore and retry.",
+                                "retry_after": time.time() + _RETRY_SECONDS,
                             }
                         with self.editor.grant_lock(grant, exclusive=True):
                             if cancel.is_set():
                                 return
                             report = json.loads(path.read_bytes())
+                            previous = report["clips"].get(clip.id, {})
+                            if "error" in row and _sampled(directory, previous):
+                                continue
                             if "sheet" in row:
                                 sheet.replace(directory / row["sheet"])
                             report["clips"][clip.id] = row
                             write_json(path, report)
         except OSError:
-            self.failed_snapshot = directory.name
-        except ValueError:
+            self.storage_retry = (directory.name, time.time() + _RETRY_SECONDS)
+        except (ValueError, ScanCancelledError):
             # Grant suspension stops the job before it can publish.
             return

@@ -205,6 +205,9 @@ def serve(editor: Editor, endpoint: Path) -> None:
         try:
             rpc.serve_forever()
         finally:
+            editor.coverage.cancel.set()
+            if editor.coverage.thread:
+                editor.coverage.thread.join()
             picker.close()
             http.shutdown()
             endpoint.unlink(missing_ok=True)
