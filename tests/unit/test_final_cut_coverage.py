@@ -1,6 +1,7 @@
 """Whole-folder sampling through the editing socket's normal operations."""
 
 import json
+import os
 import shutil
 import subprocess
 import threading
@@ -84,7 +85,7 @@ def test_selection_and_replacement_are_fenced_by_current_coverage(
     folder = tmp_path / "raw"
     folder.mkdir()
     original = folder / "private-name.mov"
-    original.touch()
+    original.write_bytes(b"A")
     grant = editor.select(folder)["grant"]
     picker = FolderPicker(editor)
     started, release = threading.Event(), threading.Event()
@@ -126,7 +127,11 @@ def test_selection_and_replacement_are_fenced_by_current_coverage(
     failed = dispatch(editor, rank, picker)["coverage"]
     assert failed["failed_clips"] == 1 and failed["sampled_clips"] == 0
     assert failed["status"] == "incomplete"
-    original.write_bytes(b"replacement")
+    # Preserve the indexed device, inode, size and modification time across the edit.
+    before = original.stat()
+    original.write_bytes(b"B")
+    os.utime(original, ns=(before.st_atime_ns, before.st_mtime_ns))
+    assert media.fingerprint(original.stat()) == media.fingerprint(before)
     changed = dispatch(editor, cut, picker)["coverage"]
     assert changed["report"] != failed["report"]
     assert changed["sampled_clips"] == 0
@@ -192,7 +197,9 @@ def test_failed_row_retries_after_backoff_and_preserves_completed_sheet(
     editor.coverage.thread.join(5)
     assert editor.coverage.inspect(inv)["sampled_clips"] == 1
     monkeypatch.setattr(scanner, "sample", fail)
-    editor.coverage._scan(grant, directory, [clip], threading.Event(), [cid], 0)
+    editor.coverage._scan(
+        grant, directory, [clip], threading.Event(), {cid: source.stat().st_ctime_ns}, 0
+    )
     assert json.loads(path.read_bytes())["clips"][cid] == completed
     old = directory
     editor.coverage.inspect({**inv, "clips": []})
@@ -234,7 +241,6 @@ def test_long_scan_budgets_both_children_and_includes_final_frame(
 
 
 def test_scan_cancels_and_reaps_a_decoder_when_the_grant_closes(tmp_path: Path) -> None:
-    import os
     import sys
 
     marker = tmp_path / "pid"
@@ -364,3 +370,32 @@ def test_decoder_caps_output_before_a_noisy_child_exits(
             max_bytes=limit,
             max_records=records,
         )
+
+
+def test_cut_spends_one_reply_window_on_inventory_and_render(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    editor = Editor(tmp_path / "state", 59381)
+    folder = tmp_path / "raw"
+    folder.mkdir()
+    grant = editor.select(folder)["grant"]
+    elapsed = [0.0]
+    monkeypatch.setattr(time, "monotonic", lambda: elapsed[0])
+
+    def inventory(expected_grant: str) -> dict[str, object]:
+        elapsed[0] += 230
+        return {"grant": grant}
+
+    monkeypatch.setattr(editor, "inventory", inventory)
+    monkeypatch.setattr(editor.coverage, "inspect", lambda _: {"status": "complete"})
+
+    @media.reply_budget(media.PREVIEW_TIMEOUT)
+    def render(grant: str, shots: list[Shot]) -> dict[str, object]:
+        elapsed[0] += 41
+        media.media_time_left()
+        pytest.fail("A late preview could be published.")
+
+    monkeypatch.setattr(editor, "cut", render)
+    shot = Shot(clip="b" * 32, first=0, end=1)
+    with pytest.raises(ValueError, match="Preview timed out"):
+        dispatch(editor, Cut(operation="cut", grant=grant, shots=[shot]), FolderPicker(editor))

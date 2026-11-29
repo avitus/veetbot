@@ -50,6 +50,10 @@ PREVIEW_TIMEOUT = "Preview timed out. Retry to reuse completed editing copies or
 
 @contextlib.contextmanager
 def reply_budget(message: str) -> Iterator[None]:
+    if _MEDIA_BUDGET.get() is not None:
+        media_time_left()
+        yield
+        return
     token = _MEDIA_BUDGET.set((time.monotonic() + 270, message))
     try:
         yield

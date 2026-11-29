@@ -47,7 +47,10 @@ diagnostic copy and rebuilds its coverage before allowing highlight selection.
 On restart, the worker clears unpublished scratch files before resuming the
 snapshot. While reading the decoder pipes it caps timestamp output at 32 MiB
 and one million records per clip, and pixel output at the selected thumbnails’
-combined byte count.
+combined byte count. The Mac also checks the filesystem change time before
+reusing coverage. Replacing bytes in place while restoring the modification
+time starts a fresh scan and keeps the same public clip handles. Keep source
+files unchanged when revisiting a saved edit.
 
 Open the preview link in the Mac chat. Ask, “Hold the opening shot two
 seconds longer and cut the last interview answer.” Each revision returns
@@ -138,6 +141,8 @@ existing projects. A rescan retains earlier cut ranges while their originals
 are present and unchanged. If preparing several working files exceeds the
 preview time limit, retry the cut to reuse completed copies. Both excerpt and
 preview requests have a shared 270-second processing limit per call.
+For a new rough cut, rechecking inventory, verifying coverage, and rendering
+all use that same deadline.
 
 The reader writes its expanded clip index separately from an existing legacy
 index. Before a Mac worker downgrade, stop the worker and run the current

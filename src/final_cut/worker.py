@@ -19,6 +19,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 
+from final_cut import media
 from final_cut.editor import Editor
 from final_cut.picker import FolderPicker
 from final_cut.protocol import (
@@ -43,17 +44,19 @@ def dispatch(editor: Editor, request: Request, picker: FolderPicker) -> dict[str
         inventory = editor.inventory()
         return {"coverage": editor.coverage.inspect(inventory), **inventory}
     if isinstance(request, (Recommend, Cut)):
-        editor.active(request.grant)
-        inventory = editor.inventory()
-        coverage = editor.coverage.inspect(inventory)
-        if coverage["status"] != "complete":
-            return {"grant": request.grant, "status": "coverage_required", "coverage": coverage}
+        reason = (
+            media.PREVIEW_TIMEOUT if isinstance(request, Cut) else "Highlight ranking timed out."
+        )
+        with media.reply_budget(reason):
+            inventory = editor.inventory(request.grant)
+            coverage = editor.coverage.inspect(inventory)
+            if coverage["status"] != "complete":
+                return {"grant": request.grant, "status": "coverage_required", "coverage": coverage}
+            if isinstance(request, Cut):
+                return editor.cut(request.grant, request.shots)
+            return editor.recommend(request.grant, request.evidence, request.seconds, request.brief)
     if isinstance(request, Excerpt):
         return editor.excerpt(request.grant, request.shot, request.analyze)
-    if isinstance(request, Recommend):
-        return editor.recommend(request.grant, request.evidence, request.seconds, request.brief)
-    if isinstance(request, Cut):
-        return editor.cut(request.grant, request.shots)
     if isinstance(request, Revision):
         return editor.revise(request.grant, request.version, request.changes)
     if request.operation == "deliver":

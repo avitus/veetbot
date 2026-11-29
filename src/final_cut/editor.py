@@ -243,12 +243,12 @@ class Editor:
         finally:
             os.close(fd)
 
-    def inventory(self) -> dict[str, Any]:
+    def inventory(self, expected_grant: str | None = None) -> dict[str, Any]:
         if (self.state / "pending-selection.json").exists():
             raise ValueError(
                 "Folder selection is incomplete. Ask to select the footage folder again."
             )
-        grant = self.active()
+        grant = self.active(expected_grant)
         project = self.state / grant
         timings = project / "native-timing-1.json"
         cached = json.loads(timings.read_bytes()) if timings.exists() else {}

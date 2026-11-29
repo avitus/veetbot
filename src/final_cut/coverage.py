@@ -326,8 +326,17 @@ class FolderCoverage:
         grant = inventory["grant"]
         ids = [row[0] if isinstance(row, list) else row["id"] for row in inventory["clips"]]
         unsupported = inventory["unsupported"]
+        clips = self.editor.clips(grant) if ids else {}
+        changes = {}
+        with self.editor.directory(grant) as (fd, _):
+            for cid in ids:
+                self.editor.active(grant)
+                media.media_time_left()
+                clip = clips[cid]
+                with media.source(fd, clip.name, clip.fingerprint) as source:
+                    changes[cid] = os.fstat(source.fileno()).st_ctime_ns
         snapshot = hashlib.sha256(
-            json.dumps(["coverage-1", grant, ids, unsupported]).encode()
+            json.dumps(["coverage-2", grant, changes, unsupported]).encode()
         ).hexdigest()[:32]
         directory = self.editor.state / grant / snapshot
         path = directory / "coverage.json"
@@ -354,7 +363,6 @@ class FolderCoverage:
         resuming = idle and self.paused_snapshot == snapshot and bool(work)
         if work and idle and not storage_failure:
             self.paused_snapshot = ""
-            clips = self.editor.clips(grant)
             self.cancel = threading.Event()
             self.thread = threading.Thread(
                 target=self._scan,
@@ -363,7 +371,7 @@ class FolderCoverage:
                     directory,
                     [clips[cid] for cid in work],
                     self.cancel,
-                    ids,
+                    changes,
                     unsupported,
                 ),
                 daemon=True,
@@ -415,7 +423,7 @@ class FolderCoverage:
         directory: Path,
         clips: list[Clip],
         cancel: threading.Event,
-        ids: list[str],
+        changes: dict[str, int],
         unsupported: int,
     ) -> None:
         from final_cut.editor import write_json
@@ -434,6 +442,7 @@ class FolderCoverage:
             except ValueError as exc:
                 raise ScanCancelledError from exc
 
+        ids = list(changes)
         path = directory / "coverage.json"
         try:
             with self.editor.directory(grant) as (fd, _):
@@ -443,9 +452,12 @@ class FolderCoverage:
                         sheet = Path(scratch) / "sheet.jpg"
                         try:
                             with media.source(fd, clip.name, clip.fingerprint) as source:
+                                if os.fstat(source.fileno()).st_ctime_ns != changes[clip.id]:
+                                    raise ValueError("Source changed before sampling.")
                                 row = sample(source.fileno(), clip, sheet, check_active)
-                            with media.source(fd, clip.name, clip.fingerprint):
-                                pass
+                            with media.source(fd, clip.name, clip.fingerprint) as reopened:
+                                if os.fstat(reopened.fileno()).st_ctime_ns != changes[clip.id]:
+                                    raise ValueError("Source changed during sampling.")
                         except (OSError, ValueError, ArithmeticError):
                             row = {
                                 "error": "Source changed or failed to decode. Restore and retry.",
