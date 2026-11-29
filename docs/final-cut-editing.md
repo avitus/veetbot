@@ -94,8 +94,11 @@ frames per clip. The Mac checks presentation timestamps and the final frame's
 display duration. The most common nominal rate in the folder sets the editing
 grid. A clip already on that grid links directly to the original. For irregular
 timing or another nominal rate, the Mac samples the source by presentation time
-and creates a private, constant-rate MOV. Inspection discards its full-size
-scratch copy after extracting the range. Rendering a timeline retains the working MOV. That working file keeps
+and creates a private, constant-rate MOV. If the working master does not yet
+exist, inspection encodes only the requested frames and matching audio on the
+editing grid. The scratch movie uses an FFmpeg file-size limit of 256 MiB or
+one quarter of available space, whichever is smaller. The worker discards
+it after extracting the range. Rendering a timeline retains the working MOV. That working file keeps
 the source dimensions and natural sound, and starts at zero. The preview and
 Final Cut both use it. Keep the working files and originals available for
 existing projects. A rescan retains earlier cut ranges while their originals

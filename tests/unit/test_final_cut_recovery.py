@@ -1,11 +1,13 @@
 """Preserve usable clips and bound a Mac request across retries and folder changes."""
 
 import contextlib
+import shutil
 import subprocess
 import sys
 import time
 from collections.abc import Iterator
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -159,6 +161,7 @@ def test_inspection_discards_its_unpinned_working_movie(
         with path.open("rb") as f:
             yield f
 
+    monkeypatch.setattr(media, "prepare_copy", lambda *args, **kwargs: None)
     monkeypatch.setattr(media, "edit_source", working)
     monkeypatch.setattr(media, "render", lambda *args, **kwargs: None)
     monkeypatch.setattr(media, "sheet", lambda *args: None)
@@ -211,3 +214,18 @@ def test_interrupted_revoke_cannot_resume_a_suspended_grant(
         editor.revoke()
     with pytest.raises(ValueError, match="selection is incomplete"):
         editor.active(previous)
+
+
+def test_inspection_preserves_free_disk_space_before_converting(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    folder = tmp_path / "footage"
+    folder.mkdir()
+    original = folder / "source.mov"
+    original.touch()
+    clip = _clip(folder, original.name, "30", 12, "a" * 32)
+    path = tmp_path / "scratch" / "range" / "movie.mov"
+    monkeypatch.setattr(shutil, "disk_usage", lambda *_: SimpleNamespace(free=1024))
+    with original.open("rb") as stream, pytest.raises(ValueError, match="Free space"):
+        media.prepare_copy(stream.fileno(), clip, path, excerpt_first=0)
+    assert not path.exists()

@@ -644,7 +644,9 @@ def test_large_mixed_catalog_remains_addressable_in_chat(
     assert editor.inventory()["total"] == 210 and calls == 211
 
 
-def test_local_timing_copy_preserves_held_frames_and_pcm(tmp_path: Path) -> None:
+def test_local_timing_copy_preserves_held_frames_and_pcm(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     import shutil
     import subprocess
 
@@ -704,9 +706,26 @@ def test_local_timing_copy_preserves_held_frames_and_pcm(tmp_path: Path) -> None
     assert editor.inventory()["off_grid"] == 1
     (clip,) = editor.clips(grant).values()
     assert clip.working_file is not None and clip.frames == 20
-    with editor.directory(grant) as (directory, _), media.edit_source(directory, clip):
-        pass
-    working = Path(clip.working_file)
+    # Inspect a late range before any persistent working master has been prepared.
+    render = media.render
+    excerpt_video: list[bytes] = []
+    excerpt_audio: list[bytes] = []
+
+    def record_range(
+        directory: int,
+        shots: list[Shot],
+        clips: dict[str, Clip],
+        movie: Path,
+        *,
+        proxy: bool = False,
+    ) -> None:
+        selected = clips[clip.id]
+        assert selected.frames == 8
+        assert selected.working_file
+        with media.edit_source(directory, selected):
+            excerpt_video.append(decode(Path(selected.working_file), *video))
+            excerpt_audio.append(decode(Path(selected.working_file), *audio))
+        render(directory, shots, clips, movie, proxy=proxy)
 
     def decode(path: Path, *options: str) -> bytes:
         return subprocess.check_output(
@@ -714,11 +733,21 @@ def test_local_timing_copy_preserves_held_frames_and_pcm(tmp_path: Path) -> None
         )
 
     video = ["-vf", "format=gray,crop=1:1:iw/2:ih/2", "-f", "rawvideo", "-fps_mode", "passthrough"]
+    audio = ["-map", "0:a:0", "-c:a", "pcm_s16le", "-f", "s16le"]
+    with monkeypatch.context() as patch:
+        patch.setattr(media, "render", record_range)
+        editor.excerpt(grant, Shot(clip=clip.id, first=6, end=14), False)
+    assert not Path(clip.working_file).exists()
+    with editor.directory(grant) as (directory, _), media.edit_source(directory, clip):
+        pass
+    working = Path(clip.working_file)
+
     source_frames = decode(original, *video)
     frame_ids = [0, 1, 2, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 9, 10, 11, 12, 13, 14, 15]
     actual = decode(working, *video)
     assert all(abs(source_frames[i] - v) <= 3 for i, v in zip(frame_ids, actual, strict=True))
-    audio = ["-map", "0:a:0", "-c:a", "pcm_s16le", "-f", "s16le"]
+    assert all(abs(a - b) <= 3 for a, b in zip(excerpt_video[0], actual[6:14], strict=True))
+    assert excerpt_audio == [decode(working, *audio)[6 * 1600 * 2 : 14 * 1600 * 2]]
     assert decode(original, *audio) == decode(working, *audio)
     assert fingerprint(original.stat()) == clip.fingerprint
     assert working.as_uri().encode() in timeline(

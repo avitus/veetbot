@@ -9,6 +9,7 @@ import io
 import itertools
 import json
 import os
+import shutil
 import stat
 import subprocess
 import tempfile
@@ -257,7 +258,7 @@ def copy_fingerprint(clip: Clip, path: Path) -> str:
     return str(receipt["file"])
 
 
-def prepare_copy(fd: int, clip: Clip, path: Path) -> None:
+def prepare_copy(fd: int, clip: Clip, path: Path, *, excerpt_first: int | None = None) -> None:
     """Publish a verified master atomically. Concurrent requests reuse the winner."""
     path.parent.parent.mkdir(mode=0o700, exist_ok=True)
     with (path.parent.parent / (clip.id + ".lock")).open("a+b") as lock:
@@ -269,17 +270,29 @@ def prepare_copy(fd: int, clip: Clip, path: Path) -> None:
             work = Path(temp) / "ready"
             work.mkdir(mode=0o700)
             output = work / path.name
+            first = excerpt_first or 0
+            limit = []
+            if excerpt_first is not None:
+                # FFmpeg may finish the packet that crosses its file limit. Reserve space
+                # for the muxer as well as the proxy and its verification pass.
+                budget = min(256 * 1024**2, shutil.disk_usage(work).free // 4)
+                if budget < 1024**2:
+                    raise ValueError("Free space on the Mac or select a shorter excerpt.")
+                limit = ["-fs", str(budget)]
             filters = (
                 f"fps={clip.fps}:start_time=0:round=up,"
-                f"tpad=stop_mode=clone:stop=-1,trim=end_frame={clip.frames}"
+                "tpad=stop_mode=clone:stop=-1,"
+                f"trim=start_frame={first}:end_frame={first + clip.frames},setpts=PTS-STARTPTS"
             )
             samples = round(clip.frames * 48000 / Fraction(clip.fps))
+            start_sample = round(first * 48000 / Fraction(clip.fps))
             audio = (
                 [
                     "-map",
                     "0:a:0",
                     "-af",
-                    f"aresample=48000,apad,atrim=end_sample={samples}",
+                    f"aresample=48000,apad,atrim=start_sample={start_sample}:"
+                    f"end_sample={start_sample + samples},asetpts=PTS-STARTPTS",
                     "-c:a",
                     "pcm_s24le",
                 ]
@@ -307,6 +320,10 @@ def prepare_copy(fd: int, clip: Clip, path: Path) -> None:
                     "-1",
                     "-vf",
                     filters,
+                    "-r",
+                    clip.fps,
+                    "-fps_mode",
+                    "cfr",
                     "-c:v",
                     "libx264",
                     "-threads",
@@ -317,11 +334,14 @@ def prepare_copy(fd: int, clip: Clip, path: Path) -> None:
                     "16",
                     "-write_tmcd",
                     "0",
+                    *limit,
                     str(output),
                 ],
                 (fd,),
                 timeout=240,
             )
+            if excerpt_first is not None and output.stat().st_size >= budget:
+                raise ValueError("Excerpt reached its scratch limit. Select a shorter range.")
             streams = probe(["-i", str(output)])["streams"]
             video = streams[0]
             sound = [s for s in streams if s["codec_type"] == "audio"]
@@ -354,15 +374,19 @@ def prepare_copy(fd: int, clip: Clip, path: Path) -> None:
 
 
 @contextlib.contextmanager
-def inspection_clip(clip: Clip, work: Path) -> Iterator[Clip]:
+def inspection_clip(
+    directory: int, clip: Clip, shot: Shot, work: Path
+) -> Iterator[tuple[Clip, Shot]]:
     if not clip.working_file or Path(clip.working_file).is_file():
-        yield clip
+        yield clip, shot
         return
-    # Only an edit plan needs a reusable full-size master. Remove this one before
-    # publishing the excerpt, including when decoding or local inference fails.
     with tempfile.TemporaryDirectory(dir=work) as scratch:
         path = Path(scratch) / clip.id / (clip.id + ".mov")
-        yield clip.model_copy(update={"working_file": str(path)})
+        frames = shot.end - shot.first
+        excerpt = clip.model_copy(update={"working_file": str(path), "frames": frames})
+        with source(directory, clip.name, clip.fingerprint) as original:
+            prepare_copy(original.fileno(), excerpt, path, excerpt_first=shot.first)
+        yield excerpt, shot.model_copy(update={"first": 0, "end": frames})
 
 
 @contextlib.contextmanager
@@ -381,7 +405,7 @@ def edit_source(directory: int, clip: Clip) -> Iterator[BinaryIO]:
             os.close(parent)
 
 
-def sheet(fd: int, clip: Clip, first: int, end: int, output: Path) -> None:
+def sheet(fd: int, clip: Clip, first: int, end: int, output: Path, label_offset: int = 0) -> None:
     fps = Fraction(clip.fps)
     frames = sorted({first + (end - first - 1) * i // 7 for i in range(8)})
     canvas = Image.new("RGB", (4 * 240, 2 * 164), "#181818")
@@ -410,7 +434,8 @@ def sheet(fd: int, clip: Clip, first: int, end: int, output: Path) -> None:
         with Image.open(io.BytesIO(data)) as image:
             x, y = (i % 4) * 240, (i // 4) * 164
             canvas.paste(image, (x, y))
-            draw.text((x + 3, y + 139), f"Frame {frame}   {float(frame / fps):.3f}s", fill="white")
+            label = frame + label_offset
+            draw.text((x + 3, y + 139), f"Frame {label}   {float(label / fps):.3f}s", fill="white")
     canvas.save(output, "JPEG", quality=88)
 
 

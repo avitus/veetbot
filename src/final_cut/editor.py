@@ -352,13 +352,20 @@ class Editor:
                 with tempfile.TemporaryDirectory(dir=project) as tmp:
                     work = Path(tmp)
                     with (
-                        media.inspection_clip(c, work) as review_clip,
+                        media.inspection_clip(fd, c, shot, work) as (review_clip, local_shot),
                         media.edit_source(fd, review_clip) as source,
                     ):
                         media.render(
-                            fd, [shot], {c.id: review_clip}, work / "excerpt.mp4", proxy=True
+                            fd, [local_shot], {c.id: review_clip}, work / "excerpt.mp4", proxy=True
                         )
-                        media.sheet(source.fileno(), c, shot.first, shot.end, work / "sheet.jpg")
+                        media.sheet(
+                            source.fileno(),
+                            c,
+                            local_shot.first,
+                            local_shot.end,
+                            work / "sheet.jpg",
+                            shot.first - local_shot.first,
+                        )
                     if analyze:
                         from final_cut.observations import observations
 
