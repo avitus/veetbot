@@ -29,10 +29,15 @@ Very short clips can have fewer distinct frames.
 
 Chat shows how many clips were sampled, pending, failed or unsupported. Its
 loopback report links frame numbers and timestamps to local JPEG contact sheets.
+Report and sheet links grant read access to that snapshot for one hour on the
+Mac. Restarting the editing worker or changing folder permission invalidates
+those links. Ask for coverage again to get a fresh link.
 The scan measures still-frame coverage. Playback-speed review, audio, camera
 shake and editorial ranking require a separate excerpt pass. The worker checks
-current coverage before recommending highlights or creating a rough cut. Earlier
-cut versions can still be revised. Completed samples survive worker restarts.
+current coverage before recommending highlights or creating a rough cut. Revisions
+that add a different source require coverage and current clip IDs for those
+additions. Trimming, removing and moving shots from the parent
+cut can proceed without another scan. Completed samples survive worker restarts.
 The Mac retains the current coverage snapshot, with at most 256 sheets of
 512 KiB each. When a different snapshot starts, the worker expires older
 coverage reports and sheets. Saved cuts and excerpt evidence remain available

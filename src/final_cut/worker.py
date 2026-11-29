@@ -23,6 +23,7 @@ from final_cut import media
 from final_cut.coverage import inventory_ids
 from final_cut.editor import Editor
 from final_cut.picker import FolderPicker
+from final_cut.plan import revised
 from final_cut.protocol import (
     REQUEST,
     Cut,
@@ -44,19 +45,33 @@ def dispatch(editor: Editor, request: Request, picker: FolderPicker) -> dict[str
             return selection
         inventory = editor.inventory()
         return {"coverage": editor.coverage.inspect(inventory), **inventory}
-    if isinstance(request, (Recommend, Cut)):
+    if isinstance(request, (Recommend, Cut, Revision)):
         reason = (
-            media.PREVIEW_TIMEOUT if isinstance(request, Cut) else "Highlight ranking timed out."
+            media.PREVIEW_TIMEOUT
+            if isinstance(request, (Cut, Revision))
+            else "Highlight ranking timed out."
         )
         with media.reply_budget(reason):
+            needed = set()
+            shots = []
+            if isinstance(request, Revision):
+                parent = editor.plan(request.grant, request.version)
+                shots = revised(parent, request.changes)
+                needed = {s.clip for s in shots} - {s.clip for s in parent}
+                if not needed:
+                    return editor.cut(request.grant, shots, request.version)
+            elif isinstance(request, Cut):
+                needed = {s.clip for s in request.shots}
             inventory = editor.inventory(request.grant)
             coverage = editor.coverage.inspect(inventory)
             if coverage["status"] != "complete":
                 return {"grant": request.grant, "status": "coverage_required", "coverage": coverage}
             current_ids = set(inventory_ids(inventory))
+            if not needed.issubset(current_ids):
+                raise ValueError("Use clip IDs from the current footage inventory.")
+            if isinstance(request, Revision):
+                return editor.cut(request.grant, shots, request.version)
             if isinstance(request, Cut):
-                if any(shot.clip not in current_ids for shot in request.shots):
-                    raise ValueError("Use clip IDs from the current footage inventory.")
                 return editor.cut(request.grant, request.shots)
             return editor.recommend(
                 request.grant,
@@ -67,8 +82,6 @@ def dispatch(editor: Editor, request: Request, picker: FolderPicker) -> dict[str
             )
     if isinstance(request, Excerpt):
         return editor.excerpt(request.grant, request.shot, request.analyze)
-    if isinstance(request, Revision):
-        return editor.revise(request.grant, request.version, request.changes)
     if request.operation == "deliver":
         return editor.deliver(request.grant, request.version)
     return editor.reconcile(request.grant, request.version)
@@ -112,16 +125,23 @@ def playback_handler(editor: Editor) -> type[BaseHTTPRequestHandler]:
 
         def do_GET(self) -> None:
             match = re.fullmatch(
-                r"/([a-f0-9]{32})/([a-f0-9]{32})/"
+                r"/(?:coverage/([a-f0-9]{10}\.[a-f0-9]{64})/)?([a-f0-9]{32})/([a-f0-9]{32})/"
                 r"(preview\.mp4|movie\.mp4|excerpt\.mp4|sheet\.jpg|coverage\.json|[a-f0-9]{32}\.jpg|timeline\.fcpxml)",
                 self.path,
             )
             if self.headers.get("Host") != f"127.0.0.1:{editor.port}" or not match:
                 self.send_error(404)
                 return
+            ticket, grant, artifact, name = match.groups()
+            protected = name == "coverage.json" or bool(re.fullmatch(r"[a-f0-9]{32}\.jpg", name))
+            if protected != bool(ticket) or (
+                ticket and not editor.coverage.valid_ticket(ticket, grant, artifact)
+            ):
+                self.send_error(404)
+                return
             try:
-                editor.active(match[1])
-                path = editor.state.joinpath(*match.groups())
+                editor.active(grant)
+                path = editor.state / grant / artifact / name
                 file = path.open("rb")
             except (ValueError, OSError):
                 self.send_error(404)
@@ -150,7 +170,7 @@ def playback_handler(editor: Editor) -> type[BaseHTTPRequestHandler]:
                 )
                 if path.suffix == ".fcpxml":
                     self.send_header(
-                        "Content-Disposition", f'attachment; filename="Veetbot-{match[2]}.fcpxml"'
+                        "Content-Disposition", f'attachment; filename="Veetbot-{artifact}.fcpxml"'
                     )
                 self.send_header("X-Content-Type-Options", "nosniff")
                 self.send_header("Cache-Control", "no-store")
@@ -164,7 +184,9 @@ def playback_handler(editor: Editor) -> type[BaseHTTPRequestHandler]:
                 self.connection.settimeout(2)
                 while remaining:
                     try:
-                        with editor.grant_lock(match[1]):
+                        with editor.grant_lock(grant):
+                            if ticket and not editor.coverage.valid_ticket(ticket, grant, artifact):
+                                return
                             chunk = file.read(min(remaining, 65536))
                             if not chunk:
                                 return

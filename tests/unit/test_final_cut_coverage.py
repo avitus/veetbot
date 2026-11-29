@@ -583,3 +583,100 @@ def test_new_registry_preserves_saved_v2_references_and_rollback_bytes(
     with pytest.raises(ValueError, match="revoked"):
         editor.plan(grant, version)
     assert editor.select(folder)["grant"] != grant
+
+
+def test_revision_checks_new_sources_but_can_trim_the_saved_cut(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from final_cut.plan import Change
+    from final_cut.protocol import Revision
+
+    editor = Editor(tmp_path / "state", 59381)
+    folder = tmp_path / "raw"
+    folder.mkdir()
+    grant = editor.select(folder)["grant"]
+    old, new = "a" * 32, "b" * 32
+    parent = [Shot(clip=old, first=0, end=3)]
+    monkeypatch.setattr(editor, "plan", lambda *_: parent)
+    monkeypatch.setattr(editor, "cut", lambda *_: {"rendered": True})
+    monkeypatch.setattr(editor, "inventory", lambda _: {"grant": grant, "clips": [{"id": new}]})
+    status = {"status": "scanning"}
+    monkeypatch.setattr(editor.coverage, "inspect", lambda _: status)
+
+    def revise(cid: str) -> dict[str, object]:
+        request = Revision(
+            operation="revise",
+            grant=grant,
+            version="c" * 32,
+            changes=[Change(index=0, action="replace", shot=Shot(clip=cid, first=0, end=2))],
+        )
+        return dispatch(editor, request, FolderPicker(editor))
+
+    assert revise(old) == {"rendered": True}
+    assert revise(new)["status"] == "coverage_required"
+    status["status"] = "complete"
+    assert revise(new) == {"rendered": True}
+    with pytest.raises(ValueError, match="current"):
+        revise("d" * 32)
+
+
+def test_report_ticket_scopes_local_report_and_sheets_until_expiry(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import socket
+    from http.client import HTTPConnection
+    from http.server import HTTPServer
+    from types import SimpleNamespace
+    from urllib.parse import urlsplit
+
+    from final_cut.worker import playback_handler
+
+    editor = Editor(tmp_path / "state", 0)
+    folder = tmp_path / "raw"
+    folder.mkdir()
+    grant = editor.select(folder)["grant"]
+    clock = [time.time()]
+    monkeypatch.setattr(
+        scanner, "time", SimpleNamespace(time=lambda: clock[0], monotonic=time.monotonic)
+    )
+    snapshot = "a" * 32
+    directory = editor.state / grant / snapshot
+    directory.mkdir()
+    (directory / "coverage.json").write_text("{}")
+    sheet = "c" * 32 + ".jpg"
+    (directory / sheet).write_bytes(b"sheet")
+    address = ("127.0.0.1", 59381)
+    editor.port = address[1]
+    handler = playback_handler(editor)
+    with HTTPServer(address, handler, bind_and_activate=False) as server:
+
+        def status(path: str) -> int:
+            reader, writer = socket.socketpair()
+            with reader, writer:
+                reader.settimeout(5)
+                thread = threading.Thread(target=handler, args=(writer, address, server))
+                thread.start()
+                conn = HTTPConnection(*address)
+                conn.sock = reader
+                try:
+                    conn.request("GET", path)
+                    response = conn.getresponse()
+                    response.read()
+                    return response.status
+                finally:
+                    conn.close()
+                    thread.join(5)
+
+        path = urlsplit(editor.coverage.report_url(grant, snapshot)).path
+        assert status(path) == status(path.replace("coverage.json", sheet)) == 200
+        assert status(f"/{grant}/{snapshot}/coverage.json") == 404
+        assert status(f"/{grant}/{snapshot}/{sheet}") == 404
+        (editor.state / grant / ("b" * 32)).mkdir()
+        (editor.state / grant / ("b" * 32) / "coverage.json").write_text("{}")
+        assert status(path.replace(snapshot + "/coverage.json", "b" * 32 + "/coverage.json")) == 404
+        clock[0] += 3601
+        assert status(path) == 404
+        fresh = urlsplit(editor.coverage.report_url(grant, snapshot)).path
+        assert status(fresh) == 200
+        editor.revoke()
+        assert status(fresh) == 404

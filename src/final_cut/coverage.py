@@ -4,12 +4,14 @@ from __future__ import annotations
 
 import bisect
 import hashlib
+import hmac
 import io
 import itertools
 import json
 import math
 import os
 import re
+import secrets
 import selectors
 import shutil
 import subprocess
@@ -323,11 +325,28 @@ class FolderCoverage:
 
     def __init__(self, editor: Editor) -> None:
         self.editor = editor
+        self._link_key = secrets.token_bytes(32)
         self.thread: threading.Thread | None = None
         self.cancel = threading.Event()
         self.snapshot = ""
         self.paused_snapshot = ""
         self.storage_retry: tuple[str, float] = ("", 0)
+
+    def _signature(self, grant: str, snapshot: str, expiry: str) -> str:
+        return hmac.digest(self._link_key, f"{grant}/{snapshot}/{expiry}".encode(), "sha256").hex()
+
+    def report_url(self, grant: str, snapshot: str) -> str:
+        expiry = f"{int(time.time()) + 3600:010x}"
+        ticket = expiry + "." + self._signature(grant, snapshot, expiry)
+        return f"http://127.0.0.1:{self.editor.port}/coverage/{ticket}/{grant}/{snapshot}/coverage.json"
+
+    def valid_ticket(self, ticket: str, grant: str, snapshot: str) -> bool:
+        fields = re.fullmatch(r"([a-f0-9]{10})\.([a-f0-9]{64})", ticket)
+        return bool(
+            fields
+            and int(fields[1], 16) > time.time()
+            and hmac.compare_digest(fields[2], self._signature(grant, snapshot, fields[1]))
+        )
 
     def inspect(self, inventory: dict[str, Any]) -> dict[str, Any]:
         grant = inventory["grant"]
@@ -408,7 +427,7 @@ class FolderCoverage:
             "min_samples_per_sampled_clip": min(counts, default=0),
             "max_samples_per_sampled_clip": max(counts, default=0),
             "playback_reviewed_clips": 0,
-            "report": self.editor.url(grant, path),
+            "report": self.report_url(grant, snapshot),
             "sampling": (
                 "Stills at actual presentation times across every clip, including its first, "
                 "middle and last frames."
