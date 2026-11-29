@@ -4,11 +4,13 @@ from __future__ import annotations
 
 import bisect
 import hashlib
+import io
 import itertools
 import json
 import math
 import os
 import re
+import selectors
 import shutil
 import subprocess
 import tempfile
@@ -52,10 +54,26 @@ class ScanCancelledError(Exception):
     """The inventory changed or the source grant closed."""
 
 
-def _decode(argv: list[str], fd: int, seconds: int, check_active: Callable[[], None]) -> bytes:
+def _decode(
+    argv: list[str],
+    fd: int,
+    seconds: int,
+    check_active: Callable[[], None],
+    *,
+    max_bytes: int,
+    max_records: int | None = None,
+) -> bytes:
     """Bound the background child independently of socket request deadlines."""
     check_active()
     deadline = time.monotonic() + seconds
+
+    def poll_interval() -> float:
+        check_active()
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise ValueError("Footage scan timed out.")
+        return min(1, remaining)
+
     with subprocess.Popen(
         argv,
         stdin=subprocess.DEVNULL,
@@ -65,19 +83,32 @@ def _decode(argv: list[str], fd: int, seconds: int, check_active: Callable[[], N
         pass_fds=(fd,),
     ) as child:
         try:
-            while True:
-                check_active()
-                remaining = deadline - time.monotonic()
-                if remaining <= 0:
-                    raise ValueError("Footage scan timed out.")
+            assert child.stdout is not None
+            data = bytearray()
+            records = 0
+            with selectors.DefaultSelector() as readable:
+                readable.register(child.stdout, selectors.EVENT_READ)
+                while True:
+                    if not readable.select(poll_interval()):
+                        continue
+                    chunk = os.read(child.stdout.fileno(), min(65536, max_bytes - len(data) + 1))
+                    if not chunk:
+                        break
+                    if len(data) + len(chunk) > max_bytes:
+                        raise ValueError("Decoder output exceeded its byte limit.")
+                    if max_records is not None:
+                        records += chunk.count(b"\n")
+                        if records + int(not chunk.endswith(b"\n")) > max_records:
+                            raise ValueError("Decoder output exceeded its record limit.")
+                    data.extend(chunk)
+            while child.poll() is None:
                 try:
-                    data, _ = child.communicate(timeout=min(1, remaining))
-                    break
+                    child.wait(timeout=poll_interval())
                 except subprocess.TimeoutExpired:
                     continue
             if child.returncode:
                 raise ValueError("Footage decoder failed.")
-            return data
+            return bytes(data)
         finally:
             if child.poll() is None:
                 child.kill()
@@ -108,12 +139,15 @@ def sample(fd: int, clip: Clip, sheet: Path, check_active: Callable[[], None]) -
         fd,
         seconds,
         check_active,
+        max_bytes=32 * 1024**2,
+        max_records=1_000_000,
     )
     times = sorted(
         round(Fraction(line.split(b",")[0].decode()) * 1_000_000)
-        for line in packets.splitlines()
+        for line in io.BytesIO(packets)
         if line.strip()
     )
+    del packets
     positions = sample_positions(times)
     os.lseek(fd, 0, os.SEEK_SET)
     select = "+".join(f"eq(n\\,{i})" for i in positions)
@@ -152,6 +186,7 @@ def sample(fd: int, clip: Clip, sheet: Path, check_active: Callable[[], None]) -
         fd,
         seconds,
         check_active,
+        max_bytes=len(positions) * width * height * 3,
     )
     stride = width * height * 3
     if len(frames) != stride * len(positions):
@@ -249,6 +284,18 @@ def _sampled(directory: Path, row: dict[str, Any]) -> bool:
     return "source_frames" in row and (directory / row["sheet"]).is_file()
 
 
+def _sweep_scratch(directory: Path) -> None:
+    # TemporaryDirectory and write_json both use Python's eight-character tempfile names.
+    # The caller owns the only scanner slot and holds the grant publication lock.
+    for entry in directory.glob("tmp????????"):
+        if not re.fullmatch(r"tmp[a-z0-9_]{8}", entry.name):
+            continue
+        if entry.is_dir() and not entry.is_symlink():
+            shutil.rmtree(entry)
+        else:
+            entry.unlink()
+
+
 def _expire_old_reports(state: Path, current: Path) -> None:
     # Only the worker creates a coverage.json in this private, reserved artifact layout.
     for report in state.glob("*/*/coverage.json"):
@@ -290,10 +337,11 @@ class FolderCoverage:
         # inventory never schedules another from a potentially stale report read.
         idle = self.thread is None or not self.thread.is_alive()
         with self.editor.grant_lock(grant, exclusive=True):
+            directory.mkdir(exist_ok=True, mode=0o700)
             if idle and self.snapshot != snapshot:
+                _sweep_scratch(directory)
                 _expire_old_reports(self.editor.state, directory)
                 self.snapshot = snapshot
-            directory.mkdir(exist_ok=True, mode=0o700)
             report = _load_report(path, ids, unsupported)
         rows = report["clips"]
         sampled = {cid: row for cid, row in rows.items() if _sampled(directory, row)}

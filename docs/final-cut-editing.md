@@ -44,6 +44,10 @@ A background batch runs for up to 15 minutes, extended when its first clip
 needs a longer probe and decode budget. Checking inventory resumes unfinished
 clips after this limit. If the current report is corrupt, the Mac keeps one
 diagnostic copy and rebuilds its coverage before allowing highlight selection.
+On restart, the worker clears unpublished scratch files before resuming the
+snapshot. While reading the decoder pipes it caps timestamp output at 32 MiB
+and one million records per clip, and pixel output at the selected thumbnails’
+combined byte count.
 
 Open the preview link in the Mac chat. Ask, “Hold the opening shot two
 seconds longer and cut the last interview answer.” Each revision returns

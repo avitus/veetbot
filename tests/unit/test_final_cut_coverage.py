@@ -206,7 +206,9 @@ def test_long_scan_budgets_both_children_and_includes_final_frame(
 
     seen: list[int] = []
 
-    def decode(args: list[str], fd: int, seconds: int, active: Callable[[], None]) -> bytes:
+    def decode(
+        args: list[str], fd: int, seconds: int, active: Callable[[], None], **limits: int
+    ) -> bytes:
         seen.append(seconds)
         if args[0] == "ffprobe":
             return b"0\n1800\n3600\n"
@@ -244,7 +246,11 @@ def test_scan_cancels_and_reaps_a_decoder_when_the_grant_closes(tmp_path: Path) 
 
     with (tmp_path / "source").open("w+b") as source, pytest.raises(scanner.ScanCancelledError):
         scanner._decode(
-            [sys.executable, "-c", script, str(marker)], source.fileno(), 10, check_active
+            [sys.executable, "-c", script, str(marker)],
+            source.fileno(),
+            10,
+            check_active,
+            max_bytes=64,
         )
     with pytest.raises(ProcessLookupError):
         os.kill(int(marker.read_text()), 0)
@@ -322,3 +328,39 @@ def test_scan_time_budget_checkpoints_and_resumes_unfinished_clips(
     editor.coverage.thread.join(5)
     assert editor.coverage.inspect(inv)["status"] == "complete"
     assert seen == list(clips)
+
+
+def test_restarting_scan_reclaims_only_abandoned_scratch(tmp_path: Path) -> None:
+    editor = Editor(tmp_path / "state", 59381)
+    folder = tmp_path / "raw"
+    folder.mkdir()
+    grant = editor.select(folder)["grant"]
+    inv = {"grant": grant, "clips": [], "unsupported": 0}
+    info = editor.coverage.inspect(inv)
+    directory = editor.state / grant / info["report"].split("/")[-2]
+    scratch = directory / "tmp12345678"
+    scratch.mkdir()
+    (scratch / "sheet.jpg").write_bytes(b"unpublished sheet")
+    report_temp = directory / "tmpabcdefgh"
+    report_temp.write_bytes(b"unpublished report")
+    scanner.FolderCoverage(editor).inspect(inv)
+    assert not scratch.exists() and not report_temp.exists()
+    assert (directory / "coverage.json").is_file()
+
+
+@pytest.mark.parametrize(("limit", "records", "reason"), [(3, 10, "byte"), (100, 1, "record")])
+def test_decoder_caps_output_before_a_noisy_child_exits(
+    tmp_path: Path, limit: int, records: int, reason: str
+) -> None:
+    import sys
+
+    script = "import os,time;os.write(1,b'1\\n2\\n');time.sleep(30)"
+    with (tmp_path / "source").open("w+b") as source, pytest.raises(ValueError, match=reason):
+        scanner._decode(
+            [sys.executable, "-c", script],
+            source.fileno(),
+            5,
+            lambda: None,
+            max_bytes=limit,
+            max_records=records,
+        )
