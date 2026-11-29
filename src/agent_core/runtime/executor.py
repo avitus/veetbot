@@ -53,6 +53,7 @@ from agent_core.domain.runs import (
     Run,
     RunCheckpoint,
     RunFailure,
+    RunKind,
     RunOutcome,
     RunStatus,
     Step,
@@ -110,6 +111,11 @@ from agent_core.runtime.scheduled_browser import (
     ScheduledBrowserUnavailableError,
     require_scheduled_browser_tools,
     validate_scheduled_browser,
+)
+from agent_core.runtime.skill_drafts import (
+    ValidateSkillPackage,
+    submit_skill_draft,
+    submitted_draft,
 )
 
 type BudgetFactory = Callable[[WorkerLease | None], BudgetLedger]
@@ -365,6 +371,7 @@ class RunExecutor:
         dispatch_tools: ToolDispatch,
         add_open_question: AddOpenQuestion,
         seed_checkpoint: CheckpointSeeder,
+        validate_skill_package: ValidateSkillPackage,
         on_token: TokenCallback | None = None,
         on_token_complete: TokenCompleteCallback | None = None,
         release_id: str | None = None,
@@ -410,6 +417,7 @@ class RunExecutor:
         self._ids = ids
         self._dispatch_tools = dispatch_tools
         self._add_open_question = add_open_question
+        self._validate_skill_package = validate_skill_package
         self._seed_checkpoint = seed_checkpoint
         self._on_token = on_token
         self._on_token_complete = on_token_complete
@@ -903,9 +911,23 @@ class RunExecutor:
                 await checkpoint(context, "provider_pinned")
             task_outcome: RunOutcome | None = None
             try:
-                await prepare_browser_connection_question(context)
-                if self._task_runner is not None:
-                    task_outcome = await self._task_runner(context)
+                draft = (
+                    submitted_draft(seed.payload)
+                    if seed is not None
+                    and owner_submitted
+                    and not typed
+                    and run.kind is RunKind.INTERACTIVE
+                    and run.model_call_count == 0
+                    else None
+                )
+                if draft is not None:
+                    task_outcome = await submit_skill_draft(
+                        context, draft, self._validate_skill_package, self._resume_pending_tools
+                    )
+                else:
+                    await prepare_browser_connection_question(context)
+                    if self._task_runner is not None:
+                        task_outcome = await self._task_runner(context)
                 if task_outcome is None:
                     task_outcome = await self._resume_pending_tools(context)
             except ApprovalRequiredError as exc:

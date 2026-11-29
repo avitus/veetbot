@@ -20,6 +20,7 @@ from agent_core.domain.messages import (
     UserMessage,
 )
 from agent_core.domain.policies import TrustLevel
+from agent_core.domain.skills import skill_draft_call_id
 from agent_core.domain.tools import ToolOutcomeStatus
 
 CONVERSATION_ADAPTER: TypeAdapter[ConversationItem] = TypeAdapter(ConversationItem)
@@ -198,19 +199,27 @@ def conversation_items(event: EventEnvelope) -> list[ConversationItem]:
         event.event_type == "run.checkpointed"
         and event.actor_type == "runtime"
         and payload.get("trigger")
-        in {"browser_recovery", "browser_auth_resume", "browser_workflow"}
+        in {"browser_recovery", "browser_auth_resume", "browser_workflow", "skill_draft"}
     ):
         raw_call = payload.get("runtime_tool_call")
         if not isinstance(raw_call, dict):
-            raise ValueError(f"browser recovery checkpoint has no queued call: {event.id}")
+            raise ValueError(f"runtime checkpoint has no queued call: {event.id}")
         call = ToolCallItem.model_validate(raw_call)
         permitted = {
+            "skill_draft": {"skill.manage"},
             "browser_auth_resume": {"browser.navigate", "browser.observe"},
             "browser_recovery": {"browser.observe", "conversation.ask_user"},
             "browser_workflow": {"browser.navigate", "browser.observe", "browser.act"},
         }[str(payload.get("trigger"))]
+        if payload["trigger"] == "skill_draft" and (
+            event.run_id is None
+            or call.call_id != skill_draft_call_id(event.run_id)
+            or call.arguments.get("operation") != "create"
+            or set(call.arguments) != {"operation", "name", "skill_markdown"}
+        ):
+            raise ValueError("skill draft checkpoint must queue its own single-file creation")
         if call.name not in permitted:
-            raise ValueError("browser recovery cannot queue an effect")
+            raise ValueError("runtime checkpoint cannot queue this tool")
         return [call.model_copy(update={"source_event_sequence": event.sequence})]
     if event.event_type == "model.response.completed":
         raw_items = payload.get("conversation_items")

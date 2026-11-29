@@ -1612,6 +1612,28 @@ opening a general chat. Managed packages carry external-untrusted content
 trust. Each name must be distinct from builtin, operator and existing
 agent-authored identities in the tenant.
 
+To create a skill from a document, ask in a general chat, “Draft a skill named
+`final-cut-highlight-reel` from the Final Cut editing guide.” Veetbot can read
+the guide while preparing the draft. Review the code block and request any
+changes. Send the contents of the final block as a new message in that chat.
+For example:
+
+```text
+/skill create final-cut-highlight-reel
+---
+name: final-cut-highlight-reel
+version: 1.0.0
+description: Make a highlight reel for Final Cut Pro.
+---
+Show the rough cut and wait for approval of that version before delivery.
+```
+
+The runtime validates the single-file package and presents the usual approval
+card. Approval creates the submitted file and the chat reports the saved
+revision. Open a new general chat to use it. The submission uses the owner's
+message directly, so the draft may be researched in a chat with memory or
+external sources. See [ADR-0362](../adr/0362-submit-reviewed-skill-drafts.md).
+
 With foreground skill authoring enabled, tell Veetbot, for example, “Update
 weekly-review so decisions appear first.” The owner reviews the change in
 chat. A patch preserves the package's references and templates. A newly
