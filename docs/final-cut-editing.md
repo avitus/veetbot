@@ -4,11 +4,15 @@ Open a new Veetbot chat on the Mac running Final Cut and send this request.
 
 > Select my footage folder on this Mac and make a 60-second highlight reel. Open with the best moment, keep the natural sound, skip repeated takes, and show me the rough cut.
 
-Choose the source directory in the Mac picker. Choose **Local only** to
-keep transcripts and audiovisual descriptions on the Mac. **Share notes**
-also sends those descriptions and timecoded speech to the configured chat
-model. Both modes keep source media, contact sheets, proxies and renders on
-the Mac. Review the ordinary Veetbot approval cards as they appear.
+In the **Veetbot footage folder** window, select your source directory and
+click **Use this folder**. You can take as long as you need with the Mac
+worker running. Reply **Done** in chat to inspect your selection. If the
+picker was cancelled or the worker restarted, ask to select the folder again.
+
+Leave **Share transcripts and descriptions with the chat model** unchecked
+to keep the analysis local. Checking it allows the configured chat model
+to receive those notes. Source media, contact sheets, proxies and renders
+stay on the Mac in both cases. Review the Veetbot approval cards as they appear.
 
 Open the preview link in the Mac chat. Ask, “Hold the opening shot two
 seconds longer and cut the last interview answer.” Each revision returns

@@ -446,3 +446,117 @@ def test_final_cut_launch_wait_releases_the_grant_lock(
     monkeypatch.setattr(subprocess, "Popen", lambda *_args, **_kwargs: child)
     assert editor.deliver(grant, version)["movie_verified"]
     child.wait.assert_called_once()
+
+
+def test_chat_folder_picker_outlives_request_and_grants_only_the_finished_choice(
+    tmp_path: Path,
+) -> None:
+    import json
+    import socket
+    import subprocess
+    import sys
+    import tempfile
+    import time
+    from typing import Any
+
+    editor = Editor(tmp_path / "state", 0)
+    footage = tmp_path / " raw clips "
+    footage.mkdir()
+    previous_folder = tmp_path / "previous footage"
+    previous_folder.mkdir()
+    previous = editor.select(previous_folder)["grant"]
+    release = tmp_path / "finish"
+    # Replace just the native dialog. Exercise the real worker, RPC and grant store.
+    script = tmp_path / "picker.py"
+    script.write_text(
+        "import json, pathlib, sys, time\n"
+        "folder, finish = map(pathlib.Path, sys.argv[1:])\n"
+        "with finish.with_suffix('.opens').open('a') as log: log.write('open\\n')\n"
+        "while not finish.exists(): time.sleep(.01)\n"
+        "if finish.read_text() == 'Cancel': print('cancelled'); sys.exit()\n"
+        "share_notes = finish.read_text() == 'Share notes'\n"
+        "print(json.dumps(dict(folder=str(folder), share_notes=share_notes)))\n"
+    )
+    boot = """
+import subprocess, sys
+from pathlib import Path
+from final_cut.worker import Editor, serve
+state, endpoint, script, folder, finish = map(Path, sys.argv[1:])
+popen = subprocess.Popen
+def with_dialog(args, **kwargs):
+    if args[0] == '/usr/bin/osascript':
+        args = [sys.executable, str(script), str(folder), str(finish)]
+    return popen(args, **kwargs)
+subprocess.Popen = with_dialog
+serve(Editor(state, 0), endpoint)
+"""
+    # macOS Unix socket paths are limited to 104 bytes.
+    with tempfile.TemporaryDirectory(dir="/tmp") as sockets:
+        endpoint = Path(sockets) / "edit.sock"
+        server = subprocess.Popen(
+            [sys.executable, "-c", boot, editor.state, endpoint, script, footage, release]
+        )
+
+        def request(operation: str) -> dict[str, Any]:
+            with socket.socket(socket.AF_UNIX) as client:
+                client.settimeout(3)
+                client.connect(str(endpoint))
+                client.sendall(json.dumps({"operation": operation}).encode() + b"\n")
+                with client.makefile("rb") as reply:
+                    result: dict[str, Any] = json.loads(reply.readline())
+                    return result
+
+        def finish_choice(choice: str) -> dict[str, Any]:
+            release.write_text(choice)
+            for _ in range(100):
+                outcome = request("inventory")
+                if outcome.get("status") != "awaiting_folder":
+                    return outcome
+                time.sleep(0.02)
+            pytest.fail("The worker did not return a completed picker result.")
+
+        try:
+            for _ in range(500):
+                if endpoint.exists():
+                    break
+                time.sleep(0.01)
+            pending = request("select")
+            assert pending["status"] == "awaiting_folder"
+            assert request("select") == request("inventory") == pending
+            assert editor.active() == previous
+            cancelled = finish_choice("Cancel")
+            assert "cancelled" in cancelled["error"]
+            assert request("inventory") == cancelled and editor.active() == previous
+            release.unlink()
+            assert request("select") == pending
+            inventory = finish_choice("Local only")
+            assert release.with_suffix(".opens").read_text() == "open\nopen\n"
+            assert inventory["grant"] != previous
+            config = editor.state / inventory["grant"] / "grant.json"
+            assert json.loads(config.read_bytes())["share_notes"] is False
+            with editor.directory(inventory["grant"]) as (_, selected):
+                assert selected == footage
+        finally:
+            release.touch()
+            server.terminate()
+            server.wait(timeout=5)
+
+
+def test_pending_picker_cannot_restore_revoked_or_replaced_grant(tmp_path: Path) -> None:
+    editor = Editor(tmp_path / "state", 0)
+    folder = tmp_path / "footage"
+    folder.mkdir()
+    editor.select(folder)
+    ticket = editor.begin_selection()
+    with pytest.raises(ValueError, match="selection is incomplete"):
+        editor.inventory()
+    editor.revoke()
+    with pytest.raises(ValueError, match="access changed"):
+        editor.select(folder, ticket=ticket)
+    with pytest.raises(ValueError, match="Select a footage folder"):
+        editor.active()
+    ticket = editor.begin_selection()
+    latest = editor.select(folder)["grant"]
+    with pytest.raises(ValueError, match="access changed"):
+        editor.select(folder, share_notes=True, ticket=ticket)
+    assert editor.active() == latest

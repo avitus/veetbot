@@ -47,17 +47,6 @@ def preview_verified(directory: Path) -> bool:
         return False
 
 
-def choose_folder() -> Path:
-    result = media.run(
-        [
-            "/usr/bin/osascript",
-            "-e",
-            'POSIX path of (choose folder with prompt "Select raw clips for Veetbot to read")',
-        ]
-    )
-    return Path(result.decode().strip())
-
-
 def compare_export(
     path: Path, shots: list[Shot], clips: dict[str, Clip], folder: Path, version: str, library: Path
 ) -> None:
@@ -143,9 +132,18 @@ class Editor:
 
     def revoke(self) -> None:
         with self.grant_lock():
+            (self.state / "pending-selection.json").unlink(missing_ok=True)
             (self.state / "active.json").unlink(missing_ok=True)
 
-    def select(self, folder: Path, share_notes: bool = False) -> dict[str, Any]:
+    def begin_selection(self) -> str:
+        ticket = uuid.uuid4().hex
+        with self.grant_lock():
+            write_json(self.state / "pending-selection.json", ticket)
+        return ticket
+
+    def select(
+        self, folder: Path, share_notes: bool = False, *, ticket: str | None = None
+    ) -> dict[str, Any]:
         folder = folder.resolve(strict=True)
         if self.state.resolve().is_relative_to(folder) or folder.is_relative_to(
             self.state.resolve()
@@ -155,19 +153,25 @@ class Editor:
         info = folder.stat()
         if not stat.S_ISDIR(info.st_mode):
             raise ValueError("Select a directory.")
-        project = self.state / grant
-        project.mkdir(mode=0o700)
-        write_json(
-            project / "grant.json",
-            {
-                "folder": str(folder),
-                "dev": info.st_dev,
-                "ino": info.st_ino,
-                "share_notes": share_notes,
-            },
-        )
         with self.grant_lock():
+            pending = self.state / "pending-selection.json"
+            if ticket is not None and (
+                not pending.exists() or json.loads(pending.read_bytes()) != ticket
+            ):
+                raise ValueError("Folder access changed. Ask to select the footage folder again.")
+            project = self.state / grant
+            project.mkdir(mode=0o700)
+            write_json(
+                project / "grant.json",
+                {
+                    "folder": str(folder),
+                    "dev": info.st_dev,
+                    "ino": info.st_ino,
+                    "share_notes": share_notes,
+                },
+            )
             write_json(self.state / "active.json", grant)
+            pending.unlink(missing_ok=True)
         return {"grant": grant, "share_notes": share_notes}
 
     def active(self, grant: str | None = None) -> str:
@@ -196,6 +200,10 @@ class Editor:
             os.close(fd)
 
     def inventory(self) -> dict[str, Any]:
+        if (self.state / "pending-selection.json").exists():
+            raise ValueError(
+                "Folder selection is incomplete. Ask to select the footage folder again."
+            )
         grant = self.active()
         clips: dict[str, Clip] = {}
         deadline = time.monotonic() + 240

@@ -19,8 +19,8 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 
-from final_cut.editor import Editor, choose_folder
-from final_cut.media import run
+from final_cut.editor import Editor
+from final_cut.picker import FolderPicker
 from final_cut.protocol import (
     REQUEST,
     Cut,
@@ -33,21 +33,13 @@ from final_cut.protocol import (
 )
 
 
-def dispatch(editor: Editor, request: Request) -> dict[str, Any]:
+def dispatch(editor: Editor, request: Request, picker: FolderPicker) -> dict[str, Any]:
     if isinstance(request, Select):
-        folder = choose_folder()
-        answer = run(
-            [
-                "/usr/bin/osascript",
-                "-e",
-                "button returned of (display dialog "
-                '"Allow timecoded transcripts and audiovisual descriptions of this folder '
-                'to be sent to Veetbot chat and its model? Media stays on this Mac." '
-                'buttons {"Local only", "Share notes"} default button "Local only")',
-            ]
-        )
-        return editor.select(folder, answer.strip() == b"Share notes")
+        return picker.start()
     if isinstance(request, Inventory):
+        selection = picker.result()
+        if selection and selection.get("status") == "awaiting_folder":
+            return selection
         return editor.inventory()
     if isinstance(request, Excerpt):
         return editor.excerpt(request.grant, request.shot, request.analyze)
@@ -164,6 +156,8 @@ def playback_handler(editor: Editor) -> type[BaseHTTPRequestHandler]:
 
 
 def serve(editor: Editor, endpoint: Path) -> None:
+    picker = FolderPicker(editor)
+
     class RPC(socketserver.StreamRequestHandler):
         def handle(self) -> None:
             self.connection.settimeout(300)
@@ -174,7 +168,7 @@ def serve(editor: Editor, endpoint: Path) -> None:
                 if len(line) > 65536:
                     raise ValueError("Request is too large.")
                 request = REQUEST.validate_json(line)
-                result = dispatch(editor, request)
+                result = dispatch(editor, request, picker)
                 grant = getattr(request, "grant", None) or result.get("grant")
                 if grant:
                     with editor.grant_lock(grant):
@@ -203,6 +197,7 @@ def serve(editor: Editor, endpoint: Path) -> None:
         try:
             rpc.serve_forever()
         finally:
+            picker.close()
             http.shutdown()
             endpoint.unlink(missing_ok=True)
 
@@ -221,7 +216,12 @@ def main() -> None:
     if args.action == "revoke":
         editor.revoke()
     elif args.action == "select":
-        dispatch(editor, Select(operation="select"))
+        picker = FolderPicker(editor)
+        try:
+            picker.start()
+            picker.result(wait=True)
+        finally:
+            picker.close()
     else:
         if sys.platform != "darwin":
             parser.error("Run the editor on the Mac with Final Cut installed.")

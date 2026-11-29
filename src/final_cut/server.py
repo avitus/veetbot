@@ -94,7 +94,8 @@ def create_server(endpoint: Path) -> MCPServer:
 
     @server.tool()
     def select_folder() -> CallToolResult:
-        """Show a read-only folder picker and separate notes-sharing choice on the editing Mac."""
+        """Open the local read-only folder picker. If awaiting_folder, wait for the owner's
+        Done message, then call inventory."""
         return call(Select(operation="select"))
 
     @server.tool()
