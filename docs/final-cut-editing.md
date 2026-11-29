@@ -12,7 +12,11 @@ picker was cancelled or the worker restarted, ask to select the folder again.
 Leave **Share transcripts and descriptions with the chat model** unchecked
 to keep the analysis local. Checking it allows the configured chat model
 to receive those notes. Source media, contact sheets, proxies and renders
-stay on the Mac in both cases. Review the Veetbot approval cards as they appear.
+stay on the Mac in both cases. **Use this folder** authorizes listing its clips,
+inspecting excerpts and ranking reviewed ranges locally. In the default policy,
+chat can repeat those operations without another approval. Choosing another
+folder, rendering a cut or revision, and delivering or verifying a Final Cut
+project have their own approval cards.
 
 Open the preview link in the Mac chat. Ask, “Hold the opening shot two
 seconds longer and cut the last interview answer.” Each revision returns

@@ -1468,7 +1468,7 @@ The right-hand column is the whole design. **A server does not classify its
 own risk.** MCP has no field for `side_effect` or `risk` and if it had one it
 would be a claim by the party the classification exists to constrain. So the
 operator classifies at the server level when configuring it, every tool from
-that server inherits the classification, and the default when the operator
+that server inherits the classification (except for the paired Final Cut inspection methods below), and the default when the operator
 declares nothing is the most restrictive combination the type system permits:
 `EXTERNAL_WRITE`, `HIGH`, `NON_IDEMPOTENT`. A server whose tools are all
 harmless reads is one configuration line away from being cheap; a server
@@ -3018,6 +3018,10 @@ needs the code mode setting and a schedule role that holds `sandbox.execute`.
 The owner-authorized editing worker provides a foreground MCP editing skill
 under a separate read grant on the selected Mac. The API and interactive
 worker compose the operator row when configured with its private socket.
-The Mac returns local playback links and stores versioned plans. Refer to
+The Mac returns local playback links and stores versioned plans.
+For the exact operator-composed socket row, discovery classifies the original
+method names `inventory`, `excerpt` and `recommend` as low-risk reads of an
+approved MCP resource. The Mac enforces the selected folder and its separate
+notes-sharing choice. Other methods inherit the server's external-write class. Refer to
 [the decision](../adr/0359-mac-final-cut-editing.md) and
 [Mac setup and use](../final-cut-editing.md).

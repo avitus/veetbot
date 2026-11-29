@@ -5006,7 +5006,7 @@ async def _compose(
             email_draft_interceptor=lambda *args: email_draft_files.invoke(*args),
             access_tokens=owner_mcp_servers,
             owner_servers_enabled=settings.mcp_servers_enabled,
-            final_cut_enabled=bool(settings.final_cut_socket),
+            final_cut_socket=settings.final_cut_socket,
         )
         skill_catalogs = SkillCatalogService(
             uow_factory,
