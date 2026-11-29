@@ -14,6 +14,7 @@ import subprocess
 import tempfile
 import time
 from collections.abc import Iterator
+from contextvars import ContextVar
 from fractions import Fraction
 from pathlib import Path
 from typing import Any, BinaryIO
@@ -40,10 +41,49 @@ def inventory_time_left(deadline: float) -> float:
     return remaining
 
 
+# Leave time for cleanup and a definite reply inside the 300-second socket wait.
+_PREVIEW_DEADLINE: ContextVar[float | None] = ContextVar("preview_deadline", default=None)
+PREVIEW_TIMEOUT = "Preview timed out. Retry to reuse completed editing copies or shorten the cut."
+
+
+@contextlib.contextmanager
+def preview_budget() -> Iterator[None]:
+    token = _PREVIEW_DEADLINE.set(time.monotonic() + 270)
+    try:
+        yield
+    finally:
+        _PREVIEW_DEADLINE.reset(token)
+
+
+def preview_time_left() -> float | None:
+    deadline = _PREVIEW_DEADLINE.get()
+    if deadline is None:
+        return None
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise ValueError(PREVIEW_TIMEOUT)
+    return remaining
+
+
+def acquire_lock(file: BinaryIO, mode: int) -> None:
+    if _PREVIEW_DEADLINE.get() is None:
+        fcntl.flock(file, mode)
+        return
+    while (remaining := preview_time_left()) is not None:
+        try:
+            fcntl.flock(file, mode | fcntl.LOCK_NB)
+            return
+        except BlockingIOError:
+            time.sleep(min(0.05, remaining))
+
+
 def run(
     argv: list[str], fds: tuple[int, ...] = (), timeout: int = 180, *, deadline: float | None = None
 ) -> bytes:
     budget = timeout if deadline is None else min(timeout, inventory_time_left(deadline))
+    remaining = preview_time_left()
+    if remaining is not None:
+        budget = min(remaining, budget)
     try:
         return subprocess.run(
             argv,
@@ -55,6 +95,8 @@ def run(
             stdin=subprocess.DEVNULL,
         ).stdout
     except subprocess.TimeoutExpired as exc:
+        if remaining is not None and remaining <= timeout:
+            raise ValueError(PREVIEW_TIMEOUT) from exc
         if deadline is not None:
             raise TimeoutError(INVENTORY_TIMEOUT) from exc
         raise ValueError(f"{Path(argv[0]).name} timed out on the Mac.") from exc
@@ -211,7 +253,7 @@ def prepare_copy(fd: int, clip: Clip, path: Path) -> None:
     """Publish a verified master atomically. Concurrent requests reuse the winner."""
     path.parent.parent.mkdir(mode=0o700, exist_ok=True)
     with (path.parent.parent / (clip.id + ".lock")).open("a+b") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
+        acquire_lock(lock, fcntl.LOCK_EX)
         if path.parent.exists():
             copy_fingerprint(clip, path)
             return

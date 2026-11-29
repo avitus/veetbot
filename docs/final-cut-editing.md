@@ -96,7 +96,9 @@ timing or another nominal rate, the Mac samples the source by presentation time
 and creates a private, constant-rate MOV on first use. That working file keeps
 the source dimensions and natural sound, and starts at zero. The preview and
 Final Cut both use it. Keep the working files and originals available for
-existing projects.
+existing projects. A rescan retains earlier cut ranges while their originals
+are present and unchanged. If preparing several working files exceeds the
+preview time limit, retry the cut to reuse completed copies.
 
 A timeline takes its dimensions from the opening shot. Other shots fit inside
 that frame with their aspect ratio preserved. A cut uses at most 64 shots and

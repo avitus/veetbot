@@ -49,7 +49,19 @@ class FolderPicker:
         self.ticket: str | None = None
         self.error: str | None = None
 
+    def _discard_superseded(self) -> None:
+        if self.ticket is None:
+            return
+        with self.editor.grant_lock():
+            pending = self.editor.state / "pending-selection.json"
+            if pending.exists() and json.loads(pending.read_bytes()) == self.ticket:
+                return
+        self.close()
+        self.ticket = None
+        self.error = None
+
     def start(self) -> dict[str, Any]:
+        self._discard_superseded()
         if self.process is not None and self.process.poll() is None:
             return _PENDING
         if self.process is not None:
@@ -75,6 +87,7 @@ class FolderPicker:
         return _PENDING
 
     def result(self, *, wait: bool = False) -> dict[str, Any] | None:
+        self._discard_superseded()
         if self.error:
             raise ValueError(self.error)
         process = self.process
@@ -102,6 +115,9 @@ class FolderPicker:
         try:
             grant = self.editor.select(Path(folder), notes, ticket=self.ticket)
         except ValueError as exc:
+            self._discard_superseded()
+            if self.ticket is None:
+                return None
             self.error = str(exc)
             raise
         self.error = None

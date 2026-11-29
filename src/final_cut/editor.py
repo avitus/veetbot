@@ -38,14 +38,25 @@ def write_json(path: Path, value: Any) -> None:
     os.replace(output.name, path)
 
 
+def movie_digest(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as stream:
+        while chunk := stream.read(1024 * 1024):
+            media.preview_time_left()
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
 def preview_verified(directory: Path) -> bool:
     try:
         expected = json.loads((directory / "verified.json").read_bytes())
         if not isinstance(expected, str):
             return False
-        with (directory / "preview.mp4").open("rb") as stream:
-            return hashlib.file_digest(stream, "sha256").hexdigest() == expected
     except (FileNotFoundError, ValueError):
+        return False
+    try:
+        return movie_digest(directory / "preview.mp4") == expected
+    except FileNotFoundError:
         return False
 
 
@@ -129,7 +140,7 @@ class Editor:
     def grant_lock(self, grant: str | None = None) -> Iterator[None]:
         """Serialize grant rotation against short publication and handoff steps."""
         with (self.state / "grant.lock").open("a+b") as lock:
-            fcntl.flock(lock, fcntl.LOCK_EX if grant is None else fcntl.LOCK_SH)
+            media.acquire_lock(lock, fcntl.LOCK_EX if grant is None else fcntl.LOCK_SH)
             if grant is not None:
                 self.active(grant)
             yield
@@ -271,7 +282,7 @@ class Editor:
         # Preserve pinned timelines if the dominant rate changes when files are added.
         path = project / "clips.json"
         old = self.clips(grant) if path.exists() else {}
-        sources = {(c.name, c.fingerprint) for c in current.values()}
+        sources = {(c.name, c.fingerprint) for c in clips.values()}
         history = {k: v for k, v in old.items() if (v.name, v.fingerprint) in sources}
         history.update(current)
         with self.grant_lock(grant):
@@ -402,6 +413,7 @@ class Editor:
         self.active(grant)
         return {"shots": selected, "additional_frames_needed": remaining}
 
+    @media.preview_budget()
     def cut(self, grant: str, shots: list[Shot], parent: str | None = None) -> dict[str, Any]:
         clips = self.clips(grant)
         fps = validate(shots, clips)
@@ -441,12 +453,9 @@ class Editor:
                         ]
                     )
                     media.render(fd, shots, clips, work / "preview.mp4")
-                    with (work / "preview.mp4").open("rb") as stream:
-                        write_json(
-                            work / "verified.json",
-                            hashlib.file_digest(stream, "sha256").hexdigest(),
-                        )
+                    write_json(work / "verified.json", movie_digest(work / "preview.mp4"))
                     with self.grant_lock(grant):
+                        media.preview_time_left()
                         work.rename(dest)
         return {
             "version": version,
