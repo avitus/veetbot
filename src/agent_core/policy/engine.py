@@ -224,6 +224,7 @@ def evaluate_deterministic(
             )
         )
         or action.name == UNSUBSCRIBE_TOOL_NAME
+        or action.submitted_skill_draft
     ) and _RANK[decision] < PolicyDecisionRank.REQUIRE_APPROVAL:
         # ADRs 0071, 0097 and 0112 forbid policy profiles from turning mailbox mutations,
         # sends, telephone calls, or unsubscribe requests into standing allows. A

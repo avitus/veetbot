@@ -5908,6 +5908,7 @@ async def _compose(
             dispatch_tools=pipeline.dispatch,
             add_open_question=working_state.add_question,
             seed_checkpoint=checkpoint_seeder,
+            validate_skill_package=SkillPackageValidator(ConservativeTokenEstimator()).validate,
             on_token=token_slot.set,
             on_token_complete=token_slot.discard,
             on_run_complete=complete_run_resources,
@@ -7667,9 +7668,12 @@ async def build(
         instructions=DEFAULT_AGENT_INSTRUCTIONS
         + (CODE_MODE_AGENT_INSTRUCTIONS if SANDBOX_RUN_CODE_TOOL_NAME in agent_tools else "")
         + (
-            " When the owner asks you to save a skill or revise a procedure based on feedback, "
-            "use skill.manage with the requested changes. For a revision, use the current "
-            "revision number and preserve unrelated instructions and files."
+            " When asked to create a skill, draft it for the owner to review in chat. Show a "
+            "single copyable code block with /skill create NAME on the first line, then the "
+            "complete SKILL.md, including YAML front matter with name, version and description. "
+            "Tell the owner to send the block contents as their next message to open the approval "
+            "card. The draft alone does not save anything. For a revision, use skill.manage with "
+            "the current revision number and preserve unrelated instructions and files."
             if SkillManageTool.spec.name in agent_tools
             else ""
         ),

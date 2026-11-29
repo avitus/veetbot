@@ -489,7 +489,7 @@ async def checkpoint(
                         else context.checkpoint.recall_work.model_dump(mode="json"),
                         **(
                             {"runtime_tool_call": context.checkpoint.pending_tool_calls[0]}
-                            if trigger in {"browser_recovery", "browser_workflow"}
+                            if trigger in {"browser_recovery", "browser_workflow", "skill_draft"}
                             else {}
                         ),
                     },

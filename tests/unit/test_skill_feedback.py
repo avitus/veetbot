@@ -245,3 +245,64 @@ async def test_background_approval_identifies_private_authoring_destination(tmp_
             run=run().model_copy(update={"kind": RunKind.SKILL_REVIEW}),
         )
         assert "agent-authored skill" in card.summary
+
+
+@pytest.mark.parametrize(
+    ("enabled", "body", "reason"),
+    [
+        (False, "An example.", "unavailable"),
+        (True, "An example.", "manifest.front_matter"),
+        (True, "Cafe\u0301", "NFC"),
+    ],
+)
+async def test_draft_rejected_before_requesting_approval(
+    tmp_path: Path, enabled: bool, body: str, reason: str
+) -> None:
+    settings = replace(
+        memory_settings(), skill_authoring_enabled=enabled, managed_skills_root=tmp_path
+    )
+    async with build(settings=settings, storage="memory") as app:
+        run = await app.runs.submit(f"/skill create sample\n{body}")
+        finished = await app.runs.wait_terminal(run)
+        assert reason in (finished.final_message or "")
+        assert finished.model_call_count == 0
+        assert not await app.approvals.list_pending(run_id=run)
+        assert not (tmp_path / "sample").exists()
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        {"content": "Here is a draft.\n/skill create sample\nBody"},
+        {"content": "/skill create sample\nBody", "trust": "external_untrusted"},
+        {"content": "/skill create sample\nBody", "origin": {"kind": "telegram"}},
+        {"content": [{"kind": "text", "text": "/skill create sample"}, {"kind": "file"}]},
+    ],
+)
+def test_only_direct_owner_text_is_a_skill_submission(payload: dict[str, object]) -> None:
+    from agent_core.runtime.skill_drafts import submitted_draft
+
+    assert submitted_draft(payload) is None
+
+
+async def test_submission_waits_for_owner_even_with_permissive_write_policy(tmp_path: Path) -> None:
+    config = tmp_path / "config"
+    overlay = config / "policy" / "default.yaml"
+    overlay.parent.mkdir(parents=True)
+    overlay.write_text(
+        "rules:\n  external_write:\n    decision: allow\n"
+        "trust_overlay:\n  external_untrusted_requires_approval: false\n"
+    )
+    settings = replace(
+        memory_settings(),
+        skill_authoring_enabled=True,
+        managed_skills_root=tmp_path / "skills",
+        config_dir=config,
+    )
+    async with build(settings=settings, storage="memory") as app:
+        run = await app.runs.submit(
+            "/skill create sample\n---\nname: sample\nversion: 1.0.0\n"
+            "description: Review a sample.\n---\nReview it."
+        )
+        assert (await app.runs.get(run)).status is RunStatus.WAITING_FOR_APPROVAL
+        assert not (tmp_path / "skills" / "sample").exists()

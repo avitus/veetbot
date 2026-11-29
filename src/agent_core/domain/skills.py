@@ -18,6 +18,10 @@ SKILL_REF_PATTERN = re.compile(
 )
 
 
+def skill_draft_call_id(run_id: UUID) -> str:
+    return f"skill-draft:{run_id}"
+
+
 class SkillSource(StrEnum):
     MANAGED = "managed"
     BUILTIN = "builtin"

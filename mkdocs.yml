@@ -501,4 +501,5 @@ nav:
       - "ADR-0359 — Edit selected footage on the Final Cut Mac": adr/0359-mac-final-cut-editing.md
       - "ADR-0360 — Install a shared skill folder for general chats": adr/0360-operator-skill-installation.md
       - "ADR-0361 — Manage skill packages from owner feedback": adr/0361-manage-skills-from-owner-feedback.md
+      - "ADR-0362 — Submit a reviewed skill draft in chat": adr/0362-submit-reviewed-skill-drafts.md
   - Changelog: changelog.md
