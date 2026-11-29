@@ -83,7 +83,8 @@ def create_server(endpoint: Path) -> MCPServer:
         """Edit and revise a highlight reel on the owner's Final Cut Mac."""
         return (
             "Inspect the current selection or ask the owner to choose one. Excerpt candidate "
-            "ranges with analyze=true. Compare action, delivery, pauses and repeated speech. "
+            "ranges with analyze=true. Call the inspection tools directly for each range. "
+            "Compare action, delivery, pauses and repeated speech. "
             "For local-only footage use recommend with the excerpt evidence IDs. Never "
             "claim to have inspected unseen media. Use source-relative integer frames and "
             "exclusive ends. Preserve natural audio. Return the local playable preview link. "
@@ -94,7 +95,8 @@ def create_server(endpoint: Path) -> MCPServer:
 
     @server.tool()
     def select_folder() -> CallToolResult:
-        """Show a read-only folder picker and separate notes-sharing choice on the editing Mac."""
+        """Open the local read-only folder picker. If awaiting_folder, wait for the owner's
+        Done message, then call inventory."""
         return call(Select(operation="select"))
 
     @server.tool()

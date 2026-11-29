@@ -4,11 +4,20 @@ Open a new Veetbot chat on the Mac running Final Cut and send this request.
 
 > Select my footage folder on this Mac and make a 60-second highlight reel. Open with the best moment, keep the natural sound, skip repeated takes, and show me the rough cut.
 
-Choose the source directory in the Mac picker. Choose **Local only** to
-keep transcripts and audiovisual descriptions on the Mac. **Share notes**
-also sends those descriptions and timecoded speech to the configured chat
-model. Both modes keep source media, contact sheets, proxies and renders on
-the Mac. Review the ordinary Veetbot approval cards as they appear.
+In the **Veetbot footage folder** window, select your source directory and
+click **Use this folder**. You can take as long as you need with the Mac
+worker running. Reply **Done** in chat to inspect your selection. If the
+picker was cancelled or the worker restarted during selection, ask to select
+the folder again. Grant-scoped access pauses until the new selection completes.
+
+Leave **Share transcripts and descriptions with the chat model** unchecked
+to keep the analysis local. Checking it allows the configured chat model
+to receive those notes. Source media, contact sheets, proxies and renders
+stay on the Mac in both cases. **Use this folder** authorizes listing its clips,
+inspecting excerpts and ranking reviewed ranges locally. In the default policy,
+chat can repeat those operations without another approval. Choosing another
+folder, rendering a cut or revision, and delivering or verifying a Final Cut
+project have their own approval cards.
 
 Open the preview link in the Mac chat. Ask, “Hold the opening shot two
 seconds longer and cut the last interview answer.” Each revision returns
@@ -16,9 +25,8 @@ a new preview. If a preview is damaged, ask to render the same edit again.
 Review and approve the replacement version before delivery. Once satisfied, say, “Deliver this version and open its
 project in Final Cut.” Veetbot returns the local movie and editable XML links.
 The movie uses the approved preview's exact bytes.
-There is no Final Cut Share click. The version's new library links to
-the originals by file path. Keep the originals in place and unchanged through
-import and reconciliation. Final Cut resolves links when it opens the project.
+There is no Final Cut Share click. The version's new library links to the originals or their local
+constant-rate working files. Keep both in place through import and reconciliation. Final Cut resolves links when it opens the project.
 
 To confirm the import, select the project in Final Cut, choose **File >
 Export XML**, and save it. Tell Veetbot “Verify this version against my
@@ -80,9 +88,39 @@ the remote end, confirm it has no listener before removing it and reconnecting.
 
 ## Supported footage and timing
 
-Use progressive, constant-rate, square-pixel SDR MOV, MP4 or M4V originals
-with one video track, up to one aligned audio track and at most one million frames per clip. A cut uses one
-source frame rate and raster size, at most 64 shots and up to ten minutes.
+Select up to 256 progressive, square-pixel SDR MOV, MP4 or M4V originals
+with one video track, up to one aligned audio track and up to one million
+frames per clip. The Mac checks presentation timestamps and the final frame's
+display duration. The most common nominal rate in the folder sets the editing
+grid. A clip already on that grid links directly to the original. For irregular
+timing or another nominal rate, the Mac samples the source by presentation time
+and creates a private, constant-rate MOV. If the working master does not yet
+exist, inspection encodes only the requested frames and matching audio on the
+editing grid. The scratch movie uses an FFmpeg file-size limit of 256 MiB or
+one quarter of available space, whichever is smaller. The worker discards
+it after extracting the range. Each folder grant can retain up to 2,048
+excerpt ranges and 8 GiB of review files. At capacity, existing ranges
+remain playable and available for recommendations. A new range that would
+exceed the limit is discarded. Rendering a timeline retains the working MOV. That working file keeps
+the source dimensions and natural sound, and starts at zero. The preview and
+Final Cut both use it. Keep the working files and originals available for
+existing projects. A rescan retains earlier cut ranges while their originals
+are present and unchanged. If preparing several working files exceeds the
+preview time limit, retry the cut to reuse completed copies. Both excerpt and
+preview requests have a shared 270-second processing limit per call.
+
+The reader writes its expanded clip index separately from an existing legacy
+index. Before a Mac worker downgrade, stop the worker and run the current
+release's `python -m final_cut.worker revoke` with its usual state directory.
+Complete revocation before starting the older binary, then select the folder
+again. This prevents an older worker from reopening a suspended grant.
+Retain the Mac state and use this reader or later for
+plans that reference conformed media. An older worker can use its legacy
+index for cuts it created.
+
+A timeline takes its dimensions from the opening shot. Other shots fit inside
+that frame with their aspect ratio preserved. A cut uses at most 64 shots and
+runs up to ten minutes.
 A source range uses a zero-based first frame and an exclusive end frame.
 Media without an audio track contributes silence. Source timecode is
 added when writing FCPXML. The worker validates version 1.10 against the

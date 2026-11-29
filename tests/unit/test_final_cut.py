@@ -446,3 +446,314 @@ def test_final_cut_launch_wait_releases_the_grant_lock(
     monkeypatch.setattr(subprocess, "Popen", lambda *_args, **_kwargs: child)
     assert editor.deliver(grant, version)["movie_verified"]
     child.wait.assert_called_once()
+
+
+def test_chat_folder_picker_outlives_request_and_grants_only_the_finished_choice(
+    tmp_path: Path,
+) -> None:
+    import json
+    import socket
+    import subprocess
+    import sys
+    import tempfile
+    import time
+    from typing import Any
+
+    editor = Editor(tmp_path / "state", 0)
+    footage = tmp_path / " raw clips "
+    footage.mkdir()
+    previous_folder = tmp_path / "previous footage"
+    previous_folder.mkdir()
+    previous = editor.select(previous_folder)["grant"]
+    release = tmp_path / "finish"
+    # Replace just the native dialog. Exercise the real worker, RPC and grant store.
+    script = tmp_path / "picker.py"
+    script.write_text(
+        "import json, pathlib, sys, time\n"
+        "folder, finish = map(pathlib.Path, sys.argv[1:])\n"
+        "with finish.with_suffix('.opens').open('a') as log: log.write('open\\n')\n"
+        "while not finish.exists(): time.sleep(.01)\n"
+        "if finish.read_text() == 'Cancel': print('cancelled'); sys.exit()\n"
+        "share_notes = finish.read_text() == 'Share notes'\n"
+        "print(json.dumps(dict(folder=str(folder), share_notes=share_notes)))\n"
+    )
+    boot = """
+import subprocess, sys
+from pathlib import Path
+from final_cut.worker import Editor, serve
+state, endpoint, script, folder, finish = map(Path, sys.argv[1:])
+popen = subprocess.Popen
+def with_dialog(args, **kwargs):
+    if args[0] == '/usr/bin/osascript':
+        args = [sys.executable, str(script), str(folder), str(finish)]
+    return popen(args, **kwargs)
+subprocess.Popen = with_dialog
+serve(Editor(state, 0), endpoint)
+"""
+    # macOS Unix socket paths are limited to 104 bytes.
+    with tempfile.TemporaryDirectory(dir="/tmp") as sockets:
+        endpoint = Path(sockets) / "edit.sock"
+        server = subprocess.Popen(
+            [sys.executable, "-c", boot, editor.state, endpoint, script, footage, release]
+        )
+
+        def request(operation: str) -> dict[str, Any]:
+            with socket.socket(socket.AF_UNIX) as client:
+                client.settimeout(3)
+                client.connect(str(endpoint))
+                client.sendall(json.dumps({"operation": operation}).encode() + b"\n")
+                with client.makefile("rb") as reply:
+                    result: dict[str, Any] = json.loads(reply.readline())
+                    return result
+
+        def finish_choice(choice: str) -> dict[str, Any]:
+            release.write_text(choice)
+            for _ in range(100):
+                outcome = request("inventory")
+                if outcome.get("status") != "awaiting_folder":
+                    return outcome
+                time.sleep(0.02)
+            pytest.fail("The worker did not return a completed picker result.")
+
+        try:
+            for _ in range(500):
+                if endpoint.exists():
+                    break
+                time.sleep(0.01)
+            pending = request("select")
+            assert pending["status"] == "awaiting_folder"
+            assert request("select") == request("inventory") == pending
+            assert editor.active() == previous
+            cancelled = finish_choice("Cancel")
+            assert "cancelled" in cancelled["error"]
+            assert request("inventory") == cancelled and editor.active() == previous
+            release.unlink()
+            assert request("select") == pending
+            inventory = finish_choice("Local only")
+            assert release.with_suffix(".opens").read_text() == "open\nopen\n"
+            assert inventory["grant"] != previous
+            config = editor.state / inventory["grant"] / "grant.json"
+            assert json.loads(config.read_bytes())["share_notes"] is False
+            with editor.directory(inventory["grant"]) as (_, selected):
+                assert selected == footage
+        finally:
+            release.touch()
+            server.terminate()
+            server.wait(timeout=5)
+
+
+def test_pending_picker_cannot_restore_revoked_or_replaced_grant(tmp_path: Path) -> None:
+    editor = Editor(tmp_path / "state", 0)
+    folder = tmp_path / "footage"
+    folder.mkdir()
+    editor.select(folder)
+    ticket = editor.begin_selection()
+    with pytest.raises(ValueError, match="selection is incomplete"):
+        editor.inventory()
+    editor.revoke()
+    with pytest.raises(ValueError, match="access changed"):
+        editor.select(folder, ticket=ticket)
+    with pytest.raises(ValueError, match="Select a footage folder"):
+        editor.active()
+    ticket = editor.begin_selection()
+    latest = editor.select(folder)["grant"]
+    with pytest.raises(ValueError, match="access changed"):
+        editor.select(folder, share_notes=True, ticket=ticket)
+    assert editor.active() == latest
+
+
+@pytest.mark.parametrize(
+    ("pts", "duration", "needs_copy"),
+    [
+        ([0, 20, 40], 50, False),
+        ([0, 10, 40], 60, True),
+        ([0, 20, 40], 100, True),
+    ],
+)
+def test_reader_uses_display_times_and_last_frame_end(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, pts: list[int], duration: int, needs_copy: bool
+) -> None:
+    import os
+
+    from final_cut import media
+
+    (tmp_path / "clip.mov").touch()
+    stream = {
+        "codec_type": "video",
+        "avg_frame_rate": "29/1",
+        "r_frame_rate": "30/1",
+        "time_base": "1/600",
+        "nb_frames": "3",
+        "width": 1280,
+        "height": 720,
+        "duration_ts": duration,
+    }
+    monkeypatch.setattr(media, "probe", lambda *a, **kw: {"streams": [stream]})
+    monkeypatch.setattr(media, "run", lambda *a, **kw: b"\n".join(str(p).encode() for p in pts))
+    directory = os.open(tmp_path, os.O_RDONLY)
+    try:
+        clip = media.inspect_clip("a" * 32, directory, "clip.mov")
+        assert clip.fps == "30" and clip.off_grid == needs_copy
+    finally:
+        os.close(directory)
+
+
+def test_large_mixed_catalog_remains_addressable_in_chat(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import json
+    import os
+
+    from final_cut import media
+
+    editor = Editor(tmp_path / "private", 1234)
+    folder = tmp_path / "footage"
+    folder.mkdir()
+    editor.select(folder)
+    for i in range(210):
+        (folder / f"{i}.mov").touch()
+
+    calls = 0
+
+    def inspect(grant: str, fd: int, name: str, *, deadline: float) -> Clip:
+        nonlocal calls
+        calls += 1
+        i = int(Path(name).stem)
+        identity = media.fingerprint(os.stat(name, dir_fd=fd))
+        return Clip(
+            id=media.clip_id(grant, name, identity),
+            name=name,
+            fps="24" if i == 1 else "30",
+            origin=0,
+            frames=120,
+            width=1280,
+            height=720,
+            fingerprint=identity,
+            channels=2,
+        )
+
+    monkeypatch.setattr(media, "inspect_clip", inspect)
+    result = editor.inventory()
+    assert result["total"] == 210 and result["unsupported"] == 0
+    assert len(result["clips"]) == 210 and len(json.dumps(result)) < 15500
+    clips = editor.clips(result["grant"])
+    assert len(clips) == 210 and all(c.fps == "30" for c in clips.values())
+    assert editor.inventory() == result
+    assert calls == 210
+    (folder / "1.mov").write_bytes(b"changed")
+    assert editor.inventory()["total"] == 210 and calls == 211
+
+
+def test_local_timing_copy_preserves_held_frames_and_pcm(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import shutil
+    import subprocess
+
+    from final_cut import media
+
+    if not shutil.which("ffmpeg") or not shutil.which("ffprobe"):
+        pytest.skip("The native media fixture requires FFmpeg and FFprobe.")
+    raw = tmp_path / "raw"
+    raw.mkdir()
+    original = raw / "variable.mov"
+    # Luma identifies a frame. Frames 4 through 7 last two nominal periods each.
+    pixels = b"".join(bytes([20 + i * 12]) * (64 * 48) for i in range(16))
+    subprocess.run(
+        [
+            "ffmpeg",
+            "-v",
+            "error",
+            "-f",
+            "rawvideo",
+            "-pix_fmt",
+            "gray",
+            "-s",
+            "64x48",
+            "-r",
+            "30",
+            "-i",
+            "pipe:0",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=1000:sample_rate=48000:duration=0.666667",
+            "-vf",
+            "settb=1/30,setpts='if(lt(N,4),N,if(lt(N,8),2*N-4,N+4))'",
+            "-bsf:v",
+            "setts=duration=1",
+            "-fps_mode",
+            "vfr",
+            "-enc_time_base",
+            "1/30",
+            "-pix_fmt",
+            "yuv420p",
+            "-c:v",
+            "libx264",
+            "-qp",
+            "0",
+            "-bf",
+            "0",
+            "-c:a",
+            "pcm_s16le",
+            str(original),
+        ],
+        input=pixels,
+        check=True,
+    )
+    editor = Editor(tmp_path / "private", 1234)
+    grant = editor.select(raw)["grant"]
+    assert editor.inventory()["off_grid"] == 1
+    (clip,) = editor.clips(grant).values()
+    assert clip.working_file is not None and clip.frames == 20
+    # Inspect a late range before any persistent working master has been prepared.
+    render = media.render
+    excerpt_video: list[bytes] = []
+    excerpt_audio: list[bytes] = []
+
+    def record_range(
+        directory: int,
+        shots: list[Shot],
+        clips: dict[str, Clip],
+        movie: Path,
+        *,
+        proxy: bool = False,
+    ) -> None:
+        selected = clips[clip.id]
+        assert selected.frames == 8
+        assert selected.working_file
+        with media.edit_source(directory, selected):
+            excerpt_video.append(decode(Path(selected.working_file), *video))
+            excerpt_audio.append(decode(Path(selected.working_file), *audio))
+        render(directory, shots, clips, movie, proxy=proxy)
+
+    def decode(path: Path, *options: str) -> bytes:
+        return subprocess.check_output(
+            ["ffmpeg", "-nostdin", "-v", "error", "-i", str(path), *options, "-"]
+        )
+
+    video = ["-vf", "format=gray,crop=1:1:iw/2:ih/2", "-f", "rawvideo", "-fps_mode", "passthrough"]
+    audio = ["-map", "0:a:0", "-c:a", "pcm_s16le", "-f", "s16le"]
+    with monkeypatch.context() as patch:
+        patch.setattr(media, "render", record_range)
+        editor.excerpt(grant, Shot(clip=clip.id, first=6, end=14), False)
+    assert not Path(clip.working_file).exists()
+    with editor.directory(grant) as (directory, _), media.edit_source(directory, clip):
+        pass
+    working = Path(clip.working_file)
+
+    source_frames = decode(original, *video)
+    frame_ids = [0, 1, 2, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 9, 10, 11, 12, 13, 14, 15]
+    actual = decode(working, *video)
+    assert all(abs(source_frames[i] - v) <= 3 for i, v in zip(frame_ids, actual, strict=True))
+    assert all(abs(a - b) <= 3 for a, b in zip(excerpt_video[0], actual[6:14], strict=True))
+    assert excerpt_audio == [decode(working, *audio)[6 * 1600 * 2 : 14 * 1600 * 2]]
+    assert decode(original, *audio) == decode(working, *audio)
+    assert fingerprint(original.stat()) == clip.fingerprint
+    assert working.as_uri().encode() in timeline(
+        "d" * 32,
+        [Shot(clip=clip.id, first=4, end=14)],
+        {clip.id: clip},
+        raw,
+        tmp_path / "cut.fcpbundle",
+    )

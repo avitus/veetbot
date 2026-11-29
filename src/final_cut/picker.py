@@ -1,0 +1,130 @@
+"""Owner-operated macOS folder panel. The socket never waits for a human response."""
+
+from __future__ import annotations
+
+import json
+import subprocess
+from pathlib import Path
+from typing import Any
+
+from final_cut.editor import Editor
+from final_cut.media import environment
+
+# Static JXA uses AppKit directly. Paths and consent come only from the local panel.
+_PANEL = """
+ObjC.import('AppKit')
+const app = $.NSApplication.sharedApplication
+app.setActivationPolicy($.NSApplicationActivationPolicyAccessory)
+const panel = $.NSOpenPanel.openPanel
+panel.title = "Veetbot footage folder"
+panel.message = "Choose a folder for Veetbot to read. Footage stays on this Mac."
+panel.prompt = "Use this folder"
+panel.canChooseFiles = false
+panel.canChooseDirectories = true
+panel.canCreateDirectories = false
+panel.allowsMultipleSelection = false
+const notes = $.NSButton.checkboxWithTitleTargetAction(
+    "Share transcripts and descriptions with the chat model", null, null)
+notes.state = 0
+notes.sizeToFit
+panel.accessoryView = notes
+panel.accessoryViewDisclosed = true
+app.activateIgnoringOtherApps(true)
+panel.runModal === $.NSModalResponseOK
+    ? JSON.stringify({folder: ObjC.unwrap(panel.URL.path), share_notes: notes.state === 1})
+    : "cancelled"
+"""
+
+_PENDING = {
+    "status": "awaiting_folder",
+    "next_step": "Ask the owner to choose a folder on their Mac and reply Done. "
+    "Then call inventory. The open picker can wait.",
+}
+
+
+class FolderPicker:
+    def __init__(self, editor: Editor) -> None:
+        self.editor = editor
+        self.process: subprocess.Popen[bytes] | None = None
+        self.ticket: str | None = None
+        self.error: str | None = None
+
+    def _discard_superseded(self) -> None:
+        if self.ticket is None:
+            return
+        with self.editor.grant_lock():
+            pending = self.editor.state / "pending-selection.json"
+            if pending.exists() and json.loads(pending.read_bytes()) == self.ticket:
+                return
+        self.close()
+        self.ticket = None
+        self.error = None
+
+    def start(self) -> dict[str, Any]:
+        self._discard_superseded()
+        if self.process is not None and self.process.poll() is None:
+            return _PENDING
+        if self.process is not None:
+            # A retry can retrieve a completed choice. An explicit new request
+            # after dismissal opens a fresh panel in the same turn.
+            try:
+                result = self.result()
+            except (ValueError, OSError):
+                pass
+            else:
+                if result is not None:
+                    return result
+        self.ticket = self.editor.begin_selection()
+        self.error = "The Mac could not open the folder picker. Ask to select a folder again."
+        self.process = subprocess.Popen(
+            ["/usr/bin/osascript", "-l", "JavaScript", "-e", _PANEL],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            env=environment(),
+        )
+        self.error = None
+        return _PENDING
+
+    def result(self, *, wait: bool = False) -> dict[str, Any] | None:
+        self._discard_superseded()
+        if self.error:
+            raise ValueError(self.error)
+        process = self.process
+        if process is None:
+            return None
+        if not wait and process.poll() is None:
+            return _PENDING
+        output, _ = process.communicate()
+        self.process = None
+        self.error = "The Mac could not complete folder selection. Ask to select a folder again."
+        if process.returncode:
+            raise ValueError(self.error)
+        if output.rstrip(b"\r\n") == b"cancelled":
+            self.error = "Folder selection was cancelled. Ask to select a folder again."
+            raise ValueError(self.error)
+        try:
+            choice = json.loads(output)
+        except ValueError:
+            raise ValueError(self.error) from None
+        if not isinstance(choice, dict):
+            raise ValueError(self.error)
+        folder, notes = choice.get("folder"), choice.get("share_notes")
+        if not isinstance(folder, str) or not Path(folder).is_absolute() or type(notes) is not bool:
+            raise ValueError(self.error)
+        try:
+            grant = self.editor.select(Path(folder), notes, ticket=self.ticket)
+        except ValueError as exc:
+            self._discard_superseded()
+            if self.ticket is None:
+                return None
+            self.error = str(exc)
+            raise
+        self.error = None
+        return grant
+
+    def close(self) -> None:
+        if self.process is not None:
+            self.process.terminate()
+            self.process.communicate()
+            self.process = None

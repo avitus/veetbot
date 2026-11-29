@@ -79,6 +79,12 @@ class Clip(Strict):
     width: int
     height: int
     channels: int
+    source_duration: str | None = None
+    off_grid: bool = False
+    working_file: str | None = None
+
+    def media_path(self, folder: Path) -> Path:
+        return Path(self.working_file) if self.working_file else folder / self.name
 
 
 def timecode_frames(value: str, fps: Fraction) -> int:
@@ -109,10 +115,10 @@ def validate(shots: list[Shot], clips: dict[str, Clip]) -> Fraction:
         raise ValueError("Use one to 64 shots.")
     if any(s.clip not in clips or s.end > clips[s.clip].frames for s in shots):
         raise ValueError("A clip is missing or a trim exceeds the source.")
-    formats = {(clips[s.clip].fps, clips[s.clip].width, clips[s.clip].height) for s in shots}
+    formats = {clips[s.clip].fps for s in shots}
     if len(formats) != 1:
-        raise ValueError("This editor requires one frame rate and frame size per timeline.")
-    fps = Fraction(formats.pop()[0])
+        raise ValueError("This editor requires one editing frame rate per timeline.")
+    fps = Fraction(formats.pop())
     if sum(s.end - s.first for s in shots) > fps * 600:
         raise ValueError("The edit exceeds ten minutes.")
     return fps
@@ -122,26 +128,31 @@ def timeline(
     version: str, shots: list[Shot], clips: dict[str, Clip], folder: Path, library: Path
 ) -> bytes:
     fps = validate(shots, clips)
-    first = clips[shots[0].clip]
     root = ET.Element("fcpxml", version="1.10")
     options = ET.SubElement(root, "import-options")
     ET.SubElement(options, "option", key="copy assets", value="0")
     ET.SubElement(options, "option", key="library location", value=library.as_uri())
     resources = ET.SubElement(root, "resources")
     # FCP validates the sequence against its named format catalog on import.
-    raster = {(1280, 720): "720", (1920, 1080): "1080"}.get(
-        (first.width, first.height), f"{first.width}x{first.height}"
-    )
-    rate = f"{float(fps):.2f}".rstrip("0").rstrip(".").replace(".", "")
-    ET.SubElement(
-        resources,
-        "format",
-        name=f"FFVideoFormat{raster}p{rate}",
-        id="fmt",
-        frameDuration=seconds(1, fps),
-        width=str(first.width),
-        height=str(first.height),
-    )
+    formats: dict[tuple[int, int], str] = {}
+    for shot in shots:
+        clip = clips[shot.clip]
+        size = (clip.width, clip.height)
+        if size in formats:
+            continue
+        fmt = "fmt" if not formats else f"fmt{len(formats)}"
+        formats[size] = fmt
+        raster = {(1280, 720): "720", (1920, 1080): "1080"}.get(size, f"{clip.width}x{clip.height}")
+        rate = f"{float(fps):.2f}".rstrip("0").rstrip(".").replace(".", "")
+        ET.SubElement(
+            resources,
+            "format",
+            name=f"FFVideoFormat{raster}p{rate}",
+            id=fmt,
+            frameDuration=seconds(1, fps),
+            width=str(clip.width),
+            height=str(clip.height),
+        )
     for cid in dict.fromkeys(s.clip for s in shots):
         c = clips[cid]
         asset = ET.SubElement(
@@ -149,13 +160,13 @@ def timeline(
             "asset",
             id="r" + cid,
             name=c.name,
-            format="fmt",
+            format=formats[(c.width, c.height)],
             start=seconds(c.origin, fps),
             duration=seconds(c.frames, fps),
             hasVideo="1",
             hasAudio=str(int(bool(c.channels))),
         )
-        ET.SubElement(asset, "media-rep", kind="original-media", src=(folder / c.name).as_uri())
+        ET.SubElement(asset, "media-rep", kind="original-media", src=c.media_path(folder).as_uri())
     project = ET.SubElement(root, "project", name=f"Veetbot cut {version}")
     total = sum(s.end - s.first for s in shots)
     seq = ET.SubElement(

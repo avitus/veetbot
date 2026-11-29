@@ -1468,7 +1468,7 @@ The right-hand column is the whole design. **A server does not classify its
 own risk.** MCP has no field for `side_effect` or `risk` and if it had one it
 would be a claim by the party the classification exists to constrain. So the
 operator classifies at the server level when configuring it, every tool from
-that server inherits the classification, and the default when the operator
+that server inherits the classification (except for the paired Final Cut inspection methods below), and the default when the operator
 declares nothing is the most restrictive combination the type system permits:
 `EXTERNAL_WRITE`, `HIGH`, `NON_IDEMPOTENT`. A server whose tools are all
 harmless reads is one configuration line away from being cheap; a server
@@ -2973,12 +2973,14 @@ schedules pin their agent version, so an existing chat keeps what it has.
   spare entries, one under ADR-0267's ten.
 - **Instructions.** The agent's instructions gain one paragraph,
   `CODE_MODE_AGENT_INSTRUCTIONS`, only when its tools include
-  `sandbox.run_code`. It tells Chat to write one script when an answer needs
-  a loop, paging or a comparison of two lists; to call a single tool
-  directly; to make sends, deletes and other changes as direct calls; and to
-  run a command from the script where the base instructions name
-  `sandbox.run_command`. An approval inside a script holds the sandbox and
-  re-runs the script on resume, which is why changes stay direct.
+  `sandbox.run_code`. Questions that the available read tools can answer use
+  those tools directly. For example, a product comparison can batch independent
+  `web.search` calls, then issue direct `web.fetch` calls for the sources.
+  The script tool's description gives the same guidance. Chat uses a script
+  when computation is needed, such as paging through records to join two lists.
+  Sends, deletes and other changes stay direct. Chat can run a command from
+  the script where the base instructions name `sandbox.run_command`. A change
+  that needs approval holds the sandbox and reruns the script on resume.
 
 Evaluation case 36 runs a real script through the pipeline
 ([evaluation-harness.md](evaluation-harness.md)).
@@ -3016,6 +3018,10 @@ needs the code mode setting and a schedule role that holds `sandbox.execute`.
 The owner-authorized editing worker provides a foreground MCP editing skill
 under a separate read grant on the selected Mac. The API and interactive
 worker compose the operator row when configured with its private socket.
-The Mac returns local playback links and stores versioned plans. Refer to
+The Mac returns local playback links and stores versioned plans.
+For the exact operator-composed socket row, discovery classifies the original
+method names `inventory`, `excerpt` and `recommend` as low-risk reads of an
+approved MCP resource. The Mac enforces the selected folder and its separate
+notes-sharing choice. Other methods inherit the server's external-write class. Refer to
 [the decision](../adr/0359-mac-final-cut-editing.md) and
 [Mac setup and use](../final-cut-editing.md).

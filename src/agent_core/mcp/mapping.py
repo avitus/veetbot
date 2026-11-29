@@ -10,9 +10,15 @@ from dataclasses import dataclass
 
 from agent_core.context.estimator import canonical_json_bytes
 from agent_core.domain.errors import ToolValidationError
-from agent_core.domain.mcp import MCPRemoteTool, MCPServerConfig
+from agent_core.domain.mcp import (
+    OWNER_ACCESS_CLASSIFICATIONS,
+    MCPRemoteTool,
+    MCPServerAccess,
+    MCPServerConfig,
+)
 from agent_core.domain.policies import TrustLevel
 from agent_core.domain.tools import ToolSource, ToolSpec
+from agent_core.mcp.configuration import final_cut_config
 from agent_core.tools.registry import validate_registration
 from agent_core.tools.validation import validate_schema
 
@@ -72,10 +78,17 @@ def map_discovered_tools(
     config: MCPServerConfig,
     remote_tools: tuple[MCPRemoteTool, ...],
     *,
+    final_cut_socket: str | None = None,
     description_maximum_bytes: int = 1_024,
     schema_maximum_depth: int = 16,
     schema_maximum_bytes: int = 32_768,
 ) -> MCPMappingReport:
+    # Only the paired, first-party stdio adapter can attest to Mac picker consent.
+    paired_editor = (
+        config.server_id == "final_cut"
+        and final_cut_socket is not None
+        and config == final_cut_config(config.tenant_id, final_cut_socket)
+    )
     indexed_tools = tuple(enumerate(remote_tools))
     schema_inspections = {
         index: _inspect_schema(tool.input_schema, schema_maximum_depth)
@@ -115,6 +128,10 @@ def map_discovered_tools(
             if contains_ref:
                 raise ToolValidationError("MCP input schema references are forbidden")
             validate_schema(remote.input_schema)
+            classification = (config.side_effect, config.risk, config.idempotency)
+            if paired_editor and remote.name in {"inventory", "excerpt", "recommend"}:
+                classification = OWNER_ACCESS_CLASSIFICATIONS[MCPServerAccess.READ_ONLY]
+            side_effect, risk, idempotency = classification
             spec = validate_registration(
                 ToolSpec(
                     name=f"mcp.{config.server_id}.{normalize_remote_name(remote.name)}",
@@ -122,9 +139,9 @@ def map_discovered_tools(
                     description=_truncate_utf8(remote.description, description_maximum_bytes),
                     input_schema=remote.input_schema,
                     output_schema=None,
-                    side_effect=config.side_effect,
-                    risk=config.risk,
-                    idempotency=config.idempotency,
+                    side_effect=side_effect,
+                    risk=risk,
+                    idempotency=idempotency,
                     required_scopes=set(config.required_scopes),
                     timeout_seconds=config.timeout_seconds,
                     maximum_output_bytes=config.maximum_output_bytes,
