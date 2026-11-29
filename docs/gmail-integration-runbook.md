@@ -8,8 +8,11 @@ the required real-mailbox smoke, rollback, and milestone-close evidence.
 The governing design remains [Email Integration](plan/email-integration.md)
 and [ADR-0071](adr/0071-milestone-18-email-integration.md). Each account grants three separate scopes. Saving a file to its email chat
 requires the owner's Save gesture or approval in Chat. Draft preparation can
-privately stage matching files. Sending requires approval of the message and
-its exact files. Gmail messages can be moved to Trash. The Milestone 26
+privately stage matching files. In owner Chat, an explicit instruction can
+authorize one ordinary plain-text message to a named email address. A send
+with files requires approval of the message and its exact attachments.
+[Owner approval boundaries](adr/0363-owner-approval-boundaries.md) describes
+which messages and mailbox changes qualify. Gmail messages can be moved to Trash. The Milestone 26
 [Email mode](#milestone-26-activate-email-mode) and the Milestone 31
 [unsubscribe assistance](#milestone-31-activate-and-smoke-unsubscribe-assistance)
 build on the same credentials and are activated in their own sections below.
@@ -408,7 +411,10 @@ default `mcp.gmail_read.*` tools does not prove the work credential is active.
 1. **Read without approval.** Ask: “Use the Gmail tools to list my labels and
    find the message with subject `VEETBOT-GMAIL-SMOKE-20260903-A`.” Confirm the
    correct message is found and no approval is requested.
-2. **Write with approval.** Ask: “Create a draft reply to that smoke-test
+2. **Private draft and protected write.** In the same chat, request a draft
+   reply using only the smoke mailbox. Verify that it appears in Drafts
+   without an approval card. Then read a harmless test document from outside
+   the mailbox and ask “Create a draft reply to that smoke-test
    message with body `Veetbot Gmail draft smoke passed.` Do not send it.”
    Confirm the run parks, the phone receives an approval notification that
    contains no recipient, subject, or body, approve once, and verify the draft
@@ -425,7 +431,8 @@ the reconciled outcome.
 Checkpoint:
 
 - [ ] Read completed without approval
-- [ ] Draft/write parked and completed only after phone approval
+- [ ] The same-mailbox draft appeared without a card
+- [ ] The draft after the document read parked and completed after phone approval
 - [ ] Phone notification contained no mail content
 - [ ] Exactly one approved message was received
 
@@ -455,11 +462,11 @@ result.
 | Identity and purpose | `https://www.veetbot.com/`, the `Veetbot` name, and the Gmail capability description | “Veetbot is an AI agent that reads Gmail at the user's request and requires explicit approval before it changes a mailbox or sends mail.” |
 | Start the grant | A terminal running `python -m gmail_mcp bootstrap`, followed by Veetbot's data-use disclosure and the operator typing `CONTINUE`; keep the client file and output location obscured | “Before Google opens, Veetbot names the exact scope, data accessed, AI-provider transfer, retention and deletion behavior, and requires a separate affirmative action.” |
 | Read consent | The complete Google consent flow for `gmail.readonly`, including `Veetbot`, account selection, every permission panel expanded, and the English language selector | “This separate least-privilege grant lets Veetbot search messages, retrieve message bodies, and list labels.” |
-| Modify consent | The complete Google consent flow for `gmail.modify`, with the same identity and all permission text expanded | “Google's `gmail.modify` grant permits reading, composing, and sending messages. Veetbot restricts this separate write integration to drafts and reversible mailbox changes after approval; sending uses the separate `gmail.send` integration and approval path.” |
+| Modify consent | The complete Google consent flow for `gmail.modify`, with the same identity and all permission text expanded | “Google's `gmail.modify` grant permits reading, composing, and sending messages. Veetbot restricts this separate write integration to drafts and reversible mailbox changes; sending uses the separate `gmail.send` integration and approval path.” |
 | Send consent | The complete Google consent flow for `gmail.send`, with the same identity and all permission text expanded | “This separate grant lets Veetbot send the exact message the user approves.” |
 | Grant result | The terminal's three success lines naming `gmail.readonly`, `gmail.modify`, and `gmail.send`; do not show credential contents | “Bootstrap stored three separate owner-only credentials. Each credential contains exactly one of the requested scopes.” |
 | Read functionality | A new Veetbot conversation asks to find and summarize `VEETBOT-OAUTH-DEMO-<date>`; tool activity identifies `mcp.gmail_read.*`, the matching message is returned, and no approval appears | “Veetbot is now using `gmail.readonly`; this network read does not change the mailbox.” |
-| Modify functionality | Veetbot is asked to create a draft reply; the `mcp.gmail_write.create_draft` approval shows the full demo recipient, subject, and body; one approval is given; Gmail then shows the draft and shows that it was not sent | “Veetbot is now using `gmail.modify`. The operation cannot run until I approve the complete proposed draft.” |
+| Modify functionality | Veetbot reads a harmless demo document outside the mailbox, then is asked to create a draft reply; the `mcp.gmail_write.create_draft` approval shows the full demo recipient, subject, and body; one approval is given; Gmail then shows the draft and shows that it was not sent | “Veetbot is now using `gmail.modify`. The operation cannot run until I approve the complete proposed draft.” |
 | Send functionality | Veetbot is asked to send one message; the `mcp.gmail_send.send_message` approval shows the full demo recipient, subject, and body; one approval is given; Gmail Sent and the recipient inbox show exactly one message | “Veetbot is now using `gmail.send`. It sends only the exact content I approve.” |
 | Scope recap | A final card lists the three exact scope URIs beside the demonstrated read, draft, and send actions | “These are the only Google scopes requested, and the recording has shown the consent and app functionality for each one.” |
 

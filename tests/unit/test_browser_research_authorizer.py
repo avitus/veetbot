@@ -49,7 +49,6 @@ REFUSAL_REASONS = {
     "cross_origin_link": "link_outside_prefix",
     "typed_text_after_email": "turn_not_browser_only",
     "after_other_tool": "turn_not_browser_only",
-    "bookkeeping_elsewhere": "turn_not_browser_only",
     "dashboard_after_mail": "turn_not_browser_only",
 }
 
@@ -143,6 +142,8 @@ async def test_research_permission_boundaries(problem: str | None) -> None:
         page.facts.elements["revision-7:0"] = facts.model_copy(update=change)
     h = await harness(page=page, metadata=metadata, profile_update=profile_update, with_grant=False)
     principal = owner().model_copy(update={"scopes": {"browser.profile.read"}})
+    if problem == "bookkeeping_elsewhere":
+        principal.scopes.add("approval.resolve")
     if problem == "missing_scope":
         principal = principal.model_copy(update={"scopes": set()})
     current = run()
@@ -198,6 +199,7 @@ async def test_research_permission_boundaries(problem: str | None) -> None:
     if problem == "policy_denied":
         h.policy.decision = PolicyDecisionType.DENY
     result = await BrowserResearchAuthorizer(
+        bookkeeping_owner=owner(),
         provider=h.provider,
         uow_factory=h.uow_factory,
         policy=h.policy,
@@ -212,7 +214,15 @@ async def test_research_permission_boundaries(problem: str | None) -> None:
         turn=turn,
     )
     assert result.allowed is (
-        problem in {None, "scheduler", "dated_post_link", "typed_text", "dashboard_bookkeeping"}
+        problem
+        in {
+            None,
+            "scheduler",
+            "dated_post_link",
+            "typed_text",
+            "dashboard_bookkeeping",
+            "bookkeeping_elsewhere",
+        }
     )
     if not result.allowed:
         # ADR-0263: each refusal names its closed, content-free reason.

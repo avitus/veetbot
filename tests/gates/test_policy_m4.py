@@ -1108,7 +1108,10 @@ async def test_approval_presentation_failure_falls_back_and_still_waits(
 
     # ADR-0260: the fallback names the kind of action and why it asks.
     assert created.action_summary == "Make a change outside Veetbot with demo.approval_fallback"
-    assert created.policy_reason_text == "Veetbot asks before changing anything outside Veetbot."
+    assert (
+        created.policy_reason_text
+        == "Review this change before Veetbot makes it outside this chat."
+    )
     assert created.arguments == {}
     assert waiting.status is ToolInvocationStatus.WAITING_FOR_APPROVAL
     assert tool.approval_view_called

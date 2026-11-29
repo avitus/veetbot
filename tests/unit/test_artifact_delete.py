@@ -85,13 +85,11 @@ async def stack(tmp_path: Path) -> _Stack:
     return await _Stack(tmp_path).start()
 
 
-def test_the_spec_is_an_internal_serial_delete_that_needs_no_approval() -> None:
+def test_the_spec_is_a_serial_destructive_action() -> None:
     spec = ArtifactDeleteTool.spec
     validate_registration(spec)
     assert (spec.name, spec.version) == ("artifact.delete", "1.0.0")
-    # NONE keeps the policy profile untouched and asks for no approval card;
-    # the tool itself refuses a turn that read external content.
-    assert spec.side_effect is SideEffectClass.NONE
+    assert spec.side_effect is SideEffectClass.EXTERNAL_DELETE
     assert spec.risk is RiskLevel.MEDIUM
     assert spec.idempotency is IdempotencyClass.IDEMPOTENT
     assert spec.required_scopes == {"artifact.write"}

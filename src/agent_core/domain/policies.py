@@ -204,6 +204,10 @@ class AuthorizationTurn(BaseModel):
     # any earlier or current item came from outside the owner.
     owner_texts: tuple[str, ...] = ()
     conversation_untrusted: bool = False
+    # ADR-0363: the executor proved all tool inputs came from this one mailbox or the owner.
+    private_draft_server: str | None = None
+    # A contextual risk flagged by a tool.call in this owner turn can only restrict consent.
+    review_effects: frozenset[SideEffectClass] = frozenset()
 
 
 class PolicyRule(BaseModel):

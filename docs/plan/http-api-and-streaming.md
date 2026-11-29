@@ -2565,7 +2565,7 @@ GET    /v1/mcp-oauth/callback                no bearer; the state is the authori
 ```
 
 A server view has `server_id`, `url` (null for an operator row),
-`managed_by` (`owner` or `operator`), `access` (`read_only` or `changes`),
+`managed_by` (`owner` or `operator`), `access` (`read_only`, `changes` or `direct_messages`),
 `authentication` (`none`, `sign_in` or `operator`), `status` (`ready` or
 `sign_in_required`), `sign_in_host` and `signed_in_at`. The list is
 `{"servers": [...]}`, every enabled row included.

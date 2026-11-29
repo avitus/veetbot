@@ -118,7 +118,7 @@ device's cached chat list and artifacts and reloads them from the server; chats
 stay on the server. Website rows offer "Use for new chats". MCP servers
 (ADR-0255) lists the servers from `GET /v1/mcp-servers`, operator rows marked
 Built in, each with its status and access; adds one by name, HTTPS address and
-access (Read-only, or Asks before each call) through `POST /v1/mcp-servers`,
+access (Read-only, Direct messages, or Asks before each call) through `POST /v1/mcp-servers`,
 or from a pasted configuration; signs in to it in the app through
 `POST /v1/mcp-servers/{id}/sign-in` and an authentication session that returns
 on the `veetbot://mcp-sign-in` callback; signs out; and removes it after a

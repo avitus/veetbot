@@ -2511,3 +2511,7 @@ not covered. Success requires positive Following evidence on the same profile;
 missing evidence reports an uncertain, non-retryable outcome. This initial
 contract is deliberately specific to X Follow; other writes use their existing
 approval paths. An already-followed account is reported without clicking.
+
+Under [ADR-0363](../adr/0363-owner-approval-boundaries.md), ordinary research
+controls on the selected origin remain eligible after an owner chat checks the
+clock or updates working notes. The same live checks apply at dispatch.

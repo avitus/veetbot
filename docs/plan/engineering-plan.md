@@ -1172,7 +1172,7 @@ consent. The browser rechecks the exact profile and Follow control at dispatch
 and requires positive Following evidence. Sign-in can continue the same request;
 uncertain effects cannot authorize another action. Policy denials still win.
 
-When approval is required and not already supplied by this specific consent:
+For authenticated owner chats, [ADR-0363](../adr/0363-owner-approval-boundaries.md) also recognizes bounded private work, reversible mailbox organization and an explicit ordinary send or share as application authority. Sensitive disclosures, purchases, destructive changes and access changes still require a separate decision. When approval is required and has not already been supplied:
 
 1.  Persist the proposed tool invocation.
 2.  Persist the approval request.

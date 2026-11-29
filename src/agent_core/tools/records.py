@@ -262,7 +262,7 @@ class RecordsCreateSeriesTool(_RecordsTool):
     spec = _spec(
         "records.create_series",
         "Declare a new numeric series. It has one to four components with optional units, "
-        "a sensitivity and a cadence. This needs the owner's approval, and a series must "
+        "a sensitivity and a cadence. An owner chat can create a named private series. It must "
         "exist before records.append can add to it. Components cannot change afterwards.",
         {
             "type": "object",

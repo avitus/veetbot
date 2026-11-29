@@ -3698,3 +3698,6 @@ readiness:
 
 last_updated: '2026-11-24T06:30:00Z'
 last_reviewed_commit: df31c490
+
+# ADR-0363: The owner authorized fewer approval cards in interactive Chat on
+# 2026-11-28, including single-use consent for ordinary sends. No gate moves.

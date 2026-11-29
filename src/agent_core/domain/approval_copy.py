@@ -20,7 +20,7 @@ ADVISORY_REASON = "A second safety check flagged this request, so Veetbot asks f
 _ACTION_PHRASES: dict[SideEffectClass, str] = {
     SideEffectClass.EXTERNAL_MESSAGE: "Send a message",
     SideEffectClass.EXTERNAL_WRITE: "Make a change outside Veetbot",
-    SideEffectClass.EXTERNAL_DELETE: "Delete something outside Veetbot",
+    SideEffectClass.EXTERNAL_DELETE: "Delete data",
     SideEffectClass.FINANCIAL: "Spend money",
     SideEffectClass.PUBLICATION: "Publish something",
     SideEffectClass.CODE_EXECUTION: "Run code in Veetbot's sandbox",
@@ -29,9 +29,9 @@ _ACTION_PHRASES: dict[SideEffectClass, str] = {
 
 # Classes whose own matrix row asks: the class itself is the reason.
 _CLASS_REASONS: dict[SideEffectClass, str] = {
-    SideEffectClass.EXTERNAL_MESSAGE: "Veetbot asks before sending a message for you.",
-    SideEffectClass.EXTERNAL_WRITE: "Veetbot asks before changing anything outside Veetbot.",
-    SideEffectClass.EXTERNAL_DELETE: "Veetbot asks before deleting anything outside Veetbot.",
+    SideEffectClass.EXTERNAL_MESSAGE: "Review the recipient and message before Veetbot sends it.",
+    SideEffectClass.EXTERNAL_WRITE: "Review this change before Veetbot makes it outside this chat.",
+    SideEffectClass.EXTERNAL_DELETE: "Review what Veetbot will delete.",
     SideEffectClass.FINANCIAL: "Veetbot asks before spending money.",
     SideEffectClass.PUBLICATION: "Veetbot asks before publishing anything.",
 }

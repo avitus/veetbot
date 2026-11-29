@@ -38,6 +38,7 @@ from agent_core.domain.mcp import (
     server_access,
 )
 from agent_core.domain.messages import TextPart
+from agent_core.domain.ordinary_message import DirectMessage, direct_message_fields
 from agent_core.domain.policies import IdempotencyClass, SideEffectClass, TrustLevel
 from agent_core.domain.sessions import SessionStatus
 from agent_core.domain.skills import CatalogEntry, SkillManifest, SkillSource
@@ -354,14 +355,49 @@ class MCPRuntime:
         ):
             return "tool.withdrawn"
         if (
-            server_access(pinned) is MCPServerAccess.READ_ONLY
-            and server_access(current) is MCPServerAccess.CHANGES
+            server_access(pinned) is not server_access(current)
+            and server_access(pinned) is not MCPServerAccess.CHANGES
+            and server_access(current) is not MCPServerAccess.READ_ONLY
         ):
             return "tool.withdrawn"
         if current.auth_scheme is MCPAuthScheme.OAUTH2_AUTHORIZATION and (
             authorization is None or not authorization.signed_in
         ):
             return "tool.server_unauthorized"
+        return None
+
+    def direct_message(
+        self,
+        session_id: UUID,
+        server: str,
+        name: str,
+        version: str | None,
+        arguments: dict[str, Any],
+    ) -> DirectMessage | None:
+        """Resolve a private delivery against the trusted classification and pinned catalog."""
+        connection = self._sessions.get(session_id, {}).get(server)
+        if (
+            connection is None
+            or connection.config.side_effect is not SideEffectClass.EXTERNAL_MESSAGE
+            or connection.config.idempotency is not IdempotencyClass.NON_IDEMPOTENT
+            or not (connection.config.operator_configured or connection.config.owner_managed)
+            or connection.report.catalog_hash != version
+        ):
+            return None
+        for mapped in connection.report.accepted:
+            if mapped.spec.name != name or name != f"mcp.{server}.{mapped.remote_name}":
+                continue
+            fields = direct_message_fields(mapped.remote_name, mapped.spec.input_schema)
+            if fields is None or set(arguments) != set(fields):
+                return None
+            recipient, body = (arguments[key] for key in fields)
+            if not isinstance(recipient, str) or not isinstance(body, str):
+                return None
+            if mapped.remote_name == "share_link" and (
+                not body.startswith("https://") or any(c.isspace() for c in body)
+            ):
+                return None
+            return DirectMessage(recipient, body, "connector", connector=server)
         return None
 
     def magicpath_catalog(self, session_id: UUID, tool_name: str) -> str | None:

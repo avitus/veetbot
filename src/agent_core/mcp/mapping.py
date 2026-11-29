@@ -16,7 +16,8 @@ from agent_core.domain.mcp import (
     MCPServerAccess,
     MCPServerConfig,
 )
-from agent_core.domain.policies import TrustLevel
+from agent_core.domain.ordinary_message import direct_message_fields
+from agent_core.domain.policies import SideEffectClass, TrustLevel
 from agent_core.domain.tools import ToolSource, ToolSpec
 from agent_core.mcp.configuration import final_cut_config
 from agent_core.tools.registry import validate_registration
@@ -131,6 +132,12 @@ def map_discovered_tools(
             classification = (config.side_effect, config.risk, config.idempotency)
             if paired_editor and remote.name in {"inventory", "excerpt", "recommend"}:
                 classification = OWNER_ACCESS_CLASSIFICATIONS[MCPServerAccess.READ_ONLY]
+            if (
+                config.owner_managed
+                and config.side_effect is SideEffectClass.EXTERNAL_MESSAGE
+                and direct_message_fields(remote.name, remote.input_schema) is None
+            ):
+                classification = OWNER_ACCESS_CLASSIFICATIONS[MCPServerAccess.CHANGES]
             side_effect, risk, idempotency = classification
             spec = validate_registration(
                 ToolSpec(

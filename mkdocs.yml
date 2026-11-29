@@ -502,4 +502,5 @@ nav:
       - "ADR-0360 — Install a shared skill folder for general chats": adr/0360-operator-skill-installation.md
       - "ADR-0361 — Manage skill packages from owner feedback": adr/0361-manage-skills-from-owner-feedback.md
       - "ADR-0362 — Submit a reviewed skill draft in chat": adr/0362-submit-reviewed-skill-drafts.md
+      - "ADR-0363 — Reserve owner approval cards for consequential actions": adr/0363-owner-approval-boundaries.md
   - Changelog: changelog.md

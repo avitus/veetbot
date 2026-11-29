@@ -150,11 +150,17 @@ def test_an_escalated_command_names_outside_content_as_the_reason() -> None:
 @pytest.mark.parametrize(
     ("side_effect", "reason"),
     [
-        (SideEffectClass.EXTERNAL_MESSAGE, "Veetbot asks before sending a message for you."),
-        (SideEffectClass.EXTERNAL_WRITE, "Veetbot asks before changing anything outside Veetbot."),
+        (
+            SideEffectClass.EXTERNAL_MESSAGE,
+            "Review the recipient and message before Veetbot sends it.",
+        ),
+        (
+            SideEffectClass.EXTERNAL_WRITE,
+            "Review this change before Veetbot makes it outside this chat.",
+        ),
         (
             SideEffectClass.EXTERNAL_DELETE,
-            "Veetbot asks before deleting anything outside Veetbot.",
+            "Review what Veetbot will delete.",
         ),
         (SideEffectClass.FINANCIAL, "Veetbot asks before spending money."),
         (SideEffectClass.PUBLICATION, "Veetbot asks before publishing anything."),
@@ -189,7 +195,7 @@ def test_a_reason_never_shows_a_policy_code() -> None:
 def test_older_approvals_translate_their_stored_code() -> None:
     assert (
         legacy_approval_reason("policy.matrix.external_message")
-        == "Veetbot asks before sending a message for you."
+        == "Review the recipient and message before Veetbot sends it."
     )
     assert legacy_approval_reason("policy.matrix.code_execution") == (
         "Veetbot's safety rules ask for your approval on this action."
@@ -224,7 +230,7 @@ def _spec(name: str, side_effect: SideEffectClass) -> ToolSpec:
     [
         (SideEffectClass.EXTERNAL_MESSAGE, "Send a message with mcp.chat.post"),
         (SideEffectClass.EXTERNAL_WRITE, "Make a change outside Veetbot with mcp.chat.post"),
-        (SideEffectClass.EXTERNAL_DELETE, "Delete something outside Veetbot with mcp.chat.post"),
+        (SideEffectClass.EXTERNAL_DELETE, "Delete data with mcp.chat.post"),
         (SideEffectClass.FINANCIAL, "Spend money with mcp.chat.post"),
         (SideEffectClass.PUBLICATION, "Publish something with mcp.chat.post"),
         (SideEffectClass.CODE_EXECUTION, "Run code in Veetbot's sandbox with mcp.chat.post"),

@@ -269,3 +269,8 @@ The rule for trusted owner writes enters the policy profile only when folder
 support is enabled. Existing hardline checks and untrusted-origin approvals
 apply. The signed-in app validates the current local grant again before writing.
 See [ADR-0356](../adr/0356-mac-folder-access.md).
+
+
+Under [ADR-0363](../adr/0363-owner-approval-boundaries.md), an explicit owner
+instruction for one ordinary text can cover the chat approval after a web
+read. The paired iPhone presents the native compose sheet for the Send tap.

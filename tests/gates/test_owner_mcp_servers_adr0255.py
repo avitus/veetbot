@@ -942,6 +942,8 @@ def _answers(count: int) -> ScriptedMCPServer:
         (METADATA, "sign_out", "tool.server_unauthorized"),
         (METADATA, "require_approval", "tool.withdrawn"),
         (None, "require_approval", "tool.withdrawn"),
+        (None, "withdraw_direct_messages", "tool.withdrawn"),
+        (None, "direct_messages_only", "tool.withdrawn"),
     ],
 )
 async def test_a_settings_change_reaches_a_live_session_before_its_next_call(
@@ -956,7 +958,10 @@ async def test_a_settings_change_reaches_a_live_session_before_its_next_call(
         _client(composition) as client,
     ):
         spec, context = await _live_session(
-            composition, client, access="read_only", sign_in=authorization is not None
+            composition,
+            client,
+            access="direct_messages" if change == "withdraw_direct_messages" else "read_only",
+            sign_in=authorization is not None,
         )
         before = await composition.mcp.call_tool(context, spec, "get_design", {"id": "a"})
         if change == "remove":
@@ -964,7 +969,12 @@ async def test_a_settings_change_reaches_a_live_session_before_its_next_call(
         elif change == "sign_out":
             assert (await client.delete("/v1/mcp-servers/docs/sign-in")).status_code == 204
         else:
-            patched = await client.patch("/v1/mcp-servers/docs", json={"access": "changes"})
+            patched = await client.patch(
+                "/v1/mcp-servers/docs",
+                json={
+                    "access": "direct_messages" if change == "direct_messages_only" else "changes"
+                },
+            )
             assert patched.status_code == 200
         after = await composition.mcp.call_tool(context, spec, "get_design", {"id": "b"})
         again = await composition.mcp.call_tool(context, spec, "get_design", {"id": "c"})

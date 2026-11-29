@@ -237,7 +237,7 @@ struct MCPServerSettingsSection: View {
             }
             field(
                 "Access",
-                help: "Read-only suits servers that only look things up. Asks before each call is safer for a server that can change things."
+                help: "Choose Direct messages for a trusted messaging service. An explicit request can send ordinary text or a link to one person."
             ) {
                 Picker("Access", selection: $access) {
                     ForEach(MCPServerAccess.choices) { choice in
