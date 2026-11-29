@@ -42,7 +42,7 @@ def movie_digest(path: Path) -> str:
     digest = hashlib.sha256()
     with path.open("rb") as stream:
         while chunk := stream.read(1024 * 1024):
-            media.preview_time_left()
+            media.media_time_left()
             digest.update(chunk)
     return digest.hexdigest()
 
@@ -196,6 +196,10 @@ class Editor:
             raise ValueError(
                 "Select a footage folder on the Mac. The previous grant may have been revoked."
             ) from None
+        if grant is not None and (self.state / "pending-selection.json").exists():
+            raise ValueError(
+                "Folder selection is incomplete. Ask to select the footage folder again."
+            )
         if grant is not None and grant != active:
             raise ValueError("Folder permission changed. Inspect the newly selected folder.")
         return active
@@ -280,8 +284,8 @@ class Editor:
                 )
             current[c.id] = c
         # Preserve pinned timelines if the dominant rate changes when files are added.
-        path = project / "clips.json"
-        old = self.clips(grant) if path.exists() else {}
+        path = project / "clips-v2.json"
+        old = self.clips(grant) if path.exists() or (project / "clips.json").exists() else {}
         sources = {(c.name, c.fingerprint) for c in clips.values()}
         history = {k: v for k, v in old.items() if (v.name, v.fingerprint) in sources}
         history.update(current)
@@ -321,7 +325,9 @@ class Editor:
 
     def clips(self, grant: str) -> dict[str, Clip]:
         self.active(grant)
-        path = self.state / grant / "clips.json"
+        path = self.state / grant / "clips-v2.json"
+        if not path.exists():
+            path = self.state / grant / "clips.json"
         if not path.exists():
             raise ValueError("Inspect the selected folder first.")
         return {k: Clip.model_validate(v) for k, v in json.loads(path.read_bytes()).items()}
@@ -329,6 +335,7 @@ class Editor:
     def url(self, grant: str, artifact: Path) -> str:
         return f"http://127.0.0.1:{self.port}/{grant}/{artifact.parent.name}/{artifact.name}"
 
+    @media.reply_budget(media.EXCERPT_TIMEOUT)
     def excerpt(self, grant: str, shot: Shot, analyze: bool) -> dict[str, Any]:
         clips = self.clips(grant)
         fps = validate([shot], clips)
@@ -340,12 +347,18 @@ class Editor:
             ["excerpt-1", shot.model_dump(), analyze, str(self.model)], sort_keys=True
         )
         dest = project / hashlib.sha256(cache_key.encode()).hexdigest()[:32]
-        with self.directory(grant) as (fd, _), media.edit_source(fd, c) as source:
+        with self.directory(grant) as (fd, _), media.source(fd, c.name, c.fingerprint):
             if not dest.exists():
                 with tempfile.TemporaryDirectory(dir=project) as tmp:
                     work = Path(tmp)
-                    media.render(fd, [shot], clips, work / "excerpt.mp4", proxy=True)
-                    media.sheet(source.fileno(), c, shot.first, shot.end, work / "sheet.jpg")
+                    with (
+                        media.inspection_clip(c, work) as review_clip,
+                        media.edit_source(fd, review_clip) as source,
+                    ):
+                        media.render(
+                            fd, [shot], {c.id: review_clip}, work / "excerpt.mp4", proxy=True
+                        )
+                        media.sheet(source.fileno(), c, shot.first, shot.end, work / "sheet.jpg")
                     if analyze:
                         from final_cut.observations import observations
 
@@ -353,6 +366,7 @@ class Editor:
                         write_json(work / "notes.json", notes)
                         write_json(work / "range.json", shot.model_dump())
                     with self.grant_lock(grant):
+                        media.media_time_left()
                         work.rename(dest)
         self.active(grant)
         result: dict[str, Any] = {
@@ -413,7 +427,7 @@ class Editor:
         self.active(grant)
         return {"shots": selected, "additional_frames_needed": remaining}
 
-    @media.preview_budget()
+    @media.reply_budget(media.PREVIEW_TIMEOUT)
     def cut(self, grant: str, shots: list[Shot], parent: str | None = None) -> dict[str, Any]:
         clips = self.clips(grant)
         fps = validate(shots, clips)
@@ -455,7 +469,7 @@ class Editor:
                     media.render(fd, shots, clips, work / "preview.mp4")
                     write_json(work / "verified.json", movie_digest(work / "preview.mp4"))
                     with self.grant_lock(grant):
-                        media.preview_time_left()
+                        media.media_time_left()
                         work.rename(dest)
         return {
             "version": version,

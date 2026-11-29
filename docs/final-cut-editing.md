@@ -7,7 +7,8 @@ Open a new Veetbot chat on the Mac running Final Cut and send this request.
 In the **Veetbot footage folder** window, select your source directory and
 click **Use this folder**. You can take as long as you need with the Mac
 worker running. Reply **Done** in chat to inspect your selection. If the
-picker was cancelled or the worker restarted, ask to select the folder again.
+picker was cancelled or the worker restarted during selection, ask to select
+the folder again. Grant-scoped access pauses until the new selection completes.
 
 Leave **Share transcripts and descriptions with the chat model** unchecked
 to keep the analysis local. Checking it allows the configured chat model
@@ -93,12 +94,19 @@ frames per clip. The Mac checks presentation timestamps and the final frame's
 display duration. The most common nominal rate in the folder sets the editing
 grid. A clip already on that grid links directly to the original. For irregular
 timing or another nominal rate, the Mac samples the source by presentation time
-and creates a private, constant-rate MOV on first use. That working file keeps
+and creates a private, constant-rate MOV. Inspection discards its full-size
+scratch copy after extracting the range. Rendering a timeline retains the working MOV. That working file keeps
 the source dimensions and natural sound, and starts at zero. The preview and
 Final Cut both use it. Keep the working files and originals available for
 existing projects. A rescan retains earlier cut ranges while their originals
 are present and unchanged. If preparing several working files exceeds the
-preview time limit, retry the cut to reuse completed copies.
+preview time limit, retry the cut to reuse completed copies. Both excerpt and
+preview requests have a shared 270-second processing limit per call.
+
+The reader writes its expanded clip index separately from an existing legacy
+index. For rollback, retain the Mac state and use this reader or later for
+plans that reference conformed media. An older worker can use its legacy
+index for cuts it created.
 
 A timeline takes its dimensions from the opening shot. Other shots fit inside
 that frame with their aspect ratio preserved. A cut uses at most 64 shots and

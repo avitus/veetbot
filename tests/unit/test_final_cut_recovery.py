@@ -108,3 +108,84 @@ def test_cold_cut_caps_subprocess_time_across_sources(
         editor.cut(grant, [Shot(clip=c.id, first=0, end=24) for c in clips])
     assert elapsed[0] < 300
     assert not list((editor.state / grant).glob("*/preview.mp4"))
+
+
+def test_pending_replacement_blocks_grant_scoped_inspection(tmp_path: Path) -> None:
+    folder = tmp_path / "footage"
+    folder.mkdir()
+    editor = Editor(tmp_path / "state", 1234)
+    old = editor.select(folder)["grant"]
+    editor.inventory()
+    editor.begin_selection()
+    with pytest.raises(ValueError, match="selection is incomplete"):
+        editor.clips(old)
+    editor.select(folder)
+    with pytest.raises(ValueError, match="permission changed"):
+        editor.clips(old)
+
+
+def test_rescan_preserves_index_for_rollback(tmp_path: Path) -> None:
+    folder = tmp_path / "footage"
+    folder.mkdir()
+    editor = Editor(tmp_path / "state", 1234)
+    old = editor.select(folder)["grant"]
+    legacy = editor.state / old / "clips.json"
+    legacy.write_bytes(b"{   }")
+    editor.inventory()
+    assert legacy.read_bytes() == b"{   }"
+
+
+def test_inspection_discards_its_unpinned_working_movie(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    folder = tmp_path / "footage"
+    folder.mkdir()
+    (folder / "odd.mov").touch()
+    editor = Editor(tmp_path / "state", 1234)
+    grant = editor.select(folder)["grant"]
+    clip = _clip(folder, "odd.mov", "24", 48, grant)
+    pinned = editor.state / grant / "edit-media" / clip.id / "edit.mov"
+    clip = clip.model_copy(update={"working_file": str(pinned)})
+    write_json(editor.state / grant / "clips.json", {clip.id: clip.model_dump()})
+    paths: list[Path] = []
+
+    @contextlib.contextmanager
+    def working(fd: int, c: Clip) -> Iterator[object]:
+        assert c.working_file
+        path = Path(c.working_file)
+        path.parent.mkdir(exist_ok=True, parents=True)
+        path.touch()
+        paths.append(path)
+        with path.open("rb") as f:
+            yield f
+
+    monkeypatch.setattr(media, "edit_source", working)
+    monkeypatch.setattr(media, "render", lambda *args, **kwargs: None)
+    monkeypatch.setattr(media, "sheet", lambda *args: None)
+    shot = Shot(clip=clip.id, first=0, end=24)
+    result = editor.excerpt(grant, shot, False)
+    assert paths and all(not path.exists() for path in paths) and not pinned.exists()
+    assert editor.excerpt(grant, shot, False) == result
+
+
+def test_excerpt_caps_media_work_before_reply(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    folder = tmp_path / "footage"
+    folder.mkdir()
+    (folder / "take.mov").touch()
+    editor = Editor(tmp_path / "state", 1234)
+    grant = editor.select(folder)["grant"]
+    clip = _clip(folder, "take.mov", "24", 48, grant)
+    write_json(editor.state / grant / "clips.json", {clip.id: clip.model_dump()})
+    elapsed = [0.0]
+    monkeypatch.setattr(time, "monotonic", lambda: elapsed[0])
+
+    def expire(*args: object, **kwargs: object) -> None:
+        elapsed[0] += 275
+        media.run([sys.executable, "-c", "pass"])
+        raise AssertionError("Inference started after the excerpt deadline.")
+
+    monkeypatch.setattr(media, "render", expire)
+    with pytest.raises(ValueError, match="Excerpt timed out"):
+        editor.excerpt(grant, Shot(clip=clip.id, first=0, end=24), True)

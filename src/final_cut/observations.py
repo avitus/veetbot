@@ -65,7 +65,7 @@ def observations(
 
 def infer(model: Path, prompt: str, inputs: list[str]) -> str:
     exe = shutil.which("mlx_vlm.generate") or str(Path.home() / ".local/bin/mlx_vlm.generate")
-    result = subprocess.run(
+    output = run(
         [
             exe,
             "--model",
@@ -80,12 +80,8 @@ def infer(model: Path, prompt: str, inputs: list[str]) -> str:
             prompt,
         ],
         env=offline_environment(),
-        stdin=subprocess.DEVNULL,
-        capture_output=True,
-        check=True,
-        timeout=180,
     )
-    return result.stdout.decode().strip()[:3000]
+    return output.decode().strip()[:3000]
 
 
 def offline_environment() -> dict[str, str]:

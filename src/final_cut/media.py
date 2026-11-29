@@ -42,34 +42,36 @@ def inventory_time_left(deadline: float) -> float:
 
 
 # Leave time for cleanup and a definite reply inside the 300-second socket wait.
-_PREVIEW_DEADLINE: ContextVar[float | None] = ContextVar("preview_deadline", default=None)
+_MEDIA_BUDGET: ContextVar[tuple[float, str] | None] = ContextVar("media_budget", default=None)
+EXCERPT_TIMEOUT = "Excerpt timed out. Try a shorter range or inspect a prepared clip."
 PREVIEW_TIMEOUT = "Preview timed out. Retry to reuse completed editing copies or shorten the cut."
 
 
 @contextlib.contextmanager
-def preview_budget() -> Iterator[None]:
-    token = _PREVIEW_DEADLINE.set(time.monotonic() + 270)
+def reply_budget(message: str) -> Iterator[None]:
+    token = _MEDIA_BUDGET.set((time.monotonic() + 270, message))
     try:
         yield
     finally:
-        _PREVIEW_DEADLINE.reset(token)
+        _MEDIA_BUDGET.reset(token)
 
 
-def preview_time_left() -> float | None:
-    deadline = _PREVIEW_DEADLINE.get()
-    if deadline is None:
+def media_time_left() -> float | None:
+    budget = _MEDIA_BUDGET.get()
+    if budget is None:
         return None
+    deadline, message = budget
     remaining = deadline - time.monotonic()
     if remaining <= 0:
-        raise ValueError(PREVIEW_TIMEOUT)
+        raise ValueError(message)
     return remaining
 
 
 def acquire_lock(file: BinaryIO, mode: int) -> None:
-    if _PREVIEW_DEADLINE.get() is None:
+    if _MEDIA_BUDGET.get() is None:
         fcntl.flock(file, mode)
         return
-    while (remaining := preview_time_left()) is not None:
+    while (remaining := media_time_left()) is not None:
         try:
             fcntl.flock(file, mode | fcntl.LOCK_NB)
             return
@@ -78,10 +80,15 @@ def acquire_lock(file: BinaryIO, mode: int) -> None:
 
 
 def run(
-    argv: list[str], fds: tuple[int, ...] = (), timeout: int = 180, *, deadline: float | None = None
+    argv: list[str],
+    fds: tuple[int, ...] = (),
+    timeout: int = 180,
+    *,
+    deadline: float | None = None,
+    env: dict[str, str] | None = None,
 ) -> bytes:
     budget = timeout if deadline is None else min(timeout, inventory_time_left(deadline))
-    remaining = preview_time_left()
+    remaining = media_time_left()
     if remaining is not None:
         budget = min(remaining, budget)
     try:
@@ -90,13 +97,14 @@ def run(
             check=True,
             capture_output=True,
             timeout=budget,
-            env=environment(),
+            env=environment() if env is None else env,
             pass_fds=fds,
             stdin=subprocess.DEVNULL,
         ).stdout
     except subprocess.TimeoutExpired as exc:
-        if remaining is not None and remaining <= timeout:
-            raise ValueError(PREVIEW_TIMEOUT) from exc
+        operation = _MEDIA_BUDGET.get()
+        if operation is not None and remaining is not None and remaining <= timeout:
+            raise ValueError(operation[1]) from exc
         if deadline is not None:
             raise TimeoutError(INVENTORY_TIMEOUT) from exc
         raise ValueError(f"{Path(argv[0]).name} timed out on the Mac.") from exc
@@ -343,6 +351,18 @@ def prepare_copy(fd: int, clip: Clip, path: Path) -> None:
                 )
             )
             work.rename(path.parent)
+
+
+@contextlib.contextmanager
+def inspection_clip(clip: Clip, work: Path) -> Iterator[Clip]:
+    if not clip.working_file or Path(clip.working_file).is_file():
+        yield clip
+        return
+    # Only an edit plan needs a reusable full-size master. Remove this one before
+    # publishing the excerpt, including when decoding or local inference fails.
+    with tempfile.TemporaryDirectory(dir=work) as scratch:
+        path = Path(scratch) / clip.id / (clip.id + ".mov")
+        yield clip.model_copy(update={"working_file": str(path)})
 
 
 @contextlib.contextmanager
