@@ -230,3 +230,18 @@ def test_directory_reads_stop_at_the_package_byte_bound(tmp_path: Path) -> None:
         package_from_directory(root)
 
     assert refused.value.rule == "package.bytes"
+
+
+def test_import_skips_git_administration_and_refuses_special_members(tmp_path: Path) -> None:
+    import os
+
+    root = tmp_path / "demo"
+    root.mkdir()
+    (root / "SKILL.md").write_bytes(_skill_md())
+    metadata = root / ".git"
+    metadata.mkdir()
+    (metadata / "config").write_bytes(b"Repository configuration.")
+    assert [member.path for member in package_from_directory(root).members] == ["SKILL.md"]
+    os.mkfifo(root / "stream")
+    with pytest.raises(SkillValidationError, match="regular file"):
+        package_from_directory(root)

@@ -111,7 +111,7 @@ from agent_core.domain.policies import (
 )
 from agent_core.domain.runs import Run, RunCheckpoint, Step
 from agent_core.domain.script_request_grants import ScriptRequestGrantOffer
-from agent_core.domain.skills import LoadedSkillBody
+from agent_core.domain.skills import LoadedSkillBody, skill_draft_call_id
 from agent_core.domain.tool_output import content_bytes, output_excerpt
 from agent_core.domain.tools import (
     ToolExecutionContext,
@@ -2223,6 +2223,10 @@ class ToolPipeline:
             argument_trust=_argument_trust(arguments, checkpoint, tool_name=tool.spec.name),
             origin_trust=invocation.origin_trust,
             newest_user_trust=_active_turn_facts(checkpoint).newest_user_trust,
+            submitted_skill_draft=(
+                tool.spec.name == SKILL_MANAGE_TOOL_NAME
+                and invocation.call_id == skill_draft_call_id(run.id)
+            ),
             target=ExecutionTarget(
                 kind=tool.spec.target_kind,
                 isolated=tool.spec.target_kind in {"sandbox", "browser_provider"},
@@ -2259,6 +2263,8 @@ class ToolPipeline:
             arguments,
             arguments_hash,
         )
+        if action.submitted_skill_draft:
+            return None
         try:
             authorization = await self._standing_authorizer.authorize(
                 action=action,

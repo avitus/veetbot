@@ -18,7 +18,12 @@ SKILL_REF_PATTERN = re.compile(
 )
 
 
+def skill_draft_call_id(run_id: UUID) -> str:
+    return f"skill-draft:{run_id}"
+
+
 class SkillSource(StrEnum):
+    MANAGED = "managed"
     BUILTIN = "builtin"
     OPERATOR = "operator"
     AGENT = "agent"
@@ -118,9 +123,20 @@ class SkillRevision(BaseModel):
         has_durable_provenance = all(value is not None for value in durable_provenance)
         if any(value is not None for value in durable_provenance) != has_durable_provenance:
             raise ValueError("agent skill provenance must be complete")
-        if self.source is not SkillSource.AGENT and self.authored_by_run_id is not None:
+        if (
+            self.source not in {SkillSource.AGENT, SkillSource.MANAGED}
+            and self.authored_by_run_id is not None
+        ):
             raise ValueError("non-agent skills cannot carry authoring run provenance")
-        if (self.source is SkillSource.AGENT) != has_durable_provenance:
+        if (
+            self.source is SkillSource.MANAGED
+            and (self.authored_by_run_id is not None) != has_durable_provenance
+        ):
+            raise ValueError("Managed skill provenance must identify its authoring run.")
+        if (
+            self.source is not SkillSource.MANAGED
+            and (self.source is SkillSource.AGENT) != has_durable_provenance
+        ):
             raise ValueError("agent skill provenance must match its source")
         if (self.archived_by_invocation_id is None) != (self.archive_idempotency_key is None):
             raise ValueError("archive idempotency provenance must be complete")

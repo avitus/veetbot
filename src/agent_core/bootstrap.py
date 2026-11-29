@@ -312,6 +312,7 @@ from agent_core.api.call_ingress import create_call_ingress
 from agent_core.application.approval_service import ApprovalService
 from agent_core.application.artifact_writer import ArtifactWriterFactory
 from agent_core.application.attachments import StoredAttachmentResolver
+from agent_core.application.authorization import require_scope
 from agent_core.application.browser_continuation import BrowserContinuationService
 from agent_core.application.browser_follow_consent import BrowserFollowConsentAuthorizer
 from agent_core.application.browser_grants import ConfiguredBrowserStandingAuthorizer
@@ -791,7 +792,8 @@ from agent_core.scheduling.drafts import ScheduleDrafter, ScheduleDraftInterpret
 from agent_core.scheduling.materializer import ScheduleMaterializer
 from agent_core.scheduling.worker import ScheduleWorker
 from agent_core.skills.catalog import SkillCatalogService
-from agent_core.skills.package import SkillPackageValidator
+from agent_core.skills.library import ManagedSkillLibrary
+from agent_core.skills.package import SkillPackageValidator, package_from_directory
 from agent_core.titles.generator import ConversationTitleGenerator
 from agent_core.titles.profiles import TitleProfiles
 from agent_core.titles.titling import ConversationTitlePass, request_title_after_run
@@ -1284,6 +1286,41 @@ class Composition:
     reliability_check: (
         Callable[[int, ReliabilityThresholds], Awaitable[ReliabilityReport]] | None
     ) = None
+
+    managed_skills: ManagedSkillLibrary | None = None
+
+    async def install_skill(self, folder: Path, *, enable: bool) -> dict[str, object]:
+        """Install one package and optionally select it for this owner's chats."""
+        require_scope(self.principal, "skill.write")
+        package = package_from_directory(folder.absolute())
+        if self.managed_skills is not None:
+            revision = await self.managed_skills.change(
+                package.directory_name, package, expected=None, author=None, enable=enable
+            )
+            async with self.uow_factory() as uow:
+                enabled = package.directory_name in await uow.skills.enabled_for_chat(
+                    self.principal
+                )
+        else:
+            async with self.uow_factory() as uow:
+                revision = await uow.skills.install(
+                    self.principal.tenant_id,
+                    package,
+                    SkillSource.OPERATOR,
+                    None,
+                    None,
+                    reuse_identical=True,
+                )
+                name = revision.manifest.name
+                if enable:
+                    await uow.skills.enable_for_chat(self.principal, name)
+                enabled = name in await uow.skills.enabled_for_chat(self.principal)
+        return {
+            "name": revision.manifest.name,
+            "version": revision.manifest.version,
+            "revision": revision.revision,
+            "enabled": enabled,
+        }
 
     def start_mcp_discovery_warmup(self) -> asyncio.Task[None]:
         """Remember this tenant's MCP catalogs in the background (ADR-0131).
@@ -5018,9 +5055,14 @@ async def _compose(
             maximum_loaded=int(skill_bodies_config["max_items"]),
             maximum_body_tokens=int(skill_bodies_config["max_tokens"]),
         )
+        managed_skills = (
+            ManagedSkillLibrary(settings.managed_skills_root, principal, uow_factory)
+            if settings.managed_skills_root is not None
+            else None
+        )
         registry.register(SkillLoadTool(skill_catalogs))
         if settings.skill_authoring_enabled:
-            registry.register(SkillManageTool(uow_factory, skill_store))
+            registry.register(SkillManageTool(uow_factory, skill_store, library=managed_skills))
         resolved_model = ResolvedModel(
             provider="fake",
             model="scripted",
@@ -5864,6 +5906,7 @@ async def _compose(
             dispatch_tools=pipeline.dispatch,
             add_open_question=working_state.add_question,
             seed_checkpoint=checkpoint_seeder,
+            validate_skill_package=SkillPackageValidator(ConservativeTokenEstimator()).validate,
             on_token=token_slot.set,
             on_token_complete=token_slot.discard,
             on_run_complete=complete_run_resources,
@@ -6046,6 +6089,7 @@ async def _compose(
             activate_session=mcp_runtime.activate_session,
             close_session=close_session,
             on_session_closed=consolidate_closed_session,
+            managed_chat_refs=managed_skills.chat_refs if managed_skills else None,
             trajectory_artifacts=trajectory_artifact_store,
             general_artifacts=general_artifact_store,
             model_settings=model_settings_catalog,
@@ -6700,6 +6744,7 @@ async def _compose(
                 cockpit_local_outbox=local_outbox,
                 mcp=mcp_runtime,
                 skill_catalogs=skill_catalogs,
+                managed_skills=managed_skills,
                 skill_reviews=skill_reviews,
                 tool_pipeline=pipeline,
                 memory=memory_service,
@@ -7487,6 +7532,7 @@ async def build(
         *(["image.generate", "video.generate"] if media_enabled else []),
         WORKING_STATE_TOOL_NAME,
         SKILL_LOAD_TOOL_NAME,
+        *([SkillManageTool.spec.name] if effective_settings.skill_authoring_enabled else []),
         TOOL_CALL_TOOL_NAME,
         # ADR-0261: an unindexed deferral; the capture marker advertises it.
         CAPTURE_READER_TOOL_NAME,
@@ -7576,6 +7622,7 @@ async def build(
             "artifact.build",
             "artifact.read_guide",
             "memory.learn",
+            SkillManageTool.spec.name,
             "workspace.write_text",
             # A JSON read is a narrower web.fetch, chosen once the model knows
             # the answer is JSON; it waits in the index (ADR-0258).
@@ -7617,7 +7664,17 @@ async def build(
         ),
         name="Milestone 9 Agent",
         instructions=DEFAULT_AGENT_INSTRUCTIONS
-        + (CODE_MODE_AGENT_INSTRUCTIONS if SANDBOX_RUN_CODE_TOOL_NAME in agent_tools else ""),
+        + (CODE_MODE_AGENT_INSTRUCTIONS if SANDBOX_RUN_CODE_TOOL_NAME in agent_tools else "")
+        + (
+            " When asked to create a skill, draft it for the owner to review in chat. Show a "
+            "single copyable code block with /skill create NAME on the first line, then the "
+            "complete SKILL.md, including YAML front matter with name, version and description. "
+            "Tell the owner to send the block contents as their next message to open the approval "
+            "card. The draft alone does not save anything. For a revision, use skill.manage with "
+            "the current revision number and preserve unrelated instructions and files."
+            if SkillManageTool.spec.name in agent_tools
+            else ""
+        ),
         model_policy=effective_model_policy,
         enabled_tools=agent_tools,
         enabled_skills=list(enabled_skills or []),

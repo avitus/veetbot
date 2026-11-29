@@ -157,6 +157,8 @@ knowledge_app = typer.Typer(name="knowledge", no_args_is_help=True)
 email_app = typer.Typer(name="email", no_args_is_help=True)
 persona_app = typer.Typer(name="persona", no_args_is_help=True)
 surface_app = typer.Typer(name="surface", no_args_is_help=True)
+skill_app = typer.Typer(name="skill", no_args_is_help=True)
+app.add_typer(skill_app)
 app.add_typer(run_app)
 app.add_typer(knowledge_app)
 app.add_typer(session_app)
@@ -170,6 +172,30 @@ app.add_typer(surface_app)
 
 configure_people(build)
 app.add_typer(people_app)
+
+
+async def _install_skill(folder: Path, enable: bool) -> dict[str, object]:
+    async with build(storage="postgres") as composition:
+        return await composition.install_skill(folder, enable=enable)
+
+
+@skill_app.command("install")
+def skill_install(
+    folder: Annotated[Path, typer.Argument(help="Local skill folder containing SKILL.md.")],
+    enable: Annotated[
+        bool, typer.Option("--enable", help="Enable for your new general chats.")
+    ] = False,
+) -> None:
+    """Install one skill package from a local directory."""
+    try:
+        result = asyncio.run(_install_skill(folder, enable))
+    except ConfigurationError as exc:
+        typer.echo(str(exc), err=True)
+        raise typer.Exit(4) from exc
+    except (AgentCoreError, OSError, ValueError) as exc:
+        typer.echo(str(exc), err=True)
+        raise typer.Exit(1) from exc
+    typer.echo(json.dumps(result))
 
 
 async def _surface_list() -> list[Any]:

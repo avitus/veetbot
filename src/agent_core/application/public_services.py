@@ -51,9 +51,11 @@ from agent_core.application.script_request_grants import ScriptRequestGrantResol
 from agent_core.application.session_service import bootstrap_session
 from agent_core.application.surfaces import PreparedSurfaceSubmission
 from agent_core.domain.agents import (
+    CHAT_SKILL_OWNER,
     AgentSpec,
     Principal,
     chat_model_variant,
+    chat_skill_variant,
     run_limits_for_session,
 )
 from agent_core.domain.approval_copy import legacy_approval_reason
@@ -489,12 +491,14 @@ class PublicSessionService:
         trajectory_artifacts: TrajectoryArtifactStore | None = None,
         general_artifacts: ArtifactStore | None = None,
         model_settings: ModelSettingsCatalog | None = None,
+        managed_chat_refs: Callable[[Principal], Awaitable[list[str]]] | None = None,
     ) -> None:
         self._uow_factory = uow_factory
         self._clock = clock
         self._ids = ids
         self._default_agent = default_agent
         self._model_settings = model_settings
+        self._managed_chat_refs = managed_chat_refs
         self._catalogs = catalogs
         self._activate_session = activate_session
         self._close_session = close_session
@@ -503,19 +507,28 @@ class PublicSessionService:
         self._general_artifacts = general_artifacts
 
     async def _resolve_agent(
-        self, uow: RepositoryUnitOfWork, agent_id: str, principal: Principal
+        self,
+        uow: RepositoryUnitOfWork,
+        agent_id: str,
+        principal: Principal,
+        managed_refs: list[str] | None,
     ) -> AgentSpec:
         if agent_id in {"general", str(self._default_agent.id)}:
             agent = await uow.agents.get_version(
                 self._default_agent.id, self._default_agent.version
             )
-            if self._model_settings is None:
-                return agent
-            # ADR-0119: a new app chat starts on the owner's chat model.
-            choice = self._model_settings.effective_chat(
-                await uow.model_settings.current(principal)
+            variant = agent
+            if self._model_settings is not None:
+                choice = self._model_settings.effective_chat(
+                    await uow.model_settings.current(principal)
+                )
+                variant = chat_model_variant(agent, choice.model_policy)
+            refs = (
+                managed_refs
+                if managed_refs is not None
+                else await uow.skills.enabled_for_chat(principal)
             )
-            variant = chat_model_variant(agent, choice.model_policy)
+            variant = chat_skill_variant(variant, principal, refs)
             if variant is not agent:
                 await uow.agents.put(variant)
             return variant
@@ -523,7 +536,11 @@ class PublicSessionService:
             requested = UUID(agent_id)
         except ValueError as exc:
             raise NotFoundError("agent not found") from exc
-        return await uow.agents.latest_version(requested)
+        agent = await uow.agents.latest_version(requested)
+        owner = agent.metadata.get(CHAT_SKILL_OWNER)
+        if owner is not None and owner != [principal.tenant_id, principal.principal_id]:
+            raise NotFoundError("agent not found")
+        return agent
 
     async def create(
         self,
@@ -545,8 +562,14 @@ class PublicSessionService:
         if len(encoded) > 8 * 1024:
             raise SessionMetadataValidationError("session metadata exceeds 8 KiB")
         now = self._clock.now()
+        managed_refs = (
+            await self._managed_chat_refs(principal)
+            if self._managed_chat_refs is not None
+            and agent_id in {"general", str(self._default_agent.id)}
+            else None
+        )
         async with self._uow_factory() as uow:
-            agent = await self._resolve_agent(uow, agent_id, principal)
+            agent = await self._resolve_agent(uow, agent_id, principal, managed_refs)
             if browser_profile_id is not None:
                 profile = await uow.browser_profiles.get(browser_profile_id, principal)
                 if profile.status is not BrowserProfileStatus.READY:

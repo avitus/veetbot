@@ -11,17 +11,23 @@ from __future__ import annotations
 
 from dataclasses import replace
 from pathlib import Path
+from uuid import UUID
 
+import pytest
 import yaml
 
 from agent_core.bootstrap import build
+from agent_core.context.history import validate_tool_pairs
 from agent_core.domain.approvals import ApprovalResolutionType
+from agent_core.domain.events import conversation_items
 from agent_core.domain.messages import FakeModelScript, ScriptedToolCall, ScriptedTurn, StopReason
 from agent_core.domain.policies import ActionKind
 from agent_core.domain.runs import RunStatus
 from agent_core.domain.skills import SkillRef, SkillSource
+from agent_core.domain.views import TextContentBlock
 from agent_core.runtime.worker import DurableWorker
 from tests.integration.m2_support import database_settings
+from tests.integration.test_golden_journeys import _seed_memory
 
 
 def _skill_markdown(name: str) -> str:
@@ -37,13 +43,16 @@ def _skill_markdown(name: str) -> str:
     return f"---\n{metadata}---\nApply the durable authoring procedure."
 
 
+@pytest.mark.parametrize("managed", [False, True])
 async def test_postgres_authoring_approval_parks_resumes_and_records_provenance(
     tmp_path: Path,
+    managed: bool,
 ) -> None:
     settings = replace(
         database_settings(),
         skill_authoring_enabled=True,
         artifact_root=tmp_path / "artifacts",
+        managed_skills_root=tmp_path / "skills" if managed else None,
     )
     proposed = FakeModelScript(
         turns=[
@@ -112,9 +121,96 @@ async def test_postgres_authoring_approval_parks_resumes_and_records_provenance(
 
     assert completed.status is RunStatus.COMPLETED
     assert completed.final_message == "The skill proposal was approved."
-    assert revision.source is SkillSource.AGENT
+    assert revision.source is (SkillSource.MANAGED if managed else SkillSource.AGENT)
+    if managed:
+        source = tmp_path / "skills" / "durable-authoring" / "SKILL.md"
+        assert source.read_text() == _skill_markdown("durable-authoring")
     assert revision.revision == 1
     assert revision.authored_by_run_id == run_id
     assert revision.authored_by_principal_id == composition.principal.principal_id
     assert revision.authored_by_invocation_id is not None
     assert revision.authoring_idempotency_key is not None
+
+
+@pytest.mark.parametrize("approve", [True, False])
+async def test_owner_submits_reviewed_draft_in_general_chat(tmp_path: Path, approve: bool) -> None:
+    settings = replace(
+        database_settings(),
+        skill_authoring_enabled=True,
+        skill_background_review_enabled=False,
+        artifact_root=tmp_path / "archives",
+        managed_skills_root=tmp_path / "skills",
+    )
+    name = "final-cut-highlight-reel"
+    markdown = _skill_markdown(name) + "\n\nKeep the original takes.\n"
+    submission = f"/skill create {name}\n{markdown}"
+    script = FakeModelScript(
+        turns=[
+            ScriptedTurn(text="Review this draft.\n\n" + submission),
+            ScriptedTurn(text="Awaiting submission."),
+        ]
+    )
+    async with build(settings=settings, storage="postgres", script=script) as composition:
+        owner = composition.principal
+        memory_source = await composition.services.sessions.create(owner, "general", {})
+        await _seed_memory(
+            composition,
+            memory_source.id,
+            statement="My editing Mac runs Final Cut Pro.",
+            subject="editing Mac",
+        )
+        session = await composition.services.sessions.create(owner, "general", {})
+        worker = DurableWorker(
+            uow_factory=composition.uow_factory,
+            executor=composition.executor,
+            clock=composition.clock,
+            worker_id="skill-draft-worker",
+        )
+        draft = await composition.runs.submit("Draft a Final Cut highlight reel skill.", session.id)
+        assert await worker.run_once()
+        assert submission in ((await composition.runs.get(draft)).final_message or "")
+        assert not await composition.approvals.list_pending(run_id=draft)
+
+        async def submit() -> UUID:
+            result = await composition.services.runs.submit(
+                owner, session.id, [TextContentBlock(text=submission)], "reviewed-draft", None
+            )
+            return result.run_id
+
+        run = await submit()
+        assert await submit() == run
+        assert await worker.run_once()
+        parked = await composition.runs.get(run)
+        assert parked.status is RunStatus.WAITING_FOR_APPROVAL
+        assert parked.model_call_count == 0
+        (approval,) = await composition.approvals.list_pending(run_id=run)
+        assert approval.action_kind is ActionKind.SKILL_AUTHORING
+        assert "+Keep the original takes." in approval.arguments["canonical_diff"]
+        skill_file = tmp_path / "skills" / name / "SKILL.md"
+        assert not skill_file.exists()
+        await composition.approvals.resolve(
+            approval.id,
+            ApprovalResolutionType.APPROVE_ONCE if approve else ApprovalResolutionType.DENY,
+        )
+        assert await worker.run_once()
+        finished = await composition.runs.get(run)
+        assert finished.status is RunStatus.COMPLETED
+        assert finished.model_call_count == 0
+        events = await composition.runs.events(run)
+        validate_tool_pairs([item for event in events for item in conversation_items(event)])
+        async with composition.uow_factory() as uow:
+            plan = await uow.events.latest_before(
+                session.id, finished.seed_event_sequence, "context.plan.created", owner
+            )
+            assert plan is not None and plan.payload["plan"]["memory_snapshot"]
+        if approve:
+            assert f"{name}@1" in (finished.final_message or "")
+            assert skill_file.read_bytes() == markdown.encode()
+            fresh = await composition.services.sessions.create(owner, "general", {})
+            loaded, _ = await composition.skill_catalogs.load(
+                fresh.id, owner, name, None, (), frozenset()
+            )
+            assert "Keep the original takes." in loaded.content
+        else:
+            assert "denied" in (finished.final_message or "").lower()
+            assert not skill_file.exists()

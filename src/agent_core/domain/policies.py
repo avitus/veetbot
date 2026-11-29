@@ -127,6 +127,8 @@ class ProposedAction(BaseModel):
     origin_trust: TrustLevel
     # Trusted pipeline fact, distinct from the taint introduced by later tool results.
     newest_user_trust: TrustLevel | None = None
+    # The owner explicitly submitted this draft for one approval (ADR-0362).
+    submitted_skill_draft: bool = Field(default=False, exclude_if=lambda value: not value)
     target: ExecutionTarget
     evaluated_at: datetime
 

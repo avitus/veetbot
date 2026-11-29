@@ -32,6 +32,9 @@ title: Architecture Decisions
 - [ADR-0357: Open generated HTML pages beside a Mac chat (Proposed)](0357-generated-page-window.md)
 - [ADR-0358: One approval for a MagicPath design request (Proposed)](0358-magicpath-design-request-approval.md)
 - [ADR-0359: Edit selected footage on the Final Cut Mac (Proposed)](0359-mac-final-cut-editing.md)
+- [ADR-0360: Install a shared skill folder for general chats (Proposed)](0360-operator-skill-installation.md)
+- [ADR-0361: Manage skill packages from owner feedback (Proposed)](0361-manage-skills-from-owner-feedback.md)
+- [ADR-0362: Submit a reviewed skill draft in chat (Proposed)](0362-submit-reviewed-skill-drafts.md)
 
 ADRs record deliberate architectural decisions. They are canonical Markdown. A
 material architectural change requires a new ADR; requirements in the
