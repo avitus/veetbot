@@ -40,7 +40,14 @@ def dispatch(editor: Editor, request: Request, picker: FolderPicker) -> dict[str
         selection = picker.result()
         if selection and selection.get("status") == "awaiting_folder":
             return selection
-        return editor.inventory()
+        inventory = editor.inventory()
+        return {"coverage": editor.coverage.inspect(inventory), **inventory}
+    if isinstance(request, (Recommend, Cut)):
+        editor.active(request.grant)
+        inventory = editor.inventory()
+        coverage = editor.coverage.inspect(inventory)
+        if coverage["status"] != "complete":
+            return {"grant": request.grant, "status": "coverage_required", "coverage": coverage}
     if isinstance(request, Excerpt):
         return editor.excerpt(request.grant, request.shot, request.analyze)
     if isinstance(request, Recommend):
@@ -93,7 +100,7 @@ def playback_handler(editor: Editor) -> type[BaseHTTPRequestHandler]:
         def do_GET(self) -> None:
             match = re.fullmatch(
                 r"/([a-f0-9]{32})/([a-f0-9]{32})/"
-                r"(preview\.mp4|movie\.mp4|excerpt\.mp4|sheet\.jpg|timeline\.fcpxml)",
+                r"(preview\.mp4|movie\.mp4|excerpt\.mp4|sheet\.jpg|coverage\.json|[a-f0-9]{32}\.jpg|timeline\.fcpxml)",
                 self.path,
             )
             if self.headers.get("Host") != f"127.0.0.1:{editor.port}" or not match:
@@ -124,6 +131,7 @@ def playback_handler(editor: Editor) -> type[BaseHTTPRequestHandler]:
                     {
                         ".mp4": "video/mp4",
                         ".jpg": "image/jpeg",
+                        ".json": "application/json",
                         ".fcpxml": "application/xml",
                     }[path.suffix],
                 )

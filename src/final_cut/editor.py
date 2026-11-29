@@ -22,6 +22,7 @@ from typing import Any
 from urllib.parse import unquote, urlsplit
 
 from final_cut import media
+from final_cut.coverage import FolderCoverage
 from final_cut.plan import Change, Clip, Handle, Shot, revised, timeline, validate
 
 DTD = Path(
@@ -155,6 +156,7 @@ class Editor:
         self.state = state
         self.port = port
         self.model = model
+        self.coverage = FolderCoverage(self)
         state.mkdir(parents=True, exist_ok=True, mode=0o700)
         if state.is_symlink() or state.stat().st_uid != os.getuid() or state.stat().st_mode & 0o077:
             raise ValueError("Use a private state directory owned by this Mac account.")

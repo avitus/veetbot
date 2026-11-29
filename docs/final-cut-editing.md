@@ -19,6 +19,23 @@ chat can repeat those operations without another approval. Choosing another
 folder, rendering a cut or revision, and delivering or verifying a Final Cut
 project have their own approval cards.
 
+To check coverage first, say **“Scan my selected folder across each clip’s duration
+and show me the coverage report before choosing highlights.”** Inventory starts a
+background scan on the Mac. Ask for coverage again to see its progress. The Mac
+records decoded frames at the beginning, midpoint and end of each original,
+with additional samples about every five seconds, up to 33 frames per clip.
+For irregular timing it selects frames by their actual presentation times.
+Very short clips can have fewer distinct frames.
+
+Chat shows how many clips were sampled, pending, failed or unsupported. Its
+loopback report links frame numbers and timestamps to local JPEG contact sheets.
+The scan measures still-frame coverage. Playback-speed review, audio, camera
+shake and editorial ranking require a separate excerpt pass. The worker checks
+current coverage before recommending highlights or creating a rough cut. Earlier
+cut versions can still be revised. Completed samples survive worker restarts.
+A changed folder gets a fresh report. If a decode fails, restore the source or
+free local disk space, then reselect the folder to retry.
+
 Open the preview link in the Mac chat. Ask, “Hold the opening shot two
 seconds longer and cut the last interview answer.” Each revision returns
 a new preview. If a preview is damaged, ask to render the same edit again.
