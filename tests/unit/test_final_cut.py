@@ -560,3 +560,171 @@ def test_pending_picker_cannot_restore_revoked_or_replaced_grant(tmp_path: Path)
     with pytest.raises(ValueError, match="access changed"):
         editor.select(folder, share_notes=True, ticket=ticket)
     assert editor.active() == latest
+
+
+@pytest.mark.parametrize(
+    ("pts", "duration", "needs_copy"),
+    [
+        ([0, 20, 40], 50, False),
+        ([0, 10, 40], 60, True),
+        ([0, 20, 40], 100, True),
+    ],
+)
+def test_reader_uses_display_times_and_last_frame_end(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, pts: list[int], duration: int, needs_copy: bool
+) -> None:
+    import os
+
+    from final_cut import media
+
+    (tmp_path / "clip.mov").touch()
+    stream = {
+        "codec_type": "video",
+        "avg_frame_rate": "29/1",
+        "r_frame_rate": "30/1",
+        "time_base": "1/600",
+        "nb_frames": "3",
+        "width": 1280,
+        "height": 720,
+        "duration_ts": duration,
+    }
+    monkeypatch.setattr(media, "probe", lambda *a, **kw: {"streams": [stream]})
+    monkeypatch.setattr(media, "run", lambda *a, **kw: b"\n".join(str(p).encode() for p in pts))
+    directory = os.open(tmp_path, os.O_RDONLY)
+    try:
+        clip = media.inspect_clip("a" * 32, directory, "clip.mov")
+        assert clip.fps == "30" and clip.off_grid == needs_copy
+    finally:
+        os.close(directory)
+
+
+def test_large_mixed_catalog_remains_addressable_in_chat(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import json
+    import os
+
+    from final_cut import media
+
+    editor = Editor(tmp_path / "private", 1234)
+    folder = tmp_path / "footage"
+    folder.mkdir()
+    editor.select(folder)
+    for i in range(210):
+        (folder / f"{i}.mov").touch()
+
+    calls = 0
+
+    def inspect(grant: str, fd: int, name: str, *, deadline: float) -> Clip:
+        nonlocal calls
+        calls += 1
+        i = int(Path(name).stem)
+        identity = media.fingerprint(os.stat(name, dir_fd=fd))
+        return Clip(
+            id=media.clip_id(grant, name, identity),
+            name=name,
+            fps="24" if i == 1 else "30",
+            origin=0,
+            frames=120,
+            width=1280,
+            height=720,
+            fingerprint=identity,
+            channels=2,
+        )
+
+    monkeypatch.setattr(media, "inspect_clip", inspect)
+    result = editor.inventory()
+    assert result["total"] == 210 and result["unsupported"] == 0
+    assert len(result["clips"]) == 210 and len(json.dumps(result)) < 15500
+    clips = editor.clips(result["grant"])
+    assert len(clips) == 210 and all(c.fps == "30" for c in clips.values())
+    assert editor.inventory() == result
+    assert calls == 210
+    (folder / "1.mov").write_bytes(b"changed")
+    assert editor.inventory()["total"] == 210 and calls == 211
+
+
+def test_local_timing_copy_preserves_held_frames_and_pcm(tmp_path: Path) -> None:
+    import shutil
+    import subprocess
+
+    from final_cut import media
+
+    if not shutil.which("ffmpeg") or not shutil.which("ffprobe"):
+        pytest.skip("The native media fixture requires FFmpeg and FFprobe.")
+    raw = tmp_path / "raw"
+    raw.mkdir()
+    original = raw / "variable.mov"
+    # Luma identifies a frame. Frames 4 through 7 last two nominal periods each.
+    pixels = b"".join(bytes([20 + i * 12]) * (64 * 48) for i in range(16))
+    subprocess.run(
+        [
+            "ffmpeg",
+            "-v",
+            "error",
+            "-f",
+            "rawvideo",
+            "-pix_fmt",
+            "gray",
+            "-s",
+            "64x48",
+            "-r",
+            "30",
+            "-i",
+            "pipe:0",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=1000:sample_rate=48000:duration=0.666667",
+            "-vf",
+            "settb=1/30,setpts='if(lt(N,4),N,if(lt(N,8),2*N-4,N+4))'",
+            "-bsf:v",
+            "setts=duration=1",
+            "-fps_mode",
+            "vfr",
+            "-enc_time_base",
+            "1/30",
+            "-pix_fmt",
+            "yuv420p",
+            "-c:v",
+            "libx264",
+            "-qp",
+            "0",
+            "-bf",
+            "0",
+            "-c:a",
+            "pcm_s16le",
+            str(original),
+        ],
+        input=pixels,
+        check=True,
+    )
+    editor = Editor(tmp_path / "private", 1234)
+    grant = editor.select(raw)["grant"]
+    assert editor.inventory()["off_grid"] == 1
+    (clip,) = editor.clips(grant).values()
+    assert clip.working_file is not None and clip.frames == 20
+    with editor.directory(grant) as (directory, _), media.edit_source(directory, clip):
+        pass
+    working = Path(clip.working_file)
+
+    def decode(path: Path, *options: str) -> bytes:
+        return subprocess.check_output(
+            ["ffmpeg", "-nostdin", "-v", "error", "-i", str(path), *options, "-"]
+        )
+
+    video = ["-vf", "format=gray,crop=1:1:iw/2:ih/2", "-f", "rawvideo", "-fps_mode", "passthrough"]
+    source_frames = decode(original, *video)
+    frame_ids = [0, 1, 2, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 9, 10, 11, 12, 13, 14, 15]
+    actual = decode(working, *video)
+    assert all(abs(source_frames[i] - v) <= 3 for i, v in zip(frame_ids, actual, strict=True))
+    audio = ["-map", "0:a:0", "-c:a", "pcm_s16le", "-f", "s16le"]
+    assert decode(original, *audio) == decode(working, *audio)
+    assert fingerprint(original.stat()) == clip.fingerprint
+    assert working.as_uri().encode() in timeline(
+        "d" * 32,
+        [Shot(clip=clip.id, first=4, end=14)],
+        {clip.id: clip},
+        raw,
+        tmp_path / "cut.fcpbundle",
+    )

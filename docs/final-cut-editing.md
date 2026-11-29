@@ -20,9 +20,8 @@ a new preview. If a preview is damaged, ask to render the same edit again.
 Review and approve the replacement version before delivery. Once satisfied, say, “Deliver this version and open its
 project in Final Cut.” Veetbot returns the local movie and editable XML links.
 The movie uses the approved preview's exact bytes.
-There is no Final Cut Share click. The version's new library links to
-the originals by file path. Keep the originals in place and unchanged through
-import and reconciliation. Final Cut resolves links when it opens the project.
+There is no Final Cut Share click. The version's new library links to the originals or their local
+constant-rate working files. Keep both in place through import and reconciliation. Final Cut resolves links when it opens the project.
 
 To confirm the import, select the project in Final Cut, choose **File >
 Export XML**, and save it. Tell Veetbot “Verify this version against my
@@ -84,9 +83,20 @@ the remote end, confirm it has no listener before removing it and reconnecting.
 
 ## Supported footage and timing
 
-Use progressive, constant-rate, square-pixel SDR MOV, MP4 or M4V originals
-with one video track, up to one aligned audio track and at most one million frames per clip. A cut uses one
-source frame rate and raster size, at most 64 shots and up to ten minutes.
+Select up to 256 progressive, square-pixel SDR MOV, MP4 or M4V originals
+with one video track, up to one aligned audio track and up to one million
+frames per clip. The Mac checks presentation timestamps and the final frame's
+display duration. The most common nominal rate in the folder sets the editing
+grid. A clip already on that grid links directly to the original. For irregular
+timing or another nominal rate, the Mac samples the source by presentation time
+and creates a private, constant-rate MOV on first use. That working file keeps
+the source dimensions and natural sound, and starts at zero. The preview and
+Final Cut both use it. Keep the working files and originals available for
+existing projects.
+
+A timeline takes its dimensions from the opening shot. Other shots fit inside
+that frame with their aspect ratio preserved. A cut uses at most 64 shots and
+runs up to ten minutes.
 A source range uses a zero-based first frame and an exclusive end frame.
 Media without an audio track contributes silence. Source timecode is
 added when writing FCPXML. The worker validates version 1.10 against the

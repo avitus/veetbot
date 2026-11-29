@@ -40,3 +40,10 @@ Document the worker durably claims the version. An uncertain handoff is
 reconciled by comparing an owner-selected Final Cut XML export against
 the source identities, ranges, offsets and total duration. The owner can
 inspect the version's library before taking any manual recovery action.
+
+The owner also authorized local handling of irregularly timed originals.
+The reader validates the display-time grid and stream end before accepting
+a clip for direct use. Off-grid clips and clips at a different editing rate
+use a verified local working movie tied to the original's identity and the
+editing rate. The plan refers to the same representation for inspection,
+rendering, XML and import confirmation. Original files remain read-only.

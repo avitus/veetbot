@@ -6,6 +6,7 @@ import contextlib
 import fcntl
 import hashlib
 import json
+import math
 import os
 import stat
 import subprocess
@@ -13,6 +14,7 @@ import tempfile
 import time
 import uuid
 import xml.etree.ElementTree as ET
+from collections import Counter
 from collections.abc import Iterator
 from fractions import Fraction
 from pathlib import Path
@@ -95,11 +97,13 @@ def compare_export(
         if (
             url.scheme != "file"
             or url.netloc not in ("", "localhost")
-            or linked != original
+            or linked != c.media_path(folder)
             or not stat.S_ISREG(original.lstat().st_mode)
             or media.fingerprint(original.lstat()) != c.fingerprint
         ):
             raise ValueError("Final Cut export does not resolve to the selected original.")
+        if c.working_file:
+            media.copy_fingerprint(c, linked)
         for attr, expected in (
             ("offset", offset),
             ("start", c.origin + s.first),
@@ -205,6 +209,9 @@ class Editor:
                 "Folder selection is incomplete. Ask to select the footage folder again."
             )
         grant = self.active()
+        project = self.state / grant
+        timings = project / "native-timing-1.json"
+        cached = json.loads(timings.read_bytes()) if timings.exists() else {}
         clips: dict[str, Clip] = {}
         deadline = time.monotonic() + 240
         skipped = 0
@@ -220,24 +227,74 @@ class Editor:
                 }:
                     continue
                 try:
-                    if not stat.S_ISREG(os.stat(name, dir_fd=fd, follow_symlinks=False).st_mode):
+                    info = os.stat(name, dir_fd=fd, follow_symlinks=False)
+                    if not stat.S_ISREG(info.st_mode):
                         continue
-                    c = media.inspect_clip(grant, fd, name, deadline=deadline)
+                    key = media.clip_id(grant, name, media.fingerprint(info))
+                    c = (
+                        Clip.model_validate(cached[key])
+                        if key in cached
+                        else media.inspect_clip(grant, fd, name, deadline=deadline)
+                    )
                 except TimeoutError as exc:
                     raise ValueError(media.INVENTORY_TIMEOUT) from exc
                 except (ValueError, KeyError, OSError, ZeroDivisionError):
                     skipped += 1
                     continue
-                if len(clips) >= 128:
-                    raise ValueError("Select a folder with at most 128 clips.")
+                if len(clips) >= 256:
+                    raise ValueError("Select a folder with at most 256 clips.")
                 clips[c.id] = c
+        # Give a folder a common editing grid, retaining native originals when possible.
+        rates = Counter(c.fps for c in clips.values())
+        rate = max(rates, key=lambda r: (rates[r], Fraction(r))) if rates else "30"
+        current: dict[str, Clip] = {}
+        for c in clips.values():
+            if c.off_grid or c.fps != rate:
+                cid = hashlib.sha256(f"conform-1/{c.id}/{rate}".encode()).hexdigest()[:32]
+                duration = (
+                    Fraction(c.source_duration) if c.source_duration else c.frames / Fraction(c.fps)
+                )
+                frames = math.ceil(duration * Fraction(rate))
+                if not 0 < frames <= 1_000_000:
+                    skipped += 1
+                    continue
+                c = c.model_copy(
+                    update={
+                        "id": cid,
+                        "fps": rate,
+                        "frames": frames,
+                        "origin": 0,
+                        "working_file": str(project / "edit-media" / cid / (cid + ".mov")),
+                    }
+                )
+            current[c.id] = c
+        # Preserve pinned timelines if the dominant rate changes when files are added.
+        path = project / "clips.json"
+        old = self.clips(grant) if path.exists() else {}
+        sources = {(c.name, c.fingerprint) for c in current.values()}
+        history = {k: v for k, v in old.items() if (v.name, v.fingerprint) in sources}
+        history.update(current)
         with self.grant_lock(grant):
-            write_json(
-                self.state / grant / "clips.json", {k: v.model_dump() for k, v in clips.items()}
-            )
-        return {
+            write_json(timings, {k: v.model_dump() for k, v in clips.items()})
+            write_json(path, {k: v.model_dump() for k, v in history.items()})
+        summary = {
             "grant": grant,
             "unsupported": skipped,
+            "total": len(current),
+            "validated_originals": sum(not c.off_grid for c in current.values()),
+            "off_grid": sum(c.off_grid for c in current.values()),
+            "local_edit_copies": sum(c.working_file is not None for c in current.values()),
+        }
+        if len(current) > 128:
+            # Stay within the existing hosted MCP output budget, including its text envelope.
+            return {
+                **summary,
+                "fps": rate,
+                "clip_fields": ["id", "frames", "source_start", "audio_channels"],
+                "clips": [[c.id, c.frames, c.origin, c.channels] for c in current.values()],
+            }
+        return {
+            **summary,
             "clips": [
                 {
                     "id": c.id,
@@ -247,7 +304,7 @@ class Editor:
                     "seconds": float(c.frames / Fraction(c.fps)),
                     "audio_channels": c.channels,
                 }
-                for c in clips.values()
+                for c in current.values()
             ],
         }
 
@@ -272,7 +329,7 @@ class Editor:
             ["excerpt-1", shot.model_dump(), analyze, str(self.model)], sort_keys=True
         )
         dest = project / hashlib.sha256(cache_key.encode()).hexdigest()[:32]
-        with self.directory(grant) as (fd, _), media.source(fd, c.name, c.fingerprint) as source:
+        with self.directory(grant) as (fd, _), media.edit_source(fd, c) as source:
             if not dest.exists():
                 with tempfile.TemporaryDirectory(dir=project) as tmp:
                     work = Path(tmp)
@@ -364,7 +421,7 @@ class Editor:
             plan["replaces_damaged"] = version
         with self.directory(grant) as (fd, folder):
             for cid in {s.clip for s in shots}:
-                with media.source(fd, clips[cid].name, clips[cid].fingerprint):
+                with media.edit_source(fd, clips[cid]):
                     pass
             if not dest.exists():
                 with tempfile.TemporaryDirectory(dir=project) as tmp:
@@ -424,9 +481,11 @@ class Editor:
             with self.directory(grant) as (fd, _):
                 clips = self.clips(grant)
                 validate(shots, clips)
-                for s in shots:
-                    with media.source(fd, clips[s.clip].name, clips[s.clip].fingerprint):
-                        pass
+                for cid in {shot.clip for shot in shots}:
+                    c = clips[cid]
+                    with media.source(fd, c.name, c.fingerprint):
+                        if c.working_file:
+                            media.copy_fingerprint(c, Path(c.working_file))
             # The approved preview is already the full resolution, decoded-and-verified render.
             if not movie.exists():
                 os.link(preview, movie)

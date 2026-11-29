@@ -3,13 +3,17 @@
 from __future__ import annotations
 
 import contextlib
+import fcntl
 import hashlib
 import io
+import itertools
 import json
 import os
 import stat
 import subprocess
+import tempfile
 import time
+from collections.abc import Iterator
 from fractions import Fraction
 from pathlib import Path
 from typing import Any, BinaryIO
@@ -77,6 +81,10 @@ def fingerprint(info: os.stat_result) -> str:
     return f"{info.st_dev}:{info.st_ino}:{info.st_size}:{info.st_mtime_ns}"
 
 
+def clip_id(grant: str, name: str, identity: str) -> str:
+    return hashlib.sha256(f"{grant}/{name}/{identity}".encode()).hexdigest()[:32]
+
+
 def source(directory: int, name: str, expected: str | None = None) -> BinaryIO:
     if name != Path(name).name or name.startswith("."):
         raise ValueError("Invalid source name.")
@@ -112,10 +120,9 @@ def inspect_clip(grant: str, directory: int, name: str, *, deadline: float | Non
     if len(video) != 1 or len(audio) > 1:
         raise ValueError("Use one video track and at most one audio track.")
     v = video[0]
-    fps = Fraction(v["avg_frame_rate"])
+    fps = Fraction(v["r_frame_rate"])
     if (
         not 1 <= fps <= 120
-        or fps != Fraction(v["r_frame_rate"])
         or v.get("color_transfer") in {"smpte2084", "arib-std-b67"}
         or v.get("field_order", "progressive") not in ("unknown", "progressive")
         or v.get("sample_aspect_ratio", "1:1") not in ("1:1", "N/A")
@@ -152,17 +159,30 @@ def inspect_clip(grant: str, directory: int, name: str, *, deadline: float | Non
     # Compare in integer units to bound CPU time on million-frame sources.
     unit = tick.numerator * fps.numerator
     step = tick.denominator * fps.denominator
-    if len(pts) != frames or any(abs(t * unit - i * step) >= unit for i, t in enumerate(pts)):
-        raise ValueError("Variable-rate or discontinuous video. Use a constant-rate original.")
+    end_tick = int(v["duration_ts"])
+    if (
+        len(pts) != frames
+        or pts[0] != 0
+        or pts[-1] >= end_tick
+        or any(a == b for a, b in itertools.pairwise(pts))
+    ):
+        raise ValueError("Invalid or incomplete source presentation timestamps.")
+    duration = end_tick * tick
+    # The final sample can be partial. It must cover the last sample start
+    # and end within one nominal frame of the expected grid boundary.
+    off_grid = abs(duration * fps - frames) >= 1 or any(
+        abs(t * unit - i * step) >= unit for i, t in enumerate(pts)
+    )
     if deadline is not None:
         inventory_time_left(deadline)
     tc = v.get("tags", {}).get("timecode", "00:00:00:00")
-    digest = hashlib.sha256(f"{grant}/{name}/{info}".encode()).hexdigest()[:32]
     return Clip(
-        id=digest,
+        id=clip_id(grant, name, info),
         name=name,
         fingerprint=info,
         fps=str(fps),
+        source_duration=str(duration),
+        off_grid=off_grid,
         frames=frames,
         origin=timecode_frames(tc, fps),
         width=v["width"],
@@ -173,6 +193,130 @@ def inspect_clip(grant: str, directory: int, name: str, *, deadline: float | Non
 
 def ffmpeg(args: list[str], fds: tuple[int, ...] = ()) -> bytes:
     return run(["ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "error", "-n", *args], fds)
+
+
+def copy_fingerprint(clip: Clip, path: Path) -> str:
+    receipt = json.loads((path.parent / "verified.json").read_bytes())
+    if (
+        receipt["source"] != clip.fingerprint
+        or receipt["frames"] != clip.frames
+        or receipt["fps"] != clip.fps
+        or receipt["file"] != fingerprint(path.lstat())
+    ):
+        raise ValueError("The local editing copy changed. Restore it before using this edit.")
+    return str(receipt["file"])
+
+
+def prepare_copy(fd: int, clip: Clip, path: Path) -> None:
+    """Publish a verified master atomically. Concurrent requests reuse the winner."""
+    path.parent.parent.mkdir(mode=0o700, exist_ok=True)
+    with (path.parent.parent / (clip.id + ".lock")).open("a+b") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        if path.parent.exists():
+            copy_fingerprint(clip, path)
+            return
+        with tempfile.TemporaryDirectory(dir=path.parent.parent) as temp:
+            work = Path(temp) / "ready"
+            work.mkdir(mode=0o700)
+            output = work / path.name
+            filters = (
+                f"fps={clip.fps}:start_time=0:round=up,"
+                f"tpad=stop_mode=clone:stop=-1,trim=end_frame={clip.frames}"
+            )
+            samples = round(clip.frames * 48000 / Fraction(clip.fps))
+            audio = (
+                [
+                    "-map",
+                    "0:a:0",
+                    "-af",
+                    f"aresample=48000,apad,atrim=end_sample={samples}",
+                    "-c:a",
+                    "pcm_s24le",
+                ]
+                if clip.channels
+                else []
+            )
+            run(
+                [
+                    "ffmpeg",
+                    "-nostdin",
+                    "-hide_banner",
+                    "-loglevel",
+                    "error",
+                    "-xerror",
+                    "-n",
+                    "-threads",
+                    "2",
+                    "-filter_threads",
+                    "2",
+                    *source_args(fd),
+                    "-map",
+                    "0:v:0",
+                    *audio,
+                    "-map_metadata",
+                    "-1",
+                    "-vf",
+                    filters,
+                    "-c:v",
+                    "libx264",
+                    "-threads",
+                    "4",
+                    "-preset",
+                    "veryfast",
+                    "-crf",
+                    "16",
+                    "-write_tmcd",
+                    "0",
+                    str(output),
+                ],
+                (fd,),
+                timeout=240,
+            )
+            streams = probe(["-i", str(output)])["streams"]
+            video = streams[0]
+            sound = [s for s in streams if s["codec_type"] == "audio"]
+            if (
+                int(video["nb_frames"]) != clip.frames
+                or Fraction(video["avg_frame_rate"]) != Fraction(clip.fps)
+                or int(video["duration_ts"]) * Fraction(video["time_base"])
+                != clip.frames / Fraction(clip.fps)
+                or (video["width"], video["height"]) != (clip.width, clip.height)
+                or [s["channels"] for s in sound] != ([clip.channels] if clip.channels else [])
+                or any(
+                    int(s["duration_ts"]) * Fraction(s["time_base"]) != Fraction(samples, 48000)
+                    for s in sound
+                )
+            ):
+                raise ValueError("Local editing copy failed verification.")
+            if fingerprint(os.fstat(fd)) != clip.fingerprint:
+                raise ValueError("The original changed while preparing its editing copy.")
+            (work / "verified.json").write_text(
+                json.dumps(
+                    {
+                        "source": clip.fingerprint,
+                        "frames": clip.frames,
+                        "fps": clip.fps,
+                        "file": fingerprint(output.stat()),
+                    }
+                )
+            )
+            work.rename(path.parent)
+
+
+@contextlib.contextmanager
+def edit_source(directory: int, clip: Clip) -> Iterator[BinaryIO]:
+    with source(directory, clip.name, clip.fingerprint) as original:
+        if clip.working_file is None:
+            yield original
+            return
+        path = Path(clip.working_file)
+        prepare_copy(original.fileno(), clip, path)
+        parent = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            with source(parent, path.name, copy_fingerprint(clip, path)) as working:
+                yield working
+        finally:
+            os.close(parent)
 
 
 def sheet(fd: int, clip: Clip, first: int, end: int, output: Path) -> None:
@@ -212,19 +356,26 @@ def render(
     directory: int, shots: list[Shot], clips: dict[str, Clip], movie: Path, *, proxy: bool = False
 ) -> None:
     fps = validate(shots, clips)
+    first_clip = clips[shots[0].clip]
     inputs: list[str] = []
     filters: list[str] = []
     fds: list[int] = []
     with contextlib.ExitStack() as stack:
         for i, s in enumerate(shots):
             c = clips[s.clip]
-            fd = stack.enter_context(source(directory, c.name, c.fingerprint)).fileno()
+            fd = stack.enter_context(edit_source(directory, c)).fileno()
             fds.append(fd)
             inputs.extend(source_args(fd))
             scale = ",scale=-2:360" if proxy else ""
+            if not proxy and (c.width, c.height) != (first_clip.width, first_clip.height):
+                w, h = first_clip.width, first_clip.height
+                scale = (
+                    f",scale={w}:{h}:force_original_aspect_ratio=decrease:force_divisible_by=2,"
+                    f"pad={w}:{h}:(ow-iw)/2:(oh-ih)/2"
+                )
             filters.append(
                 f"[{i}:v:0]trim=start_frame={s.first}:end_frame={s.end},"
-                f"setpts=PTS-STARTPTS{scale},setsar=1[v{i}]"
+                f"settb=expr={fps.denominator}/{fps.numerator},setpts=N{scale},setsar=1[v{i}]"
             )
             start, end = (round(n * 48000 / fps) for n in (s.first, s.end))
             n_samples = round((s.end - s.first) * 48000 / fps)
@@ -244,7 +395,10 @@ def render(
             filters.append(a + f"[a{i}]")
         for label, flags in (("v", "v=1:a=0"), ("a", "v=0:a=1")):
             joins = "".join(f"[{label}{i}]" for i in range(len(shots)))
-            filters.append(joins + f"concat=n={len(shots)}:{flags}[{label}]")
+            chain = joins + f"concat=n={len(shots)}:{flags}"
+            if label == "v":
+                chain += f",settb=expr={fps.denominator}/{fps.numerator},setpts=N"
+            filters.append(chain + f"[{label}]")
         ffmpeg(
             [
                 *inputs,
