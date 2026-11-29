@@ -189,3 +189,25 @@ def test_excerpt_caps_media_work_before_reply(
     monkeypatch.setattr(media, "render", expire)
     with pytest.raises(ValueError, match="Excerpt timed out"):
         editor.excerpt(grant, Shot(clip=clip.id, first=0, end=24), True)
+
+
+def test_interrupted_revoke_cannot_resume_a_suspended_grant(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    folder = tmp_path / "footage"
+    folder.mkdir()
+    editor = Editor(tmp_path / "state", 1234)
+    previous = editor.select(folder)["grant"]
+    editor.begin_selection()
+    original = Path.unlink
+
+    def interrupt(path: Path, missing_ok: bool = False) -> None:
+        if path == editor.state / "active.json":
+            raise OSError("Interrupted before removing the active pointer.")
+        original(path, missing_ok=missing_ok)
+
+    monkeypatch.setattr(Path, "unlink", interrupt)
+    with pytest.raises(OSError, match="Interrupted"):
+        editor.revoke()
+    with pytest.raises(ValueError, match="selection is incomplete"):
+        editor.active(previous)

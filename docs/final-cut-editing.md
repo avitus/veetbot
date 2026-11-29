@@ -104,7 +104,11 @@ preview time limit, retry the cut to reuse completed copies. Both excerpt and
 preview requests have a shared 270-second processing limit per call.
 
 The reader writes its expanded clip index separately from an existing legacy
-index. For rollback, retain the Mac state and use this reader or later for
+index. Before a Mac worker downgrade, stop the worker and run the current
+release's `python -m final_cut.worker revoke` with its usual state directory.
+Complete revocation before starting the older binary, then select the folder
+again. This prevents an older worker from reopening a suspended grant.
+Retain the Mac state and use this reader or later for
 plans that reference conformed media. An older worker can use its legacy
 index for cuts it created.
 

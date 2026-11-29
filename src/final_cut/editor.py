@@ -147,8 +147,8 @@ class Editor:
 
     def revoke(self) -> None:
         with self.grant_lock():
-            (self.state / "pending-selection.json").unlink(missing_ok=True)
             (self.state / "active.json").unlink(missing_ok=True)
+            (self.state / "pending-selection.json").unlink(missing_ok=True)
 
     def begin_selection(self) -> str:
         ticket = uuid.uuid4().hex
