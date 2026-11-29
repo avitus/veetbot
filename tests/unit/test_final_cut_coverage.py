@@ -174,7 +174,14 @@ def test_failed_row_retries_after_backoff_and_preserves_completed_sheet(
     report = json.loads(path.read_bytes())
     report["clips"][cid]["retry_after"] = 0
     write_json(path, report)
-    completed: dict[str, object] = {"sheet": cid + ".jpg", "source_frames": [0, 1, 2]}
+    completed: dict[str, object] = {
+        "sheet": cid + ".jpg",
+        "source_frames": [0, 1, 2],
+        "source_frame_count": 3,
+        "timestamps_us": [0, 33333, 66667],
+        "editing_fps": "30",
+        "editing_frames": 3,
+    }
 
     def success(fd: int, clip: Clip, path: Path, *args: object) -> dict[str, object]:
         path.write_bytes(b"sheet")
@@ -185,7 +192,7 @@ def test_failed_row_retries_after_backoff_and_preserves_completed_sheet(
     editor.coverage.thread.join(5)
     assert editor.coverage.inspect(inv)["sampled_clips"] == 1
     monkeypatch.setattr(scanner, "sample", fail)
-    editor.coverage._scan(grant, directory, [clip], threading.Event())
+    editor.coverage._scan(grant, directory, [clip], threading.Event(), [cid], 0)
     assert json.loads(path.read_bytes())["clips"][cid] == completed
     old = directory
     editor.coverage.inspect({**inv, "clips": []})
@@ -241,3 +248,77 @@ def test_scan_cancels_and_reaps_a_decoder_when_the_grant_closes(tmp_path: Path) 
         )
     with pytest.raises(ProcessLookupError):
         os.kill(int(marker.read_text()), 0)
+
+
+@pytest.mark.parametrize("damaged", [b"truncated {", b"null", b'{"clips":[]}'])
+def test_corrupt_scan_report_rebuilds_under_the_same_grant(tmp_path: Path, damaged: bytes) -> None:
+    editor = Editor(tmp_path / "state", 59381)
+    folder = tmp_path / "raw"
+    folder.mkdir()
+    grant = editor.select(folder)["grant"]
+    inv = {"grant": grant, "clips": [], "unsupported": 0}
+    info = editor.coverage.inspect(inv)
+    path = editor.state / grant / info["report"].split("/")[-2] / "coverage.json"
+    path.write_bytes(damaged)
+    result = editor.coverage.inspect(inv)
+    assert result["status"] == "incomplete" and result["sampled_clips"] == 0
+    assert json.loads(path.read_bytes())["source_ids"] == []
+    assert path.with_suffix(".invalid").read_bytes() == damaged
+
+
+def test_scan_time_budget_checkpoints_and_resumes_unfinished_clips(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from types import SimpleNamespace
+
+    editor = Editor(tmp_path / "state", 59381)
+    folder = tmp_path / "raw"
+    folder.mkdir()
+    grant = editor.select(folder)["grant"]
+    clips = {}
+    for name in ("one.mov", "two.mov"):
+        src = folder / name
+        src.touch()
+        fp = media.fingerprint(src.stat())
+        cid = media.clip_id(grant, name, fp)
+        clips[cid] = Clip(
+            id=cid,
+            name=name,
+            fingerprint=fp,
+            fps="30",
+            frames=1,
+            origin=0,
+            width=32,
+            height=32,
+            channels=0,
+        )
+    monkeypatch.setattr(editor, "clips", lambda _: clips)
+    inv = {"grant": grant, "clips": [{"id": cid} for cid in clips], "unsupported": 0}
+    elapsed = [0]
+    monkeypatch.setattr(
+        scanner, "time", SimpleNamespace(monotonic=lambda: elapsed[0], time=time.time)
+    )
+    seen = []
+
+    def sample(fd: int, clip: Clip, path: Path, *args: object) -> dict[str, object]:
+        seen.append(clip.id)
+        elapsed[0] += 901
+        path.write_bytes(b"sheet")
+        return {
+            "source_frames": [0],
+            "timestamps_us": [0],
+            "sheet": clip.id + ".jpg",
+            "source_frame_count": 1,
+            "editing_frames": 1,
+            "editing_fps": "30",
+        }
+
+    monkeypatch.setattr(scanner, "sample", sample)
+    editor.coverage.inspect(inv)
+    assert editor.coverage.thread
+    editor.coverage.thread.join(5)
+    status = editor.coverage.inspect(inv)
+    assert status["status"] == "resuming_after_budget" and status["sampled_clips"] == 1
+    editor.coverage.thread.join(5)
+    assert editor.coverage.inspect(inv)["status"] == "complete"
+    assert seen == list(clips)

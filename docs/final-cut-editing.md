@@ -40,6 +40,10 @@ under their existing permissions. Long clips get a decode budget based on their
 duration and frame count. Changing the selection cancels an active decode.
 If a scan fails, restore the source or free local disk space. Ask for inventory
 again after a minute to retry unfinished clips under the same folder grant.
+A background batch runs for up to 15 minutes, extended when its first clip
+needs a longer probe and decode budget. Checking inventory resumes unfinished
+clips after this limit. If the current report is corrupt, the Mac keeps one
+diagnostic copy and rebuilds its coverage before allowing highlight selection.
 
 Open the preview link in the Mac chat. Ask, “Hold the opening shot two
 seconds longer and cut the last interview answer.” Each revision returns
