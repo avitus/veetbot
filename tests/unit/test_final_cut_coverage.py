@@ -484,3 +484,102 @@ def test_cut_renders_rewritten_source_in_a_fresh_working_master(
     assert (
         new_version != old_version and (editor.state / grant / old_version / "preview.mp4").exists()
     )
+
+
+def test_cut_refuses_native_rewrite_before_publication(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from final_cut.editor import write_json
+
+    editor = Editor(tmp_path / "state", 59381)
+    folder = tmp_path / "raw"
+    folder.mkdir()
+    grant = editor.select(folder)["grant"]
+    original = folder / "native.mov"
+    original.write_bytes(b"before")
+    before = original.stat()
+    clip = Clip(
+        id="c" * 32,
+        name=original.name,
+        fingerprint=media.fingerprint(before),
+        source_ctime_ns=before.st_ctime_ns,
+        fps="30",
+        frames=30,
+        origin=0,
+        width=32,
+        height=32,
+        channels=0,
+    )
+    write_json(editor.state / grant / "clips.json", {clip.id: clip.model_dump()})
+
+    def render(fd: int, shots: list[Shot], clips: dict[str, Clip], path: Path) -> None:
+        original.write_bytes(b"after!")
+        os.utime(original, ns=(before.st_atime_ns, before.st_mtime_ns))
+        path.write_bytes(b"encoded")
+
+    monkeypatch.setattr(media, "render", render)
+    monkeypatch.setattr(media, "run", lambda *args: b"")
+    with pytest.raises(ValueError, match="source changed"):
+        editor.cut(grant, [Shot(clip=clip.id, first=0, end=10)])
+    assert not list((editor.state / grant).glob("*/preview.mp4"))
+
+
+def test_failed_report_write_preserves_committed_bytes_and_cleans_scratch(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from final_cut.editor import write_json
+
+    path = tmp_path / "coverage.json"
+    write_json(path, {"committed": True})
+
+    def fail(*args: object) -> None:
+        raise OSError("Disk full")
+
+    monkeypatch.setattr(os, "fsync", fail)
+    for _ in range(2):
+        with pytest.raises(OSError):
+            write_json(path, {})
+    assert list(tmp_path.iterdir()) == [path]
+    assert json.loads(path.read_bytes()) == {"committed": True}
+
+
+def test_new_registry_preserves_saved_v2_references_and_rollback_bytes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from final_cut.editor import write_json
+
+    editor = Editor(tmp_path / "state", 59381)
+    folder = tmp_path / "raw"
+    folder.mkdir()
+    original = folder / "take.mov"
+    original.touch()
+    grant = editor.select(folder)["grant"]
+    old_id = "e" * 32
+    old = Clip(
+        id=old_id,
+        name=original.name,
+        fingerprint=media.fingerprint(original.stat()),
+        fps="30",
+        frames=30,
+        origin=0,
+        width=32,
+        height=32,
+        channels=0,
+    )
+    v2 = editor.state / grant / "clips-v2.json"
+    write_json(v2, {old_id: old.model_dump(exclude={"source_ctime_ns"})})
+    original_registry = v2.read_bytes()
+    version = "a" * 32
+    project = editor.state / grant / version
+    project.mkdir()
+    write_json(project / "plan.json", {"shots": [Shot(clip=old_id, first=0, end=1).model_dump()]})
+    monkeypatch.setattr(media, "inspect_clip", lambda *args, **kwargs: old)
+    new_id = editor.inventory()["clips"][0]["id"]
+    assert new_id != old_id
+    assert editor.plan(grant, version)[0].clip in editor.clips(grant)
+    assert editor.clips(grant)[new_id].source_ctime_ns == original.stat().st_ctime_ns
+    assert v2.read_bytes() == original_registry and old_id in json.loads(original_registry)
+    editor.revoke()
+    with pytest.raises(ValueError, match="revoked"):
+        editor.plan(grant, version)
+    assert editor.select(folder)["grant"] != grant

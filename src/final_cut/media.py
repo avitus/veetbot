@@ -409,6 +409,11 @@ def edit_source(directory: int, clip: Clip) -> Iterator[BinaryIO]:
     with source(directory, clip.name, clip.fingerprint, clip.source_ctime_ns) as original:
         if clip.working_file is None:
             yield original
+            info = os.fstat(original.fileno())
+            if fingerprint(info) != clip.fingerprint or (
+                clip.source_ctime_ns is not None and info.st_ctime_ns != clip.source_ctime_ns
+            ):
+                raise ValueError("A source changed during encoding. Inspect the folder again.")
             return
         path = Path(clip.working_file)
         prepare_copy(original.fileno(), clip, path)

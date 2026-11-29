@@ -55,11 +55,13 @@ def check_review_capacity(project: Path, addition: int = 1) -> None:
 
 
 def write_json(path: Path, value: Any) -> None:
-    with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as output:
-        output.write(json.dumps(value, sort_keys=True).encode())
-        output.flush()
-        os.fsync(output.fileno())
-    os.replace(output.name, path)
+    with contextlib.ExitStack() as cleanup:
+        with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as output:
+            cleanup.callback(Path(output.name).unlink, missing_ok=True)
+            output.write(json.dumps(value, sort_keys=True).encode())
+            output.flush()
+            os.fsync(output.fileno())
+        os.replace(output.name, path)
 
 
 def movie_digest(path: Path) -> str:
@@ -314,8 +316,8 @@ class Editor:
                 )
             current[c.id] = c
         # Preserve pinned timelines if the dominant rate changes when files are added.
-        path = project / "clips-v2.json"
-        old = self.clips(grant) if path.exists() or (project / "clips.json").exists() else {}
+        path = project / "clips-v3.json"
+        old = self.clips(grant, allow_empty=True)
         sources = {(c.name, c.fingerprint): c.source_ctime_ns for c in clips.values()}
         history = {
             k: v
@@ -358,14 +360,15 @@ class Editor:
             ],
         }
 
-    def clips(self, grant: str) -> dict[str, Clip]:
+    def clips(self, grant: str, *, allow_empty: bool = False) -> dict[str, Clip]:
         self.active(grant)
-        path = self.state / grant / "clips-v2.json"
-        if not path.exists():
-            path = self.state / grant / "clips.json"
-        if not path.exists():
-            raise ValueError("Inspect the selected folder first.")
-        return {k: Clip.model_validate(v) for k, v in json.loads(path.read_bytes()).items()}
+        for filename in ("clips-v3.json", "clips-v2.json", "clips.json"):
+            path = self.state / grant / filename
+            if path.exists():
+                return {k: Clip.model_validate(v) for k, v in json.loads(path.read_bytes()).items()}
+        if allow_empty:
+            return {}
+        raise ValueError("Inspect the selected folder first.")
 
     def url(self, grant: str, artifact: Path) -> str:
         return f"http://127.0.0.1:{self.port}/{grant}/{artifact.parent.name}/{artifact.name}"
@@ -502,7 +505,8 @@ class Editor:
                 break
             plan["replaces_damaged"] = version
         with self.directory(grant) as (fd, folder):
-            for cid in {s.clip for s in shots}:
+            used_ids = {s.clip for s in shots}
+            for cid in used_ids:
                 with media.edit_source(fd, clips[cid]):
                     pass
             if not dest.exists():
@@ -525,6 +529,12 @@ class Editor:
                     media.render(fd, shots, clips, work / "preview.mp4")
                     write_json(work / "verified.json", movie_digest(work / "preview.mp4"))
                     with self.grant_lock(grant):
+                        for cid in used_ids:
+                            clip = clips[cid]
+                            with media.source(
+                                fd, clip.name, clip.fingerprint, clip.source_ctime_ns
+                            ):
+                                pass
                         media.media_time_left()
                         work.rename(dest)
         return {

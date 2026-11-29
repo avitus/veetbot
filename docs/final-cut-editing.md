@@ -152,8 +152,13 @@ preview requests have a shared 270-second processing limit per call.
 For a new rough cut, rechecking inventory, verifying coverage, and rendering
 all use that same deadline.
 
-The reader writes its expanded clip index separately from an existing legacy
-index. Before a Mac worker downgrade, stop the worker and run the current
+The reader writes generation-bound records to a separate version-three index.
+It can read the prior two index formats and leaves them intact for older
+readers. Older readers can reopen the cuts they created with their own index.
+Cuts using generation-bound handles require the current reader. A native
+render rechecks its open source after encoding and reopens the selected
+originals immediately before publishing. For older records it checks device,
+inode, size and modification time. New records also check change time. Before a Mac worker downgrade, stop the worker and run the current
 release's `python -m final_cut.worker revoke` with its usual state directory.
 Complete revocation before starting the older binary, then select the folder
 again. This prevents an older worker from reopening a suspended grant.
