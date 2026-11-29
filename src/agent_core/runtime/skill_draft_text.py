@@ -1,0 +1,86 @@
+"""Hold a generated skill command until its complete package can be checked."""
+
+from __future__ import annotations
+
+import re
+from collections.abc import Callable
+
+from agent_core.domain.errors import SkillValidationError
+
+_FENCE = re.compile(r" {0,3}(`{3,}|~{3,})([^\r\n]*)\r?\n?")
+_COMMAND = re.compile(r"[ \t]*/skill[ \t]+create[ \t]+(\S+)[ \t]*\r?\n?")
+
+
+class SkillDraftText:
+    def __init__(self, prepare: Callable[[str, str], str]) -> None:
+        self.prepare = prepare
+        self.fence = ""
+        self.header = ""
+        self.name = ""
+        self.body: list[str] = []
+        self.pending = ""
+        self.mid_line = False
+
+    def _emit(self, text: str) -> str:
+        if self.header:
+            self.body.append(text)
+            return ""
+        return text
+
+    def _review(self) -> str:
+        try:
+            return self.header + self.prepare(self.name, "".join(self.body))
+        except SkillValidationError as exc:
+            return f"The draft needs a revision before review ({exc}).\n"
+        finally:
+            self.header = ""
+            self.body.clear()
+
+    def _line(self, line: str) -> str:
+        marker = _FENCE.fullmatch(line)
+        if marker:
+            fence, info = marker.groups()
+            if self.fence and fence.startswith(self.fence) and not info.strip():
+                self.fence = ""
+                return (self._review() if self.header else "") + line
+            if not self.fence and not self.header:
+                self.fence = fence
+        command = _COMMAND.fullmatch(line)
+        if command and not self.header:
+            self.header = line
+            self.name = command[1]
+            return ""
+        return self._emit(line)
+
+    def feed(self, text: str) -> str:
+        output = []
+        for fragment in text.splitlines(keepends=True):
+            complete = fragment.endswith("\n")
+            if self.mid_line:
+                output.append(self._emit(fragment))
+                self.mid_line = not complete
+                continue
+            line = self.pending + fragment
+            self.pending = ""
+            if complete:
+                output.append(self._line(line))
+                continue
+            start = line.lstrip(" \t")
+            if not start or start.startswith(("`", "~", "/skill")) or "/skill".startswith(start):
+                self.pending = line
+            else:
+                output.append(self._emit(line))
+                self.mid_line = True
+        return "".join(output)
+
+    def finish(self) -> str:
+        tail = self._line(self.pending) if self.pending else ""
+        if self.header:
+            if self.fence:
+                tail += "The draft ended before its closing code fence. Please regenerate it.\n"
+            else:
+                tail += self._review()
+        self.pending = self.header = self.fence = ""
+        self.mid_line = False
+        self.body.clear()
+        return tail

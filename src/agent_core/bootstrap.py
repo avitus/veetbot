@@ -5905,6 +5905,7 @@ async def _compose(
             if follow_up_runs is not None:
                 await follow_up_runs.dispatch_promoted(run_id)
 
+        draft_validator = SkillPackageValidator(ConservativeTokenEstimator())
         executor = RunExecutor(
             principal=principal,
             release_id=settings.release_id,
@@ -5927,7 +5928,8 @@ async def _compose(
             dispatch_tools=pipeline.dispatch,
             add_open_question=working_state.add_question,
             seed_checkpoint=checkpoint_seeder,
-            validate_skill_package=SkillPackageValidator(ConservativeTokenEstimator()).validate,
+            validate_skill_package=draft_validator.validate,
+            prepare_skill_markdown=draft_validator.prepare_review_markdown,
             on_token=token_slot.set,
             on_token_complete=token_slot.discard,
             on_run_complete=complete_run_resources,

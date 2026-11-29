@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import re
-from collections.abc import AsyncIterable, AsyncIterator
+from collections.abc import AsyncIterable, AsyncIterator, Callable
 
 from agent_core.domain.messages import (
     AssistantMessage,
@@ -16,6 +16,7 @@ from agent_core.domain.messages import (
     TextPart,
 )
 from agent_core.domain.policies import TrustLevel
+from agent_core.runtime.skill_draft_text import SkillDraftText
 
 _OPEN = '<untrusted trust="'
 _CLOSE = "</untrusted:"
@@ -93,8 +94,25 @@ def clean_response_text(text: str) -> str:
     return scrubber.feed(text) + scrubber.finish()
 
 
-def _clean_message(message: AssistantMessage) -> AssistantMessage:
-    scrubber = _EnvelopeFilter()
+type PrepareMarkdown = Callable[[str, str], str]
+
+
+class _ReplyFilter:
+    def __init__(self, prepare: PrepareMarkdown | None) -> None:
+        self.envelope = _EnvelopeFilter()
+        self.draft = SkillDraftText(prepare) if prepare else None
+
+    def feed(self, text: str) -> str:
+        clean = self.envelope.feed(text)
+        return self.draft.feed(clean) if self.draft else clean
+
+    def finish(self) -> str:
+        clean = self.envelope.finish()
+        return self.draft.feed(clean) + self.draft.finish() if self.draft else clean
+
+
+def _clean_message(message: AssistantMessage, prepare: PrepareMarkdown | None) -> AssistantMessage:
+    scrubber = _ReplyFilter(prepare)
     content: list[ContentPart] = []
     last_text: TextPart | None = None
     for part in message.content:
@@ -111,15 +129,19 @@ def _clean_message(message: AssistantMessage) -> AssistantMessage:
     return message.model_copy(update={"content": content})
 
 
-def _clean_turn(turn: ModelTurn) -> ModelTurn:
+def _clean_turn(turn: ModelTurn, prepare: PrepareMarkdown | None) -> ModelTurn:
     return turn.model_copy(
         update={
-            "assistant_messages": [_clean_message(message) for message in turn.assistant_messages]
+            "assistant_messages": [
+                _clean_message(message, prepare) for message in turn.assistant_messages
+            ]
         }
     )
 
 
-async def response_text_stream(source: AsyncIterable[ModelEvent]) -> AsyncIterator[ModelEvent]:
+async def response_text_stream(
+    source: AsyncIterable[ModelEvent], prepare: PrepareMarkdown | None = None
+) -> AsyncIterator[ModelEvent]:
     """Filter an already validated attempt before callbacks, history and checkpoints.
 
     Each text item gets a fresh buffer. Usage may arrive between its deltas;
@@ -128,7 +150,7 @@ async def response_text_stream(source: AsyncIterable[ModelEvent]) -> AsyncIterat
     Tool arguments, reasoning, usage and all message trust labels are unchanged.
     """
 
-    scrubber = _EnvelopeFilter()
+    scrubber = _ReplyFilter(prepare)
     active: TextDeltaEvent | None = None
     sequence = 0
     async for event in source:
@@ -148,8 +170,10 @@ async def response_text_stream(source: AsyncIterable[ModelEvent]) -> AsyncIterat
                 continue
             event = event.model_copy(update={"text": text})
         elif isinstance(event, ModelCompletedEvent):
-            event = event.model_copy(update={"turn": _clean_turn(event.turn)})
+            event = event.model_copy(update={"turn": _clean_turn(event.turn, prepare)})
         elif isinstance(event, ModelFailedEvent) and event.partial_turn is not None:
-            event = event.model_copy(update={"partial_turn": _clean_turn(event.partial_turn)})
+            event = event.model_copy(
+                update={"partial_turn": _clean_turn(event.partial_turn, prepare)}
+            )
         yield event.model_copy(update={"sequence": sequence})
         sequence += 1

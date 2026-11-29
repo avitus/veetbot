@@ -1614,9 +1614,13 @@ agent-authored identities in the tenant.
 
 To create a skill from a document, ask in a general chat, “Draft a skill named
 `final-cut-highlight-reel` from the Final Cut editing guide.” Veetbot can read
-the guide while preparing the draft. Review the code block and request any
-changes. Send the contents of the final block as a new message in that chat.
-For example:
+the guide while preparing the draft. Before showing the copyable command,
+Veetbot validates the complete package. If the description puts the manifest
+over its 75-token budget, Veetbot shortens the description and checks the
+package again. The instructions and required tools are preserved. If the
+draft still fails validation, the chat reports the reason. Review the
+validated block and request any changes. Send the contents of the final block
+as a new message in that chat. For example:
 
 ```text
 /skill create final-cut-highlight-reel

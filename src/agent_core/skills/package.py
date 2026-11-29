@@ -8,6 +8,8 @@ import os
 import re
 import stat
 import tarfile
+import unicodedata
+from collections.abc import Iterator
 from pathlib import Path, PurePosixPath
 
 import yaml
@@ -15,6 +17,7 @@ import zstandard
 from pydantic import ValidationError
 
 from agent_core.context.estimator import canonical_json_bytes
+from agent_core.domain.canonical import canonical_value
 from agent_core.domain.errors import SkillValidationError
 from agent_core.domain.skills import (
     SKILL_NAME_PATTERN,
@@ -112,12 +115,66 @@ def _canonical_archive(members: tuple[SkillPackageMember, ...]) -> bytes:
     )
 
 
+def _description_candidates(manifest: SkillManifest) -> Iterator[str]:
+    text = unicodedata.normalize("NFC", " ".join(manifest.description.split()))
+    if not text:
+        raise _refuse("description.length", "supply a description of this skill")
+    if len(text) <= 500:
+        yield text
+    # Prefer complete sentences or clauses, then try progressively shorter excerpts.
+    prefix = text[:500]
+    for match in re.finditer(r"(?<=[.!?]) ", prefix):
+        yield prefix[: match.start()]
+    for match in re.finditer(r"[,;:] ", prefix):
+        yield prefix[: match.start()] + "."
+    for match in reversed(list(re.finditer(" ", prefix))):
+        yield prefix[: match.start()].rstrip(",;:.") + "…"
+    yield manifest.name.replace("-", " ").capitalize() + "."
+
+
 class SkillPackageValidator:
     def __init__(self, estimator: TokenEstimator) -> None:
         self._estimator = estimator
 
     def _text_tokens(self, text: str) -> int:
         return self._estimator.estimate_text(text, "skill-validation")
+
+    def _metadata_tokens(self, manifest: SkillManifest) -> int:
+        return self._text_tokens(canonical_json_bytes(manifest.model_dump(mode="json")).decode())
+
+    def prepare_review_markdown(self, name: str, markdown: str) -> str:
+        """Validate the preview and shorten only its description if necessary."""
+        if canonical_value(markdown) != markdown:
+            raise _refuse("manifest.encoding", "use NFC text for a copyable draft")
+        package = SkillPackage.from_markdown(name, markdown)
+        try:
+            self.validate(package)
+        except SkillValidationError as exc:
+            if exc.rule not in {"metadata.tokens", "description.length"}:
+                raise
+        else:
+            return markdown
+
+        manifest, _ = _parse_skill_markdown(package.members[0].data)
+        for candidate in _description_candidates(manifest):
+            shortened = manifest.model_copy(update={"description": candidate})
+            if self._metadata_tokens(shortened) <= MAX_METADATA_TOKENS:
+                lines = markdown.splitlines(keepends=True)
+                closing = next(i for i in range(1, len(lines)) if lines[i].splitlines()[0] == "---")
+                fields = shortened.model_dump(mode="json", exclude_unset=True)
+                header = yaml.safe_dump(
+                    fields,
+                    sort_keys=False,
+                    allow_unicode=True,
+                    width=1000,
+                    line_break="\r\n" if lines[0].endswith("\r\n") else "\n",
+                )
+                revised = lines[0] + header + "".join(lines[closing:])
+                self.validate(SkillPackage.from_markdown(name, revised))
+                return revised
+        raise _refuse(
+            "metadata.tokens", "the remaining metadata leaves too little room for a description"
+        )
 
     def validate(self, package: SkillPackage) -> ValidatedSkillPackage:
         if SKILL_NAME_PATTERN.fullmatch(package.directory_name) is None:
@@ -164,9 +221,7 @@ class SkillPackageValidator:
                 "body.tokens",
                 f"body measures {body_tokens} tokens; maximum is {MAX_BODY_TOKENS}",
             )
-        metadata_tokens = self._text_tokens(
-            canonical_json_bytes(manifest.model_dump(mode="json")).decode("utf-8")
-        )
+        metadata_tokens = self._metadata_tokens(manifest)
         if metadata_tokens > MAX_METADATA_TOKENS:
             raise _refuse(
                 "metadata.tokens",
