@@ -384,7 +384,7 @@ def test_cut_spends_one_reply_window_on_inventory_and_render(
 
     def inventory(expected_grant: str) -> dict[str, object]:
         elapsed[0] += 230
-        return {"grant": grant}
+        return {"grant": grant, "clips": [{"id": "b" * 32}]}
 
     monkeypatch.setattr(editor, "inventory", inventory)
     monkeypatch.setattr(editor.coverage, "inspect", lambda _: {"status": "complete"})
@@ -399,3 +399,88 @@ def test_cut_spends_one_reply_window_on_inventory_and_render(
     shot = Shot(clip="b" * 32, first=0, end=1)
     with pytest.raises(ValueError, match="Preview timed out"):
         dispatch(editor, Cut(operation="cut", grant=grant, shots=[shot]), FolderPicker(editor))
+
+
+@pytest.mark.skipif(
+    not shutil.which("ffmpeg") or not shutil.which("ffprobe"), reason="Requires FFmpeg."
+)
+def test_cut_renders_rewritten_source_in_a_fresh_working_master(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    folder = tmp_path / "raw"
+    folder.mkdir()
+    source = folder / "take.mov"
+
+    def fixture(path: Path, color: str, fps: int) -> None:
+        subprocess.run(
+            [
+                "ffmpeg",
+                "-v",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                f"color=c={color}:s=64x48:r={fps}",
+                "-frames:v",
+                "24",
+                "-c:v",
+                "rawvideo",
+                "-pix_fmt",
+                "rgb24",
+                "-threads",
+                "1",
+                str(path),
+            ],
+            check=True,
+        )
+
+    fixture(source, "black", 24)
+    fixture(tmp_path / "replacement.mov", "white", 24)
+    for name in ("one.mov", "two.mov"):
+        fixture(folder / name, "red", 30)
+    editor = Editor(tmp_path / "state", 59381)
+    grant = editor.select(folder)["grant"]
+    run = media.run
+
+    def media_run(argv: list[str], *args: object, **kwargs: object) -> bytes:
+        if argv[0] == "/usr/bin/xmllint":
+            return b""  # The Final Cut DTD lives on the editing Mac.
+        return run(argv, *args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(media, "run", media_run)
+
+    def cut() -> tuple[str, int]:
+        listed = editor.inventory()["clips"]
+        clips = editor.clips(grant)
+        take = next(clips[row["id"]] for row in listed if clips[row["id"]].name == source.name)
+        assert take.working_file
+        version = editor.cut(grant, [Shot(clip=take.id, first=0, end=12)])["version"]
+        preview = editor.state / grant / version / "preview.mp4"
+        pixel = subprocess.check_output(
+            [
+                "ffmpeg",
+                "-v",
+                "error",
+                "-i",
+                str(preview),
+                "-frames:v",
+                "1",
+                "-vf",
+                "scale=1:1,format=gray",
+                "-f",
+                "rawvideo",
+                "-",
+            ]
+        )
+        return version, pixel[0]
+
+    old_version, dark = cut()
+    before = source.stat()
+    source.write_bytes((tmp_path / "replacement.mov").read_bytes())
+    os.utime(source, ns=(before.st_atime_ns, before.st_mtime_ns))
+    assert media.fingerprint(source.stat()) == media.fingerprint(before)
+    new_version, light = cut()
+    assert dark < 20 and light > 230
+    assert (
+        new_version != old_version and (editor.state / grant / old_version / "preview.mp4").exists()
+    )

@@ -49,8 +49,16 @@ snapshot. While reading the decoder pipes it caps timestamp output at 32 MiB
 and one million records per clip, and pixel output at the selected thumbnails’
 combined byte count. The Mac also checks the filesystem change time before
 reusing coverage. Replacing bytes in place while restoring the modification
-time starts a fresh scan and keeps the same public clip handles. Keep source
-files unchanged when revisiting a saved edit.
+time starts a fresh scan and assigns the changed clip a new handle and
+working-movie path. Current highlights accept only current handles. Earlier
+renders and working movies stay in their version directories. Keep originals
+unchanged when revisiting a saved edit. The first inventory after this upgrade
+also issues generation-bound handles for existing footage.
+
+Each background decoder has a 24-hour maximum, including on unusually long
+footage. A batch allowing its first clip the maximum probe and decode time
+ends within 48 hours plus one minute. The next inventory resumes unfinished
+work. Unsupported files require a change to the folder or selection.
 
 Open the preview link in the Mac chat. Ask, “Hold the opening shot two
 seconds longer and cut the last interview answer.” Each revision returns

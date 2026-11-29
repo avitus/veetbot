@@ -116,7 +116,10 @@ def _decode(
 
 
 def _decode_seconds(clip: Clip) -> int:
-    return max(180, 2 * math.ceil(clip.frames / Fraction(clip.fps)), math.ceil(clip.frames / 4))
+    duration_budget = max(
+        180, 2 * math.ceil(clip.frames / Fraction(clip.fps)), math.ceil(clip.frames / 4)
+    )
+    return min(24 * 3600, duration_budget)
 
 
 def sample(fd: int, clip: Clip, sheet: Path, check_active: Callable[[], None]) -> dict[str, Any]:
@@ -311,6 +314,10 @@ def _expire_old_reports(state: Path, current: Path) -> None:
             shutil.rmtree(directory)
 
 
+def inventory_ids(inventory: dict[str, Any]) -> list[str]:
+    return [row[0] if isinstance(row, list) else row["id"] for row in inventory["clips"]]
+
+
 class FolderCoverage:
     """One decoder job per worker. The socket thread owns job scheduling."""
 
@@ -324,7 +331,7 @@ class FolderCoverage:
 
     def inspect(self, inventory: dict[str, Any]) -> dict[str, Any]:
         grant = inventory["grant"]
-        ids = [row[0] if isinstance(row, list) else row["id"] for row in inventory["clips"]]
+        ids = inventory_ids(inventory)
         unsupported = inventory["unsupported"]
         clips = self.editor.clips(grant) if ids else {}
         changes = {}
@@ -333,7 +340,7 @@ class FolderCoverage:
                 self.editor.active(grant)
                 media.media_time_left()
                 clip = clips[cid]
-                with media.source(fd, clip.name, clip.fingerprint) as source:
+                with media.source(fd, clip.name, clip.fingerprint, clip.source_ctime_ns) as source:
                     changes[cid] = os.fstat(source.fileno()).st_ctime_ns
         snapshot = hashlib.sha256(
             json.dumps(["coverage-2", grant, changes, unsupported]).encode()
@@ -387,6 +394,8 @@ class FolderCoverage:
             status = "resuming_after_budget"
         if storage_failure:
             status = "incomplete"
+        if unsupported and not work:
+            status = "unsupported_media"
         counts = [len(row["source_frames"]) for row in sampled.values()]
         return {
             "status": status,
@@ -409,6 +418,10 @@ class FolderCoverage:
                     "The last batch reached its time limit. The Mac is resuming unfinished clips."
                 ),
                 "scanning": "The Mac is scanning. Call inventory again before choosing highlights.",
+                "unsupported_media": (
+                    "Some files are unsupported. Select a folder of supported clips or replace "
+                    "the unsupported files before requesting whole-folder highlights."
+                ),
                 "incomplete": (
                     "Check disk space and the report. Restore unreadable sources and call "
                     "inventory again after one minute to retry."
@@ -451,11 +464,15 @@ class FolderCoverage:
                     with tempfile.TemporaryDirectory(dir=directory) as scratch:
                         sheet = Path(scratch) / "sheet.jpg"
                         try:
-                            with media.source(fd, clip.name, clip.fingerprint) as source:
+                            with media.source(
+                                fd, clip.name, clip.fingerprint, clip.source_ctime_ns
+                            ) as source:
                                 if os.fstat(source.fileno()).st_ctime_ns != changes[clip.id]:
                                     raise ValueError("Source changed before sampling.")
                                 row = sample(source.fileno(), clip, sheet, check_active)
-                            with media.source(fd, clip.name, clip.fingerprint) as reopened:
+                            with media.source(
+                                fd, clip.name, clip.fingerprint, clip.source_ctime_ns
+                            ) as reopened:
                                 if os.fstat(reopened.fileno()).st_ctime_ns != changes[clip.id]:
                                     raise ValueError("Source changed during sampling.")
                         except (OSError, ValueError, ArithmeticError):

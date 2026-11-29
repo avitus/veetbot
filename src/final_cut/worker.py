@@ -20,6 +20,7 @@ from pathlib import Path
 from typing import Any
 
 from final_cut import media
+from final_cut.coverage import inventory_ids
 from final_cut.editor import Editor
 from final_cut.picker import FolderPicker
 from final_cut.protocol import (
@@ -52,9 +53,18 @@ def dispatch(editor: Editor, request: Request, picker: FolderPicker) -> dict[str
             coverage = editor.coverage.inspect(inventory)
             if coverage["status"] != "complete":
                 return {"grant": request.grant, "status": "coverage_required", "coverage": coverage}
+            current_ids = set(inventory_ids(inventory))
             if isinstance(request, Cut):
+                if any(shot.clip not in current_ids for shot in request.shots):
+                    raise ValueError("Use clip IDs from the current footage inventory.")
                 return editor.cut(request.grant, request.shots)
-            return editor.recommend(request.grant, request.evidence, request.seconds, request.brief)
+            return editor.recommend(
+                request.grant,
+                request.evidence,
+                request.seconds,
+                request.brief,
+                current_ids=current_ids,
+            )
     if isinstance(request, Excerpt):
         return editor.excerpt(request.grant, request.shot, request.analyze)
     if isinstance(request, Revision):
