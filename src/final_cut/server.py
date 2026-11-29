@@ -83,7 +83,8 @@ def create_server(endpoint: Path) -> MCPServer:
         """Edit and revise a highlight reel on the owner's Final Cut Mac."""
         return (
             "Inspect the current selection or ask the owner to choose one. Excerpt candidate "
-            "ranges with analyze=true. Call the inspection tools directly for each range. "
+            "ranges with analyze=true after inventory reports complete whole-folder coverage. "
+            "Call the inspection tools directly for each range. "
             "Compare action, delivery, pauses and repeated speech. "
             "For local-only footage use recommend with the excerpt evidence IDs. Never "
             "claim to have inspected unseen media. Use source-relative integer frames and "
@@ -101,7 +102,9 @@ def create_server(endpoint: Path) -> MCPServer:
 
     @server.tool()
     def inventory() -> CallToolResult:
-        """List the active Mac grant, stable clip IDs, frame rates, durations, and source starts."""
+        """List clip IDs and timing, and start or resume local sampling across every clip.
+        Check coverage again until complete before choosing highlights.
+        """
         return call(Inventory(operation="inventory"))
 
     @server.tool()

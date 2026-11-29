@@ -22,6 +22,7 @@ from typing import Any
 from urllib.parse import unquote, urlsplit
 
 from final_cut import media
+from final_cut.coverage import FolderCoverage
 from final_cut.plan import Change, Clip, Handle, Shot, revised, timeline, validate
 
 DTD = Path(
@@ -54,11 +55,13 @@ def check_review_capacity(project: Path, addition: int = 1) -> None:
 
 
 def write_json(path: Path, value: Any) -> None:
-    with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as output:
-        output.write(json.dumps(value, sort_keys=True).encode())
-        output.flush()
-        os.fsync(output.fileno())
-    os.replace(output.name, path)
+    with contextlib.ExitStack() as cleanup:
+        with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as output:
+            cleanup.callback(Path(output.name).unlink, missing_ok=True)
+            output.write(json.dumps(value, sort_keys=True).encode())
+            output.flush()
+            os.fsync(output.fileno())
+        os.replace(output.name, path)
 
 
 def movie_digest(path: Path) -> str:
@@ -128,12 +131,14 @@ def compare_export(
         c = clips[s.clip]
         original = folder / c.name
         linked = Path(unquote(url.path))
+        info = original.lstat()
         if (
             url.scheme != "file"
             or url.netloc not in ("", "localhost")
             or linked != c.media_path(folder)
-            or not stat.S_ISREG(original.lstat().st_mode)
-            or media.fingerprint(original.lstat()) != c.fingerprint
+            or not stat.S_ISREG(info.st_mode)
+            or media.fingerprint(info) != c.fingerprint
+            or (c.source_ctime_ns is not None and info.st_ctime_ns != c.source_ctime_ns)
         ):
             raise ValueError("Final Cut export does not resolve to the selected original.")
         if c.working_file:
@@ -155,6 +160,7 @@ class Editor:
         self.state = state
         self.port = port
         self.model = model
+        self.coverage = FolderCoverage(self)
         state.mkdir(parents=True, exist_ok=True, mode=0o700)
         if state.is_symlink() or state.stat().st_uid != os.getuid() or state.stat().st_mode & 0o077:
             raise ValueError("Use a private state directory owned by this Mac account.")
@@ -241,14 +247,14 @@ class Editor:
         finally:
             os.close(fd)
 
-    def inventory(self) -> dict[str, Any]:
+    def inventory(self, expected_grant: str | None = None) -> dict[str, Any]:
         if (self.state / "pending-selection.json").exists():
             raise ValueError(
                 "Folder selection is incomplete. Ask to select the footage folder again."
             )
-        grant = self.active()
+        grant = self.active(expected_grant)
         project = self.state / grant
-        timings = project / "native-timing-1.json"
+        timings = project / "native-timing-2.json"
         cached = json.loads(timings.read_bytes()) if timings.exists() else {}
         clips: dict[str, Clip] = {}
         deadline = time.monotonic() + 240
@@ -268,12 +274,15 @@ class Editor:
                     info = os.stat(name, dir_fd=fd, follow_symlinks=False)
                     if not stat.S_ISREG(info.st_mode):
                         continue
-                    key = media.clip_id(grant, name, media.fingerprint(info))
-                    c = (
-                        Clip.model_validate(cached[key])
-                        if key in cached
-                        else media.inspect_clip(grant, fd, name, deadline=deadline)
-                    )
+                    fingerprint = media.fingerprint(info)
+                    generation = info.st_ctime_ns
+                    key = media.clip_id(grant, name, f"generation-1/{fingerprint}/{generation}")
+                    if key in cached:
+                        c = Clip.model_validate(cached[key])
+                    else:
+                        c = media.inspect_clip(grant, fd, name, deadline=deadline)
+                        with media.source(fd, name, fingerprint, generation):
+                            c = c.model_copy(update={"id": key, "source_ctime_ns": generation})
                 except TimeoutError as exc:
                     raise ValueError(media.INVENTORY_TIMEOUT) from exc
                 except (ValueError, KeyError, OSError, ZeroDivisionError):
@@ -307,10 +316,15 @@ class Editor:
                 )
             current[c.id] = c
         # Preserve pinned timelines if the dominant rate changes when files are added.
-        path = project / "clips-v2.json"
-        old = self.clips(grant) if path.exists() or (project / "clips.json").exists() else {}
-        sources = {(c.name, c.fingerprint) for c in clips.values()}
-        history = {k: v for k, v in old.items() if (v.name, v.fingerprint) in sources}
+        path = project / "clips-v3.json"
+        old = self.clips(grant, allow_empty=True)
+        sources = {(c.name, c.fingerprint): c.source_ctime_ns for c in clips.values()}
+        history = {
+            k: v
+            for k, v in old.items()
+            if (v.name, v.fingerprint) in sources
+            and (v.source_ctime_ns is None or sources[v.name, v.fingerprint] == v.source_ctime_ns)
+        }
         history.update(current)
         with self.grant_lock(grant):
             write_json(timings, {k: v.model_dump() for k, v in clips.items()})
@@ -346,14 +360,15 @@ class Editor:
             ],
         }
 
-    def clips(self, grant: str) -> dict[str, Clip]:
+    def clips(self, grant: str, *, allow_empty: bool = False) -> dict[str, Clip]:
         self.active(grant)
-        path = self.state / grant / "clips-v2.json"
-        if not path.exists():
-            path = self.state / grant / "clips.json"
-        if not path.exists():
-            raise ValueError("Inspect the selected folder first.")
-        return {k: Clip.model_validate(v) for k, v in json.loads(path.read_bytes()).items()}
+        for filename in ("clips-v3.json", "clips-v2.json", "clips.json"):
+            path = self.state / grant / filename
+            if path.exists():
+                return {k: Clip.model_validate(v) for k, v in json.loads(path.read_bytes()).items()}
+        if allow_empty:
+            return {}
+        raise ValueError("Inspect the selected folder first.")
 
     def url(self, grant: str, artifact: Path) -> str:
         return f"http://127.0.0.1:{self.port}/{grant}/{artifact.parent.name}/{artifact.name}"
@@ -370,7 +385,10 @@ class Editor:
             ["excerpt-1", shot.model_dump(), analyze, str(self.model)], sort_keys=True
         )
         dest = project / hashlib.sha256(cache_key.encode()).hexdigest()[:32]
-        with self.directory(grant) as (fd, _), media.source(fd, c.name, c.fingerprint):
+        with (
+            self.directory(grant) as (fd, _),
+            media.source(fd, c.name, c.fingerprint, c.source_ctime_ns),
+        ):
             if not dest.exists():
                 check_review_capacity(project)
                 with tempfile.TemporaryDirectory(dir=project) as tmp:
@@ -415,7 +433,13 @@ class Editor:
         return result
 
     def recommend(
-        self, grant: str, evidence: list[str], seconds: int, brief: str = ""
+        self,
+        grant: str,
+        evidence: list[str],
+        seconds: int,
+        brief: str = "",
+        *,
+        current_ids: set[str] | None = None,
     ) -> dict[str, Any]:
         """Rank reviewed ranges locally; only validated frame selections leave the Mac."""
         from final_cut.observations import rank
@@ -431,6 +455,8 @@ class Editor:
                 raise ValueError("Use evidence IDs returned by analyzed excerpts.")
             ranges.append(Shot.model_validate_json((directory / "range.json").read_bytes()))
             reviews.append(json.loads((directory / "notes.json").read_bytes()))
+        if current_ids is not None and any(s.clip not in current_ids for s in ranges):
+            raise ValueError("Inspect excerpts from the current source clips before ranking.")
         fps = validate(ranges, clips)
         remaining = round(seconds * fps)
         order = rank(self.model, reviews, ranges, remaining, brief)
@@ -479,7 +505,8 @@ class Editor:
                 break
             plan["replaces_damaged"] = version
         with self.directory(grant) as (fd, folder):
-            for cid in {s.clip for s in shots}:
+            used_ids = {s.clip for s in shots}
+            for cid in used_ids:
                 with media.edit_source(fd, clips[cid]):
                     pass
             if not dest.exists():
@@ -502,6 +529,12 @@ class Editor:
                     media.render(fd, shots, clips, work / "preview.mp4")
                     write_json(work / "verified.json", movie_digest(work / "preview.mp4"))
                     with self.grant_lock(grant):
+                        for cid in used_ids:
+                            clip = clips[cid]
+                            with media.source(
+                                fd, clip.name, clip.fingerprint, clip.source_ctime_ns
+                            ):
+                                pass
                         media.media_time_left()
                         work.rename(dest)
         return {
@@ -539,7 +572,7 @@ class Editor:
                 validate(shots, clips)
                 for cid in {shot.clip for shot in shots}:
                     c = clips[cid]
-                    with media.source(fd, c.name, c.fingerprint):
+                    with media.source(fd, c.name, c.fingerprint, c.source_ctime_ns):
                         if c.working_file:
                             media.copy_fingerprint(c, Path(c.working_file))
             # The approved preview is already the full resolution, decoded-and-verified render.
