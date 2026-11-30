@@ -1659,19 +1659,43 @@ def protects_owner_delivery() -> bool:
         return False
     from agent_core.mcp.mapping import map_discovered_tools
 
-    effect, risk, idempotency = mcp.OWNER_ACCESS_CLASSIFICATIONS[mcp.MCPServerAccess.READ_ONLY]
-    config = mcp.MCPServerConfig(
-        tenant_id="rollback", server_id="probe", transport="http", endpoint="https://example.com/mcp",
-        owner_managed=True, side_effect=effect, risk=risk, idempotency=idempotency,
+    # Use the classifications as persisted by this release. The target must
+    # interpret those rows safely even if its own Settings defaults changed.
+    read = ("network_read", "low", "read_only")
+    delivery = ("external_message", "high", "non_idempotent")
+    approval = ("external_write", "high", "non_idempotent")
+
+    def mapped(classification, methods):
+        effect, risk, idempotency = classification
+        config = mcp.MCPServerConfig(
+            tenant_id="rollback", server_id="probe", transport="http",
+            endpoint="https://example.com/mcp", owner_managed=True,
+            side_effect=effect, risk=risk, idempotency=idempotency,
+        )
+        return {
+            tool.remote_name: (tool.spec.side_effect, tool.spec.risk, tool.spec.idempotency)
+            for tool in map_discovered_tools(config, methods).accepted
+        }
+
+    def method(name, *fields):
+        schema = {
+            "type": "object", "properties": {key: {"type": "string"} for key in fields},
+            "required": list(fields), "additionalProperties": False,
+        }
+        return mcp.MCPRemoteTool(name=name, description="Rollback probe.", input_schema=schema)
+
+    deliveries = (
+        method("send_message", "to", "text"), method("send_direct_message", "to", "text"),
+        method("share_link", "to", "url"),
     )
-    methods = []
-    for name, fields in (("get_status", ("id",)), ("send_message", ("to", "text")),
-                         ("send_direct_message", ("to", "text")), ("share_link", ("to", "url"))):
-        schema = {"type": "object", "properties": {key: {"type": "string"} for key in fields},
-                  "required": list(fields), "additionalProperties": False}
-        methods.append(mcp.MCPRemoteTool(name=name, description="Rollback probe.", input_schema=schema))
-    mapped = map_discovered_tools(config, tuple(methods))
-    return {tool.remote_name for tool in mapped.accepted} == {"get_status"}
+    methods = (method("get_status", "id"), *deliveries)
+    expanded = tuple(method(tool.name, *tool.input_schema["required"], "extra") for tool in deliveries)
+    expected = {tool.name: delivery for tool in deliveries}
+    return (
+        mapped(read, methods) == {"get_status": read}
+        and mapped(delivery, methods) == {"get_status": approval, **expected}
+        and mapped(delivery, expanded) == {tool.name: approval for tool in expanded}
+    )
 
 
 print("compatible" if protects_owner_delivery() else "incompatible")
