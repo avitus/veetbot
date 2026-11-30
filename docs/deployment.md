@@ -1532,6 +1532,10 @@ verify_running_release() {
     sudo systemctl is-active --quiet "$unit" || return 1
     pid="$(sudo systemctl show --property MainPID --value "$unit")" || return 1
     test "$pid" -gt 0 || return 1
+    # DynamicUser hides the execution service's cwd from the deploy identity.
+    if test "$unit" = veetbot-execution; then
+      continue
+    fi
     process_cwd="$(readlink -f "/proc/$pid/cwd")" || return 1
     test "$process_cwd" = "$release_path" || return 1
   done
@@ -1616,56 +1620,82 @@ case "$target_schema_compatibility" in
     ;;
 esac
 
-rollback_pending=1
-sudo systemctl stop "${managed_units[@]}"
-# Check under writer quiescence so no new Direct messages selection can race the rollback.
-delivery_compatibility="$({
+rollback_query() (
   set -a
   # shellcheck disable=SC1090
   . "$environment_file"
   set +a
+  : "${POSTGRES_USER:?POSTGRES_USER is required}"
+  : "${POSTGRES_DB:?POSTGRES_DB is required}"
+  timeout --signal=TERM --kill-after=5s 20s \
+    docker compose \
+      --env-file "$environment_file" \
+      --project-directory "$previous_target" \
+      --project-name "${COMPOSE_PROJECT_NAME:-veetbot}" \
+      -f "$previous_target/docker-compose.yml" \
+      -f "$previous_target/deploy/docker-compose.production.yml" \
+      exec -T \
+      --env PGCONNECT_TIMEOUT=5 \
+      --env 'PGOPTIONS=-c statement_timeout=5000 -c row_security=off' \
+      postgres psql \
+      --no-psqlrc --tuples-only --no-align \
+      --username "$POSTGRES_USER" --dbname "$POSTGRES_DB" \
+      --command "$1" \
+    | tr -d '[:space:]'
+)
+
+# Test the target mapper before stopping services. Intermediate targets can
+# recognize the Direct messages tier while still exposing sends as reads.
+delivery_compatibility="$({
   cd "$target"
-  "$target/.venv/bin/python" - <<'PY'
-import asyncio
-import os
-
-from sqlalchemy import text
-
-from agent_core.adapters.persistence.database import create_engine
+  "$target/.venv/bin/python" - <<'PYTHON'
 from agent_core.domain import mcp
 
 
-async def main() -> None:
-    access = getattr(mcp, "MCPServerAccess", None)
-    if hasattr(access, "DIRECT_MESSAGES") or "owner_managed" not in mcp.MCPServerConfig.model_fields:
-        print("compatible")
-        return
-    engine = create_engine(os.environ["DATABASE_URL"])
-    try:
-        async with asyncio.timeout(15), engine.connect() as connection:
-            active = await connection.scalar(text(
-                "SELECT EXISTS (SELECT 1 FROM mcp_servers "
-                "WHERE enabled AND owner_managed AND side_effect = 'external_message')"
-            ))
-        print("incompatible" if active else "compatible")
-    finally:
-        await engine.dispose()
+def protects_owner_delivery() -> bool:
+    if "owner_managed" not in mcp.MCPServerConfig.model_fields:
+        return True  # The preceding schema gate excludes databases with owner rows.
+    if not hasattr(mcp.MCPServerAccess, "DIRECT_MESSAGES"):
+        return False
+    from agent_core.mcp.mapping import map_discovered_tools
+
+    effect, risk, idempotency = mcp.OWNER_ACCESS_CLASSIFICATIONS[mcp.MCPServerAccess.READ_ONLY]
+    config = mcp.MCPServerConfig(
+        tenant_id="rollback", server_id="probe", transport="http", endpoint="https://example.com/mcp",
+        owner_managed=True, side_effect=effect, risk=risk, idempotency=idempotency,
+    )
+    methods = []
+    for name, fields in (("get_status", ("id",)), ("send_message", ("to", "text")),
+                         ("send_direct_message", ("to", "text")), ("share_link", ("to", "url"))):
+        schema = {"type": "object", "properties": {key: {"type": "string"} for key in fields},
+                  "required": list(fields), "additionalProperties": False}
+        methods.append(mcp.MCPRemoteTool(name=name, description="Rollback probe.", input_schema=schema))
+    mapped = map_discovered_tools(config, tuple(methods))
+    return {tool.remote_name for tool in mapped.accepted} == {"get_status"}
 
 
-asyncio.run(main())
-PY
+print("compatible" if protects_owner_delivery() else "incompatible")
+PYTHON
 })"
 case "$delivery_compatibility" in
-  compatible) ;;
-  incompatible)
-    echo "Refusing this target while Direct messages connections are enabled." >&2
-    exit 1
-    ;;
-  *)
-    echo "Could not verify Direct messages compatibility." >&2
-    exit 1
-    ;;
+  compatible | incompatible) ;;
+  *) echo "Could not verify Direct messages compatibility." >&2; exit 1 ;;
 esac
+
+rollback_pending=1
+sudo systemctl stop "${managed_units[@]}"
+if test "$delivery_compatibility" = incompatible; then
+  # Discovery can change on reconnect. An old mapper cannot safely admit even
+  # a Read-only connection whose last recorded catalog showed no send method.
+  unsafe_connections="$(rollback_query "SELECT count(*) FROM mcp_servers
+    WHERE enabled AND owner_managed AND (side_effect = 'external_message'
+      OR (side_effect IN ('none', 'network_read') AND idempotency = 'read_only'));")"
+  case "$unsafe_connections" in
+    0) ;;
+    '' | *[!0-9]*) echo "Could not validate stored connector access." >&2; exit 1 ;;
+    *) echo "Refusing this target while Read-only or Direct messages owner connections are enabled." >&2; exit 1 ;;
+  esac
+fi
 unreadable_schedule_revision=""
 if test "$target_calendar_compatibility" = incompatible; then
   unreadable_schedule_revision="definition #>> '{cadence,kind}' IN ('MONTHLY','YEARLY')"
@@ -1674,29 +1704,8 @@ if test "$target_mcp_compatibility" = incompatible; then
   unreadable_schedule_revision="${unreadable_schedule_revision:+$unreadable_schedule_revision OR }definition -> 'mcp_servers' IS NOT NULL"
 fi
 if test -n "$unreadable_schedule_revision"; then
-  incompatible_schedule_revisions="$({
-    set -a
-    # shellcheck disable=SC1090
-    . "$environment_file"
-    set +a
-    : "${POSTGRES_USER:?POSTGRES_USER is required}"
-    : "${POSTGRES_DB:?POSTGRES_DB is required}"
-    timeout --signal=TERM --kill-after=5s 20s \
-      docker compose \
-        --env-file "$environment_file" \
-        --project-directory "$previous_target" \
-        --project-name "${COMPOSE_PROJECT_NAME:-veetbot}" \
-        -f "$previous_target/docker-compose.yml" \
-        -f "$previous_target/deploy/docker-compose.production.yml" \
-        exec -T \
-        --env PGCONNECT_TIMEOUT=5 \
-        --env 'PGOPTIONS=-c statement_timeout=5000' \
-        postgres psql \
-        --no-psqlrc --tuples-only --no-align \
-        --username "$POSTGRES_USER" --dbname "$POSTGRES_DB" \
-        --command "SELECT count(*) FROM schedule_revisions WHERE $unreadable_schedule_revision;" \
-      | tr -d '[:space:]'
-  })"
+  incompatible_schedule_revisions="$(rollback_query \
+    "SELECT count(*) FROM schedule_revisions WHERE $unreadable_schedule_revision;")"
   case "$incompatible_schedule_revisions" in
     '' | *[!0-9]*)
       echo "Could not validate stored schedule revisions" >&2
@@ -1755,8 +1764,9 @@ fi
 ```
 
 The returned `X-Veetbot-Release` and both public surfaces' `release.txt` files
-must equal `target_id`, and each unit's
-`MainPID` working directory must resolve to `target`. The readiness check waits
+must equal `target_id`. Every managed unit must be active with a positive main PID,
+and each application unit’s working directory must resolve to `target`. The execution
+service uses a dynamic user, so the deploy account cannot inspect its working directory. The readiness check waits
 up to 180 one-second attempts, the same budget as `release.sh`, because the API
 refuses connections until it has started. The matching documentation
 releases are preconditions, so a missing or mismatched `release.txt` fails before
@@ -1862,13 +1872,13 @@ selecting the setting. The production cutover stops both run workers before
 switching releases. A deployment with additional dispatchers must drain
 those processes as well before enabling private delivery.
 
-Before a rollback to a release that predates Direct messages, remove any
-delivery connection whose sends must stop. For a connection the owner still
-wants to use with individual approvals, select **Asks before each call**.
-Older releases classify every method on a Read-only server as a read,
-including delivery methods. Keep delivery connections off that setting on
-the older release. The manual rollback checks for active Direct messages
-connections after stopping the writers and refuses an incompatible target.
+Before rolling back to a release that exposes send methods as reads, remove
+enabled Read-only and Direct messages owner connections or switch them to
+**Asks before each call** with the owner's agreement. An older release trusts
+the server's current catalog, which can change after its last discovery. The
+runbook tests the target's mapper and checks stored access across all tenants
+after stopping the writers. It refuses an incompatible target while either
+access level is enabled.
 
 ## Optional Bland calling services
 
