@@ -361,8 +361,8 @@ def serve(editor: Editor, endpoint: Path) -> None:
         try:
             rpc.serve_forever()
         finally:
-            rpc.server_close()
             jobs.close()
+            rpc.server_close()
             editor.coverage.cancel.set()
             if editor.coverage.thread:
                 editor.coverage.thread.join()

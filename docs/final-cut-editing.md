@@ -115,7 +115,9 @@ the evidence IDs and exact failed intervals. The queue keeps the most recent
 A worker restart resumes unfinished jobs from their last completed range.
 After three worker interruptions without a new checkpoint, the receipt reports
 failure. Check the Mac and resubmit the job. A graceful shutdown lets the active
-range or preview finish before releasing the worker socket.
+range or preview finish before releasing the worker socket. A folder change
+blocks publication for the old grant. An already running decoder can still
+occupy the editor until it finishes or reaches the preview time limit.
 If the folder grant changes, old receipts become inaccessible. If a job fails,
 check its status and the selected source before submitting it again. Up to
 16 jobs can wait or run at once, up to 2,048 ranges across full batches.
@@ -142,7 +144,12 @@ once. A playable movie can be delivered even if the import is unconfirmed.
 
 ## Connect the editing Mac
 
-Install this branch's Veetbot package on the API and interactive worker.
+Upgrade the editing Mac worker before enabling the matching tool server on
+the API and interactive worker. The earlier Mac worker cannot accept queued
+requests or read their receipts. For a rollback, stop submitting edits, let
+the queue finish, and collect any results you need before following the
+worker downgrade and grant-revocation steps below. Roll back the tool server
+with the Mac worker.
 On the Apple silicon editing Mac, install Final Cut Pro, FFmpeg with H.264
 and AAC encoders, and the locked project environment. Prepare the local
 speech and audiovisual models once, before opening personal footage.

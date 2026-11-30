@@ -406,3 +406,28 @@ def test_terminal_receipts_pruned_only_after_completion(tmp_path: Path) -> None:
     with pytest.raises(ValueError, match="Unknown"):
         jobs.status(grant, "0")
     assert jobs.status(grant, "1")["status"] == "complete"
+
+
+def test_shutdown_stops_queue_before_draining_rpc(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    editor = Editor(tmp_path / "state", 0)
+    queues: list[EditJobs] = []
+
+    def capture(editor: Editor, jobs: EditJobs) -> type[Any]:
+        queues.append(jobs)
+        return playback_handler(editor, jobs)
+
+    monkeypatch.setattr("final_cut.worker.playback_handler", capture)
+    monkeypatch.setattr(socketserver.ThreadingUnixStreamServer, "serve_forever", lambda _: None)
+    stopping_at_drain: list[bool] = []
+    close = socketserver.ThreadingUnixStreamServer.server_close
+
+    def drain(server: socketserver.ThreadingUnixStreamServer) -> None:
+        stopping_at_drain.append(queues[0].stopping.is_set())
+        close(server)
+
+    monkeypatch.setattr(socketserver.ThreadingUnixStreamServer, "server_close", drain)
+    with tempfile.TemporaryDirectory(dir="/tmp") as directory:
+        serve(editor, Path(directory) / "edit.sock")
+    assert stopping_at_drain and all(stopping_at_drain)
