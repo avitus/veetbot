@@ -20,7 +20,7 @@ from agent_core.domain.messages import (
 )
 from agent_core.domain.policies import TrustLevel
 from agent_core.domain.runs import RunCheckpoint, RunStatus
-from agent_core.tools.executor import _active_turn_facts
+from agent_core.tools.executor import _active_turn_facts, _private_mailbox_server
 from tests.contract.support import NOW, RUN_ID
 
 
@@ -172,3 +172,13 @@ def test_a_clock_read_still_counts_as_another_tool_in_the_turn() -> None:
     assert facts.tool_names == frozenset(
         {"browser.act", "context.update_working_state", "system.current_time"}
     )
+
+
+def test_a_compacted_chat_cannot_prove_private_draft_mailbox_provenance() -> None:
+    draft = "mcp.gmail_write.create_draft"
+    tail = checkpoint(user("Prepare a draft."), call(draft, {}, 3))
+    assert _private_mailbox_server(tail, draft) == "gmail_write"
+    compacted = tail.model_copy(
+        update={"compacted_summary": "Earlier mailbox activity.", "replaced_through_sequence": 5}
+    )
+    assert _private_mailbox_server(compacted, draft) is None

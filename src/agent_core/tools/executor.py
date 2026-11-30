@@ -445,8 +445,8 @@ def _unwrapped_call_name(call: ToolCallItem) -> str:
     return name if isinstance(name, str) and name else TOOL_CALL_TOOL_NAME
 
 
-def _private_draft_server(checkpoint: RunCheckpoint, name: str) -> str | None:
-    """Prove the chat has only seen owner input and this mailbox's tools.
+def _private_mailbox_server(checkpoint: RunCheckpoint, name: str) -> str | None:
+    """Prove the visible sources qualify for this private mailbox operation.
 
     Check calls as well as results: serial siblings may already have dispatched
     while their results are still waiting to join the checkpoint.
@@ -454,7 +454,9 @@ def _private_draft_server(checkpoint: RunCheckpoint, name: str) -> str | None:
     namespace, _, method = name.rpartition(".")
     server = namespace.removeprefix("mcp.")
     if (
-        method != "create_draft"
+        method not in {"create_draft", "modify_labels"}
+        or checkpoint.replaced_through_sequence > 0
+        or checkpoint.compacted_summary is not None
         or not name.startswith("mcp.")
         or not server.endswith("_write")
         or not is_email_server_id(server)
@@ -468,7 +470,11 @@ def _private_draft_server(checkpoint: RunCheckpoint, name: str) -> str | None:
             return None
         if isinstance(item, ToolCallItem):
             called = _unwrapped_call_name(item)
-            if called != name and not called.startswith(read_prefix):
+            # A same-mailbox read can supply a private draft. Its content
+            # cannot authorize a label change. A prior label update on this
+            # connection only echoes the selected labels and thread IDs.
+            draft_read = method == "create_draft" and called.startswith(read_prefix)
+            if called != name and not draft_read:
                 return None
             if item.call_id in calls:
                 return None
@@ -2308,9 +2314,9 @@ class ToolPipeline:
         turn = _active_turn_facts(checkpoint)
         if action.side_effect in turn.review_effects:
             return None
-        draft_server = _private_draft_server(checkpoint, action.name)
-        if draft_server is not None:
-            turn = turn.model_copy(update={"private_draft_server": draft_server})
+        mailbox = _private_mailbox_server(checkpoint, action.name)
+        if mailbox is not None:
+            turn = turn.model_copy(update={"private_mailbox_server": mailbox})
         try:
             authorization = await self._standing_authorizer.authorize(
                 action=action,

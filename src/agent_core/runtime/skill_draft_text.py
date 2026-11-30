@@ -43,7 +43,8 @@ class SkillDraftText:
             if self.fence and fence.startswith(self.fence) and not info.strip():
                 self.fence = ""
                 return (self._review() if self.header else "") + line
-            if not self.fence and not self.header:
+            valid_opener = fence.startswith("~") or "`" not in info
+            if not self.fence and not self.header and valid_opener:
                 self.fence = fence
         command = _COMMAND.fullmatch(line)
         if command and not self.header:

@@ -166,13 +166,11 @@ class OwnerRequestAuthorizer:
             if action.name != f"mcp.{server}.{method}":
                 return refused
             if server.endswith("_write") and action.side_effect is SideEffectClass.EXTERNAL_WRITE:
+                if turn.private_mailbox_server != server:
+                    return refused
                 if method == "modify_labels" and _organizing(action.arguments):
                     operation = "organize"
-                elif (
-                    method == "create_draft"
-                    and turn.private_draft_server == server
-                    and action.arguments.keys() <= PLAIN_EMAIL_FIELDS
-                ):
+                elif method == "create_draft" and action.arguments.keys() <= PLAIN_EMAIL_FIELDS:
                     operation = "draft"
                 else:
                     return refused

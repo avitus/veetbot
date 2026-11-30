@@ -274,19 +274,26 @@ class Editor:
         deadline = time.monotonic() + 240
         skipped = 0
 
-        def checkpoint_timeout() -> InventoryTimeoutError:
+        def checkpoint_timeout(remaining_names: set[str]) -> InventoryTimeoutError:
             advanced = any(key not in cached for key in clips)
             if advanced:
                 # A partial timing cache is safe to reuse by source generation. The edit
                 # catalog and coverage only publish after a full walk of the selection.
+                partial = {key: clip.model_dump() for key, clip in clips.items()}
+                for key, row in cached.items():
+                    if len(partial) >= MAX_FOLDER_CLIPS:
+                        break
+                    if row["name"] in remaining_names:
+                        partial[key] = row
                 with self.grant_lock(grant):
-                    write_json(timings, {key: clip.model_dump() for key, clip in clips.items()})
+                    write_json(timings, partial)
             return InventoryTimeoutError(len(clips), advanced)
 
         with self.directory(grant) as (fd, _):
-            for name in sorted(os.listdir(fd)):
+            names = sorted(os.listdir(fd))
+            for index, name in enumerate(names):
                 if time.monotonic() >= deadline:
-                    raise checkpoint_timeout()
+                    raise checkpoint_timeout(set(names[index:]))
                 self.active(grant)
                 if name.startswith(".") or Path(name).suffix.lower() not in {
                     ".mov",
@@ -308,7 +315,7 @@ class Editor:
                         with media.source(fd, name, fingerprint, generation):
                             c = c.model_copy(update={"id": key, "source_ctime_ns": generation})
                 except TimeoutError as exc:
-                    raise checkpoint_timeout() from exc
+                    raise checkpoint_timeout(set(names[index:])) from exc
                 except (ValueError, KeyError, OSError, ZeroDivisionError):
                     skipped += 1
                     continue

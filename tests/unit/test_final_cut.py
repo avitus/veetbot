@@ -715,8 +715,7 @@ def test_slow_inventory_resumes_before_whole_folder_coverage(
     folder = tmp_path / "footage"
     folder.mkdir()
     grant = editor.select(folder)["grant"]
-    for name in ("first.mov", "second.mov"):
-        (folder / name).touch()
+    (folder / "third.mov").touch()
     attempts: Counter[str] = Counter()
 
     def inspect(grant: str, fd: int, name: str, *, deadline: float) -> Clip:
@@ -738,11 +737,14 @@ def test_slow_inventory_resumes_before_whole_folder_coverage(
         )
 
     monkeypatch.setattr(media, "inspect_clip", inspect)
+    assert editor.inventory(grant)["total"] == 1
+    for name in ("first.mov", "second.mov"):
+        (folder / name).touch()
     progress = dispatch(editor, Inventory(operation="inventory"), FolderPicker(editor))
     assert progress["status"] == "inventory_in_progress" and progress["inspected_clips"] == 1
     assert "coverage" not in progress and "clips" not in progress
-    assert Editor(editor.state, 1234).inventory(grant)["total"] == 2
-    assert attempts == {"first.mov": 1, "second.mov": 2}
+    assert Editor(editor.state, 1234).inventory(grant)["total"] == 3
+    assert attempts == {"first.mov": 1, "second.mov": 2, "third.mov": 1}
 
 
 def test_local_timing_copy_preserves_held_frames_and_pcm(

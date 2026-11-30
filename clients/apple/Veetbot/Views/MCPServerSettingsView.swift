@@ -36,7 +36,7 @@ struct MCPServerSettingsSection: View {
     private var content: some View {
         VStack(alignment: .leading, spacing: 16) {
             Text(
-                "Saved on the server and shared across your devices. New chats can use a server once it's ready. Read-only servers run without asking; the others ask before every call."
+                "Saved on the server and shared across your devices. New chats can use a server once it's ready. Read-only servers run without asking. Direct messages can use your explicit request to send an ordinary private message. Other changes ask for approval."
             )
             .veetType(.meta)
             .foregroundColor(AppTheme.inkSoft)

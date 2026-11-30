@@ -313,7 +313,7 @@ async def test_only_validated_drafts_reach_chat_across_stream_splits(fence: str)
     opening = f"{fence}text\n" if fence else ""
     closing = fence + "\n" if fence else ""
     command = "/skill create demo\n"
-    prefix = "An ordinary reply mentioning /skill create demo.\n" + opening
+    prefix = "An example mentions /skill create demo.\n```text``` labels a block.\n" + opening
     for markdown in ["draft\n", "broken\n"]:
         raw = prefix + command + markdown + closing
         events: list[ModelEvent] = [_delta(char) for char in raw]

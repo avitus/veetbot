@@ -146,6 +146,33 @@ async def test_private_draft_stays_in_the_mailbox_it_read(
     )
 
 
+async def test_a_mailbox_read_cannot_supply_a_label_change(tmp_path: Path) -> None:
+    name = "mcp.gmail_write.modify_labels"
+    calls = [_tool_call("mcp.gmail_read.list_labels", {}), _tool_call(name, LABELS)]
+    factory, context = await _production(
+        tmp_path,
+        [ScriptedTurn(tool_calls=[call], stop_reason=StopReason.TOOL_USE) for call in calls]
+        + [ScriptedTurn(text="Done.", stop_reason=StopReason.END_TURN)],
+        extra_scripts={
+            server: ScriptedMCPServer(
+                name=server,
+                discovery=await _generated_gmail_discovery(mode),
+                responses=(ScriptedMCPResponse(name=method),),
+            )
+            for server, mode, method in (
+                ("gmail_read", "read", "list_labels"),
+                ("gmail_write", "write", "modify_labels"),
+            )
+        },
+    )
+    async with context as app:
+        session = await app.sessions.create()
+        run = await app.runs.submit("List the labels in my mailbox.", session)
+        cards = await app.approvals.list_pending(run_id=run)
+    assert [card.tool_name for card in cards] == [name]
+    assert sum(client.call_count for client in factory.created) == 1
+
+
 async def test_owner_can_organize_a_mailbox_in_several_steps(tmp_path: Path) -> None:
     name = "mcp.gmail_write.modify_labels"
     batches = [["a"], [f"{i:x}" for i in range(20, 44)], ["ff"]]
