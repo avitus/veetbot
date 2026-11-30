@@ -1502,8 +1502,40 @@ website_next="/opt/veetbot/shared/website/.rollback-$target_id-$$"
 app_restore="/opt/veetbot/.rollback-restore-$$"
 docs_restore="/opt/veetbot/shared/docs/.rollback-restore-$$"
 website_restore="/opt/veetbot/shared/website/.rollback-restore-$$"
-health_headers=""
+health_headers="$(mktemp /opt/veetbot/shared/rollback-health.XXXXXX)"
 schedule_environment_backup=""
+
+verify_running_release() {
+  local release_path="$1" attempt ready=0 unit pid process_cwd
+  for ((attempt = 1; attempt <= 180; attempt++)); do
+    : >"$health_headers"
+    if curl --fail --silent --show-error --connect-timeout 2 --max-time 5 \
+      --dump-header "$health_headers" --output /dev/null \
+      http://127.0.0.1:8000/health/ready \
+      && awk -F ': *' -v expected="${release_path##*/}" '
+        tolower($1) == "x-veetbot-release" {
+          sub(/\r$/, "", $2)
+          if ($2 == expected) found = 1
+        }
+        END { exit found ? 0 : 1 }
+      ' "$health_headers"; then
+      ready=1
+      break
+    fi
+    sleep 1
+  done
+  if test "$ready" -ne 1; then
+    echo "The restarted API did not report ${release_path##*/} in 180 attempts" >&2
+    return 1
+  fi
+  for unit in "${managed_units[@]}"; do
+    sudo systemctl is-active --quiet "$unit" || return 1
+    pid="$(sudo systemctl show --property MainPID --value "$unit")" || return 1
+    test "$pid" -gt 0 || return 1
+    process_cwd="$(readlink -f "/proc/$pid/cwd")" || return 1
+    test "$process_cwd" = "$release_path" || return 1
+  done
+}
 
 rollback_pending=0
 rollback_on_exit() {
@@ -1528,7 +1560,10 @@ rollback_on_exit() {
     if test -n "$schedule_environment_backup"; then
       sudo mv -f "$schedule_environment_backup" "$schedule_environment_file"
     fi
-    sudo systemctl restart "${managed_units[@]}"
+    if ! sudo systemctl restart "${managed_units[@]}" || ! verify_running_release "$previous_target"; then
+      echo "Failed to restore release ${previous_target##*/}. Inspect the managed units and API readiness." >&2
+      status=2
+    fi
   fi
   if test -n "$health_headers"; then
     rm -f -- "$health_headers"
@@ -1706,40 +1741,11 @@ docs_next=""
 mv -Tf "$website_next" /opt/veetbot/shared/website/current
 website_next=""
 sudo systemctl restart "${managed_units[@]}"
-health_headers="$(mktemp /opt/veetbot/shared/rollback-health.XXXXXX)"
-ready=0
-for ((attempt = 1; attempt <= 180; attempt++)); do
-  : >"$health_headers"
-  if curl --fail --silent --show-error --connect-timeout 2 --max-time 5 \
-    --dump-header "$health_headers" --output /dev/null \
-    http://127.0.0.1:8000/health/ready \
-    && awk -F ': *' -v expected="$target_id" '
-      tolower($1) == "x-veetbot-release" {
-        sub(/\r$/, "", $2)
-        if ($2 == expected) found = 1
-      }
-      END { exit found ? 0 : 1 }
-    ' "$health_headers"; then
-    ready=1
-    break
-  fi
-  sleep 1
-done
-if test "$ready" -ne 1; then
-  echo "The restarted API did not report $target_id in 180 attempts" >&2
-  exit 1
-fi
-rm -f -- "$health_headers"
-health_headers=""
+verify_running_release "$target"
 test "$(cat /opt/veetbot/shared/docs/current/release.txt)" = "$target_id"
 test "$(cat /opt/veetbot/shared/website/current/release.txt)" = "$target_id"
-for unit in "${managed_units[@]}"; do
-  sudo systemctl is-active --quiet "$unit"
-  pid="$(sudo systemctl show --property MainPID --value "$unit")"
-  test "$pid" -gt 0
-  process_cwd="$(readlink -f "/proc/$pid/cwd")"
-  test "$process_cwd" = "$target"
-done
+rm -f -- "$health_headers"
+health_headers=""
 rollback_pending=0
 trap - EXIT
 if test -n "$schedule_environment_backup"; then
@@ -1757,7 +1763,9 @@ releases are preconditions, so a missing or mismatched `release.txt` fails befor
 any symlink changes. Image validation and tagging also precede all three pointer
 switches. If either public-surface switch, service restart, or readiness check
 fails, the exit trap restores all three previous pointers and the previous production image tag,
-then restarts the previous release; `deploy/app/rollback.test.sh` failure-injects
+then restarts the previous release and verifies its API identity and running units.
+A failed restart or health check reports the restoration failure separately and exits
+with status 2. `deploy/app/rollback.test.sh` failure-injects
 the second switch to verify that recovery. Image retention keeps the active
 release's image and its predecessor, so the newest rollback target normally
 still has its image; if an older release image was pruned, rebuild it from that

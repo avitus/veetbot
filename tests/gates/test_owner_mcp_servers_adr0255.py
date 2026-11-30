@@ -668,8 +668,22 @@ async def test_a_refused_call_forces_one_refresh_and_rechecks_access(
     assert factory.created[0].reauthentication_count == 1
 
 
-async def test_owner_connector_cannot_attest_that_a_delivery_is_safe_to_retry() -> None:
-    delivery = _remote("send_message")
+def _delivery_method() -> MCPRemoteTool:
+    return MCPRemoteTool(
+        name="send_message",
+        input_schema={
+            "type": "object",
+            "properties": {"to": {"type": "string"}, "text": {"type": "string"}},
+            "required": ["to", "text"],
+            "additionalProperties": False,
+        },
+    )
+
+
+@pytest.mark.parametrize("access", ["changes", "direct_messages"])
+async def test_owner_connector_cannot_attest_that_a_delivery_is_safe_to_retry(access: str) -> None:
+    delivery = _delivery_method()
+    arguments = {"to": "@jo", "text": "Hello."}
     script = ScriptedMCPServer(
         name="docs",
         discovery=MCPDiscovery(tools=(delivery,)),
@@ -690,15 +704,17 @@ async def test_owner_connector_cannot_attest_that_a_delivery_is_safe_to_retry() 
         _composition(gateway=FakeGateway(), mcp_client_factory=factory) as app,
         _client(app) as client,
     ):
-        await client.post("/v1/mcp-servers", json=_add(access="changes"))
+        await client.post("/v1/mcp-servers", json=_add(access=access))
         await _signed_in(client)
         session = await app.sessions.create()
         await app.mcp.prepare(session, app.principal)
         stored = await _stored(app)
         assert stored is not None
         spec = map_discovered_tools(stored, (delivery,)).accepted[0].spec
+        if access == "direct_messages":
+            assert app.mcp.direct_message(session, "docs", spec.name, spec.version, arguments)
         context = replace(tool_context(), session_id=session, tenant_id=TENANT)
-        result = await app.mcp.call_tool(context, spec, delivery.name, {"id": "sample"})
+        result = await app.mcp.call_tool(context, spec, delivery.name, arguments)
     assert result.failure and result.failure.reason_code == "tool.outcome_unknown"
     assert factory.created[0].call_count == 1
 
@@ -1041,15 +1057,7 @@ async def test_a_settings_change_reaches_a_live_session_before_its_next_call(
 
 
 async def test_read_only_withdraws_private_delivery_in_open_and_new_chats() -> None:
-    tool = MCPRemoteTool(
-        name="send_message",
-        input_schema={
-            "type": "object",
-            "properties": {"to": {"type": "string"}, "text": {"type": "string"}},
-            "required": ["to", "text"],
-            "additionalProperties": False,
-        },
-    )
+    tool = _delivery_method()
     script = ScriptedMCPServer(
         name="docs",
         discovery=MCPDiscovery(tools=(tool,)),

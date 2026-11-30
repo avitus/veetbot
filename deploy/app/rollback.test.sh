@@ -193,6 +193,9 @@ write_stub systemctl '
   if [[ "${1:-}" == stop ]]; then
     : >"$VEETBOT_TEST_SERVICES_STOPPED"
   elif [[ "${1:-}" == restart ]]; then
+    current="$(/usr/bin/readlink "$VEETBOT_TEST_APP_CURRENT")"
+    [[ "${VEETBOT_TEST_FAIL_RESTART:-0}" != 1 ]] || exit 1
+    ln -sfn "$current" "$VEETBOT_TEST_PROCESS_CWD"
     rm -f -- "$VEETBOT_TEST_SERVICES_STOPPED"
     printf "schedule flag at restart: %s\n" \
       "$(grep -c "^AGENT_SVP_ENABLED=1" "$VEETBOT_SCHEDULE_ENV_FILE" || true)" \
@@ -218,8 +221,12 @@ write_stub curl '
   [[ -n "$headers" ]]
   probes="$(grep -c "^curl " "$VEETBOT_TEST_LOG")"
   if (( probes <= ${VEETBOT_TEST_HEALTH_REFUSALS:-0} )); then exit 7; fi
+  release="$VEETBOT_TEST_READY_RELEASE"
+  if [[ "$(/usr/bin/readlink "$VEETBOT_TEST_PROCESS_CWD")" == */"$VEETBOT_TEST_PREVIOUS_ID" ]]; then
+    release="$VEETBOT_TEST_PREVIOUS_ID"
+  fi
   printf "HTTP/1.1 200 OK\r\nX-Veetbot-Release: %s\r\n\r\n" \
-    "$VEETBOT_TEST_READY_RELEASE" >"$headers"
+    "$release" >"$headers"
 '
 # The target's interpreter answers the runbook's preflight programs: the schema
 # revision check (it reads EXPECTED_REVISION), the schedule MCP server check and
@@ -264,6 +271,9 @@ run_rollback() {
   VEETBOT_TEST_CODE_SANDBOX_STATE="$CODE_SANDBOX_STATE" \
   VEETBOT_TEST_SERVICES_STOPPED="$SERVICES_STOPPED" \
   VEETBOT_TEST_TARGET_ID="$TARGET_ID" \
+  VEETBOT_TEST_PREVIOUS_ID="$PREVIOUS_ID" \
+  VEETBOT_TEST_APP_CURRENT="$DEPLOY_ROOT/current" \
+  VEETBOT_TEST_PROCESS_CWD="$PROCESS_ROOT/4242/cwd" \
   VEETBOT_TEST_READY_RELEASE="${VEETBOT_TEST_READY_RELEASE:-$TARGET_ID}" \
   VEETBOT_TEST_DOCS_CURRENT="$DOCS_ROOT/current" \
   VEETBOT_TEST_FAIL_MARKER="$FAIL_MARKER" \
@@ -301,7 +311,24 @@ if VEETBOT_TEST_DELIVERY_COMPATIBILITY=incompatible run_rollback \
   exit 1
 fi
 grep -Fq 'Direct messages' "$TEST_ROOT/incompatible-delivery.out"
+grep -Fq '/health/ready' "$LOG_FILE" || {
+  echo "Rollback refusal did not verify readiness of the restored release" >&2
+  exit 1
+}
+grep -Fq "systemctl is-active --quiet veetbot-api" "$LOG_FILE"
+[[ ! -f "$SERVICES_STOPPED" ]]
 [[ "$(basename "$(readlink -f "$DEPLOY_ROOT/current")")" == "$PREVIOUS_ID" ]]
+: >"$LOG_FILE"
+
+if VEETBOT_TEST_DELIVERY_COMPATIBILITY=incompatible VEETBOT_TEST_FAIL_RESTART=1 \
+  run_rollback >"$TEST_ROOT/failed-restore.out" 2>&1; then
+  echo "Rollback with a failed restoration unexpectedly succeeded" >&2
+  exit 1
+else
+  [[ "$?" == 2 ]]
+fi
+grep -Fq 'Direct messages' "$TEST_ROOT/failed-restore.out"
+grep -Fq "Failed to restore release $PREVIOUS_ID" "$TEST_ROOT/failed-restore.out"
 : >"$LOG_FILE"
 
 if VEETBOT_TEST_INCOMPATIBLE_SCHEDULE_REVISIONS=1 \
