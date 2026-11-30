@@ -238,6 +238,7 @@ class MCPServerAccess(StrEnum):
 
     READ_ONLY = "read_only"
     CHANGES = "changes"
+    DIRECT_MESSAGES = "direct_messages"
 
 
 OWNER_ACCESS_CLASSIFICATIONS: dict[
@@ -247,6 +248,11 @@ OWNER_ACCESS_CLASSIFICATIONS: dict[
         SideEffectClass.NETWORK_READ,
         RiskLevel.LOW,
         IdempotencyClass.READ_ONLY,
+    ),
+    MCPServerAccess.DIRECT_MESSAGES: (
+        SideEffectClass.EXTERNAL_MESSAGE,
+        RiskLevel.HIGH,
+        IdempotencyClass.NON_IDEMPOTENT,
     ),
     MCPServerAccess.CHANGES: (
         SideEffectClass.EXTERNAL_WRITE,
@@ -275,6 +281,8 @@ def server_access(config: MCPServerConfig) -> MCPServerAccess:
     reads = {SideEffectClass.NONE, SideEffectClass.NETWORK_READ}
     if config.side_effect in reads and config.idempotency is IdempotencyClass.READ_ONLY:
         return MCPServerAccess.READ_ONLY
+    if config.owner_managed and config.side_effect is SideEffectClass.EXTERNAL_MESSAGE:
+        return MCPServerAccess.DIRECT_MESSAGES
     return MCPServerAccess.CHANGES
 
 

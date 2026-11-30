@@ -721,7 +721,7 @@ def test_manual_rollback_keeps_documentation_and_application_releases_aligned() 
     image_validation = 'docker image inspect "agent-core-sandbox:$target_id"'
     image_tag = 'docker tag "agent-core-sandbox:$target_id" agent-core-sandbox:production'
     readiness_identity = 'tolower($1) == "x-veetbot-release"'
-    unit_process_validation = 'test "$process_cwd" = "$target"'
+    unit_process_validation = 'test "$process_cwd" = "$release_path"'
     app_switch = 'mv -Tf "$app_next" /opt/veetbot/current'
     docs_switch = 'mv -Tf "$docs_next" /opt/veetbot/shared/docs/current'
     website_switch = 'mv -Tf "$website_next" /opt/veetbot/shared/website/current'
@@ -729,7 +729,7 @@ def test_manual_rollback_keeps_documentation_and_application_releases_aligned() 
     compatibility_query = "SELECT count(*) FROM schedule_revisions"
     external_timeout = "timeout --signal=TERM --kill-after=5s 20s"
     connection_timeout = "--env PGCONNECT_TIMEOUT=5"
-    statement_timeout = "--env 'PGOPTIONS=-c statement_timeout=5000'"
+    statement_timeout = "--env 'PGOPTIONS=-c statement_timeout=5000 -c row_security=off'"
     required_units = (
         "veetbot-execution",
         "veetbot-maintenance",
@@ -751,7 +751,10 @@ def test_manual_rollback_keeps_documentation_and_application_releases_aligned() 
     assert image_tag in manual
     assert readiness_identity in manual
     assert "IGNORECASE" not in manual
-    assert unit_process_validation in manual
+    verifier = manual.split("verify_running_release() {", 1)[1].split("\n}", 1)[0]
+    assert unit_process_validation in verifier
+    assert 'local release_path="$1"' in verifier
+    assert 'verify_running_release "$previous_target"' in manual
     assert 'ln -s "$docs_target" "$docs_next"' in manual
     assert 'ln -s "$website_target" "$website_next"' in manual
     assert docs_switch in manual
@@ -794,11 +797,11 @@ def test_manual_rollback_keeps_documentation_and_application_releases_aligned() 
     assert connection_timeout in manual
     assert statement_timeout in manual
     restart_position = manual.rindex("sudo systemctl restart")
-    validation_position = manual.index(unit_process_validation)
+    validation_position = manual.index('verify_running_release "$target"')
     assert manual.index(app_switch) < restart_position < validation_position
     assert manual.index(docs_switch) < restart_position < validation_position
     assert manual.index(website_switch) < restart_position < validation_position
-    assert manual.index(unit_process_validation) < manual.rindex("rollback_pending=0")
+    assert validation_position < manual.rindex("rollback_pending=0")
 
 
 def test_manual_rollback_has_failure_injection_coverage() -> None:

@@ -55,12 +55,12 @@ class ArtifactDeleteTool:
         version="1.0.0",
         description=(
             "Delete files you generated in this chat when the user asks; they disappear from "
-            "the chat and cannot be recovered. Pass the artifact ids shown on those files. "
+            "the chat after approval and cannot be recovered. Pass the ids shown on those files. "
             "The user's own uploads and other chats' files are never deleted."
         ),
         input_schema=INPUT_SCHEMA,
         output_schema=OUTPUT_SCHEMA,
-        side_effect=SideEffectClass.NONE,
+        side_effect=SideEffectClass.EXTERNAL_DELETE,
         risk=RiskLevel.MEDIUM,
         idempotency=IdempotencyClass.IDEMPOTENT,
         required_scopes={"artifact.write"},

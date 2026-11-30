@@ -5,6 +5,7 @@ from __future__ import annotations
 from pydantic import ValidationError
 
 from agent_core.domain.agents import Principal
+from agent_core.domain.artifacts import ARTIFACT_DELETE_TOOL_NAME
 from agent_core.domain.browser import BrowserAction, BrowserActionKind, BrowserCondition
 from agent_core.domain.devices import FOLDER_WRITE_NAME, is_folder_capability
 from agent_core.domain.email_subscriptions import UNSUBSCRIBE_TOOL_NAME
@@ -158,6 +159,16 @@ def evaluate_deterministic(
                 explanation=f"Hardline rule {hardline_rule.id} denied the action.",
                 policy_version=ruleset.policy_version,
             )
+    if (
+        action.name == ARTIFACT_DELETE_TOOL_NAME
+        and action.origin_trust is TrustLevel.EXTERNAL_UNTRUSTED
+    ):
+        return PolicyDecision(
+            decision=PolicyDecisionType.DENY,
+            reason_code="artifact.untrusted_turn",
+            explanation="Outside content cannot authorize deleting a chat file.",
+            policy_version=ruleset.policy_version,
+        )
     # A tool-name-keyed entry decides for exactly the tool it names; every other
     # tool in the side-effect class keeps the class's decision. The trust
     # overlay below still applies to whatever the entry decided.
@@ -223,7 +234,7 @@ def evaluate_deterministic(
                 or is_model_email_attachment_action(action.target.server_id, action.name)
             )
         )
-        or action.name == UNSUBSCRIBE_TOOL_NAME
+        or action.name in {UNSUBSCRIBE_TOOL_NAME, ARTIFACT_DELETE_TOOL_NAME}
         or action.submitted_skill_draft
     ) and _RANK[decision] < PolicyDecisionRank.REQUIRE_APPROVAL:
         # ADRs 0071, 0097 and 0112 forbid policy profiles from turning mailbox mutations,

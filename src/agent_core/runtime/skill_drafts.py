@@ -12,7 +12,6 @@ from agent_core.domain.messages import AssistantMessage, TextPart, ToolCallItem,
 from agent_core.domain.runs import BudgetScope, OutcomeKind, RunOutcome
 from agent_core.domain.skills import (
     SkillPackage,
-    SkillPackageMember,
     ValidatedSkillPackage,
     skill_draft_call_id,
 )
@@ -85,12 +84,7 @@ async def submit_skill_draft(
                 "and review it again before submitting."
             )
         try:
-            validate(
-                SkillPackage(
-                    directory_name=name,
-                    members=(SkillPackageMember(path="SKILL.md", data=markdown.encode()),),
-                )
-            )
+            validate(SkillPackage.from_markdown(name, markdown))
         except SkillValidationError as exc:
             return await reply(f"Please revise the draft and submit it again. {exc}")
         context.token.raise_if_cancelled()

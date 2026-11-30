@@ -417,7 +417,7 @@ undetermined-outcome code, resolves to the platform's `uncertain` outcome with
 blocked from being proposed again in the run by the unified breaker's
 threshold-of-one row (tool-system.md:949). This is the rule
 [tool-system.md](tool-system.md) already applies to a mid-session 401 arriving
-after the watermark (tool-system.md:2110-2112) and the one
+after the watermark (tool-system.md:2119-2121) and the one
 [browser-automation.md](browser-automation.md) reached for the same reason
 (browser-automation.md:1486-1490), generalized from those two cases to every
 failure a dispatched non-idempotent MCP call can return. It landed as an
@@ -618,3 +618,18 @@ budget and follows the message's retention and
 erasure. The ordinary `get_thread` tool keeps returning only its text body.
 The reader derives inert image references; raw HTML is not model evidence or
 content identity. See [email-experience.md](email-experience.md).
+
+## Owner chat approvals
+
+[ADR-0363](../adr/0363-owner-approval-boundaries.md) adds an authenticated
+owner Chat exception for private drafts, bounded reversible label changes
+and a single ordinary email requested by value or by reference to the preceding visible note. It satisfies the approval
+floor in the application. Dedicated Email flows keep their exact
+gesture and revision checks.
+
+A chat whose earlier history has been compacted asks before creating a Gmail
+draft or applying labels because the summary does not identify every source
+mailbox. In an uncompacted chat, reads from the draft's own mailbox can
+supply a private draft. A mailbox read or another tool's content requires a
+separate approval for a label change. Consecutive routine label changes on
+the same connection can share the owner's per-instruction allowance.

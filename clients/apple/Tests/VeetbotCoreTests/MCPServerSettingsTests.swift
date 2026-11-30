@@ -87,6 +87,16 @@ private final class FakeSignInPresenter: MCPSignInPresenting {
 
 @Suite struct MCPServerWireTests {
     @Test
+    func directMessagesCanBeSelectedAndRoundTrip() throws {
+        let view = try JSONDecoder.server.decode(
+            MCPServerView.self, from: Data(MCPFixture.view("relay", access: "direct_messages").utf8)
+        )
+        #expect(MCPServerAccess.choices.contains(view.access))
+        #expect(view.access == .directMessages)
+        #expect(String(decoding: try JSONEncoder.server.encode(view.access), as: UTF8.self) == #""direct_messages""#)
+    }
+
+    @Test
     func testAnOwnerViewDecodesEveryField() throws {
         let json = MCPFixture.view(
             "magicpath", status: "ready", signedInAt: "2026-10-26T09:30:00Z"

@@ -1311,7 +1311,8 @@ only when that file belongs to the caller and the current chat and has origin
 captures, knowledge sources and trajectory exports are never eligible. Each
 id is reported as `deleted`, `already_deleted` or `not_deletable`, and a call
 with nothing deletable fails with `artifact.not_deletable`. The tool is
-classified `NONE` / `MEDIUM` / `IDEMPOTENT`, requires `artifact.write`, runs
+classified `EXTERNAL_DELETE` / `MEDIUM` / `IDEMPOTENT`. It requires approval
+under [ADR-0363](../adr/0363-owner-approval-boundaries.md) and `artifact.write`, runs
 serially, and returns `INTERNAL_TOOL` output. It refuses any turn whose origin
 trust is `EXTERNAL_UNTRUSTED` with `artifact.untrusted_turn`. Like
 `artifact.read_capture`, it is an unindexed deferral: the default agent

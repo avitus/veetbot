@@ -1775,3 +1775,13 @@ scripts for the owner's current request. The server records a distinct
 `magicpath.request_grant.created` event and audits each use against that
 approval. [ADR-0358](../adr/0358-magicpath-design-request-approval.md) defines
 the eligible methods, project binding and sign-in checks.
+
+## Owner chat approval boundaries
+
+[ADR-0363](../adr/0363-owner-approval-boundaries.md) defines the exact private
+operations and single-use private message instruction that may satisfy an
+approval across Gmail, SMS and direct-message connectors. Match the destination,
+route and message, and assess the content for disclosure or commitment.
+The same check covers an explicitly referenced, visible plain-text draft. A deployment requiring a distinct resolver retains that
+requirement. The approval floor for other methods on the same server still
+applies. Each automatic decision records its authority on the invocation.

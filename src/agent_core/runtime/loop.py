@@ -113,6 +113,7 @@ class RunContext:
     token: CancellationToken
     dispatch_tools: ToolDispatch
     add_open_question: AddOpenQuestion
+    prepare_skill_markdown: Callable[[str, str], str] | None = None
     notification_producer: RunNotificationProducer | None = None
     finalization_write_probe: Callable[[str], None] | None = None
     # ADR-0324: how the terminal transition starts the next run, and what it started.
@@ -1318,7 +1319,9 @@ async def _invoke_model(
                 ),
             )
             async with aclosing(stream):
-                async for event in response_text_stream(validated_stream(stream)):
+                async for event in response_text_stream(
+                    validated_stream(stream), context.prepare_skill_markdown
+                ):
                     if event.sequence != expected_sequence:
                         return _failure(
                             context,

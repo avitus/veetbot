@@ -1,0 +1,365 @@
+"""Evidence for routine owner-chat actions that would otherwise raise a card."""
+
+import re
+from collections.abc import Callable
+from datetime import datetime, timedelta
+from typing import Any
+from uuid import UUID
+
+from agent_core.application.job_request_grants import run_allows_job_request_grant
+from agent_core.application.magicpath_request_grants import magicpath_login, magicpath_read
+from agent_core.domain.agents import Principal, owned_by
+from agent_core.domain.events import EventEnvelope, NewEvent
+from agent_core.domain.ordinary_email import PLAIN_EMAIL_FIELDS, email_message
+from agent_core.domain.ordinary_message import DirectMessage
+from agent_core.domain.policies import (
+    ActionKind,
+    AuthorizationTurn,
+    PolicyDecision,
+    PolicyDecisionType,
+    ProposedAction,
+    RiskLevel,
+    SideEffectClass,
+    StandingAuthorization,
+    TrustLevel,
+)
+from agent_core.domain.runs import Run
+from agent_core.domain.tools import ToolInvocationStatus
+from agent_core.ports.persistence import RepositoryUnitOfWork, UnitOfWorkFactory
+
+_ROUTINE_LABELS = frozenset({"INBOX", "UNREAD", "STARRED", "IMPORTANT"})
+
+
+def _organizing(arguments: dict[str, Any]) -> bool:
+    threads = arguments.get("thread_ids")
+    if (
+        arguments.keys() - {"thread_ids", "add_label_ids", "remove_label_ids"}
+        or not isinstance(threads, list)
+        or not 1 <= len(threads) <= 25
+        or not all(isinstance(t, str) and re.fullmatch(r"[0-9a-fA-F]{1,32}", t) for t in threads)
+    ):
+        return False
+    labels = []
+    for field in ("add_label_ids", "remove_label_ids"):
+        values = arguments.get(field)
+        if values is not None:
+            if not isinstance(values, list):
+                return False
+            labels.extend(values)
+    return bool(labels) and all(
+        isinstance(item, str) and item in _ROUTINE_LABELS for item in labels
+    )
+
+
+def _instruction(content: object) -> str:
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list) and len(content) == 1:
+        part = content[0]
+        if (
+            isinstance(part, dict)
+            and part.get("kind") == "text"
+            and isinstance(part.get("text"), str)
+        ):
+            return str(part["text"])
+    return ""
+
+
+async def _reserve_receipt(
+    uow: RepositoryUnitOfWork,
+    principal: Principal,
+    action: ProposedAction,
+    operation: str,
+    source_sequence: int,
+) -> EventEnvelope | None:
+    """Charge once under session admission, or recover the same undispatched invocation."""
+    key = f"owner.request:{action.run_id}:{source_sequence}:{operation}"
+    if operation != "send":
+        key += f":{action.target.server_id}:{action.normalized_arguments_hash}"
+    existing = await uow.events.get_by_derivation(key, principal)
+    if existing is not None:
+        if (
+            existing.payload.get("invocation_id") != str(action.action_id)
+            or existing.payload.get("arguments_hash") != action.normalized_arguments_hash
+        ):
+            return None
+        for invocation in await uow.invocations.list_for_run(action.run_id, principal):
+            if (
+                invocation.id == action.action_id
+                and invocation.tool_name == action.name
+                and invocation.tool_version == action.version
+                and invocation.server_id == action.target.server_id
+                and invocation.normalized_arguments_hash == action.normalized_arguments_hash
+                and invocation.status
+                in {
+                    ToolInvocationStatus.PROPOSED,
+                    ToolInvocationStatus.AUTHORIZED,
+                    ToolInvocationStatus.RUNNING,
+                }
+                and invocation.effect_sent_at is None
+                and invocation.outcome is None
+            ):
+                return existing
+        return None
+
+    event_type = f"owner.request.{operation}.consumed"
+    total = len(action.arguments["thread_ids"]) if operation == "organize" else 1
+    if operation != "send":
+        previous = await uow.events.latest_before(
+            action.session_id, (1 << 63) - 1, event_type, principal, run_id=action.run_id
+        )
+        if previous and previous.sequence > source_sequence:
+            total += int(previous.payload["total"])
+        if total > 25:
+            return None
+    receipt = await uow.events.append(
+        NewEvent(
+            session_id=action.session_id,
+            run_id=action.run_id,
+            actor_type="application",
+            event_type=event_type,
+            derivation_key=key,
+            payload={
+                "invocation_id": str(action.action_id),
+                "source_sequence": source_sequence,
+                "total": total,
+                "arguments_hash": action.normalized_arguments_hash,
+            },
+        )
+    )
+    return receipt if receipt.payload.get("invocation_id") == str(action.action_id) else None
+
+
+class OwnerRequestAuthorizer:
+    def __init__(
+        self,
+        uow_factory: UnitOfWorkFactory,
+        now: Callable[[], datetime],
+        policy_version: str,
+        standard_effects: frozenset[SideEffectClass],
+        email_accounts: tuple[str, ...],
+        magicpath_catalog: Callable[[UUID, str], str | None],
+        *,
+        owner: Principal,
+        connector_message: Callable[
+            [UUID, str, str, str | None, dict[str, Any]], DirectMessage | None
+        ]
+        | None = None,
+        native_sms_confirmation: bool = False,
+    ) -> None:
+        self._owner = owner
+        self._connector_message = connector_message
+        self._native_sms_confirmation = native_sms_confirmation
+        self._uow_factory = uow_factory
+        self._now = now
+        self._catalog = magicpath_catalog
+        self._policy_version = policy_version
+        self._rules = standard_effects
+        self._accounts = {
+            f"{'gmail' if i == 0 else f'gmail_{account}'}_{mode}": (account, i == 0)
+            for i, account in enumerate(email_accounts)
+            for mode in ("send", "write")
+        }
+
+    async def authorize(
+        self,
+        *,
+        action: ProposedAction,
+        decision: PolicyDecision,
+        principal: Principal,
+        run: Run,
+        agent_version: str,
+        action_deadline: datetime,
+        turn: AuthorizationTurn | None = None,
+    ) -> StandingAuthorization:
+        refused = StandingAuthorization(allowed=False, reason_code="owner.request.not_covered")
+        native_sms = (
+            self._native_sms_confirmation
+            and action.name == "device.sms.send"
+            and action.target.kind == "device"
+            and bool(action.target.device_id)
+            and action.side_effect is SideEffectClass.EXTERNAL_MESSAGE
+            and decision.reason_code == "policy.tool.device.sms.send"
+            and decision.untrusted_escalation
+        )
+        if (
+            action.kind is not ActionKind.TOOL_CALL
+            or decision.decision is not PolicyDecisionType.REQUIRE_APPROVAL
+            or decision.policy_version != self._policy_version
+            or (
+                not native_sms
+                and decision.reason_code != f"policy.matrix.{action.side_effect.value}"
+            )
+            or action.risk is RiskLevel.CRITICAL
+            or action.side_effect not in self._rules
+            or not owned_by(self._owner, principal)
+            or "approval.resolve" not in principal.scopes
+            or not action.required_scopes <= principal.scopes
+            or (action.tenant_id, action.session_id, action.run_id)
+            != (run.tenant_id, run.session_id, run.id)
+            or run.agent_version != agent_version
+            or self._now() >= action_deadline
+            or turn is None
+            or turn.newest_user_trust is not TrustLevel.USER
+        ):
+            return refused
+
+        server = action.target.server_id
+        account = self._accounts.get(server or "")
+        message = None
+        method = action.name.removeprefix(f"mcp.{server}.")
+        if (
+            action.name == "workspace.write_text"
+            and action.side_effect is SideEffectClass.WORKSPACE_WRITE
+            and action.target.kind in {"in_process", "sandbox"}
+            and decision.untrusted_escalation
+        ):
+            operation = "workspace"
+        elif (
+            action.target.kind == "mcp"
+            and server == "magicpath"
+            and action.side_effect is SideEffectClass.EXTERNAL_WRITE
+            and magicpath_read(action.name, action.arguments)
+            and self._catalog(run.session_id, action.name)
+        ):
+            operation = "canvas_read"
+        elif (
+            account
+            and server
+            and action.target.kind == "mcp"
+            and f"mcp.{server}.use" in principal.scopes
+        ):
+            if action.name != f"mcp.{server}.{method}":
+                return refused
+            if server.endswith("_write") and action.side_effect is SideEffectClass.EXTERNAL_WRITE:
+                if turn.private_mailbox_server != server:
+                    return refused
+                if method == "modify_labels" and _organizing(action.arguments):
+                    operation = "organize"
+                elif method == "create_draft" and action.arguments.keys() <= PLAIN_EMAIL_FIELDS:
+                    operation = "draft"
+                else:
+                    return refused
+            elif (
+                server.endswith("_send")
+                and method == "send_message"
+                and action.side_effect is SideEffectClass.EXTERNAL_MESSAGE
+            ):
+                message = email_message(action.arguments, account[0], primary=account[1])
+                if message is None:
+                    return refused
+                operation = "send"
+            else:
+                return refused
+        elif (
+            action.name == "records.create_series"
+            and action.target.kind == "in_process"
+            and action.side_effect is SideEffectClass.EXTERNAL_WRITE
+            and set(action.arguments) == {"series", "components"}
+            and action.origin_trust is TrustLevel.USER
+            and not turn.conversation_untrusted
+        ):
+            operation = "private_series"
+        elif native_sms:
+            recipient, body = action.arguments.get("recipient"), action.arguments.get("body")
+            if (
+                not isinstance(recipient, str)
+                or not isinstance(body, str)
+                or set(action.arguments) != {"recipient", "body"}
+            ):
+                return refused
+            message = DirectMessage(recipient, body, "sms")
+            operation = "send"
+        elif (
+            server
+            and action.target.kind == "mcp"
+            and action.side_effect is SideEffectClass.EXTERNAL_MESSAGE
+            and self._connector_message is not None
+        ):
+            message = self._connector_message(
+                run.session_id, server, action.name, action.version, action.arguments
+            )
+            if message is None:
+                return refused
+            operation = "send"
+        else:
+            return refused
+
+        async with (
+            self._uow_factory() as uow,
+            uow.sessions.admission(run.session_id, principal) as session,
+        ):
+            if not run_allows_job_request_grant(run, session, principal):
+                return refused
+            newest = await uow.events.latest_before(
+                session.id, (1 << 63) - 1, "user.message.created", principal
+            )
+            if (
+                newest is None
+                or newest.run_id != run.id
+                or newest.actor_type != "principal"
+                or newest.actor_id != principal.principal_id
+            ):
+                return refused
+            if operation == "canvas_read" and await magicpath_login(uow, principal) is None:
+                return refused
+            if operation == "private_series":
+                name = action.arguments.get("series")
+                instruction = _instruction(newest.payload.get("content"))
+                if (
+                    not isinstance(name, str)
+                    or not name.strip()
+                    or not re.search(rf"(?<!\w){re.escape(name)}(?!\w)", instruction, re.IGNORECASE)
+                ):
+                    return refused
+            if operation == "send":
+                if self._now() >= newest.created_at + timedelta(minutes=30):
+                    return refused
+                instruction = _instruction(newest.payload.get("content"))
+                assert message is not None
+                source = message.requested_source(instruction)
+                if source is None:
+                    return refused
+                if source == "previous_reply":
+                    reply = await uow.events.latest_before(
+                        session.id, newest.sequence, "assistant.message.completed", principal
+                    )
+                    previous_user = await uow.events.latest_before(
+                        session.id, newest.sequence, "user.message.created", principal
+                    )
+                    if (
+                        reply is None
+                        or previous_user is None
+                        or reply.actor_type != "runtime"
+                        or previous_user.actor_type != "principal"
+                        or previous_user.actor_id != principal.principal_id
+                        or previous_user.payload.get("trust", "user") != "user"
+                        or reply.run_id is None
+                        or reply.run_id != previous_user.run_id
+                        or reply.sequence <= previous_user.sequence
+                    ):
+                        return refused
+                    # A reference to the last reply cannot implicitly authorize
+                    # forwarding content retrieved from a mailbox, memory or a tool.
+                    if turn.conversation_untrusted or await uow.invocations.list_for_run(
+                        reply.run_id, principal
+                    ):
+                        return refused
+                    displayed = reply.payload.get("message")
+                    if (
+                        not isinstance(displayed, dict)
+                        or _instruction(displayed.get("content")) != message.body
+                    ):
+                        return refused
+            reference = str(newest.id)
+            if operation in {"organize", "draft", "send"}:
+                receipt = await _reserve_receipt(uow, principal, action, operation, newest.sequence)
+                if receipt is None:
+                    return refused
+                reference = str(receipt.id)
+        return StandingAuthorization(
+            allowed=True,
+            reason_code=f"owner.request.{operation}",
+            authorization_kind="owner_request",
+            authorization_ref=reference,
+        )

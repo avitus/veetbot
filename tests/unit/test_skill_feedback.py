@@ -306,3 +306,52 @@ async def test_submission_waits_for_owner_even_with_permissive_write_policy(tmp_
         )
         assert (await app.runs.get(run)).status is RunStatus.WAITING_FOR_APPROVAL
         assert not (tmp_path / "skills" / "sample").exists()
+
+
+async def test_generated_draft_fits_before_live_review_and_exact_submission(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from agent_core.domain.messages import ModelEvent, TextDeltaEvent
+    from agent_core.domain.runs import Run
+
+    name = "final-cut-highlight-reel"
+    description = (
+        "Edit footage into a Final Cut Pro highlight reel. Preview and revise the sequence "
+        "on the editing Mac, then deliver the approved movie and editable timeline."
+    )
+    body = "# Edit the highlights\n\nKeep this example:\n```text\nTimeline\n```\n"
+    command = f"/skill create {name}\n"
+    markdown = f"---\nname: {name}\nversion: 1.0.0\ndescription: {description}\n---\n{body}"
+    reply = f"Review the draft below.\n\n````text\n{command}{markdown}````\n"
+    live: list[str] = []
+
+    async def capture(_run: Run, event: ModelEvent) -> None:
+        if isinstance(event, TextDeltaEvent):
+            live.append(event.text)
+
+    settings = replace(
+        memory_settings(), skill_authoring_enabled=True, managed_skills_root=tmp_path
+    )
+    async with build(
+        settings=settings,
+        storage="memory",
+        script=FakeModelScript(turns=[ScriptedTurn(text=reply)]),
+    ) as app:
+        monkeypatch.setattr(app.executor, "_on_model_event", capture)
+        run_id = await app.runs.submit("Draft a Final Cut Pro highlight reel skill.")
+        run = await app.runs.wait_terminal(run_id)
+        reviewed = run.final_message or ""
+        assert description not in reviewed
+        assert "".join(live) == reviewed
+        assert "Edit footage into a Final Cut Pro highlight reel." in reviewed
+        submission = reviewed.split("````text\n", 1)[1].removesuffix("````\n")
+        assert submission.startswith(command) and submission.endswith("---\n" + body)
+        assert not await app.approvals.list_pending(run_id=run_id)
+        assert not (tmp_path / name).exists()
+        submitted = await app.runs.submit(submission)
+        [approval] = await app.approvals.list_pending(run_id=submitted)
+        await app.approvals.resolve(approval.id, ApprovalResolutionType.APPROVE_ONCE)
+        assert (await app.runs.wait_terminal(submitted)).status is RunStatus.COMPLETED
+        assert (tmp_path / name / "SKILL.md").read_bytes() == submission.removeprefix(
+            command
+        ).encode()

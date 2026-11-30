@@ -21,7 +21,7 @@ from typing import Any
 
 from final_cut import media
 from final_cut.coverage import inventory_ids
-from final_cut.editor import Editor
+from final_cut.editor import MAX_FOLDER_CLIPS, Editor, FolderTooLargeError, InventoryTimeoutError
 from final_cut.picker import FolderPicker
 from final_cut.plan import revised
 from final_cut.protocol import (
@@ -43,7 +43,26 @@ def dispatch(editor: Editor, request: Request, picker: FolderPicker) -> dict[str
         selection = picker.result()
         if selection and selection.get("status") == "awaiting_folder":
             return selection
-        inventory = editor.inventory()
+        try:
+            inventory = editor.inventory()
+        except InventoryTimeoutError as exc:
+            return {
+                "status": "inventory_in_progress" if exc.advanced else "inventory_stalled",
+                "inspected_clips": exc.inspected,
+                "next_step": (
+                    "Call inventory again to continue checking the remaining sources."
+                    if exc.advanced
+                    else "A source could not be checked in time. Check the source drive, "
+                    "then ask to retry inventory."
+                ),
+            }
+        except FolderTooLargeError as exc:
+            return {
+                "status": "folder_too_large",
+                "clip_limit": MAX_FOLDER_CLIPS,
+                "next_step": f"The selected folder exceeds the reader limit. {exc} "
+                "Explain the limit in chat and wait for the owner to choose another folder.",
+            }
         return {"coverage": editor.coverage.inspect(inventory), **inventory}
     if isinstance(request, (Recommend, Cut, Revision)):
         reason = (
@@ -81,7 +100,31 @@ def dispatch(editor: Editor, request: Request, picker: FolderPicker) -> dict[str
                 current_ids=current_ids,
             )
     if isinstance(request, Excerpt):
-        return editor.excerpt(request.grant, request.shot, request.analyze)
+        # The excerpt operation only writes a grant-scoped local cache. A transient
+        # render or analyzer failure can be retried within the same RPC deadline.
+        with media.reply_budget(media.EXCERPT_TIMEOUT):
+            for attempt in range(1, 4):
+                editor.active(request.grant)
+                try:
+                    result = editor.excerpt(request.grant, request.shot, request.analyze)
+                except (OSError, ValueError, subprocess.SubprocessError) as exc:
+                    editor.active(request.grant)
+                    retryable = isinstance(
+                        exc, (OSError, subprocess.SubprocessError)
+                    ) or isinstance(exc.__cause__, (OSError, subprocess.SubprocessError))
+                    if retryable and attempt < 3 and str(exc) != media.EXCERPT_TIMEOUT:
+                        continue
+                    return {
+                        "status": "excerpt_gap",
+                        "clip": request.shot.clip,
+                        "first": request.shot.first,
+                        "end": request.shot.end,
+                        "attempts": attempt,
+                        "next_step": "Report this unreviewed range. Check the source, local model "
+                        "and free disk space, then retry before ranking this candidate.",
+                    }
+                return {**result, "attempts": attempt}
+            raise AssertionError("Unreachable excerpt retry state.")
     if request.operation == "deliver":
         return editor.deliver(request.grant, request.version)
     return editor.reconcile(request.grant, request.version)
@@ -126,14 +169,16 @@ def playback_handler(editor: Editor) -> type[BaseHTTPRequestHandler]:
         def do_GET(self) -> None:
             match = re.fullmatch(
                 r"/(?:coverage/([a-f0-9]{10}\.[a-f0-9]{64})/)?([a-f0-9]{32})/([a-f0-9]{32})/"
-                r"(preview\.mp4|movie\.mp4|excerpt\.mp4|sheet\.jpg|coverage\.json|[a-f0-9]{32}\.jpg|timeline\.fcpxml)",
+                r"(preview\.mp4|movie\.mp4|excerpt\.mp4|sheet\.jpg|coverage\.json|motion-audio\.json|[a-f0-9]{32}\.jpg|timeline\.fcpxml)",
                 self.path,
             )
             if self.headers.get("Host") != f"127.0.0.1:{editor.port}" or not match:
                 self.send_error(404)
                 return
             ticket, grant, artifact, name = match.groups()
-            protected = name == "coverage.json" or bool(re.fullmatch(r"[a-f0-9]{32}\.jpg", name))
+            protected = name in {"coverage.json", "motion-audio.json"} or bool(
+                re.fullmatch(r"[a-f0-9]{32}\.jpg", name)
+            )
             if protected != bool(ticket) or (
                 ticket and not editor.coverage.valid_ticket(ticket, grant, artifact)
             ):

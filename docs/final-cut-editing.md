@@ -6,9 +6,12 @@ Open a new Veetbot chat on the Mac running Final Cut and send this request.
 
 In the **Veetbot footage folder** window, select your source directory and
 click **Use this folder**. You can take as long as you need with the Mac
-worker running. Reply **Done** in chat to inspect your selection. If the
-picker was cancelled or the worker restarted during selection, ask to select
-the folder again. Grant-scoped access pauses until the new selection completes.
+worker running. The picker shows the next step. Return to the same chat and
+send **Done** to start inspection, even if the Activity panel says **Finished**.
+If the folder exceeds the reader's clip limit, chat reports the limit so you
+can choose a smaller folder. If the picker was cancelled or the worker
+restarted during selection, ask to select the folder again. Grant-scoped
+access pauses until the new selection completes.
 
 Leave **Share transcripts and descriptions with the chat model** unchecked
 to keep the analysis local. Checking it allows the configured chat model
@@ -32,13 +35,38 @@ loopback report links frame numbers and timestamps to local JPEG contact sheets.
 Report and sheet links grant read access to that snapshot for one hour on the
 Mac. Restarting the editing worker or changing folder permission invalidates
 those links. Ask for coverage again to get a fresh link.
-The scan measures still-frame coverage. Playback-speed review, audio, camera
-shake and editorial ranking require a separate excerpt pass. The worker checks
-current coverage before recommending highlights or creating a rough cut. Revisions
+After the stills, the Mac divides every source into adjacent ranges of up to
+eight seconds. It samples motion at 12 frames per second and measures sound
+throughout each range. When an aligned audio track ends early, the Mac measures
+the rest of the video interval as silence. A failed or incomplete decode within
+the declared audio interval remains a gap. Chat reports analyzed clips and ranges, retry attempts,
+unresolved gaps and clips without audio. Its local motion and audio report
+includes exact source frame intervals. The Mac retries failed intervals twice
+and preserves successful results. After correcting a persistent failure, ask
+for inventory again after one minute. The limit is 65,536 ranges per snapshot.
+
+The shortlist starts with the highest-scoring range from each of up to twelve
+distinct clips. The score rewards picture change after compensating for camera
+translation and sound above −40 dBFS. It discounts abrupt reversals of camera
+direction and near-full-scale audio. A quiet reaction or movement between samples
+can score low. Ask for additional excerpts when the brief calls for them.
+Chat counts clips with a cached audiovisual excerpt separately and shows how
+many current nominees have already been reviewed. The local editor assesses
+every nominated excerpt with audio for action,
+delivery and repeated takes. It rates each as strong, usable or a shot to skip.
+It orders strong shots first and breaks ties using the whole-folder scores.
+If the target length would leave a final shot shorter than one second, it shares
+time between the final two shots when their reviewed ranges allow it.
+When the reviewed material falls short, it returns more ranges for inspection.
+A recommendation accepts up to 64 evidence IDs, including the initial nominees
+and any additional reviewed ranges. For each proposed shot, chat can give its source
+interval, the editorial reason and a supporting measurement. Private descriptions
+and transcripts stay on the Mac with local-only analysis selected. The worker
+requires complete coverage before recommending highlights or creating a rough cut. Revisions
 that add a different source require coverage and current clip IDs for those
 additions. Trimming, removing and moving shots from the parent
 cut can proceed without another scan. Completed samples survive worker restarts.
-The Mac retains the current coverage snapshot, with at most 256 sheets of
+The Mac retains the current coverage snapshot, with at most 1,024 sheets of
 512 KiB each. When a different snapshot starts, the worker expires older
 coverage reports and sheets. Saved cuts and excerpt evidence remain available
 under their existing permissions. Long clips get a decode budget based on their
@@ -49,6 +77,10 @@ A background batch runs for up to 15 minutes, extended when its first clip
 needs a longer probe and decode budget. Checking inventory resumes unfinished
 clips after this limit. If the current report is corrupt, the Mac keeps one
 diagnostic copy and rebuilds its coverage before allowing highlight selection.
+If the initial inventory takes several calls, the Mac saves completed timing
+checks and chat can resume them. The scan starts after the inventory is
+complete. Chat can read a long list of clip IDs and timings in sections using
+its tool-output reader. The footage and contact sheets stay on the Mac.
 On restart, the worker clears unpublished scratch files before resuming the
 snapshot. While reading the decoder pipes it caps timestamp output at 32 MiB
 and one million records per clip, and pixel output at the selected thumbnails’
@@ -134,11 +166,12 @@ the remote end, confirm it has no listener before removing it and reconnecting.
 
 ## Supported footage and timing
 
-Select up to 256 progressive, square-pixel SDR MOV, MP4 or M4V originals
+Select up to 1,024 progressive, square-pixel SDR MOV, MP4 or M4V originals
 with one video track, up to one aligned audio track and up to one million
 frames per clip. The Mac checks presentation timestamps and the final frame's
-display duration. The most common nominal rate in the folder sets the editing
-grid. A clip already on that grid links directly to the original. For irregular
+display duration. Excerpts and movies contain one video and one audio track.
+The editable timeline carries the source timecodes. The most common nominal
+rate in the folder sets the editing grid. A clip already on that grid links directly to the original. For irregular
 timing or another nominal rate, the Mac samples the source by presentation time
 and creates a private, constant-rate MOV. If the working master does not yet
 exist, inspection encodes only the requested frames and matching audio on the

@@ -319,8 +319,11 @@ async def test_create_and_delete_require_approval_by_matrix() -> None:
         assert decision.decision is PolicyDecisionType.ALLOW
 
 
-async def test_approved_create_series_executes_once() -> None:
+@pytest.mark.parametrize("change_settings", [False, True])
+async def test_owner_can_create_a_private_series_once(change_settings: bool) -> None:
     arguments = {"series": "Blood pressure", "components": BP}
+    if change_settings:
+        arguments["sensitivity"] = "restricted"
     script = FakeModelScript(
         turns=[
             ScriptedTurn(
@@ -335,12 +338,16 @@ async def test_approved_create_series_executes_once() -> None:
         enabled_tools=["records.create_series"],
     ) as composition:
         run_id = await composition.runs.submit("Track my blood pressure.")
-        [approval] = await composition.approvals.list_pending(run_id=run_id)
-        assert approval.tool_name == "records.create_series"
-        assert approval.arguments == arguments
-        assert "records.write" in approval.required_scopes
-        assert await _stored_series(composition) == []
-        await composition.approvals.resolve(approval.id, ApprovalResolutionType.APPROVE_ONCE)
+        pending = await composition.approvals.list_pending(run_id=run_id)
+        if change_settings:
+            [approval] = pending
+            assert approval.tool_name == "records.create_series"
+            assert approval.arguments == arguments
+            assert "records.write" in approval.required_scopes
+            assert await _stored_series(composition) == []
+            await composition.approvals.resolve(approval.id, ApprovalResolutionType.APPROVE_ONCE)
+        else:
+            assert not pending
         completed = await composition.runs.wait_terminal(run_id)
         assert completed.status is RunStatus.COMPLETED, completed.failure
         assert len(await _stored_series(composition)) == 1
@@ -467,8 +474,6 @@ async def _import_run(resolution: ApprovalResolutionType) -> tuple[Any, int]:
         enabled_tools=["records.create_series", "records.import"],
     ) as composition:
         run_id = await composition.runs.submit("Track these blood pressure readings.")
-        [create] = await composition.approvals.list_pending(run_id=run_id)
-        await composition.approvals.resolve(create.id, ApprovalResolutionType.APPROVE_ONCE)
         [card] = await composition.approvals.list_pending(run_id=run_id)
         assert card.tool_name == "records.import"
         assert card.action_summary == "Save 2 readings to the series Blood pressure"

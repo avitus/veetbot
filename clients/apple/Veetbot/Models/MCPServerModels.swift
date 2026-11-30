@@ -5,18 +5,19 @@ import Foundation
 // callback the sign-in ends at, and the client-side checks and paste parser
 // the Settings form uses before it sends anything.
 
-/// How a server's tools are classified: read-only tools run without asking,
-/// `changes` (the default) asks before every call.
+/// The access classification chosen by the owner for this connection.
 public enum MCPServerAccess: Hashable, Sendable, Identifiable {
     case readOnly
+    case directMessages
     case changes
     case unknown(String)
 
-    /// The two levels the owner can choose, in the order the menus list them.
-    public static let choices: [MCPServerAccess] = [.changes, .readOnly]
+    /// The levels the owner can choose, in the order the menus list them.
+    public static let choices: [MCPServerAccess] = [.changes, .directMessages, .readOnly]
 
     public init(rawValue: String) {
         switch rawValue {
+        case "direct_messages": self = .directMessages
         case "read_only": self = .readOnly
         case "changes": self = .changes
         default: self = .unknown(rawValue)
@@ -25,6 +26,7 @@ public enum MCPServerAccess: Hashable, Sendable, Identifiable {
 
     public var rawValue: String {
         switch self {
+        case .directMessages: return "direct_messages"
         case .readOnly: return "read_only"
         case .changes: return "changes"
         case .unknown(let value): return value
@@ -35,6 +37,7 @@ public enum MCPServerAccess: Hashable, Sendable, Identifiable {
 
     public var label: String {
         switch self {
+        case .directMessages: return "Direct messages"
         case .readOnly: return "Read-only"
         case .changes: return "Asks before each call"
         case .unknown(let value): return value

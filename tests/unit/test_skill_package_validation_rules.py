@@ -245,3 +245,36 @@ def test_import_skips_git_administration_and_refuses_special_members(tmp_path: P
     os.mkfifo(root / "stream")
     with pytest.raises(SkillValidationError, match="regular file"):
         package_from_directory(root)
+
+
+def test_review_preserves_valid_bytes_and_repairs_only_the_description() -> None:
+    validator = SkillPackageValidator(ConservativeTokenEstimator())
+    original = (
+        _skill_md(body="Instructions.  \n\n---\n\nKeep this spacing.\n")
+        .decode()
+        .replace("\n", "\r\n")
+    )
+    assert validator.prepare_review_markdown("demo", original) == original
+    over_budget = original.replace("Demo procedure.", "Prepare the weekly review " * 24)
+    revised = validator.prepare_review_markdown("demo", over_budget)
+    assert revised.split("---\r\n", 2)[-1] == original.split("---\r\n", 2)[-1]
+    manifest = validator.validate(SkillPackage.from_markdown("demo", revised)).manifest
+    assert manifest.description.startswith("Prepare the weekly review")
+    assert manifest.required_tools == ("workspace.read_text",)
+    assert manifest.version == "1.0.0"
+
+
+@pytest.mark.parametrize(
+    ("markdown", "rule"),
+    [
+        (_with(version="next"), "version.semver"),
+        (_with(required_tools=["workspace." + "x" * 200]), "metadata.tokens"),
+        (_skill_md(body="Cafe\u0301"), "manifest.encoding"),
+        (_skill_md(body=""), "body.length"),
+    ],
+)
+def test_review_reports_other_validation_errors(markdown: bytes, rule: str) -> None:
+    validator = SkillPackageValidator(ConservativeTokenEstimator())
+    with pytest.raises(SkillValidationError) as error:
+        validator.prepare_review_markdown("demo", markdown.decode())
+    assert error.value.rule == rule

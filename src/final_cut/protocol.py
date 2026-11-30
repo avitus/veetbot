@@ -24,10 +24,13 @@ class Excerpt(Strict):
     analyze: bool = True
 
 
+Evidence = Annotated[list[Handle], Field(min_length=1, max_length=64)]
+
+
 class Recommend(Strict):
     operation: Literal["recommend"]
     grant: Handle
-    evidence: Annotated[list[Handle], Field(min_length=1, max_length=24)]
+    evidence: Evidence
     seconds: Annotated[int, Field(ge=1, le=600)]
     brief: Annotated[str, Field(max_length=1200)] = ""
 

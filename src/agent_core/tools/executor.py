@@ -81,6 +81,7 @@ from agent_core.domain.job_request_grants import (
     JobRequestGrantOffer,
 )
 from agent_core.domain.magicpath_request_grants import MAGICPATH_TOOLS, MagicPathRequestGrantOffer
+from agent_core.domain.mcp import is_email_server_id
 from agent_core.domain.memory import (
     _RECALL_FUNCTION_WORDS,
     MINIMUM_LEXICAL_TERM_LENGTH,
@@ -369,7 +370,7 @@ def _action_kind(tool: Tool) -> ActionKind:
 # ADR-0263: calls whose results bring nothing a page could be typed from, so
 # G5 does not count them: a file export, which reports platform identifiers,
 # and a question once the owner or the platform has answered it. A clock read
-# still counts here; only the card activity exception admits it (ADR-0300).
+# still counts here; research handles owner bookkeeping separately (ADR-0363).
 _G5_EXEMPT_TOOL_NAMES = frozenset({"artifact.export"})
 _G5_EXEMPT_ANSWER_TRUSTS = frozenset({TrustLevel.USER, TrustLevel.PLATFORM})
 
@@ -385,6 +386,7 @@ def _active_turn_facts(checkpoint: RunCheckpoint) -> AuthorizationTurn:
     """
 
     names: set[str] = set()
+    review_effects: set[SideEffectClass] = set()
     answers: dict[str, TrustLevel] = {}
     newest_user_trust = TrustLevel.EXTERNAL_UNTRUSTED
     for item in reversed(checkpoint.conversation):
@@ -396,6 +398,10 @@ def _active_turn_facts(checkpoint: RunCheckpoint) -> AuthorizationTurn:
             answers[item.call_id] = item.trust
         elif isinstance(item, ToolCallItem):
             name = _unwrapped_call_name(item)
+            if item.name == TOOL_CALL_TOOL_NAME and item.arguments.get("review") is True:
+                spec = checkpoint.pinned_tool_specs.get(name)
+                if spec is not None:
+                    review_effects.add(spec.side_effect)
             if name in _G5_EXEMPT_TOOL_NAMES or (
                 name == "conversation.ask_user"
                 and answers.get(item.call_id) in _G5_EXEMPT_ANSWER_TRUSTS
@@ -424,6 +430,7 @@ def _active_turn_facts(checkpoint: RunCheckpoint) -> AuthorizationTurn:
         tool_names=frozenset(names),
         owner_texts=owner_texts,
         conversation_untrusted=conversation_untrusted,
+        review_effects=frozenset(review_effects),
     )
 
 
@@ -436,6 +443,45 @@ def _unwrapped_call_name(call: ToolCallItem) -> str:
         return TOOL_CALL_TOOL_NAME
     name = wrapper.get("name")
     return name if isinstance(name, str) and name else TOOL_CALL_TOOL_NAME
+
+
+def _private_mailbox_server(checkpoint: RunCheckpoint, name: str) -> str | None:
+    """Prove the visible sources qualify for this private mailbox operation.
+
+    Check calls as well as results: serial siblings may already have dispatched
+    while their results are still waiting to join the checkpoint.
+    """
+    namespace, _, method = name.rpartition(".")
+    server = namespace.removeprefix("mcp.")
+    if (
+        method not in {"create_draft", "modify_labels"}
+        or checkpoint.replaced_through_sequence > 0
+        or checkpoint.compacted_summary is not None
+        or not name.startswith("mcp.")
+        or not server.endswith("_write")
+        or not is_email_server_id(server)
+        or checkpoint.context_origin_trust is not TrustLevel.USER
+    ):
+        return None
+    read_prefix = f"mcp.{server.removesuffix('_write')}_read."
+    calls: set[str] = set()
+    for item in checkpoint.conversation:
+        if isinstance(item, UserMessage) and item.trust is not TrustLevel.USER:
+            return None
+        if isinstance(item, ToolCallItem):
+            called = _unwrapped_call_name(item)
+            # A same-mailbox read can supply a private draft. Its content
+            # cannot authorize a label change. A prior label update on this
+            # connection only echoes the selected labels and thread IDs.
+            draft_read = method == "create_draft" and called.startswith(read_prefix)
+            if called != name and not draft_read:
+                return None
+            if item.call_id in calls:
+                return None
+            calls.add(item.call_id)
+        if isinstance(item, ToolResultItem) and item.call_id not in calls:
+            return None
+    return server
 
 
 def _task_grant_not_covered(
@@ -2265,6 +2311,12 @@ class ToolPipeline:
         )
         if action.submitted_skill_draft:
             return None
+        turn = _active_turn_facts(checkpoint)
+        if action.side_effect in turn.review_effects:
+            return None
+        mailbox = _private_mailbox_server(checkpoint, action.name)
+        if mailbox is not None:
+            turn = turn.model_copy(update={"private_mailbox_server": mailbox})
         try:
             authorization = await self._standing_authorizer.authorize(
                 action=action,
@@ -2273,7 +2325,7 @@ class ToolPipeline:
                 run=run,
                 agent_version=agent.version,
                 action_deadline=action_deadline,
-                turn=_active_turn_facts(checkpoint),
+                turn=turn,
             )
         except DatabaseCapacityError:
             raise

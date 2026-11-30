@@ -179,11 +179,31 @@ write_stub docker '
     if [[ "${VEETBOT_TEST_REQUIRE_QUIESCED_QUERY:-0}" == 1 ]]; then
       [[ -f "$VEETBOT_TEST_SERVICES_STOPPED" ]]
     fi
-    printf "%s\n" "${VEETBOT_TEST_INCOMPATIBLE_SCHEDULE_REVISIONS:-0}"
+    if [[ "${*: -1}" == *"FROM mcp_servers"* ]]; then
+      [[ -f "$VEETBOT_TEST_SERVICES_STOPPED" ]]
+      python3 "$VEETBOT_TEST_OWNER_QUERY" "${*: -1}"
+    else
+      printf "%s\n" "${VEETBOT_TEST_INCOMPATIBLE_SCHEDULE_REVISIONS:-0}"
+    fi
   else
     exit 1
   fi
 '
+# Execute the runbook's predicate on a representative owner row.
+cat >"$TEST_ROOT/owner-query.py" <<'PYTHON'
+import os
+import sqlite3
+import sys
+
+db = sqlite3.connect(":memory:")
+db.execute("CREATE TABLE mcp_servers(enabled, owner_managed, side_effect, idempotency)")
+db.execute("INSERT INTO mcp_servers VALUES (?, ?, ?, ?)", (
+    int(os.getenv("VEETBOT_TEST_OWNER_ENABLED", "1")), 1,
+    os.getenv("VEETBOT_TEST_OWNER_EFFECT", "external_message"),
+    os.getenv("VEETBOT_TEST_OWNER_IDEMPOTENCY", "non_idempotent"),
+))
+print(db.execute(sys.argv[1]).fetchone()[0])
+PYTHON
 write_stub sudo '
   printf "sudo %s\n" "$*" >>"$VEETBOT_TEST_LOG"
   "$@"
@@ -193,12 +213,19 @@ write_stub systemctl '
   if [[ "${1:-}" == stop ]]; then
     : >"$VEETBOT_TEST_SERVICES_STOPPED"
   elif [[ "${1:-}" == restart ]]; then
+    current="$(/usr/bin/readlink "$VEETBOT_TEST_APP_CURRENT")"
+    [[ "${VEETBOT_TEST_FAIL_RESTART:-0}" != 1 ]] || exit 1
+    ln -sfn "$current" "$VEETBOT_TEST_PROCESS_CWD"
     rm -f -- "$VEETBOT_TEST_SERVICES_STOPPED"
     printf "schedule flag at restart: %s\n" \
       "$(grep -c "^AGENT_SVP_ENABLED=1" "$VEETBOT_SCHEDULE_ENV_FILE" || true)" \
       >>"$VEETBOT_TEST_LOG"
   elif [[ "${1:-}" == show ]]; then
-    printf "4242\n"
+    if [[ "${*: -1}" == veetbot-execution ]]; then
+      printf "4243\n"  # DynamicUser prevents the deploy identity from reading this cwd.
+    else
+      printf "4242\n"
+    fi
   fi
 '
 write_stub sleep '
@@ -218,8 +245,12 @@ write_stub curl '
   [[ -n "$headers" ]]
   probes="$(grep -c "^curl " "$VEETBOT_TEST_LOG")"
   if (( probes <= ${VEETBOT_TEST_HEALTH_REFUSALS:-0} )); then exit 7; fi
+  release="$VEETBOT_TEST_READY_RELEASE"
+  if [[ "$(/usr/bin/readlink "$VEETBOT_TEST_PROCESS_CWD")" == */"$VEETBOT_TEST_PREVIOUS_ID" ]]; then
+    release="$VEETBOT_TEST_PREVIOUS_ID"
+  fi
   printf "HTTP/1.1 200 OK\r\nX-Veetbot-Release: %s\r\n\r\n" \
-    "$VEETBOT_TEST_READY_RELEASE" >"$headers"
+    "$release" >"$headers"
 '
 # The target's interpreter answers the runbook's preflight programs: the schema
 # revision check (it reads EXPECTED_REVISION), the schedule MCP server check and
@@ -231,6 +262,8 @@ set -Eeuo pipefail
 program="$(cat)"
 if [[ "$program" == *EXPECTED_REVISION* ]]; then
   printf '%s\n' "${VEETBOT_TEST_TARGET_SCHEMA_COMPATIBILITY:-compatible}"
+elif [[ "$program" == *DIRECT_MESSAGES* ]]; then
+  printf '%s\n' "${VEETBOT_TEST_DELIVERY_COMPATIBILITY:-compatible}"
 elif [[ "$program" == *mcp_servers* ]]; then
   printf '%s\n' "${VEETBOT_TEST_TARGET_MCP_COMPATIBILITY:-compatible}"
 else
@@ -260,7 +293,11 @@ run_rollback() {
   VEETBOT_TEST_BUILDER_STATE="$BUILDER_STATE" \
   VEETBOT_TEST_CODE_SANDBOX_STATE="$CODE_SANDBOX_STATE" \
   VEETBOT_TEST_SERVICES_STOPPED="$SERVICES_STOPPED" \
+  VEETBOT_TEST_OWNER_QUERY="$TEST_ROOT/owner-query.py" \
   VEETBOT_TEST_TARGET_ID="$TARGET_ID" \
+  VEETBOT_TEST_PREVIOUS_ID="$PREVIOUS_ID" \
+  VEETBOT_TEST_APP_CURRENT="$DEPLOY_ROOT/current" \
+  VEETBOT_TEST_PROCESS_CWD="$PROCESS_ROOT/4242/cwd" \
   VEETBOT_TEST_READY_RELEASE="${VEETBOT_TEST_READY_RELEASE:-$TARGET_ID}" \
   VEETBOT_TEST_DOCS_CURRENT="$DOCS_ROOT/current" \
   VEETBOT_TEST_FAIL_MARKER="$FAIL_MARKER" \
@@ -289,6 +326,44 @@ if grep -Fq 'systemctl restart' "$LOG_FILE"; then
   exit 1
 fi
 [[ "$(basename "$(readlink -f "$DEPLOY_ROOT/current")")" == "$PREVIOUS_ID" ]]
+: >"$LOG_FILE"
+
+# Older dispatchers must never start with a live Direct messages connection.
+if VEETBOT_TEST_DELIVERY_COMPATIBILITY=incompatible run_rollback \
+  >"$TEST_ROOT/incompatible-delivery.out" 2>&1; then
+  printf 'rollback with an incompatible Direct messages connection unexpectedly succeeded\n' >&2
+  exit 1
+fi
+grep -Fq 'Direct messages' "$TEST_ROOT/incompatible-delivery.out"
+grep -Fq '/health/ready' "$LOG_FILE" || {
+  echo "Rollback refusal did not verify readiness of the restored release" >&2
+  exit 1
+}
+grep -Fq "systemctl is-active --quiet veetbot-api" "$LOG_FILE"
+[[ ! -f "$SERVICES_STOPPED" ]]
+[[ "$(basename "$(readlink -f "$DEPLOY_ROOT/current")")" == "$PREVIOUS_ID" ]]
+: >"$LOG_FILE"
+
+if VEETBOT_TEST_DELIVERY_COMPATIBILITY=incompatible VEETBOT_TEST_FAIL_RESTART=1 \
+  run_rollback >"$TEST_ROOT/failed-restore.out" 2>&1; then
+  echo "Rollback with a failed restoration unexpectedly succeeded" >&2
+  exit 1
+else
+  [[ "$?" == 2 ]]
+fi
+grep -Fq 'Direct messages' "$TEST_ROOT/failed-restore.out"
+grep -Fq "Failed to restore release $PREVIOUS_ID" "$TEST_ROOT/failed-restore.out"
+: >"$LOG_FILE"
+
+# A legacy mapper treats delivery as a read even after the owner withdrew it.
+if VEETBOT_TEST_DELIVERY_COMPATIBILITY=incompatible VEETBOT_TEST_OWNER_EFFECT=network_read \
+  VEETBOT_TEST_OWNER_IDEMPOTENCY=read_only run_rollback >"$TEST_ROOT/legacy-read.out" 2>&1; then
+  echo "Rollback reopened delivery on a Read-only connection" >&2
+  exit 1
+fi
+grep -Fq 'Read-only' "$TEST_ROOT/legacy-read.out"
+grep -Fq 'FROM mcp_servers' "$LOG_FILE"
+grep -Fq 'row_security=off' "$LOG_FILE"
 : >"$LOG_FILE"
 
 if VEETBOT_TEST_INCOMPATIBLE_SCHEDULE_REVISIONS=1 \
@@ -463,7 +538,8 @@ done
 printf '%s\n' previous-image-id >"$DOCKER_STATE"
 /bin/rm -f -- "$BUILDER_STATE" "$CODE_SANDBOX_STATE"
 : >"$LOG_FILE"
-if ! VEETBOT_TEST_TARGET_HAS_BUILDER=0 VEETBOT_TEST_TARGET_HAS_CODE_SANDBOX=0 run_rollback >"$TEST_ROOT/pre-cockpit.out" 2>&1; then
+if ! VEETBOT_TEST_DELIVERY_COMPATIBILITY=incompatible VEETBOT_TEST_OWNER_EFFECT=external_write \
+  VEETBOT_TEST_TARGET_HAS_BUILDER=0 VEETBOT_TEST_TARGET_HAS_CODE_SANDBOX=0 run_rollback >"$TEST_ROOT/pre-cockpit.out" 2>&1; then
   tail -n 5 "$TEST_ROOT/pre-cockpit.out" >&2
   printf 'rollback to a release without a builder image failed\n' >&2
   exit 1
@@ -491,7 +567,8 @@ for pointer in "$DEPLOY_ROOT/current" "$DOCS_ROOT/current" "$WEBSITE_ROOT/curren
 done
 printf '%s\n' 'AGENT_SVP_ENABLED=1' 'AGENT_COCKPIT_ENABLED=1' >"$SCHEDULE_ENV_FILE"
 : >"$LOG_FILE"
-if ! VEETBOT_TEST_TARGET_MCP_COMPATIBILITY=incompatible \
+if ! VEETBOT_TEST_DELIVERY_COMPATIBILITY=incompatible VEETBOT_TEST_OWNER_ENABLED=0 \
+  VEETBOT_TEST_TARGET_MCP_COMPATIBILITY=incompatible \
   VEETBOT_TEST_TARGET_CALENDAR_COMPATIBILITY=compatible \
   run_rollback >"$TEST_ROOT/schedule-flag-removed.out" 2>&1; then
   tail -n 5 "$TEST_ROOT/schedule-flag-removed.out" >&2

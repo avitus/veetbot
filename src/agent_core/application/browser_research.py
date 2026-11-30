@@ -4,7 +4,7 @@ from collections.abc import Callable
 from datetime import datetime
 from uuid import UUID
 
-from agent_core.domain.agents import Principal
+from agent_core.domain.agents import Principal, owned_by
 from agent_core.domain.argument_views import approval_argument_view
 from agent_core.domain.browser import (
     BrowserAction,
@@ -24,6 +24,7 @@ from agent_core.domain.browser_act_views import (
 from agent_core.domain.browser_classification import chase_card_activity, task_grant_coverage
 from agent_core.domain.browser_task_grants import RESEARCH_NOT_COVERED_REASONS
 from agent_core.domain.errors import NotFoundError
+from agent_core.domain.job_request_grants import session_is_owner_chat
 from agent_core.domain.policies import (
     ActionKind,
     AuthorizationTurn,
@@ -64,12 +65,14 @@ class BrowserResearchAuthorizer:
     def __init__(
         self,
         *,
+        bookkeeping_owner: Principal | None = None,
         provider: BrowserProvider,
         uow_factory: UnitOfWorkFactory,
         policy: PolicyEngine,
         now: Callable[[], datetime],
     ) -> None:
         """Bind trusted profile, policy, snapshot and clock dependencies for each authorization."""
+        self._bookkeeping_owner = bookkeeping_owner
         self._provider = provider
         self._uow_factory = uow_factory
         self._policy = policy
@@ -115,8 +118,8 @@ class BrowserResearchAuthorizer:
         # ADR-0129 G5: a turn that called any non-browser tool (mail, memory,
         # search) could type what it read, so it keeps ordinary approval.
         bookkeeping = not turn_is_browser_only(turn)
-        # ADR-0300: run bookkeeping and a clock read add nothing a page could be
-        # typed from, and admit only the card activity exception below.
+        # Clock and working-state bookkeeping carry no outside result. The
+        # owner path admits them; scheduler and distinct-resolver rules follow.
         if bookkeeping and not turn.tool_names <= BROWSER_TOOL_NAMES | {
             "context.update_working_state",
             "system.current_time",
@@ -172,7 +175,17 @@ class BrowserResearchAuthorizer:
         card_activity = chase_card_activity(view.observation.url)
         if card_activity and seed.actor_type != "principal":
             return _refused("not_owner_seed")
-        if bookkeeping and not card_activity:
+        if (
+            bookkeeping
+            and not card_activity
+            and not (
+                self._bookkeeping_owner is not None
+                and owned_by(self._bookkeeping_owner, principal)
+                and "approval.resolve" in principal.scopes
+                and seed.actor_type == "principal"
+                and session_is_owner_chat(session.metadata)
+            )
+        ):
             return _refused("turn_not_browser_only")
         covered = task_grant_coverage(
             action=browser_action,

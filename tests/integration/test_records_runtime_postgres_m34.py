@@ -3,9 +3,10 @@
 docs/plan/owner-records.md, "The six tools", "Classification", "Approval by
 class" and the deferral note under "Decisions": the default agent defines
 `records.list`, `records.query` and `records.append` and defers
-`records.create_series` and `records.delete` to the index; a create or delete
-never executes before its approval resolves, a denied approval writes
-nothing, and `list`, `query` and `append` run without a card.
+`records.create_series` and `records.delete` to the index. An explicit
+sensitivity or a deletion requires approval. ADR-0363 permits a trusted
+owner to create a named private series with default settings. A denied
+approval writes nothing, and list, query and append run without a card.
 
 Guards, through the public API and the durable worker together, the
 production fixes the gate and contract partitions reach only in isolation:
@@ -27,6 +28,7 @@ from typing import Any
 from uuid import UUID
 
 import httpx
+import pytest
 
 from agent_core.adapters.determinism import FixedClock, SystemClock
 from agent_core.bootstrap import Composition, build
@@ -131,13 +133,21 @@ def _names(events: list[Any], event_type: str) -> list[str]:
     return [str(event.payload["name"]) for event in events if event.event_type == event_type]
 
 
-async def test_default_agent_tracks_a_series_through_the_api_and_the_worker() -> None:
+@pytest.mark.parametrize("explicit_sensitivity", [False, True], ids=["defaults", "set-sensitivity"])
+async def test_default_agent_tracks_a_series_through_the_api_and_the_worker(
+    explicit_sensitivity: bool,
+) -> None:
+    create_arguments: dict[str, Any] = {"series": "Blood pressure", "components": COMPONENTS}
+    instruction = "Start tracking my blood pressure, 120 over 80 now."
+    if explicit_sensitivity:
+        create_arguments["sensitivity"] = "sensitive"
+        instruction += " Set the series sensitivity to sensitive."
     script = FakeModelScript(
         turns=[
             _calls(
                 _deferred(
                     "records.create_series",
-                    {"series": "Blood pressure", "components": COMPONENTS},
+                    create_arguments,
                     "g1-create",
                 ),
             ),
@@ -176,19 +186,18 @@ async def test_default_agent_tracks_a_series_through_the_api_and_the_worker() ->
         assert created.status_code == 201, created.text
         session_id = UUID(created.json()["id"])
 
-        # First message: declare (approved over HTTP), append, query, answer.
-        first = await _send(
-            client, session_id, "Start tracking my blood pressure, 120 over 80 now.", "g1-first"
-        )
-        await _run_worker(composition, "g1-parker")
-        parked = await client.get(f"/v1/runs/{first}")
-        assert parked.json()["status"] == RunStatus.WAITING_FOR_APPROVAL.value, parked.text
-        async with composition.uow_factory() as uow:
-            assert (
-                await uow.records.list_series(composition.principal, Sensitivity.RESTRICTED) == []
-            )
-        await _resolve_pending(client, first, "records.create_series", "approve_once")
-        await _run_worker(composition, "g1-resumer")
+        first = await _send(client, session_id, instruction, "g1-first")
+        await _run_worker(composition, "g1-create")
+        if explicit_sensitivity:
+            parked = await client.get(f"/v1/runs/{first}")
+            assert parked.json()["status"] == RunStatus.WAITING_FOR_APPROVAL.value, parked.text
+            async with composition.uow_factory() as uow:
+                assert (
+                    await uow.records.list_series(composition.principal, Sensitivity.RESTRICTED)
+                    == []
+                )
+            await _resolve_pending(client, first, "records.create_series", "approve_once")
+            await _run_worker(composition, "g1-resumer")
 
         first_run = await composition.runs.get(first)
         assert first_run.status is RunStatus.COMPLETED, first_run.failure
@@ -200,7 +209,8 @@ async def test_default_agent_tracks_a_series_through_the_api_and_the_worker() ->
             "records.append",
             "records.query",
         ]
-        assert await _approved_tool_names(client, composition, first) == ["records.create_series"]
+        expected_approvals = ["records.create_series"] if explicit_sensitivity else []
+        assert await _approved_tool_names(client, composition, first) == expected_approvals
 
         async with composition.uow_factory() as uow:
             [summary] = await uow.records.list_series(composition.principal, Sensitivity.RESTRICTED)

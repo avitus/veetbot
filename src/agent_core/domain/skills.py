@@ -60,6 +60,13 @@ class SkillPackage(BaseModel):
     directory_name: str
     members: tuple[SkillPackageMember, ...]
 
+    @classmethod
+    def from_markdown(cls, name: str, markdown: str) -> SkillPackage:
+        return cls(
+            directory_name=name,
+            members=(SkillPackageMember(path="SKILL.md", data=markdown.encode()),),
+        )
+
 
 class SkillPackagePut(BaseModel):
     model_config = ConfigDict(frozen=True)

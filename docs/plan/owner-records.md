@@ -141,7 +141,7 @@ page is 1 to 1,000 entries and a bucketed query at most 1,000 buckets.
 | Tool | Bounded purpose |
 | --- | --- |
 | `records.list` | The principal's series: display name, components, units, entry count, first and last observed time, sensitivity, cadence and due state. No arguments. |
-| `records.create_series` | Declare a series by name with its components, units, sensitivity and cadence. Requires approval, which is the owner's confirmation that the series should exist. |
+| `records.create_series` | Declare a series by name with its components, units, sensitivity and cadence. An owner chat can create a named private series using default settings. |
 | `records.append` | Add one entry to an existing series: values for every declared component, the observed time and precision, an optional note. |
 | `records.query` | Entries of one series in a half-open time window, newest first by default, with a per-component summary over the whole window, or per-bucket aggregates instead of entries. |
 | `records.delete` | Remove one entry, or a whole series with its entries. Requires approval in every turn. |
@@ -181,7 +181,7 @@ lands in the platform's own governed store and leaves the host for nowhere.
 `records.create_series` is `EXTERNAL_WRITE` and `records.delete`
 `EXTERNAL_DELETE`. Their writes leave the host for nowhere either; the class
 is what makes the deterministic matrix require the owner's approval for them
-in every turn, with no profile row (see [Policy](#policy)). Two obligations
+in every turn, with no profile row. The owner-chat exception is described under [Policy](#policy). Two obligations
 follow for `records.append`, because the executor sets the effect watermark only for
 non-`NONE` side effects and re-invokes a tool on replay exactly as on
 re-execution: the tool awaits `context.mark_effect_sent()` before its insert,
@@ -394,7 +394,7 @@ that `records.create_series` must come first; the description says so.
 ### What the model reads
 
 Each description is three or four sentences, stable, and says what the tool
-cannot infer. `records.create_series` says that it needs the owner's approval
+cannot infer. `records.create_series` explains private series creation
 and that a series must exist before an append. `records.append` says that
 values are the owner's words, that the series must already exist, and that in
 a turn that read external content the tool refuses and `records.import` is the
@@ -417,8 +417,9 @@ the records service.
 `records.create_series` is classified `EXTERNAL_WRITE` and `records.delete`
 `EXTERNAL_DELETE`, and the deterministic matrix of
 [policy-and-approvals.md](policy-and-approvals.md) requires approval for
-both classes in every turn, so neither tool has a `tool_rules` row. A create
-or a delete never executes before its approval resolves; an approved call
+both classes in every turn, so neither tool has a `tool_rules` row. [ADR-0363](../adr/0363-owner-approval-boundaries.md) lets a trusted owner
+chat create an empty series named by the owner with default settings. Other
+creates and all deletes wait for a decision. An approved call
 runs the tool exactly as an allowed one, once; a denied or expired approval
 writes nothing. `human_confirms_arguments` is not set: the approval card
 already carries the tool's arguments, so the owner sees the name, components
@@ -853,9 +854,7 @@ Each step begins with its red test, and the gate a step turns green is named.
    append in a turn whose origin trust is `USER`, `MEMORY` or `INTERNAL_TOOL`
    stores without a card; `records.create_series` and `records.delete`,
    classified `EXTERNAL_WRITE` and `EXTERNAL_DELETE`, evaluate to
-   `REQUIRE_APPROVAL` under the deterministic matrix in any turn, so neither
-   executes without a resolved approval, and an approved create executes
-   once. A `records.import` evaluates to `REQUIRE_APPROVAL` in every turn,
+   `REQUIRE_APPROVAL` under the deterministic matrix in any turn, with the private creation exception described above. An authorized create executes once. A `records.import` evaluates to `REQUIRE_APPROVAL` in every turn,
    its card names the stored series and renders every entry with units, an
    approved import in an `EXTERNAL_UNTRUSTED` turn stores every entry once and
    replays on re-invocation, any invalid entry stores nothing, and a denied
@@ -866,7 +865,7 @@ Each step begins with its red test, and the gate a step turns green is named.
    clauses are proven by
    `tests/gates/test_records_m34.py::test_memory_turn_append_is_allowed`,
    `tests/gates/test_records_m34.py::test_create_and_delete_require_approval_by_matrix`
-   and `tests/gates/test_records_m34.py::test_approved_create_series_executes_once`,
+   and `tests/gates/test_records_m34.py::test_owner_can_create_a_private_series_once`,
    and the import clauses by
    `tests/gates/test_records_m34.py::test_import_requires_approval_by_matrix_in_any_turn`,
    `tests/gates/test_records_m34.py::test_import_card_shows_every_reading`,
@@ -985,8 +984,8 @@ existing requirement.
   holds what it held before.
 - The catalog is `INTERNAL_TOOL`, not `MEMORY`, so its presence never turns
   a fresh chat's append into an approval.
-- Series creation is an approval, because an approval card is enforceable
-  where a model-asked question is not.
+- Series creation uses the owner-chat rule above. Changes to sensitivity
+  or cadence require a separate decision.
 - Records never decay, never expire and never form beliefs; the formation
   rule is exact token matching over every component value of one entry.
 

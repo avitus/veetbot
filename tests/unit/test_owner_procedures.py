@@ -11,6 +11,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import runpy
 import shutil
 import socket
 import subprocess
@@ -53,6 +54,33 @@ def _documented_block(needle: str) -> tuple[str, str]:
     assert len(matches) == 1, f"docs/deployment.md gives no single runnable block for {needle!r}"
     body, end = matches[0]
     return body, text[end:].lstrip("\n").split("\n\n", 1)[0]
+
+
+@pytest.mark.parametrize("trust_method_names", [False, True])
+def test_connector_rollback_probe_checks_both_access_levels(
+    trust_method_names: bool,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    from agent_core.domain.ordinary_message import DIRECT_MESSAGE_METHODS
+    from agent_core.mcp import mapping
+
+    if trust_method_names:
+        # This target withdraws sends on Read-only but grants delivery for any
+        # schema on a recognized method, including tools with extra arguments.
+        monkeypatch.setattr(
+            mapping,
+            "direct_message_fields",
+            lambda name, schema: ("to", "text") if name in DIRECT_MESSAGE_METHODS else None,
+        )
+    block, _ = _documented_block("delivery_compatibility=")
+    program = block.split("delivery_compatibility=", 1)[1].split("<<'PYTHON'\n", 1)[1]
+    script = tmp_path / "probe.py"
+    script.write_text(program.split("\nPYTHON\n", 1)[0], encoding="utf-8")
+    runpy.run_path(str(script))
+    expected = "incompatible" if trust_method_names else "compatible"
+    assert capsys.readouterr().out.strip() == expected
 
 
 def _nginx_limit(value: str) -> int:

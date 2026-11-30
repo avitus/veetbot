@@ -17,7 +17,8 @@ const app = $.NSApplication.sharedApplication
 app.setActivationPolicy($.NSApplicationActivationPolicyAccessory)
 const panel = $.NSOpenPanel.openPanel
 panel.title = "Veetbot footage folder"
-panel.message = "Choose a folder for Veetbot to read. Footage stays on this Mac."
+panel.message = "Choose a folder for Veetbot to read. Footage stays on this Mac. " +
+    "After you click Use this folder, return to Veetbot chat and send Done to start inspection."
 panel.prompt = "Use this folder"
 panel.canChooseFiles = false
 panel.canChooseDirectories = true
@@ -37,8 +38,9 @@ panel.runModal === $.NSModalResponseOK
 
 _PENDING = {
     "status": "awaiting_folder",
-    "next_step": "Ask the owner to choose a folder on their Mac and reply Done. "
-    "Then call inventory. The open picker can wait.",
+    "next_step": "Tell the owner this edit is waiting for their reply. Ask them to choose "
+    "a folder on the Mac, click Use this folder, then return to this chat and send Done "
+    "to start inspection. Call inventory after their reply.",
 }
 
 

@@ -26,8 +26,8 @@ from typing import TYPE_CHECKING, Annotated, Any
 from PIL import Image, ImageDraw
 from pydantic import Field, FiniteFloat
 
-from final_cut import media
-from final_cut.plan import Clip, Handle, Strict
+from final_cut import media, motion
+from final_cut.plan import Clip, Handle, Shot, Strict
 
 if TYPE_CHECKING:
     from final_cut.editor import Editor
@@ -248,8 +248,8 @@ def _load_report(path: Path, ids: list[str], unsupported: int) -> dict[str, Any]
 
     try:
         with path.open("rb") as stream:
-            data = stream.read(1024 * 1024 + 1)
-        if len(data) > 1024 * 1024:
+            data = stream.read(2 * 1024 * 1024 + 1)
+        if len(data) > 2 * 1024 * 1024:
             raise ValueError("Oversized coverage report.")
         saved = _Report.model_validate_json(data)
         if (
@@ -330,6 +330,7 @@ class FolderCoverage:
         self.cancel = threading.Event()
         self.snapshot = ""
         self.paused_snapshot = ""
+        self.sweep: motion.MotionSweep | None = None
         self.storage_retry: tuple[str, float] = ("", 0)
 
     def _signature(self, grant: str, snapshot: str, expiry: str) -> str:
@@ -349,6 +350,104 @@ class FolderCoverage:
         )
 
     def inspect(self, inventory: dict[str, Any]) -> dict[str, Any]:
+        result = self.still_coverage(inventory)
+        ids = inventory_ids(inventory)
+        result["playback_reviewed_clips"] = self.editor.reviewed_clip_count(
+            inventory["grant"], set(ids)
+        )
+        if (
+            result["status"]
+            not in {
+                "complete",
+                "unsupported_media",
+                "incomplete",
+            }
+            or not ids
+        ):
+            return result
+        grant = inventory["grant"]
+        directory = self.editor.state / grant / result["report"].split("/")[-2]
+        idle = self.thread is None or not self.thread.is_alive()
+        if self.sweep is None or self.sweep.directory != directory:
+            if not idle:
+                return {
+                    **result,
+                    "status": "scanning",
+                    "next_step": "Recheck the current selection.",
+                }
+            clips = self.editor.clips(grant)
+            self.sweep = motion.MotionSweep(directory, [clips[cid] for cid in ids])
+        sweep = self.sweep
+        if sweep.too_large:
+            return {
+                **result,
+                "status": "analysis_capacity",
+                "next_step": "The folder exceeds 65,536 analysis windows. Select a smaller folder.",
+            }
+        summary, pool, gaps = sweep.snapshot()
+        summary["report"] = result["report"].removesuffix("coverage.json") + "motion-audio.json"
+        now = time.time()
+        pending = len(pool) + len(gaps) < summary["total_ranges"]
+        retry = any(gap["retry_after"] <= now for gap in gaps)
+        if (pending or retry) and idle and sweep.storage_retry_after <= now:
+            self.cancel = threading.Event()
+            self.thread = threading.Thread(
+                target=sweep.scan,
+                args=(self.editor, grant, self.cancel),
+                daemon=True,
+                name="motion-audio",
+            )
+            self.thread.start()
+        if len(pool) == summary["total_ranges"] and result["status"] == "complete":
+            summary["candidates"] = motion.shortlist(pool)
+            for candidate in summary["candidates"]:
+                shot = Shot(clip=candidate["clip"], first=candidate["first"], end=candidate["end"])
+                cache = self.editor.excerpt_directory(grant, shot, analyze=True)
+                if all(
+                    (cache / name).is_file() for name in ("range.json", "notes.json", "excerpt.mp4")
+                ):
+                    candidate["evidence_id"] = cache.name
+            summary["reviewed_candidates"] = sum("evidence_id" in c for c in summary["candidates"])
+            status = "complete"
+            step = (
+                "Compare the supplied whole-folder candidates on this Mac. Review their exact "
+                "ranges with excerpt and use recommend. Explain every selected shot using "
+                "shot_reasons and report analysis gaps."
+            )
+        elif result["status"] != "complete":
+            status, step = result["status"], result["next_step"]
+        elif len(pool) + len(gaps) == summary["total_ranges"]:
+            status = "analysis_gaps"
+            step = (
+                "Report the failed clip IDs, frame ranges and attempts. Restore the source "
+                "and recheck inventory after a minute to retry before choosing highlights."
+            )
+        else:
+            status = "motion_audio_scanning"
+            step = (
+                "Motion and audio analysis is running on the Mac. Report progress and "
+                "recheck before choosing highlights."
+            )
+        if sweep.storage_retry_after > now:
+            status = "analysis_storage_error"
+            step = "Check the local editor storage and retry inventory."
+        from final_cut.editor import write_json
+
+        with self.editor.grant_lock(grant):
+            write_json(
+                directory / "motion-audio.json",
+                {
+                    **summary,
+                    "gaps": gaps,
+                    "ranges": [
+                        {"clip": s.clip, "first": s.first, "end": s.end, **m.model_dump()}
+                        for s, m in pool
+                    ],
+                },
+            )
+        return {**result, "status": status, "motion_audio": summary, "next_step": step}
+
+    def still_coverage(self, inventory: dict[str, Any]) -> dict[str, Any]:
         grant = inventory["grant"]
         ids = inventory_ids(inventory)
         unsupported = inventory["unsupported"]

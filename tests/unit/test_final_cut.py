@@ -234,25 +234,47 @@ def test_local_recommendations_return_only_reviewed_nonoverlapping_ranges(
         work.mkdir()
         write_json(work / "range.json", shot.model_dump())
         write_json(work / "notes.json", {"transcript": "Private speech"})
-    monkeypatch.setattr(observations, "rank", lambda *_args: [0, 1, 2])
+    monkeypatch.setattr(
+        observations,
+        "rank",
+        lambda *_args: [(0, "clear_action"), (1, "steady_composition"), (2, "natural_sound")],
+    )
     result = editor.recommend(grant, evidence, 4, "Open with the strongest action.")
     assert [(s["clip"], s["first"], s["end"]) for s in result["shots"]] == [
         (ids[0], 0, 50),
         (ids[1], 25, 75),
     ]
     assert result["additional_frames_needed"] == 0
-    assert set(result) == {"shots", "additional_frames_needed"}
+    assert [r["editorial_reason"] for r in result["shot_reasons"]] == [
+        "clear_action",
+        "natural_sound",
+    ]
+    assert "Private speech" not in str(result)
     shots = [
         Shot(clip=ids[0], first=30, end=55),
         Shot(clip=ids[0], first=0, end=50, fade_in=40, fade_out=10),
     ]
     for key, shot in zip(evidence[:2], shots, strict=True):
         write_json(editor.state / grant / key / "range.json", shot.model_dump())
-    monkeypatch.setattr(observations, "rank", lambda *_args: [0, 1])
+    monkeypatch.setattr(
+        observations, "rank", lambda *_args: [(0, "clear_action"), (1, "steady_composition")]
+    )
     prefix = editor.recommend(grant, evidence[:2], 2)
     checked = [Shot.model_validate(row) for row in prefix["shots"]]
     assert [(s.first, s.end) for s in checked] == [(30, 55), (0, 25)]
     assert prefix["additional_frames_needed"] == 0
+
+    # A short amount of remaining time must not force a flash at the end.
+    for key, shot in zip(
+        evidence[:2],
+        [Shot(clip=ids[0], first=0, end=46), Shot(clip=ids[1], first=0, end=50)],
+        strict=True,
+    ):
+        write_json(editor.state / grant / key / "range.json", shot.model_dump())
+    balanced = editor.recommend(grant, evidence[:2], 2)
+    lengths = [row["end"] - row["first"] for row in balanced["shots"]]
+    assert lengths == [25, 25]
+    assert [r["end"] for r in balanced["shot_reasons"]] == [25, 25]
 
 
 def test_inventory_skips_disappearing_clip_and_bounds_probing(
@@ -485,6 +507,7 @@ state, endpoint, script, folder, finish = map(Path, sys.argv[1:])
 popen = subprocess.Popen
 def with_dialog(args, **kwargs):
     if args[0] == '/usr/bin/osascript':
+        finish.with_suffix('.panel').write_text(args[-1])
         args = [sys.executable, str(script), str(folder), str(finish)]
     return popen(args, **kwargs)
 subprocess.Popen = with_dialog
@@ -522,6 +545,8 @@ serve(Editor(state, 0), endpoint)
                 time.sleep(0.01)
             pending = request("select")
             assert pending["status"] == "awaiting_folder"
+            panel = release.with_suffix(".panel").read_text()
+            assert "return to Veetbot chat and send Done" in panel
             assert request("select") == request("inventory") == pending
             assert editor.active() == previous
             cancelled = finish_choice("Cancel")
@@ -598,8 +623,9 @@ def test_reader_uses_display_times_and_last_frame_end(
         os.close(directory)
 
 
+@pytest.mark.parametrize("count", [210, 281, 1024])
 def test_large_mixed_catalog_remains_addressable_in_chat(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, count: int
 ) -> None:
     import json
     import os
@@ -610,7 +636,7 @@ def test_large_mixed_catalog_remains_addressable_in_chat(
     folder = tmp_path / "footage"
     folder.mkdir()
     editor.select(folder)
-    for i in range(210):
+    for i in range(count):
         (folder / f"{i}.mov").touch()
 
     calls = 0
@@ -634,14 +660,113 @@ def test_large_mixed_catalog_remains_addressable_in_chat(
 
     monkeypatch.setattr(media, "inspect_clip", inspect)
     result = editor.inventory()
-    assert result["total"] == 210 and result["unsupported"] == 0
-    assert len(result["clips"]) == 210 and len(json.dumps(result)) < 15500
+    assert result["total"] == count and result["unsupported"] == 0
+    assert len(result["clips"]) == count
+    if count == 210:
+        assert len(json.dumps(result)) < 15500
+    else:
+        from uuid import UUID
+
+        from agent_core.domain.captures import CaptureSections, capture_text
+        from agent_core.domain.messages import TextPart
+        from agent_core.domain.tool_output import content_bytes
+
+        wire = content_bytes([TextPart(text=json.dumps(result))])
+        assert len(wire) < 4 * final_cut_config("test", "/private/editor.sock").maximum_output_bytes
+        pages = CaptureSections(capture_text(wire), artifact_id=UUID(int=0), tool="inventory")
+        restored = "".join(pages.body(i) for i in range(1, pages.count + 1))
+        assert json.loads(restored)["clips"] == result["clips"]
+        if count == 1024:
+            assert pages.count > 1
     clips = editor.clips(result["grant"])
-    assert len(clips) == 210 and all(c.fps == "30" for c in clips.values())
+    assert len(clips) == count and all(c.fps == "30" for c in clips.values())
     assert editor.inventory() == result
-    assert calls == 210
+    assert calls == count
     (folder / "1.mov").write_bytes(b"changed")
-    assert editor.inventory()["total"] == 210 and calls == 211
+    assert editor.inventory()["total"] == count and calls == count + 1
+
+
+def test_oversized_selection_returns_an_actionable_chat_status(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from final_cut import media
+    from final_cut.editor import MAX_FOLDER_CLIPS
+    from final_cut.picker import FolderPicker
+    from final_cut.protocol import Inventory
+    from final_cut.worker import dispatch
+
+    editor = Editor(tmp_path / "private", 1234)
+    folder = tmp_path / "footage"
+    folder.mkdir()
+    editor.select(folder)
+    for i in range(MAX_FOLDER_CLIPS + 1):
+        (folder / f"{i}.mov").touch()
+
+    def inspect(grant: str, fd: int, name: str, *, deadline: float) -> Clip:
+        return Clip(
+            id=media.clip_id(grant, name, "fixture"),
+            name=name,
+            fingerprint="fixture",
+            fps="30",
+            frames=30,
+            origin=0,
+            channels=2,
+            width=1280,
+            height=720,
+        )
+
+    monkeypatch.setattr(media, "inspect_clip", inspect)
+    result = dispatch(editor, Inventory(operation="inventory"), FolderPicker(editor))
+    assert result["status"] == "folder_too_large"
+    assert result["clip_limit"] == MAX_FOLDER_CLIPS
+    assert str(result["clip_limit"]) in result["next_step"]
+    assert "clips" not in result and "coverage" not in result
+
+
+def test_slow_inventory_resumes_before_whole_folder_coverage(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from collections import Counter
+
+    from final_cut import media
+    from final_cut.picker import FolderPicker
+    from final_cut.protocol import Inventory
+    from final_cut.worker import dispatch
+
+    editor = Editor(tmp_path / "private", 1234)
+    folder = tmp_path / "footage"
+    folder.mkdir()
+    grant = editor.select(folder)["grant"]
+    (folder / "third.mov").touch()
+    attempts: Counter[str] = Counter()
+
+    def inspect(grant: str, fd: int, name: str, *, deadline: float) -> Clip:
+        import os
+
+        attempts[name] += 1
+        if name == "second.mov" and attempts[name] == 1:
+            raise TimeoutError
+        return Clip(
+            id=media.clip_id(grant, name, "fixture"),
+            name=name,
+            fingerprint=media.fingerprint(os.stat(name, dir_fd=fd)),
+            fps="30",
+            frames=30,
+            origin=0,
+            channels=2,
+            width=1280,
+            height=720,
+        )
+
+    monkeypatch.setattr(media, "inspect_clip", inspect)
+    assert editor.inventory(grant)["total"] == 1
+    for name in ("first.mov", "second.mov"):
+        (folder / name).touch()
+    progress = dispatch(editor, Inventory(operation="inventory"), FolderPicker(editor))
+    assert progress["status"] == "inventory_in_progress" and progress["inspected_clips"] == 1
+    assert "coverage" not in progress and "clips" not in progress
+    assert Editor(editor.state, 1234).inventory(grant)["total"] == 3
+    assert attempts == {"first.mov": 1, "second.mov": 2, "third.mov": 1}
 
 
 def test_local_timing_copy_preserves_held_frames_and_pcm(
@@ -757,3 +882,63 @@ def test_local_timing_copy_preserves_held_frames_and_pcm(
         raw,
         tmp_path / "cut.fcpbundle",
     )
+
+
+@pytest.mark.parametrize("proxy", [True, False])
+def test_verified_movie_from_camera_timecode_source(tmp_path: Path, proxy: bool) -> None:
+    import shutil
+    import subprocess
+
+    from final_cut import media
+
+    if not shutil.which("ffmpeg") or not shutil.which("ffprobe"):
+        pytest.skip("The camera timecode fixture requires FFmpeg and FFprobe.")
+    raw = tmp_path / "raw"
+    raw.mkdir()
+    original = raw / "camera.mp4"
+    subprocess.run(
+        [
+            "ffmpeg",
+            "-v",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=s=96x64:r=30",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=r=48000",
+            "-t",
+            "1",
+            "-c:v",
+            "mpeg4",
+            "-c:a",
+            "aac",
+            "-timecode",
+            "01:00:00:00",
+            "-metadata",
+            "timecode=01:00:00:00",
+            "-movflags",
+            "use_metadata_tags",
+            str(original),
+        ],
+        check=True,
+    )
+    assert any(
+        s.get("codec_tag_string") == "tmcd" for s in media.probe(["-i", str(original)])["streams"]
+    )
+    editor = Editor(tmp_path / "private", 1234)
+    grant = editor.select(raw)["grant"]
+    cid = editor.inventory()["clips"][0]["id"]
+    with editor.directory(grant) as (fd, _):
+        media.render(
+            fd,
+            [Shot(clip=cid, first=2, end=20)],
+            editor.clips(grant),
+            tmp_path / "result.mp4",
+            proxy=proxy,
+        )
+    streams = media.probe(["-i", str(tmp_path / "result.mp4")])["streams"]
+    assert [s["codec_type"] for s in streams] == ["video", "audio"]
+    assert int(streams[0]["nb_frames"]) == 18

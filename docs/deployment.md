@@ -1502,8 +1502,44 @@ website_next="/opt/veetbot/shared/website/.rollback-$target_id-$$"
 app_restore="/opt/veetbot/.rollback-restore-$$"
 docs_restore="/opt/veetbot/shared/docs/.rollback-restore-$$"
 website_restore="/opt/veetbot/shared/website/.rollback-restore-$$"
-health_headers=""
+health_headers="$(mktemp /opt/veetbot/shared/rollback-health.XXXXXX)"
 schedule_environment_backup=""
+
+verify_running_release() {
+  local release_path="$1" attempt ready=0 unit pid process_cwd
+  for ((attempt = 1; attempt <= 180; attempt++)); do
+    : >"$health_headers"
+    if curl --fail --silent --show-error --connect-timeout 2 --max-time 5 \
+      --dump-header "$health_headers" --output /dev/null \
+      http://127.0.0.1:8000/health/ready \
+      && awk -F ': *' -v expected="${release_path##*/}" '
+        tolower($1) == "x-veetbot-release" {
+          sub(/\r$/, "", $2)
+          if ($2 == expected) found = 1
+        }
+        END { exit found ? 0 : 1 }
+      ' "$health_headers"; then
+      ready=1
+      break
+    fi
+    sleep 1
+  done
+  if test "$ready" -ne 1; then
+    echo "The restarted API did not report ${release_path##*/} in 180 attempts" >&2
+    return 1
+  fi
+  for unit in "${managed_units[@]}"; do
+    sudo systemctl is-active --quiet "$unit" || return 1
+    pid="$(sudo systemctl show --property MainPID --value "$unit")" || return 1
+    test "$pid" -gt 0 || return 1
+    # DynamicUser hides the execution service's cwd from the deploy identity.
+    if test "$unit" = veetbot-execution; then
+      continue
+    fi
+    process_cwd="$(readlink -f "/proc/$pid/cwd")" || return 1
+    test "$process_cwd" = "$release_path" || return 1
+  done
+}
 
 rollback_pending=0
 rollback_on_exit() {
@@ -1528,7 +1564,10 @@ rollback_on_exit() {
     if test -n "$schedule_environment_backup"; then
       sudo mv -f "$schedule_environment_backup" "$schedule_environment_file"
     fi
-    sudo systemctl restart "${managed_units[@]}"
+    if ! sudo systemctl restart "${managed_units[@]}" || ! verify_running_release "$previous_target"; then
+      echo "Failed to restore release ${previous_target##*/}. Inspect the managed units and API readiness." >&2
+      status=2
+    fi
   fi
   if test -n "$health_headers"; then
     rm -f -- "$health_headers"
@@ -1581,8 +1620,106 @@ case "$target_schema_compatibility" in
     ;;
 esac
 
+rollback_query() (
+  set -a
+  # shellcheck disable=SC1090
+  . "$environment_file"
+  set +a
+  : "${POSTGRES_USER:?POSTGRES_USER is required}"
+  : "${POSTGRES_DB:?POSTGRES_DB is required}"
+  timeout --signal=TERM --kill-after=5s 20s \
+    docker compose \
+      --env-file "$environment_file" \
+      --project-directory "$previous_target" \
+      --project-name "${COMPOSE_PROJECT_NAME:-veetbot}" \
+      -f "$previous_target/docker-compose.yml" \
+      -f "$previous_target/deploy/docker-compose.production.yml" \
+      exec -T \
+      --env PGCONNECT_TIMEOUT=5 \
+      --env 'PGOPTIONS=-c statement_timeout=5000 -c row_security=off' \
+      postgres psql \
+      --no-psqlrc --tuples-only --no-align \
+      --username "$POSTGRES_USER" --dbname "$POSTGRES_DB" \
+      --command "$1" \
+    | tr -d '[:space:]'
+)
+
+# Test the target mapper before stopping services. Intermediate targets can
+# recognize the Direct messages tier while still exposing sends as reads.
+delivery_compatibility="$({
+  cd "$target"
+  "$target/.venv/bin/python" - <<'PYTHON'
+from agent_core.domain import mcp
+
+
+def protects_owner_delivery() -> bool:
+    if "owner_managed" not in mcp.MCPServerConfig.model_fields:
+        return True  # The preceding schema gate excludes databases with owner rows.
+    if not hasattr(mcp.MCPServerAccess, "DIRECT_MESSAGES"):
+        return False
+    from agent_core.mcp.mapping import map_discovered_tools
+
+    # Use the classifications as persisted by this release. The target must
+    # interpret those rows safely even if its own Settings defaults changed.
+    read = ("network_read", "low", "read_only")
+    delivery = ("external_message", "high", "non_idempotent")
+    approval = ("external_write", "high", "non_idempotent")
+
+    def mapped(classification, methods):
+        effect, risk, idempotency = classification
+        config = mcp.MCPServerConfig(
+            tenant_id="rollback", server_id="probe", transport="http",
+            endpoint="https://example.com/mcp", owner_managed=True,
+            side_effect=effect, risk=risk, idempotency=idempotency,
+        )
+        return {
+            tool.remote_name: (tool.spec.side_effect, tool.spec.risk, tool.spec.idempotency)
+            for tool in map_discovered_tools(config, methods).accepted
+        }
+
+    def method(name, *fields):
+        schema = {
+            "type": "object", "properties": {key: {"type": "string"} for key in fields},
+            "required": list(fields), "additionalProperties": False,
+        }
+        return mcp.MCPRemoteTool(name=name, description="Rollback probe.", input_schema=schema)
+
+    deliveries = (
+        method("send_message", "to", "text"), method("send_direct_message", "to", "text"),
+        method("share_link", "to", "url"),
+    )
+    methods = (method("get_status", "id"), *deliveries)
+    expanded = tuple(method(tool.name, *tool.input_schema["required"], "extra") for tool in deliveries)
+    expected = {tool.name: delivery for tool in deliveries}
+    return (
+        mapped(read, methods) == {"get_status": read}
+        and mapped(delivery, methods) == {"get_status": approval, **expected}
+        and mapped(delivery, expanded) == {tool.name: approval for tool in expanded}
+    )
+
+
+print("compatible" if protects_owner_delivery() else "incompatible")
+PYTHON
+})"
+case "$delivery_compatibility" in
+  compatible | incompatible) ;;
+  *) echo "Could not verify Direct messages compatibility." >&2; exit 1 ;;
+esac
+
 rollback_pending=1
 sudo systemctl stop "${managed_units[@]}"
+if test "$delivery_compatibility" = incompatible; then
+  # Discovery can change on reconnect. An old mapper cannot safely admit even
+  # a Read-only connection whose last recorded catalog showed no send method.
+  unsafe_connections="$(rollback_query "SELECT count(*) FROM mcp_servers
+    WHERE enabled AND owner_managed AND (side_effect = 'external_message'
+      OR (side_effect IN ('none', 'network_read') AND idempotency = 'read_only'));")"
+  case "$unsafe_connections" in
+    0) ;;
+    '' | *[!0-9]*) echo "Could not validate stored connector access." >&2; exit 1 ;;
+    *) echo "Refusing this target while Read-only or Direct messages owner connections are enabled." >&2; exit 1 ;;
+  esac
+fi
 unreadable_schedule_revision=""
 if test "$target_calendar_compatibility" = incompatible; then
   unreadable_schedule_revision="definition #>> '{cadence,kind}' IN ('MONTHLY','YEARLY')"
@@ -1591,29 +1728,8 @@ if test "$target_mcp_compatibility" = incompatible; then
   unreadable_schedule_revision="${unreadable_schedule_revision:+$unreadable_schedule_revision OR }definition -> 'mcp_servers' IS NOT NULL"
 fi
 if test -n "$unreadable_schedule_revision"; then
-  incompatible_schedule_revisions="$({
-    set -a
-    # shellcheck disable=SC1090
-    . "$environment_file"
-    set +a
-    : "${POSTGRES_USER:?POSTGRES_USER is required}"
-    : "${POSTGRES_DB:?POSTGRES_DB is required}"
-    timeout --signal=TERM --kill-after=5s 20s \
-      docker compose \
-        --env-file "$environment_file" \
-        --project-directory "$previous_target" \
-        --project-name "${COMPOSE_PROJECT_NAME:-veetbot}" \
-        -f "$previous_target/docker-compose.yml" \
-        -f "$previous_target/deploy/docker-compose.production.yml" \
-        exec -T \
-        --env PGCONNECT_TIMEOUT=5 \
-        --env 'PGOPTIONS=-c statement_timeout=5000' \
-        postgres psql \
-        --no-psqlrc --tuples-only --no-align \
-        --username "$POSTGRES_USER" --dbname "$POSTGRES_DB" \
-        --command "SELECT count(*) FROM schedule_revisions WHERE $unreadable_schedule_revision;" \
-      | tr -d '[:space:]'
-  })"
+  incompatible_schedule_revisions="$(rollback_query \
+    "SELECT count(*) FROM schedule_revisions WHERE $unreadable_schedule_revision;")"
   case "$incompatible_schedule_revisions" in
     '' | *[!0-9]*)
       echo "Could not validate stored schedule revisions" >&2
@@ -1658,40 +1774,11 @@ docs_next=""
 mv -Tf "$website_next" /opt/veetbot/shared/website/current
 website_next=""
 sudo systemctl restart "${managed_units[@]}"
-health_headers="$(mktemp /opt/veetbot/shared/rollback-health.XXXXXX)"
-ready=0
-for ((attempt = 1; attempt <= 180; attempt++)); do
-  : >"$health_headers"
-  if curl --fail --silent --show-error --connect-timeout 2 --max-time 5 \
-    --dump-header "$health_headers" --output /dev/null \
-    http://127.0.0.1:8000/health/ready \
-    && awk -F ': *' -v expected="$target_id" '
-      tolower($1) == "x-veetbot-release" {
-        sub(/\r$/, "", $2)
-        if ($2 == expected) found = 1
-      }
-      END { exit found ? 0 : 1 }
-    ' "$health_headers"; then
-    ready=1
-    break
-  fi
-  sleep 1
-done
-if test "$ready" -ne 1; then
-  echo "The restarted API did not report $target_id in 180 attempts" >&2
-  exit 1
-fi
-rm -f -- "$health_headers"
-health_headers=""
+verify_running_release "$target"
 test "$(cat /opt/veetbot/shared/docs/current/release.txt)" = "$target_id"
 test "$(cat /opt/veetbot/shared/website/current/release.txt)" = "$target_id"
-for unit in "${managed_units[@]}"; do
-  sudo systemctl is-active --quiet "$unit"
-  pid="$(sudo systemctl show --property MainPID --value "$unit")"
-  test "$pid" -gt 0
-  process_cwd="$(readlink -f "/proc/$pid/cwd")"
-  test "$process_cwd" = "$target"
-done
+rm -f -- "$health_headers"
+health_headers=""
 rollback_pending=0
 trap - EXIT
 if test -n "$schedule_environment_backup"; then
@@ -1701,15 +1788,18 @@ fi
 ```
 
 The returned `X-Veetbot-Release` and both public surfaces' `release.txt` files
-must equal `target_id`, and each unit's
-`MainPID` working directory must resolve to `target`. The readiness check waits
+must equal `target_id`. Every managed unit must be active with a positive main PID,
+and each application unit’s working directory must resolve to `target`. The execution
+service uses a dynamic user, so the deploy account cannot inspect its working directory. The readiness check waits
 up to 180 one-second attempts, the same budget as `release.sh`, because the API
 refuses connections until it has started. The matching documentation
 releases are preconditions, so a missing or mismatched `release.txt` fails before
 any symlink changes. Image validation and tagging also precede all three pointer
 switches. If either public-surface switch, service restart, or readiness check
 fails, the exit trap restores all three previous pointers and the previous production image tag,
-then restarts the previous release; `deploy/app/rollback.test.sh` failure-injects
+then restarts the previous release and verifies its API identity and running units.
+A failed restart or health check reports the restoration failure separately and exits
+with status 2. `deploy/app/rollback.test.sh` failure-injects
 the second switch to verify that recovery. Image retention keeps the active
 release's image and its predecessor, so the newest rollback target normally
 still has its image; if an older release image was pruned, rebuild it from that
@@ -1799,6 +1889,37 @@ its sign-in go through the API's or worker's own audited `mcp_https` proxy
 chats offer a ready server's tools as deferred index entries reached with
 `tool.call`; chats already open keep their tools. The owner's principal needs
 `settings.read` and `settings.write`, which Model settings already require.
+
+For a release that introduces Direct messages, wait for the application
+deployment to verify the API and every worker on the new revision before
+selecting the setting. The production cutover stops both run workers before
+switching releases. A deployment with additional dispatchers must drain
+those processes as well before enabling private delivery.
+
+Before rolling back to a release that exposes send methods as reads, remove
+enabled Read-only and Direct messages owner connections or switch them to
+**Asks before each call** with the owner's agreement. An older release trusts
+the server's current catalog, which can change after its last discovery. The
+runbook tests the target's mapper and checks stored access across all tenants
+after stopping the writers. It refuses an incompatible target while either
+access level is enabled.
+
+For a compatibility preflight while production is serving traffic, use a
+dedicated shell. Run the manual rollback block only up to the line immediately
+before `rollback_pending=1` and inspect `$delivery_compatibility`. If it is
+`incompatible`, run just the `unsafe_connections="$(rollback_query ...)"`
+assignment from the block and inspect `$unsafe_connections`. The query uses
+the deployment database role with `row_security=off`. Exit the shell to release
+the deployment lock. A nonzero count gives the operator time to arrange a
+roll-forward or contact affected owners. A zero count is preliminary because
+an owner can still change Settings. Run the complete block for the actual
+rollback so the database check repeats after writers stop.
+
+Only an affected owner can authorize changing their connection. Record the
+original access level in the incident record before an approved change. If
+an owner is unavailable, keep the current release running and roll forward.
+After the API and workers verify a compatible release, each owner can restore
+their recorded access in Settings or reconnect a removed server and sign in.
 
 ## Optional Bland calling services
 

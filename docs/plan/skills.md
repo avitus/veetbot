@@ -956,7 +956,7 @@ tool acts on the run. `skill_manage` acts on durable tenant state
 that outlives the run.** It is a capability tool, and it was never in
 `tool-system.md`'s control-tool table — that table has four entries
 and `skill_manage` is not one of them. The table was right and the
-sentence was wrong, and `tool-system.md:1654` carries the corrected
+sentence was wrong, and `tool-system.md:1663` carries the corrected
 sentence now.
 
 ```text
@@ -1039,7 +1039,7 @@ It retries by reading the new current revision and deciding again.
 ### The scope is `skill.write`
 
 An earlier draft used the `skills:write` scope. The current contract at
-`tool-system.md:1658` requires `skill.write`. The earlier string was wrong in
+`tool-system.md:1667` requires `skill.write`. The earlier string was wrong in
 two ways against
 [http-api-and-streaming.md](http-api-and-streaming.md), which
 enumerates the scope vocabulary as dotted `resource.action` strings
@@ -1273,7 +1273,7 @@ something.
 1  skill_manage called a control tool a capability tool
 2  skill_manage NON_IDEMPOTENT        CONDITIONALLY_IDEMPOTENT
 3  the scope spelled skills:write     skill.write, enumerated
-4  "skills have no design at all"     tool-system.md:1612-1659
+4  "skills have no design at all"     tool-system.md:1621-1668
 5  Milestone 8 had zero gates         ten, a new `skill` area
 6  Milestone 10 had zero gates        six, in the same area
 7  no harness case names a skill      case 27, Milestone 8
@@ -1292,7 +1292,7 @@ above, under the heading that calls `skill_manage`
 Row 4 is a correction to a verdict rather than to a design.
 `readiness.md` says skills have no specification at all and that no
 document outside the plan and ADR-0013 mentions `SKILL.md`. The
-second half is true. The first is not: `tool-system.md:1612-1659` is
+second half is true. The first is not: `tool-system.md:1621-1668` is
 forty-eight lines of real design that settles four questions, and
 this document had to be written to fit inside it rather than on top
 of it. The verdict is corrected where it is stated.
@@ -1614,9 +1614,13 @@ agent-authored identities in the tenant.
 
 To create a skill from a document, ask in a general chat, “Draft a skill named
 `final-cut-highlight-reel` from the Final Cut editing guide.” Veetbot can read
-the guide while preparing the draft. Review the code block and request any
-changes. Send the contents of the final block as a new message in that chat.
-For example:
+the guide while preparing the draft. Before showing the copyable command,
+Veetbot validates the complete package. If the description puts the manifest
+over its 75-token budget, Veetbot shortens the description and checks the
+package again. The instructions and required tools are preserved. If the
+draft still fails validation, the chat reports the reason. Review the
+validated block and request any changes. Send the contents of the final block
+as a new message in that chat. For example:
 
 ```text
 /skill create final-cut-highlight-reel

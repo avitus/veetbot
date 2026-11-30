@@ -1309,13 +1309,13 @@ async def test_task_grants_flag_off_composes_nothing(research: bool) -> None:
     from agent_core.application.browser_follow_consent import BrowserFollowConsentAuthorizer
     from agent_core.application.browser_request_grants import BrowserRequestGrantAuthorizer
     from agent_core.application.browser_research import BrowserResearchAuthorizer
+    from agent_core.application.owner_request_authorization import OwnerRequestAuthorizer
 
     assert isinstance(standing, CompositeStandingAuthorizer)
-    assert len(standing._authorizers) == 1 + 2 * int(research)
-    assert isinstance(standing._authorizers[0], BrowserFollowConsentAuthorizer)
+    expected = [OwnerRequestAuthorizer, BrowserFollowConsentAuthorizer]
     if research:
-        assert isinstance(standing._authorizers[1], BrowserResearchAuthorizer)
-        assert isinstance(standing._authorizers[2], BrowserRequestGrantAuthorizer)
+        expected.extend([BrowserResearchAuthorizer, BrowserRequestGrantAuthorizer])
+    assert [type(authorizer) for authorizer in standing._authorizers] == expected
     assert not any(
         isinstance(authorizer, BrowserTaskGrantAuthorizer) for authorizer in standing._authorizers
     )

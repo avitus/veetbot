@@ -204,3 +204,23 @@ async def test_a_token_without_refresh_signs_out_durably() -> None:
             authorization = await uow.mcp_servers.get_authorization("local", "short")
         await service.remove(app.principal, "short")
     assert authorization is not None and not authorization.signed_in
+
+
+async def test_direct_message_access_round_trips_and_can_be_withdrawn() -> None:
+    gateway = FakeGateway(authorization=None)
+    async with build(settings=_settings(), storage="postgres", mcp_oauth_gateway=gateway) as app:
+        service = app.services.mcp_servers
+        assert service is not None
+        await service.add(
+            app.principal, "relay", "https://relay.example.org/mcp", MCPServerAccess.DIRECT_MESSAGES
+        )
+        rows = (await service.list(app.principal)).servers
+        assert (
+            next(row.access for row in rows if row.server_id == "relay")
+            is MCPServerAccess.DIRECT_MESSAGES
+        )
+        await service.update_access(app.principal, "relay", MCPServerAccess.CHANGES)
+        rows = (await service.list(app.principal)).servers
+        assert (
+            next(row.access for row in rows if row.server_id == "relay") is MCPServerAccess.CHANGES
+        )

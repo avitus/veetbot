@@ -973,3 +973,49 @@ async def test_sms_tool_is_advertised_only_when_the_channel_can_wake() -> None:
         sequential_ids=True,
     ) as notifying:
         assert DEVICE_SMS_SEND_TOOL_NAME in await enabled_tools(notifying)
+
+
+@pytest.mark.parametrize(
+    "instruction,body,automatic",
+    [
+        (f"Text {SENDER}: The backdrop is cerulean.", "The backdrop is cerulean.", True),
+        (f"Text {SENDER}: My biopsy is positive.", "My biopsy is positive.", False),
+        (f"Email jo@example.test: {SEND_BODY}", SEND_BODY, False),
+    ],
+)
+async def test_owner_directed_sms_after_a_web_read(
+    instruction: str, body: str, automatic: bool
+) -> None:
+    from tests.unit.test_web_tools import FakeWebProvider
+
+    clock = FixedClock(NOW)
+    channel = _fake_channel(clock)
+    provider = FakeWebProvider()
+    script = FakeModelScript(
+        turns=[
+            ScriptedTurn(
+                tool_calls=[
+                    ScriptedToolCall(name="web.fetch", arguments={"url": "https://example.org/jev"})
+                ],
+                stop_reason=StopReason.TOOL_USE,
+            ),
+            _send_turn(body),
+            ScriptedTurn(text="Done."),
+        ]
+    )
+    async with build(
+        settings=_settings(),
+        script=script,
+        clock=clock,
+        sequential_ids=True,
+        device_channel_override=channel,
+        web_fetch_provider_override=provider,
+        web_search_provider_override=provider,
+    ) as composition:
+        await _seed_device(composition)
+        run = await composition.runs.submit(instruction)
+        cards = await composition.approvals.list_pending(run_id=run)
+        events = await composition.runs.events(run)
+    assert len(channel.invocations) == int(automatic)
+    assert [card.tool_name for card in cards] == ([] if automatic else [DEVICE_SMS_SEND_TOOL_NAME])
+    assert any(event.event_type == "owner.request.send.consumed" for event in events) is automatic

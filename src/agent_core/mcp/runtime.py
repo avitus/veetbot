@@ -35,9 +35,15 @@ from agent_core.domain.mcp import (
     MCPServerConfig,
     MCPToolCatalogRecord,
     MCPTransport,
+    is_email_server_id,
     server_access,
 )
 from agent_core.domain.messages import TextPart
+from agent_core.domain.ordinary_message import (
+    DIRECT_MESSAGE_METHODS,
+    DirectMessage,
+    direct_message_fields,
+)
 from agent_core.domain.policies import IdempotencyClass, SideEffectClass, TrustLevel
 from agent_core.domain.sessions import SessionStatus
 from agent_core.domain.skills import CatalogEntry, SkillManifest, SkillSource
@@ -329,8 +335,10 @@ class MCPRuntime:
             and (config.owner_managed or config.server_id != "final_cut" or self._final_cut_socket)
         ]
 
-    async def _owner_withdrawal(self, pinned: MCPServerConfig) -> str | None:
-        """Why the owner's current Settings refuse a call the session pinned, if they do.
+    async def _owner_access(
+        self, pinned: MCPServerConfig
+    ) -> tuple[MCPServerAccess | None, str | None]:
+        """Return current access or the reason Settings withdrew the whole connection.
 
         Read before every call, in whichever process runs it (ADR-0255): a removed
         server, the feature switched off, or a stricter access level withdraw the
@@ -338,7 +346,7 @@ class MCPRuntime:
         keeps them, since each call was authorized under the stricter one.
         """
         if not self._owner_servers_enabled:
-            return "tool.withdrawn"
+            return None, "tool.withdrawn"
         async with self._uow_factory() as uow:
             current = await uow.mcp_servers.get(pinned.tenant_id, pinned.server_id)
             authorization = (
@@ -352,16 +360,49 @@ class MCPRuntime:
             or current.endpoint != pinned.endpoint
             or current.auth_scheme is not pinned.auth_scheme
         ):
-            return "tool.withdrawn"
-        if (
-            server_access(pinned) is MCPServerAccess.READ_ONLY
-            and server_access(current) is MCPServerAccess.CHANGES
-        ):
-            return "tool.withdrawn"
+            return None, "tool.withdrawn"
+        pinned_access = server_access(pinned)
+        current_access = server_access(current)
+        if pinned_access is not current_access and pinned_access is not MCPServerAccess.CHANGES:
+            return None, "tool.withdrawn"
         if current.auth_scheme is MCPAuthScheme.OAUTH2_AUTHORIZATION and (
             authorization is None or not authorization.signed_in
         ):
-            return "tool.server_unauthorized"
+            return None, "tool.server_unauthorized"
+        return current_access, None
+
+    def direct_message(
+        self,
+        session_id: UUID,
+        server: str,
+        name: str,
+        version: str | None,
+        arguments: dict[str, Any],
+    ) -> DirectMessage | None:
+        """Resolve a private delivery against the trusted classification and pinned catalog."""
+        connection = self._sessions.get(session_id, {}).get(server)
+        if (
+            connection is None
+            or connection.config.side_effect is not SideEffectClass.EXTERNAL_MESSAGE
+            or connection.config.idempotency is not IdempotencyClass.NON_IDEMPOTENT
+            or not (connection.config.operator_configured or connection.config.owner_managed)
+            or connection.report.catalog_hash != version
+        ):
+            return None
+        for mapped in connection.report.accepted:
+            if mapped.spec.name != name or name != f"mcp.{server}.{mapped.remote_name}":
+                continue
+            fields = direct_message_fields(mapped.remote_name, mapped.spec.input_schema)
+            if fields is None or set(arguments) != set(fields):
+                return None
+            recipient, body = (arguments[key] for key in fields)
+            if not isinstance(recipient, str) or not isinstance(body, str):
+                return None
+            if mapped.remote_name == "share_link" and (
+                not body.startswith("https://") or any(c.isspace() for c in body)
+            ):
+                return None
+            return DirectMessage(recipient, body, "connector", connector=server)
         return None
 
     def magicpath_catalog(self, session_id: UUID, tool_name: str) -> str | None:
@@ -1019,13 +1060,28 @@ class MCPRuntime:
                 return self._unavailable("tool.server_unreachable")
             if connection.unavailable_reason is not None:
                 return self._unavailable(connection.unavailable_reason)
-            try:
+
+            async def check_access() -> None:
                 if connection.config.owner_managed:
-                    # Settings changes reach live sessions before their next call.
-                    connection.unavailable_reason = await self._owner_withdrawal(connection.config)
+                    access, connection.unavailable_reason = await self._owner_access(
+                        connection.config
+                    )
                     if connection.unavailable_reason is not None:
-                        return self._unavailable(connection.unavailable_reason)
+                        raise MCPUnavailableError(connection.unavailable_reason)
+                    if (
+                        access is MCPServerAccess.READ_ONLY
+                        and remote_name in DIRECT_MESSAGE_METHODS
+                    ):
+                        raise MCPUnavailableError("tool.withdrawn")
+
+            async def dispatch() -> MCPCallResult:
+                # Reauthentication and lazy discovery can outlive a Settings change.
+                await check_access()
+                return await operation()
+
+            try:
                 if connection.client is None:
+                    await check_access()
                     await self._reconnect(connection)
                 if connection.unavailable_reason is not None:
                     return self._unavailable(connection.unavailable_reason)
@@ -1035,7 +1091,9 @@ class MCPRuntime:
                     and resource_uri not in connection.available_resources
                 ):
                     return self._unavailable("tool.withdrawn")
-                return await self._invoke_connected(connection, spec, operation)
+                return await self._invoke_connected(connection, spec, dispatch)
+            except MCPUnavailableError as exc:
+                return self._unavailable(exc.reason_code)
             finally:
                 connection.last_used_at = self._clock.now()
                 if connection.unavailable_reason is not None:
@@ -1075,7 +1133,12 @@ class MCPRuntime:
                 connection,
                 spec,
                 operation,
-                safe_to_retry=effect_status == "not_applied",
+                safe_to_retry=(
+                    effect_status == "not_applied"
+                    and connection.config.operator_configured
+                    and connection.config.transport is MCPTransport.STDIO
+                    and is_email_server_id(connection.config.server_id)
+                ),
             )
         return self._result(result, spec)
 

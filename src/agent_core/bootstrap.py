@@ -389,6 +389,7 @@ from agent_core.application.notification_dispatcher import (
 )
 from agent_core.application.notification_producer import NotificationProducer
 from agent_core.application.notification_worker import NotificationWorker
+from agent_core.application.owner_request_authorization import OwnerRequestAuthorizer
 from agent_core.application.people import PublicPeopleService, RetainedEmailReader
 from agent_core.application.people_context import PeopleAwareMemoryRetriever, PeopleContextService
 from agent_core.application.people_duplicates import PeopleDeduplicator
@@ -736,7 +737,7 @@ from agent_core.policy.advised import AdvisedPolicyEngine
 from agent_core.policy.engine import DeterministicPolicyEngine
 from agent_core.policy.jobs import JobPolicyEngine, job_policy_version, job_publication_ruleset
 from agent_core.policy.judgment_advisor import JudgmentPolicyAdvisor
-from agent_core.policy.loader import load_ruleset_documents
+from agent_core.policy.loader import DEFAULT_RULESET, load_ruleset_documents
 from agent_core.policy.scopes import PLATFORM_SCOPES
 from agent_core.ports.artifacts import AttachmentResolver
 from agent_core.ports.browser import (
@@ -5296,6 +5297,25 @@ async def _compose(
                 uow_factory, clock.now, mcp_runtime.magicpath_catalog
             )
             standing_authorizers.append(magicpath_grants)
+        if ruleset.self_approval_enabled:
+            standing_authorizers.append(
+                OwnerRequestAuthorizer(
+                    uow_factory,
+                    clock.now,
+                    ruleset.policy_version,
+                    frozenset(
+                        row.side_effect for row in ruleset.rules if row in DEFAULT_RULESET.rules
+                    ),
+                    (settings.email_account_ids or ("default",)) if settings.email_enabled else (),
+                    mcp_runtime.magicpath_catalog,
+                    owner=principal,
+                    connector_message=mcp_runtime.direct_message,
+                    native_sms_confirmation=any(
+                        row.tool_name == "device.sms.send" and row in DEFAULT_RULESET.tool_rules
+                        for row in ruleset.tool_rules
+                    ),
+                )
+            )
         if settings.jobs_enabled:
             standing_authorizers.append(JobGrantAuthorizer(uow_factory))
             standing_authorizers.append(WidgetInstallationAuthorizer(uow_factory))
@@ -5322,6 +5342,7 @@ async def _compose(
             if settings.browser_research_enabled and _research_policy_composed(ruleset):
                 standing_authorizers.append(
                     BrowserResearchAuthorizer(
+                        bookkeeping_owner=principal if ruleset.self_approval_enabled else None,
                         provider=browser_provider,
                         uow_factory=uow_factory,
                         policy=deterministic_engine,
@@ -5884,6 +5905,7 @@ async def _compose(
             if follow_up_runs is not None:
                 await follow_up_runs.dispatch_promoted(run_id)
 
+        draft_validator = SkillPackageValidator(ConservativeTokenEstimator())
         executor = RunExecutor(
             principal=principal,
             release_id=settings.release_id,
@@ -5906,7 +5928,8 @@ async def _compose(
             dispatch_tools=pipeline.dispatch,
             add_open_question=working_state.add_question,
             seed_checkpoint=checkpoint_seeder,
-            validate_skill_package=SkillPackageValidator(ConservativeTokenEstimator()).validate,
+            validate_skill_package=draft_validator.validate,
+            prepare_skill_markdown=draft_validator.prepare_review_markdown,
             on_token=token_slot.set,
             on_token_complete=token_slot.discard,
             on_run_complete=complete_run_resources,

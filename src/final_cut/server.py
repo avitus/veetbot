@@ -15,6 +15,7 @@ from pydantic import WithJsonSchema
 from final_cut.plan import Change, Handle, Shot
 from final_cut.protocol import (
     Cut,
+    Evidence,
     Excerpt,
     Handoff,
     Inventory,
@@ -83,12 +84,15 @@ def create_server(endpoint: Path) -> MCPServer:
         """Edit and revise a highlight reel on the owner's Final Cut Mac."""
         return (
             "Inspect the current selection or ask the owner to choose one. Excerpt candidate "
-            "ranges with analyze=true after inventory reports complete whole-folder coverage. "
+            "ranges from the motion_audio candidates once every source range has been analyzed. "
+            "Use analyze=true. Retry failed ranges; report remaining clip/frame gaps. "
             "Call the inspection tools directly for each range. "
             "Compare action, delivery, pauses and repeated speech. "
             "For local-only footage use recommend with the excerpt evidence IDs. Never "
             "claim to have inspected unseen media. Use source-relative integer frames and "
-            "exclusive ends. Preserve natural audio. Return the local playable preview link. "
+            "exclusive ends. Preserve natural audio. Explain each shot using shot_reasons, "
+            "its source range, "
+            "editorial reason and measured evidence. Return the local playable preview link. "
             "Use revise on the named parent with only the requested shot edits. Deliver the "
             "approved version and link its movie and editable XML. Report movie verification "
             "and Final Cut import separately."
@@ -102,7 +106,7 @@ def create_server(endpoint: Path) -> MCPServer:
 
     @server.tool()
     def inventory() -> CallToolResult:
-        """List clip IDs and timing, and start or resume local sampling across every clip.
+        """List clip IDs and timing. Resume whole-folder still, motion and audio analysis.
         Check coverage again until complete before choosing highlights.
         """
         return call(Inventory(operation="inventory"))
@@ -125,9 +129,9 @@ def create_server(endpoint: Path) -> MCPServer:
 
     @server.tool()
     def recommend(
-        grant: Handle, evidence: list[Handle], seconds: int, brief: str = ""
+        grant: Handle, evidence: Evidence, seconds: int, brief: str = ""
     ) -> CallToolResult:
-        """Rank analyzed excerpts on the Mac for a highlight reel. Returns only chosen ranges.
+        """Rank analyzed excerpts on the Mac. Explain the returned reasons for each chosen range.
         Pass the owner's editorial brief. If more frames are needed, analyze additional ranges.
         """
         return call(

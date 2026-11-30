@@ -297,3 +297,36 @@ async def test_echoed_trust_markers_never_reach_live_or_saved_replies(
         for part in item.content
         if isinstance(part, TextPart)
     )
+
+
+@pytest.mark.parametrize("fence", ["````", "~~~", ""])
+async def test_only_validated_drafts_reach_chat_across_stream_splits(fence: str) -> None:
+    from agent_core.domain.errors import SkillValidationError
+
+    def prepare(name: str, markdown: str) -> str:
+        assert name == "demo"
+        if markdown.startswith("broken"):
+            raise SkillValidationError("body.length", "The skill needs instructions.")
+        assert markdown == "draft\n"
+        return "Validated.\n"
+
+    opening = f"{fence}text\n" if fence else ""
+    closing = fence + "\n" if fence else ""
+    command = "/skill create demo\n"
+    prefix = "An example mentions /skill create demo.\n```text``` labels a block.\n" + opening
+    for markdown in ["draft\n", "broken\n"]:
+        raw = prefix + command + markdown + closing
+        events: list[ModelEvent] = [_delta(char) for char in raw]
+        events.append(_completed(raw))
+        filtered = [ev async for ev in response_text_stream(_source(events), prepare)]
+        assert isinstance(filtered[0], TextDeltaEvent) and filtered[0].text == "A"
+        live = "".join(ev.text for ev in filtered if isinstance(ev, TextDeltaEvent))
+        terminal = filtered[-1]
+        assert isinstance(terminal, ModelCompletedEvent)
+        [part] = terminal.turn.assistant_messages[0].content
+        assert isinstance(part, TextPart) and part.text == live
+        if markdown.startswith("broken"):
+            assert command not in live.removeprefix(prefix)
+            assert "The skill needs instructions." in live
+        else:
+            assert live == prefix + command + "Validated.\n" + closing

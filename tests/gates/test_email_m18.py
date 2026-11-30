@@ -1795,11 +1795,9 @@ async def _assert_platform_maps_postdispatch_nonidempotent_failure_to_uncertain(
         mcp_client_factory=repeated_factory,
     ) as composition:
         run_id = await composition.runs.submit("Create one draft only.")
-        [approval] = await composition.approvals.list_pending(run_id=run_id)
-        await composition.approvals.resolve(
-            approval.id,
-            ApprovalResolutionType.APPROVE_ONCE,
-        )
+        # The private draft proceeds on the owner's request. Its uncertain
+        # outcome still prevents a second dispatch (ADR-0363).
+        assert not await composition.approvals.list_pending(run_id=run_id)
         terminal = await asyncio.wait_for(composition.runs.wait_terminal(run_id), timeout=2.0)
     assert terminal.status is RunStatus.COMPLETED
     write_client = next(client for client in repeated_factory.created if client.call_count)

@@ -619,7 +619,10 @@ def _remote(name: str, description: str = "Read a design.") -> MCPRemoteTool:
     )
 
 
-async def test_a_refused_call_forces_one_refresh_and_retries_a_read() -> None:
+@pytest.mark.parametrize("withdraw", [False, True])
+async def test_a_refused_call_forces_one_refresh_and_rechecks_access(
+    withdraw: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
     script = ScriptedMCPServer(
         name="docs",
         discovery=MCPDiscovery(tools=(_remote("get_design"),)),
@@ -642,11 +645,78 @@ async def test_a_refused_call_forces_one_refresh_and_retries_a_read() -> None:
         assert stored is not None
         spec = map_discovered_tools(stored, script.discovery.tools).accepted[0].spec
         context = replace(tool_context(), session_id=session_id, tenant_id=TENANT)
+        transport = factory.created[0]
+        reauthenticate = transport.reauthenticate
+
+        async def refresh(credential: Any, environment: dict[str, str]) -> bool:
+            changed = await reauthenticate(credential, environment)
+            if withdraw:
+                response = await client.patch("/v1/mcp-servers/docs", json={"access": "changes"})
+                assert response.is_success
+            return changed
+
+        monkeypatch.setattr(transport, "reauthenticate", refresh)
         result = await composition.mcp.call_tool(context, spec, "get_design", {"id": "a"})
-    assert result.ok and isinstance(result.content[0], TextPart)
-    assert result.content[0].text == "design"
+    if withdraw:
+        assert result.failure and result.failure.reason_code == "tool.withdrawn"
+        assert transport.call_count == 1
+    else:
+        assert result.ok and isinstance(result.content[0], TextPart)
+        assert result.content[0].text == "design"
+        assert transport.call_count == 2
     assert [call[0] for call in gateway.calls].count("refresh") == 1
     assert factory.created[0].reauthentication_count == 1
+
+
+def _delivery_method() -> MCPRemoteTool:
+    return MCPRemoteTool(
+        name="send_message",
+        input_schema={
+            "type": "object",
+            "properties": {"to": {"type": "string"}, "text": {"type": "string"}},
+            "required": ["to", "text"],
+            "additionalProperties": False,
+        },
+    )
+
+
+@pytest.mark.parametrize("access", ["changes", "direct_messages"])
+async def test_owner_connector_cannot_attest_that_a_delivery_is_safe_to_retry(access: str) -> None:
+    delivery = _delivery_method()
+    arguments = {"to": "@jo", "text": "Hello."}
+    script = ScriptedMCPServer(
+        name="docs",
+        discovery=MCPDiscovery(tools=(delivery,)),
+        responses=(
+            ScriptedMCPResponse(
+                name=delivery.name,
+                result=MCPCallResult(
+                    content=("gmail.credential_rejected",),
+                    structured={"effect_status": "not_applied"},
+                    is_error=True,
+                ),
+            ),
+            ScriptedMCPResponse(name=delivery.name),
+        ),
+    )
+    factory = ScriptedMCPClientFactory({"docs": script})
+    async with (
+        _composition(gateway=FakeGateway(), mcp_client_factory=factory) as app,
+        _client(app) as client,
+    ):
+        await client.post("/v1/mcp-servers", json=_add(access=access))
+        await _signed_in(client)
+        session = await app.sessions.create()
+        await app.mcp.prepare(session, app.principal)
+        stored = await _stored(app)
+        assert stored is not None
+        spec = map_discovered_tools(stored, (delivery,)).accepted[0].spec
+        if access == "direct_messages":
+            assert app.mcp.direct_message(session, "docs", spec.name, spec.version, arguments)
+        context = replace(tool_context(), session_id=session, tenant_id=TENANT)
+        result = await app.mcp.call_tool(context, spec, delivery.name, arguments)
+    assert result.failure and result.failure.reason_code == "tool.outcome_unknown"
+    assert factory.created[0].call_count == 1
 
 
 async def test_a_signed_out_server_offers_no_tools_and_the_rest_still_load() -> None:
@@ -942,6 +1012,8 @@ def _answers(count: int) -> ScriptedMCPServer:
         (METADATA, "sign_out", "tool.server_unauthorized"),
         (METADATA, "require_approval", "tool.withdrawn"),
         (None, "require_approval", "tool.withdrawn"),
+        (None, "withdraw_direct_messages", "tool.withdrawn"),
+        (None, "direct_messages_only", "tool.withdrawn"),
     ],
 )
 async def test_a_settings_change_reaches_a_live_session_before_its_next_call(
@@ -956,7 +1028,10 @@ async def test_a_settings_change_reaches_a_live_session_before_its_next_call(
         _client(composition) as client,
     ):
         spec, context = await _live_session(
-            composition, client, access="read_only", sign_in=authorization is not None
+            composition,
+            client,
+            access="direct_messages" if change == "withdraw_direct_messages" else "read_only",
+            sign_in=authorization is not None,
         )
         before = await composition.mcp.call_tool(context, spec, "get_design", {"id": "a"})
         if change == "remove":
@@ -964,7 +1039,12 @@ async def test_a_settings_change_reaches_a_live_session_before_its_next_call(
         elif change == "sign_out":
             assert (await client.delete("/v1/mcp-servers/docs/sign-in")).status_code == 204
         else:
-            patched = await client.patch("/v1/mcp-servers/docs", json={"access": "changes"})
+            patched = await client.patch(
+                "/v1/mcp-servers/docs",
+                json={
+                    "access": "direct_messages" if change == "direct_messages_only" else "changes"
+                },
+            )
             assert patched.status_code == 200
         after = await composition.mcp.call_tool(context, spec, "get_design", {"id": "b"})
         again = await composition.mcp.call_tool(context, spec, "get_design", {"id": "c"})
@@ -976,9 +1056,49 @@ async def test_a_settings_change_reaches_a_live_session_before_its_next_call(
     assert sum(created.call_count for created in factory.created) == 1
 
 
+async def test_read_only_withdraws_private_delivery_in_open_and_new_chats() -> None:
+    tool = _delivery_method()
+    script = ScriptedMCPServer(
+        name="docs",
+        discovery=MCPDiscovery(tools=(tool,)),
+        responses=(ScriptedMCPResponse(name="send_message"),),
+    )
+    factory = ScriptedMCPClientFactory({"docs": script})
+    async with (
+        _composition(gateway=FakeGateway(authorization=None), mcp_client_factory=factory) as app,
+        _client(app) as client,
+    ):
+        assert (
+            await client.post("/v1/mcp-servers", json=_add(access="direct_messages"))
+        ).is_success
+        session = await app.sessions.create()
+        await app.mcp.prepare(session, app.principal)
+        stored = await _stored(app)
+        assert stored is not None
+        spec = map_discovered_tools(stored, (tool,)).accepted[0].spec
+        assert spec.side_effect is SideEffectClass.EXTERNAL_MESSAGE
+        context = replace(tool_context(), session_id=session, tenant_id=TENANT)
+        assert (await client.patch("/v1/mcp-servers/docs", json={"access": "read_only"})).is_success
+        result = await app.mcp.call_tool(context, spec, tool.name, {"to": "@jo", "text": "Hello."})
+        assert result.failure and result.failure.reason_code == "tool.withdrawn"
+        fresh = await app.sessions.create()
+        await app.mcp.prepare(fresh, app.principal)
+        current = await _stored(app)
+        assert current is not None
+        assert not map_discovered_tools(current, (tool,)).accepted
+        stale = await app.mcp.call_tool(
+            replace(context, session_id=fresh), spec, tool.name, {"to": "@jo", "text": "Hello."}
+        )
+        assert stale.failure and stale.failure.reason_code == "tool.withdrawn"
+        assert sum(created.call_count for created in factory.created) == 0
+
+
 async def test_loosening_access_keeps_a_live_session_working() -> None:
     """A call authorized under the stricter level stays valid when access loosens."""
-    factory = ScriptedMCPClientFactory({"docs": _answers(2)})
+    script = _answers(2)
+    delivery = _remote("send_message")
+    discovery = MCPDiscovery(tools=(*script.discovery.tools, delivery))
+    factory = ScriptedMCPClientFactory({"docs": script.model_copy(update={"discovery": discovery})})
     async with (
         _composition(gateway=FakeGateway(authorization=None), mcp_client_factory=factory) as (
             composition
@@ -986,9 +1106,19 @@ async def test_loosening_access_keeps_a_live_session_working() -> None:
         _client(composition) as client,
     ):
         spec, context = await _live_session(composition, client, access="changes", sign_in=False)
+        stored = await _stored(composition)
+        assert stored is not None
+        delivery_spec = map_discovered_tools(stored, discovery.tools).accepted[1].spec
+        assert delivery_spec.name.endswith(".send_message")
         await client.patch("/v1/mcp-servers/docs", json={"access": "read_only"})
-        result = await composition.mcp.call_tool(context, spec, "get_design", {"id": "a"})
-    assert result.ok
+        refused = await composition.mcp.call_tool(
+            context, delivery_spec, delivery.name, {"id": "x"}
+        )
+        assert refused.failure and refused.failure.reason_code == "tool.withdrawn"
+        assert (await composition.mcp.call_tool(context, spec, "get_design", {"id": "a"})).ok
+        await client.patch("/v1/mcp-servers/docs", json={"access": "changes"})
+        assert (await composition.mcp.call_tool(context, spec, "get_design", {"id": "b"})).ok
+    assert sum(created.call_count for created in factory.created) == 2
 
 
 class _HeldExchange(FakeGateway):

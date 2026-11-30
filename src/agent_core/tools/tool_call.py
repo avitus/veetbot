@@ -31,6 +31,7 @@ TOOL_CALL_INPUT_SCHEMA: dict[str, Any] = {
     "properties": {
         "name": {"type": "string", "minLength": 1, "maxLength": 256},
         "arguments": {"type": "object", "default": {}},
+        "review": {"type": "boolean"},
     },
     "required": ["name"],
     "additionalProperties": False,
@@ -42,9 +43,8 @@ class ToolCallTool:
         name=TOOL_CALL_TOOL_NAME,
         version="1.0.0",
         description=(
-            "Call a tool listed in the deferred tool index. Pass its exact name and "
-            "an arguments object. If the arguments are invalid, the result carries "
-            "the tool's input schema."
+            "Call a deferred tool by name and arguments. Invalid input returns its schema. "
+            "Set review for contextual risk. Untitled email can use Quick note."
         ),
         input_schema=TOOL_CALL_INPUT_SCHEMA,
         output_schema={

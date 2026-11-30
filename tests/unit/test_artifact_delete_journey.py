@@ -7,6 +7,7 @@ from pathlib import Path
 import pytest
 
 from agent_core.bootstrap import build
+from agent_core.domain.approvals import ApprovalResolutionType
 from agent_core.domain.artifacts import reply_file_reference
 from agent_core.domain.errors import NotFoundError
 from agent_core.domain.events import NewEvent
@@ -42,6 +43,10 @@ async def test_a_deleted_file_leaves_the_chat_and_the_kept_file_stays(tmp_path: 
         second_id = await composition.runs.submit(
             "Delete the draft and keep the final file.", first.session_id
         )
+        [card] = await composition.approvals.list_pending(run_id=second_id)
+        assert card.tool_name == "artifact.delete"
+        assert await composition.services.artifacts.get(composition.principal, draft.id)
+        await composition.approvals.resolve(card.id, ApprovalResolutionType.APPROVE_ONCE)
         second = await composition.runs.wait_terminal(second_id)
         events = await composition.runs.events(second_id)
         transcript = await composition.services.sessions.messages(
@@ -53,7 +58,7 @@ async def test_a_deleted_file_leaves_the_chat_and_the_kept_file_stays(tmp_path: 
 
     assert first.status is RunStatus.COMPLETED, first.failure
     assert second.status is RunStatus.COMPLETED, second.failure
-    assert "approval.requested" not in {event.event_type for event in events}
+    assert "approval.requested" in {event.event_type for event in events}
     assert [event.payload["name"] for event in events if event.event_type == "tool.call.completed"]
     reply = next(
         item
@@ -155,8 +160,7 @@ async def test_a_web_read_earlier_in_the_same_step_blocks_the_delete(tmp_path: P
     [refused] = [
         event.payload
         for event in events
-        if event.event_type in {"tool.call.failed", "tool.call.completed"}
-        and event.payload.get("call_id") == "delete-draft"
+        if event.event_type == "tool.call.denied" and event.payload.get("call_id") == "delete-draft"
     ]
     assert refused["name"] == "artifact.delete"
     assert refused["reason_code"] == "artifact.untrusted_turn"

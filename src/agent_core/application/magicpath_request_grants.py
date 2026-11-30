@@ -68,6 +68,15 @@ def _project(arguments: dict[str, Any]) -> str | None:
     )
 
 
+def magicpath_read(name: str, arguments: dict[str, Any]) -> bool:
+    """Closed read shapes prevent arbitrary text being sent to the provider."""
+    return (name in PROJECT_LOOKUPS and not arguments) or (
+        name == "mcp.magicpath.get_canvas_context"
+        and arguments.keys() == {"projectId"}
+        and _project(arguments) is not None
+    )
+
+
 class MagicPathRequestGrants:
     def __init__(
         self,

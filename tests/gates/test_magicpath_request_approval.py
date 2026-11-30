@@ -37,10 +37,10 @@ async def test_one_card_covers_the_magicpath_design_request(
     operations: list[tuple[str, dict[str, str]]] = [
         ("get_active_projects", {}),
         ("list_projects", {}),
-        ("sandbox.run_code", {"code": "print(tools.call('mcp.magicpath.list_projects', {}))"}),
         ("get_canvas_context", {"projectId": "123"}),
         ("create_canvas_shapes", {"projectId": "123"}),
         ("create_canvas_shapes", {"projectId": "123"}),
+        ("sandbox.run_code", {"code": "print(tools.call('mcp.magicpath.list_projects', {}))"}),
         (last_name, {"projectId": last_project}),
     ]
     turns = []
@@ -78,7 +78,13 @@ async def test_one_card_covers_the_magicpath_design_request(
         session = await app.sessions.create()
         run = await app.runs.submit("Draw the design in MagicPath.", session)
         [card] = await app.approvals.list_pending(run_id=run)
-        assert card.tool_name == "mcp.magicpath.get_active_projects"
+        assert card.tool_name == "mcp.magicpath.create_canvas_shapes"
+        # The resumed transport starts a fresh scripted client after the
+        # approval pause. The three reads have already reached the provider.
+        assert sum(client.call_count for client in factory.created) == 3
+        factory._scripts["magicpath"] = server.model_copy(
+            update={"responses": server.responses[3:]}
+        )
         path = f"/v1/approvals/{card.id}/resolve"
         visible = (await api.get(f"/v1/approvals/{card.id}")).json()
         offer = visible["script_request_grant_offer"]
@@ -115,5 +121,5 @@ async def test_one_card_covers_the_magicpath_design_request(
             if e.event_type == "tool.call.authorized"
             and e.payload.get("authorization_kind") == "magicpath_request_grant"
         ]
-        assert len(uses) == 6
+        assert len(uses) == 3
         assert all(use["authorization_ref"] == str(card.id) for use in uses)

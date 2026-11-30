@@ -1563,8 +1563,14 @@ four things the owner, not the operator, now decides.
 - **Classification.** The owner picks `read_only` (`network_read`, `low`,
   `read_only`), which the default policy allows like any operator-classified
   MCP read, or `changes` (`external_write`, `high`, `non_idempotent`, the
-  default), which requires approval for every call. Every tool on the server
-  inherits it, and its tools require no scope.
+  default), which requires approval for general changes. A trusted messaging
+  service can use `direct_messages`. Its exact `send_message`, `send_direct_message`
+  or `share_link` method must require a single recipient (`to` or `recipient`)
+  and one text field (`text`, `body`, `message`, or `url` for a link), with no
+  additional properties. Read-only connections exclude those three delivery methods.
+  Other methods on a Direct messages connection inherit `changes`. Owner-added tools
+  require no separate scope. [ADR-0363](../adr/0363-owner-approval-boundaries.md)
+  describes the matching owner instruction.
 - **Egress.** Adding the server is the owner's egress decision. Its traffic,
   and its sign-in traffic, use the process-local `mcp_https` proxy transport:
   `CONNECT` only, port 443, a public hostname, every resolved address public,
@@ -1593,13 +1599,16 @@ four things the owner, not the operator, now decides.
   is not signed in disconnects with `tool.auth_failed`, and the rest load.
 
 Settings changes reach chats already open. Before every call to an
-owner-added server, in whichever process runs it, the runtime reads the
-server's current row: a removed server, the feature switched off, or an
-access level tightened from `read_only` to `changes` refuse the call with
-`tool.withdrawn`, and a sign-out refuses it with `tool.server_unauthorized`.
-The refusal is terminal for the session's connection, which closes; a level
-loosened to `read_only` keeps working, and a call already dispatched
-finishes.
+owner-added server, in whichever process runs it, the runtime checks the
+server's current settings. Removing the server, switching off the feature,
+or switching away from Direct messages withdraws the pinned connection.
+Changing a Read-only connection to another access level also withdraws it.
+These calls return `tool.withdrawn`. Signing out returns `tool.server_unauthorized`.
+An open chat loses the connection after a withdrawal. A chat pinned under
+`changes` can still use an approved method after a switch to `read_only`
+when the method qualifies for the new setting. Refusing a delivery method in
+that chat leaves other methods available. Calls already in flight finish.
+Credential recovery checks the current settings again before retrying a call.
 
 Secrets are AES-GCM sealed with `MCP_AUTHORIZATION_KEY`, with the tenant,
 server and field as additional data, so a sealed value opens only in its own
@@ -3025,3 +3034,11 @@ approved MCP resource. The Mac enforces the selected folder and its separate
 notes-sharing choice. Other methods inherit the server's external-write class. Refer to
 [the decision](../adr/0359-mac-final-cut-editing.md) and
 [Mac setup and use](../final-cut-editing.md).
+
+
+Under [ADR-0363](../adr/0363-owner-approval-boundaries.md), the optional
+boolean `review` on `tool.call` holds an approval-gated effect for human
+review when the conversation makes it sensitive. The flag stays on the
+wrapper and never enters the destination tool's arguments. The runtime
+collects flagged effect classes from the active turn before consulting
+standing authority. A later call cannot clear a hold on that effect.

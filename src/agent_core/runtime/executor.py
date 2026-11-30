@@ -372,6 +372,7 @@ class RunExecutor:
         add_open_question: AddOpenQuestion,
         seed_checkpoint: CheckpointSeeder,
         validate_skill_package: ValidateSkillPackage,
+        prepare_skill_markdown: Callable[[str, str], str],
         on_token: TokenCallback | None = None,
         on_token_complete: TokenCompleteCallback | None = None,
         release_id: str | None = None,
@@ -418,6 +419,7 @@ class RunExecutor:
         self._dispatch_tools = dispatch_tools
         self._add_open_question = add_open_question
         self._validate_skill_package = validate_skill_package
+        self._prepare_skill_markdown = prepare_skill_markdown
         self._seed_checkpoint = seed_checkpoint
         self._on_token = on_token
         self._on_token_complete = on_token_complete
@@ -873,6 +875,14 @@ class RunExecutor:
                 checkpoint=checkpoint_state,
                 agent=agent,
                 principal=principal,
+                prepare_skill_markdown=(
+                    self._prepare_skill_markdown
+                    if not typed
+                    and run.kind is RunKind.INTERACTIVE
+                    and "skill.manage" in checkpoint_state.pinned_tool_names
+                    and "skill.write" in principal.scopes
+                    else None
+                ),
                 context_builder=self._context_builder,
                 context_plan=context_plan,
                 compactor=self._compactor,
