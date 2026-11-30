@@ -113,9 +113,15 @@ the evidence IDs and exact failed intervals. The queue keeps the most recent
 256 completed job receipts. Saved media has its usual version lifetime.
 
 A worker restart resumes unfinished jobs from their last completed range.
+After three worker interruptions without a new checkpoint, the receipt reports
+failure. Check the Mac and resubmit the job. A graceful shutdown lets the active
+range or preview finish before releasing the worker socket.
 If the folder grant changes, old receipts become inaccessible. If a job fails,
 check its status and the selected source before submitting it again. Up to
-16 jobs can wait or run at once. Inline progress uses the default local
+16 jobs can wait or run at once, up to 2,048 ranges across full batches.
+Foreground media operations can report that the editor is busy. Status requests
+and new queue submissions remain available during an inventory scan.
+Inline progress uses the default local
 playback port 59381. With another port use the progress link or ask for status.
 
 Open the preview link in the Mac chat. Ask, “Hold the opening shot two

@@ -10,10 +10,12 @@ import os
 import re
 import socket
 import socketserver
+import sqlite3
 import stat
 import subprocess
 import sys
 import threading
+from _thread import LockType
 from collections.abc import Iterator
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -29,6 +31,7 @@ from final_cut.protocol import (
     REQUEST,
     Cut,
     Excerpt,
+    Handoff,
     Inventory,
     JobStatus,
     Recommend,
@@ -39,13 +42,42 @@ from final_cut.protocol import (
 )
 
 
-def dispatch(editor: Editor, request: Request, picker: FolderPicker) -> dict[str, Any]:
+def dispatch(
+    editor: Editor, request: Request, picker: FolderPicker, *, media_lock: LockType | None = None
+) -> dict[str, Any]:
     if isinstance(request, Select):
-        return picker.start()
+        with picker.lock:
+            return picker.start()
     if isinstance(request, Inventory):
-        selection = picker.result()
+        with picker.lock:
+            selection = picker.result()
         if selection and selection.get("status") == "awaiting_folder":
             return selection
+    if media_lock is None:
+        return _dispatch_media(editor, request)
+    if not media_lock.acquire(blocking=False):
+        return {
+            "status": "editor_busy",
+            "next_step": "Check the active progress link. Resume when it finishes.",
+        }
+    try:
+        return _dispatch_media(editor, request)
+    finally:
+        media_lock.release()
+
+
+def _dispatch_media(
+    editor: Editor,
+    request: Inventory
+    | Recommend
+    | Cut
+    | Revision
+    | Excerpt
+    | Handoff
+    | ReviewExcerpts
+    | JobStatus,
+) -> dict[str, Any]:
+    if isinstance(request, Inventory):
         try:
             inventory = editor.inventory()
         except InventoryTimeoutError as exc:
@@ -187,6 +219,8 @@ def playback_handler(editor: Editor, jobs: EditJobs | None = None) -> type[BaseH
                         self.end_headers()
                         if self.command != "HEAD":
                             self.wfile.write(data)
+                except sqlite3.Error:
+                    self.send_error(503)
                 except (ValueError, OSError):
                     self.send_error(404)
                 return
@@ -282,17 +316,7 @@ def serve(editor: Editor, endpoint: Path) -> None:
             isinstance(request, (Excerpt, Cut, Revision)) and request.background
         ):
             return jobs.submit(request)
-        if isinstance(request, Select):
-            return dispatch(editor, request, picker)
-        if not media_lock.acquire(blocking=False):
-            return {
-                "status": "editor_busy",
-                "next_step": "Check the active progress link. Resume when it finishes.",
-            }
-        try:
-            return dispatch(editor, request, picker)
-        finally:
-            media_lock.release()
+        return dispatch(editor, request, picker, media_lock=media_lock)
 
     class RPC(socketserver.StreamRequestHandler):
         def handle(self) -> None:
@@ -311,6 +335,8 @@ def serve(editor: Editor, endpoint: Path) -> None:
                         self.connection.settimeout(2)
                         self.wfile.write(json.dumps(result).encode() + b"\n")
                     return
+            except sqlite3.Error:
+                result = {"error": "Editing queue storage is unavailable. Retry shortly."}
             except FileNotFoundError:
                 result = {"error": "Missing source or Mac tool. Restore it and inspect again."}
             except (ValueError, OSError, subprocess.SubprocessError) as exc:
@@ -327,7 +353,7 @@ def serve(editor: Editor, endpoint: Path) -> None:
         worker_slot(endpoint),
         contextlib.closing(EditJobs(editor, execute)) as jobs,
         ThreadingHTTPServer(("127.0.0.1", editor.port), playback_handler(editor, jobs)) as http,
-        socketserver.UnixStreamServer(str(endpoint), RPC) as rpc,
+        socketserver.ThreadingUnixStreamServer(str(endpoint), RPC) as rpc,
     ):
         jobs.thread.start()
         os.chmod(endpoint, 0o600)
@@ -335,6 +361,8 @@ def serve(editor: Editor, endpoint: Path) -> None:
         try:
             rpc.serve_forever()
         finally:
+            rpc.server_close()
+            jobs.close()
             editor.coverage.cancel.set()
             if editor.coverage.thread:
                 editor.coverage.thread.join()

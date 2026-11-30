@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import subprocess
+import threading
 from pathlib import Path
 from typing import Any
 
@@ -46,6 +47,7 @@ _PENDING = {
 
 class FolderPicker:
     def __init__(self, editor: Editor) -> None:
+        self.lock = threading.Lock()
         self.editor = editor
         self.process: subprocess.Popen[bytes] | None = None
         self.ticket: str | None = None

@@ -20,6 +20,11 @@ Work = ReviewExcerpts | Excerpt | Cut | Revision
 Result = dict[str, Any]
 
 
+_PRUNE_RECEIPTS = """DELETE FROM jobs WHERE rowid IN (
+    SELECT rowid FROM jobs WHERE status IN ('complete','failed','gaps')
+    ORDER BY rowid DESC LIMIT -1 OFFSET 256)"""
+
+
 class EditJobs:
     def __init__(self, editor: Editor, execute: Callable[[Excerpt | Cut | Revision], Result]):
         self.editor = editor
@@ -32,6 +37,18 @@ class EditJobs:
                 job TEXT UNIQUE NOT NULL, grant_id TEXT NOT NULL, request TEXT NOT NULL,
                 status TEXT NOT NULL, stage TEXT NOT NULL, done INTEGER NOT NULL,
                 total INTEGER NOT NULL, result TEXT NOT NULL)""")
+            db.execute("""CREATE TABLE IF NOT EXISTS interruptions (
+                job TEXT PRIMARY KEY, checkpoint INTEGER NOT NULL, count INTEGER NOT NULL)""")
+            db.execute("""DELETE FROM interruptions WHERE job NOT IN (
+                SELECT job FROM jobs WHERE status IN ('queued','running'))""")
+            db.execute("""INSERT INTO interruptions SELECT job, done, 1 FROM jobs
+                WHERE status='running' ON CONFLICT(job) DO UPDATE SET
+                count=CASE WHEN checkpoint=excluded.checkpoint THEN count+1 ELSE 1 END,
+                checkpoint=excluded.checkpoint""")
+            db.execute("""UPDATE jobs SET status='failed',
+                stage='Repeated worker interruptions. Check the Mac and submit again.'
+                WHERE status='running' AND job IN (SELECT job FROM interruptions WHERE count>=3)""")
+            db.execute(_PRUNE_RECEIPTS)
             db.execute(
                 "UPDATE jobs SET status='queued', stage='Resuming on Mac' WHERE status='running'"
             )
@@ -60,13 +77,11 @@ class EditJobs:
                     >= 16
                 ):
                     raise ValueError("The editing queue is full. Try again after a job finishes.")
-                db.execute("""DELETE FROM jobs WHERE rowid IN (
-                    SELECT rowid FROM jobs WHERE status IN ('complete','failed','gaps')
-                    ORDER BY rowid DESC LIMIT -1 OFFSET 255)""")
                 job = uuid.uuid4().hex
                 total = len(request.shots) if isinstance(request, ReviewExcerpts) else 1
                 db.execute(
-                    "INSERT INTO jobs VALUES (?,?,?,'queued','Queued on Mac',0,?,'{}')",
+                    "INSERT INTO jobs (job,grant_id,request,status,stage,done,total,result) "
+                    "VALUES (?,?,?,'queued','Queued on Mac',0,?,'{}')",
                     (job, request.grant, raw, total),
                 )
         self.wake.set()
@@ -96,29 +111,42 @@ class EditJobs:
             return {**view, "job": job, "result": result}
 
     def consume(self) -> None:
+        delay = 0.1
         while not self.stopping.is_set():
             self.wake.clear()
-            with self.db() as db:
-                row = db.execute(
-                    "SELECT * FROM jobs WHERE status='queued' ORDER BY rowid LIMIT 1"
-                ).fetchone()
-            if row is None:
-                if not self.stopping.is_set():
-                    self.wake.wait()
-                continue
-            job = row["job"]
             try:
-                request = REQUEST.validate_json(row["request"])
-                if not isinstance(request, (ReviewExcerpts, Excerpt, Cut, Revision)):
-                    raise ValueError("Invalid stored editing job.")
-                self.run(job, request, row["done"], json.loads(row["result"]))
-            except Exception:
-                # Exception text can contain private source paths or notes.
-                self.update(
-                    job,
-                    "failed",
-                    "Check the selected folder, local editor and free disk space. Submit again.",
-                )
+                with self.db() as db:
+                    row = db.execute(
+                        "SELECT * FROM jobs WHERE status IN ('queued','running') "
+                        "ORDER BY rowid LIMIT 1"
+                    ).fetchone()
+                if row is None:
+                    if not self.stopping.is_set():
+                        self.wake.wait()
+                else:
+                    self.process(row)
+                delay = 0.1
+            except sqlite3.Error:
+                # Reread the committed range and result after the store recovers.
+                self.stopping.wait(delay)
+                delay = min(5.0, 2 * delay)
+
+    def process(self, row: sqlite3.Row) -> None:
+        job = row["job"]
+        try:
+            request = REQUEST.validate_json(row["request"])
+            if not isinstance(request, (ReviewExcerpts, Excerpt, Cut, Revision)):
+                raise ValueError("Invalid stored editing job.")
+            self.run(job, request, row["done"], json.loads(row["result"]))
+        except sqlite3.Error:
+            raise
+        except Exception:
+            # Exception text can contain private source paths or notes.
+            self.update(
+                job,
+                "failed",
+                "Check the selected folder, local editor and free disk space. Submit again.",
+            )
 
     def update(
         self,
@@ -135,6 +163,9 @@ class EditJobs:
                        result=coalesce(?,result) WHERE job=?""",
                 (status, stage, done, json.dumps(result) if result is not None else None, job),
             )
+            if status in {"complete", "gaps", "failed"}:
+                db.execute("DELETE FROM interruptions WHERE job=?", (job,))
+                db.execute(_PRUNE_RECEIPTS)
 
     def run(self, job: str, request: Work, done: int, result: Result) -> None:
         def stage(text: str) -> None:
@@ -150,6 +181,7 @@ class EditJobs:
                 gaps = result.setdefault("gaps", [])
                 for index in range(done, len(request.shots)):
                     if self.stopping.is_set():
+                        self.update(job, "queued", "Resuming on Mac")
                         return
                     self.editor.active(request.grant)
                     shot = request.shots[index]

@@ -6,6 +6,8 @@ import json
 import multiprocessing
 import re
 import socket
+import socketserver
+import sqlite3
 import tempfile
 import threading
 import time
@@ -23,6 +25,7 @@ from agent_core.domain.messages import ScriptedTurn
 from agent_core.domain.runs import RunStatus
 from final_cut.editor import Editor
 from final_cut.jobs import EditJobs
+from final_cut.picker import FolderPicker
 from final_cut.plan import Shot
 from final_cut.protocol import ReviewExcerpts
 from final_cut.worker import playback_handler, serve
@@ -56,6 +59,7 @@ def test_job_recovers_partial_batch_and_reports_gaps(tmp_path: Path) -> None:
             if status["status"] == "gaps":
                 break
             time.sleep(0.01)
+        assert status["status"] == "gaps"
         assert seen == [1, 2]
         assert status["done"] == 3
         assert status["gap_count"] == 1
@@ -70,7 +74,9 @@ def test_job_recovers_partial_batch_and_reports_gaps(tmp_path: Path) -> None:
             restarted.submit(request)
 
 
-def test_inline_progress_omits_media_and_requires_current_grant(tmp_path: Path) -> None:
+def test_inline_progress_omits_media_and_requires_current_grant(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     editor = Editor(tmp_path / "state", 59381)
     folder = tmp_path / "raw"
     folder.mkdir()
@@ -92,11 +98,17 @@ def test_inline_progress_omits_media_and_requires_current_grant(tmp_path: Path) 
     handler = playback_handler(editor, jobs)
     address = ("127.0.0.1", editor.port)
     with HTTPServer(address, handler, bind_and_activate=False) as server:
-        for revoked in (False, True):
-            if revoked:
+        for expected_status in (200, 503, 404):
+            if expected_status == 404:
                 editor.revoke()
             reader, writer = socket.socketpair()
-            with reader, writer:
+            with reader, writer, monkeypatch.context() as patch:
+                if expected_status == 503:
+
+                    def unavailable(*args: Any, **kwargs: Any) -> None:
+                        raise sqlite3.OperationalError("Private storage path")
+
+                    patch.setattr(jobs, "status", unavailable)
                 reader.settimeout(2)
                 thread = threading.Thread(target=handler, args=(writer, address, server))
                 thread.start()
@@ -104,8 +116,8 @@ def test_inline_progress_omits_media_and_requires_current_grant(tmp_path: Path) 
                     http.sock = reader
                     http.request("GET", urlsplit(receipt["progress_url"]).path)
                     with http.getresponse() as response:
-                        assert response.status == (404 if revoked else 200)
-                        if not revoked:
+                        assert response.status == expected_status
+                        if expected_status == 200:
                             assert json.load(response) == {
                                 "stage": "Preview ready",
                                 "status": "complete",
@@ -236,3 +248,161 @@ async def test_second_chat_finishes_during_hundred_range_review(
             release.touch()
             process.terminate()
             process.join(5)
+
+
+def test_job_storage_retries_from_committed_range(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    editor = Editor(tmp_path / "state", 1234)
+    folder = tmp_path / "source"
+    folder.mkdir()
+    grant = editor.select(folder)["grant"]
+    seen: list[int] = []
+
+    def execute(work: Any) -> dict[str, Any]:
+        seen.append(work.shot.first)
+        return {"evidence_id": str(work.shot.first)}
+
+    with contextlib.closing(EditJobs(editor, execute)) as jobs:
+        request = ReviewExcerpts(
+            operation="review_excerpts",
+            grant=grant,
+            shots=[Shot(clip="a" * 32, first=i, end=i + 1) for i in range(2)],
+        )
+        job = jobs.submit(request)["job"]
+        update = jobs.update
+
+        def interrupted(job: str, status: str, stage: str, **kwargs: Any) -> None:
+            if (kwargs.get("done") == 2 and seen == [0, 1]) or status == "failed":
+                raise sqlite3.OperationalError("Storage unavailable")
+            update(job, status, stage, **kwargs)
+
+        monkeypatch.setattr(jobs, "update", interrupted)
+        jobs.thread.start()
+        for _ in range(150):
+            receipt = jobs.status(grant, job)
+            if receipt["status"] == "complete" or not jobs.thread.is_alive():
+                break
+            time.sleep(0.02)
+        assert receipt["status"] == "complete"
+        assert receipt["result"]["evidence"] == ["0", "1"]
+        assert seen == [0, 1, 1]
+
+
+def test_repeated_worker_loss_stops_automatic_replay(tmp_path: Path) -> None:
+    editor = Editor(tmp_path / "state", 1234)
+    folder = tmp_path / "source"
+    folder.mkdir()
+    grant = editor.select(folder)["grant"]
+    jobs = EditJobs(editor, lambda _: {})
+    job = jobs.submit(
+        ReviewExcerpts(
+            operation="review_excerpts", grant=grant, shots=[Shot(clip="a" * 32, first=0, end=1)]
+        )
+    )["job"]
+    for _ in range(3):
+        jobs.update(job, "running", "Rendering")
+        jobs = EditJobs(editor, lambda _: {})
+    assert jobs.status(grant, job)["status"] == "failed"
+
+
+def test_queue_control_during_inventory(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    with socket.socket() as probe:
+        probe.bind(("127.0.0.1", 0))
+        port = probe.getsockname()[1]
+    editor = Editor(tmp_path / "state", port)
+    folder = tmp_path / "source"
+    folder.mkdir()
+    grant = editor.select(folder)["grant"]
+    entered, release, ready = threading.Event(), threading.Event(), threading.Event()
+    servers: list[socketserver.UnixStreamServer] = []
+
+    def inventory(*_: Any) -> dict[str, Any]:
+        entered.set()
+        release.wait(8)
+        raise ValueError("Inventory fixture finished.")
+
+    monkeypatch.setattr(editor, "inventory", inventory)
+    serve_forever = socketserver.UnixStreamServer.serve_forever
+
+    def listen(server: socketserver.UnixStreamServer) -> None:
+        servers.append(server)
+        ready.set()
+        serve_forever(server, poll_interval=0.05)
+
+    monkeypatch.setattr(socketserver.UnixStreamServer, "serve_forever", listen)
+    with tempfile.TemporaryDirectory(dir="/tmp") as directory:
+        endpoint = Path(directory) / "edit.sock"
+
+        def request(operation: str, **fields: Any) -> dict[str, Any]:
+            with socket.socket(socket.AF_UNIX) as sock:
+                sock.settimeout(3)
+                sock.connect(str(endpoint))
+                sock.sendall(json.dumps(dict(operation=operation, **fields)).encode() + b"\n")
+                with sock.makefile("rb") as reply:
+                    return dict(json.load(reply))
+
+        worker = threading.Thread(target=serve, args=(editor, endpoint))
+        worker.start()
+        try:
+            assert ready.wait(5)
+            with socket.socket(socket.AF_UNIX) as foreground:
+                foreground.connect(str(endpoint))
+                foreground.sendall(b'{"operation":"inventory"}\n')
+                assert entered.wait(2)
+                try:
+                    receipt = request(
+                        "review_excerpts",
+                        grant=grant,
+                        shots=[{"clip": "a" * 32, "first": 0, "end": 1}],
+                    )
+                    assert request("job_status", grant=grant, job=receipt["job"])["done"] == 0
+                    collected = threading.Event()
+
+                    def collect(_: FolderPicker) -> None:
+                        collected.set()
+
+                    monkeypatch.setattr(FolderPicker, "result", collect)
+                    assert request("inventory")["status"] == "editor_busy"
+                    assert collected.is_set()
+
+                    def unavailable(*args: Any, **kwargs: Any) -> None:
+                        raise sqlite3.OperationalError("Private storage path")
+
+                    monkeypatch.setattr(EditJobs, "status", unavailable)
+                    error = request("job_status", grant=grant, job=receipt["job"])["error"]
+                    assert "retry" in error.lower() and "Private" not in error
+                finally:
+                    release.set()
+                    with foreground.makefile("rb") as reply:
+                        assert json.load(reply)["error"] == "Inventory fixture finished."
+        finally:
+            release.set()
+            if servers:
+                servers[0].shutdown()
+            worker.join(10)
+            assert not worker.is_alive()
+
+
+def test_terminal_receipts_pruned_only_after_completion(tmp_path: Path) -> None:
+    editor = Editor(tmp_path / "state", 1234)
+    folder = tmp_path / "source"
+    folder.mkdir()
+    grant = editor.select(folder)["grant"]
+    jobs = EditJobs(editor, lambda _: {})
+    with jobs.db() as db:
+        db.executemany(
+            "INSERT INTO jobs (job,grant_id,request,status,stage,done,total,result) "
+            "VALUES (?,?,'{}','complete','Done',1,1,'{}')",
+            [(str(i), grant) for i in range(256)],
+        )
+    receipt = jobs.submit(
+        ReviewExcerpts(
+            operation="review_excerpts", grant=grant, shots=[Shot(clip="a" * 32, first=0, end=1)]
+        )
+    )
+    assert jobs.status(grant, "0")["status"] == "complete"
+    jobs.update(receipt["job"], "gaps", "Finished with gaps", done=1)
+    with pytest.raises(ValueError, match="Unknown"):
+        jobs.status(grant, "0")
+    assert jobs.status(grant, "1")["status"] == "complete"
