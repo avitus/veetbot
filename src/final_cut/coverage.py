@@ -248,8 +248,8 @@ def _load_report(path: Path, ids: list[str], unsupported: int) -> dict[str, Any]
 
     try:
         with path.open("rb") as stream:
-            data = stream.read(1024 * 1024 + 1)
-        if len(data) > 1024 * 1024:
+            data = stream.read(2 * 1024 * 1024 + 1)
+        if len(data) > 2 * 1024 * 1024:
             raise ValueError("Oversized coverage report.")
         saved = _Report.model_validate_json(data)
         if (

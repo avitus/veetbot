@@ -485,6 +485,7 @@ state, endpoint, script, folder, finish = map(Path, sys.argv[1:])
 popen = subprocess.Popen
 def with_dialog(args, **kwargs):
     if args[0] == '/usr/bin/osascript':
+        finish.with_suffix('.panel').write_text(args[-1])
         args = [sys.executable, str(script), str(folder), str(finish)]
     return popen(args, **kwargs)
 subprocess.Popen = with_dialog
@@ -522,6 +523,8 @@ serve(Editor(state, 0), endpoint)
                 time.sleep(0.01)
             pending = request("select")
             assert pending["status"] == "awaiting_folder"
+            panel = release.with_suffix(".panel").read_text()
+            assert "return to Veetbot chat and send Done" in panel
             assert request("select") == request("inventory") == pending
             assert editor.active() == previous
             cancelled = finish_choice("Cancel")
@@ -598,8 +601,9 @@ def test_reader_uses_display_times_and_last_frame_end(
         os.close(directory)
 
 
+@pytest.mark.parametrize("count", [210, 281, 1024])
 def test_large_mixed_catalog_remains_addressable_in_chat(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, count: int
 ) -> None:
     import json
     import os
@@ -610,7 +614,7 @@ def test_large_mixed_catalog_remains_addressable_in_chat(
     folder = tmp_path / "footage"
     folder.mkdir()
     editor.select(folder)
-    for i in range(210):
+    for i in range(count):
         (folder / f"{i}.mov").touch()
 
     calls = 0
@@ -634,14 +638,111 @@ def test_large_mixed_catalog_remains_addressable_in_chat(
 
     monkeypatch.setattr(media, "inspect_clip", inspect)
     result = editor.inventory()
-    assert result["total"] == 210 and result["unsupported"] == 0
-    assert len(result["clips"]) == 210 and len(json.dumps(result)) < 15500
+    assert result["total"] == count and result["unsupported"] == 0
+    assert len(result["clips"]) == count
+    if count == 210:
+        assert len(json.dumps(result)) < 15500
+    else:
+        from uuid import UUID
+
+        from agent_core.domain.captures import CaptureSections, capture_text
+        from agent_core.domain.messages import TextPart
+        from agent_core.domain.tool_output import content_bytes
+
+        wire = content_bytes([TextPart(text=json.dumps(result))])
+        assert len(wire) < 4 * final_cut_config("test", "/private/editor.sock").maximum_output_bytes
+        pages = CaptureSections(capture_text(wire), artifact_id=UUID(int=0), tool="inventory")
+        restored = "".join(pages.body(i) for i in range(1, pages.count + 1))
+        assert json.loads(restored)["clips"] == result["clips"]
+        if count == 1024:
+            assert pages.count > 1
     clips = editor.clips(result["grant"])
-    assert len(clips) == 210 and all(c.fps == "30" for c in clips.values())
+    assert len(clips) == count and all(c.fps == "30" for c in clips.values())
     assert editor.inventory() == result
-    assert calls == 210
+    assert calls == count
     (folder / "1.mov").write_bytes(b"changed")
-    assert editor.inventory()["total"] == 210 and calls == 211
+    assert editor.inventory()["total"] == count and calls == count + 1
+
+
+def test_oversized_selection_returns_an_actionable_chat_status(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from final_cut import media
+    from final_cut.editor import MAX_FOLDER_CLIPS
+    from final_cut.picker import FolderPicker
+    from final_cut.protocol import Inventory
+    from final_cut.worker import dispatch
+
+    editor = Editor(tmp_path / "private", 1234)
+    folder = tmp_path / "footage"
+    folder.mkdir()
+    editor.select(folder)
+    for i in range(MAX_FOLDER_CLIPS + 1):
+        (folder / f"{i}.mov").touch()
+
+    def inspect(grant: str, fd: int, name: str, *, deadline: float) -> Clip:
+        return Clip(
+            id=media.clip_id(grant, name, "fixture"),
+            name=name,
+            fingerprint="fixture",
+            fps="30",
+            frames=30,
+            origin=0,
+            channels=2,
+            width=1280,
+            height=720,
+        )
+
+    monkeypatch.setattr(media, "inspect_clip", inspect)
+    result = dispatch(editor, Inventory(operation="inventory"), FolderPicker(editor))
+    assert result["status"] == "folder_too_large"
+    assert result["clip_limit"] == MAX_FOLDER_CLIPS
+    assert str(result["clip_limit"]) in result["next_step"]
+    assert "clips" not in result and "coverage" not in result
+
+
+def test_slow_inventory_resumes_before_whole_folder_coverage(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from collections import Counter
+
+    from final_cut import media
+    from final_cut.picker import FolderPicker
+    from final_cut.protocol import Inventory
+    from final_cut.worker import dispatch
+
+    editor = Editor(tmp_path / "private", 1234)
+    folder = tmp_path / "footage"
+    folder.mkdir()
+    grant = editor.select(folder)["grant"]
+    for name in ("first.mov", "second.mov"):
+        (folder / name).touch()
+    attempts: Counter[str] = Counter()
+
+    def inspect(grant: str, fd: int, name: str, *, deadline: float) -> Clip:
+        import os
+
+        attempts[name] += 1
+        if name == "second.mov" and attempts[name] == 1:
+            raise TimeoutError
+        return Clip(
+            id=media.clip_id(grant, name, "fixture"),
+            name=name,
+            fingerprint=media.fingerprint(os.stat(name, dir_fd=fd)),
+            fps="30",
+            frames=30,
+            origin=0,
+            channels=2,
+            width=1280,
+            height=720,
+        )
+
+    monkeypatch.setattr(media, "inspect_clip", inspect)
+    progress = dispatch(editor, Inventory(operation="inventory"), FolderPicker(editor))
+    assert progress["status"] == "inventory_in_progress" and progress["inspected_clips"] == 1
+    assert "coverage" not in progress and "clips" not in progress
+    assert Editor(editor.state, 1234).inventory(grant)["total"] == 2
+    assert attempts == {"first.mov": 1, "second.mov": 2}
 
 
 def test_local_timing_copy_preserves_held_frames_and_pcm(

@@ -34,6 +34,20 @@ DTD = Path(
 # Keep completed inspection evidence usable while bounding automatic local work.
 REVIEW_CACHE_BYTES = 8 * 1024**3
 REVIEW_CACHE_RANGES = 2048
+# One 512 KiB coverage sheet per clip, up to 512 MiB per snapshot.
+MAX_FOLDER_CLIPS = 1024
+
+
+class FolderTooLargeError(ValueError):
+    def __init__(self) -> None:
+        super().__init__(f"Select a folder with at most {MAX_FOLDER_CLIPS} clips.")
+
+
+class InventoryTimeoutError(ValueError):
+    def __init__(self, inspected: int, advanced: bool) -> None:
+        super().__init__(media.INVENTORY_TIMEOUT)
+        self.inspected = inspected
+        self.advanced = advanced
 
 
 def review_size(directory: Path) -> int:
@@ -259,10 +273,20 @@ class Editor:
         clips: dict[str, Clip] = {}
         deadline = time.monotonic() + 240
         skipped = 0
+
+        def checkpoint_timeout() -> InventoryTimeoutError:
+            advanced = any(key not in cached for key in clips)
+            if advanced:
+                # A partial timing cache is safe to reuse by source generation. The edit
+                # catalog and coverage only publish after a full walk of the selection.
+                with self.grant_lock(grant):
+                    write_json(timings, {key: clip.model_dump() for key, clip in clips.items()})
+            return InventoryTimeoutError(len(clips), advanced)
+
         with self.directory(grant) as (fd, _):
             for name in sorted(os.listdir(fd)):
                 if time.monotonic() >= deadline:
-                    raise ValueError(media.INVENTORY_TIMEOUT)
+                    raise checkpoint_timeout()
                 self.active(grant)
                 if name.startswith(".") or Path(name).suffix.lower() not in {
                     ".mov",
@@ -284,12 +308,12 @@ class Editor:
                         with media.source(fd, name, fingerprint, generation):
                             c = c.model_copy(update={"id": key, "source_ctime_ns": generation})
                 except TimeoutError as exc:
-                    raise ValueError(media.INVENTORY_TIMEOUT) from exc
+                    raise checkpoint_timeout() from exc
                 except (ValueError, KeyError, OSError, ZeroDivisionError):
                     skipped += 1
                     continue
-                if len(clips) >= 256:
-                    raise ValueError("Select a folder with at most 256 clips.")
+                if len(clips) >= MAX_FOLDER_CLIPS:
+                    raise FolderTooLargeError()
                 clips[c.id] = c
         # Give a folder a common editing grid, retaining native originals when possible.
         rates = Counter(c.fps for c in clips.values())
@@ -338,7 +362,7 @@ class Editor:
             "local_edit_copies": sum(c.working_file is not None for c in current.values()),
         }
         if len(current) > 128:
-            # Stay within the existing hosted MCP output budget, including its text envelope.
+            # Compact timing rows fit the socket and Chat's full tool-output capture.
             return {
                 **summary,
                 "fps": rate,

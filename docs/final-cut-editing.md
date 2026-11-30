@@ -6,9 +6,12 @@ Open a new Veetbot chat on the Mac running Final Cut and send this request.
 
 In the **Veetbot footage folder** window, select your source directory and
 click **Use this folder**. You can take as long as you need with the Mac
-worker running. Reply **Done** in chat to inspect your selection. If the
-picker was cancelled or the worker restarted during selection, ask to select
-the folder again. Grant-scoped access pauses until the new selection completes.
+worker running. The picker shows the next step. Return to the same chat and
+send **Done** to start inspection, even if the Activity panel says **Finished**.
+If the folder exceeds the reader's clip limit, chat reports the limit so you
+can choose a smaller folder. If the picker was cancelled or the worker
+restarted during selection, ask to select the folder again. Grant-scoped
+access pauses until the new selection completes.
 
 Leave **Share transcripts and descriptions with the chat model** unchecked
 to keep the analysis local. Checking it allows the configured chat model
@@ -38,7 +41,7 @@ current coverage before recommending highlights or creating a rough cut. Revisio
 that add a different source require coverage and current clip IDs for those
 additions. Trimming, removing and moving shots from the parent
 cut can proceed without another scan. Completed samples survive worker restarts.
-The Mac retains the current coverage snapshot, with at most 256 sheets of
+The Mac retains the current coverage snapshot, with at most 1,024 sheets of
 512 KiB each. When a different snapshot starts, the worker expires older
 coverage reports and sheets. Saved cuts and excerpt evidence remain available
 under their existing permissions. Long clips get a decode budget based on their
@@ -49,6 +52,10 @@ A background batch runs for up to 15 minutes, extended when its first clip
 needs a longer probe and decode budget. Checking inventory resumes unfinished
 clips after this limit. If the current report is corrupt, the Mac keeps one
 diagnostic copy and rebuilds its coverage before allowing highlight selection.
+If the initial inventory takes several calls, the Mac saves completed timing
+checks and chat can resume them. The scan starts after the inventory is
+complete. Chat can read a long list of clip IDs and timings in sections using
+its tool-output reader. The footage and contact sheets stay on the Mac.
 On restart, the worker clears unpublished scratch files before resuming the
 snapshot. While reading the decoder pipes it caps timestamp output at 32 MiB
 and one million records per clip, and pixel output at the selected thumbnails’
@@ -134,7 +141,7 @@ the remote end, confirm it has no listener before removing it and reconnecting.
 
 ## Supported footage and timing
 
-Select up to 256 progressive, square-pixel SDR MOV, MP4 or M4V originals
+Select up to 1,024 progressive, square-pixel SDR MOV, MP4 or M4V originals
 with one video track, up to one aligned audio track and up to one million
 frames per clip. The Mac checks presentation timestamps and the final frame's
 display duration. The most common nominal rate in the folder sets the editing

@@ -21,7 +21,7 @@ from typing import Any
 
 from final_cut import media
 from final_cut.coverage import inventory_ids
-from final_cut.editor import Editor
+from final_cut.editor import MAX_FOLDER_CLIPS, Editor, FolderTooLargeError, InventoryTimeoutError
 from final_cut.picker import FolderPicker
 from final_cut.plan import revised
 from final_cut.protocol import (
@@ -43,7 +43,26 @@ def dispatch(editor: Editor, request: Request, picker: FolderPicker) -> dict[str
         selection = picker.result()
         if selection and selection.get("status") == "awaiting_folder":
             return selection
-        inventory = editor.inventory()
+        try:
+            inventory = editor.inventory()
+        except InventoryTimeoutError as exc:
+            return {
+                "status": "inventory_in_progress" if exc.advanced else "inventory_stalled",
+                "inspected_clips": exc.inspected,
+                "next_step": (
+                    "Call inventory again to continue checking the remaining sources."
+                    if exc.advanced
+                    else "A source could not be checked in time. Check the source drive, "
+                    "then ask to retry inventory."
+                ),
+            }
+        except FolderTooLargeError as exc:
+            return {
+                "status": "folder_too_large",
+                "clip_limit": MAX_FOLDER_CLIPS,
+                "next_step": f"The selected folder exceeds the reader limit. {exc} "
+                "Explain the limit in chat and wait for the owner to choose another folder.",
+            }
         return {"coverage": editor.coverage.inspect(inventory), **inventory}
     if isinstance(request, (Recommend, Cut, Revision)):
         reason = (
