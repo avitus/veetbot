@@ -858,3 +858,63 @@ def test_local_timing_copy_preserves_held_frames_and_pcm(
         raw,
         tmp_path / "cut.fcpbundle",
     )
+
+
+@pytest.mark.parametrize("proxy", [True, False])
+def test_verified_movie_from_camera_timecode_source(tmp_path: Path, proxy: bool) -> None:
+    import shutil
+    import subprocess
+
+    from final_cut import media
+
+    if not shutil.which("ffmpeg") or not shutil.which("ffprobe"):
+        pytest.skip("The camera timecode fixture requires FFmpeg and FFprobe.")
+    raw = tmp_path / "raw"
+    raw.mkdir()
+    original = raw / "camera.mp4"
+    subprocess.run(
+        [
+            "ffmpeg",
+            "-v",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=s=96x64:r=30",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=r=48000",
+            "-t",
+            "1",
+            "-c:v",
+            "mpeg4",
+            "-c:a",
+            "aac",
+            "-timecode",
+            "01:00:00:00",
+            "-metadata",
+            "timecode=01:00:00:00",
+            "-movflags",
+            "use_metadata_tags",
+            str(original),
+        ],
+        check=True,
+    )
+    assert any(
+        s.get("codec_tag_string") == "tmcd" for s in media.probe(["-i", str(original)])["streams"]
+    )
+    editor = Editor(tmp_path / "private", 1234)
+    grant = editor.select(raw)["grant"]
+    cid = editor.inventory()["clips"][0]["id"]
+    with editor.directory(grant) as (fd, _):
+        media.render(
+            fd,
+            [Shot(clip=cid, first=2, end=20)],
+            editor.clips(grant),
+            tmp_path / "result.mp4",
+            proxy=proxy,
+        )
+    streams = media.probe(["-i", str(tmp_path / "result.mp4")])["streams"]
+    assert [s["codec_type"] for s in streams] == ["video", "audio"]
+    assert int(streams[0]["nb_frames"]) == 18

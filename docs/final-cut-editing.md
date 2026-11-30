@@ -144,8 +144,9 @@ the remote end, confirm it has no listener before removing it and reconnecting.
 Select up to 1,024 progressive, square-pixel SDR MOV, MP4 or M4V originals
 with one video track, up to one aligned audio track and up to one million
 frames per clip. The Mac checks presentation timestamps and the final frame's
-display duration. The most common nominal rate in the folder sets the editing
-grid. A clip already on that grid links directly to the original. For irregular
+display duration. Excerpts and movies contain one video and one audio track.
+The editable timeline carries the source timecodes. The most common nominal
+rate in the folder sets the editing grid. A clip already on that grid links directly to the original. For irregular
 timing or another nominal rate, the Mac samples the source by presentation time
 and creates a private, constant-rate MOV. If the working master does not yet
 exist, inspection encodes only the requested frames and matching audio on the

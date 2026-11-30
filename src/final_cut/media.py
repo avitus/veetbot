@@ -515,6 +515,10 @@ def render(
                 "[v]",
                 "-map",
                 "[a]",
+                "-map_metadata",
+                "-1",
+                "-write_tmcd",
+                "0",
                 "-r",
                 str(fps),
                 "-pix_fmt",
@@ -537,12 +541,12 @@ def render(
         )
     expected = sum(s.end - s.first for s in shots)
     streams = probe(["-i", str(movie)])["streams"]
+    if [stream["codec_type"] for stream in streams] != ["video", "audio"]:
+        raise ValueError("Movie verification requires one video track and one audio track.")
     video, audio = streams
     if (
-        video["codec_type"] != "video"
-        or int(video["nb_frames"]) != expected
+        int(video["nb_frames"]) != expected
         or Fraction(video["avg_frame_rate"]) != fps
-        or audio["codec_type"] != "audio"
         or abs(Fraction(audio["duration"]) - expected / fps) > 1 / fps
     ):
         raise ValueError("Movie verification failed on frame count, frame rate or audio duration.")
