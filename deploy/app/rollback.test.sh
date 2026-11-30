@@ -231,6 +231,9 @@ set -Eeuo pipefail
 program="$(cat)"
 if [[ "$program" == *EXPECTED_REVISION* ]]; then
   printf '%s\n' "${VEETBOT_TEST_TARGET_SCHEMA_COMPATIBILITY:-compatible}"
+elif [[ "$program" == *DIRECT_MESSAGES* ]]; then
+  [[ -f "$VEETBOT_TEST_SERVICES_STOPPED" ]]
+  printf '%s\n' "${VEETBOT_TEST_DELIVERY_COMPATIBILITY:-compatible}"
 elif [[ "$program" == *mcp_servers* ]]; then
   printf '%s\n' "${VEETBOT_TEST_TARGET_MCP_COMPATIBILITY:-compatible}"
 else
@@ -288,6 +291,16 @@ if grep -Fq 'systemctl restart' "$LOG_FILE"; then
   printf 'rollback restarted units after refusing an incompatible schema\n' >&2
   exit 1
 fi
+[[ "$(basename "$(readlink -f "$DEPLOY_ROOT/current")")" == "$PREVIOUS_ID" ]]
+: >"$LOG_FILE"
+
+# Older dispatchers must never start with a live Direct messages connection.
+if VEETBOT_TEST_DELIVERY_COMPATIBILITY=incompatible run_rollback \
+  >"$TEST_ROOT/incompatible-delivery.out" 2>&1; then
+  printf 'rollback with an incompatible Direct messages connection unexpectedly succeeded\n' >&2
+  exit 1
+fi
+grep -Fq 'Direct messages' "$TEST_ROOT/incompatible-delivery.out"
 [[ "$(basename "$(readlink -f "$DEPLOY_ROOT/current")")" == "$PREVIOUS_ID" ]]
 : >"$LOG_FILE"
 

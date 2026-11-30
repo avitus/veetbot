@@ -231,3 +231,117 @@ def test_local_ranker_requires_a_decision_for_every_reviewed_candidate(
     del decisions["0"]
     with pytest.raises(ValueError, match="every reviewed candidate"):
         observations.rank(tmp_path, [{}, {}, {}], shots, 80, "")
+
+
+async def test_short_nominees_can_continue_with_more_than_24_evidence_ids(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from final_cut import motion, observations
+    from final_cut.editor import write_json
+    from final_cut.plan import Clip, Shot
+    from final_cut.server import create_server
+
+    folder = tmp_path / "footage"
+    folder.mkdir()
+    editor = Editor(tmp_path / "private", 1234, tmp_path)
+    grant = editor.select(folder)["grant"]
+    ids = [f"{i:032x}" for i in range(25)]
+    clips = [
+        Clip(
+            id=cid,
+            name=cid + ".mov",
+            fingerprint=cid,
+            fps="1",
+            frames=2,
+            origin=0,
+            channels=0,
+            width=48,
+            height=32,
+        )
+        for cid in ids
+    ]
+    write_json(editor.state / grant / "clips-v3.json", {c.id: c.model_dump() for c in clips})
+    sweep = motion.MotionSweep(tmp_path / "snapshot", clips)
+    editor.coverage.sweep = sweep
+    for cid in ids:
+        shot = Shot(clip=cid, first=0, end=2)
+        directory = editor.state / grant / cid
+        directory.mkdir()
+        write_json(directory / "range.json", shot.model_dump())
+        write_json(directory / "notes.json", {})
+        sweep.rows[sweep.key(shot)] = motion.RangeResult(
+            attempts=1,
+            measures=motion.Measures(
+                video_samples=24,
+                local_motion=3,
+                reversal_pct=0,
+                active_audio_pct=None,
+                high_audio_pct=None,
+            ),
+        )
+    monkeypatch.setattr(
+        observations, "rank", lambda *_: [(i, "clear_action") for i in range(12, 25)]
+    )
+    request = Recommend(operation="recommend", grant=grant, evidence=ids, seconds=26)
+    result = editor.recommend(grant, request.evidence, request.seconds)
+    assert result["additional_frames_needed"] == 0
+    assert [s["clip"] for s in result["shots"]] == ids[12:]
+    tool = next(
+        t for t in await create_server(tmp_path / "unused").list_tools() if t.name == "recommend"
+    )
+    assert tool.input_schema["properties"]["evidence"]["maxItems"] == 64
+    with pytest.raises(ValueError):
+        Recommend(operation="recommend", grant=grant, evidence=ids * 3, seconds=26)
+
+
+@pytest.mark.skipif(not shutil.which("ffmpeg"), reason="Requires the FFmpeg media fixture.")
+def test_motion_audio_measures_a_short_track_and_its_silent_tail(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from final_cut import coverage, media, motion
+    from final_cut.plan import Shot
+
+    folder = tmp_path / "footage"
+    folder.mkdir()
+    movie = folder / "short.mov"
+    subprocess.run(
+        [
+            "ffmpeg",
+            "-v",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=s=96x64:r=24:d=10",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=500:sample_rate=16000:duration=2",
+            "-c:v",
+            "mpeg4",
+            "-c:a",
+            "pcm_s16le",
+            str(movie),
+        ],
+        check=True,
+    )
+    editor = Editor(tmp_path / "state", 1234)
+    grant = editor.select(folder)["grant"]
+    with editor.directory(grant) as (directory, _):
+        clip = media.inspect_clip(grant, directory, movie.name)
+        with media.source(directory, movie.name) as source:
+            first = Shot(clip=clip.id, first=0, end=120)
+            audible = motion.measure(source.fileno(), clip, first, lambda: None)
+            assert audible.active_audio_pct == pytest.approx(40, abs=2)
+            tail = Shot(clip=clip.id, first=120, end=240)
+            silent = motion.measure(source.fileno(), clip, tail, lambda: None)
+            assert silent.active_audio_pct == silent.high_audio_pct == 0
+            decode = coverage._decode
+
+            def incomplete(argv: list[str], *args: Any, **kwargs: Any) -> bytes:
+                data = decode(argv, *args, **kwargs)
+                return data[:4000] if "pcm_s16le" in argv else data
+
+            monkeypatch.setattr(coverage, "_decode", incomplete)
+            with pytest.raises(ValueError, match="Incomplete audio decode"):
+                motion.measure(source.fileno(), clip, first, lambda: None)

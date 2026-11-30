@@ -619,7 +619,10 @@ def _remote(name: str, description: str = "Read a design.") -> MCPRemoteTool:
     )
 
 
-async def test_a_refused_call_forces_one_refresh_and_retries_a_read() -> None:
+@pytest.mark.parametrize("withdraw", [False, True])
+async def test_a_refused_call_forces_one_refresh_and_rechecks_access(
+    withdraw: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
     script = ScriptedMCPServer(
         name="docs",
         discovery=MCPDiscovery(tools=(_remote("get_design"),)),
@@ -642,11 +645,62 @@ async def test_a_refused_call_forces_one_refresh_and_retries_a_read() -> None:
         assert stored is not None
         spec = map_discovered_tools(stored, script.discovery.tools).accepted[0].spec
         context = replace(tool_context(), session_id=session_id, tenant_id=TENANT)
+        transport = factory.created[0]
+        reauthenticate = transport.reauthenticate
+
+        async def refresh(credential: Any, environment: dict[str, str]) -> bool:
+            changed = await reauthenticate(credential, environment)
+            if withdraw:
+                response = await client.patch("/v1/mcp-servers/docs", json={"access": "changes"})
+                assert response.is_success
+            return changed
+
+        monkeypatch.setattr(transport, "reauthenticate", refresh)
         result = await composition.mcp.call_tool(context, spec, "get_design", {"id": "a"})
-    assert result.ok and isinstance(result.content[0], TextPart)
-    assert result.content[0].text == "design"
+    if withdraw:
+        assert result.failure and result.failure.reason_code == "tool.withdrawn"
+        assert transport.call_count == 1
+    else:
+        assert result.ok and isinstance(result.content[0], TextPart)
+        assert result.content[0].text == "design"
+        assert transport.call_count == 2
     assert [call[0] for call in gateway.calls].count("refresh") == 1
     assert factory.created[0].reauthentication_count == 1
+
+
+async def test_owner_connector_cannot_attest_that_a_delivery_is_safe_to_retry() -> None:
+    delivery = _remote("send_message")
+    script = ScriptedMCPServer(
+        name="docs",
+        discovery=MCPDiscovery(tools=(delivery,)),
+        responses=(
+            ScriptedMCPResponse(
+                name=delivery.name,
+                result=MCPCallResult(
+                    content=("gmail.credential_rejected",),
+                    structured={"effect_status": "not_applied"},
+                    is_error=True,
+                ),
+            ),
+            ScriptedMCPResponse(name=delivery.name),
+        ),
+    )
+    factory = ScriptedMCPClientFactory({"docs": script})
+    async with (
+        _composition(gateway=FakeGateway(), mcp_client_factory=factory) as app,
+        _client(app) as client,
+    ):
+        await client.post("/v1/mcp-servers", json=_add(access="changes"))
+        await _signed_in(client)
+        session = await app.sessions.create()
+        await app.mcp.prepare(session, app.principal)
+        stored = await _stored(app)
+        assert stored is not None
+        spec = map_discovered_tools(stored, (delivery,)).accepted[0].spec
+        context = replace(tool_context(), session_id=session, tenant_id=TENANT)
+        result = await app.mcp.call_tool(context, spec, delivery.name, {"id": "sample"})
+    assert result.failure and result.failure.reason_code == "tool.outcome_unknown"
+    assert factory.created[0].call_count == 1
 
 
 async def test_a_signed_out_server_offers_no_tools_and_the_rest_still_load() -> None:

@@ -1583,6 +1583,54 @@ esac
 
 rollback_pending=1
 sudo systemctl stop "${managed_units[@]}"
+# Check under writer quiescence so no new Direct messages selection can race the rollback.
+delivery_compatibility="$({
+  set -a
+  # shellcheck disable=SC1090
+  . "$environment_file"
+  set +a
+  cd "$target"
+  "$target/.venv/bin/python" - <<'PY'
+import asyncio
+import os
+
+from sqlalchemy import text
+
+from agent_core.adapters.persistence.database import create_engine
+from agent_core.domain import mcp
+
+
+async def main() -> None:
+    access = getattr(mcp, "MCPServerAccess", None)
+    if hasattr(access, "DIRECT_MESSAGES") or "owner_managed" not in mcp.MCPServerConfig.model_fields:
+        print("compatible")
+        return
+    engine = create_engine(os.environ["DATABASE_URL"])
+    try:
+        async with asyncio.timeout(15), engine.connect() as connection:
+            active = await connection.scalar(text(
+                "SELECT EXISTS (SELECT 1 FROM mcp_servers "
+                "WHERE enabled AND owner_managed AND side_effect = 'external_message')"
+            ))
+        print("incompatible" if active else "compatible")
+    finally:
+        await engine.dispose()
+
+
+asyncio.run(main())
+PY
+})"
+case "$delivery_compatibility" in
+  compatible) ;;
+  incompatible)
+    echo "Refusing this target while Direct messages connections are enabled." >&2
+    exit 1
+    ;;
+  *)
+    echo "Could not verify Direct messages compatibility." >&2
+    exit 1
+    ;;
+esac
 unreadable_schedule_revision=""
 if test "$target_calendar_compatibility" = incompatible; then
   unreadable_schedule_revision="definition #>> '{cadence,kind}' IN ('MONTHLY','YEARLY')"
@@ -1799,6 +1847,20 @@ its sign-in go through the API's or worker's own audited `mcp_https` proxy
 chats offer a ready server's tools as deferred index entries reached with
 `tool.call`; chats already open keep their tools. The owner's principal needs
 `settings.read` and `settings.write`, which Model settings already require.
+
+For a release that introduces Direct messages, wait for the application
+deployment to verify the API and every worker on the new revision before
+selecting the setting. The production cutover stops both run workers before
+switching releases. A deployment with additional dispatchers must drain
+those processes as well before enabling private delivery.
+
+Before a rollback to a release that predates Direct messages, remove any
+delivery connection whose sends must stop. For a connection the owner still
+wants to use with individual approvals, select **Asks before each call**.
+Older releases classify every method on a Read-only server as a read,
+including delivery methods. Keep delivery connections off that setting on
+the older release. The manual rollback checks for active Direct messages
+connections after stopping the writers and refuses an incompatible target.
 
 ## Optional Bland calling services
 

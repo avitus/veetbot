@@ -15,6 +15,7 @@ from pydantic import WithJsonSchema
 from final_cut.plan import Change, Handle, Shot
 from final_cut.protocol import (
     Cut,
+    Evidence,
     Excerpt,
     Handoff,
     Inventory,
@@ -128,7 +129,7 @@ def create_server(endpoint: Path) -> MCPServer:
 
     @server.tool()
     def recommend(
-        grant: Handle, evidence: list[Handle], seconds: int, brief: str = ""
+        grant: Handle, evidence: Evidence, seconds: int, brief: str = ""
     ) -> CallToolResult:
         """Rank analyzed excerpts on the Mac. Explain the returned reasons for each chosen range.
         Pass the owner's editorial brief. If more frames are needed, analyze additional ranges.

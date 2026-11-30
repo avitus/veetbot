@@ -37,7 +37,9 @@ Mac. Restarting the editing worker or changing folder permission invalidates
 those links. Ask for coverage again to get a fresh link.
 After the stills, the Mac divides every source into adjacent ranges of up to
 eight seconds. It samples motion at 12 frames per second and measures sound
-throughout each range. Chat reports analyzed clips and ranges, retry attempts,
+throughout each range. When an aligned audio track ends early, the Mac measures
+the rest of the video interval as silence. A failed or incomplete decode within
+the declared audio interval remains a gap. Chat reports analyzed clips and ranges, retry attempts,
 unresolved gaps and clips without audio. Its local motion and audio report
 includes exact source frame intervals. The Mac retries failed intervals twice
 and preserves successful results. After correcting a persistent failure, ask
@@ -55,7 +57,9 @@ delivery and repeated takes. It rates each as strong, usable or a shot to skip.
 It orders strong shots first and breaks ties using the whole-folder scores.
 If the target length would leave a final shot shorter than one second, it shares
 time between the final two shots when their reviewed ranges allow it.
-When the reviewed material falls short, it returns more ranges for inspection. For each proposed shot, chat can give its source
+When the reviewed material falls short, it returns more ranges for inspection.
+A recommendation accepts up to 64 evidence IDs, including the initial nominees
+and any additional reviewed ranges. For each proposed shot, chat can give its source
 interval, the editorial reason and a supporting measurement. Private descriptions
 and transcripts stay on the Mac with local-only analysis selected. The worker
 requires complete coverage before recommending highlights or creating a rough cut. Revisions

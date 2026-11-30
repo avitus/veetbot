@@ -1608,6 +1608,7 @@ An open chat loses the connection after a withdrawal. A chat pinned under
 `changes` can still use an approved method after a switch to `read_only`
 when the method qualifies for the new setting. Refusing a delivery method in
 that chat leaves other methods available. Calls already in flight finish.
+Credential recovery checks the current settings again before retrying a call.
 
 Secrets are AES-GCM sealed with `MCP_AUTHORIZATION_KEY`, with the tenant,
 server and field as additional data, so a sealed value opens only in its own

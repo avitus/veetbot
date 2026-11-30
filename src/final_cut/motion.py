@@ -138,8 +138,40 @@ def measure(fd: int, clip: Clip, shot: Shot, check: Callable[[], None]) -> Measu
         )
         samples = np.frombuffer(pcm, dtype="<i2").reshape(-1, 2).astype(np.float32) / 32768
         # AAC priming, encoder padding and the editing grid can differ by a packet.
-        if len(samples) < max(1, round(duration * rate) - 1024):
-            raise ValueError("Incomplete audio decode.")
+        expected = max(1, round(duration * rate))
+        if len(samples) < max(1, expected - 1024):
+            # Pad only a verified track ending. A short decode inside the
+            # declared audio interval remains a gap, even on a clean exit.
+            os.lseek(fd, 0, os.SEEK_SET)
+            audio_end = Fraction(
+                _decode(
+                    [
+                        "ffprobe",
+                        "-v",
+                        "error",
+                        "-select_streams",
+                        "a:0",
+                        "-show_entries",
+                        "stream=duration",
+                        "-of",
+                        "default=nw=1:nk=1",
+                        *media.source_args(fd),
+                    ],
+                    fd,
+                    180,
+                    check,
+                    max_bytes=128,
+                )
+                .decode()
+                .strip()
+            )
+            if audio_end <= 0:
+                raise ValueError("Invalid audio track duration.")
+            available = max(Fraction(0), min(end, audio_end) - first)
+            if len(samples) < max(int(available > 0), round(available * rate) - 1024):
+                raise ValueError("Incomplete audio decode.")
+        if len(samples) < expected:
+            samples = np.pad(samples, ((0, expected - len(samples)), (0, 0)))
         powers = np.square(samples).mean(axis=1)
         starts = np.arange(0, len(samples), rate // 10)
         rms = np.sqrt(np.add.reduceat(powers, starts) / np.diff(np.append(starts, len(samples))))

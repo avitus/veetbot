@@ -35,6 +35,7 @@ from agent_core.domain.mcp import (
     MCPServerConfig,
     MCPToolCatalogRecord,
     MCPTransport,
+    is_email_server_id,
     server_access,
 )
 from agent_core.domain.messages import TextPart
@@ -1059,20 +1060,28 @@ class MCPRuntime:
                 return self._unavailable("tool.server_unreachable")
             if connection.unavailable_reason is not None:
                 return self._unavailable(connection.unavailable_reason)
-            try:
+
+            async def check_access() -> None:
                 if connection.config.owner_managed:
-                    # Settings changes reach live sessions before their next call.
                     access, connection.unavailable_reason = await self._owner_access(
                         connection.config
                     )
                     if connection.unavailable_reason is not None:
-                        return self._unavailable(connection.unavailable_reason)
+                        raise MCPUnavailableError(connection.unavailable_reason)
                     if (
                         access is MCPServerAccess.READ_ONLY
                         and remote_name in DIRECT_MESSAGE_METHODS
                     ):
-                        return self._unavailable("tool.withdrawn")
+                        raise MCPUnavailableError("tool.withdrawn")
+
+            async def dispatch() -> MCPCallResult:
+                # Reauthentication and lazy discovery can outlive a Settings change.
+                await check_access()
+                return await operation()
+
+            try:
                 if connection.client is None:
+                    await check_access()
                     await self._reconnect(connection)
                 if connection.unavailable_reason is not None:
                     return self._unavailable(connection.unavailable_reason)
@@ -1082,7 +1091,9 @@ class MCPRuntime:
                     and resource_uri not in connection.available_resources
                 ):
                     return self._unavailable("tool.withdrawn")
-                return await self._invoke_connected(connection, spec, operation)
+                return await self._invoke_connected(connection, spec, dispatch)
+            except MCPUnavailableError as exc:
+                return self._unavailable(exc.reason_code)
             finally:
                 connection.last_used_at = self._clock.now()
                 if connection.unavailable_reason is not None:
@@ -1122,7 +1133,12 @@ class MCPRuntime:
                 connection,
                 spec,
                 operation,
-                safe_to_retry=effect_status == "not_applied",
+                safe_to_retry=(
+                    effect_status == "not_applied"
+                    and connection.config.operator_configured
+                    and connection.config.transport is MCPTransport.STDIO
+                    and is_email_server_id(connection.config.server_id)
+                ),
             )
         return self._result(result, spec)
 
