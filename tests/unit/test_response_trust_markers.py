@@ -299,8 +299,11 @@ async def test_echoed_trust_markers_never_reach_live_or_saved_replies(
     )
 
 
+@pytest.mark.parametrize("command", ["/skill create demo\n", "/skill update demo 2\n"])
 @pytest.mark.parametrize("fence", ["````", "~~~", ""])
-async def test_only_validated_drafts_reach_chat_across_stream_splits(fence: str) -> None:
+async def test_only_validated_drafts_reach_chat_across_stream_splits(
+    fence: str, command: str
+) -> None:
     from agent_core.domain.errors import SkillValidationError
 
     def prepare(name: str, markdown: str) -> str:
@@ -312,7 +315,6 @@ async def test_only_validated_drafts_reach_chat_across_stream_splits(fence: str)
 
     opening = f"{fence}text\n" if fence else ""
     closing = fence + "\n" if fence else ""
-    command = "/skill create demo\n"
     prefix = "An example mentions /skill create demo.\n```text``` labels a block.\n" + opening
     for markdown in ["draft\n", "broken\n"]:
         raw = prefix + command + markdown + closing

@@ -17,6 +17,7 @@ from agent_core.domain.skills import (
 )
 from agent_core.domain.tools import ToolOutcome
 from agent_core.runtime.loop import RunContext, checkpoint
+from agent_core.runtime.skill_draft_text import draft_header
 
 type ValidateSkillPackage = Callable[[SkillPackage], ValidatedSkillPackage]
 
@@ -30,8 +31,10 @@ def submitted_draft(payload: Mapping[str, object]) -> str | None:
         part = content[0]
         if isinstance(part, dict) and part.get("kind") == "text":
             content = part.get("text")
-    if isinstance(content, str) and content.split(maxsplit=2)[:2] == ["/skill", "create"]:
-        return content
+    if isinstance(content, str):
+        words = content.split(maxsplit=2)
+        if len(words) >= 2 and words[0] == "/skill" and words[1] in {"create", "update"}:
+            return content
     return None
 
 
@@ -41,7 +44,7 @@ async def submit_skill_draft(
     validate: ValidateSkillPackage,
     resume: Callable[[RunContext], Awaitable[RunOutcome | None]],
 ) -> RunOutcome:
-    """Queue one owner-supplied creation. Replay uses the same call, step and bytes."""
+    """Queue one owner-supplied draft. Replay uses the same call, step and bytes."""
     state = context.checkpoint
 
     async def reply(message: str) -> RunOutcome:
@@ -62,10 +65,13 @@ async def submit_skill_draft(
         return RunOutcome(kind=OutcomeKind.COMPLETED, final_message=final)
 
     header, newline, markdown = text.partition("\n")
-    words = header.split()
-    if len(words) != 3 or words[:2] != ["/skill", "create"] or not newline:
-        return await reply("Send /skill create NAME on its own line followed by the full SKILL.md.")
-    name = words[2]
+    parsed = draft_header(header)
+    if parsed is None or not newline:
+        return await reply(
+            "Use /skill create NAME or /skill update NAME REVISION on the first line, "
+            "followed by the complete SKILL.md. Use the current revision number for an update."
+        )
+    name, revision = parsed
     call_id = skill_draft_call_id(context.run.id)
     if not any(
         isinstance(item, ToolCallItem) and item.call_id == call_id for item in state.conversation
@@ -75,7 +81,7 @@ async def submit_skill_draft(
             or "skill.write" not in context.principal.scopes
         ):
             return await reply(
-                "Skill creation is unavailable in this chat. It requires skill.write "
+                "Skill authoring is unavailable in this chat. It requires skill.write "
                 "and the skill.manage tool."
             )
         if canonical_value(markdown) != markdown:
@@ -94,7 +100,11 @@ async def submit_skill_draft(
             context.run.updated_at = context.clock.now()
             async with context.uow_factory() as uow:
                 await uow.runs.update_counters(context.run, lease=context.lease)
-        arguments = {"operation": "create", "name": name, "skill_markdown": markdown}
+        arguments: dict[str, object] = {"name": name, "skill_markdown": markdown}
+        if revision is None:
+            arguments["operation"] = "create"
+        else:
+            arguments.update(operation="patch", expected_revision=revision)
         call = ToolCallItem(
             call_id=call_id,
             item_index=0,
