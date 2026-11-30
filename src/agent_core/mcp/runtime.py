@@ -38,7 +38,11 @@ from agent_core.domain.mcp import (
     server_access,
 )
 from agent_core.domain.messages import TextPart
-from agent_core.domain.ordinary_message import DirectMessage, direct_message_fields
+from agent_core.domain.ordinary_message import (
+    DIRECT_MESSAGE_METHODS,
+    DirectMessage,
+    direct_message_fields,
+)
 from agent_core.domain.policies import IdempotencyClass, SideEffectClass, TrustLevel
 from agent_core.domain.sessions import SessionStatus
 from agent_core.domain.skills import CatalogEntry, SkillManifest, SkillSource
@@ -330,7 +334,9 @@ class MCPRuntime:
             and (config.owner_managed or config.server_id != "final_cut" or self._final_cut_socket)
         ]
 
-    async def _owner_withdrawal(self, pinned: MCPServerConfig) -> str | None:
+    async def _owner_withdrawal(
+        self, pinned: MCPServerConfig, remote_name: str | None
+    ) -> str | None:
         """Why the owner's current Settings refuse a call the session pinned, if they do.
 
         Read before every call, in whichever process runs it (ADR-0255): a removed
@@ -354,10 +360,14 @@ class MCPRuntime:
             or current.auth_scheme is not pinned.auth_scheme
         ):
             return "tool.withdrawn"
-        if (
-            server_access(pinned) is not server_access(current)
-            and server_access(pinned) is not MCPServerAccess.CHANGES
-            and server_access(current) is not MCPServerAccess.READ_ONLY
+        pinned_access = server_access(pinned)
+        current_access = server_access(current)
+        if pinned_access is not current_access and (
+            pinned_access is not MCPServerAccess.CHANGES
+            or (
+                current_access is MCPServerAccess.READ_ONLY
+                and remote_name in DIRECT_MESSAGE_METHODS
+            )
         ):
             return "tool.withdrawn"
         if current.auth_scheme is MCPAuthScheme.OAUTH2_AUTHORIZATION and (
@@ -1058,7 +1068,14 @@ class MCPRuntime:
             try:
                 if connection.config.owner_managed:
                     # Settings changes reach live sessions before their next call.
-                    connection.unavailable_reason = await self._owner_withdrawal(connection.config)
+                    if (
+                        server_access(connection.config) is MCPServerAccess.READ_ONLY
+                        and remote_name in DIRECT_MESSAGE_METHODS
+                    ):
+                        return self._unavailable("tool.withdrawn")
+                    connection.unavailable_reason = await self._owner_withdrawal(
+                        connection.config, remote_name
+                    )
                     if connection.unavailable_reason is not None:
                         return self._unavailable(connection.unavailable_reason)
                 if connection.client is None:

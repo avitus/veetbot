@@ -15,8 +15,9 @@ from agent_core.domain.mcp import (
     MCPRemoteTool,
     MCPServerAccess,
     MCPServerConfig,
+    server_access,
 )
-from agent_core.domain.ordinary_message import direct_message_fields
+from agent_core.domain.ordinary_message import DIRECT_MESSAGE_METHODS, direct_message_fields
 from agent_core.domain.policies import SideEffectClass, TrustLevel
 from agent_core.domain.tools import ToolSource, ToolSpec
 from agent_core.mcp.configuration import final_cut_config
@@ -118,6 +119,13 @@ def map_discovered_tools(
     rejected: list[str] = []
     for index, remote in sorted(indexed_tools, key=lambda item: item[1].name):
         if remote.name in colliding_names:
+            continue
+        if (
+            config.owner_managed
+            and server_access(config) is MCPServerAccess.READ_ONLY
+            and remote.name in DIRECT_MESSAGE_METHODS
+        ):
+            rejected.append(remote.name)
             continue
         try:
             depth, contains_ref = schema_inspections[index]

@@ -146,6 +146,36 @@ async def test_private_draft_stays_in_the_mailbox_it_read(
     )
 
 
+async def test_one_owner_instruction_can_create_at_most_25_private_drafts(tmp_path: Path) -> None:
+    name = "mcp.gmail_write.create_draft"
+    calls = [_tool_call(name, {**SEND, "subject": f"Note {i}"}) for i in range(26)]
+    turns = [
+        ScriptedTurn(tool_calls=calls[start : start + 5], stop_reason=StopReason.TOOL_USE)
+        for start in range(0, len(calls), 5)
+    ]
+    factory, context = await _production(
+        tmp_path,
+        turns,
+        extra_scripts={
+            "gmail_write": ScriptedMCPServer(
+                name="gmail_write",
+                discovery=await _generated_gmail_discovery("write"),
+                responses=(ScriptedMCPResponse(name="create_draft"),) * 26,
+            )
+        },
+    )
+    async with context as app:
+        session = await app.sessions.create()
+        run = await app.runs.submit("Prepare my private drafts.", session)
+        cards = await app.approvals.list_pending(run_id=run)
+        events = await _session_events(app, session)
+    assert sum(created.call_count for created in factory.created) == 25
+    assert [card.arguments["subject"] for card in cards] == ["Note 25"]
+    assert [
+        e.payload["total"] for e in events if e.event_type == "owner.request.draft.consumed"
+    ] == list(range(1, 26))
+
+
 async def test_a_mailbox_read_cannot_supply_a_label_change(tmp_path: Path) -> None:
     name = "mcp.gmail_write.modify_labels"
     calls = [_tool_call("mcp.gmail_read.list_labels", {}), _tool_call(name, LABELS)]

@@ -13,6 +13,7 @@ from agent_core.domain.hazards import contains_injection_pattern
 from agent_core.domain.security import contains_credential
 
 EMAIL_ADDRESS = r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,63}"
+DIRECT_MESSAGE_METHODS = frozenset({"send_message", "send_direct_message", "share_link"})
 PHONE = r"\+[1-9][0-9]{6,14}"
 _HANDLE = r"@[A-Za-z0-9_][A-Za-z0-9_.-]{0,63}"
 _BROADCAST = {"@all", "@channel", "@everyone", "@here", "@team", "@group"}
@@ -189,7 +190,7 @@ class DirectMessage:
 
 def direct_message_fields(method: str, schema: dict[str, Any]) -> tuple[str, str] | None:
     """Recognize a complete two-field private delivery contract at discovery time."""
-    if method not in {"send_message", "send_direct_message", "share_link"}:
+    if method not in DIRECT_MESSAGE_METHODS:
         return None
     fields = schema.get("properties")
     if (

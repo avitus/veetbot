@@ -1567,7 +1567,8 @@ four things the owner, not the operator, now decides.
   service can use `direct_messages`. Its exact `send_message`, `send_direct_message`
   or `share_link` method must require a single recipient (`to` or `recipient`)
   and one text field (`text`, `body`, `message`, or `url` for a link), with no
-  additional properties. Other methods inherit `changes`. Owner-added tools
+  additional properties. Read-only connections exclude those three delivery methods.
+  Other methods on a Direct messages connection inherit `changes`. Owner-added tools
   require no separate scope. [ADR-0363](../adr/0363-owner-approval-boundaries.md)
   describes the matching owner instruction.
 - **Egress.** Adding the server is the owner's egress decision. Its traffic,
@@ -1598,13 +1599,14 @@ four things the owner, not the operator, now decides.
   is not signed in disconnects with `tool.auth_failed`, and the rest load.
 
 Settings changes reach chats already open. Before every call to an
-owner-added server, in whichever process runs it, the runtime reads the
-server's current row: a removed server, the feature switched off, or an
-stricter access setting (including withdrawal of direct-message authority) refuse the call with
-`tool.withdrawn`, and a sign-out refuses it with `tool.server_unauthorized`.
-The refusal is terminal for the session's connection, which closes; a level
-loosened to `read_only` keeps working, and a call already dispatched
-finishes.
+owner-added server, in whichever process runs it, the runtime checks the
+server's current settings. Removing the server, switching off the feature,
+or switching away from Direct messages withdraws the pinned connection.
+Changing a Read-only connection to another access level also withdraws it.
+These calls return `tool.withdrawn`. Signing out returns `tool.server_unauthorized`.
+An open chat loses the connection after a withdrawal. A chat pinned under
+`changes` can still use an approved method after a switch to `read_only`
+when the method qualifies for the new setting. Calls already in flight finish.
 
 Secrets are AES-GCM sealed with `MCP_AUTHORIZATION_KEY`, with the tenant,
 server and field as additional data, so a sealed value opens only in its own

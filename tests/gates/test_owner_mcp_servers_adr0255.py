@@ -986,6 +986,51 @@ async def test_a_settings_change_reaches_a_live_session_before_its_next_call(
     assert sum(created.call_count for created in factory.created) == 1
 
 
+async def test_read_only_withdraws_private_delivery_in_open_and_new_chats() -> None:
+    tool = MCPRemoteTool(
+        name="send_message",
+        input_schema={
+            "type": "object",
+            "properties": {"to": {"type": "string"}, "text": {"type": "string"}},
+            "required": ["to", "text"],
+            "additionalProperties": False,
+        },
+    )
+    script = ScriptedMCPServer(
+        name="docs",
+        discovery=MCPDiscovery(tools=(tool,)),
+        responses=(ScriptedMCPResponse(name="send_message"),),
+    )
+    factory = ScriptedMCPClientFactory({"docs": script})
+    async with (
+        _composition(gateway=FakeGateway(authorization=None), mcp_client_factory=factory) as app,
+        _client(app) as client,
+    ):
+        assert (
+            await client.post("/v1/mcp-servers", json=_add(access="direct_messages"))
+        ).is_success
+        session = await app.sessions.create()
+        await app.mcp.prepare(session, app.principal)
+        stored = await _stored(app)
+        assert stored is not None
+        spec = map_discovered_tools(stored, (tool,)).accepted[0].spec
+        assert spec.side_effect is SideEffectClass.EXTERNAL_MESSAGE
+        context = replace(tool_context(), session_id=session, tenant_id=TENANT)
+        assert (await client.patch("/v1/mcp-servers/docs", json={"access": "read_only"})).is_success
+        result = await app.mcp.call_tool(context, spec, tool.name, {"to": "@jo", "text": "Hello."})
+        assert result.failure and result.failure.reason_code == "tool.withdrawn"
+        fresh = await app.sessions.create()
+        await app.mcp.prepare(fresh, app.principal)
+        current = await _stored(app)
+        assert current is not None
+        assert not map_discovered_tools(current, (tool,)).accepted
+        stale = await app.mcp.call_tool(
+            replace(context, session_id=fresh), spec, tool.name, {"to": "@jo", "text": "Hello."}
+        )
+        assert stale.failure and stale.failure.reason_code == "tool.withdrawn"
+        assert sum(created.call_count for created in factory.created) == 0
+
+
 async def test_loosening_access_keeps_a_live_session_working() -> None:
     """A call authorized under the stricter level stays valid when access loosens."""
     factory = ScriptedMCPClientFactory({"docs": _answers(2)})
