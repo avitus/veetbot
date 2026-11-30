@@ -211,13 +211,21 @@ def conversation_items(event: EventEnvelope) -> list[ConversationItem]:
             "browser_recovery": {"browser.observe", "conversation.ask_user"},
             "browser_workflow": {"browser.navigate", "browser.observe", "browser.act"},
         }[str(payload.get("trigger"))]
-        if payload["trigger"] == "skill_draft" and (
-            event.run_id is None
-            or call.call_id != skill_draft_call_id(event.run_id)
-            or call.arguments.get("operation") != "create"
-            or set(call.arguments) != {"operation", "name", "skill_markdown"}
-        ):
-            raise ValueError("skill draft checkpoint must queue its own single-file creation")
+        if payload["trigger"] == "skill_draft":
+            fields = {"operation", "name", "skill_markdown"}
+            operation = call.arguments.get("operation")
+            if operation == "patch":
+                fields.add("expected_revision")
+                revision = call.arguments.get("expected_revision")
+                if type(revision) is not int or revision < 1:
+                    raise ValueError("skill update checkpoint requires its base revision")
+            if (
+                event.run_id is None
+                or call.call_id != skill_draft_call_id(event.run_id)
+                or operation not in ("create", "patch")
+                or set(call.arguments) != fields
+            ):
+                raise ValueError("skill draft checkpoint must queue its own single-file change")
         if call.name not in permitted:
             raise ValueError("runtime checkpoint cannot queue this tool")
         return [call.model_copy(update={"source_event_sequence": event.sequence})]

@@ -64,3 +64,20 @@ measurements. Local editorial ranking returns the chosen source bounds, a
 reason from a closed vocabulary, and quantitative evidence for each shot.
 These fields let the owner audit the cut without sharing descriptions or
 transcripts with the chat model.
+
+## Background excerpt review and preview rendering
+
+The owner requested that expensive edits release the interactive worker.
+The same approved MCP calls now enqueue a grant-bound job on the Mac.
+A batch review and job status are inspections on the exact paired adapter.
+A render or revision retains its existing write approval. The socket service
+owns a single queue consumer. SQLite stores requests and per-range checkpoints
+under the private editor directory. Interrupted renders re-enter the same
+versioned renderer and its media verification. The selected-folder grant is
+checked on submission, execution and result retrieval.
+
+Mac chat reads a small loopback progress receipt while the message is visible.
+Only counts, stage, and a verified preview version are needed for that view.
+The configured model can retrieve normal editing results through the socket.
+Source media, review notes under local-only consent, and preview bytes stay on
+the Mac. Queue polling consumes no interactive runs or model tokens.

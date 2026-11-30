@@ -8,7 +8,22 @@ from collections.abc import Callable
 from agent_core.domain.errors import SkillValidationError
 
 _FENCE = re.compile(r" {0,3}(`{3,}|~{3,})([^\r\n]*)\r?\n?")
-_COMMAND = re.compile(r"[ \t]*/skill[ \t]+create[ \t]+(\S+)[ \t]*\r?\n?")
+_COMMAND = re.compile(
+    r"[ \t]*/skill[ \t]+(create|update)[ \t]+(\S+)(?:[ \t]+([1-9][0-9]{0,9}))?[ \t]*"
+)
+
+
+def draft_header(line: str) -> tuple[str, int | None] | None:
+    match = _COMMAND.fullmatch(line.rstrip("\r\n"))
+    if not match:
+        return None
+    operation, name, digits = match.groups()
+    if (operation == "update") != (digits is not None):
+        return None
+    revision = int(digits) if digits else None
+    if revision is not None and revision > 2**31 - 1:
+        return None
+    return name, revision
 
 
 class SkillDraftText:
@@ -46,10 +61,10 @@ class SkillDraftText:
             valid_opener = fence.startswith("~") or "`" not in info
             if not self.fence and not self.header and valid_opener:
                 self.fence = fence
-        command = _COMMAND.fullmatch(line)
+        command = draft_header(line)
         if command and not self.header:
             self.header = line
-            self.name = command[1]
+            self.name = command[0]
             return ""
         return self._emit(line)
 

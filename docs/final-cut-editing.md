@@ -97,6 +97,36 @@ footage. A batch allowing its first clip the maximum probe and decode time
 ends within 48 hours plus one minute. The next inventory resumes unfinished
 work. Unsupported files require a change to the folder or selection.
 
+### Review and render in the background
+
+On the updated Mac app, ask “Review these excerpt ranges in the background
+and show progress here.” Chat queues up to 128 ranges at once. Rough cuts
+and revisions use the same local queue after their usual approval. The Mac
+runs one queued job at a time. You can use another chat while it works.
+
+The assistant replies with a local progress link. In Mac chat the link displays
+the number of ranges processed, any gaps, or the render and verification
+stage. The completed render has a **Play verified preview** link. On returning
+to the conversation the card reads the current state again. To use the review
+results, say “Use the completed review to choose the shots.” Chat can retrieve
+the evidence IDs and exact failed intervals. The queue keeps the most recent
+256 completed job receipts. Saved media has its usual version lifetime.
+
+A worker restart resumes unfinished jobs from their last completed range.
+After three worker interruptions without a new checkpoint, the receipt reports
+failure. Check the Mac and resubmit the job. Once shutdown begins, new submissions
+receive a retry message. A graceful shutdown lets the active
+range or preview finish before releasing the worker socket. A folder change
+blocks publication for the old grant. An already running decoder can still
+occupy the editor until it finishes or reaches the preview time limit.
+If the folder grant changes, old receipts become inaccessible. If a job fails,
+check its status and the selected source before submitting it again. Up to
+16 jobs can wait or run at once, up to 2,048 ranges across full batches.
+Foreground media operations can report that the editor is busy. Status requests
+and new queue submissions remain available during an inventory scan.
+Inline progress uses the default local
+playback port 59381. With another port use the progress link or ask for status.
+
 Open the preview link in the Mac chat. Ask, “Hold the opening shot two
 seconds longer and cut the last interview answer.” Each revision returns
 a new preview. If a preview is damaged, ask to render the same edit again.
@@ -115,7 +145,12 @@ once. A playable movie can be delivered even if the import is unconfirmed.
 
 ## Connect the editing Mac
 
-Install this branch's Veetbot package on the API and interactive worker.
+Upgrade the editing Mac worker before enabling the matching tool server on
+the API and interactive worker. The earlier Mac worker cannot accept queued
+requests or read their receipts. For a rollback, stop submitting edits, let
+the queue finish, and collect any results you need before following the
+worker downgrade and grant-revocation steps below. Roll back the tool server
+with the Mac worker.
 On the Apple silicon editing Mac, install Final Cut Pro, FFmpeg with H.264
 and AAC encoders, and the locked project environment. Prepare the local
 speech and audiovisual models once, before opening personal footage.
@@ -185,8 +220,7 @@ the source dimensions and natural sound, and starts at zero. The preview and
 Final Cut both use it. Keep the working files and originals available for
 existing projects. A rescan retains earlier cut ranges while their originals
 are present and unchanged. If preparing several working files exceeds the
-preview time limit, retry the cut to reuse completed copies. Both excerpt and
-preview requests have a shared 270-second processing limit per call.
+preview time limit, retry the cut to reuse completed copies. Each excerpt has a 270-second processing budget. A queued preview has up to one hour.
 For a new rough cut, rechecking inventory, verifying coverage, and rendering
 all use that same deadline.
 

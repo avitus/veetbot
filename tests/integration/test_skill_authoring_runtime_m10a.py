@@ -132,8 +132,11 @@ async def test_postgres_authoring_approval_parks_resumes_and_records_provenance(
     assert revision.authoring_idempotency_key is not None
 
 
+@pytest.mark.parametrize("update", [False, True])
 @pytest.mark.parametrize("approve", [True, False])
-async def test_owner_submits_reviewed_draft_in_general_chat(tmp_path: Path, approve: bool) -> None:
+async def test_owner_submits_reviewed_draft_in_general_chat(
+    tmp_path: Path, approve: bool, update: bool
+) -> None:
     settings = replace(
         database_settings(),
         skill_authoring_enabled=True,
@@ -142,14 +145,27 @@ async def test_owner_submits_reviewed_draft_in_general_chat(tmp_path: Path, appr
         managed_skills_root=tmp_path / "skills",
     )
     name = "final-cut-highlight-reel"
-    markdown = _skill_markdown(name) + "\n\nKeep the original takes.\n"
-    submission = f"/skill create {name}\n{markdown}"
-    script = FakeModelScript(
-        turns=[
-            ScriptedTurn(text="Review this draft.\n\n" + submission),
-            ScriptedTurn(text="Awaiting submission."),
-        ]
-    )
+    original = _skill_markdown(name)
+    markdown = original + "\n\nKeep the original takes.\n"
+    skill_file = tmp_path / "skills" / name / "SKILL.md"
+    turns = []
+    if update:
+        skill_file.parent.mkdir(parents=True)
+        skill_file.write_text(original)
+        submission = f"/skill update {name} 1\n{markdown}"
+        turns.append(
+            ScriptedTurn(
+                tool_calls=[
+                    ScriptedToolCall(
+                        name="skill.load", arguments={"name": name, "path": "SKILL.md"}
+                    )
+                ]
+            )
+        )
+    else:
+        submission = f"/skill create {name}\n{markdown}"
+    turns.append(ScriptedTurn(text="Review this draft.\n\n" + submission))
+    script = FakeModelScript(turns=turns)
     async with build(settings=settings, storage="postgres", script=script) as composition:
         owner = composition.principal
         memory_source = await composition.services.sessions.create(owner, "general", {})
@@ -166,10 +182,17 @@ async def test_owner_submits_reviewed_draft_in_general_chat(tmp_path: Path, appr
             clock=composition.clock,
             worker_id="skill-draft-worker",
         )
-        draft = await composition.runs.submit("Draft a Final Cut highlight reel skill.", session.id)
+        request = "Update the highlight reel skill." if update else "Draft a highlight reel skill."
+        draft = await composition.runs.submit(request, session.id)
         assert await worker.run_once()
         assert submission in ((await composition.runs.get(draft)).final_message or "")
         assert not await composition.approvals.list_pending(run_id=draft)
+        if update:
+            assert any(
+                event.event_type == "tool.call.completed"
+                and event.payload.get("name") == "skill.load"
+                for event in await composition.runs.events(draft)
+            )
 
         async def submit() -> UUID:
             result = await composition.services.runs.submit(
@@ -186,8 +209,11 @@ async def test_owner_submits_reviewed_draft_in_general_chat(tmp_path: Path, appr
         (approval,) = await composition.approvals.list_pending(run_id=run)
         assert approval.action_kind is ActionKind.SKILL_AUTHORING
         assert "+Keep the original takes." in approval.arguments["canonical_diff"]
-        skill_file = tmp_path / "skills" / name / "SKILL.md"
-        assert not skill_file.exists()
+        assert approval.arguments["current_revision"] == (1 if update else 0)
+        if update:
+            assert skill_file.read_text() == original
+        else:
+            assert not skill_file.exists()
         await composition.approvals.resolve(
             approval.id,
             ApprovalResolutionType.APPROVE_ONCE if approve else ApprovalResolutionType.DENY,
@@ -204,7 +230,7 @@ async def test_owner_submits_reviewed_draft_in_general_chat(tmp_path: Path, appr
             )
             assert plan is not None and plan.payload["plan"]["memory_snapshot"]
         if approve:
-            assert f"{name}@1" in (finished.final_message or "")
+            assert f"{name}@{2 if update else 1}" in (finished.final_message or "")
             assert skill_file.read_bytes() == markdown.encode()
             fresh = await composition.services.sessions.create(owner, "general", {})
             loaded, _ = await composition.skill_catalogs.load(
@@ -213,4 +239,7 @@ async def test_owner_submits_reviewed_draft_in_general_chat(tmp_path: Path, appr
             assert "Keep the original takes." in loaded.content
         else:
             assert "denied" in (finished.final_message or "").lower()
-            assert not skill_file.exists()
+            if update:
+                assert skill_file.read_text() == original
+            else:
+                assert not skill_file.exists()

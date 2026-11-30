@@ -161,8 +161,9 @@ TOOL_MESSAGES: dict[str, str] = {
     "policy.revalidation.escalated": "Not performed. Policy changed before execution.",
     "policy.skill.origin_untrusted": (
         "Skill authoring requires a user-trusted turn. For a new skill, show the owner "
-        "a copyable draft beginning with /skill create NAME, followed by the complete "
-        "SKILL.md. The owner can review and submit it in chat for approval."
+        "a copyable draft beginning with /skill create NAME. For an update, use "
+        "/skill update NAME REVISION with the loaded revision number. Follow the command "
+        "with the complete proposed SKILL.md for the owner to submit in chat for approval."
     ),
     "approval.denied": "Not performed. Approval was required and was denied.",
     "approval.expired": "Not performed. The approval expired.",

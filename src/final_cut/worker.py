@@ -10,10 +10,12 @@ import os
 import re
 import socket
 import socketserver
+import sqlite3
 import stat
 import subprocess
 import sys
 import threading
+from _thread import LockType
 from collections.abc import Iterator
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -22,27 +24,60 @@ from typing import Any
 from final_cut import media
 from final_cut.coverage import inventory_ids
 from final_cut.editor import MAX_FOLDER_CLIPS, Editor, FolderTooLargeError, InventoryTimeoutError
+from final_cut.jobs import EditJobs
 from final_cut.picker import FolderPicker
 from final_cut.plan import revised
 from final_cut.protocol import (
     REQUEST,
     Cut,
     Excerpt,
+    Handoff,
     Inventory,
+    JobStatus,
     Recommend,
     Request,
+    ReviewExcerpts,
     Revision,
     Select,
 )
 
 
-def dispatch(editor: Editor, request: Request, picker: FolderPicker) -> dict[str, Any]:
+def dispatch(
+    editor: Editor, request: Request, picker: FolderPicker, *, media_lock: LockType | None = None
+) -> dict[str, Any]:
     if isinstance(request, Select):
-        return picker.start()
+        with picker.lock:
+            return picker.start()
     if isinstance(request, Inventory):
-        selection = picker.result()
+        with picker.lock:
+            selection = picker.result()
         if selection and selection.get("status") == "awaiting_folder":
             return selection
+    if media_lock is None:
+        return _dispatch_media(editor, request)
+    if not media_lock.acquire(blocking=False):
+        return {
+            "status": "editor_busy",
+            "next_step": "Check the active progress link. Resume when it finishes.",
+        }
+    try:
+        return _dispatch_media(editor, request)
+    finally:
+        media_lock.release()
+
+
+def _dispatch_media(
+    editor: Editor,
+    request: Inventory
+    | Recommend
+    | Cut
+    | Revision
+    | Excerpt
+    | Handoff
+    | ReviewExcerpts
+    | JobStatus,
+) -> dict[str, Any]:
+    if isinstance(request, Inventory):
         try:
             inventory = editor.inventory()
         except InventoryTimeoutError as exc:
@@ -125,6 +160,8 @@ def dispatch(editor: Editor, request: Request, picker: FolderPicker) -> dict[str
                     }
                 return {**result, "attempts": attempt}
             raise AssertionError("Unreachable excerpt retry state.")
+    if isinstance(request, (ReviewExcerpts, JobStatus)):
+        raise ValueError("Use the editing queue for this operation.")
     if request.operation == "deliver":
         return editor.deliver(request.grant, request.version)
     return editor.reconcile(request.grant, request.version)
@@ -158,7 +195,7 @@ def worker_slot(endpoint: Path) -> Iterator[None]:
         yield
 
 
-def playback_handler(editor: Editor) -> type[BaseHTTPRequestHandler]:
+def playback_handler(editor: Editor, jobs: EditJobs | None = None) -> type[BaseHTTPRequestHandler]:
     class Playback(BaseHTTPRequestHandler):
         def log_message(self, *_args: object) -> None:
             pass
@@ -167,6 +204,26 @@ def playback_handler(editor: Editor) -> type[BaseHTTPRequestHandler]:
             self.do_GET()
 
         def do_GET(self) -> None:
+            progress = re.fullmatch(r"/([a-f0-9]{32})/([a-f0-9]{32})/progress\.json", self.path)
+            if progress and jobs and self.headers.get("Host") == f"127.0.0.1:{editor.port}":
+                grant, job = progress.groups()
+                try:
+                    data = json.dumps(jobs.status(grant, job, public=True)).encode()
+                    with editor.grant_lock(grant):
+                        self.connection.settimeout(2)
+                        self.send_response(200)
+                        self.send_header("Content-Type", "application/json")
+                        self.send_header("Cache-Control", "no-store")
+                        self.send_header("X-Content-Type-Options", "nosniff")
+                        self.send_header("Content-Length", str(len(data)))
+                        self.end_headers()
+                        if self.command != "HEAD":
+                            self.wfile.write(data)
+                except sqlite3.Error:
+                    self.send_error(503)
+                except (ValueError, OSError):
+                    self.send_error(404)
+                return
             match = re.fullmatch(
                 r"/(?:coverage/([a-f0-9]{10}\.[a-f0-9]{64})/)?([a-f0-9]{32})/([a-f0-9]{32})/"
                 r"(preview\.mp4|movie\.mp4|excerpt\.mp4|sheet\.jpg|coverage\.json|motion-audio\.json|[a-f0-9]{32}\.jpg|timeline\.fcpxml)",
@@ -246,6 +303,24 @@ def playback_handler(editor: Editor) -> type[BaseHTTPRequestHandler]:
 def serve(editor: Editor, endpoint: Path) -> None:
     picker = FolderPicker(editor)
 
+    media_lock = threading.Lock()
+
+    def execute(request: Excerpt | Cut | Revision) -> dict[str, Any]:
+        with media_lock:
+            return dispatch(editor, request, picker)
+
+    @contextlib.contextmanager
+    def handle_request(request: Request) -> Iterator[dict[str, Any]]:
+        if isinstance(request, JobStatus):
+            yield jobs.status(request.grant, request.job)
+        elif isinstance(request, ReviewExcerpts) or (
+            isinstance(request, (Excerpt, Cut, Revision)) and request.background
+        ):
+            with jobs.submission(request) as receipt:
+                yield receipt
+        else:
+            yield dispatch(editor, request, picker, media_lock=media_lock)
+
     class RPC(socketserver.StreamRequestHandler):
         def handle(self) -> None:
             self.connection.settimeout(300)
@@ -256,13 +331,15 @@ def serve(editor: Editor, endpoint: Path) -> None:
                 if len(line) > 65536:
                     raise ValueError("Request is too large.")
                 request = REQUEST.validate_json(line)
-                result = dispatch(editor, request, picker)
-                grant = getattr(request, "grant", None) or result.get("grant")
-                if grant:
-                    with editor.grant_lock(grant):
-                        self.connection.settimeout(2)
-                        self.wfile.write(json.dumps(result).encode() + b"\n")
-                    return
+                with handle_request(request) as result:
+                    grant = getattr(request, "grant", None) or result.get("grant")
+                    if grant:
+                        with editor.grant_lock(grant):
+                            self.connection.settimeout(2)
+                            self.wfile.write(json.dumps(result).encode() + b"\n")
+                        return
+            except sqlite3.Error:
+                result = {"error": "Editing queue storage is unavailable. Retry shortly."}
             except FileNotFoundError:
                 result = {"error": "Missing source or Mac tool. Restore it and inspect again."}
             except (ValueError, OSError, subprocess.SubprocessError) as exc:
@@ -277,14 +354,18 @@ def serve(editor: Editor, endpoint: Path) -> None:
 
     with (
         worker_slot(endpoint),
-        ThreadingHTTPServer(("127.0.0.1", editor.port), playback_handler(editor)) as http,
-        socketserver.UnixStreamServer(str(endpoint), RPC) as rpc,
+        contextlib.closing(EditJobs(editor, execute)) as jobs,
+        ThreadingHTTPServer(("127.0.0.1", editor.port), playback_handler(editor, jobs)) as http,
+        socketserver.ThreadingUnixStreamServer(str(endpoint), RPC) as rpc,
     ):
+        jobs.thread.start()
         os.chmod(endpoint, 0o600)
         threading.Thread(target=http.serve_forever, daemon=True).start()
         try:
             rpc.serve_forever()
         finally:
+            jobs.close()
+            rpc.server_close()
             editor.coverage.cancel.set()
             if editor.coverage.thread:
                 editor.coverage.thread.join()

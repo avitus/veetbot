@@ -27,3 +27,10 @@ recorded tool result with the saved revision or reason for refusal.
 
 The existing trust check continues to govern every model-generated write.
 The server library enables approved creations for new general chats.
+
+### Updating an existing skill
+
+The owner can submit `/skill update NAME REVISION` followed by the complete
+revised `SKILL.md`. The runtime queues a patch with that expected revision.
+The approval displays the diff, the package keeps its supporting files, and a
+concurrent change requires the owner to review a draft based on the newer revision.

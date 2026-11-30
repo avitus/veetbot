@@ -77,6 +77,9 @@ def test_only_exact_inspection_methods_on_the_paired_adapter_are_reads() -> None
     )
     for config, configured_socket, name, inspection in [
         (paired, socket, "excerpt", True),
+        (paired, socket, "review_excerpts", True),
+        (paired, socket, "job_status", True),
+        (other, socket, "review_excerpts", False),
         (paired, socket, "select_folder", False),
         (paired, socket, "reconcile", False),
         (paired, socket, "rough_cut", False),

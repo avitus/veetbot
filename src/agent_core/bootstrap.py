@@ -7693,8 +7693,12 @@ async def build(
             "single copyable code block with /skill create NAME on the first line, then the "
             "complete SKILL.md, including YAML front matter with name, version and description. "
             "Tell the owner to send the block contents as their next message to open the approval "
-            "card. The draft alone does not save anything. For a revision, use skill.manage with "
-            "the current revision number and preserve unrelated instructions and files."
+            "card. For an update, load SKILL.md with skill.load using path SKILL.md to read the "
+            "front matter and pinned revision. If a cached load lacks front matter, unload the "
+            "skill and reload that path. Present the requested changes and a copyable "
+            "block beginning with /skill update NAME REVISION followed by the complete revised "
+            "SKILL.md. Preserve unrelated content. Ask the owner to submit the block to review "
+            "the diff for approval. Repeating a natural-language instruction cannot submit it."
             if SkillManageTool.spec.name in agent_tools
             else ""
         ),

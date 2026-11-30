@@ -273,6 +273,8 @@ async def test_draft_rejected_before_requesting_approval(
 @pytest.mark.parametrize(
     "payload",
     [
+        {"content": "/skill update sample 2\nBody", "trust": "external_untrusted"},
+        {"content": "/skill update sample 2\nBody", "origin": {"kind": "telegram"}},
         {"content": "Here is a draft.\n/skill create sample\nBody"},
         {"content": "/skill create sample\nBody", "trust": "external_untrusted"},
         {"content": "/skill create sample\nBody", "origin": {"kind": "telegram"}},
@@ -283,6 +285,18 @@ def test_only_direct_owner_text_is_a_skill_submission(payload: dict[str, object]
     from agent_core.runtime.skill_drafts import submitted_draft
 
     assert submitted_draft(payload) is None
+
+
+@pytest.mark.parametrize(
+    "header", ["/skill update sample", "/skill update sample 0", "/skill update sample latest"]
+)
+async def test_update_requires_explicit_base_revision(header: str) -> None:
+    async with build(settings=memory_settings(), storage="memory") as app:
+        run_id = await app.runs.submit(header + "\nA draft.")
+        finished = await app.runs.wait_terminal(run_id)
+        assert "current revision number" in (finished.final_message or "")
+        assert finished.model_call_count == 0
+        assert not await app.approvals.list_pending(run_id=run_id)
 
 
 async def test_submission_waits_for_owner_even_with_permissive_write_policy(tmp_path: Path) -> None:
@@ -355,3 +369,51 @@ async def test_generated_draft_fits_before_live_review_and_exact_submission(
         assert (tmp_path / name / "SKILL.md").read_bytes() == submission.removeprefix(
             command
         ).encode()
+
+
+@pytest.mark.parametrize("outcome", ["approved", "stale"])
+async def test_reviewed_update_requests_exact_diff_and_preserves_package(
+    tmp_path: Path, outcome: str
+) -> None:
+    name = "final-cut-highlight-reel"
+    folder = tmp_path / name
+    folder.mkdir()
+    original = (
+        f"---\nname: {name}\nversion: 1.0.0\ndescription: Edit a reel.\n---\n"
+        "Keep the natural sound.\n"
+    )
+    (folder / "SKILL.md").write_text(original)
+    reference = folder / "references" / "editing.md"
+    reference.parent.mkdir()
+    reference.write_text("Use the original takes.")
+    revised = original + "Reject unstable footage before ranking shots.\n"
+    command = f"/skill update {name} 1\n{revised}"
+    settings = replace(
+        memory_settings(), skill_authoring_enabled=True, managed_skills_root=tmp_path
+    )
+    async with build(settings=settings, storage="memory") as app:
+        session = await app.services.sessions.create(app.principal, "general", {})
+        run_id = await app.runs.submit(command, session.id)
+        approvals = await app.approvals.list_pending(run_id=run_id)
+        assert len(approvals) == 1
+        approval = approvals[0]
+        assert approval.arguments["current_revision"] == 1
+        assert approval.arguments["proposed_revision"] == 2
+        assert approval.arguments["file_changes"] == ["SKILL.md"]
+        assert (
+            "+Reject unstable footage before ranking shots." in approval.arguments["canonical_diff"]
+        )
+        assert (folder / "SKILL.md").read_text() == original
+        concurrent = original + "Someone else edited this skill.\n"
+        if outcome == "stale":
+            (folder / "SKILL.md").write_text(concurrent)
+        await app.approvals.resolve(approval.id, ApprovalResolutionType.APPROVE_ONCE)
+        finished = await app.runs.wait_terminal(run_id)
+        assert finished.model_call_count == 0
+        if outcome == "stale":
+            assert "skill_revision_conflict" in (finished.final_message or "")
+            assert (folder / "SKILL.md").read_text() == concurrent
+        else:
+            assert f"{name}@2" in (finished.final_message or "")
+            assert (folder / "SKILL.md").read_text() == revised
+        assert reference.read_text() == "Use the original takes."

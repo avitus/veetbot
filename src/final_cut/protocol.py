@@ -22,6 +22,7 @@ class Excerpt(Strict):
     grant: Handle
     shot: Shot
     analyze: bool = True
+    background: bool = False
 
 
 Evidence = Annotated[list[Handle], Field(min_length=1, max_length=64)]
@@ -35,14 +36,28 @@ class Recommend(Strict):
     brief: Annotated[str, Field(max_length=1200)] = ""
 
 
+class ReviewExcerpts(Strict):
+    operation: Literal["review_excerpts"]
+    grant: Handle
+    shots: Annotated[list[Shot], Field(min_length=1, max_length=128)]
+
+
+class JobStatus(Strict):
+    operation: Literal["job_status"]
+    grant: Handle
+    job: Handle
+
+
 class Cut(Strict):
     operation: Literal["cut"]
+    background: bool = False
     grant: Handle
     shots: Annotated[list[Shot], Field(min_length=1, max_length=64)]
 
 
 class Revision(Strict):
     operation: Literal["revise"]
+    background: bool = False
     grant: Handle
     version: Handle
     changes: Annotated[list[Change], Field(min_length=1, max_length=64)]
@@ -55,7 +70,15 @@ class Handoff(Strict):
 
 
 Request = Annotated[
-    Select | Inventory | Excerpt | Recommend | Cut | Revision | Handoff,
+    Select
+    | Inventory
+    | Excerpt
+    | Recommend
+    | Cut
+    | Revision
+    | Handoff
+    | ReviewExcerpts
+    | JobStatus,
     Field(discriminator="operation"),
 ]
 REQUEST = TypeAdapter[Request](Request)

@@ -1639,8 +1639,11 @@ message directly, so the draft may be researched in a chat with memory or
 external sources. See [ADR-0362](../adr/0362-submit-reviewed-skill-drafts.md).
 
 With foreground skill authoring enabled, tell Veetbot, for example, “Update
-weekly-review so decisions appear first.” The owner reviews the change in
-chat. A patch preserves the package's references and templates. A newly
+weekly-review so decisions appear first.” Chat loads the pinned file and offers
+the complete revised `SKILL.md` in a block beginning with `/skill update NAME REVISION`.
+Submit the block to see the diff and approve the patch. If the revision has
+changed, open a new chat to draft against the latest revision. A patch preserves
+the package's references and templates. A newly
 authored skill is enabled automatically. An archive removes the folder and
 its selection. New chats pin the updated version and existing chats keep
 their recorded package bytes. All clients of one deployment share the
