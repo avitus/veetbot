@@ -1033,7 +1033,10 @@ async def test_read_only_withdraws_private_delivery_in_open_and_new_chats() -> N
 
 async def test_loosening_access_keeps_a_live_session_working() -> None:
     """A call authorized under the stricter level stays valid when access loosens."""
-    factory = ScriptedMCPClientFactory({"docs": _answers(2)})
+    script = _answers(2)
+    delivery = _remote("send_message")
+    discovery = MCPDiscovery(tools=(*script.discovery.tools, delivery))
+    factory = ScriptedMCPClientFactory({"docs": script.model_copy(update={"discovery": discovery})})
     async with (
         _composition(gateway=FakeGateway(authorization=None), mcp_client_factory=factory) as (
             composition
@@ -1041,9 +1044,19 @@ async def test_loosening_access_keeps_a_live_session_working() -> None:
         _client(composition) as client,
     ):
         spec, context = await _live_session(composition, client, access="changes", sign_in=False)
+        stored = await _stored(composition)
+        assert stored is not None
+        delivery_spec = map_discovered_tools(stored, discovery.tools).accepted[1].spec
+        assert delivery_spec.name.endswith(".send_message")
         await client.patch("/v1/mcp-servers/docs", json={"access": "read_only"})
-        result = await composition.mcp.call_tool(context, spec, "get_design", {"id": "a"})
-    assert result.ok
+        refused = await composition.mcp.call_tool(
+            context, delivery_spec, delivery.name, {"id": "x"}
+        )
+        assert refused.failure and refused.failure.reason_code == "tool.withdrawn"
+        assert (await composition.mcp.call_tool(context, spec, "get_design", {"id": "a"})).ok
+        await client.patch("/v1/mcp-servers/docs", json={"access": "changes"})
+        assert (await composition.mcp.call_tool(context, spec, "get_design", {"id": "b"})).ok
+    assert sum(created.call_count for created in factory.created) == 2
 
 
 class _HeldExchange(FakeGateway):

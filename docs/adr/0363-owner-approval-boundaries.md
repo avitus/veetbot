@@ -59,7 +59,9 @@ conversation gives ordinary words a private meaning, the model can flag
 `review` on its tool call. This withholds automatic grants for that effect
 class through the current owner turn, including retries through another tool. Each instruction is valid for 30 minutes. A durable receipt binds it to
 one invocation across transports before dispatch. A later owner message
-supersedes it. An uncertain send never refunds the receipt.
+supersedes it. The same invocation can recover its receipt after an interruption
+when its durable row matches the tool and arguments and has no dispatch marker
+or outcome. An uncertain send never refunds the receipt.
 
 A trusted owner chat can create an empty private record series named by the
 owner using default settings. Specifying its sensitivity or cadence opens a

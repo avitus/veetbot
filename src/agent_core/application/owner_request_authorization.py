@@ -9,7 +9,7 @@ from uuid import UUID
 from agent_core.application.job_request_grants import run_allows_job_request_grant
 from agent_core.application.magicpath_request_grants import magicpath_login, magicpath_read
 from agent_core.domain.agents import Principal, owned_by
-from agent_core.domain.events import NewEvent
+from agent_core.domain.events import EventEnvelope, NewEvent
 from agent_core.domain.ordinary_email import PLAIN_EMAIL_FIELDS, email_message
 from agent_core.domain.ordinary_message import DirectMessage
 from agent_core.domain.policies import (
@@ -24,7 +24,8 @@ from agent_core.domain.policies import (
     TrustLevel,
 )
 from agent_core.domain.runs import Run
-from agent_core.ports.persistence import UnitOfWorkFactory
+from agent_core.domain.tools import ToolInvocationStatus
+from agent_core.ports.persistence import RepositoryUnitOfWork, UnitOfWorkFactory
 
 _ROUTINE_LABELS = frozenset({"INBOX", "UNREAD", "STARRED", "IMPORTANT"})
 
@@ -62,6 +63,71 @@ def _instruction(content: object) -> str:
         ):
             return str(part["text"])
     return ""
+
+
+async def _reserve_receipt(
+    uow: RepositoryUnitOfWork,
+    principal: Principal,
+    action: ProposedAction,
+    operation: str,
+    source_sequence: int,
+) -> EventEnvelope | None:
+    """Charge once under session admission, or recover the same undispatched invocation."""
+    key = f"owner.request:{action.run_id}:{source_sequence}:{operation}"
+    if operation != "send":
+        key += f":{action.target.server_id}:{action.normalized_arguments_hash}"
+    existing = await uow.events.get_by_derivation(key, principal)
+    if existing is not None:
+        if (
+            existing.payload.get("invocation_id") != str(action.action_id)
+            or existing.payload.get("arguments_hash") != action.normalized_arguments_hash
+        ):
+            return None
+        for invocation in await uow.invocations.list_for_run(action.run_id, principal):
+            if (
+                invocation.id == action.action_id
+                and invocation.tool_name == action.name
+                and invocation.tool_version == action.version
+                and invocation.server_id == action.target.server_id
+                and invocation.normalized_arguments_hash == action.normalized_arguments_hash
+                and invocation.status
+                in {
+                    ToolInvocationStatus.PROPOSED,
+                    ToolInvocationStatus.AUTHORIZED,
+                    ToolInvocationStatus.RUNNING,
+                }
+                and invocation.effect_sent_at is None
+                and invocation.outcome is None
+            ):
+                return existing
+        return None
+
+    event_type = f"owner.request.{operation}.consumed"
+    total = len(action.arguments["thread_ids"]) if operation == "organize" else 1
+    if operation != "send":
+        previous = await uow.events.latest_before(
+            action.session_id, (1 << 63) - 1, event_type, principal, run_id=action.run_id
+        )
+        if previous and previous.sequence > source_sequence:
+            total += int(previous.payload["total"])
+        if total > 25:
+            return None
+    receipt = await uow.events.append(
+        NewEvent(
+            session_id=action.session_id,
+            run_id=action.run_id,
+            actor_type="application",
+            event_type=event_type,
+            derivation_key=key,
+            payload={
+                "invocation_id": str(action.action_id),
+                "source_sequence": source_sequence,
+                "total": total,
+                "arguments_hash": action.normalized_arguments_hash,
+            },
+        )
+    )
+    return receipt if receipt.payload.get("invocation_id") == str(action.action_id) else None
 
 
 class OwnerRequestAuthorizer:
@@ -287,44 +353,8 @@ class OwnerRequestAuthorizer:
                         return refused
             reference = str(newest.id)
             if operation in {"organize", "draft", "send"}:
-                # Charge before dispatch under the session lock. Recovery never
-                # refunds an uncertain effect or spends a send instruction twice.
-                key = f"owner.request:{run.id}:{newest.sequence}:{operation}"
-                event_type = f"owner.request.{operation}.consumed"
-                total = 1
-                if operation != "send":
-                    key += f":{server}:{action.normalized_arguments_hash}"
-                    if operation == "organize":
-                        total = len(action.arguments["thread_ids"])
-                    previous = await uow.events.latest_before(
-                        session.id,
-                        (1 << 63) - 1,
-                        event_type,
-                        principal,
-                        run_id=run.id,
-                    )
-                    if previous and previous.sequence > newest.sequence:
-                        total += int(previous.payload["total"])
-                    if total > 25:
-                        return refused
-                if await uow.events.get_by_derivation(key, principal) is not None:
-                    return refused
-                receipt = await uow.events.append(
-                    NewEvent(
-                        session_id=session.id,
-                        run_id=run.id,
-                        actor_type="application",
-                        event_type=event_type,
-                        derivation_key=key,
-                        payload={
-                            "invocation_id": str(action.action_id),
-                            "source_sequence": newest.sequence,
-                            "total": total,
-                            "arguments_hash": action.normalized_arguments_hash,
-                        },
-                    )
-                )
-                if receipt.payload.get("invocation_id") != str(action.action_id):
+                receipt = await _reserve_receipt(uow, principal, action, operation, newest.sequence)
+                if receipt is None:
                     return refused
                 reference = str(receipt.id)
         return StandingAuthorization(

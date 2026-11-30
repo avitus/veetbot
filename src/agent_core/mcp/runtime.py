@@ -334,10 +334,10 @@ class MCPRuntime:
             and (config.owner_managed or config.server_id != "final_cut" or self._final_cut_socket)
         ]
 
-    async def _owner_withdrawal(
-        self, pinned: MCPServerConfig, remote_name: str | None
-    ) -> str | None:
-        """Why the owner's current Settings refuse a call the session pinned, if they do.
+    async def _owner_access(
+        self, pinned: MCPServerConfig
+    ) -> tuple[MCPServerAccess | None, str | None]:
+        """Return current access or the reason Settings withdrew the whole connection.
 
         Read before every call, in whichever process runs it (ADR-0255): a removed
         server, the feature switched off, or a stricter access level withdraw the
@@ -345,7 +345,7 @@ class MCPRuntime:
         keeps them, since each call was authorized under the stricter one.
         """
         if not self._owner_servers_enabled:
-            return "tool.withdrawn"
+            return None, "tool.withdrawn"
         async with self._uow_factory() as uow:
             current = await uow.mcp_servers.get(pinned.tenant_id, pinned.server_id)
             authorization = (
@@ -359,22 +359,16 @@ class MCPRuntime:
             or current.endpoint != pinned.endpoint
             or current.auth_scheme is not pinned.auth_scheme
         ):
-            return "tool.withdrawn"
+            return None, "tool.withdrawn"
         pinned_access = server_access(pinned)
         current_access = server_access(current)
-        if pinned_access is not current_access and (
-            pinned_access is not MCPServerAccess.CHANGES
-            or (
-                current_access is MCPServerAccess.READ_ONLY
-                and remote_name in DIRECT_MESSAGE_METHODS
-            )
-        ):
-            return "tool.withdrawn"
+        if pinned_access is not current_access and pinned_access is not MCPServerAccess.CHANGES:
+            return None, "tool.withdrawn"
         if current.auth_scheme is MCPAuthScheme.OAUTH2_AUTHORIZATION and (
             authorization is None or not authorization.signed_in
         ):
-            return "tool.server_unauthorized"
-        return None
+            return None, "tool.server_unauthorized"
+        return current_access, None
 
     def direct_message(
         self,
@@ -1068,16 +1062,16 @@ class MCPRuntime:
             try:
                 if connection.config.owner_managed:
                     # Settings changes reach live sessions before their next call.
-                    if (
-                        server_access(connection.config) is MCPServerAccess.READ_ONLY
-                        and remote_name in DIRECT_MESSAGE_METHODS
-                    ):
-                        return self._unavailable("tool.withdrawn")
-                    connection.unavailable_reason = await self._owner_withdrawal(
-                        connection.config, remote_name
+                    access, connection.unavailable_reason = await self._owner_access(
+                        connection.config
                     )
                     if connection.unavailable_reason is not None:
                         return self._unavailable(connection.unavailable_reason)
+                    if (
+                        access is MCPServerAccess.READ_ONLY
+                        and remote_name in DIRECT_MESSAGE_METHODS
+                    ):
+                        return self._unavailable("tool.withdrawn")
                 if connection.client is None:
                     await self._reconnect(connection)
                 if connection.unavailable_reason is not None:

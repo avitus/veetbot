@@ -95,6 +95,50 @@ async def test_owner_chat_approval_boundary(
     )
 
 
+async def test_only_the_same_undispatched_invocation_can_recover_a_send_receipt(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from agent_core.application.owner_request_authorization import OwnerRequestAuthorizer
+    from agent_core.domain.policies import StandingAuthorization
+
+    name = "mcp.gmail_send.send_message"
+    authorize = OwnerRequestAuthorizer.authorize
+    attempts: list[tuple[OwnerRequestAuthorizer, dict[str, Any]]] = []
+
+    async def interrupted(self: OwnerRequestAuthorizer, **kwargs: Any) -> StandingAuthorization:
+        first = await authorize(self, **kwargs)
+        assert first.allowed
+        attempts.append((self, kwargs))
+        # The receipt committed. The pipeline has yet to record authorization.
+        recovered = await authorize(self, **kwargs)
+        assert recovered == first
+        return recovered
+
+    monkeypatch.setattr(OwnerRequestAuthorizer, "authorize", interrupted)
+    factory, context = await _production(
+        tmp_path,
+        [
+            ScriptedTurn(tool_calls=[_tool_call(name, SEND)], stop_reason=StopReason.TOOL_USE),
+            ScriptedTurn(text="Done."),
+        ],
+        extra_scripts={
+            "gmail_send": ScriptedMCPServer(
+                name="gmail_send",
+                discovery=await _generated_gmail_discovery("send"),
+                responses=(ScriptedMCPResponse(name="send_message"),),
+            )
+        },
+    )
+    async with context as app:
+        session = await app.sessions.create()
+        await app.runs.submit(REQUEST, session)
+        assert sum(created.call_count for created in factory.created) == 1
+        [(authorizer, proposal)] = attempts
+        assert not (await authorize(authorizer, **proposal)).allowed
+        events = await _session_events(app, session)
+        assert sum(e.event_type == "owner.request.send.consumed" for e in events) == 1
+
+
 async def test_owner_working_file_uses_no_card(tmp_path: Path) -> None:
     call = _tool_call("workspace.write_text", {"path": "notes.txt", "content": "A working note."})
     _, context = await _production(
