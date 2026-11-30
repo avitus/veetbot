@@ -1904,6 +1904,23 @@ runbook tests the target's mapper and checks stored access across all tenants
 after stopping the writers. It refuses an incompatible target while either
 access level is enabled.
 
+For a compatibility preflight while production is serving traffic, use a
+dedicated shell. Run the manual rollback block only up to the line immediately
+before `rollback_pending=1` and inspect `$delivery_compatibility`. If it is
+`incompatible`, run just the `unsafe_connections="$(rollback_query ...)"`
+assignment from the block and inspect `$unsafe_connections`. The query uses
+the deployment database role with `row_security=off`. Exit the shell to release
+the deployment lock. A nonzero count gives the operator time to arrange a
+roll-forward or contact affected owners. A zero count is preliminary because
+an owner can still change Settings. Run the complete block for the actual
+rollback so the database check repeats after writers stop.
+
+Only an affected owner can authorize changing their connection. Record the
+original access level in the incident record before an approved change. If
+an owner is unavailable, keep the current release running and roll forward.
+After the API and workers verify a compatible release, each owner can restore
+their recorded access in Settings or reconnect a removed server and sign in.
+
 ## Optional Bland calling services
 
 [Bland setup](bland-setup.md) defines the private configuration, distinct database
