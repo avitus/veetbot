@@ -32,6 +32,7 @@ class EditJobs:
         self.path: Path = editor.state / "jobs.sqlite3"
         self.wake = threading.Event()
         self.stopping = threading.Event()
+        self._admission = threading.Lock()
         with self.db() as db:
             db.execute("""CREATE TABLE IF NOT EXISTS jobs (
                 job TEXT UNIQUE NOT NULL, grant_id TEXT NOT NULL, request TEXT NOT NULL,
@@ -61,6 +62,18 @@ class EditJobs:
             yield db
 
     def submit(self, request: Work) -> Result:
+        with self.submission(request) as receipt:
+            return receipt
+
+    @contextlib.contextmanager
+    def submission(self, request: Work) -> Iterator[Result]:
+        """Keep shutdown behind an admitted submission until its receipt is sent."""
+        with self._admission:
+            if self.stopping.is_set():
+                raise ValueError("The editing worker is stopping. Retry after it restarts.")
+            yield self._enqueue(request)
+
+    def _enqueue(self, request: Work) -> Result:
         raw = request.model_dump_json()
         with self.editor.grant_lock(request.grant), self.db() as db:
             db.execute("BEGIN IMMEDIATE")
@@ -225,7 +238,8 @@ class EditJobs:
             media.JOB_STAGE.reset(token)
 
     def close(self) -> None:
-        self.stopping.set()
-        self.wake.set()
+        with self._admission:
+            self.stopping.set()
+            self.wake.set()
         if self.thread.ident is not None:
             self.thread.join()

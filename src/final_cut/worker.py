@@ -309,14 +309,17 @@ def serve(editor: Editor, endpoint: Path) -> None:
         with media_lock:
             return dispatch(editor, request, picker)
 
-    def handle_request(request: Request) -> dict[str, Any]:
+    @contextlib.contextmanager
+    def handle_request(request: Request) -> Iterator[dict[str, Any]]:
         if isinstance(request, JobStatus):
-            return jobs.status(request.grant, request.job)
-        if isinstance(request, ReviewExcerpts) or (
+            yield jobs.status(request.grant, request.job)
+        elif isinstance(request, ReviewExcerpts) or (
             isinstance(request, (Excerpt, Cut, Revision)) and request.background
         ):
-            return jobs.submit(request)
-        return dispatch(editor, request, picker, media_lock=media_lock)
+            with jobs.submission(request) as receipt:
+                yield receipt
+        else:
+            yield dispatch(editor, request, picker, media_lock=media_lock)
 
     class RPC(socketserver.StreamRequestHandler):
         def handle(self) -> None:
@@ -328,13 +331,13 @@ def serve(editor: Editor, endpoint: Path) -> None:
                 if len(line) > 65536:
                     raise ValueError("Request is too large.")
                 request = REQUEST.validate_json(line)
-                result = handle_request(request)
-                grant = getattr(request, "grant", None) or result.get("grant")
-                if grant:
-                    with editor.grant_lock(grant):
-                        self.connection.settimeout(2)
-                        self.wfile.write(json.dumps(result).encode() + b"\n")
-                    return
+                with handle_request(request) as result:
+                    grant = getattr(request, "grant", None) or result.get("grant")
+                    if grant:
+                        with editor.grant_lock(grant):
+                            self.connection.settimeout(2)
+                            self.wfile.write(json.dumps(result).encode() + b"\n")
+                        return
             except sqlite3.Error:
                 result = {"error": "Editing queue storage is unavailable. Retry shortly."}
             except FileNotFoundError:

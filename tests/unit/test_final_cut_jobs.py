@@ -412,22 +412,50 @@ def test_shutdown_stops_queue_before_draining_rpc(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     editor = Editor(tmp_path / "state", 0)
+    folder = tmp_path / "source"
+    folder.mkdir()
+    grant = editor.select(folder)["grant"]
     queues: list[EditJobs] = []
+    late = socket.socket(socket.AF_UNIX)
+    late.settimeout(3)
+    replies: list[dict[str, Any]] = []
 
     def capture(editor: Editor, jobs: EditJobs) -> type[Any]:
         queues.append(jobs)
         return playback_handler(editor, jobs)
 
     monkeypatch.setattr("final_cut.worker.playback_handler", capture)
-    monkeypatch.setattr(socketserver.ThreadingUnixStreamServer, "serve_forever", lambda _: None)
+
+    def admit_connection(server: socketserver.ThreadingUnixStreamServer) -> None:
+        late.connect(server.server_address)
+        connection, address = server.get_request()
+        server.process_request(connection, address)
+
+    monkeypatch.setattr(socketserver.ThreadingUnixStreamServer, "serve_forever", admit_connection)
     stopping_at_drain: list[bool] = []
     close = socketserver.ThreadingUnixStreamServer.server_close
 
     def drain(server: socketserver.ThreadingUnixStreamServer) -> None:
         stopping_at_drain.append(queues[0].stopping.is_set())
+        if not replies:
+            late.sendall(
+                json.dumps(
+                    {
+                        "operation": "review_excerpts",
+                        "grant": grant,
+                        "shots": [{"clip": "a" * 32, "first": 0, "end": 1}],
+                    }
+                ).encode()
+                + b"\n"
+            )
+            with late.makefile("rb") as response:
+                replies.append(json.load(response))
         close(server)
 
     monkeypatch.setattr(socketserver.ThreadingUnixStreamServer, "server_close", drain)
-    with tempfile.TemporaryDirectory(dir="/tmp") as directory:
+    with late, tempfile.TemporaryDirectory(dir="/tmp") as directory:
         serve(editor, Path(directory) / "edit.sock")
     assert stopping_at_drain and all(stopping_at_drain)
+    assert "retry" in replies[0].get("error", "").lower()
+    with queues[0].db() as db:
+        assert db.execute("SELECT count(*) FROM jobs").fetchone()[0] == 0

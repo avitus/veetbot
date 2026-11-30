@@ -114,7 +114,8 @@ the evidence IDs and exact failed intervals. The queue keeps the most recent
 
 A worker restart resumes unfinished jobs from their last completed range.
 After three worker interruptions without a new checkpoint, the receipt reports
-failure. Check the Mac and resubmit the job. A graceful shutdown lets the active
+failure. Check the Mac and resubmit the job. Once shutdown begins, new submissions
+receive a retry message. A graceful shutdown lets the active
 range or preview finish before releasing the worker socket. A folder change
 blocks publication for the old grant. An already running decoder can still
 occupy the editor until it finishes or reaches the preview time limit.
