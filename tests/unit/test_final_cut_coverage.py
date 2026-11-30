@@ -171,7 +171,7 @@ def test_failed_row_retries_after_backoff_and_preserves_completed_sheet(
         raise ValueError("Decode failed")
 
     monkeypatch.setattr(scanner, "sample", fail)
-    first = editor.coverage.inspect(inv)
+    first = editor.coverage.still_coverage(inv)
     assert editor.coverage.thread
     editor.coverage.thread.join(5)
     directory = editor.state / grant / first["report"].split("/")[-2]
@@ -193,16 +193,16 @@ def test_failed_row_retries_after_backoff_and_preserves_completed_sheet(
         return completed
 
     monkeypatch.setattr(scanner, "sample", success)
-    editor.coverage.inspect(inv)
+    editor.coverage.still_coverage(inv)
     editor.coverage.thread.join(5)
-    assert editor.coverage.inspect(inv)["sampled_clips"] == 1
+    assert editor.coverage.still_coverage(inv)["sampled_clips"] == 1
     monkeypatch.setattr(scanner, "sample", fail)
     editor.coverage._scan(
         grant, directory, [clip], threading.Event(), {cid: source.stat().st_ctime_ns}, 0
     )
     assert json.loads(path.read_bytes())["clips"][cid] == completed
     old = directory
-    editor.coverage.inspect({**inv, "clips": []})
+    editor.coverage.still_coverage({**inv, "clips": []})
     assert not old.exists()
 
 
@@ -326,13 +326,13 @@ def test_scan_time_budget_checkpoints_and_resumes_unfinished_clips(
         }
 
     monkeypatch.setattr(scanner, "sample", sample)
-    editor.coverage.inspect(inv)
+    editor.coverage.still_coverage(inv)
     assert editor.coverage.thread
     editor.coverage.thread.join(5)
-    status = editor.coverage.inspect(inv)
+    status = editor.coverage.still_coverage(inv)
     assert status["status"] == "resuming_after_budget" and status["sampled_clips"] == 1
     editor.coverage.thread.join(5)
-    assert editor.coverage.inspect(inv)["status"] == "complete"
+    assert editor.coverage.still_coverage(inv)["status"] == "complete"
     assert seen == list(clips)
 
 
@@ -643,6 +643,7 @@ def test_report_ticket_scopes_local_report_and_sheets_until_expiry(
     directory = editor.state / grant / snapshot
     directory.mkdir()
     (directory / "coverage.json").write_text("{}")
+    (directory / "motion-audio.json").write_text("{}")
     sheet = "c" * 32 + ".jpg"
     (directory / sheet).write_bytes(b"sheet")
     address = ("127.0.0.1", 59381)
@@ -669,6 +670,8 @@ def test_report_ticket_scopes_local_report_and_sheets_until_expiry(
 
         path = urlsplit(editor.coverage.report_url(grant, snapshot)).path
         assert status(path) == status(path.replace("coverage.json", sheet)) == 200
+        assert status(path.replace("coverage.json", "motion-audio.json")) == 200
+        assert status(f"/{grant}/{snapshot}/motion-audio.json") == 404
         assert status(f"/{grant}/{snapshot}/coverage.json") == 404
         assert status(f"/{grant}/{snapshot}/{sheet}") == 404
         (editor.state / grant / ("b" * 32)).mkdir()
@@ -680,3 +683,4 @@ def test_report_ticket_scopes_local_report_and_sheets_until_expiry(
         assert status(fresh) == 200
         editor.revoke()
         assert status(fresh) == 404
+        assert status(fresh.replace("coverage.json", "motion-audio.json")) == 404

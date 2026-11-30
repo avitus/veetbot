@@ -169,6 +169,41 @@ def compare_export(
         raise ValueError("Round trip changed the sequence duration.")
 
 
+def balance_ending(shots: list[Shot], reviewed: Shot, fps: Fraction) -> None:
+    """Keep the target length without spending a few spare frames on a new shot."""
+    if len(shots) < 2:
+        return
+    previous, last = shots[-2:]
+    prior_length = previous.end - previous.first
+    tail = last.end - last.first
+    available = reviewed.end - reviewed.first
+    minimum = round(fps)
+    if tail >= minimum or available < minimum:
+        return
+    # Share the final pair's duration in proportion to their reviewed lengths.
+    target = round(Fraction((prior_length + tail) * available, prior_length + available))
+    transfer = min(
+        max(minimum, target) - tail,
+        prior_length - max(minimum, previous.fade_in + previous.fade_out),
+        available - tail,
+    )
+    if tail + transfer < minimum:
+        return
+    end = last.end + transfer
+    if any(s.clip == last.clip and s.first < end and last.first < s.end for s in shots[:-1]):
+        return
+    shots[-2] = previous.model_copy(update={"end": previous.end - transfer})
+    length = end - last.first
+    fade_in = min(reviewed.fade_in, length)
+    shots[-1] = last.model_copy(
+        update={
+            "end": end,
+            "fade_in": fade_in,
+            "fade_out": min(reviewed.fade_out, length - fade_in),
+        }
+    )
+
+
 class Editor:
     def __init__(self, state: Path, port: int, model: Path | None = None) -> None:
         self.state = state
@@ -404,6 +439,29 @@ class Editor:
     def url(self, grant: str, artifact: Path) -> str:
         return f"http://127.0.0.1:{self.port}/{grant}/{artifact.parent.name}/{artifact.name}"
 
+    def excerpt_directory(self, grant: str, shot: Shot, analyze: bool) -> Path:
+        cache_key = json.dumps(
+            ["excerpt-1", shot.model_dump(), analyze, str(self.model)], sort_keys=True
+        )
+        return self.state / grant / hashlib.sha256(cache_key.encode()).hexdigest()[:32]
+
+    def reviewed_clip_count(self, grant: str, current_ids: set[str]) -> int:
+        reviewed = set()
+        for path in (self.state / grant).glob("*/range.json"):
+            try:
+                with path.open("rb") as stream:
+                    shot = Shot.model_validate_json(stream.read(2049))
+            except (ValueError, FileNotFoundError):
+                continue
+            if (
+                shot.clip in current_ids
+                and path.parent == self.excerpt_directory(grant, shot, analyze=True)
+                and (path.parent / "notes.json").is_file()
+                and (path.parent / "excerpt.mp4").is_file()
+            ):
+                reviewed.add(shot.clip)
+        return len(reviewed)
+
     @media.reply_budget(media.EXCERPT_TIMEOUT)
     def excerpt(self, grant: str, shot: Shot, analyze: bool) -> dict[str, Any]:
         clips = self.clips(grant)
@@ -412,10 +470,7 @@ class Editor:
             raise ValueError("Select at most 15 seconds per excerpt.")
         c = clips[shot.clip]
         project = self.state / grant
-        cache_key = json.dumps(
-            ["excerpt-1", shot.model_dump(), analyze, str(self.model)], sort_keys=True
-        )
-        dest = project / hashlib.sha256(cache_key.encode()).hexdigest()[:32]
+        dest = self.excerpt_directory(grant, shot, analyze)
         with (
             self.directory(grant) as (fd, _),
             media.source(fd, c.name, c.fingerprint, c.source_ctime_ns),
@@ -490,14 +545,44 @@ class Editor:
             raise ValueError("Inspect excerpts from the current source clips before ranking.")
         fps = validate(ranges, clips)
         remaining = round(seconds * fps)
+        sweep = self.coverage.sweep
+        if sweep:
+            summary, pool, _ = sweep.snapshot()
+            if summary["analyzed_ranges"] != summary["total_ranges"]:
+                raise ValueError("Finish local motion and audio coverage before ranking.")
+            from final_cut.motion import shortlist
+
+            candidates = shortlist(pool)
+            missing = [
+                candidate
+                for candidate in candidates
+                if not any(
+                    r.clip == candidate["clip"]
+                    and r.first <= candidate["first"]
+                    and r.end >= candidate["end"]
+                    for r in ranges
+                )
+            ]
+            if missing:
+                return {
+                    "status": "candidate_review_required",
+                    "ranges": missing,
+                    "next_step": "Inspect these candidates with audio and analyze=true. "
+                    "Retry failed excerpts and report any remaining gaps before ranking.",
+                }
+            summary["reviewed_candidates"] = len(candidates)
+            summary["reviewed_excerpts"] = len(ranges)
+            for review, measurement in zip(reviews, sweep.reasons(ranges), strict=True):
+                review["motion_audio_measurement"] = measurement
         order = rank(self.model, reviews, ranges, remaining, brief)
-        selected: list[dict[str, Any]] = []
-        for index in order:
+        selected: list[Shot] = []
+        editorial_reasons = []
+        for index, editorial_reason in order:
             s = ranges[index]
             n = min(remaining, s.end - s.first)
             end = s.first + n
             if any(
-                prior["clip"] == s.clip and prior["first"] < end and s.first < prior["end"]
+                prior.clip == s.clip and prior.first < end and s.first < prior.end
                 for prior in selected
             ):
                 continue
@@ -510,12 +595,43 @@ class Editor:
                 fade_in=fade_in,
                 fade_out=min(s.fade_out, n - fade_in),
             )
-            selected.append(trimmed.model_dump())
+            selected.append(trimmed)
+            editorial_reasons.append(editorial_reason)
             remaining -= n
             if not remaining:
+                balance_ending(selected, s, fps)
                 break
+        reasons: list[dict[str, Any]] = [
+            {
+                "shot": i,
+                "clip": shot.clip,
+                "first": shot.first,
+                "end": shot.end,
+                "editorial_reason": reason,
+            }
+            for i, (shot, reason) in enumerate(zip(selected, editorial_reasons, strict=True), 1)
+        ]
         self.active(grant)
-        return {"shots": selected, "additional_frames_needed": remaining}
+        additional_candidates = []
+        if sweep:
+            if remaining:
+                additional_candidates = shortlist(pool, reviewed=tuple(ranges))
+            measurements = sweep.reasons(selected)
+            reasons = [
+                {**row, **measurement}
+                for row, measurement in zip(reasons, measurements, strict=True)
+            ]
+        with self.grant_lock(grant, exclusive=True):
+            write_json(self.state / grant / "last-recommendation.json", reasons)
+        return {
+            "shots": [shot.model_dump() for shot in selected],
+            "additional_frames_needed": remaining,
+            "additional_candidates": additional_candidates,
+            **({"motion_audio": summary} if sweep else {}),
+            "shot_reasons": reasons,
+            "next_step": "Explain each shot in timeline order, stating its local editorial reason "
+            "and supporting measurements. Keep private notes on the Mac.",
+        }
 
     @media.reply_budget(media.PREVIEW_TIMEOUT)
     def cut(self, grant: str, shots: list[Shot], parent: str | None = None) -> dict[str, Any]:
@@ -543,6 +659,31 @@ class Editor:
             if not dest.exists():
                 with tempfile.TemporaryDirectory(dir=project) as tmp:
                     work = Path(tmp)
+                    if (
+                        parent is None
+                        and self.coverage.sweep
+                        and self.coverage.sweep.directory.parent == project
+                    ):
+                        reasons = self.coverage.sweep.reasons(shots)
+                        saved = project / "last-recommendation.json"
+                        recommended = json.loads(saved.read_bytes()) if saved.is_file() else []
+                        for reason in reasons:
+                            matching = next(
+                                (
+                                    r
+                                    for r in recommended
+                                    if r["clip"] == reason["clip"]
+                                    and r["first"] <= reason["first"]
+                                    and r["end"] >= reason["end"]
+                                ),
+                                None,
+                            )
+                            reason["editorial_reason"] = (
+                                matching["editorial_reason"]
+                                if matching
+                                else "requested_timeline_range"
+                            )
+                        write_json(work / "shot-reasons.json", reasons)
                     write_json(work / "plan.json", plan)
                     (work / "timeline.fcpxml").write_bytes(
                         timeline(version, shots, clips, folder, dest / "Reel.fcpbundle")
@@ -576,6 +717,11 @@ class Editor:
             "frames": sum(s.end - s.first for s in shots),
             "shots": plan["shots"],
             "timeline_written": True,
+            **(
+                {"shot_reasons": json.loads((dest / "shot-reasons.json").read_bytes())}
+                if (dest / "shot-reasons.json").is_file()
+                else {}
+            ),
         }
 
     def plan(self, grant: str, version: Handle) -> list[Shot]:

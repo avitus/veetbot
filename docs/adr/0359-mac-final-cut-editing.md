@@ -56,3 +56,11 @@ methods on the configured editing adapter receive the read classification.
 The picker separately records permission to transfer notes for that folder.
 Choosing a folder, rendering versions, delivery and import reconciliation keep
 the server's external-write classification.
+
+The Mac measures motion and audio in contiguous intervals across the selected
+sources before it nominates playback candidates. The selection stays blocked
+while ranges are missing. Each source generation has its own resumable
+measurements. Local editorial ranking returns the chosen source bounds, a
+reason from a closed vocabulary, and quantitative evidence for each shot.
+These fields let the owner audit the cut without sharing descriptions or
+transcripts with the chat model.

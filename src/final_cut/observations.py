@@ -95,7 +95,7 @@ def offline_environment() -> dict[str, str]:
 
 def rank(
     model: Path, reviews: list[dict[str, Any]], ranges: list[Shot], target_frames: int, brief: str
-) -> list[int]:
+) -> list[tuple[int, str]]:
     cli = shutil.which("mlx_vlm.generate") or str(Path.home() / ".local/bin/mlx_vlm.generate")
     python = Path(cli).resolve().with_name("python")
     result = subprocess.run(
@@ -115,11 +115,32 @@ def rank(
         timeout=min(180, media_time_left() or 180),
         check=True,
     )
-    order = json.loads(result.stdout)
-    if (
-        not isinstance(order, list)
-        or not order
-        or any(type(i) is not int or not 0 <= i < len(reviews) for i in order)
-    ):
-        raise ValueError("Local editor returned invalid selections.")
-    return list(dict.fromkeys(order))
+    decisions = json.loads(result.stdout)
+    from final_cut.rank import REASONS
+
+    if not isinstance(decisions, dict) or set(decisions) != {str(i) for i in range(len(reviews))}:
+        raise ValueError("Local editor must assess every reviewed candidate.")
+    ranked = []
+    for i, review in enumerate(reviews):
+        row = decisions[str(i)]
+        if (
+            not isinstance(row, dict)
+            or row.get("quality") not in ("strong", "usable", "skip")
+            or row.get("reason") not in REASONS
+        ):
+            raise ValueError("Local editor returned an invalid assessment.")
+        if row["quality"] != "skip":
+            measurement = review.get("motion_audio_measurement", {})
+            metrics = measurement.get("measurements", {})
+            reason = row["reason"]
+            if (
+                (reason == "strong_delivery" and not review.get("transcript"))
+                or (reason == "natural_sound" and not metrics.get("active_audio_pct"))
+                or (reason == "clear_action" and metrics.get("local_motion") == 0)
+                or (reason == "steady_composition" and metrics.get("reversal_pct", 0) > 10)
+            ):
+                reason = "whole_folder_score"
+            ranked.append(
+                (row["quality"] != "strong", measurement.get("range_rank", i + 1), i, reason)
+            )
+    return [(i, reason) for _, _, i, reason in sorted(ranked)]

@@ -35,9 +35,30 @@ loopback report links frame numbers and timestamps to local JPEG contact sheets.
 Report and sheet links grant read access to that snapshot for one hour on the
 Mac. Restarting the editing worker or changing folder permission invalidates
 those links. Ask for coverage again to get a fresh link.
-The scan measures still-frame coverage. Playback-speed review, audio, camera
-shake and editorial ranking require a separate excerpt pass. The worker checks
-current coverage before recommending highlights or creating a rough cut. Revisions
+After the stills, the Mac divides every source into adjacent ranges of up to
+eight seconds. It samples motion at 12 frames per second and measures sound
+throughout each range. Chat reports analyzed clips and ranges, retry attempts,
+unresolved gaps and clips without audio. Its local motion and audio report
+includes exact source frame intervals. The Mac retries failed intervals twice
+and preserves successful results. After correcting a persistent failure, ask
+for inventory again after one minute. The limit is 65,536 ranges per snapshot.
+
+The shortlist starts with the highest-scoring range from each of up to twelve
+distinct clips. The score rewards picture change after compensating for camera
+translation and sound above −40 dBFS. It discounts abrupt reversals of camera
+direction and near-full-scale audio. A quiet reaction or movement between samples
+can score low. Ask for additional excerpts when the brief calls for them.
+Chat counts clips with a cached audiovisual excerpt separately and shows how
+many current nominees have already been reviewed. The local editor assesses
+every nominated excerpt with audio for action,
+delivery and repeated takes. It rates each as strong, usable or a shot to skip.
+It orders strong shots first and breaks ties using the whole-folder scores.
+If the target length would leave a final shot shorter than one second, it shares
+time between the final two shots when their reviewed ranges allow it.
+When the reviewed material falls short, it returns more ranges for inspection. For each proposed shot, chat can give its source
+interval, the editorial reason and a supporting measurement. Private descriptions
+and transcripts stay on the Mac with local-only analysis selected. The worker
+requires complete coverage before recommending highlights or creating a rough cut. Revisions
 that add a different source require coverage and current clip IDs for those
 additions. Trimming, removing and moving shots from the parent
 cut can proceed without another scan. Completed samples survive worker restarts.

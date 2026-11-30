@@ -100,7 +100,31 @@ def dispatch(editor: Editor, request: Request, picker: FolderPicker) -> dict[str
                 current_ids=current_ids,
             )
     if isinstance(request, Excerpt):
-        return editor.excerpt(request.grant, request.shot, request.analyze)
+        # The excerpt operation only writes a grant-scoped local cache. A transient
+        # render or analyzer failure can be retried within the same RPC deadline.
+        with media.reply_budget(media.EXCERPT_TIMEOUT):
+            for attempt in range(1, 4):
+                editor.active(request.grant)
+                try:
+                    result = editor.excerpt(request.grant, request.shot, request.analyze)
+                except (OSError, ValueError, subprocess.SubprocessError) as exc:
+                    editor.active(request.grant)
+                    retryable = isinstance(
+                        exc, (OSError, subprocess.SubprocessError)
+                    ) or isinstance(exc.__cause__, (OSError, subprocess.SubprocessError))
+                    if retryable and attempt < 3 and str(exc) != media.EXCERPT_TIMEOUT:
+                        continue
+                    return {
+                        "status": "excerpt_gap",
+                        "clip": request.shot.clip,
+                        "first": request.shot.first,
+                        "end": request.shot.end,
+                        "attempts": attempt,
+                        "next_step": "Report this unreviewed range. Check the source, local model "
+                        "and free disk space, then retry before ranking this candidate.",
+                    }
+                return {**result, "attempts": attempt}
+            raise AssertionError("Unreachable excerpt retry state.")
     if request.operation == "deliver":
         return editor.deliver(request.grant, request.version)
     return editor.reconcile(request.grant, request.version)
@@ -145,14 +169,16 @@ def playback_handler(editor: Editor) -> type[BaseHTTPRequestHandler]:
         def do_GET(self) -> None:
             match = re.fullmatch(
                 r"/(?:coverage/([a-f0-9]{10}\.[a-f0-9]{64})/)?([a-f0-9]{32})/([a-f0-9]{32})/"
-                r"(preview\.mp4|movie\.mp4|excerpt\.mp4|sheet\.jpg|coverage\.json|[a-f0-9]{32}\.jpg|timeline\.fcpxml)",
+                r"(preview\.mp4|movie\.mp4|excerpt\.mp4|sheet\.jpg|coverage\.json|motion-audio\.json|[a-f0-9]{32}\.jpg|timeline\.fcpxml)",
                 self.path,
             )
             if self.headers.get("Host") != f"127.0.0.1:{editor.port}" or not match:
                 self.send_error(404)
                 return
             ticket, grant, artifact, name = match.groups()
-            protected = name == "coverage.json" or bool(re.fullmatch(r"[a-f0-9]{32}\.jpg", name))
+            protected = name in {"coverage.json", "motion-audio.json"} or bool(
+                re.fullmatch(r"[a-f0-9]{32}\.jpg", name)
+            )
             if protected != bool(ticket) or (
                 ticket and not editor.coverage.valid_ticket(ticket, grant, artifact)
             ):

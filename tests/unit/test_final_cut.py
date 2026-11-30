@@ -234,25 +234,47 @@ def test_local_recommendations_return_only_reviewed_nonoverlapping_ranges(
         work.mkdir()
         write_json(work / "range.json", shot.model_dump())
         write_json(work / "notes.json", {"transcript": "Private speech"})
-    monkeypatch.setattr(observations, "rank", lambda *_args: [0, 1, 2])
+    monkeypatch.setattr(
+        observations,
+        "rank",
+        lambda *_args: [(0, "clear_action"), (1, "steady_composition"), (2, "natural_sound")],
+    )
     result = editor.recommend(grant, evidence, 4, "Open with the strongest action.")
     assert [(s["clip"], s["first"], s["end"]) for s in result["shots"]] == [
         (ids[0], 0, 50),
         (ids[1], 25, 75),
     ]
     assert result["additional_frames_needed"] == 0
-    assert set(result) == {"shots", "additional_frames_needed"}
+    assert [r["editorial_reason"] for r in result["shot_reasons"]] == [
+        "clear_action",
+        "natural_sound",
+    ]
+    assert "Private speech" not in str(result)
     shots = [
         Shot(clip=ids[0], first=30, end=55),
         Shot(clip=ids[0], first=0, end=50, fade_in=40, fade_out=10),
     ]
     for key, shot in zip(evidence[:2], shots, strict=True):
         write_json(editor.state / grant / key / "range.json", shot.model_dump())
-    monkeypatch.setattr(observations, "rank", lambda *_args: [0, 1])
+    monkeypatch.setattr(
+        observations, "rank", lambda *_args: [(0, "clear_action"), (1, "steady_composition")]
+    )
     prefix = editor.recommend(grant, evidence[:2], 2)
     checked = [Shot.model_validate(row) for row in prefix["shots"]]
     assert [(s.first, s.end) for s in checked] == [(30, 55), (0, 25)]
     assert prefix["additional_frames_needed"] == 0
+
+    # A short amount of remaining time must not force a flash at the end.
+    for key, shot in zip(
+        evidence[:2],
+        [Shot(clip=ids[0], first=0, end=46), Shot(clip=ids[1], first=0, end=50)],
+        strict=True,
+    ):
+        write_json(editor.state / grant / key / "range.json", shot.model_dump())
+    balanced = editor.recommend(grant, evidence[:2], 2)
+    lengths = [row["end"] - row["first"] for row in balanced["shots"]]
+    assert lengths == [25, 25]
+    assert [r["end"] for r in balanced["shot_reasons"]] == [25, 25]
 
 
 def test_inventory_skips_disappearing_clip_and_bounds_probing(
