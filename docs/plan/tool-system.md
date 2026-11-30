@@ -3029,7 +3029,7 @@ under a separate read grant on the selected Mac. The API and interactive
 worker compose the operator row when configured with its private socket.
 The Mac returns local playback links and stores versioned plans.
 For the exact operator-composed socket row, discovery classifies the original
-method names `inventory`, `excerpt` and `recommend` as low-risk reads of an
+method names `inventory`, `excerpt`, `review_excerpts`, `job_status` and `recommend` as low-risk reads of an
 approved MCP resource. The Mac enforces the selected folder and its separate
 notes-sharing choice. Other methods inherit the server's external-write class. Refer to
 [the decision](../adr/0359-mac-final-cut-editing.md) and

@@ -19,8 +19,10 @@ from final_cut.protocol import (
     Excerpt,
     Handoff,
     Inventory,
+    JobStatus,
     Recommend,
     Request,
+    ReviewExcerpts,
     Revision,
     Select,
 )
@@ -34,6 +36,10 @@ _change_schema["properties"]["shot"]["anyOf"][0] = _shot_schema
 Shots = Annotated[
     list[Shot],
     WithJsonSchema({"type": "array", "items": _shot_schema, "minItems": 1, "maxItems": 64}),
+]
+ReviewShots = Annotated[
+    list[Shot],
+    WithJsonSchema({"type": "array", "items": _shot_schema, "minItems": 1, "maxItems": 128}),
 ]
 Changes = Annotated[
     list[Change],
@@ -86,7 +92,9 @@ def create_server(endpoint: Path) -> MCPServer:
             "Inspect the current selection or ask the owner to choose one. Excerpt candidate "
             "ranges from the motion_audio candidates once every source range has been analyzed. "
             "Use analyze=true. Retry failed ranges; report remaining clip/frame gaps. "
-            "Call the inspection tools directly for each range. "
+            "Queue nominated ranges together using review_excerpts. For every queued job, "
+            "return its exact progress_url as a Markdown link in this chat and end the turn. "
+            "On the next request, read job_status for evidence IDs, gaps or the verified preview. "
             "Compare action, delivery, pauses and repeated speech. "
             "For local-only footage use recommend with the excerpt evidence IDs. Never "
             "claim to have inspected unseen media. Use source-relative integer frames and "
@@ -116,7 +124,7 @@ def create_server(endpoint: Path) -> MCPServer:
         grant: Handle, clip: Handle, first: int, end: int, analyze: bool = True
     ) -> CallToolResult:
         """Inspect up to 15 seconds from source-relative first through exclusive end frames.
-        Returns local range playback with sound, labeled contact sheet and approved local analysis.
+        Return the queued progress link now. Read the completed evidence using job_status.
         """
         return call(
             Excerpt(
@@ -124,8 +132,19 @@ def create_server(endpoint: Path) -> MCPServer:
                 grant=grant,
                 shot=Shot(clip=clip, first=first, end=end),
                 analyze=analyze,
+                background=True,
             )
         )
+
+    @server.tool()
+    def review_excerpts(grant: Handle, shots: ReviewShots) -> CallToolResult:
+        """Queue up to 128 ranges for local audiovisual review. Reply with the progress link."""
+        return call(ReviewExcerpts(operation="review_excerpts", grant=grant, shots=shots))
+
+    @server.tool()
+    def job_status(grant: Handle, job: Handle) -> CallToolResult:
+        """Read a local editing job's progress and completed results for this grant."""
+        return call(JobStatus(operation="job_status", grant=grant, job=job))
 
     @server.tool()
     def recommend(
@@ -142,13 +161,17 @@ def create_server(endpoint: Path) -> MCPServer:
 
     @server.tool()
     def rough_cut(grant: Handle, shots: Shots) -> CallToolResult:
-        """Render a playable preview and editable timeline from an ordered integer-frame plan."""
-        return call(Cut(operation="cut", grant=grant, shots=shots))
+        """Queue a preview and timeline. Return the progress link and end the turn."""
+        return call(Cut(operation="cut", grant=grant, shots=shots, background=True))
 
     @server.tool()
     def revise(grant: Handle, version: Handle, changes: Changes) -> CallToolResult:
-        """Revise only listed zero-based shots in order. Retain the named parent and other shots."""
-        return call(Revision(operation="revise", grant=grant, version=version, changes=changes))
+        """Queue the requested edits to the named parent. Return the progress link."""
+        return call(
+            Revision(
+                operation="revise", grant=grant, version=version, changes=changes, background=True
+            )
+        )
 
     @server.tool()
     def deliver(grant: Handle, version: Handle) -> CallToolResult:

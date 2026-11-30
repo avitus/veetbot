@@ -14,7 +14,7 @@ import stat
 import subprocess
 import tempfile
 import time
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextvars import ContextVar
 from fractions import Fraction
 from pathlib import Path
@@ -44,17 +44,18 @@ def inventory_time_left(deadline: float) -> float:
 
 # Leave time for cleanup and a definite reply inside the 300-second socket wait.
 _MEDIA_BUDGET: ContextVar[tuple[float, str] | None] = ContextVar("media_budget", default=None)
+JOB_STAGE: ContextVar[Callable[[str], None] | None] = ContextVar("job_stage", default=None)
 EXCERPT_TIMEOUT = "Excerpt timed out. Try a shorter range or inspect a prepared clip."
 PREVIEW_TIMEOUT = "Preview timed out. Retry to reuse completed editing copies or shorten the cut."
 
 
 @contextlib.contextmanager
-def reply_budget(message: str) -> Iterator[None]:
+def reply_budget(message: str, seconds: int = 270) -> Iterator[None]:
     if _MEDIA_BUDGET.get() is not None:
         media_time_left()
         yield
         return
-    token = _MEDIA_BUDGET.set((time.monotonic() + 270, message))
+    token = _MEDIA_BUDGET.set((time.monotonic() + seconds, message))
     try:
         yield
     finally:
@@ -98,7 +99,7 @@ def run(
         budget = min(remaining, budget)
     try:
         return subprocess.run(
-            argv,
+            ["nice", "-n", "10", *argv] if JOB_STAGE.get() else argv,
             check=True,
             capture_output=True,
             timeout=budget,
@@ -253,7 +254,10 @@ def inspect_clip(grant: str, directory: int, name: str, *, deadline: float | Non
 
 
 def ffmpeg(args: list[str], fds: tuple[int, ...] = ()) -> bytes:
-    return run(["ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "error", "-n", *args], fds)
+    command = ["ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "error", "-n", *args]
+    if JOB_STAGE.get():
+        return run(command, fds, timeout=3600)
+    return run(command, fds)
 
 
 def copy_fingerprint(clip: Clip, path: Path) -> str:
@@ -472,7 +476,7 @@ def render(
             c = clips[s.clip]
             fd = stack.enter_context(edit_source(directory, c)).fileno()
             fds.append(fd)
-            inputs.extend(source_args(fd))
+            inputs.extend(["-threads", "1", *source_args(fd)])
             scale = ",scale=-2:360" if proxy else ""
             if not proxy and (c.width, c.height) != (first_clip.width, first_clip.height):
                 w, h = first_clip.width, first_clip.height
@@ -509,6 +513,8 @@ def render(
         ffmpeg(
             [
                 *inputs,
+                "-filter_complex_threads",
+                "2",
                 "-filter_complex",
                 ";".join(filters),
                 "-map",
@@ -525,6 +531,8 @@ def render(
                 "yuv420p",
                 "-c:v",
                 "libx264",
+                "-threads:v",
+                "2",
                 "-preset",
                 "veryfast",
                 "-crf",
@@ -539,6 +547,8 @@ def render(
             ],
             tuple(fds),
         )
+    if (stage := JOB_STAGE.get()) and not proxy:
+        stage("Verifying picture and audio")
     expected = sum(s.end - s.first for s in shots)
     streams = probe(["-i", str(movie)])["streams"]
     if [stream["codec_type"] for stream in streams] != ["video", "audio"]:
@@ -550,4 +560,19 @@ def render(
         or abs(Fraction(audio["duration"]) - expected / fps) > 1 / fps
     ):
         raise ValueError("Movie verification failed on frame count, frame rate or audio duration.")
-    ffmpeg(["-xerror", "-i", str(movie), "-map", "0:v", "-map", "0:a", "-f", "null", "-"])
+    ffmpeg(
+        [
+            "-xerror",
+            "-threads",
+            "2",
+            "-i",
+            str(movie),
+            "-map",
+            "0:v",
+            "-map",
+            "0:a",
+            "-f",
+            "null",
+            "-",
+        ]
+    )

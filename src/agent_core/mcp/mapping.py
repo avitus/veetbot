@@ -138,7 +138,13 @@ def map_discovered_tools(
                 raise ToolValidationError("MCP input schema references are forbidden")
             validate_schema(remote.input_schema)
             classification = (config.side_effect, config.risk, config.idempotency)
-            if paired_editor and remote.name in {"inventory", "excerpt", "recommend"}:
+            if paired_editor and remote.name in {
+                "inventory",
+                "excerpt",
+                "recommend",
+                "review_excerpts",
+                "job_status",
+            }:
                 classification = OWNER_ACCESS_CLASSIFICATIONS[MCPServerAccess.READ_ONLY]
             if (
                 config.owner_managed

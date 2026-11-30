@@ -108,7 +108,45 @@ def test_inventory_ranks_motion_and_audio_from_the_entire_folder(
         return real_run(argv, *args, **kwargs)
 
     monkeypatch.setattr(media, "run", media_run)
-    saved = editor.cut(grant, [Shot.model_validate(shot_data)])
+    from contextlib import closing
+
+    from final_cut.jobs import EditJobs
+    from final_cut.plan import Change
+    from final_cut.protocol import Cut, Revision
+
+    with closing(EditJobs(editor, lambda request: dispatch(editor, request, picker))) as jobs:
+        jobs.thread.start()
+
+        def render(request: Cut | Revision) -> dict[str, Any]:
+            receipt = jobs.submit(request)
+            deadline = time.monotonic() + 30
+            while time.monotonic() < deadline:
+                status = jobs.status(grant, receipt["job"])
+                if status["status"] in {"failed", "complete"}:
+                    assert status["status"] == "complete", status
+                    return dict(status["result"])
+                time.sleep(0.02)
+            pytest.fail("The background render did not finish.")
+
+        first = Shot.model_validate(shot_data)
+        saved = render(Cut(operation="cut", grant=grant, shots=[first]))
+        revised = render(
+            Revision(
+                operation="revise",
+                grant=grant,
+                version=saved["version"],
+                changes=[
+                    Change(
+                        index=0,
+                        action="replace",
+                        shot=first.model_copy(update={"end": first.end - 1}),
+                    )
+                ],
+            )
+        )
+        assert revised["parent"] == saved["version"]
+        assert revised["frames"] == saved["frames"] - 1
+        assert revised["preview"] != saved["preview"]
     assert saved["shot_reasons"] == recommendation["shot_reasons"]
     (editor.state / grant / "last-recommendation.json").unlink()
     assert (

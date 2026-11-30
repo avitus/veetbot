@@ -1,0 +1,199 @@
+"""Grant-scoped durable FIFO for the editing Mac. Only the socket owner starts a consumer."""
+
+from __future__ import annotations
+
+import contextlib
+import json
+import sqlite3
+import subprocess
+import threading
+import uuid
+from collections.abc import Callable, Iterator
+from pathlib import Path
+from typing import Any
+
+from final_cut import media
+from final_cut.editor import Editor
+from final_cut.protocol import REQUEST, Cut, Excerpt, ReviewExcerpts, Revision
+
+Work = ReviewExcerpts | Excerpt | Cut | Revision
+Result = dict[str, Any]
+
+
+class EditJobs:
+    def __init__(self, editor: Editor, execute: Callable[[Excerpt | Cut | Revision], Result]):
+        self.editor = editor
+        self.execute = execute
+        self.path: Path = editor.state / "jobs.sqlite3"
+        self.wake = threading.Event()
+        self.stopping = threading.Event()
+        with self.db() as db:
+            db.execute("""CREATE TABLE IF NOT EXISTS jobs (
+                job TEXT UNIQUE NOT NULL, grant_id TEXT NOT NULL, request TEXT NOT NULL,
+                status TEXT NOT NULL, stage TEXT NOT NULL, done INTEGER NOT NULL,
+                total INTEGER NOT NULL, result TEXT NOT NULL)""")
+            db.execute(
+                "UPDATE jobs SET status='queued', stage='Resuming on Mac' WHERE status='running'"
+            )
+        self.thread = threading.Thread(target=self.consume, daemon=True, name="edit-jobs")
+
+    @contextlib.contextmanager
+    def db(self) -> Iterator[sqlite3.Connection]:
+        with contextlib.closing(sqlite3.connect(self.path)) as db, db:
+            db.row_factory = sqlite3.Row
+            yield db
+
+    def submit(self, request: Work) -> Result:
+        raw = request.model_dump_json()
+        with self.editor.grant_lock(request.grant), self.db() as db:
+            db.execute("BEGIN IMMEDIATE")
+            row = db.execute(
+                "SELECT job FROM jobs WHERE request=? AND status IN ('queued','running')", (raw,)
+            ).fetchone()
+            if row:
+                job = str(row["job"])
+            else:
+                if (
+                    db.execute(
+                        "SELECT count(*) FROM jobs WHERE status IN ('queued','running')"
+                    ).fetchone()[0]
+                    >= 16
+                ):
+                    raise ValueError("The editing queue is full. Try again after a job finishes.")
+                db.execute("""DELETE FROM jobs WHERE rowid IN (
+                    SELECT rowid FROM jobs WHERE status IN ('complete','failed','gaps')
+                    ORDER BY rowid DESC LIMIT -1 OFFSET 255)""")
+                job = uuid.uuid4().hex
+                total = len(request.shots) if isinstance(request, ReviewExcerpts) else 1
+                db.execute(
+                    "INSERT INTO jobs VALUES (?,?,?,'queued','Queued on Mac',0,?,'{}')",
+                    (job, request.grant, raw, total),
+                )
+        self.wake.set()
+        return {
+            **self.status(request.grant, job, public=True),
+            "grant": request.grant,
+            "job": job,
+            "progress_url": f"http://127.0.0.1:{self.editor.port}/{request.grant}/{job}/progress.json",
+            "next_step": "Reply with the exact progress_url link in this chat and end the turn. "
+            "The Mac chat displays live progress. On a follow-up, read job_status for the result.",
+        }
+
+    def status(self, grant: str, job: str, *, public: bool = False) -> Result:
+        with self.editor.grant_lock(grant), self.db() as db:
+            row = db.execute(
+                "SELECT * FROM jobs WHERE job=? AND grant_id=?", (job, grant)
+            ).fetchone()
+            if row is None:
+                raise ValueError("Unknown editing job for this folder.")
+            result = json.loads(row["result"])
+            view = {key: row[key] for key in ("status", "stage", "done", "total")}
+            view["gap_count"] = len(result.get("gaps", []))
+            if public:
+                if row["status"] == "complete" and "preview" in result:
+                    view["version"] = result["version"]
+                return view
+            return {**view, "job": job, "result": result}
+
+    def consume(self) -> None:
+        while not self.stopping.is_set():
+            self.wake.clear()
+            with self.db() as db:
+                row = db.execute(
+                    "SELECT * FROM jobs WHERE status='queued' ORDER BY rowid LIMIT 1"
+                ).fetchone()
+            if row is None:
+                if not self.stopping.is_set():
+                    self.wake.wait()
+                continue
+            job = row["job"]
+            try:
+                request = REQUEST.validate_json(row["request"])
+                if not isinstance(request, (ReviewExcerpts, Excerpt, Cut, Revision)):
+                    raise ValueError("Invalid stored editing job.")
+                self.run(job, request, row["done"], json.loads(row["result"]))
+            except Exception:
+                # Exception text can contain private source paths or notes.
+                self.update(
+                    job,
+                    "failed",
+                    "Check the selected folder, local editor and free disk space. Submit again.",
+                )
+
+    def update(
+        self,
+        job: str,
+        status: str,
+        stage: str,
+        *,
+        done: int | None = None,
+        result: Result | None = None,
+    ) -> None:
+        with self.db() as db:
+            db.execute(
+                """UPDATE jobs SET status=?, stage=?, done=coalesce(?,done),
+                       result=coalesce(?,result) WHERE job=?""",
+                (status, stage, done, json.dumps(result) if result is not None else None, job),
+            )
+
+    def run(self, job: str, request: Work, done: int, result: Result) -> None:
+        def stage(text: str) -> None:
+            self.update(job, "running", text)
+
+        review = isinstance(request, (ReviewExcerpts, Excerpt))
+        self.editor.active(request.grant)
+        stage("Reviewing excerpts" if review else "Rendering preview")
+        token = media.JOB_STAGE.set(stage)
+        try:
+            if isinstance(request, ReviewExcerpts):
+                evidence = result.setdefault("evidence", [])
+                gaps = result.setdefault("gaps", [])
+                for index in range(done, len(request.shots)):
+                    if self.stopping.is_set():
+                        return
+                    self.editor.active(request.grant)
+                    shot = request.shots[index]
+                    try:
+                        item = self.execute(
+                            Excerpt(operation="excerpt", grant=request.grant, shot=shot)
+                        )
+                    except (ValueError, OSError, subprocess.SubprocessError):
+                        self.editor.active(request.grant)
+                        item = {}
+                    if "evidence_id" in item:
+                        evidence.append(item["evidence_id"])
+                    else:
+                        gaps.append({"clip": shot.clip, "first": shot.first, "end": shot.end})
+                    done = index + 1
+                    self.update(job, "running", "Reviewing excerpts", done=done, result=result)
+            else:
+                with media.reply_budget(
+                    media.EXCERPT_TIMEOUT if review else media.PREVIEW_TIMEOUT,
+                    seconds=270 if review else 3600,
+                ):
+                    result = self.execute(request)
+                if result.get("status") in {"coverage_required", "excerpt_gap"}:
+                    self.update(
+                        job, "failed", "Check job status for the unfinished ranges.", result=result
+                    )
+                    return
+                done = 1
+            self.editor.active(request.grant)
+            if result.get("gaps"):
+                self.update(job, "gaps", "Review finished with gaps", done=done, result=result)
+            else:
+                self.update(
+                    job,
+                    "complete",
+                    "Review complete" if review else "Preview ready",
+                    done=done,
+                    result=result,
+                )
+        finally:
+            media.JOB_STAGE.reset(token)
+
+    def close(self) -> None:
+        self.stopping.set()
+        self.wake.set()
+        if self.thread.ident is not None:
+            self.thread.join()

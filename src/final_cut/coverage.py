@@ -411,7 +411,8 @@ class FolderCoverage:
             status = "complete"
             step = (
                 "Compare the supplied whole-folder candidates on this Mac. Review their exact "
-                "ranges with excerpt and use recommend. Explain every selected shot using "
+                "ranges with review_excerpts, then use recommend with the evidence IDs. "
+                "Explain every selected shot using "
                 "shot_reasons and report analysis gaps."
             )
         elif result["status"] != "complete":
