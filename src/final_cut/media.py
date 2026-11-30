@@ -50,6 +50,10 @@ PREVIEW_TIMEOUT = "Preview timed out. Retry to reuse completed editing copies or
 
 @contextlib.contextmanager
 def reply_budget(message: str) -> Iterator[None]:
+    if _MEDIA_BUDGET.get() is not None:
+        media_time_left()
+        yield
+        return
     token = _MEDIA_BUDGET.set((time.monotonic() + 270, message))
     try:
         yield
@@ -136,12 +140,18 @@ def clip_id(grant: str, name: str, identity: str) -> str:
     return hashlib.sha256(f"{grant}/{name}/{identity}".encode()).hexdigest()[:32]
 
 
-def source(directory: int, name: str, expected: str | None = None) -> BinaryIO:
+def source(
+    directory: int, name: str, expected: str | None = None, ctime_ns: int | None = None
+) -> BinaryIO:
     if name != Path(name).name or name.startswith("."):
         raise ValueError("Invalid source name.")
     fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
     info = os.fstat(fd)
-    if not stat.S_ISREG(info.st_mode) or (expected and fingerprint(info) != expected):
+    if (
+        not stat.S_ISREG(info.st_mode)
+        or (expected and fingerprint(info) != expected)
+        or (ctime_ns is not None and info.st_ctime_ns != ctime_ns)
+    ):
         os.close(fd)
         raise ValueError("A source changed. Restore it or select the folder again.")
     return os.fdopen(fd, "rb")
@@ -250,6 +260,7 @@ def copy_fingerprint(clip: Clip, path: Path) -> str:
     receipt = json.loads((path.parent / "verified.json").read_bytes())
     if (
         receipt["source"] != clip.fingerprint
+        or receipt.get("source_ctime_ns") != clip.source_ctime_ns
         or receipt["frames"] != clip.frames
         or receipt["fps"] != clip.fps
         or receipt["file"] != fingerprint(path.lstat())
@@ -358,12 +369,16 @@ def prepare_copy(fd: int, clip: Clip, path: Path, *, excerpt_first: int | None =
                 )
             ):
                 raise ValueError("Local editing copy failed verification.")
-            if fingerprint(os.fstat(fd)) != clip.fingerprint:
+            original = os.fstat(fd)
+            if fingerprint(original) != clip.fingerprint or (
+                clip.source_ctime_ns is not None and original.st_ctime_ns != clip.source_ctime_ns
+            ):
                 raise ValueError("The original changed while preparing its editing copy.")
             (work / "verified.json").write_text(
                 json.dumps(
                     {
                         "source": clip.fingerprint,
+                        "source_ctime_ns": clip.source_ctime_ns,
                         "frames": clip.frames,
                         "fps": clip.fps,
                         "file": fingerprint(output.stat()),
@@ -384,16 +399,21 @@ def inspection_clip(
         path = Path(scratch) / clip.id / (clip.id + ".mov")
         frames = shot.end - shot.first
         excerpt = clip.model_copy(update={"working_file": str(path), "frames": frames})
-        with source(directory, clip.name, clip.fingerprint) as original:
+        with source(directory, clip.name, clip.fingerprint, clip.source_ctime_ns) as original:
             prepare_copy(original.fileno(), excerpt, path, excerpt_first=shot.first)
         yield excerpt, shot.model_copy(update={"first": 0, "end": frames})
 
 
 @contextlib.contextmanager
 def edit_source(directory: int, clip: Clip) -> Iterator[BinaryIO]:
-    with source(directory, clip.name, clip.fingerprint) as original:
+    with source(directory, clip.name, clip.fingerprint, clip.source_ctime_ns) as original:
         if clip.working_file is None:
             yield original
+            info = os.fstat(original.fileno())
+            if fingerprint(info) != clip.fingerprint or (
+                clip.source_ctime_ns is not None and info.st_ctime_ns != clip.source_ctime_ns
+            ):
+                raise ValueError("A source changed during encoding. Inspect the folder again.")
             return
         path = Path(clip.working_file)
         prepare_copy(original.fileno(), clip, path)

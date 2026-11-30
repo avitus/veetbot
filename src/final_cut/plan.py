@@ -73,6 +73,7 @@ class Clip(Strict):
     id: Handle
     name: str
     fingerprint: str
+    source_ctime_ns: int | None = None
     fps: str
     frames: int
     origin: int

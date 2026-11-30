@@ -19,6 +19,52 @@ chat can repeat those operations without another approval. Choosing another
 folder, rendering a cut or revision, and delivering or verifying a Final Cut
 project have their own approval cards.
 
+To check coverage first, say **“Scan my selected folder across each clip’s duration
+and show me the coverage report before choosing highlights.”** Inventory starts a
+background scan on the Mac. Ask for coverage again to see its progress. The Mac
+records decoded frames at the beginning, midpoint and end of each original,
+with additional samples about every five seconds, up to 33 frames per clip.
+For irregular timing it selects frames by their actual presentation times.
+Very short clips can have fewer distinct frames.
+
+Chat shows how many clips were sampled, pending, failed or unsupported. Its
+loopback report links frame numbers and timestamps to local JPEG contact sheets.
+Report and sheet links grant read access to that snapshot for one hour on the
+Mac. Restarting the editing worker or changing folder permission invalidates
+those links. Ask for coverage again to get a fresh link.
+The scan measures still-frame coverage. Playback-speed review, audio, camera
+shake and editorial ranking require a separate excerpt pass. The worker checks
+current coverage before recommending highlights or creating a rough cut. Revisions
+that add a different source require coverage and current clip IDs for those
+additions. Trimming, removing and moving shots from the parent
+cut can proceed without another scan. Completed samples survive worker restarts.
+The Mac retains the current coverage snapshot, with at most 256 sheets of
+512 KiB each. When a different snapshot starts, the worker expires older
+coverage reports and sheets. Saved cuts and excerpt evidence remain available
+under their existing permissions. Long clips get a decode budget based on their
+duration and frame count. Changing the selection cancels an active decode.
+If a scan fails, restore the source or free local disk space. Ask for inventory
+again after a minute to retry unfinished clips under the same folder grant.
+A background batch runs for up to 15 minutes, extended when its first clip
+needs a longer probe and decode budget. Checking inventory resumes unfinished
+clips after this limit. If the current report is corrupt, the Mac keeps one
+diagnostic copy and rebuilds its coverage before allowing highlight selection.
+On restart, the worker clears unpublished scratch files before resuming the
+snapshot. While reading the decoder pipes it caps timestamp output at 32 MiB
+and one million records per clip, and pixel output at the selected thumbnails’
+combined byte count. The Mac also checks the filesystem change time before
+reusing coverage. Replacing bytes in place while restoring the modification
+time starts a fresh scan and assigns the changed clip a new handle and
+working-movie path. Current highlights accept only current handles. Earlier
+renders and working movies stay in their version directories. Keep originals
+unchanged when revisiting a saved edit. The first inventory after this upgrade
+also issues generation-bound handles for existing footage.
+
+Each background decoder has a 24-hour maximum, including on unusually long
+footage. A batch allowing its first clip the maximum probe and decode time
+ends within 48 hours plus one minute. The next inventory resumes unfinished
+work. Unsupported files require a change to the folder or selection.
+
 Open the preview link in the Mac chat. Ask, “Hold the opening shot two
 seconds longer and cut the last interview answer.” Each revision returns
 a new preview. If a preview is damaged, ask to render the same edit again.
@@ -108,9 +154,16 @@ existing projects. A rescan retains earlier cut ranges while their originals
 are present and unchanged. If preparing several working files exceeds the
 preview time limit, retry the cut to reuse completed copies. Both excerpt and
 preview requests have a shared 270-second processing limit per call.
+For a new rough cut, rechecking inventory, verifying coverage, and rendering
+all use that same deadline.
 
-The reader writes its expanded clip index separately from an existing legacy
-index. Before a Mac worker downgrade, stop the worker and run the current
+The reader writes generation-bound records to a separate version-three index.
+It can read the prior two index formats and leaves them intact for older
+readers. Older readers can reopen the cuts they created with their own index.
+Cuts using generation-bound handles require the current reader. A native
+render rechecks its open source after encoding and reopens the selected
+originals immediately before publishing. For older records it checks device,
+inode, size and modification time. New records also check change time. Before a Mac worker downgrade, stop the worker and run the current
 release's `python -m final_cut.worker revoke` with its usual state directory.
 Complete revocation before starting the older binary, then select the folder
 again. This prevents an older worker from reopening a suspended grant.

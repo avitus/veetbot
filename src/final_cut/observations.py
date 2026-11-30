@@ -9,7 +9,7 @@ from fractions import Fraction
 from pathlib import Path
 from typing import Any
 
-from final_cut.media import environment, ffmpeg, run
+from final_cut.media import environment, ffmpeg, media_time_left, run
 from final_cut.plan import Shot
 
 
@@ -112,7 +112,7 @@ def rank(
         ).encode(),
         env=offline_environment(),
         capture_output=True,
-        timeout=180,
+        timeout=min(180, media_time_left() or 180),
         check=True,
     )
     order = json.loads(result.stdout)
