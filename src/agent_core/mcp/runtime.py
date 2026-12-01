@@ -1291,25 +1291,34 @@ class MCPRuntime:
             )
             if MCPRuntime._non_idempotent_effect(spec) and effect_status != "not_applied":
                 return MCPRuntime._outcome_unknown("MCP non-idempotent call failed after dispatch")
-            if (
-                spec.server_id == "final_cut"
-                and effect_status == "not_applied"
-                and result.structured
-            ):
+            if spec.server_id == "final_cut" and result.structured:
                 status = result.structured.get("status")
-                if isinstance(status, str) and status in {
-                    "worker_update_required",
-                    "editing_readiness_unconfirmed",
-                    "socket_unreachable",
-                    "reply_incomplete",
-                    "reply_too_large",
-                }:
+                code = None
+                if effect_status == "unknown" and spec.name == "mcp.final_cut.inventory":
+                    if status == "reply_incomplete":
+                        code = "final_cut.inventory_unconfirmed"
+                    elif status == "reply_too_large":
+                        code = "final_cut.inventory_reply_too_large"
+                elif (
+                    effect_status == "not_applied"
+                    and isinstance(status, str)
+                    and status
+                    in {
+                        "worker_update_required",
+                        "editing_readiness_unconfirmed",
+                        "socket_unreachable",
+                        "reply_incomplete",
+                        "reply_too_large",
+                    }
+                ):
+                    code = f"final_cut.{status}"
+                if code is not None:
                     return ToolResult(
                         ok=False,
                         content=[],
                         failure=ToolFailure(
                             kind=ToolFailureKind.TRANSPORT,
-                            reason_code=f"final_cut.{status}",
+                            reason_code=code,
                             detail="The paired editing connector reported a readiness failure.",
                             retryable=False,
                         ),

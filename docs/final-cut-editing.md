@@ -220,7 +220,9 @@ tunnel. Resubmitting a render after a lost receipt can create another job.
 
 Chat can read a large clip inventory in sections through the capture reader.
 The Mac connector accepts inventory replies up to 1 MiB and reports an
-oversized reply as an error. A slow stream of bytes shares the same deadline
+oversized reply as an error. Reading inventory can finish a pending folder
+choice. If that reply is lost, check the existing selection with inventory
+before opening the picker again. A slow stream of bytes shares the same deadline
 as the initial connection and any read retry.
 
 No raw media travels through this connection. The Mac worker reclaims its

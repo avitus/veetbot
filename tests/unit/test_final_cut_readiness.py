@@ -105,6 +105,36 @@ async def test_inventory_recovers_a_lost_read_reply_without_reselecting(tmp_path
     assert calls.count("inventory") == 2 and "select" not in calls
 
 
+@pytest.mark.parametrize("disconnect", [False, True])
+async def test_unrecovered_inventory_reports_uncertain_folder_choice(
+    tmp_path: Path, disconnect: bool
+) -> None:
+    from agent_core.domain.mcp import MCPCallResult
+    from agent_core.mcp.runtime import MCPRuntime
+    from agent_core.tools.messages import message_for
+
+    path = tmp_path / "edit.sock"
+
+    def dropped(request: dict[str, Any]) -> None:
+        assert request["operation"] == "inventory"
+        if disconnect:
+            path.unlink()  # First read was dispatched but the retry cannot connect.
+
+    with peer(path, dropped) as calls:
+        result = await create_server(path).call_tool("inventory", {})
+    assert isinstance(result, CallToolResult) and result.is_error
+    assert result.structured_content == {"status": "reply_incomplete", "effect_status": "unknown"}
+    assert calls == ["inventory"] * (1 if disconnect else 2)
+    config = final_cut_config("owner", str(path))
+    remote = MCPRemoteTool(name="inventory", input_schema={"type": "object"})
+    spec = map_discovered_tools(config, (remote,), final_cut_socket=str(path)).accepted[0].spec
+    failure = MCPRuntime._result(
+        MCPCallResult(is_error=True, structured=result.structured_content), spec
+    ).failure
+    assert failure and failure.reason_code == "final_cut.inventory_unconfirmed"
+    assert "existing selection" in message_for(failure.reason_code)
+
+
 async def test_pre_handshake_queue_keeps_working_without_resubmitting(tmp_path: Path) -> None:
     path = tmp_path / "mac.sock"
 
@@ -190,16 +220,20 @@ async def test_large_inventory_and_explicit_response_limit(tmp_path: Path, size:
     with peer(path, lambda _: payload) as calls:
         result = await create_server(path).call_tool("inventory", {})
     assert isinstance(result, CallToolResult)
+    config = final_cut_config(principal().tenant_id, str(path))
+    remote = MCPRemoteTool(name="inventory", input_schema={"type": "object"})
+    spec = map_discovered_tools(config, (remote,), final_cut_socket=str(path)).accepted[0].spec
     if size > 1024 * 1024:
         assert result.is_error and result.structured_content == {
             "status": "reply_too_large",
-            "effect_status": "not_applied",
+            "effect_status": "unknown",
         }
+        failure = MCPRuntime._result(
+            MCPCallResult(is_error=True, structured=result.structured_content), spec
+        ).failure
+        assert failure and failure.reason_code == "final_cut.inventory_reply_too_large"
     else:
         assert result.structured_content == payload
-        config = final_cut_config(principal().tenant_id, str(path))
-        remote = MCPRemoteTool(name="inventory", input_schema={"type": "object"})
-        spec = map_discovered_tools(config, (remote,), final_cut_socket=str(path)).accepted[0].spec
         text = tuple(part.text for part in result.content if part.type == "text")
         output = MCPRuntime._result(MCPCallResult(content=text, structured=payload), spec)
         root = tmp_path / "captures"

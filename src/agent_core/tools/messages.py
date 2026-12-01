@@ -65,6 +65,14 @@ TOOL_MESSAGES: dict[str, str] = {
         "The hosted connector could not reach the editing socket. Check the Mac worker "
         "and its private connection."
     ),
+    "final_cut.inventory_unconfirmed": (
+        "The Mac may have saved the folder choice before its reply was lost. "
+        "Check the connection and call inventory again to confirm the existing selection."
+    ),
+    "final_cut.inventory_reply_too_large": (
+        "The Mac may have saved the folder choice, but its inventory exceeded the connector "
+        "size limit. The active folder and clip list are unconfirmed."
+    ),
     "final_cut.reply_incomplete": (
         "The editing socket did not return a complete read reply. Retry the read after "
         "checking the connection."

@@ -33,10 +33,13 @@ def _set_remaining_timeout(sock: socket.socket, deadline: float) -> None:
 
 
 def exchange(endpoint: Path, request: Request, deadline: float) -> dict[str, Any]:
-    read_only = isinstance(request, (Capabilities, Inventory, JobStatus))
+    can_retry = isinstance(request, (Capabilities, Inventory, JobStatus))
+    # Inventory can consume an already-authorized picker ticket. Repeating the read
+    # is safe, but losing its first reply can leave the active grant unconfirmed.
+    uncertain_after_send = not isinstance(request, (Capabilities, JobStatus))
     limit = 1024 * 1024 if isinstance(request, Inventory) else 131072
+    sent = False
     for attempt in range(2):
-        sent = False
         try:
             with socket.socket(socket.AF_UNIX) as sock:
                 _set_remaining_timeout(sock, deadline)
@@ -59,14 +62,14 @@ def exchange(endpoint: Path, request: Request, deadline: float) -> dict[str, Any
                     raise EditorConnectionError(
                         "The Mac reply exceeded the connector size limit.",
                         status="reply_too_large",
-                        uncertain=not read_only,
+                        uncertain=uncertain_after_send,
                     )
                 result = json.loads(line)
                 if not isinstance(result, dict):
                     raise ValueError
                 return result
         except (OSError, EOFError, ValueError) as exc:
-            if read_only and attempt == 0 and time.monotonic() + 0.25 < deadline:
+            if can_retry and attempt == 0 and time.monotonic() + 0.25 < deadline:
                 time.sleep(0.25)
                 continue
             if not sent:
@@ -78,11 +81,11 @@ def exchange(endpoint: Path, request: Request, deadline: float) -> dict[str, Any
             message = (
                 "The Mac did not return a complete read reply. Check its private connection "
                 "and retry the read with the existing folder."
-                if read_only
+                if can_retry
                 else "Mac acknowledgement lost. Check the job or version before retrying."
             )
             raise EditorConnectionError(
-                message, status="reply_incomplete", uncertain=not read_only
+                message, status="reply_incomplete", uncertain=uncertain_after_send
             ) from exc
     raise AssertionError("Unreachable editing RPC retry state.")
 

@@ -91,7 +91,7 @@ def create_server(endpoint: Path) -> MCPServer:
                 failure.structured_content["status"] = exc.status
             return failure
         if "error" in result:
-            return error(str(result["error"]), uncertain=isinstance(request, Handoff))
+            return error(str(result["error"]), uncertain=isinstance(request, (Handoff, Inventory)))
         return CallToolResult(
             content=[TextContent(type="text", text=json.dumps(result))], structured_content=result
         )
