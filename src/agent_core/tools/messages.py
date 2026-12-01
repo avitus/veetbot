@@ -54,6 +54,22 @@ TOOL_MESSAGES: dict[str, str] = {
     "tool.outcome_unknown": "The outcome of this call is unknown. Do not repeat it.",
     "tool.server_unreachable": "The tool server is unavailable. Continue without this call.",
     "tool.server_unauthorized": "The tool server rejected its credential and is unavailable.",
+    "final_cut.worker_update_required": (
+        "The connected Mac worker and hosted editing connector need matching background-job "
+        "support. Update and restart the Mac editing worker. The edit was not submitted."
+    ),
+    "final_cut.editing_readiness_unconfirmed": (
+        "The Mac did not confirm editing readiness. Check its worker and selected folder."
+    ),
+    "final_cut.socket_unreachable": (
+        "The hosted connector could not reach the editing socket. Check the Mac worker "
+        "and its private connection."
+    ),
+    "final_cut.reply_incomplete": (
+        "The editing socket did not return a complete read reply. Retry the read after "
+        "checking the connection."
+    ),
+    "final_cut.reply_too_large": "The Mac response exceeded the editing connector's size limit.",
     "tool.server_error": "The tool server reported that the call failed.",
     "tool.auth_failed": "The tool server rejected its configured credential.",
     "tool.auth_unsupported": "The tool server requires an unsupported authorization flow.",

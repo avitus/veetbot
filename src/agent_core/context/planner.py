@@ -564,7 +564,14 @@ class EventContextPlanner:
             owner_tools = _named_owner_tools(session, owner_tools)
         # ADR-0261: an unindexed deferral never competes for a definition or an
         # index entry; it is pinned behind tool.call or recorded as skipped.
-        unindexed = [tool for tool in tools if is_unindexed_deferred(tool)]
+        editing_wrapper = _TOOL_CALL_TOOL_NAME in agent.enabled_tools and any(
+            tool.name == _TOOL_CALL_TOOL_NAME for tool in tools
+        )
+        unindexed = [
+            tool
+            for tool in tools
+            if is_unindexed_deferred(tool) and (tool.server_id != "final_cut" or editing_wrapper)
+        ]
         if unindexed:
             tools = [tool for tool in tools if tool not in unindexed]
         if (

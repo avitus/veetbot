@@ -81,3 +81,19 @@ Only counts, stage, and a verified preview version are needed for that view.
 The configured model can retrieve normal editing results through the socket.
 Source media, review notes under local-only consent, and preview bytes stay on
 the Mac. Queue polling consumes no interactive runs or model tokens.
+
+## Keep the skill callable across catalog growth and independent worker releases
+
+A busy chat catalog omitted the folder picker while skill loading reported
+all prerequisites available. The editing prompt now declares and names its
+ten methods. A chat with the deferred-call wrapper pins these methods without
+charging them to the shared index, using the existing ADR-0261 mechanism.
+Discovery, scope filtering and per-operation approval still apply.
+
+The hosted adapter checks the Mac's queue protocol before an edit submission.
+Inventory carries the same readiness information. The first queue implementation
+predates negotiation. Its grant-scoped lookup of a reserved, never-issued job ID
+can confirm queue support without creating work. The adapter reports a worker
+mismatch separately from an unreachable socket or an incomplete reply. Only
+reads retry, and both attempts share the original deadline. An operator can
+verify the negotiated version over the paired socket before marking editing ready.

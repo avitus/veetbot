@@ -8,6 +8,12 @@ from pydantic import Field, TypeAdapter
 
 from final_cut.plan import Change, Handle, Shot, Strict
 
+EDITING_PROTOCOL = 1
+
+
+class Capabilities(Strict):
+    operation: Literal["capabilities"]
+
 
 class Select(Strict):
     operation: Literal["select"]
@@ -70,7 +76,8 @@ class Handoff(Strict):
 
 
 Request = Annotated[
-    Select
+    Capabilities
+    | Select
     | Inventory
     | Excerpt
     | Recommend

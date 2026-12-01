@@ -56,7 +56,12 @@ from agent_core.domain.tools import (
     ToolSpec,
 )
 from agent_core.mcp.calendar_failures import calendar_failure
-from agent_core.mcp.configuration import build_stdio_environment, is_email_attachment_tool
+from agent_core.mcp.configuration import (
+    FINAL_CUT_SKILL_TOOLS,
+    build_stdio_environment,
+    is_email_attachment_tool,
+    is_paired_final_cut,
+)
 from agent_core.mcp.mapping import MCPMappingReport, map_discovered_tools
 from agent_core.ports.credentials import CredentialResolver
 from agent_core.ports.determinism import Clock, IdFactory
@@ -1286,6 +1291,29 @@ class MCPRuntime:
             )
             if MCPRuntime._non_idempotent_effect(spec) and effect_status != "not_applied":
                 return MCPRuntime._outcome_unknown("MCP non-idempotent call failed after dispatch")
+            if (
+                spec.server_id == "final_cut"
+                and effect_status == "not_applied"
+                and result.structured
+            ):
+                status = result.structured.get("status")
+                if isinstance(status, str) and status in {
+                    "worker_update_required",
+                    "editing_readiness_unconfirmed",
+                    "socket_unreachable",
+                    "reply_incomplete",
+                    "reply_too_large",
+                }:
+                    return ToolResult(
+                        ok=False,
+                        content=[],
+                        failure=ToolFailure(
+                            kind=ToolFailureKind.TRANSPORT,
+                            reason_code=f"final_cut.{status}",
+                            detail="The paired editing connector reported a readiness failure.",
+                            retryable=False,
+                        ),
+                    )
             calendar_error = calendar_failure(result, spec)
             if calendar_error is not None:
                 return ToolResult(ok=False, content=[], failure=calendar_error)
@@ -1398,6 +1426,12 @@ class MCPRuntime:
                             name=name,
                             version="0.0.0+mcp",
                             description=prompt.description or f"MCP prompt {prompt.name}",
+                            required_tools=(
+                                FINAL_CUT_SKILL_TOOLS
+                                if prompt.name == "editing"
+                                and is_paired_final_cut(connection.config, self._final_cut_socket)
+                                else ()
+                            ),
                         ),
                         revision=0,
                         content_sha256=digest,

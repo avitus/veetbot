@@ -28,7 +28,9 @@ from final_cut.jobs import EditJobs
 from final_cut.picker import FolderPicker
 from final_cut.plan import revised
 from final_cut.protocol import (
+    EDITING_PROTOCOL,
     REQUEST,
+    Capabilities,
     Cut,
     Excerpt,
     Handoff,
@@ -45,6 +47,8 @@ from final_cut.protocol import (
 def dispatch(
     editor: Editor, request: Request, picker: FolderPicker, *, media_lock: LockType | None = None
 ) -> dict[str, Any]:
+    if isinstance(request, Capabilities):
+        return {"editing_protocol": EDITING_PROTOCOL}
     if isinstance(request, Select):
         with picker.lock:
             return picker.start()
@@ -98,7 +102,11 @@ def _dispatch_media(
                 "next_step": f"The selected folder exceeds the reader limit. {exc} "
                 "Explain the limit in chat and wait for the owner to choose another folder.",
             }
-        return {"coverage": editor.coverage.inspect(inventory), **inventory}
+        return {
+            "editing_protocol": EDITING_PROTOCOL,
+            "coverage": editor.coverage.inspect(inventory),
+            **inventory,
+        }
     if isinstance(request, (Recommend, Cut, Revision)):
         reason = (
             media.PREVIEW_TIMEOUT
