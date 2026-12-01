@@ -5061,7 +5061,7 @@ async def _compose(
             if settings.managed_skills_root is not None
             else None
         )
-        registry.register(SkillLoadTool(skill_catalogs))
+        registry.register(SkillLoadTool(skill_catalogs, uow_factory))
         if settings.skill_authoring_enabled:
             registry.register(SkillManageTool(uow_factory, skill_store, library=managed_skills))
         resolved_model = ResolvedModel(
@@ -7695,7 +7695,8 @@ async def build(
             "Tell the owner to send the block contents as their next message to open the approval "
             "card. For an update, load SKILL.md with skill.load using path SKILL.md to read the "
             "front matter and pinned revision. If a cached load lacks front matter, unload the "
-            "skill and reload that path. Present the requested changes and a copyable "
+            "skill and reload that path. If the library has a different revision, explain that the "
+            "owner needs a new general chat to draft the update. Otherwise present a copyable "
             "block beginning with /skill update NAME REVISION followed by the complete revised "
             "SKILL.md. Preserve unrelated content. Ask the owner to submit the block to review "
             "the diff for approval. Repeating a natural-language instruction cannot submit it."

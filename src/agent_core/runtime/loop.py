@@ -81,6 +81,7 @@ from agent_core.ports.notifications import RunNotificationProducer
 from agent_core.ports.persistence import PromoteFollowUps, UnitOfWorkFactory
 from agent_core.ports.repositories import BudgetLedger
 from agent_core.runtime.response_text import response_text_stream
+from agent_core.runtime.skill_draft_text import draft_preparer
 
 type ToolDispatch = Callable[..., Awaitable[list[ToolResultItem]]]
 type ModelEventCallback = Callable[[Run, ModelEvent], Awaitable[None]]
@@ -1320,7 +1321,13 @@ async def _invoke_model(
             )
             async with aclosing(stream):
                 async for event in response_text_stream(
-                    validated_stream(stream), context.prepare_skill_markdown
+                    validated_stream(stream),
+                    draft_preparer(
+                        context.prepare_skill_markdown,
+                        context.uow_factory,
+                        context.principal.tenant_id,
+                        context.context_plan.skill_pins,
+                    ),
                 ):
                     if event.sequence != expected_sequence:
                         return _failure(

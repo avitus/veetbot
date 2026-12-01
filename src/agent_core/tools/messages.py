@@ -183,6 +183,10 @@ TOOL_MESSAGES: dict[str, str] = {
     "policy.advisory.escalated": "Not performed. Approval is required.",
     "policy.revalidation.changed": "Not performed. The approved action changed.",
     "policy.revalidation.escalated": "Not performed. Policy changed before execution.",
+    "skill_revision_conflict": (
+        "The skill changed. Open a new general chat and ask for the update again "
+        "so the draft includes the latest changes."
+    ),
     "policy.skill.origin_untrusted": (
         "Skill authoring requires a user-trusted turn. For a new skill, show the owner "
         "a copyable draft beginning with /skill create NAME. For an update, use "

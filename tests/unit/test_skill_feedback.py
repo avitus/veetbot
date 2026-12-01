@@ -412,8 +412,73 @@ async def test_reviewed_update_requests_exact_diff_and_preserves_package(
         assert finished.model_call_count == 0
         if outcome == "stale":
             assert "skill_revision_conflict" in (finished.final_message or "")
+            assert "new general chat" in (finished.final_message or "")
             assert (folder / "SKILL.md").read_text() == concurrent
         else:
             assert f"{name}@2" in (finished.final_message or "")
             assert (folder / "SKILL.md").read_text() == revised
         assert reference.read_text() == "Use the original takes."
+
+
+@pytest.mark.parametrize("path", ["draft", "submission"])
+async def test_old_chat_cannot_offer_or_queue_a_stale_update(tmp_path: Path, path: str) -> None:
+    name = "weekly-review"
+    folder = tmp_path / name
+    folder.mkdir()
+    original = "---\nname: weekly-review\nversion: 1.0.0\ndescription: Review.\n---\nOriginal.\n"
+    (folder / "SKILL.md").write_text(original)
+    change = "Owner's requested change.\n"
+    current = original + "An intervening edit.\n"
+    command = f"/skill update {name} 1\n{original}{change}"
+    fresh_command = f"/skill update {name} 2\n{current}{change}"
+    settings = replace(
+        memory_settings(), skill_authoring_enabled=True, managed_skills_root=tmp_path
+    )
+    script = FakeModelScript(
+        turns=[
+            ScriptedTurn(
+                tool_calls=[
+                    ScriptedToolCall(
+                        name="skill.load", arguments={"name": name, "path": "SKILL.md"}
+                    )
+                ]
+            ),
+            ScriptedTurn(text=f"```text\n{command}```\n"),
+            ScriptedTurn(text=fresh_command),
+        ]
+    )
+    async with build(settings=settings, storage="memory", script=script) as app:
+        old = await app.services.sessions.create(app.principal, "general", {})
+        (folder / "SKILL.md").write_text(current)
+        fresh = await app.services.sessions.create(app.principal, "general", {})
+        assert app.skill_catalogs.current(fresh.id).pins[0].revision == 2
+        request = command if path == "submission" else "Draft an update to weekly-review."
+        run_id = await app.runs.submit(request, old.id)
+        run = await app.runs.get(run_id)
+        assert run.status is RunStatus.COMPLETED
+        reply = run.final_message or ""
+        if path == "draft":
+            [loaded] = [
+                event.payload["result_item"]["content"]
+                for event in await app.runs.events(run_id)
+                if event.event_type == "tool.call.completed"
+                and event.payload["name"] == "skill.load"
+            ]
+            assert "revision 2" in loaded[0]["text"]
+            assert "An intervening edit." not in loaded[1]["text"]
+        assert command not in reply
+        assert "revision 1" in reply and "revision 2" in reply
+        assert "new general chat" in reply
+        assert not await app.approvals.list_pending(run_id=run_id)
+        assert (folder / "SKILL.md").read_text() == current
+        if path == "draft":
+            retry = await app.runs.submit(request, fresh.id)
+            fresh_draft = (await app.runs.get(retry)).final_message
+            assert fresh_draft == fresh_command
+            submitted = await app.runs.submit(fresh_draft, fresh.id)
+            [approval] = await app.approvals.list_pending(run_id=submitted)
+            assert approval.arguments["current_revision"] == 2
+            await app.approvals.resolve(approval.id, ApprovalResolutionType.APPROVE_ONCE)
+            saved = await app.runs.wait_terminal(submitted)
+            assert f"{name}@3" in (saved.final_message or "")
+            assert (folder / "SKILL.md").read_text() == current + change
