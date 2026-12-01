@@ -63,7 +63,7 @@ def create_server(endpoint: Path) -> MCPServer:
     def call(request: Request) -> CallToolResult:
         deadline = time.monotonic() + 300
         try:
-            if isinstance(request, (Excerpt, ReviewExcerpts, Cut, Revision, JobStatus)):
+            if isinstance(request, (Excerpt, ReviewExcerpts, Cut, Revision)):
                 problem = queue_problem(endpoint, request.grant, deadline)
                 if problem:
                     return CallToolResult(

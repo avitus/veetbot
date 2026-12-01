@@ -25,6 +25,13 @@ class EditorConnectionError(Exception):
         self.status = status
 
 
+def _set_remaining_timeout(sock: socket.socket, deadline: float) -> None:
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise TimeoutError("Editing RPC deadline expired.")
+    sock.settimeout(remaining)
+
+
 def exchange(endpoint: Path, request: Request, deadline: float) -> dict[str, Any]:
     read_only = isinstance(request, (Capabilities, Inventory, JobStatus))
     limit = 1024 * 1024 if isinstance(request, Inventory) else 131072
@@ -32,20 +39,28 @@ def exchange(endpoint: Path, request: Request, deadline: float) -> dict[str, Any
         sent = False
         try:
             with socket.socket(socket.AF_UNIX) as sock:
-                sock.settimeout(max(0.01, deadline - time.monotonic()))
+                _set_remaining_timeout(sock, deadline)
                 sock.connect(str(endpoint))
+                _set_remaining_timeout(sock, deadline)
                 sent = True
                 sock.sendall(request.model_dump_json().encode() + b"\n")
-                with sock.makefile("rb") as stream:
-                    line = stream.readline(limit + 1)
+                line = bytearray()
+                while len(line) <= limit:
+                    _set_remaining_timeout(sock, deadline)
+                    chunk = sock.recv(min(65536, limit + 1 - len(line)))
+                    if not chunk:
+                        raise EOFError
+                    end = chunk.find(b"\n")
+                    if end >= 0:
+                        line.extend(chunk[: end + 1])
+                        break
+                    line.extend(chunk)
                 if len(line) > limit:
                     raise EditorConnectionError(
                         "The Mac reply exceeded the connector size limit.",
                         status="reply_too_large",
                         uncertain=not read_only,
                     )
-                if not line.endswith(b"\n"):
-                    raise EOFError
                 result = json.loads(line)
                 if not isinstance(result, dict):
                     raise ValueError

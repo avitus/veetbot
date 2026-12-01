@@ -212,10 +212,16 @@ The check asks the connected worker for its protocol version and exits
 successfully on a match. It can run without a selected folder and does not
 open a picker or submit an edit. If an older Mac already supports background
 jobs, Chat can verify that support with a read-only job lookup under the
-current grant. A Mac that predates the queue needs a worker update. Keep
+current grant. Looking up an existing job receipt goes directly to the Mac,
+even across a protocol change. A Mac that predates the queue needs a worker update. Keep
 the editor state directory when upgrading to preserve the grant, coverage
 and saved cuts. A failed connection check calls for checking the worker and
 tunnel. Resubmitting a render after a lost receipt can create another job.
+
+Chat can read a large clip inventory in sections through the capture reader.
+The Mac connector accepts inventory replies up to 1 MiB and reports an
+oversized reply as an error. A slow stream of bytes shares the same deadline
+as the initial connection and any read retry.
 
 No raw media travels through this connection. The Mac worker reclaims its
 own stale socket on restart. If the SSH tunnel leaves a stale socket at

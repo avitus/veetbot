@@ -3,6 +3,7 @@
 import json
 import socketserver
 import threading
+import time
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from pathlib import Path
@@ -13,7 +14,7 @@ from mcp.types import CallToolResult
 
 from agent_core.context.rendering import is_unindexed_deferred
 from agent_core.domain.mcp import MCPRemoteTool
-from agent_core.mcp.configuration import final_cut_config
+from agent_core.mcp.configuration import FINAL_CUT_SKILL_TOOLS, final_cut_config
 from agent_core.mcp.mapping import map_discovered_tools
 from final_cut.server import create_server
 
@@ -55,6 +56,7 @@ async def test_loaded_editing_skill_can_always_reach_its_picker(tmp_path: Path) 
     report = map_discovered_tools(
         config, tuple(advertised), final_cut_socket=str(tmp_path / "editor.sock")
     )
+    assert {t.spec.name for t in report.accepted} == set(FINAL_CUT_SKILL_TOOLS)
     assert all(is_unindexed_deferred(t.spec) for t in report.accepted)
 
 
@@ -121,6 +123,44 @@ async def test_pre_handshake_queue_keeps_working_without_resubmitting(tmp_path: 
     assert calls == ["capabilities", "job_status", "cut"]
 
 
+async def test_job_receipt_remains_readable_after_protocol_change(tmp_path: Path) -> None:
+    path = tmp_path / "mac.sock"
+    job = "d" * 32
+    receipt = {"status": "complete", "job": job}
+    with peer(
+        path, lambda r: receipt if r["operation"] == "job_status" else {"editing_protocol": 99}
+    ) as calls:
+        result = await create_server(path).call_tool("job_status", {"grant": GRANT, "job": job})
+    assert isinstance(result, CallToolResult) and result.structured_content == receipt
+    assert calls == ["job_status"]
+
+
+def test_slow_reply_cannot_extend_absolute_deadline(tmp_path: Path) -> None:
+    from final_cut.connection import EditorConnectionError, exchange
+    from final_cut.protocol import Capabilities
+
+    class SlowReply(socketserver.StreamRequestHandler):
+        def handle(self) -> None:
+            self.rfile.readline()
+            try:
+                for value in b'{"editing_protocol":1}\n':
+                    self.wfile.write(bytes([value]))
+                    time.sleep(0.02)
+            except OSError:
+                pass  # The client closed the socket at its deadline.
+
+    path = tmp_path / "mac.sock"
+    with socketserver.UnixStreamServer(str(path), SlowReply) as server:
+        thread = threading.Thread(target=server.handle_request)
+        thread.start()
+        try:
+            with pytest.raises(EditorConnectionError) as failure:
+                exchange(path, Capabilities(operation="capabilities"), time.monotonic() + 0.15)
+            assert failure.value.status == "reply_incomplete"
+        finally:
+            thread.join()
+
+
 async def test_lost_render_receipt_is_never_replayed(tmp_path: Path) -> None:
     path = tmp_path / "mac.sock"
     with peer(
@@ -135,6 +175,16 @@ async def test_lost_render_receipt_is_never_replayed(tmp_path: Path) -> None:
 
 @pytest.mark.parametrize("size", [150000, 1100000])
 async def test_large_inventory_and_explicit_response_limit(tmp_path: Path, size: int) -> None:
+    from uuid import UUID
+
+    from agent_core.adapters.artifacts.filesystem import artifact_storage_key
+    from agent_core.domain.captures import capture_text
+    from agent_core.domain.mcp import MCPCallResult
+    from agent_core.mcp.runtime import MCPRuntime
+    from tests.contract.support import principal, run
+    from tests.contract.test_context_planner_contract import _OwnerTool
+    from tests.unit.test_capture_admission_adr0261 import _pipeline
+
     path = tmp_path / "mac.sock"
     payload = {"editing_protocol": 1, "grant": GRANT, "clips": ["c" * size]}
     with peer(path, lambda _: payload) as calls:
@@ -147,12 +197,34 @@ async def test_large_inventory_and_explicit_response_limit(tmp_path: Path, size:
         }
     else:
         assert result.structured_content == payload
+        config = final_cut_config(principal().tenant_id, str(path))
+        remote = MCPRemoteTool(name="inventory", input_schema={"type": "object"})
+        spec = map_discovered_tools(config, (remote,), final_cut_socket=str(path)).accepted[0].spec
+        text = tuple(part.text for part in result.content if part.type == "text")
+        output = MCPRuntime._result(MCPCallResult(content=text, structured=payload), spec)
+        root = tmp_path / "captures"
+        pipeline, _, _ = await _pipeline(root)
+        admitted = await pipeline._artifactize_large_output(
+            result=output,
+            tool=_OwnerTool(spec),
+            run=run(),
+            principal=principal(),
+            capture_reader=True,
+        )
+        (artifact,) = admitted.artifacts
+        assert artifact["media_type"] == "application/json"
+        key = artifact_storage_key(principal().tenant_id, UUID(artifact["artifact_id"]))
+        captured = (root / key).read_bytes()
+        assert json.loads(capture_text(captured)) == payload
     assert calls == ["inventory"]
 
 
-async def test_picker_receives_a_pin_even_when_the_shared_index_is_full(tmp_path: Path) -> None:
+async def test_picker_receives_a_pin_even_when_the_shared_index_is_full(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     from copy import deepcopy
 
+    from agent_core.context import planner as planner_module
     from agent_core.context.estimator import ConservativeTokenEstimator
     from agent_core.context.planner import EventContextPlanner
     from agent_core.tools.calculator import CalculatorTool
@@ -180,19 +252,34 @@ async def test_picker_receives_a_pin_even_when_the_shared_index_is_full(tmp_path
     limits = deepcopy(CONFIG)
     limits["classes"]["tool_definitions"]["max_items"] = 1
     limits["classes"]["deferred_tool_index"]["max_items"] = 1
-    planner = EventContextPlanner(
-        factory,
-        registry,
-        ConservativeTokenEstimator(),
-        clock,
+
+    def planner() -> EventContextPlanner:
+        return EventContextPlanner(
+            factory,
+            registry,
+            ConservativeTokenEstimator(),
+            clock,
+            owner,
+            limits,
+            policy_version="contract-policy@1",
+        )
+
+    args = (
+        session(),
+        _agent(["tool.call", "math.calculate"], ["math.calculate"]),
         owner,
-        limits,
-        policy_version="contract-policy@1",
-    )
-    plan = await planner.plan(
-        session(), _agent(["tool.call", "math.calculate"], ["math.calculate"]), owner, _claude()
+        _claude(),
     )
     names = {method.spec.name for method in specs}
+    assert names == set(FINAL_CUT_SKILL_TOOLS)
+    with monkeypatch.context() as previous:
+        previous.setattr(planner_module, "BUILDER_VERSION", "context-builder@16")
+        previous.setattr(planner_module, "is_unindexed_deferred", lambda spec: False)
+        stored = await planner().plan(*args)
+    assert names.issubset(stored.skipped_tool_names)
+    assert "math.calculate" in stored.deferred_tool_names
+    plan = await planner().plan(*args)
+    assert plan.epoch == stored.epoch + 1
     assert names.issubset(plan.deferred_tool_names)
     assert names.isdisjoint(plan.skipped_tool_names)
 

@@ -161,7 +161,11 @@ def map_discovered_tools(
                     idempotency=idempotency,
                     required_scopes=set(config.required_scopes),
                     timeout_seconds=config.timeout_seconds,
-                    maximum_output_bytes=config.maximum_output_bytes,
+                    maximum_output_bytes=(
+                        1_048_576
+                        if paired_editor and remote.name == "inventory"
+                        else config.maximum_output_bytes
+                    ),
                     allow_parallel=False,
                     target_kind="mcp",
                     output_trust=TrustLevel.EXTERNAL_UNTRUSTED,
