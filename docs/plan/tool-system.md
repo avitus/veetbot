@@ -3028,6 +3028,12 @@ The owner-authorized editing worker provides a foreground MCP editing skill
 under a separate read grant on the selected Mac. The API and interactive
 worker compose the operator row when configured with its private socket.
 The Mac returns local playback links and stores versioned plans.
+With `tool.call` enabled, the editing prompt names its required methods and
+they remain callable when the shared deferred-tool index fills. The paired
+connector checks Mac queue support before dispatching review or render work.
+A transient read failure can retry once within the original reply deadline.
+The connector never replays a submission or Final Cut handoff after losing
+its acknowledgement.
 For the exact operator-composed socket row, discovery classifies the original
 method names `inventory`, `excerpt`, `review_excerpts`, `job_status` and `recommend` as low-risk reads of an
 approved MCP resource. The Mac enforces the selected folder and its separate

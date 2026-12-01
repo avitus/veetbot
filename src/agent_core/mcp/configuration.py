@@ -258,6 +258,25 @@ def calendar_server_configs(tenant_id: str, *, enabled: bool = True) -> tuple[MC
     )
 
 
+# These exact methods are advertised together by the operator editing skill.
+# A larger shared tool index must not be able to strand a partially pinned workflow.
+FINAL_CUT_SKILL_TOOLS = tuple(
+    f"mcp.final_cut.{name}"
+    for name in (
+        "inventory",
+        "select_folder",
+        "review_excerpts",
+        "excerpt",
+        "job_status",
+        "recommend",
+        "rough_cut",
+        "revise",
+        "deliver",
+        "reconcile",
+    )
+)
+
+
 def final_cut_config(tenant_id: str, socket_path: str) -> MCPServerConfig:
     """Only the operator supplies the socket connected to the owner's Mac."""
     return MCPServerConfig(
@@ -272,4 +291,12 @@ def final_cut_config(tenant_id: str, socket_path: str) -> MCPServerConfig:
         idempotency=IdempotencyClass.CONDITIONALLY_IDEMPOTENT,
         timeout_seconds=310,
         maximum_output_bytes=32768,
+    )
+
+
+def is_paired_final_cut(config: MCPServerConfig, socket_path: str | None) -> bool:
+    return (
+        config.server_id == "final_cut"
+        and socket_path is not None
+        and config == final_cut_config(config.tenant_id, socket_path)
     )

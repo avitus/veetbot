@@ -55,7 +55,7 @@ from agent_core.ports.persistence import UnitOfWorkFactory
 from agent_core.ports.skills import SkillCatalog
 from agent_core.ports.tools import ToolRegistry
 
-BUILDER_VERSION = "context-builder@16"
+BUILDER_VERSION = "context-builder@17"
 PLAN_EVENT_TYPES = frozenset({"context.plan.created", "context.epoch.rotated"})
 # In priority order: the adapter keeps the earliest a model's breakpoint budget
 # allows. The history window is placed per request by the builder (Section 10.1).
@@ -564,7 +564,14 @@ class EventContextPlanner:
             owner_tools = _named_owner_tools(session, owner_tools)
         # ADR-0261: an unindexed deferral never competes for a definition or an
         # index entry; it is pinned behind tool.call or recorded as skipped.
-        unindexed = [tool for tool in tools if is_unindexed_deferred(tool)]
+        editing_wrapper = _TOOL_CALL_TOOL_NAME in agent.enabled_tools and any(
+            tool.name == _TOOL_CALL_TOOL_NAME for tool in tools
+        )
+        unindexed = [
+            tool
+            for tool in tools
+            if is_unindexed_deferred(tool) and (tool.server_id != "final_cut" or editing_wrapper)
+        ]
         if unindexed:
             tools = [tool for tool in tools if tool not in unindexed]
         if (

@@ -1455,3 +1455,9 @@ sentence is in every session's prefix whether or not a catalog renders, so
 every `context-builder@15` plan fails its stored prefix-hash recheck and
 re-plans once through the ordinary logged epoch rotation. The fifty-turn
 stability script holds one prefix under its existing 1,640 bytes of padding.
+
+## Editing tool selection
+
+Context builder `context-builder@17` rotates a stored plan once so that
+sessions with a full shared index can reach the paired Final Cut tools
+through the editing skill ([ADR-0359](../adr/0359-mac-final-cut-editing.md)).

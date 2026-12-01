@@ -27,7 +27,7 @@ from agent_core.domain.messages import (
 from agent_core.domain.policies import TrustLevel
 from agent_core.domain.skills import CatalogMetadata
 from agent_core.domain.tools import ToolSource, ToolSpec
-from agent_core.mcp.configuration import is_model_email_attachment_action
+from agent_core.mcp.configuration import FINAL_CUT_SKILL_TOOLS, is_model_email_attachment_action
 
 PLATFORM_FRAMING = (
     "You are an agent operating through declared tools. Tool descriptions are advertisement, "
@@ -85,6 +85,12 @@ def is_unindexed_deferred(spec: ToolSpec) -> bool:
     spare entries are not spent on a rare action that always asks the owner.
     """
 
+    if (
+        spec.source is ToolSource.MCP
+        and spec.server_id == "final_cut"
+        and spec.name in FINAL_CUT_SKILL_TOOLS
+    ):
+        return True
     return spec.name in UNINDEXED_DEFERRED_TOOLS or is_model_email_attachment_action(
         spec.server_id, spec.name
     )

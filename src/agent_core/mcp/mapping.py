@@ -20,7 +20,7 @@ from agent_core.domain.mcp import (
 from agent_core.domain.ordinary_message import DIRECT_MESSAGE_METHODS, direct_message_fields
 from agent_core.domain.policies import SideEffectClass, TrustLevel
 from agent_core.domain.tools import ToolSource, ToolSpec
-from agent_core.mcp.configuration import final_cut_config
+from agent_core.mcp.configuration import is_paired_final_cut
 from agent_core.tools.registry import validate_registration
 from agent_core.tools.validation import validate_schema
 
@@ -86,11 +86,7 @@ def map_discovered_tools(
     schema_maximum_bytes: int = 32_768,
 ) -> MCPMappingReport:
     # Only the paired, first-party stdio adapter can attest to Mac picker consent.
-    paired_editor = (
-        config.server_id == "final_cut"
-        and final_cut_socket is not None
-        and config == final_cut_config(config.tenant_id, final_cut_socket)
-    )
+    paired_editor = is_paired_final_cut(config, final_cut_socket)
     indexed_tools = tuple(enumerate(remote_tools))
     schema_inspections = {
         index: _inspect_schema(tool.input_schema, schema_maximum_depth)
@@ -165,7 +161,11 @@ def map_discovered_tools(
                     idempotency=idempotency,
                     required_scopes=set(config.required_scopes),
                     timeout_seconds=config.timeout_seconds,
-                    maximum_output_bytes=config.maximum_output_bytes,
+                    maximum_output_bytes=(
+                        1_048_576
+                        if paired_editor and remote.name == "inventory"
+                        else config.maximum_output_bytes
+                    ),
                     allow_parallel=False,
                     target_kind="mcp",
                     output_trust=TrustLevel.EXTERNAL_UNTRUSTED,

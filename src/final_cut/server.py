@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import argparse
 import json
-import socket
+import time
 from pathlib import Path
 from typing import Annotated
 
@@ -12,8 +12,10 @@ from mcp.server import MCPServer
 from mcp.types import CallToolResult, TextContent
 from pydantic import WithJsonSchema
 
+from final_cut.connection import EditorConnectionError, exchange, queue_problem
 from final_cut.plan import Change, Handle, Shot
 from final_cut.protocol import (
+    EDITING_PROTOCOL,
     Cut,
     Evidence,
     Excerpt,
@@ -59,28 +61,37 @@ def create_server(endpoint: Path) -> MCPServer:
     server = MCPServer("final_cut")
 
     def call(request: Request) -> CallToolResult:
-        with socket.socket(socket.AF_UNIX) as sock:
-            sock.settimeout(300)
-            try:
-                sock.connect(str(endpoint))
-            except OSError:
-                return error("Mac offline. Start its editor and reconnect the socket.")
-            try:
-                sock.sendall(request.model_dump_json().encode() + b"\n")
-                with sock.makefile("rb") as stream:
-                    line = stream.readline(131072)
-                    result = json.loads(line)
-                    if not isinstance(result, dict) or not line.endswith(b"\n"):
-                        raise ValueError("Incomplete reply.")
-            except (OSError, ValueError):
-                message = (
-                    "Inventory reply lost. Reconnect the Mac and inspect a smaller folder."
-                    if isinstance(request, Inventory)
-                    else "Mac acknowledgement lost. Check the version before retrying any handoff."
-                )
-                return error(message, uncertain=True)
+        deadline = time.monotonic() + 300
+        try:
+            if isinstance(request, (Excerpt, ReviewExcerpts, Cut, Revision)):
+                problem = queue_problem(endpoint, request.grant, deadline)
+                if problem:
+                    return CallToolResult(
+                        content=[TextContent(type="text", text=problem["next_step"])],
+                        structured_content={"effect_status": "not_applied", **problem},
+                        is_error=True,
+                    )
+            result = exchange(endpoint, request, deadline)
+            if (
+                isinstance(request, Inventory)
+                and "grant" in result
+                and result.get("editing_protocol") != EDITING_PROTOCOL
+            ):
+                try:
+                    problem = queue_problem(endpoint, result["grant"], deadline)
+                except EditorConnectionError as exc:
+                    problem = {"status": exc.status, "next_step": str(exc)}
+                if problem:
+                    # The owner needs the blocker before reading a large, captured clip list.
+                    result = {**problem, **{k: v for k, v in result.items() if k not in problem}}
+        except EditorConnectionError as exc:
+            failure = error(str(exc), uncertain=exc.uncertain)
+            if isinstance(request, (Inventory, Excerpt, ReviewExcerpts, Cut, Revision, JobStatus)):
+                assert failure.structured_content is not None
+                failure.structured_content["status"] = exc.status
+            return failure
         if "error" in result:
-            return error(str(result["error"]), uncertain=isinstance(request, Handoff))
+            return error(str(result["error"]), uncertain=isinstance(request, (Handoff, Inventory)))
         return CallToolResult(
             content=[TextContent(type="text", text=json.dumps(result))], structured_content=result
         )
@@ -89,7 +100,18 @@ def create_server(endpoint: Path) -> MCPServer:
     def editing() -> str:
         """Edit and revise a highlight reel on the owner's Final Cut Mac."""
         return (
-            "Inspect the current selection or ask the owner to choose one. Excerpt candidate "
+            "Call mcp.final_cut.inventory first for the current selection. Use select_folder for a "
+            "missing grant or a requested new folder. A typed path does not grant access. "
+            "Invoke these methods with tool.call under the mcp.final_cut prefix: "
+            "inventory(), select_folder(), review_excerpts(grant, shots), "
+            "excerpt(grant, clip, first, end, analyze), job_status(grant, job), "
+            "recommend(grant, evidence, seconds, brief), rough_cut(grant, shots), "
+            "revise(grant, version, changes), deliver(grant, version), reconcile(grant, version). "
+            "Each shot needs clip, first and end. Use IDs from inventory. "
+            "If inventory reports a readiness blocker, report it before preparing shot lists. "
+            "Report its next_step. Reviews run under the folder grant. Only an approval card "
+            "means approval is pending. Report a job as queued only with a receipt. "
+            "Excerpt candidate "
             "ranges from the motion_audio candidates once every source range has been analyzed. "
             "Use analyze=true. Retry failed ranges; report remaining clip/frame gaps. "
             "Queue nominated ranges together using review_excerpts. For every queued job, "
@@ -189,4 +211,19 @@ def create_server(endpoint: Path) -> MCPServer:
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("socket", type=Path)
-    create_server(parser.parse_args().socket).run(transport="stdio")
+    parser.add_argument(
+        "--check-worker",
+        action="store_true",
+        help="Check the current editing protocol without accessing footage.",
+    )
+    args = parser.parse_args()
+    if args.check_worker:
+        try:
+            problem = queue_problem(args.socket, None, time.monotonic() + 5)
+        except EditorConnectionError as exc:
+            parser.exit(1, f"{exc}\n")
+        if problem:
+            parser.exit(1, f"{problem['next_step']}\n")
+        print(f"Editing protocol {EDITING_PROTOCOL} ready.")
+    else:
+        create_server(args.socket).run(transport="stdio")

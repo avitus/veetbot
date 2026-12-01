@@ -13,6 +13,11 @@ can choose a smaller folder. If the picker was cancelled or the worker
 restarted during selection, ask to select the folder again. Grant-scoped
 access pauses until the new selection completes.
 
+For an existing selection, Chat checks inventory first. It can reuse the grant
+and the completed scan. If the editing worker needs an update, Chat reports
+that before choosing review ranges. A queue receipt confirms that a review
+was submitted. A pending approval has a card in Chat.
+
 Leave **Share transcripts and descriptions with the chat model** unchecked
 to keep the analysis local. Checking it allows the configured chat model
 to receive those notes. Source media, contact sheets, proxies and renders
@@ -195,6 +200,31 @@ Access to either socket grants the caller the authority of this paired owner.
 Limit the hosted socket and its parent directory to the Veetbot service account.
 When changing Macs, revoke the old folder grant and disconnect its tunnel
 before restarting both services with the replacement socket.
+The Mac editing worker is installed independently of the hosted services.
+After installing the worker from the matching release, verify the pairing
+from the hosted connector environment with its configured socket:
+
+```sh
+python -m final_cut.server --check-worker "$AGENT_FINAL_CUT_SOCKET"
+```
+
+The check asks the connected worker for its protocol version and exits
+successfully on a match. It can run without a selected folder and does not
+open a picker or submit an edit. If an older Mac already supports background
+jobs, Chat can verify that support with a read-only job lookup under the
+current grant. Looking up an existing job receipt goes directly to the Mac,
+even across a protocol change. A Mac that predates the queue needs a worker update. Keep
+the editor state directory when upgrading to preserve the grant, coverage
+and saved cuts. A failed connection check calls for checking the worker and
+tunnel. Resubmitting a render after a lost receipt can create another job.
+
+Chat can read a large clip inventory in sections through the capture reader.
+The Mac connector accepts inventory replies up to 1 MiB and reports an
+oversized reply as an error. Reading inventory can finish a pending folder
+choice. If that reply is lost, check the existing selection with inventory
+before opening the picker again. A slow stream of bytes shares the same deadline
+as the initial connection and any read retry.
+
 No raw media travels through this connection. The Mac worker reclaims its
 own stale socket on restart. If the SSH tunnel leaves a stale socket at
 the remote end, confirm it has no listener before removing it and reconnecting.
