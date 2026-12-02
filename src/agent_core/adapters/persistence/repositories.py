@@ -1520,6 +1520,21 @@ class PostgresToolInvocationRepository:
         ).one_or_none()
         return None if row is None else invocation_to_domain(row)
 
+    async def has_succeeded(self, run_id: UUID, tool_name: str, principal: Principal) -> bool:
+        await self._runs.get(run_id, principal)
+        return (
+            await self._session.scalar(
+                select(ToolInvocationRow.id)
+                .where(
+                    ToolInvocationRow.run_id == run_id,
+                    ToolInvocationRow.tool_name == tool_name,
+                    ToolInvocationRow.status == ToolInvocationStatus.SUCCEEDED.value,
+                )
+                .limit(1)
+            )
+            is not None
+        )
+
     async def has_uncertain_non_idempotent(
         self,
         run_id: UUID,

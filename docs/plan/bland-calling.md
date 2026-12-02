@@ -232,7 +232,9 @@ per-call callback and inbound results through the number's callback.
 A call the owner asks for in Chat is reported in that conversation. Each
 dispatch is marked `follow_up: wanted` at creation; one without the marker is
 never reported. The placing turn acknowledges an accepted dispatch and finishes
-without polling. The maintenance pass reads marked dispatches every pass,
+without polling. A successful tool invocation in the placing run supplies the
+same acknowledgement after a sandbox bridge call or a browser recovery read.
+The maintenance pass reads marked dispatches every pass,
 using only the closed status and whether content has arrived. Once the status is
 final it queues one run in the placing conversation and records `queued` on
 the dispatch in the same transaction.

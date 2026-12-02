@@ -497,7 +497,9 @@ and no retry is added.
 
 The authorization check distinguishes a compound topic followed by an ordinary
 status phrase in assistant text (for example, “security and authorization:
-unchanged from last month”). Only fixed prose phrases qualify. Standalone
+unchanged from last month”). Only fixed prose phrases qualify. An ambiguous
+text delta waits for qualifying words from the same output item before delivery.
+Standalone
 headers, assignments, opaque values and credentials elsewhere in the same
 message are still checked. The inspection does not change the delivered text.
 

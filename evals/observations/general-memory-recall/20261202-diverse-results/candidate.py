@@ -21,19 +21,24 @@ def same_payload(left: RecalledBelief, right: RecalledBelief) -> bool:
         shared += 1
     if shared < 4 or 2 * shared < max(len(a), len(b)):
         return False
-    a = a[: len(a) - shared]
-    b = b[: len(b) - shared]
+    end_a = len(a) - shared
+    end_b = len(b) - shared
     common = 0
-    for x, y in zip(a, b, strict=False):
+    for x, y in zip(a[:end_a], b[:end_b], strict=False):
         if x != y:
             break
         common += 1
 
-    def is_label_span(span: list[str], subject: str) -> bool:
+    def within_subject(statement: list[str], end: int, subject: str) -> bool:
         label = words(subject)
-        return any(label[i : i + len(span)] == span for i in range(len(label) + 1))
+        return bool(label) and any(
+            statement[i : i + len(label)] == label
+            for i in range(max(0, end - len(label)), common + 1)
+        )
 
-    return is_label_span(a[common:], left.subject) and is_label_span(b[common:], right.subject)
+    if a == b:
+        return True
+    return within_subject(a, end_a, left.subject) and within_subject(b, end_b, right.subject)
 
 
 def diversify(

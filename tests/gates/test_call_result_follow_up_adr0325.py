@@ -16,12 +16,14 @@ from agent_core.adapters.determinism import FixedClock
 from agent_core.adapters.models.fake import FakeModelProvider
 from agent_core.application.call_authorization import _PHONE_NUMBER
 from agent_core.bootstrap import Composition, build
+from agent_core.domain.browser import BrowserObservation, BrowserProviderError
 from agent_core.domain.calls import call_reference
 from agent_core.domain.errors import ConflictError
 from agent_core.domain.mcp import MCPCallResult
 from agent_core.domain.messages import FakeModelScript, ScriptedToolCall, ScriptedTurn, StopReason
 from agent_core.domain.runs import Run, RunStatus
 from agent_core.domain.views import TextContentBlock
+from agent_core.execution.manager import SandboxManager
 from agent_core.ports.dispatch import RunDispatcher
 from tests.contract.test_bland_client_contract import CALL_ID, RECIPIENT
 from tests.gates.test_browser_task_budget_adr0130 import _bound_session
@@ -36,6 +38,7 @@ from tests.gates.test_owner_requested_calls import (
     settle,
 )
 from tests.unit.test_browser_tools import FakeBrowserProvider
+from tests.unit.test_code_mode import _Manager as ScriptedSandbox
 
 REPORT = "She answered and said she was awake."
 
@@ -477,3 +480,60 @@ async def test_a_dispatch_failure_does_not_end_the_pass() -> None:
         first_call.session_id,
         second_call.session_id,
     }
+
+
+async def test_placement_through_the_script_bridge_requests_only_acknowledgement(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    factory = await call_factory(read_tools=True)
+    manager = ScriptedSandbox([("mcp.bland_call.start_call", arguments())])
+    monkeypatch.setattr(SandboxManager, "execute_for", manager.execute_for)
+    conversation = turns(report=False)
+    conversation[0].tool_calls = [
+        ScriptedToolCall(
+            name="sandbox.run_code", arguments={"code": "print('placing call')"}, call_id="script"
+        )
+    ]
+    async with build(
+        settings=call_settings(code_mode_enabled=True),
+        script=FakeModelScript(turns=conversation),
+        fixed_clock_at=NOW,
+        sequential_ids=True,
+        mcp_client_factory=factory,
+    ) as app:
+        await place(app)
+        model = cast(FakeModelProvider, app.executor._model_provider)
+        assert placed(factory) == 1
+        assert model.requests[-1].tool_choice == "none"
+
+
+async def test_placement_followed_by_a_browser_recovery_requests_only_acknowledgement() -> None:
+    class ChangedPage(FakeBrowserProvider):
+        async def observe(self) -> BrowserObservation:
+            if self.observation_count == 0:
+                self.observation_count += 1
+                raise BrowserProviderError("tool.browser.page_changed", retryable=False)
+            return await super().observe()
+
+    factory = await call_factory(read_tools=True)
+    browser = ChangedPage()
+    conversation = turns(report=False)
+    conversation[0].tool_calls.append(
+        ScriptedToolCall(name="browser.observe", arguments={}, call_id="read-page")
+    )
+    async with build(
+        settings=call_settings(),
+        script=FakeModelScript(turns=conversation),
+        fixed_clock_at=NOW,
+        sequential_ids=True,
+        browser_provider_override=browser,
+        mcp_client_factory=factory,
+    ) as app:
+        chat = await _bound_session(app)
+        placing = await app.runs.submit(f"Call Cheryl at {RECIPIENT}.", chat)
+        run = await asyncio.wait_for(app.runs.wait_terminal(placing), timeout=5)
+        assert run.status is RunStatus.COMPLETED, run.failure
+        assert browser.observation_count == 2
+        assert placed(factory) == 1
+        model = cast(FakeModelProvider, app.executor._model_provider)
+        assert model.requests[-1].tool_choice == "none"

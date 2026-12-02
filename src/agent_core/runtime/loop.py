@@ -663,7 +663,7 @@ def _loop_synthesis_needed(context: RunContext) -> bool:
 
 
 def latest_tool_turn(
-    conversation: Sequence[ConversationItem], *, successful_only: bool = False
+    conversation: Sequence[ConversationItem],
 ) -> tuple[list[ToolCallItem], set[str]]:
     """Return the most recent batch of calls and the IDs its trailing results answered."""
     end = len(conversation)
@@ -673,23 +673,18 @@ def latest_tool_turn(
     while start and isinstance(conversation[start - 1], ToolCallItem):
         start -= 1
     calls = [item for item in conversation[start:end] if isinstance(item, ToolCallItem)]
-    answered = {
-        item.call_id
-        for item in conversation[end:]
-        if isinstance(item, ToolResultItem) and (not successful_only or not item.is_error)
-    }
+    answered = {item.call_id for item in conversation[end:] if isinstance(item, ToolResultItem)}
     return calls, answered
 
 
-def _just_dispatched_call(context: RunContext) -> bool:
-    if not context.owner_call_chat:
+async def _just_dispatched_call(context: RunContext) -> bool:
+    """A successful placement belongs to this run regardless of the outer tool batch."""
+    if not context.owner_call_chat or not context.run.tool_call_count:
         return False
-    calls, succeeded = latest_tool_turn(context.checkpoint.conversation, successful_only=True)
-    for call in calls:
-        name = call.arguments.get("name") if call.name == "tool.call" else call.name
-        if name == "mcp.bland_call.start_call" and call.call_id in succeeded:
-            return True
-    return False
+    async with context.uow_factory() as uow:
+        return await uow.invocations.has_succeeded(
+            context.run.id, "mcp.bland_call.start_call", context.principal
+        )
 
 
 def _synthesis_only_request(
@@ -1701,7 +1696,7 @@ async def run_loop(context: RunContext) -> RunOutcome:
             if context.checkpoint.working_state.get("browser_workflow_report_only")
             else _synthesis_reserve_dimension(context.run, now=context.clock.now())
         )
-        if _just_dispatched_call(context):
+        if await _just_dispatched_call(context):
             synthesis_reserve = "call_dispatched"
         context.budgets.check(context.run, BudgetScope.STEP)
         if synthesis_reserve is None:

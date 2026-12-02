@@ -568,7 +568,9 @@ The optional five-minute reliability check also scans the most recent 1,024
 fingerprint-bearing messages across the named application systemd units. The
 journal window defaults to 24 hours and is independent of the run-rate window.
 The scanner has a twenty-second deadline, an eight MiB input budget and a
-bounded line reader. The report marks a truncated window or unavailable journal.
+bounded line reader. These limits apply across the selected units before tenant
+and owner correlation. Other runs can fill the sample and leave an owner's
+recurrence undetected. The report marks a truncated window or unavailable journal.
 A journal read failure still allows the database alarms to commit and makes the
 command exit unsuccessfully.
 

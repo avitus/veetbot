@@ -259,3 +259,26 @@ async def test_failed_event_error_is_still_scanned() -> None:
         "protocol_field_path": "error.message",
         "protocol_detector": "provider_key",
     }
+
+
+@pytest.mark.parametrize("split", ["Security and ", "Security and authorization: unchanged"])
+async def test_authorization_status_is_independent_of_chunk_boundaries(split: str) -> None:
+    """Provider chunking preserves the same visible prose and event sequence."""
+    sentence = "Security and authorization: unchanged from last month."
+    events: list[ModelEvent] = [text(0, 0, split), text(1, 0, sentence[len(split) :]), completed(2)]
+    assert [event async for event in validated_stream(source(*events))] == events
+
+
+async def test_status_split_at_each_character_keeps_the_original_events() -> None:
+    sentence = "Security and authorization: strengthened by independent checks."
+    events: list[ModelEvent] = [text(i, 0, char) for i, char in enumerate(sentence)]
+    events.append(completed(len(events)))
+    assert [event async for event in validated_stream(source(*events))] == events
+
+
+async def test_unfinished_status_cannot_borrow_words_from_another_item() -> None:
+    ambiguous = text(0, 0, "Security and authorization: unchanged")
+    events: list[ModelEvent] = [ambiguous, text(1, 1, " from last month."), completed(2)]
+    with pytest.raises(ModelStreamError, match="credential-shaped"):
+        async for _ in validated_stream(source(*events)):
+            pytest.fail("The ambiguous heading was delivered before its item qualified it")

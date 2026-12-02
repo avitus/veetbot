@@ -2292,28 +2292,35 @@ To activate the optional application alarm after review and deployment:
 
 1. Verify the PostgreSQL schema is current and the existing notification
    dispatcher and approved delivery destination work. Run the read-only report.
-2. Install `deploy/systemd/veetbot-reliability.service` and
-   `deploy/systemd/veetbot-reliability.timer` in `/etc/systemd/system/` as root.
-   These are operator-managed host units; delivery does not enable them.
-3. Install `deploy/ops/reliability.env.example` as
-   `/etc/veetbot/reliability.env`, owned by root and mode `0600`. On first
-   installation or upgrade, copy the database URL, deployment and authentication
-   modes, owner tenant and principal IDs, and notification dispatch flag from
-   the protected deployment configuration. The timer reads this dedicated file
-   and release metadata. Its unit grants journal access to the monitor process.
-   Review the one-hour run window, ten-outcome minimum, twenty-percent failure
-   rate, three internal errors and 120-second queue threshold. The independent
-   journal window defaults to 24 hours. Set `AGENT_RELIABILITY_MONITOR_ENABLED=1`
-   when the notification destination is ready.
+2. For an upgrade of an enabled monitor, stop its timer and let any active
+   check finish. Save protected copies of the working unit and dedicated
+   environment file. Keep those copies with the previous release's rollback
+   instructions. Prepare the new configuration before replacing the unit.
+3. Create or update `/etc/veetbot/reliability.env` from
+   `deploy/ops/reliability.env.example`, owned by root and mode `0600`.
+   Copy the database URL, deployment and authentication modes, owner tenant
+   and principal IDs, and notification dispatch flag from the protected
+   deployment configuration. Preserve the approved thresholds and verify the
+   notification destination. Set `AGENT_RELIABILITY_MONITOR_ENABLED=1` for
+   the trial check. Install the matching release's
+   `deploy/systemd/veetbot-reliability.service` and
+   `deploy/systemd/veetbot-reliability.timer` in `/etc/systemd/system/`.
+   The service process receives host-wide journal read access through
+   `systemd-journal`. Enable it only on a host where that access is approved.
+   The fixed unit list and owner filtering apply to the report.
 4. Run `sudo systemctl daemon-reload`, then
    `sudo systemctl start veetbot-reliability.service`. Inspect the journal and
    outbox delivery. Exit 0 means no current threshold breach, 2 means a degraded
    observation was recorded, and 1 means the check could not complete. The unit
    accepts 2 as a successful measurement; timeouts remain failures.
 5. Enable recurrence with
-   `sudo systemctl enable --now veetbot-reliability.timer`. Disable it with
-   `sudo systemctl disable --now veetbot-reliability.timer` and reset the flag
-   to `0` before rolling back to a release without this command.
+   `sudo systemctl enable --now veetbot-reliability.timer`. If the trial
+   fails, keep the timer stopped while correcting the configuration. For a
+   rollback, stop the timer, restore the application release and its matching
+   saved unit and protected environment file, run `sudo systemctl daemon-reload`,
+   then start the service once and verify the database alarms before restarting
+   the timer. For a release without a monitor, disable the timer and reset the
+   enable flag to `0`.
 
 `agent run reliability --journal-hours 24 --json` performs the incident investigation
 read-only in an operator environment with the configured owner and journal access.

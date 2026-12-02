@@ -1008,6 +1008,16 @@ class InMemoryToolInvocationRepository:
                 return None
             return self._invocations[invocation_id].model_copy(deep=True)
 
+    async def has_succeeded(self, run_id: UUID, tool_name: str, principal: Principal) -> bool:
+        await self._runs.get(run_id, principal)
+        async with self._lock:
+            return any(
+                row.run_id == run_id
+                and row.tool_name == tool_name
+                and row.status is ToolInvocationStatus.SUCCEEDED
+                for row in self._invocations.values()
+            )
+
     async def has_uncertain_non_idempotent(
         self,
         run_id: UUID,

@@ -74,3 +74,9 @@ def test_a_value_repeated_from_the_label_remains_part_of_the_offer():
     ]
     rows.append(row(10, "Blank request."))
     assert diversify(rows, budget=7, dense_ids=[10]) == rows
+
+
+def test_distinct_delivery_values_that_match_subject_numbers_keep_their_places():
+    rows = [row(n, f"Dispatch takes {n} days for the same replacement part.") for n in range(1, 9)]
+    rows.append(row(9, "An independent compatibility fact."))
+    assert diversify(rows, budget=7, dense_ids=[9]) == rows
