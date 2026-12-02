@@ -11,7 +11,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from agent_core.domain.agents import Principal
 from agent_core.domain.runs import FailureReason, RunStatus
-from agent_core.observability.journal import JournalFailure, investigate
+from agent_core.observability.journal import JournalFailure, JournalIncident, investigate
 from agent_core.observability.reliability import FailureGroup, ReliabilityReport
 
 _SCOPE = "s.tenant_id = :tenant and s.principal_id = :principal"
@@ -101,17 +101,7 @@ async def read_reliability_report(
     [tools] = await rows(_TOOLS)
     [models] = await rows(_MODELS)
     outcomes = totals.completed + totals.failed
-    incidents = []
-    if journal:
-        owned = await session.execute(
-            text("""
-            select r.id, r.status from runs r join sessions s on s.id=r.session_id
-            where s.tenant_id=:tenant and s.principal_id=:principal
-            and r.id=any(cast(:run_ids as uuid[]))
-        """),
-            {**parameters, "run_ids": list({row.run_id for row in journal})},
-        )
-        incidents = investigate(journal, {row.id: RunStatus(row.status) for row in owned})
+    incidents = await read_journal_incidents(session, principal, journal) if journal else []
     return ReliabilityReport(
         incidents=incidents,
         since=since,
@@ -143,6 +133,25 @@ async def read_reliability_report(
         ],
         failure_groups_truncated=len(failures) > 50,
     )
+
+
+async def read_journal_incidents(
+    session: AsyncSession, principal: Principal, journal: list[JournalFailure]
+) -> list[JournalIncident]:
+    """Correlate a bounded journal sample with runs visible to this owner."""
+    owned = await session.execute(
+        text("""
+            select r.id, r.status from runs r join sessions s on s.id=r.session_id
+            where s.tenant_id=:tenant and s.principal_id=:principal
+            and r.id=any(cast(:run_ids as uuid[]))
+        """),
+        {
+            "tenant": principal.tenant_id,
+            "principal": principal.principal_id,
+            "run_ids": list({row.run_id for row in journal}),
+        },
+    )
+    return investigate(journal, {row.id: RunStatus(row.status) for row in owned})
 
 
 async def reliability_report(

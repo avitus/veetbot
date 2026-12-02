@@ -572,7 +572,9 @@ bounded line reader. These limits apply across the selected units before tenant
 and owner correlation. Other runs can fill the sample and leave an owner's
 recurrence undetected. The report marks a truncated window or unavailable journal.
 A journal read failure still allows the database alarms to commit and makes the
-command exit unsuccessfully.
+command exit unsuccessfully. Database alarm transitions commit before journal
+correlation and incident delivery. An incident-write failure leaves those alarms
+durable and permits a later timer tick to retry the incident.
 
 Two error-level observations sharing a release and fingerprint trigger a
 read-only investigation. Only records carrying the configured tenant and a run

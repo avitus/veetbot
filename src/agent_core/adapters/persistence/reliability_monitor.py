@@ -4,13 +4,17 @@ from __future__ import annotations
 
 import hashlib
 import json
-from collections.abc import Callable
+from collections.abc import AsyncIterator, Callable
+from contextlib import asynccontextmanager
 from datetime import timedelta
 
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
-from agent_core.adapters.persistence.reliability_report import read_reliability_report
+from agent_core.adapters.persistence.reliability_report import (
+    read_journal_incidents,
+    read_reliability_report,
+)
 from agent_core.domain.agents import Principal
 from agent_core.domain.events import ProcessEvent
 from agent_core.domain.notifications import (
@@ -53,63 +57,15 @@ async def check_reliability(
     scope = hashlib.sha256(
         json.dumps([principal.tenant_id, principal.principal_id]).encode()
     ).hexdigest()
-    async with sessions() as session, session.begin():
-        await session.execute(text("SET LOCAL statement_timeout = '10s'"))
-        await session.execute(text("SET LOCAL lock_timeout = '5s'"))
-        await session.execute(
-            text("select pg_advisory_xact_lock(hashtextextended(:scope, 0))"),
-            {"scope": "reliability:" + scope},
-        )
+    async with _owner_transaction(sessions, scope) as session:
         # READ COMMITTED intentionally reads episode state after acquiring the lock.
         now = clock.now()
         report = await read_reliability_report(
-            session, now - timedelta(hours=hours), now, principal=principal, journal=journal
+            session, now - timedelta(hours=hours), now, principal=principal
         )
         degraded = degraded_signals(report, thresholds)
         outbox = outbox_factory(session)
         events = events_factory(session)
-        for incident in report.incidents:
-            key = f"ops.incident:{scope}:{incident.release_id}:{incident.fingerprint}"
-            if await events.get_by_derivation(key) is not None:
-                continue
-            notification_id = ids.new_id()
-            await events.append(
-                ProcessEvent(
-                    id=ids.new_id(),
-                    created_at=now,
-                    event_type="ops.incident.investigated",
-                    actor_type="operator",
-                    actor_id=principal.principal_id,
-                    derivation_key=key,
-                    payload={
-                        "tenant_id": principal.tenant_id,
-                        "principal_id": principal.principal_id,
-                        "incident": incident.model_dump(mode="json"),
-                    },
-                )
-            )
-            await outbox.enqueue(
-                NewNotification(
-                    id=notification_id,
-                    tenant_id=principal.tenant_id,
-                    principal_id=principal.principal_id,
-                    kind=NotificationKind.OPS_ALERT,
-                    dedupe_key=key,
-                    priority=10,
-                    payload=NotificationPayload(
-                        kind=NotificationKind.OPS_ALERT,
-                        title=NOTIFICATION_TITLES[NotificationKind.OPS_ALERT],
-                        signal="recurring_error",
-                        severity=NotificationSeverity.WARN,
-                        reason_code=f"ops.recurring_error.{incident.outcome}",
-                        release_id=incident.release_id,
-                        notification_id=notification_id,
-                    ),
-                    expires_at=now + timedelta(hours=24),
-                    next_attempt_at=now,
-                    created_at=now,
-                )
-            )
         for signal in SIGNALS:
             previous = (
                 await session.execute(
@@ -186,4 +142,68 @@ async def check_reliability(
                     },
                 )
             )
+    if not journal:
         return report
+
+    # Commit the database alarms before any incident-specific query or write.
+    async with _owner_transaction(sessions, scope) as session:
+        incidents = await read_journal_incidents(session, principal, journal)
+        outbox = outbox_factory(session)
+        events = events_factory(session)
+        for incident in incidents:
+            key = f"ops.incident:{scope}:{incident.release_id}:{incident.fingerprint}"
+            if await events.get_by_derivation(key) is not None:
+                continue
+            notification_id = ids.new_id()
+            await events.append(
+                ProcessEvent(
+                    id=ids.new_id(),
+                    created_at=now,
+                    event_type="ops.incident.investigated",
+                    actor_type="operator",
+                    actor_id=principal.principal_id,
+                    derivation_key=key,
+                    payload={
+                        "tenant_id": principal.tenant_id,
+                        "principal_id": principal.principal_id,
+                        "incident": incident.model_dump(mode="json"),
+                    },
+                )
+            )
+            await outbox.enqueue(
+                NewNotification(
+                    id=notification_id,
+                    tenant_id=principal.tenant_id,
+                    principal_id=principal.principal_id,
+                    kind=NotificationKind.OPS_ALERT,
+                    dedupe_key=key,
+                    priority=10,
+                    payload=NotificationPayload(
+                        kind=NotificationKind.OPS_ALERT,
+                        title=NOTIFICATION_TITLES[NotificationKind.OPS_ALERT],
+                        signal="recurring_error",
+                        severity=NotificationSeverity.WARN,
+                        reason_code=f"ops.recurring_error.{incident.outcome}",
+                        release_id=incident.release_id,
+                        notification_id=notification_id,
+                    ),
+                    expires_at=now + timedelta(hours=24),
+                    next_attempt_at=now,
+                    created_at=now,
+                )
+            )
+    return report.model_copy(update={"incidents": incidents})
+
+
+@asynccontextmanager
+async def _owner_transaction(
+    sessions: async_sessionmaker[AsyncSession], scope: str
+) -> AsyncIterator[AsyncSession]:
+    async with sessions() as session, session.begin():
+        await session.execute(text("SET LOCAL statement_timeout = '10s'"))
+        await session.execute(text("SET LOCAL lock_timeout = '5s'"))
+        await session.execute(
+            text("select pg_advisory_xact_lock(hashtextextended(:scope, 0))"),
+            {"scope": "reliability:" + scope},
+        )
+        yield session

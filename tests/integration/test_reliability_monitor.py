@@ -95,3 +95,69 @@ async def test_reliability_monitor_deduplicates_concurrent_checks_and_records_re
             assert all("Synthetic" not in event.model_dump_json() for event in events)
         finally:
             await engine.dispose()
+
+
+async def test_incident_delivery_failure_preserves_database_alarm_and_retries_atomically(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from agent_core.adapters.persistence.notifications import PostgresNotificationOutbox
+    from agent_core.domain.notifications import NewNotification
+    from agent_core.observability.journal import JournalFailure
+
+    settings = replace(
+        database_settings(), notification_api_enabled=True, notification_dispatch_enabled=True
+    )
+    async with build(
+        settings=settings,
+        storage="postgres",
+        script=FakeModelScript(turns=[ScriptedTurn(text="Ok")]),
+    ) as app:
+        await _complete(app, "Synthetic task")
+        check = getattr(app, "reliability_check", None)
+        assert check is not None
+        engine = create_engine(settings.database_url)
+        try:
+            async with engine.begin() as connection:
+                run_id = (
+                    await connection.execute(text("update runs set status='FAILED' returning id"))
+                ).scalar_one()
+            failure = JournalFailure(
+                run_id,
+                "20261202-120000-abcdef1",
+                "a" * 64,
+                "service_error",
+                "RuntimeError",
+                None,
+                None,
+                (),
+            )
+            thresholds = ReliabilityThresholds(minimum_outcomes=1)
+            enqueue = PostgresNotificationOutbox.enqueue
+
+            async def interrupt(
+                outbox: PostgresNotificationOutbox, notification: NewNotification
+            ) -> Any:
+                if notification.payload.signal == "recurring_error":
+                    raise RuntimeError("Synthetic incident delivery failure")
+                return await enqueue(outbox, notification)
+
+            with monkeypatch.context() as patch:
+                patch.setattr(PostgresNotificationOutbox, "enqueue", interrupt)
+                with pytest.raises(RuntimeError, match="Synthetic incident"):
+                    await check(1, thresholds, journal=[failure, failure])
+
+            async with app.uow_factory() as uow:
+                assert len(await uow.process_events.list("ops.reliability.transition")) == 1
+                assert await uow.process_events.list("ops.incident.investigated") == []
+            await check(1, thresholds, journal=[failure, failure])
+            await check(1, thresholds, journal=[failure, failure])
+            async with app.uow_factory() as uow:
+                assert len(await uow.process_events.list("ops.incident.investigated")) == 1
+            async with engine.connect() as connection:
+                assert (
+                    await connection.execute(
+                        text("select count(*) from notification_outbox where kind='ops_alert'")
+                    )
+                ).scalar_one() == 2
+        finally:
+            await engine.dispose()

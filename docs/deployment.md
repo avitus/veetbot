@@ -2316,8 +2316,8 @@ To activate the optional application alarm after review and deployment:
 5. Enable recurrence with
    `sudo systemctl enable --now veetbot-reliability.timer`. If the trial
    fails, keep the timer stopped while correcting the configuration. For a
-   rollback, stop the timer, restore the application release and its matching
-   saved unit and protected environment file, run `sudo systemctl daemon-reload`,
+   rollback, stop the timer and wait for the active check to finish. Restore the
+   application release, its matching saved unit and protected environment file. Run `sudo systemctl daemon-reload`,
    then start the service once and verify the database alarms before restarting
    the timer. For a release without a monitor, disable the timer and reset the
    enable flag to `0`.
