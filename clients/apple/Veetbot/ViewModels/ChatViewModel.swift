@@ -1289,7 +1289,7 @@ public final class ChatViewModel: ObservableObject {
     private func loadSessionMessages(
         api: VeetbotAPIClient,
         sessionID: UUID,
-        requestID: UUID
+        requestID: UUID?
     ) async throws -> [SessionMessageView] {
         var messages: [SessionMessageView] = []
         var cursor: String?
@@ -1366,7 +1366,34 @@ public final class ChatViewModel: ObservableObject {
     func refreshScheduledReportHistory() async {
         guard isConfigured, notificationSyncActive, !isReconfiguring,
             historyReconciliationID == nil else { return }
-        try? await reconcileHistory()
+        let selection = selectionRequestID
+        let sessionID = selectedSessionID
+        let previousRun = runState.activeRunID
+        let generation = connectionGeneration
+        do {
+            try await reconcileHistory()
+            guard let api, let sessionID, let previousRun,
+                let latest = history.first(where: { $0.sessionID == sessionID })?.lastRunID,
+                latest != previousRun else { return }
+            func stillOpen() -> Bool {
+                generation == connectionGeneration && selection == selectionRequestID
+                    && sessionID == selectedSessionID && sessionID == loadedNotificationSessionID
+                    && previousRun == runState.activeRunID && runState.runStatus?.isTerminal == true
+                    && !isSending && !runState.hasUnreadFollowUps
+            }
+            guard stillOpen() else { return }
+            let run = try await api.getRun(latest)
+            guard stillOpen(), run.sessionID == sessionID, run.status.isTerminal else { return }
+            let messages = try await loadSessionMessages(api: api, sessionID: sessionID, requestID: selection)
+            guard stillOpen() else { return }
+            watchTasks.cancel()
+            runState.merge(messages: messages)
+            runState.seed(run: run)
+            observedTerminalNotificationRunID = run.id
+            watch(runID: run.id, touchHistoryOnCompletion: false, historical: true)
+        } catch {
+            // The next foreground refresh retries a report that could not be loaded.
+        }
     }
 
     /// Refresh paginated history without overriding newer selections or restoring internal rows.

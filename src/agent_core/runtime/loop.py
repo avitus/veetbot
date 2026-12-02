@@ -36,6 +36,7 @@ from agent_core.domain.failures import log_failure
 from agent_core.domain.memory import RecallQuery
 from agent_core.domain.messages import (
     AssistantMessage,
+    ConversationItem,
     ModelAttempt,
     ModelCompletedEvent,
     ModelEvent,
@@ -121,6 +122,7 @@ class RunContext:
     # ADR-0324: how the terminal transition starts the next run, and what it started.
     promote_follow_ups: PromoteFollowUps | None = None
     promoted_run_id: UUID | None = None
+    owner_call_chat: bool = False
     on_model_event: ModelEventCallback | None = None
     max_internal_attempts: int = 3
     identical_call_threshold: int = 5
@@ -660,6 +662,36 @@ def _loop_synthesis_needed(context: RunContext) -> bool:
     )
 
 
+def latest_tool_turn(
+    conversation: Sequence[ConversationItem], *, successful_only: bool = False
+) -> tuple[list[ToolCallItem], set[str]]:
+    """Return the most recent batch of calls and the IDs its trailing results answered."""
+    end = len(conversation)
+    while end and isinstance(conversation[end - 1], ToolResultItem):
+        end -= 1
+    start = end
+    while start and isinstance(conversation[start - 1], ToolCallItem):
+        start -= 1
+    calls = [item for item in conversation[start:end] if isinstance(item, ToolCallItem)]
+    answered = {
+        item.call_id
+        for item in conversation[end:]
+        if isinstance(item, ToolResultItem) and (not successful_only or not item.is_error)
+    }
+    return calls, answered
+
+
+def _just_dispatched_call(context: RunContext) -> bool:
+    if not context.owner_call_chat:
+        return False
+    calls, succeeded = latest_tool_turn(context.checkpoint.conversation, successful_only=True)
+    for call in calls:
+        name = call.arguments.get("name") if call.name == "tool.call" else call.name
+        if name == "mcp.bland_call.start_call" and call.call_id in succeeded:
+            return True
+    return False
+
+
 def _synthesis_only_request(
     request: ModelRequest, dimension: str, workflow: dict[str, Any] | None = None
 ) -> ModelRequest:
@@ -679,6 +711,11 @@ def _synthesis_only_request(
             "already in the conversation and state any remaining gap."
         )
     )
+    if dimension == "call_dispatched":
+        reason = (
+            "The call was dispatched. Acknowledge it and finish this turn. "
+            "The outcome will be collected after the call ends."
+        )
     extra = ""
     if dimension == "browser_workflow" and workflow and workflow.get("report") == "x_home_briefing":
         from agent_core.runtime.browser_feed import feed_report_control
@@ -1545,6 +1582,14 @@ def guard_tool_turn(
     )
     if context.checkpoint.working_state.get("browser_workflow_report_only"):
         synthesis_reserve = "browser_workflow"
+    if requested_synthesis == "call_dispatched":
+        return _failure(
+            context,
+            FailureReason.MODEL_PERMANENT_ERROR,
+            "UnexpectedToolCall",
+            "The model requested another tool during its dispatch acknowledgement.",
+            step,
+        )
     if requested_synthesis in {"time", "cost"}:
         synthesis_reserve = requested_synthesis
     if synthesis_reserve is not None and (
@@ -1656,6 +1701,8 @@ async def run_loop(context: RunContext) -> RunOutcome:
             if context.checkpoint.working_state.get("browser_workflow_report_only")
             else _synthesis_reserve_dimension(context.run, now=context.clock.now())
         )
+        if _just_dispatched_call(context):
+            synthesis_reserve = "call_dispatched"
         context.budgets.check(context.run, BudgetScope.STEP)
         if synthesis_reserve is None:
             # A run already writing its final answer leaves follow-ups for the
@@ -1727,7 +1774,13 @@ async def run_loop(context: RunContext) -> RunOutcome:
             message = await complete_reply(context, message)
             return RunOutcome(kind=OutcomeKind.COMPLETED, final_message=message)
 
-        guarded = guard_tool_turn(context, turn.tool_calls, step, loop_synthesis=loop_synthesis)
+        guarded = guard_tool_turn(
+            context,
+            turn.tool_calls,
+            step,
+            loop_synthesis=loop_synthesis,
+            requested_synthesis=synthesis_reserve,
+        )
         if guarded is not None:
             return guarded
 

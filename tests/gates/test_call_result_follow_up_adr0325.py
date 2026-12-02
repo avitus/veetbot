@@ -7,21 +7,25 @@ said. The provider's result arrived and was stored; only a push pointed at it.
 
 import asyncio
 from datetime import timedelta
+from typing import Any, cast
 from uuid import UUID
 
 import pytest
 
 from agent_core.adapters.determinism import FixedClock
+from agent_core.adapters.models.fake import FakeModelProvider
 from agent_core.application.call_authorization import _PHONE_NUMBER
 from agent_core.bootstrap import Composition, build
 from agent_core.domain.calls import call_reference
 from agent_core.domain.errors import ConflictError
+from agent_core.domain.mcp import MCPCallResult
 from agent_core.domain.messages import FakeModelScript, ScriptedToolCall, ScriptedTurn, StopReason
 from agent_core.domain.runs import Run, RunStatus
 from agent_core.domain.views import TextContentBlock
 from agent_core.ports.dispatch import RunDispatcher
 from tests.contract.test_bland_client_contract import CALL_ID, RECIPIENT
-from tests.gates.test_call_lifecycle import arguments
+from tests.gates.test_browser_task_budget_adr0130 import _bound_session
+from tests.gates.test_call_lifecycle import SIGNING_FIXTURE, arguments, normalized_call, signed_body
 from tests.gates.test_owner_requested_calls import (
     FIRE_AT,
     NOW,
@@ -31,6 +35,7 @@ from tests.gates.test_owner_requested_calls import (
     placed,
     settle,
 )
+from tests.unit.test_browser_tools import FakeBrowserProvider
 
 REPORT = "She answered and said she was awake."
 
@@ -135,6 +140,95 @@ async def test_chat_reports_the_outcome_in_the_conversation_that_placed_the_call
     assert _PHONE_NUMBER.findall(note) == [], "nothing the number check could read as dialable"
     assert seed.sequence not in {event.sequence for event in shown}
     assert REPORT in str([event.payload for event in shown])
+
+
+@pytest.mark.parametrize("deferred", [False, True], ids=["direct", "tool.call"])
+async def test_browser_bound_chat_reports_once_with_only_call_read_authority(
+    deferred: bool,
+) -> None:
+    factory = await call_factory(read_tools=True)
+    conversation = turns()
+    if deferred:
+        [start] = conversation[0].tool_calls
+        conversation[0].tool_calls = [
+            ScriptedToolCall(
+                name="tool.call",
+                arguments={"name": start.name, "arguments": start.arguments},
+                call_id=start.call_id,
+            )
+        ]
+    script = FakeModelScript(
+        turns=[*conversation, ScriptedTurn(text="Ready.", stop_reason=StopReason.END_TURN)]
+    )
+    async with build(
+        settings=call_settings(),
+        script=script,
+        fixed_clock_at=NOW,
+        sequential_ids=True,
+        browser_provider_override=FakeBrowserProvider(),
+        mcp_client_factory=factory,
+    ) as app:
+        assert app.call_follow_ups is not None
+        chat = await _bound_session(app)
+        placing = await app.runs.submit(f"Call Cheryl at {RECIPIENT}.", chat)
+        run = await app.runs.wait_terminal(placing)
+        assert run.status is RunStatus.COMPLETED, run.failure
+        owner_plan = await app.executor._context_planner.current(chat)
+        assert owner_plan and "browser.navigate" in owner_plan.tool_names
+        model = cast(FakeModelProvider, app.executor._model_provider)
+        assert model.requests[-1].tool_choice == "none"
+        assert await app.call_follow_ups.run_once() == 0
+
+        service = app.services.calls
+        assert service is not None
+        async with app.uow_factory() as uow:
+            [dispatch] = await uow.calls.list(app.principal, "dispatch")
+
+        async def provider(server: str, name: str, args: dict[str, Any]) -> MCPCallResult:
+            if name == "provider_list_calls":
+                return MCPCallResult(structured={"provider_call_ids": [], "next_offset": None})
+            assert name == "provider_get_call" and args["provider_call_id"] == CALL_ID
+            return MCPCallResult(
+                structured={
+                    **normalized_call(),
+                    "summary": REPORT,
+                    "transcript": "I'm awake.",
+                    "direction": "outbound",
+                    "created_at": NOW.isoformat(),
+                    "request_id": dispatch.key,
+                }
+            )
+
+        service.provider = provider
+        assert await service.receive(*signed_body(), SIGNING_FIXTURE)
+        assert await service.reconcile() == 1
+        assert await app.call_follow_ups.run_once() == 1
+        _, queued = await session_runs(app, chat)
+        report = await app.runs.wait_terminal(queued.id)
+        assert report.final_message == REPORT, report.failure
+        assert report.principal_scopes == {"mcp.bland_read.use"}
+        plan = await app.executor._context_planner.current(chat)
+        assert plan and "mcp.bland_read.get_call" in plan.tool_names
+        assert not any(
+            name.startswith(("browser.", "mcp.bland_call."))
+            for name in (*plan.tool_names, *plan.deferred_tool_names)
+        )
+        assert not plan.browser_origins and plan.browser_profile_id is None
+        async with app.uow_factory() as uow:
+            [read] = await uow.invocations.list_for_run(report.id, app.principal)
+            visible = await uow.events.list_conversation_after(chat, 0, app.principal, limit=100)
+        assert read.tool_name == "mcp.bland_read.get_call"
+        assert read.structured_result and read.structured_result["summary"] == REPORT
+        assert REPORT in str([event.payload for event in visible if event.run_id == report.id])
+        assert await service.receive(*signed_body(), SIGNING_FIXTURE)
+        assert await service.reconcile() == 0
+        assert await app.call_follow_ups.run_once() == 0
+
+        next_run = await app.runs.submit("Thanks.", chat)
+        assert (await app.runs.wait_terminal(next_run)).status is RunStatus.COMPLETED
+        restored = await app.executor._context_planner.current(chat)
+        assert restored and restored.browser_profile_id == owner_plan.browser_profile_id
+        assert "browser.navigate" in restored.tool_names
 
 
 async def test_a_report_waits_while_the_owner_is_mid_turn_and_never_answers_a_question() -> None:

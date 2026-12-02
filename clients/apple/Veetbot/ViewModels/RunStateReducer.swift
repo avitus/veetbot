@@ -351,6 +351,10 @@ public final class RunStateReducer: ObservableObject {
 
     public func restore(messages: [SessionMessageView]) {
         reset()
+        merge(messages: messages)
+    }
+
+    func merge(messages: [SessionMessageView]) {
         for message in messages.sorted(by: { $0.sequence < $1.sequence }) {
             guard persistedSequences.insert(message.sequence).inserted else { continue }
             let id = "event-\(message.sequence)"

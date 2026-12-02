@@ -4198,6 +4198,49 @@ import UserNotifications
         }
     }
 
+    @Test
+    func testFinishedCallReportAppearsInOpenConversation() async throws {
+        let session = Self.steeringSession
+        let placing = Self.steeringRun
+        let report = Self.steeringNextRun
+        let lock = NSLock()
+        var finished = false
+        let model = try configuredModel { request in
+            let ready = lock.withLock { finished }
+            let sessionBody = Self.sessionJSON(active: nil, last: ready ? report : placing)
+            let body: String
+            switch request.url?.path {
+            case "/v1/sessions": body = #"{"items":[\#(sessionBody)],"next_cursor":null}"#
+            case "/v1/sessions/\(session)": body = sessionBody
+            case "/v1/runs/\(placing)", "/v1/runs/\(report)":
+                body = Self.runJSON(request.url!.lastPathComponent)
+                    .replacingOccurrences(of: "QUEUED", with: "COMPLETED")
+            case "/v1/sessions/\(session)/messages":
+                let placed = #"{"sequence":2,"role":"assistant","content":[{"type":"text","text":"Call placed."}]}"#
+                let result = #"{"sequence":4,"role":"assistant","content":[{"type":"text","text":"James recommended Ludwig."}]}"#
+                body = #"{"items":[\#(ready ? placed + "," + result : placed)],"next_cursor":null}"#
+            case "/v1/runs/\(placing)/events", "/v1/runs/\(report)/events":
+                return try response(for: request, statusCode: 200, body: "",
+                    headers: ["Content-Type": "text/event-stream"])
+            default: return try response(for: request, statusCode: 404, body: "{}")
+            }
+            return try response(for: request, statusCode: 200, body: body)
+        }
+        defer { model.newSession() }
+        #expect(await model.configure(baseURLString: "https://veetbot.test", token: "test-token"))
+        await model.selectSession(try #require(model.history.first))
+        try #require(model.runState.timeline.map(\.text) == ["Call placed."])
+        model.notificationAttention = NotificationAttentionCoordinator(store: AttentionStore(values: []))
+        model.composerText = "My next question"
+        model.notificationSyncActive = true
+        lock.withLock { finished = true }
+        await model.refreshScheduledReportHistory()
+        await model.refreshScheduledReportHistory()
+        #expect(model.runState.timeline.map(\.text) == ["Call placed.", "James recommended Ludwig."])
+        #expect(model.runState.activeRunID == UUID(uuidString: report))
+        #expect(model.composerText == "My next question")
+    }
+
     private static let steeringSession = "00000000-0000-0000-0000-000000000123"
     private static let steeringRun = "00000000-0000-0000-0000-000000000456"
     private static let steeringNextRun = "00000000-0000-0000-0000-000000000457"
