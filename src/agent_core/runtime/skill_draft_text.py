@@ -4,8 +4,11 @@ from __future__ import annotations
 
 import re
 from collections.abc import Awaitable, Callable
+from dataclasses import dataclass
 
 from agent_core.domain.errors import SkillValidationError
+from agent_core.domain.messages import TextPart, UserMessage
+from agent_core.domain.policies import TrustLevel
 from agent_core.domain.skills import SkillPin
 from agent_core.ports.persistence import UnitOfWorkFactory
 from agent_core.ports.skills import update_base_problem
@@ -31,11 +34,54 @@ def draft_header(line: str) -> tuple[str, int | None] | None:
     return name, revision
 
 
+def _command(name: str, revision: int | None) -> str:
+    return f"/skill create {name}" if revision is None else f"/skill update {name} {revision}"
+
+
+@dataclass
+class DraftSizeFeedback:
+    command: str = ""
+    problem: str = ""
+    drafts: int = 0
+
+    def rewrite_instruction(self) -> UserMessage:
+        return UserMessage(
+            trust=TrustLevel.PLATFORM,
+            principal_id=None,
+            content=[
+                TextPart(
+                    text=(
+                        f"The draft failed validation ({self.problem}). Regenerate the complete "
+                        f"{self.command} block from the original request and sources. Aim for "
+                        "7,500 UTF-8 bytes or fewer in the body. Condense repetitive prose while "
+                        "preserving the requested changes, existing requirements, and safeguards. "
+                        "Use only existing references. If it cannot fit, explain what details "
+                        "would need to move into a reference file."
+                    )
+                )
+            ],
+        )
+
+    def observe(self, prepare: PrepareDraft) -> PrepareDraft:
+        async def review(name: str, revision: int | None, markdown: str) -> str:
+            self.drafts += 1
+            try:
+                return await prepare(name, revision, markdown)
+            except SkillValidationError as exc:
+                if exc.rule == "body.tokens":
+                    self.command = _command(name, revision)
+                    self.problem = str(exc)
+                raise
+
+        return review
+
+
 def draft_preparer(
     prepare: Callable[[str, str], str] | None,
     uow_factory: UnitOfWorkFactory,
     tenant_id: str,
     pins: tuple[SkillPin, ...],
+    expected_command: str | None = None,
 ) -> PrepareDraft | None:
     if prepare is None:
         return None
@@ -45,6 +91,8 @@ def draft_preparer(
     problems: dict[str, str | None] = {}
 
     async def review(name: str, revision: int | None, markdown: str) -> str:
+        if expected_command is not None and _command(name, revision) != expected_command:
+            raise SkillValidationError("draft.revision", "The rewrite changed the skill command.")
         if revision is not None:
             if pinned.get(name) != revision:
                 raise SkillValidationError(
@@ -84,6 +132,11 @@ class SkillDraftText:
         except SkillValidationError as exc:
             if exc.rule == "draft.revision":
                 return f"{exc}\n"
+            if exc.rule == "body.tokens":
+                return (
+                    f"The instructions exceed the review limit ({exc}). Shorten repeated "
+                    "steps or move detailed examples into a reference file.\n"
+                )
             return f"The draft needs a revision before review ({exc}).\n"
         finally:
             self.header = ""

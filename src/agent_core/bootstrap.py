@@ -7716,7 +7716,9 @@ async def build(
             "skill and reload that path. If the library has a different revision, explain that the "
             "owner needs a new general chat to draft the update. Otherwise present a copyable "
             "block beginning with /skill update NAME REVISION followed by the complete revised "
-            "SKILL.md. Preserve unrelated content. Ask the owner to submit the block to review "
+            "SKILL.md. Preserve unrelated content. For either draft, the instruction body is "
+            "limited to 3,000 estimated tokens. Aim for 7,500 UTF-8 bytes or fewer by keeping "
+            "the procedure concise. Ask the owner to submit the block to review "
             "the diff for approval. Repeating a natural-language instruction cannot submit it."
             if SkillManageTool.spec.name in agent_tools
             else ""
