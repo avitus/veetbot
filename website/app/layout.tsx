@@ -17,7 +17,7 @@ export const metadata: Metadata = {
     type: "website",
     siteName: "Veetbot",
     title: "Veetbot | Your personal AI assistant",
-    description: "From a Friday garden note to finding the right file for a reply, see what Veetbot can take off your list.",
+    description: "Turn vacation clips into a highlight reel or find the right file for a reply. See how Veetbot helps with everyday projects.",
     url: "https://www.veetbot.com/",
     images: [
       {
@@ -31,7 +31,7 @@ export const metadata: Metadata = {
   twitter: {
     card: "summary_large_image",
     title: "Veetbot | Your personal AI assistant",
-    description: "From a Friday garden note to finding the right file for a reply, see what Veetbot can take off your list.",
+    description: "Turn vacation clips into a highlight reel or find the right file for a reply. See how Veetbot helps with everyday projects.",
     images: ["/og.png"],
   },
 };

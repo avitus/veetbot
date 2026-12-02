@@ -7,7 +7,7 @@ import { SiteFooter, SiteHeader } from "./components/SiteChrome";
 export const metadata: Metadata = {
   title: { absolute: "Veetbot | Your personal AI assistant" },
   description:
-    "Ask Veetbot for a weekly garden plan, a morning news briefing, or a hand finding the right attachment for a reply. See how a personal AI assistant fits into everyday life.",
+    "Ask Veetbot to turn your vacation clips into a highlight reel, put together a morning news briefing, or find the right attachment for a reply. See how a personal AI assistant fits into everyday life.",
   alternates: { canonical: "/" },
 };
 
@@ -120,9 +120,10 @@ export default function Home() {
             <em>Make it a routine.</em>
           </h1>
           <p className="hero-lede">
-            Ask Veetbot what needs watering this weekend, which subscriptions
-            you’re still paying for, or where that meeting attachment went.
-            When an answer is worth having every week, ask for it every week.
+            Pick a folder of vacation clips on a Mac set up for Final Cut, and ask
+            Veetbot to turn your favorite moments into a short movie. You can
+            also hand it a regular job, like rounding up the news you want to
+            read each morning.
           </p>
           <div className="hero-actions">
             <a className="button button-primary" href="#features">
@@ -143,13 +144,13 @@ export default function Home() {
             </div>
           </div>
           <div className="chat-thread">
-            <p className="bubble bubble-you">What should I do in the garden this weekend? The herbs are in pots now.</p>
+            <p className="bubble bubble-you">Can you turn these vacation clips into a one-minute highlight reel for the family?</p>
             <div className="bubble bubble-veetbot">
-              <p>Check the pots first. Even with rain in the forecast, the ones under the eaves may stay dry. The beds can wait until after the rain.</p>
+              <p>Here’s a first cut. It opens with the ferry pulling away and ends with everyone jumping off the dock.</p>
             </div>
-            <p className="bubble bubble-you">Can you do this every Friday? Just the forecast and my first two jobs.</p>
+            <p className="bubble bubble-you">Keep the sound when we hit the water! You can shorten the ferry ride.</p>
             <div className="bubble bubble-veetbot">
-              <p>What time on Fridays would you like your garden note?</p>
+              <p>I trimmed the ferry ride and kept the splash and the laughter. The new cut is ready to preview.</p>
             </div>
           </div>
         </figure>
