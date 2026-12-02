@@ -46,6 +46,7 @@ class BrowserWorkflowStep(BaseModel):
     row_limit: int = Field(default=20, ge=1, le=50)
     minimum_rows: int = Field(default=0, ge=0, le=50, strict=True)
     require_complete: bool = Field(default=False, strict=True)
+    retry_stale: bool = Field(default=False, strict=True)
     expected_row: list[BrowserRowField] | None = Field(default=None, min_length=1, max_length=8)
     failure_row: list[BrowserRowField] | None = Field(default=None, min_length=1, max_length=8)
     branches: BrowserWorkflowBranches | None = None
@@ -76,6 +77,7 @@ class BrowserWorkflowStep(BaseModel):
                 "row_limit",
                 "minimum_rows",
                 "require_complete",
+                "retry_stale",
                 "expected_row",
                 "failure_row",
                 "branches",

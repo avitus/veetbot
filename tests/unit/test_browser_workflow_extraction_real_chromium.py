@@ -29,7 +29,21 @@ from tests.unit.test_browser_workflows import CATALOG
 from tests.unit.test_config import base_environment
 
 
-@pytest.mark.parametrize("mode", ["read", "shadow", "action", "lost_response", "stale_extract"])
+@pytest.mark.parametrize(
+    "mode",
+    [
+        "read",
+        "shadow",
+        "action",
+        "lost_response",
+        "stale_extract",
+        "recover",
+        "recover_shadow",
+        "recover_action",
+        "recover_lost_response",
+        "recover_always",
+    ],
+)
 async def test_reviewed_extraction_uses_fresh_real_page_evidence(
     monkeypatch: pytest.MonkeyPatch, mode: str
 ) -> None:
@@ -41,7 +55,11 @@ async def test_reviewed_extraction_uses_fresh_real_page_evidence(
             '<button id="open">Open activity</button>'
             '<p id="status">Pending</p><div id="host"></div>',
             script="const host = document.querySelector('#host'); const root = "
-            + ("host.attachShadow({mode:'open'});" if mode == "shadow" else "host;")
+            + (
+                "host.attachShadow({mode:'open'});"
+                if mode in {"shadow", "recover_shadow"}
+                else "host;"
+            )
             + """
             root.innerHTML = '<table><tr><td>Old</td></tr></table>';
             document.querySelector('#open').onclick = async () => {
@@ -65,10 +83,12 @@ async def test_reviewed_extraction_uses_fresh_real_page_evidence(
         recipe["origin"] = site.origin
         recipe["steps"][0]["url"] = site.url("/account")
         recipe["steps"][1]["role"] = "button"
-        has_action = mode in {"action", "lost_response"}
+        has_action = mode in {"action", "lost_response", "recover_action", "recover_lost_response"}
         if not has_action:
             recipe["steps"] = recipe["steps"][:1]
-        recipe["steps"].append(EXTRACT)
+        recipe["steps"].append(
+            {**EXTRACT, "retry_stale": True} if mode.startswith("recover") else EXTRACT
+        )
         monkeypatch.setattr(
             bootstrap,
             "load_config_document",
@@ -103,7 +123,13 @@ async def test_reviewed_extraction_uses_fresh_real_page_evidence(
 
             async def extract(self, request: BrowserExtractionRequest) -> BrowserObservation:
                 self.requests.append(request)
-                if mode == "stale_extract":
+                if mode in {"stale_extract", "recover_always"} or (
+                    mode.startswith("recover") and len(self.requests) == 1
+                ):
+                    await runtime._current_page().evaluate("""() => {
+                        const host = document.querySelector('#host');
+                        (host.shadowRoot || host).querySelector('td').textContent = 'Recovered';
+                    }""")
                     await runtime.observe()
                 self.extracted = await runtime.extract(request)
                 return self.extracted
@@ -113,7 +139,7 @@ async def test_reviewed_extraction_uses_fresh_real_page_evidence(
             ) -> BrowserObservation:
                 self.actions.append(action)
                 result = await runtime.act(action, constraint=constraint)
-                if mode == "lost_response":
+                if mode in {"lost_response", "recover_lost_response"}:
                     raise BrowserProviderError("tool.browser.outcome_unknown", retryable=False)
                 return result
 
@@ -159,18 +185,22 @@ async def test_reviewed_extraction_uses_fresh_real_page_evidence(
                 checkpoint = await uow.checkpoints.latest(run_id)
             assert checkpoint is not None
             state = checkpoint.working_state["browser_workflow"]
-            assert state["status"] == ("unverified" if mode == "stale_extract" else "verified")
+            assert state["status"] == (
+                "unverified" if mode in {"stale_extract", "recover_always"} else "verified"
+            )
             assert state["completed_steps"] == (
-                1 if mode == "stale_extract" else 2 + int(has_action)
+                1 if mode in {"stale_extract", "recover_always"} else 2 + int(has_action)
             )
             assert checkpoint.working_state["browser_workflow_report_only"]
             events = await app.runs.events(run_id)
             assert not any(event.event_type == "run.waiting_for_user" for event in events)
         assert effects == [True] * int(has_action)
         assert len(provider.actions) == int(has_action)
-        assert len(provider.requests) == 1
+        assert len(provider.requests) == (2 if mode.startswith("recover") else 1)
         source = provider.reads[-2] if mode == "stale_extract" else provider.reads[-1]
-        assert provider.requests[0].expected_revision == source.revision
-        if mode != "stale_extract":
+        assert provider.requests[-1].expected_revision == source.revision
+        if mode not in {"stale_extract", "recover_always"}:
             assert provider.extracted is not None and provider.extracted.extraction is not None
-            assert provider.extracted.extraction.rows[0].cells[0].value == "New"
+            assert provider.extracted.extraction.rows[0].cells[0].value == (
+                "Recovered" if mode.startswith("recover") else "New"
+            )

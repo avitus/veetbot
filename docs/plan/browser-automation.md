@@ -2331,10 +2331,27 @@ the `before_extract` phase. Only that successful, uninterrupted, same-origin
 result supplies the extraction revision; conversation history cannot substitute
 for this read. The extraction is a second separately audited call. The preliminary
 read does not complete the step. Missing, invalid or stale extraction evidence
-stops unverified; the existing bounded recovery read cannot retry extraction or
-replay an earlier action. Generation changes restart the unfinished read through
+stops unverified by default; the existing bounded recovery read cannot retry
+extraction or replay an earlier action. ADR-0365 adds the reviewed opt-in below.
+Generation changes restart the unfinished read through
 the existing workflow binding checks. Both calls spend the existing workflow and
 run budgets, and final reporting retains the extraction's bounded coverage.
+
+[ADR-0365](../adr/0365-bounded-stale-workflow-extraction-recovery.md) adds the
+extraction-only strict boolean `retry_stale`, default false. A failed extraction
+with `tool.browser.page_changed` may receive one fresh ordinary observation and
+one extraction retry using that result's revision. The successful recovery read
+must remain uninterrupted and on the recipe origin. The used step is persisted
+before dispatch and survives resume and generation changes. Recovery consumes
+the existing three-read run-wide allowance and all ordinary time, step and call
+budgets; cancellation and owner steering can stop it. This replaces generic stale
+recovery for opted-in extraction reads, never stacking another read after a failed
+recovery observation or second stale extraction. Only an extraction failure can
+start the retry; an unsuccessful preliminary read still stops. Invalid, missing,
+insufficient or conflicting results and other errors do not trigger it. All
+extraction acceptance and branch checks apply to the retried result. No action,
+reconciliation or earlier completed step is replayed. Omitted/false settings
+preserve legacy identities; true binds the definition. No deployed recipe changes.
 
 [ADR-0334](../adr/0334-browser-workflow-extraction-requirements.md) adds optional
 extraction-only `minimum_rows` and `require_complete` requirements. The strict

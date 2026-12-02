@@ -274,6 +274,13 @@ a reviewed forward destination. Missing/conflicting evidence stops; selected
 actions retain fresh target discovery and ordinary approval. No retry, extra
 capture or action-reconciliation branch is introduced.
 
+The next W4/W6 slice adds opt-in bounded stale extraction recovery
+([ADR-0365](adr/0365-bounded-stale-workflow-extraction-recovery.md)). A reviewed
+extraction may use one fresh observation and retry only its stale read once,
+within existing recovery and workflow budgets. Persisted allowance, normal row
+acceptance, current approval and no-replay rules remain. No deployed recipe or
+broader live-site acceptance changes.
+
 ### Production diagnosis — 2026-10-18
 
 A read-only inspection of retained October 11–18 production records found 12

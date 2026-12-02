@@ -1,3 +1,5 @@
+# ADR-0365: Owner-authorized W4/W6 continuation adds opt-in bounded stale
+# extraction recovery. No deployed recipe, authority or gate moves.
 # ADR-0364: Owner-authorized W4/W6 continuation adds forward branches on
 # exclusive positive extraction rows. No deployed recipe, authority or gate moves.
 # ADR-0359: Owner-authorized Final Cut editing on the selected Mac. No gate moves.
