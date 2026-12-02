@@ -153,7 +153,10 @@ def test_branch_is_closed_and_only_available_on_a_guarded_read(change: str) -> N
 
 
 @pytest.mark.parametrize("change", ["generation", "definition", "cancelled", "expired", "calls"])
-async def test_selected_branch_cannot_bypass_resume_fences(monkeypatch: Any, change: str) -> None:
+@pytest.mark.parametrize("row_branch", [False, True])
+async def test_selected_branch_cannot_bypass_resume_fences(
+    monkeypatch: Any, change: str, row_branch: bool
+) -> None:
     import agent_core.bootstrap as bootstrap
     import agent_core.runtime.browser_workflows as workflows
     from agent_core.config import load_config_document, load_settings
@@ -163,13 +166,15 @@ async def test_selected_branch_cannot_bypass_resume_fences(monkeypatch: Any, cha
     from agent_core.domain.runs import RunStatus
     from tests.unit.test_browser_composition import PROFILE_ID, seed_browser_authority
     from tests.unit.test_browser_tools import FakeBrowserProvider
+    from tests.unit.test_browser_workflow_row_branches import RowProvider, row_branch_catalog
     from tests.unit.test_config import base_environment
 
+    catalog = row_branch_catalog(action=True) if row_branch else branch_catalog()
     monkeypatch.setattr(
         bootstrap,
         "load_config_document",
         lambda settings, path: (
-            branch_catalog()
+            catalog
             if path == "runtime/browser-workflows.yaml"
             else load_config_document(settings, path)
         ),
@@ -179,7 +184,7 @@ async def test_selected_branch_cannot_bypass_resume_fences(monkeypatch: Any, cha
         def _observation(self, url: str) -> BrowserObservation:
             return super()._observation(url).model_copy(update={"text": "Report closed"})
 
-    provider = Provider()
+    provider = RowProvider("closed") if row_branch else Provider()
     async with bootstrap.build(
         settings=load_settings({**base_environment(), "SANDBOX_MECHANISM": "fake"}),
         script=FakeModelScript(turns=[ScriptedTurn(text="Stopped.")]),

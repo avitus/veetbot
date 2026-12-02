@@ -47,6 +47,7 @@ class BrowserWorkflowStep(BaseModel):
     minimum_rows: int = Field(default=0, ge=0, le=50, strict=True)
     require_complete: bool = Field(default=False, strict=True)
     expected_row: list[BrowserRowField] | None = Field(default=None, min_length=1, max_length=8)
+    failure_row: list[BrowserRowField] | None = Field(default=None, min_length=1, max_length=8)
     branches: BrowserWorkflowBranches | None = None
 
     @model_validator(mode="after")
@@ -76,15 +77,23 @@ class BrowserWorkflowStep(BaseModel):
                 "minimum_rows",
                 "require_complete",
                 "expected_row",
+                "failure_row",
+                "branches",
             },
             "collect_feed": {"kind", "role", "name"},
         }[self.kind]
         if not self.model_fields_set <= permitted:
             raise ValueError("workflow step mixes modes")
-        if self.branches is not None and (
-            self.postcondition is None or self.postcondition.failure_evidence is None
+        if self.branches is not None:
+            if self.kind == "extract":
+                if self.expected_row is None or self.failure_row is None:
+                    raise ValueError("extraction branches require two positive row predicates")
+            elif self.postcondition is None or self.postcondition.failure_evidence is None:
+                raise ValueError("read branches require positive success and failure predicates")
+        if self.failure_row is not None and (
+            self.branches is None or self.failure_row == self.expected_row
         ):
-            raise ValueError("read branches require positive success and failure predicates")
+            raise ValueError("failure rows require branches and distinct expected values")
         if self.kind == "navigate":
             browser_origin(self.url or "")
         elif self.kind == "collect_feed":
@@ -105,12 +114,13 @@ class BrowserWorkflowStep(BaseModel):
             raise ValueError("extraction requires a collection and fields")
         if self.minimum_rows > self.row_limit:
             raise ValueError("minimum rows exceeds the extraction row limit")
-        if self.expected_row is not None and (
-            len({field.name for field in self.expected_row}) != len(self.expected_row)
-            or [field.model_dump(exclude={"value"}) for field in self.expected_row]
-            != [field.model_dump() for field in self.fields]
-        ):
-            raise ValueError("expected row must match the extraction fields exactly")
+        for row in (self.expected_row, self.failure_row):
+            if row is not None and (
+                len({field.name for field in row}) != len(row)
+                or [field.model_dump(exclude={"value"}) for field in row]
+                != [field.model_dump() for field in self.fields]
+            ):
+                raise ValueError("expected row must match the extraction fields exactly")
         return self
 
     def action_values(self) -> dict[str, str | int]:

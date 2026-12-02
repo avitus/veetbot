@@ -267,6 +267,13 @@ the returned capture is required before later work; missing or duplicate matches
 stop without retry or approval. Existing count/completeness requirements remain
 independent. This does not extend destination checks across separate captures.
 
+The next W4/W6 slice adds positive typed-row alternatives to reviewed extraction
+branches ([ADR-0364](adr/0364-branch-on-browser-extraction-rows.md)). One current
+capture must contain a unique match for exactly one alternative before selecting
+a reviewed forward destination. Missing/conflicting evidence stops; selected
+actions retain fresh target discovery and ordinary approval. No retry, extra
+capture or action-reconciliation branch is introduced.
+
 ### Production diagnosis — 2026-10-18
 
 A read-only inspection of retained October 11–18 production records found 12

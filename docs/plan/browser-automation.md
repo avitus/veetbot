@@ -2364,6 +2364,21 @@ uniqueness. Completeness remains separately configurable, and later actions need
 their own fresh target and current approval. ADR-0350's exclusion of typed-row
 destination rechecks in later target captures is unchanged.
 
+[ADR-0364](../adr/0364-branch-on-browser-extraction-rows.md) lets an extraction
+step add `failure_row` and forward-only `branches`. Both expected and failure
+rows are required to branch, must exactly match the extraction schema, and must
+have distinct values. A failure row without branches is invalid. After existing
+schema/count/completeness checks, evaluate both rows in that extraction's own
+revision and pinned scope. Exactly one success match with no failure match
+selects `satisfied`; exactly one failure match with no success match selects
+`failed`. Neither match stops `insufficient_evidence`; duplicate or conflicting
+matches stop `unverified`. Returned condition flags cannot choose a branch.
+The ordinary persisted branch cursor, executed-step count, terminal failure,
+resume fences and fresh-action approval rules below apply. No extra browser
+call, polling or action-reconciliation branch is introduced. Omitted/null failure
+rows preserve legacy identities; configured values and destinations bind the
+recipe. These are bounded retained-row alternatives, not whole-page assertions.
+
 [ADR-0314](../adr/0314-reviewed-browser-read-branches.md) adds optional
 `branches` to reviewed observe steps with a postcondition and positive
 `failure_evidence`. The closed object names `satisfied` and `failed` destinations

@@ -6,7 +6,7 @@ import hashlib
 import json
 from collections.abc import Callable
 from datetime import datetime, timedelta
-from typing import Any
+from typing import Any, Literal
 from uuid import UUID
 
 from agent_core.domain.browser import (
@@ -58,6 +58,7 @@ def _definition(recipe: BrowserWorkflowRecipe) -> str:
         "require_complete": False,
         "recheck_destination": False,
         "expected_row": None,
+        "failure_row": None,
     }
     excluded = {
         "steps": {
@@ -661,48 +662,23 @@ class BrowserWorkflowRunner:
                         },
                     )
                     continue
-                if step.branches is not None:
-                    if (
-                        state["phase"] != "read"
-                        or observed.condition is None
-                        or observed.condition.status not in {"satisfied", "failed"}
-                    ):
+                branch_status: (
+                    Literal["satisfied", "not_observed", "ambiguous", "failed"] | None
+                ) = None
+                if step.branches is None:
+                    if observed.condition is not None and observed.condition.status != "satisfied":
+                        terminal_status = (
+                            "observed_failure"
+                            if observed.condition.status == "failed"
+                            and step.postcondition is not None
+                            and step.postcondition.failure_evidence is not None
+                            else "unverified"
+                        )
+                        await self._stop(context, state, terminal_status)
+                        return None
+                    if step.postcondition is not None and observed.condition is None:
                         await self._stop(context, state, "unverified")
                         return None
-                    status = observed.condition.status
-                    destination = (
-                        step.branches.satisfied if status == "satisfied" else step.branches.failed
-                    )
-                    state["completed_steps"] += 1
-                    state.update(
-                        next_step=destination,
-                        last_branch={
-                            "step": step_index,
-                            "status": status,
-                            "next_step": destination,
-                        },
-                        phase="start",
-                        call_id=None,
-                    )
-                    if destination == len(recipe.steps) and status == "failed":
-                        await self._stop(context, state, "observed_failure")
-                        return None
-                    # Persist the decision before any target read, approval or dispatch.
-                    await checkpoint(context, "browser_workflow_progress")
-                    continue
-                if observed.condition is not None and observed.condition.status != "satisfied":
-                    terminal_status = (
-                        "observed_failure"
-                        if observed.condition.status == "failed"
-                        and step.postcondition is not None
-                        and step.postcondition.failure_evidence is not None
-                        else "unverified"
-                    )
-                    await self._stop(context, state, terminal_status)
-                    return None
-                if step.postcondition is not None and observed.condition is None:
-                    await self._stop(context, state, "unverified")
-                    return None
                 if step.kind == "extract" and (
                     observed.extraction is None
                     or observed.extraction.status != "extracted"
@@ -724,29 +700,70 @@ class BrowserWorkflowRunner:
                     ):
                         await self._stop(context, state, "insufficient_evidence")
                         return None
-                    if step.expected_row is not None:
+                    statuses = []
+                    for fields in (step.expected_row, step.failure_row):
+                        if fields is None:
+                            continue
                         assert step.collection_kind is not None
-                        expected_row = BrowserRowEvidence(
+                        predicate = BrowserRowEvidence(
                             kind="row",
                             collection_kind=step.collection_kind,
                             index=step.index,
-                            fields=step.expected_row,
+                            fields=fields,
                             row_limit=step.row_limit,
                         )
-                        # Evaluate only this extraction's capture. The tool boundary
-                        # already checked its scope against the pinned request.
-                        if (
+                        # The tool boundary checked this result's scope against the
+                        # pinned request. Neither history nor a condition flag is proof.
+                        statuses.append(
                             evidence_status(
                                 observed,
-                                expected_row,
+                                predicate,
                                 row_scope="main_document_and_open_shadow"
                                 if extracted.scope == "main_document_and_open_shadow"
                                 else "main_document",
                             )
-                            != "satisfied"
-                        ):
+                        )
+                    if step.failure_row is not None:
+                        if "ambiguous" in statuses or statuses == ["satisfied", "satisfied"]:
+                            await self._stop(context, state, "unverified")
+                            return None
+                        if statuses == ["satisfied", "not_observed"]:
+                            branch_status = "satisfied"
+                        elif statuses == ["not_observed", "satisfied"]:
+                            branch_status = "failed"
+                        else:
                             await self._stop(context, state, "insufficient_evidence")
                             return None
+                    elif statuses and statuses != ["satisfied"]:
+                        await self._stop(context, state, "insufficient_evidence")
+                        return None
+                if step.branches is not None:
+                    if step.kind == "observe" and observed.condition is not None:
+                        branch_status = observed.condition.status
+                    if state["phase"] != "read" or branch_status not in {"satisfied", "failed"}:
+                        await self._stop(context, state, "unverified")
+                        return None
+                    status = branch_status
+                    destination = (
+                        step.branches.satisfied if status == "satisfied" else step.branches.failed
+                    )
+                    state["completed_steps"] += 1
+                    state.update(
+                        next_step=destination,
+                        last_branch={
+                            "step": step_index,
+                            "status": status,
+                            "next_step": destination,
+                        },
+                        phase="start",
+                        call_id=None,
+                    )
+                    if destination == len(recipe.steps) and status == "failed":
+                        await self._stop(context, state, "observed_failure")
+                        return None
+                    # Persist the decision before any target read, approval or dispatch.
+                    await checkpoint(context, "browser_workflow_progress")
+                    continue
                 state["completed_steps"] += 1
                 if "next_step" in state:
                     state["next_step"] = step_index + 1
