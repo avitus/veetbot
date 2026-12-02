@@ -205,6 +205,16 @@ _ALERT_CASES = [
         "Critical: Disk space needs attention.",
     ),
     (
+        "ops_alert",
+        {
+            "signal": "recurring_error",
+            "severity": "warn",
+            "reason_code": "ops.recurring_error.completed",
+        },
+        "Production alert",
+        "Veetbot investigated a recurring service error. All linked runs completed.",
+    ),
+    (
         "ops_recovered",
         {"signal": "disk_free", "severity": "recovered", "reason_code": "ops.disk_free"},
         "Production recovered",

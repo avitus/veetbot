@@ -2296,10 +2296,15 @@ To activate the optional application alarm after review and deployment:
    `deploy/systemd/veetbot-reliability.timer` in `/etc/systemd/system/` as root.
    These are operator-managed host units; delivery does not enable them.
 3. Install `deploy/ops/reliability.env.example` as
-   `/etc/veetbot/reliability.env`, owned by root and mode `0600`. Review its
-   one-hour window, minimum ten outcomes, twenty-percent failure rate, three
-   internal errors and 120-second ready-queue threshold. Set
-   `AGENT_RELIABILITY_MONITOR_ENABLED=1` only when ready for notifications.
+   `/etc/veetbot/reliability.env`, owned by root and mode `0600`. On first
+   installation or upgrade, copy the database URL, deployment and authentication
+   modes, owner tenant and principal IDs, and notification dispatch flag from
+   the protected deployment configuration. The timer reads this dedicated file
+   and release metadata. Its unit grants journal access to the monitor process.
+   Review the one-hour run window, ten-outcome minimum, twenty-percent failure
+   rate, three internal errors and 120-second queue threshold. The independent
+   journal window defaults to 24 hours. Set `AGENT_RELIABILITY_MONITOR_ENABLED=1`
+   when the notification destination is ready.
 4. Run `sudo systemctl daemon-reload`, then
    `sudo systemctl start veetbot-reliability.service`. Inspect the journal and
    outbox delivery. Exit 0 means no current threshold breach, 2 means a degraded
@@ -2309,6 +2314,14 @@ To activate the optional application alarm after review and deployment:
    `sudo systemctl enable --now veetbot-reliability.timer`. Disable it with
    `sudo systemctl disable --now veetbot-reliability.timer` and reset the flag
    to `0` before rolling back to a release without this command.
+
+`agent run reliability --journal-hours 24 --json` performs the incident investigation
+read-only in an operator environment with the configured owner and journal access.
+The timer adds `--check --notify` to record each initial investigation and its
+notification. In a new owner chat, `run.inspect` with operation `incidents` reads
+recent findings. A journal read failure exits 1 even if the database alarm check
+succeeded. A bounded sample reports `journal_truncated`. The incident scope and
+limits are specified in [operational hardening](plan/operational-hardening.md#automatic-journal-investigations-adr-0366).
 
 `--check` alone is read-only. Adding `--notify` requires enabled notification
 configuration and writes only alarm transitions and outbox records. Concurrent

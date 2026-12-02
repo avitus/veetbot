@@ -561,3 +561,22 @@ healthy report. The supplemental check depends on the application database and
 notification dispatcher; it is not the independent outage channel. Backups,
 restore rehearsal, host probes, cooldown reminders and watchdog activation
 remain governed by the full milestone requirements above.
+
+## Automatic journal investigations (ADR-0366)
+
+The optional five-minute reliability check also scans the most recent 1,024
+fingerprint-bearing messages across the named application systemd units. The
+journal window defaults to 24 hours and is independent of the run-rate window.
+The scanner has a twenty-second deadline, an eight MiB input budget and a
+bounded line reader. The report marks a truncated window or unavailable journal.
+A journal read failure still allows the database alarms to commit and makes the
+command exit unsuccessfully.
+
+Two error-level observations sharing a release and fingerprint trigger a
+read-only investigation. Only records carrying the configured tenant and a run
+joined to the configured owner qualify. Distinct run outcomes, bounded class
+chains and first-party code locations supply the evidence. Each initial finding
+and notification commit together under the existing owner lock. The push uses
+fixed wording for completed, failed or unresolved linked runs. Repeated checks
+of that fingerprint on that release deliver once. The CLI can recompute current
+observations and the chat can read the initial findings through `run.inspect`.

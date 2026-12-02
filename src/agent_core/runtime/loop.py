@@ -32,6 +32,7 @@ from agent_core.domain.errors import (
 )
 from agent_core.domain.events import TOOL_RESULT_EVENTS, NewEvent
 from agent_core.domain.execution import SANDBOX_RUN_CODE_TOOL_NAME
+from agent_core.domain.failures import log_failure
 from agent_core.domain.memory import RecallQuery
 from agent_core.domain.messages import (
     AssistantMessage,
@@ -403,8 +404,15 @@ async def prepare_recall(
             "recall_preparation_timed_out",
             extra={"run_id": str(context.run.id), "step_number": context.run.step_count},
         )
-    except Exception:
-        pass  # Sparse recall remains available; the reservation stays consumed.
+    except Exception as exc:
+        log_failure(
+            logger,
+            "recall_preparation_failed",
+            exc,
+            phase="recall_preparation",
+            run_id=str(context.run.id),
+            step_number=context.run.step_count,
+        )
     context.token.raise_if_cancelled()
     if execution_bound:
         # The searches' clock starts now, inside the durable reservation.

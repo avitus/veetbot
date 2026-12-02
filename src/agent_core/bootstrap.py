@@ -516,6 +516,7 @@ from agent_core.config import (
     load_memory_distillation_evidence,
     load_notification_worker_settings,
     load_provider_extraction_evidence,
+    load_reliability_settings,
     load_schedule_worker_settings,
     load_settings,
     load_surface_worker_settings,
@@ -725,6 +726,7 @@ from agent_core.memory.source_learning import SourceLearningService
 from agent_core.model import NON_ROUTED_MODEL_POLICIES
 from agent_core.model.registry import ProviderRegistry, StaticModelRouter
 from agent_core.observability.browser import BrowserOperationReport
+from agent_core.observability.journal import JournalFailure, JournalUnavailableError, read_journal
 from agent_core.observability.latency import ChatLatencyReport
 from agent_core.observability.logging import configure_logging
 from agent_core.observability.memory_health import MemoryHealthReport
@@ -1731,28 +1733,30 @@ async def operator_memory_health(hours: int) -> MemoryHealthReport:
 
 
 async def operator_reliability(
-    hours: int, notify: bool, thresholds: ReliabilityThresholds
+    hours: int, notify: bool, thresholds: ReliabilityThresholds, *, journal_hours: int = 0
 ) -> ReliabilityReport:
-    """Observe only the database; do not seed agents, tools, providers or artifacts."""
+    """Read owner-scoped outcomes and optionally investigate structured service failures."""
     if not 1 <= hours <= 2160:
         raise ValueError("Reliability windows must be between one hour and ninety days.")
-    settings = load_settings()
+    settings = load_reliability_settings()
     if notify and not settings.notification_dispatch_enabled:
         raise ConfigurationError("Reliability alerts require enabled notifications.")
-    principal = Principal(
-        tenant_id="local" if settings.auth_mode.value == "dev" else settings.auth_tenant_id,
-        principal_id=(
-            "local-user" if settings.auth_mode.value == "dev" else settings.auth_principal_id
-        ),
-    )
+    principal = Principal(tenant_id=settings.tenant_id, principal_id=settings.principal_id)
     clock = system_clock()
     engine = create_engine(settings.database_url)
     try:
         async with asyncio.timeout(60):
             await assert_schema_revision(engine)
             sessions = create_session_factory(engine)
+            records: list[JournalFailure] = []
+            truncated = unavailable = False
+            if journal_hours:
+                try:
+                    records, truncated = await read_journal(principal.tenant_id, journal_hours)
+                except (OSError, TimeoutError, JournalUnavailableError):
+                    unavailable = True
             if notify:
-                return await check_reliability(
+                report = await check_reliability(
                     sessions,
                     hours,
                     thresholds,
@@ -1762,10 +1766,23 @@ async def operator_reliability(
                     clock=clock,
                     ids=random_ids(),
                     release_id=settings.release_id,
+                    journal=records,
                 )
-            until = clock.now()
-            return await reliability_report(
-                sessions, until - timedelta(hours=hours), until, principal=principal
+            else:
+                until = clock.now()
+                report = await reliability_report(
+                    sessions,
+                    until - timedelta(hours=hours),
+                    until,
+                    principal=principal,
+                    journal=records,
+                )
+            return report.model_copy(
+                update={
+                    "journal_hours": journal_hours,
+                    "journal_truncated": truncated,
+                    "journal_unavailable": unavailable,
+                }
             )
     finally:
         await engine.dispose()
@@ -3820,6 +3837,7 @@ async def _compose(
         registry.register(MCPJobRunTool(job_toolset))
         if integration_secrets is not None:
             registry.register(MCPStoredKeyJobRunTool(job_toolset))
+    registry.register(RunInspectTool(uow_factory, legacy=True))
     registry.register(RunInspectTool(uow_factory))
     if settings.code_tools_enabled and settings.code_source_root is not None:
         source_tree = FilesystemSourceTree(

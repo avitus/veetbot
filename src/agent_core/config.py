@@ -1819,6 +1819,38 @@ def validate_runtime_identity(
         )
 
 
+@dataclass(frozen=True, repr=False)
+class ReliabilitySettings:
+    database_url: str
+    tenant_id: str
+    principal_id: str
+    notification_dispatch_enabled: bool
+    release_id: str | None
+
+
+def load_reliability_settings(environ: Mapping[str, str] | None = None) -> ReliabilitySettings:
+    """Validate only the database report's identity and notification configuration."""
+    values = _environment(environ)
+    deployment = _parse_enum(
+        DeploymentMode, _required(values, "DEPLOYMENT_MODE"), "DEPLOYMENT_MODE"
+    )
+    mode = _parse_enum(AuthMode, values.get("AUTH_MODE", "dev"), "AUTH_MODE")
+    if deployment is DeploymentMode.PRODUCTION and mode is AuthMode.DEV:
+        raise ConfigurationError("Production reliability checks require an owner identity")
+    tenant, owner = "local", "local-user"
+    if mode is AuthMode.TOKEN:
+        tenant, owner = _required(values, "AUTH_TENANT_ID"), _required(values, "AUTH_PRINCIPAL_ID")
+    release = values.get("VEETBOT_RELEASE_ID", "").strip() or None
+    _validate_release_id(release)
+    return ReliabilitySettings(
+        _required(values, "DATABASE_URL"),
+        tenant,
+        owner,
+        _parse_flag(values, "AGENT_NOTIFICATION_DISPATCH_ENABLED"),
+        release,
+    )
+
+
 def load_settings(environ: Mapping[str, str] | None = None) -> Settings:
     """Load and validate the environment layer before constructing resources."""
 

@@ -212,6 +212,10 @@ title: Current Milestone
   (2026-10-17) and 158 (2026-10-18) delivered it to production. Milestone 15
   remains incomplete; monitoring activation remains a separate owner step.
 
+- On 2026-12-02 the owner authorized automatic investigation of recurring
+  service errors under [ADR-0366](../adr/0366-recurring-error-investigations.md).
+  Production activation follows reviewed delivery.
+
 - **Milestone 33 — General memory search and recall:** the owner authorized
   the six-stage plan on 2026-10-11 under ADR-0178.
   The checkpoint comparison completed all 1,600 observations on 2026-10-19 and

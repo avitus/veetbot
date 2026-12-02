@@ -17,10 +17,14 @@ def test_reliability_report_uses_a_bounded_window_and_does_not_notify(
     """Verify that reliability report uses a bounded window and does not notify."""
     calls: list[tuple[int, bool]] = []
 
-    async def report(hours: int, notify: bool, _thresholds: object) -> object:
+    async def report(
+        hours: int, notify: bool, _thresholds: object, *, journal_hours: int = 0
+    ) -> object:
         """Record the requested bounded window and return a read-only fixture report."""
         calls.append((hours, notify))
-        return SimpleNamespace(model_dump_json=lambda **_: '{"completed":7,"failed":2}')
+        return SimpleNamespace(
+            journal_unavailable=False, model_dump_json=lambda **_: '{"completed":7,"failed":2}'
+        )
 
     monkeypatch.setattr(main, "operator_reliability", report)
     result = CliRunner().invoke(main.app, ["run", "reliability", "--hours", "24", "--json"])
@@ -41,11 +45,11 @@ def test_reliability_dependency_failure_is_unsuccessful_and_content_free(
 ) -> None:
     """Verify that reliability dependency failure is unsuccessful and content free."""
 
-    async def unavailable(*_args: Any) -> object:
+    async def unavailable(*_args: Any, **_kwargs: Any) -> object:
         """Raise a private synthetic dependency failure without any external request."""
         raise RuntimeError("PRIVATE_DATABASE_CONNECTION")
 
-    monkeypatch.setattr(main, "_reliability_report", unavailable)
+    monkeypatch.setattr(main, "operator_reliability", unavailable)
     result = CliRunner().invoke(main.app, ["run", "reliability", "--check"])
     assert result.exit_code == 1
     assert "unavailable" in result.output
@@ -69,12 +73,14 @@ def test_reliability_check_reports_degradation_and_only_notifies_explicitly(
     now = datetime(2026, 10, 14, tzinfo=UTC)
     calls: list[bool] = []
 
-    async def report(_hours: int, should_notify: bool, _thresholds: object) -> ReliabilityReport:
+    async def report(
+        _hours: int, should_notify: bool, _thresholds: object, *, journal_hours: int = 0
+    ) -> ReliabilityReport:
         """Record notification opt-in and return synthetic degraded health."""
         calls.append(should_notify)
         return ReliabilityReport(since=now - timedelta(hours=1), until=now, internal_errors=3)
 
-    monkeypatch.setattr(main, "_reliability_report", report)
+    monkeypatch.setattr(main, "operator_reliability", report)
     arguments = ["run", "reliability", "--check", "--json"]
     if notify:
         arguments.append("--notify")

@@ -20,6 +20,7 @@ from agent_core.domain.notifications import (
     NotificationPayload,
     NotificationSeverity,
 )
+from agent_core.observability.journal import JournalFailure
 from agent_core.observability.reliability import (
     ReliabilityReport,
     ReliabilityThresholds,
@@ -43,6 +44,7 @@ async def check_reliability(
     clock: Clock,
     ids: IdFactory,
     release_id: str | None,
+    journal: list[JournalFailure] | None = None,
 ) -> ReliabilityReport:
     """Serialize each owner's checks and commit episode state with its notification."""
 
@@ -61,11 +63,53 @@ async def check_reliability(
         # READ COMMITTED intentionally reads episode state after acquiring the lock.
         now = clock.now()
         report = await read_reliability_report(
-            session, now - timedelta(hours=hours), now, principal=principal
+            session, now - timedelta(hours=hours), now, principal=principal, journal=journal
         )
         degraded = degraded_signals(report, thresholds)
         outbox = outbox_factory(session)
         events = events_factory(session)
+        for incident in report.incidents:
+            key = f"ops.incident:{scope}:{incident.release_id}:{incident.fingerprint}"
+            if await events.get_by_derivation(key) is not None:
+                continue
+            notification_id = ids.new_id()
+            await events.append(
+                ProcessEvent(
+                    id=ids.new_id(),
+                    created_at=now,
+                    event_type="ops.incident.investigated",
+                    actor_type="operator",
+                    actor_id=principal.principal_id,
+                    derivation_key=key,
+                    payload={
+                        "tenant_id": principal.tenant_id,
+                        "principal_id": principal.principal_id,
+                        "incident": incident.model_dump(mode="json"),
+                    },
+                )
+            )
+            await outbox.enqueue(
+                NewNotification(
+                    id=notification_id,
+                    tenant_id=principal.tenant_id,
+                    principal_id=principal.principal_id,
+                    kind=NotificationKind.OPS_ALERT,
+                    dedupe_key=key,
+                    priority=10,
+                    payload=NotificationPayload(
+                        kind=NotificationKind.OPS_ALERT,
+                        title=NOTIFICATION_TITLES[NotificationKind.OPS_ALERT],
+                        signal="recurring_error",
+                        severity=NotificationSeverity.WARN,
+                        reason_code=f"ops.recurring_error.{incident.outcome}",
+                        release_id=incident.release_id,
+                        notification_id=notification_id,
+                    ),
+                    expires_at=now + timedelta(hours=24),
+                    next_attempt_at=now,
+                    created_at=now,
+                )
+            )
         for signal in SIGNALS:
             previous = (
                 await session.execute(
