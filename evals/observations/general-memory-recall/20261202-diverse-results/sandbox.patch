@@ -1,0 +1,15 @@
+--- a/src/agent_core/memory/retrieval.py
++++ b/src/agent_core/memory/retrieval.py
+@@ -1014,6 +1014,12 @@
+             and effective_query.relationship_group is None
+         ):
+             fact_limit += effective_query.extra_fact_slots
++        if rerank and semantic_key is not None and moment == "in_turn" and not selected_people:
++            from agent_core.memory.experimental_diversity import diversify
++
++            collapsed = diversify(
++                collapsed, budget=fact_limit, dense_ids=[hit.record.id for hit in semantic_hits]
++            )
+         for index, item in enumerate(collapsed):
+             durable = item.belief_id in durable_ids
+             # Measure what recall would return: markers only beside shown partners.
