@@ -29,8 +29,11 @@ test("homepage introduces Veetbot as a personal assistant and links its public p
   const headline = html.match(/<h1[^>]*>([\s\S]*?)<\/h1>/)?.[1].replace(/<[^>]+>/g, " ").replace(/\s+/g, " ").trim();
 
   assert.match(html, /<title>Veetbot \| Your personal AI assistant<\/title>/i);
-  assert.equal(headline, "An assistant that actually helps. And remembers what you told it.");
+  assert.equal(headline, "Start with a question. Make it a routine.");
   assert.doesNotMatch(html, /governed|inspectable|self-hostable/i, "the homepage speaks to consumers, not operators");
+  assert.match(html, /Example conversation/i);
+  assert.match(html, /Google Calendar/i);
+  assert.match(html, /review the reply and its attachments before sending/i);
   assert.match(html, /Gmail/i);
   assert.match(html, /href="\/privacy"/i);
   assert.match(html, /href="\/tos"/i);
