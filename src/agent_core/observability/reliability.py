@@ -4,6 +4,8 @@ from datetime import datetime
 
 from pydantic import BaseModel, ConfigDict, Field
 
+from agent_core.observability.journal import JournalIncident
+
 
 class FailureGroup(BaseModel):
     model_config = ConfigDict(frozen=True, extra="forbid")
@@ -39,6 +41,10 @@ class ReliabilityReport(BaseModel):
     nonfatal_model_failures: int = Field(default=0, ge=0)
     failures: list[FailureGroup] = Field(default_factory=list)
     failure_groups_truncated: bool = False
+    journal_hours: int = 0
+    journal_truncated: bool = False
+    journal_unavailable: bool = False
+    incidents: list[JournalIncident] = Field(default_factory=list)
 
 
 class ReliabilityThresholds(BaseModel):
@@ -68,6 +74,8 @@ def degraded_signals(
         signals.add("queue_lag")
     if report.stale_leases:
         signals.add("stale_leases")
+    if report.incidents:
+        signals.add("recurring_error")
     return frozenset(signals)
 
 
@@ -99,4 +107,20 @@ def render_reliability_report(report: ReliabilityReport) -> str:
     )
     if report.failure_groups_truncated:
         lines.append("Only the fifty most frequent failure groups are shown.")
+    if report.journal_hours:
+        lines.append(f"Recurring journal errors in the last {report.journal_hours} hours:")
+        for incident in report.incidents:
+            lines.append(
+                f"  {incident.release_id} {incident.fingerprint} "
+                f"({incident.occurrences} occurrences). "
+                f"{incident.finding} {incident.error_class} "
+                f"at {incident.location or 'unknown location'}. "
+                f"Linked runs: {incident.run_outcomes}. {incident.impact}"
+            )
+        if report.journal_unavailable:
+            lines.append("Service journal unavailable. Journal coverage is unknown.")
+        elif report.journal_truncated:
+            lines.append("Only the most recent matching records were investigated.")
+        elif not report.incidents:
+            lines.append("No recurring errors linked to visible runs in the observed records.")
     return "\n".join(lines)

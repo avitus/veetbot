@@ -1,7 +1,11 @@
+# ADR-0365: Owner-authorized W4/W6 continuation adds opt-in bounded stale
+# extraction recovery. No deployed recipe, authority or gate moves.
+# ADR-0364: Owner-authorized W4/W6 continuation adds forward branches on
+# exclusive positive extraction rows. No deployed recipe, authority or gate moves.
 # ADR-0359: Owner-authorized Final Cut editing on the selected Mac. No gate moves.
 # ADR-0356: The owner authorized Mac folder selection and standing create/replace
 # access on 2026-11-27 as an extension of the device channel. No gate moves.
-# ADR-0355: Owner-authorized W3/W6 continuation adds reviewed expected-row
+# ADR-0354: Owner-authorized W3/W6 continuation adds reviewed expected-row
 # checks within each extraction result before later steps. Existing authority
 # and budgets remain; no deployed recipe, milestone or gate moves.
 # ADR-0350: Owner-authorized W4/W6 continuation adds reviewed opt-in destination
@@ -2115,6 +2119,7 @@ milestones:
     authorized_scope:
       - encrypted off-host daily backup with manifest and restore rehearsal
       - host health check with deduplicated alerts through the outbox
+      - ADR-0366 owner-authorized recurring journal error investigations and visible recall fallback
       - cloud and host firewall, SSH hardening, proxy rate limits
       - one-command code rollback and pre-migration dump
     deferred_scope:

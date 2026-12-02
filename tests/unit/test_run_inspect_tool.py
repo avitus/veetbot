@@ -219,3 +219,17 @@ async def test_schedule_history_needs_the_schedule_scope() -> None:
     assert not result.ok
     assert result.failure is not None
     assert result.failure.reason_code == "run.inspect_schedule_scope"
+
+
+async def test_incident_feed_reads_only_scoped_investigations() -> None:
+    _, factory = await memory_uow_factory()
+    tool = RunInspectTool(factory)
+    ctx = _context()
+    denied = await tool.execute({"operation": "incidents"}, ctx)
+    assert denied.failure is not None and denied.failure.kind.value == "permission"
+    ctx = replace(
+        ctx,
+        principal=ctx.principal.model_copy(update={"scopes": {"run.read", "notification.read"}}),
+    )
+    result = await tool.execute({"operation": "incidents"}, ctx)
+    assert result.ok and result.structured == {"incidents": []}

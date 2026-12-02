@@ -90,7 +90,6 @@ from agent_core.observability.browser import BrowserOperationReport, render_brow
 from agent_core.observability.latency import ChatLatencyReport, render_latency_report
 from agent_core.observability.memory_health import render_memory_health_report
 from agent_core.observability.reliability import (
-    ReliabilityReport,
     ReliabilityThresholds,
     degraded_signals,
     render_reliability_report,
@@ -728,13 +727,6 @@ def run_export(
     typer.echo(artifact.model_dump_json() if json_output else str(artifact.id))
 
 
-async def _reliability_report(
-    hours: int, notify: bool, thresholds: ReliabilityThresholds
-) -> ReliabilityReport:
-    """Fetch the scoped operator report with notification delivery explicitly selected."""
-    return await operator_reliability(hours, notify, thresholds)
-
-
 @run_app.command("reliability")
 def run_reliability(
     hours: Annotated[int, typer.Option("--hours", min=1, max=2160)] = 24,
@@ -746,6 +738,7 @@ def run_reliability(
         bool,
         typer.Option("--notify", help="With --check, enqueue deduplicated alerts and recoveries."),
     ] = False,
+    journal_hours: Annotated[int, typer.Option("--journal-hours", min=0, max=168)] = 0,
     minimum_outcomes: Annotated[int, typer.Option("--minimum-outcomes", min=1)] = 10,
     failure_rate: Annotated[float, typer.Option("--failure-rate", min=0.001, max=1)] = 0.2,
     internal_errors: Annotated[int, typer.Option("--internal-errors", min=1)] = 3,
@@ -761,7 +754,9 @@ def run_reliability(
         queue_seconds=queue_seconds,
     )
     try:
-        report = asyncio.run(_reliability_report(hours, notify, thresholds))
+        report = asyncio.run(
+            operator_reliability(hours, notify, thresholds, journal_hours=journal_hours)
+        )
     except Exception as exc:
         fields = failure_fields(exc, phase="reliability_report")
         typer.echo(
@@ -773,6 +768,8 @@ def run_reliability(
     typer.echo(
         report.model_dump_json(indent=2) if json_output else render_reliability_report(report)
     )
+    if report.journal_unavailable:
+        raise typer.Exit(1)
     if check and degraded_signals(report, thresholds):
         raise typer.Exit(2)
 

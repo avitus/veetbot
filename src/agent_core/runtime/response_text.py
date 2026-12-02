@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import re
-from collections.abc import AsyncIterable, AsyncIterator, Callable
+from collections.abc import AsyncIterable, AsyncIterator
 
 from agent_core.domain.messages import (
     AssistantMessage,
@@ -16,7 +16,7 @@ from agent_core.domain.messages import (
     TextPart,
 )
 from agent_core.domain.policies import TrustLevel
-from agent_core.runtime.skill_draft_text import SkillDraftText
+from agent_core.runtime.skill_draft_text import PrepareDraft, SkillDraftText
 
 _OPEN = '<untrusted trust="'
 _CLOSE = "</untrusted:"
@@ -94,53 +94,54 @@ def clean_response_text(text: str) -> str:
     return scrubber.feed(text) + scrubber.finish()
 
 
-type PrepareMarkdown = Callable[[str, str], str]
-
-
 class _ReplyFilter:
-    def __init__(self, prepare: PrepareMarkdown | None) -> None:
+    def __init__(self, prepare: PrepareDraft | None) -> None:
         self.envelope = _EnvelopeFilter()
         self.draft = SkillDraftText(prepare) if prepare else None
 
-    def feed(self, text: str) -> str:
+    async def feed(self, text: str) -> str:
         clean = self.envelope.feed(text)
-        return self.draft.feed(clean) if self.draft else clean
+        return await self.draft.feed(clean) if self.draft else clean
 
-    def finish(self) -> str:
+    async def finish(self) -> str:
         clean = self.envelope.finish()
-        return self.draft.feed(clean) + self.draft.finish() if self.draft else clean
+        if self.draft:
+            return await self.draft.feed(clean) + await self.draft.finish()
+        return clean
 
 
-def _clean_message(message: AssistantMessage, prepare: PrepareMarkdown | None) -> AssistantMessage:
+async def _clean_message(
+    message: AssistantMessage, prepare: PrepareDraft | None
+) -> AssistantMessage:
     scrubber = _ReplyFilter(prepare)
     content: list[ContentPart] = []
     last_text: TextPart | None = None
     for part in message.content:
         if isinstance(part, TextPart):
-            last_text = part.model_copy(update={"text": scrubber.feed(part.text)})
+            last_text = part.model_copy(update={"text": await scrubber.feed(part.text)})
             content.append(last_text)
         else:
             if last_text is not None:
-                last_text.text += scrubber.finish()
+                last_text.text += await scrubber.finish()
             last_text = None
             content.append(part)
     if last_text is not None:
-        last_text.text += scrubber.finish()
+        last_text.text += await scrubber.finish()
     return message.model_copy(update={"content": content})
 
 
-def _clean_turn(turn: ModelTurn, prepare: PrepareMarkdown | None) -> ModelTurn:
+async def _clean_turn(turn: ModelTurn, prepare: PrepareDraft | None) -> ModelTurn:
     return turn.model_copy(
         update={
             "assistant_messages": [
-                _clean_message(message, prepare) for message in turn.assistant_messages
+                await _clean_message(message, prepare) for message in turn.assistant_messages
             ]
         }
     )
 
 
 async def response_text_stream(
-    source: AsyncIterable[ModelEvent], prepare: PrepareMarkdown | None = None
+    source: AsyncIterable[ModelEvent], prepare: PrepareDraft | None = None
 ) -> AsyncIterator[ModelEvent]:
     """Filter an already validated attempt before callbacks, history and checkpoints.
 
@@ -158,22 +159,22 @@ async def response_text_stream(
             isinstance(event, (ModelCompletedEvent, ModelFailedEvent))
             or getattr(event, "item_index", active.item_index) != active.item_index
         ):
-            tail = scrubber.finish()
+            tail = await scrubber.finish()
             if tail:
                 yield active.model_copy(update={"text": tail, "sequence": sequence})
                 sequence += 1
             active = None
         if isinstance(event, TextDeltaEvent):
             active = event
-            text = scrubber.feed(event.text)
+            text = await scrubber.feed(event.text)
             if not text:
                 continue
             event = event.model_copy(update={"text": text})
         elif isinstance(event, ModelCompletedEvent):
-            event = event.model_copy(update={"turn": _clean_turn(event.turn, prepare)})
+            event = event.model_copy(update={"turn": await _clean_turn(event.turn, prepare)})
         elif isinstance(event, ModelFailedEvent) and event.partial_turn is not None:
             event = event.model_copy(
-                update={"partial_turn": _clean_turn(event.partial_turn, prepare)}
+                update={"partial_turn": await _clean_turn(event.partial_turn, prepare)}
             )
         yield event.model_copy(update={"sequence": sequence})
         sequence += 1

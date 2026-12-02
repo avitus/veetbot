@@ -176,6 +176,8 @@ class ToolInvocationRepository(Protocol):
         self, run_id: UUID, idempotency_key: str
     ) -> ToolInvocation | None: ...
 
+    async def has_succeeded(self, run_id: UUID, tool_name: str, principal: Principal) -> bool: ...
+
     async def has_uncertain_non_idempotent(
         self,
         run_id: UUID,

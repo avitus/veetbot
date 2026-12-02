@@ -485,15 +485,23 @@ the gateway's own validator raises `ModelProtocolError` when it sees one.
    criterion "No API keys or raw authorization headers enter logs or events"
    is satisfied here or nowhere.
 
-When the shared credential-shape check refuses an event, its protocol failure
-also carries a closed detector-family label, normalized event kind and bounded
-schema field path. These labels reach the durable run failure; arbitrary mapping
+When the shared credential-shape check refuses an event, the run failure says
+that model output resembled a credential. It carries a closed detector-family
+label, normalized event kind and bounded schema field path. Arbitrary mapping
 keys become placeholders. No matched bytes, snippets, hashes, provider bodies or
 reasoning text enter the diagnostic. Malformed diagnostic labels are discarded.
 Known provider continuation fields may be named in the path. A credential-shaped
 match alone does not establish actual credential leakage or identify opaque
 ciphertext as a false positive. The original event is not retained for diagnosis
 and no retry is added.
+
+The authorization check distinguishes a compound topic followed by an ordinary
+status phrase in assistant text (for example, “security and authorization:
+unchanged from last month”). Only fixed prose phrases qualify. An ambiguous
+text delta waits for qualifying words from the same output item before delivery.
+Standalone
+headers, assignments, opaque values and credentials elsewhere in the same
+message are still checked. The inspection does not change the delivered text.
 
 The owner-approved [ADR-0210](../adr/0210-openai-opaque-credential-boundary.md)
 narrows this check for embedded provider-key patterns in OpenAI's direct

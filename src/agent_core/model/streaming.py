@@ -126,12 +126,64 @@ class ModelStreamError(ValueError):
 
 
 SECRET_VALUE = re.compile(
-    rf"(?i)(?:(?P<authorization>authorization\s*[:=]\s*(?:bearer\s+)?"
+    rf"(?i)(?:(?P<authorization>authorization\s*[:=]\s*(?:(?:bearer|basic)\s+)?"
     rf"{CREDENTIAL_VALUE_CHARS_PATTERN}{{8,}})|"
     rf"(?P<bearer>bearer\s+{OPAQUE_BEARER_VALUE_PATTERN})|"
     r"(?P<provider_key>\bsk-(?:ant-|proj-)?[a-z0-9_-]{8,})|"
     r"(?P<private_key>-----begin [a-z ]*private key-----))"
 )
+
+# These complete phrases are ordinary predicates of a compound subject. Match
+# only fixed words: an arbitrary alphabetic string might itself be a credential.
+_STATUS_WORDS = ("unchanged", "supported", "strengthened", "downgraded", "retained")
+_AUTHORIZATION_STATUS = re.compile(
+    rf"\band[ \t]+authorization:(?=[ \t]+(?:{'|'.join(_STATUS_WORDS)})"
+    r"(?:[ \t]+(?:from|by|as)[ \t]+|\.(?:\s|$)))",
+    re.IGNORECASE | re.ASCII,
+)
+_STATUS_PHRASES = tuple(
+    f"and authorization: {word}{ending}"
+    for word in _STATUS_WORDS
+    for ending in (".", " from ", " by ", " as ")
+)
+# A partial heading can start at a word boundary and contains at most four words.
+_STATUS_SUFFIX = re.compile(r"\b(?:a|an|and)(?:[ \t]++[a-z:.]++){0,3}[ \t]*+\Z", re.I | re.ASCII)
+
+
+def _unfinished_status(text: str) -> int | None:
+    """Find a trailing prefix that could still become a permitted prose phrase."""
+    # A completed qualifier releases its deltas. A final period waits until the
+    # next character or item boundary establishes that it ends the predicate.
+    for start in re.finditer(r"\ba(?:nd?)?\b", text, re.I | re.ASCII):
+        suffix = _STATUS_SUFFIX.fullmatch(text, start.start())
+        if suffix is None:
+            continue
+        normalized = re.sub(r"[ \t]+", " ", suffix[0].lower())
+        if any(
+            phrase.startswith(normalized) and (normalized != phrase or phrase.endswith("."))
+            for phrase in _STATUS_PHRASES
+        ):
+            return start.start()
+    return None
+
+
+def _inspect_assistant_prose(event: ModelEvent) -> ModelEvent:
+    """Disambiguate compound topic labels on a copy of visible text only."""
+
+    if not isinstance(event, (ModelCompletedEvent, ModelFailedEvent)):
+        return event
+
+    inspection = event.model_copy(deep=True)
+    turn = (
+        inspection.turn if isinstance(inspection, ModelCompletedEvent) else inspection.partial_turn
+    )
+    if turn is None:
+        return event
+    for message in turn.assistant_messages:
+        for part in message.content:
+            if isinstance(part, TextPart):
+                part.text = _AUTHORIZATION_STATUS.sub("and authorization", part.text)
+    return inspection
 
 
 def _credential_inspection_event(event: ModelEvent) -> ModelEvent:
@@ -337,8 +389,88 @@ def validate_conversation_pairing(items: Sequence[object]) -> None:
         raise ModelStreamError("dangling tool call has no matching result")
 
 
+def _check_credentials(event: ModelEvent) -> None:
+    serialized = event.model_dump_json()
+    if SECRET_VALUE.search(serialized):
+        inspection = _credential_inspection_event(event)
+        if "authorization:" in serialized.lower():
+            inspection = _inspect_assistant_prose(inspection)
+        if match := SECRET_VALUE.search(inspection.model_dump_json()):
+            raise ModelStreamError(
+                "normalized event carried credential-shaped content",
+                diagnostic_details=_credential_diagnostics(inspection, match),
+            )
+
+
+def _check_text_group(
+    events: list[ModelEvent], text: str, boundary: str, *, ends_item: bool = False
+) -> None:
+    """Inspect the assembled text and each event using the same qualified headings."""
+    # Buffer limits and provisional usage never establish a final period.
+    context = boundary + text + ("" if ends_item else "x")
+    inspected = _AUTHORIZATION_STATUS.sub(lambda m: m[0][:-1] + " ", context)[
+        len(boundary) : len(boundary) + len(text)
+    ]
+    offset = 0
+    for event in events:
+        if isinstance(event, TextDeltaEvent):
+            if not offset and len(events) > 1:
+                _check_credentials(event.model_copy(update={"text": inspected}))
+            end = offset + len(event.text)
+            _check_credentials(event.model_copy(update={"text": inspected[offset:end]}))
+            offset = end
+
+
+async def _checked_text(source: AsyncIterable[ModelEvent]) -> AsyncIterator[ModelEvent]:
+    """Hold only deltas that can form a fixed, ambiguous status across boundaries."""
+    held: list[ModelEvent] = []
+    text = ""
+    item: int | None = None
+    boundary = ""
+    async for event in source:
+        if held and isinstance(event, UsageEvent) and len(held) < 64:
+            _check_credentials(event)
+            held.append(event)
+            continue
+        if held and (not isinstance(event, TextDeltaEvent) or event.item_index != item):
+            _check_text_group(held, text, boundary, ends_item=not isinstance(event, UsageEvent))
+            for earlier in held:
+                yield earlier
+            held.clear()
+            text = ""
+        if not isinstance(event, TextDeltaEvent):
+            _check_credentials(event)
+            yield event
+            continue
+        if event.item_index != item:
+            boundary = ""
+        item = event.item_index
+        text += event.text
+        held.append(event)
+        if len(held) < 64 and len(text) <= 32768:
+            start = _unfinished_status(boundary + text)
+            if start is not None:
+                # Refuse any other credential immediately, before reading ahead.
+                _check_text_group(held, text[: start - len(boundary)], boundary)
+                continue
+        _check_text_group(held, text, boundary)
+        for earlier in held:
+            yield earlier
+        held.clear()
+        # Preserve the lexical boundary without retaining previously emitted text.
+        if text:
+            boundary = "x" if re.match(r"\w", text[-1], re.ASCII) else ""
+        text = ""
+
+
 async def validated_stream(source: AsyncIterable[ModelEvent]) -> AsyncIterator[ModelEvent]:
     """Validate all six normalized stream invariants while preserving streaming."""
+    async for event in _checked_text(_ordered_stream(source)):
+        yield event
+
+
+async def _ordered_stream(source: AsyncIterable[ModelEvent]) -> AsyncIterator[ModelEvent]:
+    """Enforce sequence, item and terminal invariants before inspecting content."""
 
     expected_sequence = 0
     terminal_seen = False
@@ -353,14 +485,6 @@ async def validated_stream(source: AsyncIterable[ModelEvent]) -> AsyncIterator[M
         if event.sequence != expected_sequence:
             raise ModelStreamError("stream sequence did not start at zero and remain gapless")
         expected_sequence += 1
-        if credential_match := SECRET_VALUE.search(event.model_dump_json()):
-            inspection = _credential_inspection_event(event)
-            if credential_match := SECRET_VALUE.search(inspection.model_dump_json()):
-                raise ModelStreamError(
-                    "normalized event carried credential-shaped content",
-                    diagnostic_details=_credential_diagnostics(inspection, credential_match),
-                )
-
         if isinstance(event, (TextDeltaEvent, ReasoningDeltaEvent, ToolCallDeltaEvent)):
             item_kind = event.kind
             if active_item is None:

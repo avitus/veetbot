@@ -227,12 +227,15 @@ dispatch is the prompt-based form above.
 The agent has no post-call setting: outbound results arrive through the
 per-call callback and inbound results through the number's callback.
 
-### Result in the conversation (ADR-0325)
+### Result in the conversation (ADRs 0325 and 0367)
 
 A call the owner asks for in Chat is reported in that conversation. Each
 dispatch is marked `follow_up: wanted` at creation; one without the marker is
-never reported. The maintenance pass reads marked dispatches every pass, using
-only the closed status and whether content has arrived. Once the status is
+never reported. The placing turn acknowledges an accepted dispatch and finishes
+without polling. A successful tool invocation in the placing run supplies the
+same acknowledgement after a sandbox bridge call or a browser recovery read.
+The maintenance pass reads marked dispatches every pass,
+using only the closed status and whether content has arrived. Once the status is
 final it queues one run in the placing conversation and records `queued` on
 the dispatch in the same transaction.
 
@@ -247,9 +250,15 @@ a number. Like the scheduler's seed it is context only, so
 conversation reads and the event stream omit it.
 
 The pass reports only a call placed by the owner's own message in an open,
-top-level chat. It skips scheduled conversations, call plans and chats bound
-to a website profile. It waits while the conversation has an active run, and
-up to three minutes for a missing summary. Thirty minutes after the call ended
+top-level chat, including a chat with a browser profile. For the report alone,
+the runtime omits the profile and uses call-reading tools. The owner's next
+turn uses its ordinary browser profile and tools. The foreground Apple client
+picks up the completed report through its existing conversation-history refresh.
+Scheduled conversations and call plans keep their own reporting paths.
+[ADR-0367](../adr/0367-call-summaries-in-browser-bound-chats.md) describes the change.
+
+The maintenance pass waits while the conversation has an active run and allows
+up to three minutes for a missing summary. Thirty minutes after the call ends
 it records `expired` and the push is the only notice.
 `AGENT_CALL_RESULT_FOLLOW_UP_ENABLED=0` turns the report off.
 

@@ -306,8 +306,9 @@ async def test_only_validated_drafts_reach_chat_across_stream_splits(
 ) -> None:
     from agent_core.domain.errors import SkillValidationError
 
-    def prepare(name: str, markdown: str) -> str:
+    async def prepare(name: str, revision: int | None, markdown: str) -> str:
         assert name == "demo"
+        assert revision == (2 if "update" in command else None)
         if markdown.startswith("broken"):
             raise SkillValidationError("body.length", "The skill needs instructions.")
         assert markdown == "draft\n"

@@ -148,16 +148,18 @@ async def test_operator_report_does_not_bootstrap_providers_or_write_application
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Verify that operator report does not bootstrap providers or write application state."""
-    import agent_core.bootstrap as bootstrap
-    from agent_core.cli import main
+    from agent_core import bootstrap
     from agent_core.observability.reliability import ReliabilityThresholds
 
-    monkeypatch.setattr(bootstrap, "load_settings", database_settings)
+    monkeypatch.setenv("DEPLOYMENT_MODE", "development")
+    monkeypatch.setenv("AUTH_MODE", "dev")
+    monkeypatch.setenv("AGENT_SVP_ENABLED", "1")
+    monkeypatch.setenv("SVP_CREDENTIAL_FILE", "/absent/private/grant")
 
     def forbidden_build(**_kwargs: object) -> None:
         """Reject composition startup during a database-only operator report."""
         raise AssertionError("An operator report must not bootstrap the application.")
 
-    monkeypatch.setattr(main, "build", forbidden_build)
-    result = await main._reliability_report(1, False, ReliabilityThresholds())
+    monkeypatch.setattr(bootstrap, "build", forbidden_build)
+    result = await bootstrap.operator_reliability(1, False, ReliabilityThresholds())
     assert result.completed == 0 and result.completion_rate is None

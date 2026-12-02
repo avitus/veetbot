@@ -3,9 +3,14 @@
 from __future__ import annotations
 
 import re
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 
 from agent_core.domain.errors import SkillValidationError
+from agent_core.domain.skills import SkillPin
+from agent_core.ports.persistence import UnitOfWorkFactory
+from agent_core.ports.skills import update_base_problem
+
+type PrepareDraft = Callable[[str, int | None, str], Awaitable[str]]
 
 _FENCE = re.compile(r" {0,3}(`{3,}|~{3,})([^\r\n]*)\r?\n?")
 _COMMAND = re.compile(
@@ -26,12 +31,43 @@ def draft_header(line: str) -> tuple[str, int | None] | None:
     return name, revision
 
 
+def draft_preparer(
+    prepare: Callable[[str, str], str] | None,
+    uow_factory: UnitOfWorkFactory,
+    tenant_id: str,
+    pins: tuple[SkillPin, ...],
+) -> PrepareDraft | None:
+    if prepare is None:
+        return None
+
+    pinned = {pin.name: pin.revision for pin in pins}
+    # The live stream and its terminal message must use the same answer for this attempt.
+    problems: dict[str, str | None] = {}
+
+    async def review(name: str, revision: int | None, markdown: str) -> str:
+        if revision is not None:
+            if pinned.get(name) != revision:
+                raise SkillValidationError(
+                    "draft.revision",
+                    f"The draft must use the revision of {name} pinned in this chat. "
+                    "Open a new general chat and request the update again.",
+                )
+            if name not in problems:
+                problems[name] = await update_base_problem(uow_factory, tenant_id, name, revision)
+            if problem := problems[name]:
+                raise SkillValidationError("draft.revision", problem)
+        return prepare(name, markdown)
+
+    return review
+
+
 class SkillDraftText:
-    def __init__(self, prepare: Callable[[str, str], str]) -> None:
+    def __init__(self, prepare: PrepareDraft) -> None:
         self.prepare = prepare
         self.fence = ""
         self.header = ""
         self.name = ""
+        self.revision: int | None = None
         self.body: list[str] = []
         self.pending = ""
         self.mid_line = False
@@ -42,33 +78,35 @@ class SkillDraftText:
             return ""
         return text
 
-    def _review(self) -> str:
+    async def _review(self) -> str:
         try:
-            return self.header + self.prepare(self.name, "".join(self.body))
+            return self.header + await self.prepare(self.name, self.revision, "".join(self.body))
         except SkillValidationError as exc:
+            if exc.rule == "draft.revision":
+                return f"{exc}\n"
             return f"The draft needs a revision before review ({exc}).\n"
         finally:
             self.header = ""
             self.body.clear()
 
-    def _line(self, line: str) -> str:
+    async def _line(self, line: str) -> str:
         marker = _FENCE.fullmatch(line)
         if marker:
             fence, info = marker.groups()
             if self.fence and fence.startswith(self.fence) and not info.strip():
                 self.fence = ""
-                return (self._review() if self.header else "") + line
+                return (await self._review() if self.header else "") + line
             valid_opener = fence.startswith("~") or "`" not in info
             if not self.fence and not self.header and valid_opener:
                 self.fence = fence
         command = draft_header(line)
         if command and not self.header:
             self.header = line
-            self.name = command[0]
+            self.name, self.revision = command
             return ""
         return self._emit(line)
 
-    def feed(self, text: str) -> str:
+    async def feed(self, text: str) -> str:
         output = []
         for fragment in text.splitlines(keepends=True):
             complete = fragment.endswith("\n")
@@ -79,7 +117,7 @@ class SkillDraftText:
             line = self.pending + fragment
             self.pending = ""
             if complete:
-                output.append(self._line(line))
+                output.append(await self._line(line))
                 continue
             start = line.lstrip(" \t")
             if not start or start.startswith(("`", "~", "/skill")) or "/skill".startswith(start):
@@ -89,13 +127,13 @@ class SkillDraftText:
                 self.mid_line = True
         return "".join(output)
 
-    def finish(self) -> str:
-        tail = self._line(self.pending) if self.pending else ""
+    async def finish(self) -> str:
+        tail = await self._line(self.pending) if self.pending else ""
         if self.header:
             if self.fence:
                 tail += "The draft ended before its closing code fence. Please regenerate it.\n"
             else:
-                tail += self._review()
+                tail += await self._review()
         self.pending = self.header = self.fence = ""
         self.mid_line = False
         self.body.clear()

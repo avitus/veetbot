@@ -13,7 +13,6 @@ from agent_core.domain.errors import NotFoundError
 from agent_core.domain.events import CALL_RESULT_SEED_ACTOR_TYPE, NewEvent
 from agent_core.domain.runs import TERMINAL_RUN_STATUSES, Run, RunKind, RunStatus
 from agent_core.domain.sessions import (
-    SESSION_BROWSER_PROFILE_METADATA_KEY,
     SESSION_SCHEDULE_ID_METADATA_KEY,
     SessionStatus,
 )
@@ -149,8 +148,6 @@ class CallResultFollowUps:
                 and session.principal_id == owner.principal_id
                 # A scheduled occurrence reads its own outcome, and a call plan reports once.
                 and SESSION_SCHEDULE_ID_METADATA_KEY not in session.metadata
-                # A website chat's plan must hold its browser tools, which this run cannot.
-                and SESSION_BROWSER_PROFILE_METADATA_KEY not in session.metadata
                 and seed is not None
                 and seed.run_id == placing.id
                 and seed.actor_type == "principal"

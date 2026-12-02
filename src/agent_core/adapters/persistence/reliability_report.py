@@ -10,7 +10,8 @@ from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from agent_core.domain.agents import Principal
-from agent_core.domain.runs import FailureReason
+from agent_core.domain.runs import FailureReason, RunStatus
+from agent_core.observability.journal import JournalFailure, JournalIncident, investigate
 from agent_core.observability.reliability import FailureGroup, ReliabilityReport
 
 _SCOPE = "s.tenant_id = :tenant and s.principal_id = :principal"
@@ -68,7 +69,12 @@ def _safe(value: object, pattern: str) -> str | None:
 
 
 async def read_reliability_report(
-    session: AsyncSession, since: datetime, until: datetime, *, principal: Principal
+    session: AsyncSession,
+    since: datetime,
+    until: datetime,
+    *,
+    principal: Principal,
+    journal: list[JournalFailure] | None = None,
 ) -> ReliabilityReport:
     """Read aggregates inside the caller's transaction; never select error messages."""
 
@@ -95,7 +101,9 @@ async def read_reliability_report(
     [tools] = await rows(_TOOLS)
     [models] = await rows(_MODELS)
     outcomes = totals.completed + totals.failed
+    incidents = await read_journal_incidents(session, principal, journal) if journal else []
     return ReliabilityReport(
+        incidents=incidents,
         since=since,
         until=until,
         completed=totals.completed,
@@ -127,16 +135,38 @@ async def read_reliability_report(
     )
 
 
+async def read_journal_incidents(
+    session: AsyncSession, principal: Principal, journal: list[JournalFailure]
+) -> list[JournalIncident]:
+    """Correlate a bounded journal sample with runs visible to this owner."""
+    owned = await session.execute(
+        text("""
+            select r.id, r.status from runs r join sessions s on s.id=r.session_id
+            where s.tenant_id=:tenant and s.principal_id=:principal
+            and r.id=any(cast(:run_ids as uuid[]))
+        """),
+        {
+            "tenant": principal.tenant_id,
+            "principal": principal.principal_id,
+            "run_ids": list({row.run_id for row in journal}),
+        },
+    )
+    return investigate(journal, {row.id: RunStatus(row.status) for row in owned})
+
+
 async def reliability_report(
     sessions: async_sessionmaker[AsyncSession],
     since: datetime,
     until: datetime,
     *,
     principal: Principal,
+    journal: list[JournalFailure] | None = None,
 ) -> ReliabilityReport:
     """One consistent, read-only snapshot, with ten-second statement bounds."""
 
     async with sessions() as session, session.begin():
         await session.execute(text("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY"))
         await session.execute(text("SET LOCAL statement_timeout = '10s'"))
-        return await read_reliability_report(session, since, until, principal=principal)
+        return await read_reliability_report(
+            session, since, until, principal=principal, journal=journal
+        )

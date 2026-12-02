@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import re
 from collections import Counter
+from copy import deepcopy
 from typing import Any
 from uuid import UUID
 
@@ -22,6 +23,7 @@ from agent_core.domain.tools import (
     ToolResult,
     ToolSpec,
 )
+from agent_core.observability.journal import JournalIncident
 from agent_core.ports.persistence import UnitOfWorkFactory
 
 _DEFAULT_SCAN = 50
@@ -151,12 +153,54 @@ class RunInspectTool:
         output_trust=TrustLevel.INTERNAL_TOOL,
     )
 
-    def __init__(self, uow_factory: UnitOfWorkFactory) -> None:
+    def __init__(self, uow_factory: UnitOfWorkFactory, *, legacy: bool = False) -> None:
         self._uow_factory = uow_factory
+        if not legacy:
+            schema = deepcopy(self.spec.input_schema)
+            schema["properties"]["operation"]["enum"].append("incidents")
+            self.spec = self.spec.model_copy(
+                update={
+                    "version": "1.1.0",
+                    "input_schema": schema,
+                    "description": self.spec.description
+                    + " incidents: recent automatic investigations of recurring service errors.",
+                }
+            )
 
     async def execute(self, arguments: dict[str, Any], context: ToolExecutionContext) -> ToolResult:
         """Answer one inspection, reading only what the owner's scopes allow."""
         operation = arguments["operation"]
+        if operation == "incidents" and self.spec.version == "1.1.0":
+            if not {"run.read", "notification.read"} <= context.principal.scopes:
+                return _failure(
+                    ToolFailureKind.PERMISSION,
+                    "run.inspect_incident_scope",
+                    "Reading incident investigations needs run.read and notification.read.",
+                )
+            async with self._uow_factory() as uow:
+                events = await uow.process_events.list_filtered(
+                    tenant_id=context.principal.tenant_id,
+                    principal_id=context.principal.principal_id,
+                    session_id=None,
+                    event_types=frozenset({"ops.incident.investigated"}),
+                    limit=3,
+                )
+            incidents = [
+                {
+                    "observed_at": event.created_at.isoformat(),
+                    **JournalIncident.model_validate(event.payload["incident"]).model_dump(
+                        mode="json"
+                    ),
+                }
+                for event in reversed(events)
+            ]
+            body = {"incidents": incidents}
+            return ToolResult(
+                ok=True,
+                structured=body,
+                content=[TextPart(text=json.dumps(body))],
+                output_trust=TrustLevel.INTERNAL_TOOL,
+            )
         identifier = arguments.get("schedule_id" if operation == "schedule_history" else "run_id")
         if not identifier:
             return _failure(

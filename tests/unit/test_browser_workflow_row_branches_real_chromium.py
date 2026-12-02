@@ -1,0 +1,218 @@
+"""Typed-row branches use one rendered extraction and retain single-effect approval."""
+
+import pytest
+from starlette.requests import Request
+from starlette.responses import Response
+from starlette.routing import Route
+
+import agent_core.bootstrap as bootstrap
+from agent_core.config import load_config_document, load_settings
+from agent_core.domain.approvals import ApprovalResolutionType
+from agent_core.domain.browser import (
+    BrowserAction,
+    BrowserDispatchConstraint,
+    BrowserObservation,
+    BrowserProfile,
+    BrowserProfileStatus,
+    BrowserProviderError,
+)
+from agent_core.domain.browser_extraction import BrowserExtractionRequest
+from agent_core.domain.messages import FakeModelScript, ScriptedTurn
+from agent_core.domain.runs import RunStatus
+from tests.unit.test_browser_composition import PROFILE_ID
+from tests.unit.test_browser_runtime_real_chromium import browsing, html
+from tests.unit.test_browser_tools import FakeBrowserProvider
+from tests.unit.test_browser_workflow_row_branches import row_branch_catalog
+from tests.unit.test_config import base_environment
+
+
+@pytest.mark.parametrize(
+    "initial,receipt,lost_response,expected",
+    [
+        ("Ready", True, False, "verified"),
+        ("Shadow", True, False, "verified"),
+        ("Changed", True, False, "observed_failure"),
+        ("Hidden", True, False, "insufficient_evidence"),
+        ("Editable", True, False, "unverified"),
+        ("Duplicate", True, False, "unverified"),
+        ("Skip", True, False, "verified"),
+        ("Closed", True, False, "verified"),
+        ("Closed", True, True, "verified"),
+        ("Closed", False, False, "unverified"),
+        ("Pending", True, False, "insufficient_evidence"),
+        ("Both", True, False, "unverified"),
+    ],
+)
+async def test_typed_row_branch_skips_or_approves_exactly_one_effect(
+    monkeypatch: pytest.MonkeyPatch,
+    initial: str,
+    receipt: bool,
+    lost_response: bool,
+    expected: str,
+) -> None:
+    effects: list[bool] = []
+
+    async def home(request: Request) -> Response:
+        del request
+        return html(
+            '<div id="host"></div><p id="state">Pending</p>'
+            '<button id="open">Open activity</button>',
+            script="const host = document.querySelector('#host'); const root = "
+            + ("host.attachShadow({mode:'open'});" if initial == "Shadow" else "host;")
+            + "root.innerHTML = '<table><caption>Report data</caption>"
+            + (
+                "<tr><td>Ready</td></tr><tr><td>Closed</td></tr>"
+                if initial == "Both"
+                else "<tr><td>Ready</td></tr><tr><td>Ready</td></tr>"
+                if initial == "Duplicate"
+                else "<tr><td>Ready</td></tr>"
+                if initial in {"Ready", "Shadow", "Changed", "Hidden", "Editable", "Skip"}
+                else f"<tr><td>{initial}</td></tr>"
+            )
+            + "</table>';"
+            + ("root.querySelector('tr').hidden = true;" if initial == "Hidden" else "")
+            + (
+                "root.querySelector('td').contentEditable = 'true';"
+                if initial == "Editable"
+                else ""
+            )
+            + "document.querySelector('#open').onclick = async () => {"
+            "await fetch('/effect', {method:'POST'});"
+            + ("document.querySelector('#state').textContent = 'Report ready';" if receipt else "")
+            + "};",
+        )
+
+    async def effect(request: Request) -> Response:
+        del request
+        effects.append(True)
+        return Response("ok")
+
+    async with browsing([Route("/account", home), Route("/effect", effect, methods=["POST"])]) as (
+        site,
+        runtime,
+    ):
+        catalog = row_branch_catalog(action=True)
+        if initial == "Changed":
+            catalog["recipes"][0]["steps"][1]["branches"]["failed"] = 3
+        recipe = catalog["recipes"][0]
+        recipe["origin"] = site.origin
+        recipe["steps"][0]["url"] = site.url("/account")
+        recipe["steps"][2]["role"] = "button"
+        if initial == "Skip":
+            from copy import deepcopy
+
+            recipe["steps"].append(deepcopy(recipe["steps"][2]))
+            recipe["steps"][2]["name"] = "Never choose"
+            recipe["steps"][1]["branches"] = {"satisfied": 3, "failed": 4}
+        monkeypatch.setattr(
+            bootstrap,
+            "load_config_document",
+            lambda settings, path: (
+                catalog
+                if path == "runtime/browser-workflows.yaml"
+                else load_config_document(settings, path)
+            ),
+        )
+
+        class Provider(FakeBrowserProvider):
+            requests: list[BrowserExtractionRequest]
+
+            async def navigate(self, url: str) -> BrowserObservation:
+                self.navigations.append(url)
+                return await runtime.navigate(url)
+
+            async def observe(self) -> BrowserObservation:
+                self.observation_count += 1
+                result = await runtime.observe()
+                if initial == "Changed":
+                    await (
+                        runtime._current_page()
+                        .locator("td")
+                        .evaluate("node => node.textContent = 'Closed'")
+                    )
+                return result
+
+            async def extract(self, request: BrowserExtractionRequest) -> BrowserObservation:
+                self.requests.append(request)
+                return await runtime.extract(request)
+
+            async def act(
+                self,
+                action: BrowserAction,
+                *,
+                constraint: BrowserDispatchConstraint | None = None,
+            ) -> BrowserObservation:
+                self.actions.append(action)
+                observed = await runtime.act(action, constraint=constraint)
+                if lost_response:
+                    raise BrowserProviderError("tool.browser.outcome_unknown", retryable=False)
+                return observed
+
+        provider = Provider(allowed_origins=(site.origin,))
+        provider.requests = []
+        async with bootstrap.build(
+            settings=load_settings({**base_environment(), "SANDBOX_MECHANISM": "fake"}),
+            script=FakeModelScript(turns=[ScriptedTurn(text="Report evidence checked.")]),
+            enabled_tools=[
+                "browser.navigate",
+                "browser.observe",
+                "browser.act",
+                "conversation.ask_user",
+            ],
+            browser_provider_override=provider,
+        ) as app:
+            async with app.uow_factory() as uow:
+                await uow.browser_profiles.create(
+                    BrowserProfile(
+                        id=PROFILE_ID,
+                        tenant_id=app.principal.tenant_id,
+                        principal_id=app.principal.principal_id,
+                        provider_name="hosted-isolated",
+                        provider_ref="fixture",
+                        allowed_origins=(site.origin,),
+                        status=BrowserProfileStatus.READY,
+                        generation=1,
+                        encryption_key_version="key-v1",
+                        created_at=app.clock.now(),
+                        updated_at=app.clock.now(),
+                    )
+                )
+            session = await app.services.sessions.create(
+                app.principal,
+                "general",
+                {},
+                browser_profile_id=PROFILE_ID,
+            )
+            run_id = await app.runs.submit("Read my saved report.", session.id)
+            approvals = await app.approvals.list_pending(run_id=run_id)
+            needs_action = initial in {"Closed", "Skip"}
+            assert len(approvals) == int(needs_action)
+            assert not effects and not provider.actions
+            if needs_action:
+                async with app.uow_factory() as uow:
+                    paused = await uow.checkpoints.latest(run_id)
+                assert paused is not None
+                state = paused.working_state["browser_workflow"]
+                destination = 3 if initial == "Skip" else 2
+                assert state["last_branch"] == {
+                    "step": 1,
+                    "status": "satisfied" if initial == "Skip" else "failed",
+                    "next_step": destination,
+                }
+                assert state["completed_steps"] == 2 and state["next_step"] == destination
+                await app.approvals.resolve(approvals[0].id, ApprovalResolutionType.APPROVE_ONCE)
+            result = await app.runs.wait_terminal(run_id)
+            assert result.status is RunStatus.COMPLETED
+            async with app.uow_factory() as uow:
+                checkpoint = await uow.checkpoints.latest(run_id)
+            assert checkpoint is not None
+            state = checkpoint.working_state["browser_workflow"]
+            assert state["status"] == expected
+            if initial == "Skip":
+                assert state["completed_steps"] == 3 and state["next_step"] == 4
+            assert checkpoint.working_state["browser_workflow_report_only"]
+            events = await app.runs.events(run_id)
+            assert not any(event.event_type == "run.waiting_for_user" for event in events)
+        assert effects == [True] * int(needs_action)
+        assert len(provider.actions) == int(needs_action)
+        assert len(provider.requests) == 1

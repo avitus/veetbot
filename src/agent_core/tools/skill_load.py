@@ -21,7 +21,8 @@ from agent_core.domain.tools import (
     ToolResult,
     ToolSpec,
 )
-from agent_core.ports.skills import SkillCatalog
+from agent_core.ports.persistence import UnitOfWorkFactory
+from agent_core.ports.skills import SkillCatalog, update_base_problem
 
 SKILL_LOAD_TOOL_NAME = "skill.load"
 
@@ -62,8 +63,9 @@ class SkillLoadTool:
         output_trust=TrustLevel.PLATFORM,
     )
 
-    def __init__(self, catalogs: SkillCatalog) -> None:
+    def __init__(self, catalogs: SkillCatalog, uow_factory: UnitOfWorkFactory) -> None:
         self._catalogs = catalogs
+        self._uow_factory = uow_factory
 
     async def execute(self, arguments: dict[str, Any], context: ToolExecutionContext) -> ToolResult:
         name = str(arguments["name"])
@@ -128,6 +130,17 @@ class SkillLoadTool:
             f"Loaded skill {body.name}@{body.revision}. "
             f"Missing required tools: {', '.join(missing) if missing else 'none'}."
         )
+        if (
+            arguments.get("path") == "SKILL.md"
+            and context.run_kind == "interactive"
+            and "skill.write" in context.principal.scopes
+            and "skill.manage" in context.available_tools
+        ):
+            problem = await update_base_problem(
+                self._uow_factory, context.principal.tenant_id, name, body.revision
+            )
+            if problem:
+                header += f" {problem}"
         return ToolResult(
             ok=True,
             content=[TextPart(text=header), TextPart(text=body.content)],

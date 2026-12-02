@@ -2116,7 +2116,7 @@ use no definition slot and no index entry, and they are reached through
 
 | Tool | Registered when | Side effect | Scope | Output trust |
 | --- | --- | --- | --- | --- |
-| `run.inspect` | always | `none` | `run.read`; its schedule history also needs `schedule.read` | internal, untrusted when it carries text a run wrote |
+| `run.inspect` | always | `none` | `run.read`; schedule history adds `schedule.read`, incidents add `notification.read` | internal, untrusted when it carries text a run wrote |
 | `code.read` | `AGENT_CODE_TOOLS_ENABLED` | `none` | `code.read` | internal |
 | `code.draft` | `AGENT_CODE_TOOLS_ENABLED` | `none` | `code.write` | internal |
 | `code.test` | `AGENT_CODE_TOOLS_ENABLED` | `code_execution` in a `sandbox` target | `code.write` | untrusted |
@@ -2133,6 +2133,12 @@ a job or provider wrote is withheld, so this operation keeps internal trust.
 offset from the run's creation. Tool calls show only their name and reason code.
 Job log lines are shown, and so is a failure message that is not a recognized
 platform error, and either makes that result untrusted.
+
+Version 1.1 of `run.inspect` adds `incidents`. With `run.read` and
+`notification.read`, it returns the three most recent investigations for the
+calling tenant and principal, newest first. Each carries its observation time,
+release, fingerprint, safe code evidence, occurrence count and distinct run
+outcomes. Pinned version 1.0 retains its original schema.
 
 **`code.read`.** It reads `AGENT_CODE_SOURCE_ROOT`, the running release's
 directory. A release has no `.git` and keeps private files beside its source, so

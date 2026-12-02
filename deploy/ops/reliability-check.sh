@@ -9,6 +9,7 @@ case "${AGENT_RELIABILITY_MONITOR_ENABLED:-0}" in
 esac
 
 exec .venv/bin/agent run reliability --check --notify --json \
+    --journal-hours "${AGENT_RELIABILITY_JOURNAL_HOURS:-24}" \
     --hours "${AGENT_RELIABILITY_WINDOW_HOURS:-1}" \
     --minimum-outcomes "${AGENT_RELIABILITY_MINIMUM_OUTCOMES:-10}" \
     --failure-rate "${AGENT_RELIABILITY_FAILURE_RATE:-0.2}" \

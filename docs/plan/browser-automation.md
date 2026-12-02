@@ -2331,10 +2331,27 @@ the `before_extract` phase. Only that successful, uninterrupted, same-origin
 result supplies the extraction revision; conversation history cannot substitute
 for this read. The extraction is a second separately audited call. The preliminary
 read does not complete the step. Missing, invalid or stale extraction evidence
-stops unverified; the existing bounded recovery read cannot retry extraction or
-replay an earlier action. Generation changes restart the unfinished read through
+stops unverified by default; the existing bounded recovery read cannot retry
+extraction or replay an earlier action. ADR-0365 adds the reviewed opt-in below.
+Generation changes restart the unfinished read through
 the existing workflow binding checks. Both calls spend the existing workflow and
 run budgets, and final reporting retains the extraction's bounded coverage.
+
+[ADR-0365](../adr/0365-bounded-stale-workflow-extraction-recovery.md) adds the
+extraction-only strict boolean `retry_stale`, default false. A failed extraction
+with `tool.browser.page_changed` may receive one fresh ordinary observation and
+one extraction retry using that result's revision. The successful recovery read
+must remain uninterrupted and on the recipe origin. The used step is persisted
+before dispatch and survives resume and generation changes. Recovery consumes
+the existing three-read run-wide allowance and all ordinary time, step and call
+budgets; cancellation and owner steering can stop it. This replaces generic stale
+recovery for opted-in extraction reads, never stacking another read after a failed
+recovery observation or second stale extraction. Only an extraction failure can
+start the retry; an unsuccessful preliminary read still stops. Invalid, missing,
+insufficient or conflicting results and other errors do not trigger it. All
+extraction acceptance and branch checks apply to the retried result. No action,
+reconciliation or earlier completed step is replayed. Omitted/false settings
+preserve legacy identities; true binds the definition. No deployed recipe changes.
 
 [ADR-0334](../adr/0334-browser-workflow-extraction-requirements.md) adds optional
 extraction-only `minimum_rows` and `require_complete` requirements. The strict
@@ -2363,6 +2380,21 @@ It proves only a unique match in returned evidence, not website truth or global
 uniqueness. Completeness remains separately configurable, and later actions need
 their own fresh target and current approval. ADR-0350's exclusion of typed-row
 destination rechecks in later target captures is unchanged.
+
+[ADR-0364](../adr/0364-branch-on-browser-extraction-rows.md) lets an extraction
+step add `failure_row` and forward-only `branches`. Both expected and failure
+rows are required to branch, must exactly match the extraction schema, and must
+have distinct values. A failure row without branches is invalid. After existing
+schema/count/completeness checks, evaluate both rows in that extraction's own
+revision and pinned scope. Exactly one success match with no failure match
+selects `satisfied`; exactly one failure match with no success match selects
+`failed`. Neither match stops `insufficient_evidence`; duplicate or conflicting
+matches stop `unverified`. Returned condition flags cannot choose a branch.
+The ordinary persisted branch cursor, executed-step count, terminal failure,
+resume fences and fresh-action approval rules below apply. No extra browser
+call, polling or action-reconciliation branch is introduced. Omitted/null failure
+rows preserve legacy identities; configured values and destinations bind the
+recipe. These are bounded retained-row alternatives, not whole-page assertions.
 
 [ADR-0314](../adr/0314-reviewed-browser-read-branches.md) adds optional
 `branches` to reviewed observe steps with a postcondition and positive

@@ -1,0 +1,227 @@
+"""Bounded first-party service diagnostics for the operator's journal investigation."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import os
+import re
+from collections import Counter, defaultdict
+from dataclasses import dataclass
+from typing import Literal
+from uuid import UUID
+
+from pydantic import BaseModel, ConfigDict
+
+from agent_core.config import RELEASE_ID_PATTERN
+from agent_core.domain.runs import RunStatus
+
+MAX_RECORDS = 1024
+_MAX_BYTES = 8 * 1024 * 1024
+_ROLES = (
+    "api",
+    "worker",
+    "async-worker",
+    "maintenance",
+    "execution",
+    "call",
+    "call-ingress",
+    "surface",
+    "schedule",
+    "notify",
+)
+_FILE = re.compile(
+    r"(?:agent_core|gmail_mcp|svp_mcp)/(?:[A-Za-z_][A-Za-z_0-9]*/)*[A-Za-z_][A-Za-z_0-9]*\.py"
+)
+_KNOWN_EVENTS = {
+    "mcp_connection_close_failed": "Closing an MCP connection raised an exception.",
+    "recall_preparation_failed": "Recall preparation failed and sparse recall continued.",
+}
+
+
+class JournalUnavailableError(RuntimeError):
+    """The source could not supply a bounded observation."""
+
+
+class JournalIncident(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True)
+    release_id: str
+    fingerprint: str
+    event: str
+    error_class: str
+    location: str | None
+    deepest_location: str | None
+    occurrences: int
+    run_outcomes: dict[str, int]
+    finding: str
+    causes: tuple[str, ...]
+    impact: str
+    outcome: Literal["failed", "completed", "unresolved"]
+
+
+@dataclass(frozen=True)
+class JournalFailure:
+    run_id: UUID
+    release_id: str
+    fingerprint: str
+    event: str
+    error_class: str
+    location: str | None
+    deepest_location: str | None
+    causes: tuple[str, ...]
+
+
+def _location(frame: object) -> str | None:
+    if not isinstance(frame, dict):
+        return None
+    path, number = frame.get("file"), frame.get("line")
+    if (
+        isinstance(path, str)
+        and len(path) <= 192
+        and _FILE.fullmatch(path)
+        and type(number) is int
+        and 0 < number <= 1_000_000
+    ):
+        return f"{path}:{number}"
+    return None
+
+
+def journal_failure(line: bytes, tenant: str) -> JournalFailure | None:
+    """Project a journal record onto identifiers, never retaining exception or message text."""
+    try:
+        row = json.loads(line)
+    except (ValueError, RecursionError):
+        return None
+    if not isinstance(row, dict) or row.get("tenant_id") != tenant:
+        return None
+    if row.get("level") not in ("error", "critical", "exception"):
+        return None
+    fingerprint, release = row.get("error_fingerprint"), row.get("release_id")
+    if not isinstance(fingerprint, str) or not re.fullmatch(r"[0-9a-f]{64}", fingerprint):
+        return None
+    if not isinstance(release, str) or not RELEASE_ID_PATTERN.fullmatch(release):
+        return None
+    try:
+        run_id = UUID(str(row.get("run_id")))
+    except ValueError:
+        return None
+    frames = row.get("error_frames")
+    locations = [p for f in frames[:12] if (p := _location(f))] if isinstance(frames, list) else []
+    name, kind = row.get("event"), row.get("error_class")
+    chain = row.get("error_causes")
+    causes = (
+        tuple(
+            c
+            for c in chain[:5]
+            if isinstance(c, str) and re.fullmatch(r"[A-Za-z_][A-Za-z_0-9]{0,127}", c)
+        )
+        if isinstance(chain, list)
+        else ()
+    )
+    return JournalFailure(
+        run_id,
+        release,
+        fingerprint,
+        name if isinstance(name, str) and name in _KNOWN_EVENTS else "service_error",
+        kind
+        if isinstance(kind, str) and re.fullmatch(r"[A-Za-z_][A-Za-z_0-9]{0,127}", kind)
+        else "Exception",
+        locations[0] if locations else None,
+        locations[-1] if locations else None,
+        causes,
+    )
+
+
+async def read_journal(tenant: str, hours: int) -> tuple[list[JournalFailure], bool]:
+    """Read only the most recent bounded matches from trusted service units."""
+    if not 1 <= hours <= 168:
+        raise ValueError("journal window outside one hour to one week")
+    proc = await asyncio.create_subprocess_exec(
+        "journalctl",
+        "--system",
+        "--no-pager",
+        "--output=cat",
+        "--since",
+        f"{hours} hours ago",
+        "--reverse",
+        "--grep",
+        '"error_fingerprint"',
+        "--lines",
+        str(MAX_RECORDS + 1),
+        *(f"_SYSTEMD_UNIT=veetbot-{role}.service" for role in _ROLES),
+        env={"PATH": os.environ.get("PATH", os.defpath), "LC_ALL": "C"},
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE,
+        limit=256 * 1024,
+    )
+    assert proc.stdout is not None and proc.stderr is not None
+    records: list[JournalFailure] = []
+    size = count = 0
+    try:
+        async with asyncio.timeout(20):
+            async for line in proc.stdout:
+                size += len(line)
+                count += 1
+                if size > _MAX_BYTES or count > MAX_RECORDS + 1:
+                    raise JournalUnavailableError("journal read exceeded its evidence budget")
+                record = journal_failure(line, tenant)
+                if record and count <= MAX_RECORDS:
+                    records.append(record)
+            # journalctl --grep exits 1 without output on a readable, quiet journal.
+            # Access errors and partial reads produce diagnostics on stderr.
+            has_diagnostic = bool(await proc.stderr.read(1))
+            status = await proc.wait()
+            if has_diagnostic or (status != 0 and not (status == 1 and count == 0)):
+                raise JournalUnavailableError("service journal unavailable")
+    except ValueError as exc:
+        raise JournalUnavailableError("journal record exceeded its evidence budget") from exc
+    finally:
+        if proc.returncode is None:
+            proc.kill()
+            await proc.communicate()
+    return records, count > MAX_RECORDS
+
+
+def investigate(
+    records: list[JournalFailure], outcomes: dict[UUID, RunStatus]
+) -> list[JournalIncident]:
+    """Count only authorized runs. A matching failed run establishes correlation, not cause."""
+    groups: dict[tuple[str, str], list[JournalFailure]] = defaultdict(list)
+    for record in records:
+        if record.run_id in outcomes:
+            groups[(record.release_id, record.fingerprint)].append(record)
+    incidents = []
+    for (release, fingerprint), group in groups.items():
+        if len(group) < 2:
+            continue
+        sample = group[0]
+        statuses = Counter(outcomes[r].value for r in {item.run_id for item in group})
+        outcome: Literal["failed", "completed", "unresolved"]
+        if RunStatus.FAILED.value in statuses:
+            outcome = "failed"
+            impact = "A linked run failed. Its status alone cannot establish causation."
+        elif set(statuses) == {RunStatus.COMPLETED.value}:
+            outcome = "completed"
+            impact = "All linked runs completed. Answer quality and cleanup effects are unmeasured."
+        else:
+            outcome = "unresolved"
+            impact = "Linked runs include incomplete or cancelled work. User impact is unresolved."
+        incidents.append(
+            JournalIncident(
+                release_id=release,
+                fingerprint=fingerprint,
+                event=sample.event,
+                error_class=sample.error_class,
+                location=sample.location,
+                deepest_location=sample.deepest_location,
+                occurrences=len(group),
+                run_outcomes=dict(statuses),
+                causes=sample.causes,
+                impact=impact,
+                outcome=outcome,
+                finding=_KNOWN_EVENTS.get(
+                    sample.event, "A service exception recurred at this code location."
+                ),
+            )
+        )
+    return sorted(incidents, key=lambda i: (-i.occurrences, i.release_id, i.fingerprint))

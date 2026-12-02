@@ -6,7 +6,7 @@ import hashlib
 import json
 from collections.abc import Callable
 from datetime import datetime, timedelta
-from typing import Any
+from typing import Any, Literal
 from uuid import UUID
 
 from agent_core.domain.browser import (
@@ -32,7 +32,7 @@ from agent_core.domain.messages import TextPart, ToolCallItem, ToolResultItem, U
 from agent_core.domain.policies import TrustLevel
 from agent_core.domain.runs import BudgetScope, RunOutcome, Step
 from agent_core.domain.sessions import SESSION_BROWSER_PROFILE_METADATA_KEY
-from agent_core.domain.tools import ToolOutcome, ToolSpec
+from agent_core.domain.tools import ToolOutcome, ToolOutcomeStatus, ToolSpec
 from agent_core.runtime.loop import (
     RunContext,
     apply_tool_evidence,
@@ -56,8 +56,10 @@ def _definition(recipe: BrowserWorkflowRecipe) -> str:
         "precondition": None,
         "minimum_rows": 0,
         "require_complete": False,
+        "retry_stale": False,
         "recheck_destination": False,
         "expected_row": None,
+        "failure_row": None,
     }
     excluded = {
         "steps": {
@@ -235,6 +237,24 @@ def _retryable_navigation(result: ToolResultItem | None) -> bool:
                 return False
             return outcome.retryable and outcome.reason_code == "tool.timeout"
     return False
+
+
+def _stale_extraction(result: ToolResultItem | None) -> bool:
+    """Only an explicit failed read qualifies, never uncertain or missing evidence."""
+    if result is None or not result.is_error or not result.content:
+        return False
+    part = result.content[0]
+    if not isinstance(part, TextPart):
+        return False
+    try:
+        outcome = ToolOutcome.model_validate_json(part.text)
+    except ValueError:
+        return False
+    return (
+        outcome.status is ToolOutcomeStatus.FAILED
+        and outcome.action == "browser.observe"
+        and outcome.reason_code == "tool.browser.page_changed"
+    )
 
 
 def _control_continuation(
@@ -474,6 +494,30 @@ class BrowserWorkflowRunner:
                 await self._queue(context, state, "read", "browser.navigate", {"url": step.url})
                 continue
             if result is not None:
+                if (
+                    step.kind == "extract"
+                    and step.retry_stale
+                    and state["phase"] == "read"
+                    and _stale_extraction(result)
+                ):
+                    used = state.setdefault("extraction_retry_steps", [])
+                    if (
+                        not isinstance(used, list)
+                        or len(used) > 16
+                        or any(type(index) is not int or not 0 <= index < 16 for index in used)
+                        or len(set(used)) != len(used)
+                    ):
+                        raise ConflictError("the browser workflow extraction recovery is malformed")
+                    count = context.checkpoint.working_state.get("browser_recovery_reads", 0)
+                    if step_index in used or type(count) is not int or not 0 <= count < 3:
+                        await self._stop(context, state, "unverified")
+                        return None
+                    used.append(step_index)
+                    context.checkpoint.working_state["browser_recovery_reads"] = count + 1
+                    # _queue persists both allowances before the fresh read. Generation
+                    # changes may restart reading, but never replenish this allowance.
+                    await self._queue(context, state, "before_extract", "browser.observe", {})
+                    continue
                 if state["phase"] == "action":
                     if (
                         observed is None
@@ -661,48 +705,23 @@ class BrowserWorkflowRunner:
                         },
                     )
                     continue
-                if step.branches is not None:
-                    if (
-                        state["phase"] != "read"
-                        or observed.condition is None
-                        or observed.condition.status not in {"satisfied", "failed"}
-                    ):
+                branch_status: (
+                    Literal["satisfied", "not_observed", "ambiguous", "failed"] | None
+                ) = None
+                if step.branches is None:
+                    if observed.condition is not None and observed.condition.status != "satisfied":
+                        terminal_status = (
+                            "observed_failure"
+                            if observed.condition.status == "failed"
+                            and step.postcondition is not None
+                            and step.postcondition.failure_evidence is not None
+                            else "unverified"
+                        )
+                        await self._stop(context, state, terminal_status)
+                        return None
+                    if step.postcondition is not None and observed.condition is None:
                         await self._stop(context, state, "unverified")
                         return None
-                    status = observed.condition.status
-                    destination = (
-                        step.branches.satisfied if status == "satisfied" else step.branches.failed
-                    )
-                    state["completed_steps"] += 1
-                    state.update(
-                        next_step=destination,
-                        last_branch={
-                            "step": step_index,
-                            "status": status,
-                            "next_step": destination,
-                        },
-                        phase="start",
-                        call_id=None,
-                    )
-                    if destination == len(recipe.steps) and status == "failed":
-                        await self._stop(context, state, "observed_failure")
-                        return None
-                    # Persist the decision before any target read, approval or dispatch.
-                    await checkpoint(context, "browser_workflow_progress")
-                    continue
-                if observed.condition is not None and observed.condition.status != "satisfied":
-                    terminal_status = (
-                        "observed_failure"
-                        if observed.condition.status == "failed"
-                        and step.postcondition is not None
-                        and step.postcondition.failure_evidence is not None
-                        else "unverified"
-                    )
-                    await self._stop(context, state, terminal_status)
-                    return None
-                if step.postcondition is not None and observed.condition is None:
-                    await self._stop(context, state, "unverified")
-                    return None
                 if step.kind == "extract" and (
                     observed.extraction is None
                     or observed.extraction.status != "extracted"
@@ -724,29 +743,70 @@ class BrowserWorkflowRunner:
                     ):
                         await self._stop(context, state, "insufficient_evidence")
                         return None
-                    if step.expected_row is not None:
+                    statuses = []
+                    for fields in (step.expected_row, step.failure_row):
+                        if fields is None:
+                            continue
                         assert step.collection_kind is not None
-                        expected_row = BrowserRowEvidence(
+                        predicate = BrowserRowEvidence(
                             kind="row",
                             collection_kind=step.collection_kind,
                             index=step.index,
-                            fields=step.expected_row,
+                            fields=fields,
                             row_limit=step.row_limit,
                         )
-                        # Evaluate only this extraction's capture. The tool boundary
-                        # already checked its scope against the pinned request.
-                        if (
+                        # The tool boundary checked this result's scope against the
+                        # pinned request. Neither history nor a condition flag is proof.
+                        statuses.append(
                             evidence_status(
                                 observed,
-                                expected_row,
+                                predicate,
                                 row_scope="main_document_and_open_shadow"
                                 if extracted.scope == "main_document_and_open_shadow"
                                 else "main_document",
                             )
-                            != "satisfied"
-                        ):
+                        )
+                    if step.failure_row is not None:
+                        if "ambiguous" in statuses or statuses == ["satisfied", "satisfied"]:
+                            await self._stop(context, state, "unverified")
+                            return None
+                        if statuses == ["satisfied", "not_observed"]:
+                            branch_status = "satisfied"
+                        elif statuses == ["not_observed", "satisfied"]:
+                            branch_status = "failed"
+                        else:
                             await self._stop(context, state, "insufficient_evidence")
                             return None
+                    elif statuses and statuses != ["satisfied"]:
+                        await self._stop(context, state, "insufficient_evidence")
+                        return None
+                if step.branches is not None:
+                    if step.kind == "observe" and observed.condition is not None:
+                        branch_status = observed.condition.status
+                    if state["phase"] != "read" or branch_status not in {"satisfied", "failed"}:
+                        await self._stop(context, state, "unverified")
+                        return None
+                    status = branch_status
+                    destination = (
+                        step.branches.satisfied if status == "satisfied" else step.branches.failed
+                    )
+                    state["completed_steps"] += 1
+                    state.update(
+                        next_step=destination,
+                        last_branch={
+                            "step": step_index,
+                            "status": status,
+                            "next_step": destination,
+                        },
+                        phase="start",
+                        call_id=None,
+                    )
+                    if destination == len(recipe.steps) and status == "failed":
+                        await self._stop(context, state, "observed_failure")
+                        return None
+                    # Persist the decision before any target read, approval or dispatch.
+                    await checkpoint(context, "browser_workflow_progress")
+                    continue
                 state["completed_steps"] += 1
                 if "next_step" in state:
                     state["next_step"] = step_index + 1
@@ -928,7 +988,21 @@ class BrowserWorkflowRunner:
         context.checkpoint.pending_tool_calls = []
         before_recovery = context.run.tool_call_count
         try:
-            await recover_browser_failure(context, step, calls, results)
+            owns_stale_read = False
+            if (
+                calls[0].name == "browser.observe"
+                and len(results) == 1
+                and _stale_extraction(results[0])
+            ):
+                recipe = next(entry for entry in self._catalog.recipes if entry.id == state["id"])
+                current = recipe.steps[state.get("next_step", state["completed_steps"])]
+                owns_stale_read = (
+                    current.kind == "extract"
+                    and current.retry_stale
+                    and state["phase"] in {"read", "before_extract"}
+                )
+            if not owns_stale_read:
+                await recover_browser_failure(context, step, calls, results)
         except UserInputRequiredError:
             state["suspended_at"] = context.clock.now().isoformat()
             raise

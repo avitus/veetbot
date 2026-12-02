@@ -54,6 +54,11 @@ _HEALTH_SIGNALS = {
     "reboot_required": "Server reboot",
     "release_rollback": "Release rollback",
 }
+_INCIDENT_IMPACT = {
+    "ops.recurring_error.completed": "All linked runs completed.",
+    "ops.recurring_error.failed": "At least one linked run failed. The cause is unconfirmed.",
+    "ops.recurring_error.unresolved": "User impact is unresolved.",
+}
 _SEVERITIES = {"info": "Info", "warn": "Warning", "critical": "Critical"}
 
 
@@ -80,6 +85,11 @@ def apns_alert(payload: NotificationPayload) -> dict[str, str]:
             signal = _HEALTH_SIGNALS.get(payload.signal or "", "A production health check")
             if payload.kind is NotificationKind.OPS_RECOVERED:
                 body = f"{signal} has recovered."
+            elif payload.signal == "recurring_error" and payload.reason_code in _INCIDENT_IMPACT:
+                body = (
+                    "Veetbot investigated a recurring service error. "
+                    + _INCIDENT_IMPACT[payload.reason_code]
+                )
             elif payload.signal == "release_rollback":
                 body = "The application was rolled back to a previous release."
             else:

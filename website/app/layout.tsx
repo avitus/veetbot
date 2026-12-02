@@ -8,7 +8,7 @@ export const metadata: Metadata = {
     template: "%s | Veetbot",
   },
   description:
-    "A personal AI assistant that helps with your inbox, your day, and the people in your life.",
+    "A personal AI assistant for weekly routines, morning briefings and email replies that need a little digging.",
   icons: {
     icon: "/veetbot-icon.svg",
     shortcut: "/veetbot-icon.svg",
@@ -17,21 +17,21 @@ export const metadata: Metadata = {
     type: "website",
     siteName: "Veetbot",
     title: "Veetbot | Your personal AI assistant",
-    description: "An assistant that actually helps. And remembers what you told it.",
+    description: "Turn vacation clips into a highlight reel or find the right file for a reply. See how Veetbot helps with everyday projects.",
     url: "https://www.veetbot.com/",
     images: [
       {
         url: "/og.png",
         width: 1731,
         height: 909,
-        alt: "Veetbot — An assistant that actually helps. And remembers what you told it.",
+        alt: "Veetbot. Start with a question. Make it a routine.",
       },
     ],
   },
   twitter: {
     card: "summary_large_image",
     title: "Veetbot | Your personal AI assistant",
-    description: "An assistant that actually helps. And remembers what you told it.",
+    description: "Turn vacation clips into a highlight reel or find the right file for a reply. See how Veetbot helps with everyday projects.",
     images: ["/og.png"],
   },
 };

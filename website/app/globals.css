@@ -245,7 +245,7 @@ h1 em {
   justify-self: end;
   border-bottom-right-radius: 6px;
   color: var(--white);
-  background: var(--teal);
+  background: var(--teal-text);
 }
 
 .bubble-veetbot {
@@ -255,77 +255,6 @@ h1 em {
 }
 
 .bubble-veetbot p { margin: 0; }
-
-.bubble-veetbot ul {
-  margin: 8px 0 10px;
-  padding-left: 1.1rem;
-}
-
-.bubble-veetbot li + li { margin-top: 4px; }
-
-.draft {
-  max-width: 88%;
-  padding: 14px 16px;
-  border: 1px solid var(--paper-deep);
-  border-radius: 18px;
-  background: var(--white);
-  box-shadow: var(--shadow-soft);
-}
-
-.draft small {
-  color: var(--ink-soft);
-  font-size: 0.78rem;
-  font-weight: 600;
-}
-
-.draft p {
-  margin: 4px 0 12px;
-  font-family: var(--font-display), serif;
-  font-size: 1.15rem;
-}
-
-.draft-actions {
-  display: flex;
-  gap: 8px;
-}
-
-.chip {
-  padding: 6px 18px;
-  border: 1px solid var(--line);
-  border-radius: 999px;
-  font-size: 0.84rem;
-  font-weight: 600;
-}
-
-.chip-primary {
-  border-color: var(--ink);
-  color: var(--white);
-  background: var(--ink);
-}
-
-.chat-card figcaption {
-  display: flex;
-  gap: 10px;
-  align-items: center;
-  padding-top: 16px;
-  border-top: 1px solid var(--paper-deep);
-  color: var(--ink-soft);
-  font-size: 0.88rem;
-}
-
-.chat-card figcaption::before {
-  display: grid;
-  flex: none;
-  width: 22px;
-  height: 22px;
-  place-items: center;
-  border-radius: 50%;
-  color: var(--ink);
-  background: var(--amber);
-  content: "✓";
-  font-size: 0.72rem;
-  font-weight: 700;
-}
 
 .features { padding-block: 72px 104px; }
 
@@ -501,7 +430,9 @@ h1 em {
 .closing img { border-radius: 16px; }
 
 .closing p {
+  max-width: 56ch;
   margin: 0;
+  line-height: 1.6;
   color: var(--ink-soft);
   font-size: 1.1rem;
 }
@@ -700,8 +631,7 @@ h1 em {
   .button { width: 100%; }
 
   .chat-card { padding: 18px; }
-  .bubble,
-  .draft { max-width: 94%; }
+  .bubble { max-width: 94%; }
 
   .features { padding-block: 48px 72px; }
   .how { padding-bottom: 72px; }

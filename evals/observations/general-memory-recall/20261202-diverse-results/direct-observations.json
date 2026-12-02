@@ -1,0 +1,74 @@
+[
+  {
+    "case": "tape",
+    "baseline_hit": false,
+    "candidate_hit": true,
+    "slots_changed": 1
+  },
+  {
+    "case": "lens",
+    "baseline_hit": false,
+    "candidate_hit": true,
+    "slots_changed": 1
+  },
+  {
+    "case": "projector",
+    "baseline_hit": false,
+    "candidate_hit": true,
+    "slots_changed": 1
+  },
+  {
+    "case": "recorder",
+    "baseline_hit": false,
+    "candidate_hit": true,
+    "slots_changed": 1
+  },
+  {
+    "case": "sewing",
+    "baseline_hit": false,
+    "candidate_hit": true,
+    "slots_changed": 1
+  },
+  {
+    "case": "lamp",
+    "baseline_hit": true,
+    "candidate_hit": true,
+    "slots_changed": 0
+  },
+  {
+    "case": "plotter",
+    "baseline_hit": false,
+    "candidate_hit": true,
+    "slots_changed": 1
+  },
+  {
+    "case": "pump",
+    "baseline_hit": false,
+    "candidate_hit": true,
+    "slots_changed": 1
+  },
+  {
+    "case": "press",
+    "baseline_hit": false,
+    "candidate_hit": true,
+    "slots_changed": 1
+  },
+  {
+    "case": "drill",
+    "baseline_hit": false,
+    "candidate_hit": true,
+    "slots_changed": 1
+  },
+  {
+    "case": "weaver",
+    "baseline_hit": false,
+    "candidate_hit": true,
+    "slots_changed": 1
+  },
+  {
+    "case": "scope",
+    "baseline_hit": false,
+    "candidate_hit": true,
+    "slots_changed": 1
+  }
+]

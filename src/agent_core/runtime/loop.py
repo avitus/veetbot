@@ -32,9 +32,11 @@ from agent_core.domain.errors import (
 )
 from agent_core.domain.events import TOOL_RESULT_EVENTS, NewEvent
 from agent_core.domain.execution import SANDBOX_RUN_CODE_TOOL_NAME
+from agent_core.domain.failures import log_failure
 from agent_core.domain.memory import RecallQuery
 from agent_core.domain.messages import (
     AssistantMessage,
+    ConversationItem,
     ModelAttempt,
     ModelCompletedEvent,
     ModelEvent,
@@ -81,6 +83,7 @@ from agent_core.ports.notifications import RunNotificationProducer
 from agent_core.ports.persistence import PromoteFollowUps, UnitOfWorkFactory
 from agent_core.ports.repositories import BudgetLedger
 from agent_core.runtime.response_text import response_text_stream
+from agent_core.runtime.skill_draft_text import draft_preparer
 
 type ToolDispatch = Callable[..., Awaitable[list[ToolResultItem]]]
 type ModelEventCallback = Callable[[Run, ModelEvent], Awaitable[None]]
@@ -119,6 +122,7 @@ class RunContext:
     # ADR-0324: how the terminal transition starts the next run, and what it started.
     promote_follow_ups: PromoteFollowUps | None = None
     promoted_run_id: UUID | None = None
+    owner_call_chat: bool = False
     on_model_event: ModelEventCallback | None = None
     max_internal_attempts: int = 3
     identical_call_threshold: int = 5
@@ -402,8 +406,15 @@ async def prepare_recall(
             "recall_preparation_timed_out",
             extra={"run_id": str(context.run.id), "step_number": context.run.step_count},
         )
-    except Exception:
-        pass  # Sparse recall remains available; the reservation stays consumed.
+    except Exception as exc:
+        log_failure(
+            logger,
+            "recall_preparation_failed",
+            exc,
+            phase="recall_preparation",
+            run_id=str(context.run.id),
+            step_number=context.run.step_count,
+        )
     context.token.raise_if_cancelled()
     if execution_bound:
         # The searches' clock starts now, inside the durable reservation.
@@ -651,6 +662,31 @@ def _loop_synthesis_needed(context: RunContext) -> bool:
     )
 
 
+def latest_tool_turn(
+    conversation: Sequence[ConversationItem],
+) -> tuple[list[ToolCallItem], set[str]]:
+    """Return the most recent batch of calls and the IDs its trailing results answered."""
+    end = len(conversation)
+    while end and isinstance(conversation[end - 1], ToolResultItem):
+        end -= 1
+    start = end
+    while start and isinstance(conversation[start - 1], ToolCallItem):
+        start -= 1
+    calls = [item for item in conversation[start:end] if isinstance(item, ToolCallItem)]
+    answered = {item.call_id for item in conversation[end:] if isinstance(item, ToolResultItem)}
+    return calls, answered
+
+
+async def _just_dispatched_call(context: RunContext) -> bool:
+    """A successful placement belongs to this run regardless of the outer tool batch."""
+    if not context.owner_call_chat or not context.run.tool_call_count:
+        return False
+    async with context.uow_factory() as uow:
+        return await uow.invocations.has_succeeded(
+            context.run.id, "mcp.bland_call.start_call", context.principal
+        )
+
+
 def _synthesis_only_request(
     request: ModelRequest, dimension: str, workflow: dict[str, Any] | None = None
 ) -> ModelRequest:
@@ -670,6 +706,11 @@ def _synthesis_only_request(
             "already in the conversation and state any remaining gap."
         )
     )
+    if dimension == "call_dispatched":
+        reason = (
+            "The call was dispatched. Acknowledge it and finish this turn. "
+            "The outcome will be collected after the call ends."
+        )
     extra = ""
     if dimension == "browser_workflow" and workflow and workflow.get("report") == "x_home_briefing":
         from agent_core.runtime.browser_feed import feed_report_control
@@ -1320,7 +1361,13 @@ async def _invoke_model(
             )
             async with aclosing(stream):
                 async for event in response_text_stream(
-                    validated_stream(stream), context.prepare_skill_markdown
+                    validated_stream(stream),
+                    draft_preparer(
+                        context.prepare_skill_markdown,
+                        context.uow_factory,
+                        context.principal.tenant_id,
+                        context.context_plan.skill_pins,
+                    ),
                 ):
                     if event.sequence != expected_sequence:
                         return _failure(
@@ -1352,13 +1399,18 @@ async def _invoke_model(
                         terminal = event
                         terminal_at = observed_at
         except ModelStreamError as exc:
+            diagnostics = exc.diagnostic_details
             return _failure(
                 context,
                 FailureReason.MODEL_PERMANENT_ERROR,
                 "ModelProtocolError",
-                "the normalized model stream violated its contract",
+                (
+                    "The model output was blocked because it resembled a credential."
+                    if diagnostics
+                    else "the normalized model stream violated its contract"
+                ),
                 step,
-                {"protocol_detail": str(exc), **exc.diagnostic_details},
+                {"protocol_detail": str(exc), **diagnostics},
             )
         if terminal is None:
             return _failure(
@@ -1525,6 +1577,14 @@ def guard_tool_turn(
     )
     if context.checkpoint.working_state.get("browser_workflow_report_only"):
         synthesis_reserve = "browser_workflow"
+    if requested_synthesis == "call_dispatched":
+        return _failure(
+            context,
+            FailureReason.MODEL_PERMANENT_ERROR,
+            "UnexpectedToolCall",
+            "The model requested another tool during its dispatch acknowledgement.",
+            step,
+        )
     if requested_synthesis in {"time", "cost"}:
         synthesis_reserve = requested_synthesis
     if synthesis_reserve is not None and (
@@ -1636,6 +1696,8 @@ async def run_loop(context: RunContext) -> RunOutcome:
             if context.checkpoint.working_state.get("browser_workflow_report_only")
             else _synthesis_reserve_dimension(context.run, now=context.clock.now())
         )
+        if await _just_dispatched_call(context):
+            synthesis_reserve = "call_dispatched"
         context.budgets.check(context.run, BudgetScope.STEP)
         if synthesis_reserve is None:
             # A run already writing its final answer leaves follow-ups for the
@@ -1707,7 +1769,13 @@ async def run_loop(context: RunContext) -> RunOutcome:
             message = await complete_reply(context, message)
             return RunOutcome(kind=OutcomeKind.COMPLETED, final_message=message)
 
-        guarded = guard_tool_turn(context, turn.tool_calls, step, loop_synthesis=loop_synthesis)
+        guarded = guard_tool_turn(
+            context,
+            turn.tool_calls,
+            step,
+            loop_synthesis=loop_synthesis,
+            requested_synthesis=synthesis_reserve,
+        )
         if guarded is not None:
             return guarded
 

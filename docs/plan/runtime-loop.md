@@ -2041,6 +2041,10 @@ email-source recovery failure from a platform defect. Unexpected failures retain
 a diagnostic UUID, code fingerprint, phase and release in `RunFailure.details`;
 raw exception text stays absent. Public run views expose only the optional UUID.
 
+An unexpected exception in recall preparation emits `recall_preparation_failed`
+with the run, step and content-free failure fingerprint. Sparse recall continues
+within its existing reservation. Timeouts retain their separate warning.
+
 ## Follow-ups to a working run (ADR-0324)
 
 With `AGENT_RUN_STEERING_ENABLED` set, a message the run's principal sends

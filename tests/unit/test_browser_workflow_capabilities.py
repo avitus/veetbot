@@ -38,14 +38,29 @@ def test_preflight_uses_injected_validator_without_executing_tools() -> None:
 
 
 @pytest.mark.parametrize(
-    "mode", ["action", "focus", "wait", "postcondition", "extract", "branch", "feed", "feed_scroll"]
+    "mode",
+    [
+        "action",
+        "focus",
+        "wait",
+        "postcondition",
+        "extract",
+        "branch",
+        "row_branch",
+        "row_branch_action",
+        "feed",
+        "feed_scroll",
+    ],
 )
 def test_preflight_validates_every_required_mode_against_pinned_schemas(mode: str) -> None:
     from tests.unit.test_browser_workflow_branches import branch_catalog
     from tests.unit.test_browser_workflow_regions import region_catalog
+    from tests.unit.test_browser_workflow_row_branches import row_branch_catalog
 
     catalog = (
-        region_catalog()
+        row_branch_catalog(action=True)
+        if mode.startswith("row_branch")
+        else region_catalog()
         if mode == "focus"
         else branch_catalog()
         if mode == "branch"
@@ -70,6 +85,8 @@ def test_preflight_validates_every_required_mode_against_pinned_schemas(mode: st
         "postcondition": ("browser.act", "postcondition"),
         "extract": ("browser.observe", "extract"),
         "branch": ("browser.act", "kind"),
+        "row_branch": ("browser.observe", "extract"),
+        "row_branch_action": ("browser.act", "kind"),
         "feed": ("browser.observe", "extract"),
         "feed_scroll": ("browser.act", "delta_y"),
     }[mode]

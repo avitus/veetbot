@@ -7,7 +7,7 @@ import { SiteFooter, SiteHeader } from "./components/SiteChrome";
 export const metadata: Metadata = {
   title: { absolute: "Veetbot | Your personal AI assistant" },
   description:
-    "Veetbot is a personal AI assistant that sorts your inbox, drafts your replies, starts your morning with a briefing, handles reminders, and remembers the people and details in your life.",
+    "Ask Veetbot to turn your vacation clips into a highlight reel, put together a morning news briefing, or find the right attachment for a reply. See how a personal AI assistant fits into everyday life.",
   alternates: { canonical: "/" },
 };
 
@@ -31,18 +31,18 @@ function Icon({ children }: { children: ReactNode }) {
 
 const features = [
   {
-    title: "Tames your inbox",
-    body: "Finds the emails that actually need you, drafts replies that sound like you, and helps you unsubscribe from the clutter.",
+    title: "Which charges keep coming back?",
+    body: "Give Veetbot access to the transactions you want to review. It can group recurring charges by merchant so you can see which subscriptions are still worth paying for.",
     icon: (
       <Icon>
-        <path d="M3 13h5l1.5 3h5l1.5-3h5" />
-        <path d="M5.5 5h13L21 13v6H3v-6z" />
+        <rect x="3" y="5" width="18" height="14" rx="2" />
+        <path d="M3 10h18M6 15h4" />
       </Icon>
     ),
   },
   {
-    title: "Starts your morning",
-    body: "A short briefing to start the day: what’s on your plate, what came in overnight, and the news you care about.",
+    title: "What’s worth reading this morning?",
+    body: "Pick a topic and the sources you follow. Ask for a short morning briefing with links to the stories you want to read in full.",
     icon: (
       <Icon>
         <circle cx="12" cy="12" r="4" />
@@ -51,42 +51,42 @@ const features = [
     ),
   },
   {
-    title: "Remembers what you tell it",
-    body: "Your favorite restaurant, your kid’s allergies, your partner’s coffee order. Tell it once. You can change or delete anything it remembers.",
+    title: "What does that dashboard light mean?",
+    body: "Save your car’s manual and describe the light. Veetbot can look up the relevant passage, explain it in plain English and show you where to read more.",
     icon: (
       <Icon>
-        <path d="M6 3h12v18l-6-4-6 4z" />
+        <path d="M3 4q5-1 9 2 4-3 9-2v14q-5-1-9 2-4-3-9-2zM12 6v14" />
       </Icon>
     ),
   },
   {
-    title: "Keeps track of your people",
-    body: "Who’s who, how you know them, and what they mentioned last time—so you can pick up right where you left off.",
+    title: "When can we meet next week?",
+    body: "Connect Google Calendar and ask which afternoons are free on the calendars you choose to share. Pick a time and ask Veetbot to draft the reply.",
     icon: (
       <Icon>
-        <circle cx="9" cy="8" r="3.5" />
-        <path d="M2.5 20c.8-3.6 3.4-5.5 6.5-5.5s5.7 1.9 6.5 5.5" />
-        <path d="M16 4.6a3.5 3.5 0 0 1 0 6.8M18 14.8c1.9.7 3.1 2.4 3.5 5.2" />
+        <rect x="3" y="5" width="18" height="16" rx="2" />
+        <path d="M7 3v4M17 3v4M3 10h18" />
       </Icon>
     ),
   },
   {
-    title: "Reminders in plain words",
-    body: "“Remind me every Tuesday to water the plants.” Just say it, and change it the same way.",
+    title: "Who’s playing jazz this weekend?",
+    body: "Tell Veetbot which town to look in and what you like to hear. It can check venue listings and bring back a few shows with times and links.",
     icon: (
       <Icon>
-        <path d="M6 16v-5a6 6 0 0 1 12 0v5l2 2H4z" />
-        <path d="M10 21h4" />
+        <path d="M9 17V6l11-3v11M9 9l11-3" />
+        <ellipse cx="6" cy="18" rx="3" ry="2.5" />
+        <ellipse cx="17" cy="15" rx="3" ry="2.5" />
       </Icon>
     ),
   },
   {
-    title: "Looks things up",
-    body: "Searches the web, reads the pages for you, and comes back with an answer instead of a list of links.",
+    title: "Which clips belong in the highlight reel?",
+    body: "On a Mac set up for Final Cut, choose a folder of footage and tell Veetbot what to look for. It can suggest moments for a rough cut that you can review and refine.",
     icon: (
       <Icon>
-        <circle cx="11" cy="11" r="7" />
-        <path d="M20 20l-4-4" />
+        <rect x="3" y="4" width="18" height="16" rx="2" />
+        <path d="m10 9 5 3-5 3z" />
       </Icon>
     ),
   },
@@ -94,16 +94,16 @@ const features = [
 
 const steps = [
   {
-    title: "Just ask",
-    body: "Tell Veetbot what you need in your own words, from your iPhone, iPad or Mac.",
+    title: "Bring the details",
+    body: "Start a chat on your iPhone, iPad or Mac. Tell Veetbot what matters to you, or give it a file to work from. You choose which accounts to connect.",
   },
   {
-    title: "It gets to work",
-    body: "It checks your mail, searches the web, and keeps going after you put your phone down. You’ll get a notification when it’s done.",
+    title: "Shape the answer",
+    body: "Ask a follow-up just as you would in conversation. Try “only show me Friday nights” or “remember that I prefer the early set.” You can review, change or delete saved memories.",
   },
   {
-    title: "You have the final say",
-    body: "Before Veetbot sends an email or does anything that can’t be undone, it shows you what it’s about to do and waits for your OK.",
+    title: "Ask for it again on Friday",
+    body: "Ask for a reminder or a regular check-in. Choose the day, the time and what to include. If your week changes, you can move it or cancel it in chat.",
   },
 ] as const;
 
@@ -116,17 +116,18 @@ export default function Home() {
         <div className="hero-copy">
           <p className="label">Your personal AI assistant</p>
           <h1 id="hero-title">
-            An assistant that actually helps.
-            <em>And remembers what you told it.</em>
+            Start with a question.
+            <em>Make it a routine.</em>
           </h1>
           <p className="hero-lede">
-            Veetbot sorts your inbox, drafts your replies, starts your morning
-            with a briefing, keeps your reminders, and remembers the people and
-            details that matter to you. Just ask in plain words.
+            Pick a folder of vacation clips on a Mac set up for Final Cut, and ask
+            Veetbot to turn your favorite moments into a short movie. You can
+            also hand it a regular job, like rounding up the news you want to
+            read each morning.
           </p>
           <div className="hero-actions">
             <a className="button button-primary" href="#features">
-              See what it can do
+              Explore everyday examples
             </a>
             <a className="button button-secondary" href="#how">
               How it works
@@ -139,40 +140,28 @@ export default function Home() {
             <Image src="/veetbot-icon.svg" width={36} height={36} alt="" />
             <div>
               <strong>Veetbot</strong>
-              <small>Your assistant</small>
+              <small>Example conversation</small>
             </div>
           </div>
           <div className="chat-thread">
-            <p className="bubble bubble-you">Anything I need to deal with today?</p>
+            <p className="bubble bubble-you">Can you turn these vacation clips into a one-minute highlight reel for the family?</p>
             <div className="bubble bubble-veetbot">
-              <p>Three things:</p>
-              <ul>
-                <li>Your landlord needs the lease renewal signed by Friday.</li>
-                <li>Sam asked if you’re free for dinner on Saturday.</li>
-                <li>Check-in for your Denver flight opens at 4&nbsp;pm.</li>
-              </ul>
-              <p>I drafted a reply to Sam. Want me to send it?</p>
+              <p>Here’s a first cut. It opens with the ferry pulling away and ends with everyone jumping off the dock.</p>
             </div>
-            <div className="draft">
-              <small>Draft to Sam</small>
-              <p>Saturday works! 7&nbsp;pm at Rosa’s?</p>
-              <div className="draft-actions" aria-hidden="true">
-                <span className="chip chip-primary">Send</span>
-                <span className="chip">Edit</span>
-              </div>
+            <p className="bubble bubble-you">Keep the sound when we hit the water! You can shorten the ferry ride.</p>
+            <div className="bubble bubble-veetbot">
+              <p>I trimmed the ferry ride and kept the splash and the laughter. The new cut is ready to preview.</p>
             </div>
           </div>
-          <figcaption>Nothing gets sent until you say so.</figcaption>
         </figure>
       </section>
 
       <section className="features shell" id="features" aria-labelledby="features-title">
         <div className="section-intro">
           <p className="label">What it does</p>
-          <h2 id="features-title">Help with the everyday stuff.</h2>
+          <h2 id="features-title">What would you ask?</h2>
           <p>
-            Veetbot takes care of the small things that eat up your day, so you
-            can get back to the rest of it.
+            A few questions drawn from everyday life with Veetbot, with personal details changed.
           </p>
         </div>
         <div className="feature-grid">
@@ -189,7 +178,7 @@ export default function Home() {
       <section className="how shell" id="how" aria-labelledby="how-title">
         <div className="section-intro">
           <p className="label">How it works</p>
-          <h2 id="how-title">As easy as asking a friend.</h2>
+          <h2 id="how-title">From one question to a weekly habit.</h2>
         </div>
         <ol className="steps">
           {steps.map((step, index) => (
@@ -206,13 +195,15 @@ export default function Home() {
         <div className="gmail-panel">
           <div>
             <p className="label label-light">Works with Gmail</p>
-            <h2 id="gmail-title">Your inbox, a lot lighter.</h2>
+            <h2 id="gmail-title">“Can you send me that file again?”</h2>
           </div>
           <div className="gmail-copy">
             <p>
-              Connect your Gmail account and Veetbot can read and sort your
-              mail, write drafts in your voice, tidy up threads, and send the
-              replies you approve. You can disconnect it anytime.
+              Connect Gmail and Veetbot can bring important messages to the
+              top. When someone asks for a file from last week’s meeting, it can
+              check the meeting date on a connected calendar, find the file in
+              earlier mail and attach it to a draft in your voice. You review the
+              reply and its attachments before sending. You can disconnect Gmail anytime.
             </p>
             <ul className="pill-list" aria-label="What Veetbot can do with Gmail">
               <li>Sort &amp; summarize</li>
@@ -228,8 +219,8 @@ export default function Home() {
 
       <section className="closing shell" aria-labelledby="closing-title">
         <Image src="/veetbot-icon.svg" width={64} height={64} alt="" />
-        <h2 id="closing-title">Less busywork. More of your day.</h2>
-        <p>Veetbot is your personal AI assistant for iPhone, iPad and Mac.</p>
+        <h2 id="closing-title">What would you hand off next?</h2>
+        <p>We’re building toward an assistant you can teach the way you’d teach a person. Show it how you like a job done today, and spend a little less time explaining it the next time around.</p>
       </section>
 
       <SiteFooter />

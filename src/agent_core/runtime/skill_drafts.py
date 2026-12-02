@@ -16,6 +16,7 @@ from agent_core.domain.skills import (
     skill_draft_call_id,
 )
 from agent_core.domain.tools import ToolOutcome
+from agent_core.ports.skills import update_base_problem
 from agent_core.runtime.loop import RunContext, checkpoint
 from agent_core.runtime.skill_draft_text import draft_header
 
@@ -93,6 +94,14 @@ async def submit_skill_draft(
             validate(SkillPackage.from_markdown(name, markdown))
         except SkillValidationError as exc:
             return await reply(f"Please revise the draft and submit it again. {exc}")
+        if revision is not None and any(
+            pin.name == name for pin in context.context_plan.skill_pins
+        ):
+            problem = await update_base_problem(
+                context.uow_factory, context.principal.tenant_id, name, revision
+            )
+            if problem:
+                return await reply(problem)
         context.token.raise_if_cancelled()
         if context.run.step_count == 0:
             context.budgets.check(context.run, BudgetScope.STEP)

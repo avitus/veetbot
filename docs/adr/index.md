@@ -36,6 +36,10 @@ title: Architecture Decisions
 - [ADR-0361: Manage skill packages from owner feedback (Proposed)](0361-manage-skills-from-owner-feedback.md)
 - [ADR-0362: Submit a reviewed skill draft in chat (Proposed)](0362-submit-reviewed-skill-drafts.md)
 - [ADR-0363. Reserve owner approval cards for consequential actions (Proposed)](0363-owner-approval-boundaries.md)
+- [ADR-0364: Branch on positive browser extraction rows (Accepted)](0364-branch-on-browser-extraction-rows.md)
+- [ADR-0365: Bounded stale workflow extraction recovery (Accepted)](0365-bounded-stale-workflow-extraction-recovery.md)
+- [ADR-0366: Investigate recurring service errors (Accepted for implementation)](0366-recurring-error-investigations.md)
+- [ADR-0367. Report an outbound call in the chat that requested it (Accepted)](0367-call-summaries-in-browser-bound-chats.md)
 
 ADRs record deliberate architectural decisions. They are canonical Markdown. A
 material architectural change requires a new ADR; requirements in the

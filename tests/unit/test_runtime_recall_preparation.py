@@ -612,3 +612,30 @@ async def test_checkpointed_phase_cannot_be_reopened_after_reconstruction(
         assert outcome.status is RunStatus.COMPLETED, outcome.failure
     assert len(observed) == 3
     assert len(set(observed)) == 3
+
+
+async def test_unexpected_preparation_failure_keeps_sparse_recall_and_safe_evidence(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    clock = FixedClock(NOW)
+
+    async def broken(run: Run, queries: Sequence[RecallQuery]) -> None:
+        raise RuntimeError("PRIVATE_RECALL_QUERY")
+
+    async with build(settings=_settings(), script=_search_then_done(), clock=clock) as app:
+        prep = _bound_preparation(app, clock, advance_seconds=0)
+        prep.prepare = broken
+        app.executor._prepare_recall = prep
+        run_id = await app.runs.submit("Suggest breakfast options")
+        outcome = await app.runs.wait_terminal(run_id)
+        assert outcome.status is RunStatus.COMPLETED
+        async with app.uow_factory() as uow:
+            events = await uow.events.list_after(
+                outcome.session_id, 0, app.principal, run_id=run_id
+            )
+        assert any(event.event_type == "memory.recalled" for event in events)
+    observed = [r.__dict__ for r in caplog.records if r.msg == "recall_preparation_failed"]
+    assert observed, "The sparse fallback must leave a structured diagnostic"
+    assert observed[0]["run_id"] == str(run_id)
+    assert len(observed[0]["error_fingerprint"]) == 64
+    assert "PRIVATE_RECALL_QUERY" not in repr(observed)
