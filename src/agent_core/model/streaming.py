@@ -126,12 +126,42 @@ class ModelStreamError(ValueError):
 
 
 SECRET_VALUE = re.compile(
-    rf"(?i)(?:(?P<authorization>authorization\s*[:=]\s*(?:bearer\s+)?"
+    rf"(?i)(?:(?P<authorization>authorization\s*[:=]\s*(?:(?:bearer|basic)\s+)?"
     rf"{CREDENTIAL_VALUE_CHARS_PATTERN}{{8,}})|"
     rf"(?P<bearer>bearer\s+{OPAQUE_BEARER_VALUE_PATTERN})|"
     r"(?P<provider_key>\bsk-(?:ant-|proj-)?[a-z0-9_-]{8,})|"
     r"(?P<private_key>-----begin [a-z ]*private key-----))"
 )
+
+# These complete phrases are ordinary predicates of a compound subject. Match
+# only fixed words: an arbitrary alphabetic string might itself be a credential.
+_AUTHORIZATION_STATUS = re.compile(
+    r"\band[ \t]+authorization:(?=[ \t]+(?:unchanged|supported|strengthened|"
+    r"downgraded|retained)(?:[ \t]+(?:from|by|as)[ \t]+|\.(?:\s|$)))",
+    re.IGNORECASE | re.ASCII,
+)
+
+
+def _inspect_assistant_prose(event: ModelEvent) -> ModelEvent:
+    """Disambiguate compound topic labels on a copy of visible text only."""
+
+    if isinstance(event, TextDeltaEvent):
+        text = _AUTHORIZATION_STATUS.sub("and authorization", event.text)
+        return event if text == event.text else event.model_copy(update={"text": text})
+    if not isinstance(event, (ModelCompletedEvent, ModelFailedEvent)):
+        return event
+
+    inspection = event.model_copy(deep=True)
+    turn = (
+        inspection.turn if isinstance(inspection, ModelCompletedEvent) else inspection.partial_turn
+    )
+    if turn is None:
+        return event
+    for message in turn.assistant_messages:
+        for part in message.content:
+            if isinstance(part, TextPart):
+                part.text = _AUTHORIZATION_STATUS.sub("and authorization", part.text)
+    return inspection
 
 
 def _credential_inspection_event(event: ModelEvent) -> ModelEvent:
@@ -353,8 +383,11 @@ async def validated_stream(source: AsyncIterable[ModelEvent]) -> AsyncIterator[M
         if event.sequence != expected_sequence:
             raise ModelStreamError("stream sequence did not start at zero and remain gapless")
         expected_sequence += 1
-        if credential_match := SECRET_VALUE.search(event.model_dump_json()):
+        serialized = event.model_dump_json()
+        if SECRET_VALUE.search(serialized):
             inspection = _credential_inspection_event(event)
+            if "authorization:" in serialized.lower():
+                inspection = _inspect_assistant_prose(inspection)
             if credential_match := SECRET_VALUE.search(inspection.model_dump_json()):
                 raise ModelStreamError(
                     "normalized event carried credential-shaped content",

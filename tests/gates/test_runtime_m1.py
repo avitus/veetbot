@@ -310,6 +310,9 @@ async def test_credential_failure_diagnostics_reach_durable_run_without_content(
         "protocol_field_path": "text",
         "protocol_detector": "provider_key",
     }
+    assert (
+        failed.failure.message == "The model output was blocked because it resembled a credential."
+    )
     assert private_text not in failed.model_dump_json()
     assert all(private_text not in event.model_dump_json() for event in events)
 

@@ -1359,13 +1359,18 @@ async def _invoke_model(
                         terminal = event
                         terminal_at = observed_at
         except ModelStreamError as exc:
+            diagnostics = exc.diagnostic_details
             return _failure(
                 context,
                 FailureReason.MODEL_PERMANENT_ERROR,
                 "ModelProtocolError",
-                "the normalized model stream violated its contract",
+                (
+                    "The model output was blocked because it resembled a credential."
+                    if diagnostics
+                    else "the normalized model stream violated its contract"
+                ),
                 step,
-                {"protocol_detail": str(exc), **exc.diagnostic_details},
+                {"protocol_detail": str(exc), **diagnostics},
             )
         if terminal is None:
             return _failure(

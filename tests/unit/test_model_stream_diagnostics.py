@@ -8,14 +8,16 @@ from collections.abc import AsyncIterator
 import pytest
 
 from agent_core.domain.messages import (
+    AssistantMessage,
     ModelEvent,
     ModelFailedEvent,
     ModelPermanentError,
     ProviderReasoningItem,
     ReasoningDeltaEvent,
+    TextPart,
 )
 from agent_core.model.streaming import ModelStreamError, validated_stream
-from tests.gates.test_model_m3 import ATTEMPT_ID, completed, text, tool
+from tests.gates.test_model_m3 import ATTEMPT_ID, completed, source, text, tool
 
 
 async def rejected(event: ModelEvent) -> ModelStreamError:
@@ -29,6 +31,68 @@ async def rejected(event: ModelEvent) -> ModelStreamError:
         async for _ in validated_stream(source()):
             pytest.fail("A rejected event escaped the validator")
     return caught.value
+
+
+@pytest.mark.parametrize(
+    "status",
+    [
+        "unchanged from the previous month.",
+        "unchanged.",
+        "supported by several announcements.",
+        "strengthened by repeat deployments.",
+        "downgraded from high priority.",
+        "retained as a separate category.",
+    ],
+)
+async def test_watchlist_status_survives_text_deltas_and_the_assembled_turn(status: str) -> None:
+    """The assembled category and its ordinary status must reach the caller intact."""
+    heading = "Agent runtime security and authorization: "
+    terminal = completed(2)
+    terminal.turn.assistant_messages = [AssistantMessage(content=[TextPart(text=heading + status)])]
+    events: list[ModelEvent] = [text(0, 0, heading), text(1, 0, status), terminal]
+    assert [event async for event in validated_stream(source(*events))] == events
+    assert terminal.turn.assistant_messages[0].content == [TextPart(text=heading + status)]
+    whole: list[ModelEvent] = [text(0, 0, heading + status), completed(1)]
+    assert [event async for event in validated_stream(source(*whole))] == whole
+
+
+@pytest.mark.parametrize(
+    "suffix",
+    [
+        "Authorization: unchanged",
+        "security and authorization=" + "synthetic123456",
+        "security and authorization: " + "synthetic123456",
+        "security and authorization: unchanged" + "-synthetic123456",
+        "security and authorization: Bearer " + "synthetic123456",
+        "security and authorization: Basic " + "c3ludGhldGlj",
+        "security and authorization: unchanged from November. Authorization=" + "synthetic123456",
+    ],
+)
+async def test_watchlist_prose_does_not_exempt_credential_values(suffix: str) -> None:
+    """True headers, assignments, opaque values and later matches still fail closed."""
+    terminal = completed(0)
+    terminal.turn.assistant_messages = [AssistantMessage(content=[TextPart(text=suffix)])]
+    error = await rejected(terminal)
+    assert error.diagnostic_details["protocol_detector"] == "authorization"
+
+
+async def test_report_status_only_disambiguates_visible_assistant_text() -> None:
+    """The same text in a tool argument or provider error retains the strict check."""
+    prose = "Security and authorization: unchanged from last month."
+    argument = tool(0, 0).model_copy(update={"arguments_delta": prose})
+    assert (await rejected(argument)).diagnostic_details["protocol_field_path"] == "arguments_delta"
+    partial = completed(0)
+    partial.turn.assistant_messages = [AssistantMessage(content=[TextPart(text=prose)])]
+    event = ModelFailedEvent(
+        **partial.model_dump(include={"attempt_id", "run_id", "step_number", "sequence"}),
+        error=ModelPermanentError(
+            provider="anthropic", model="test", attempt_id=ATTEMPT_ID, message="safe failure"
+        ),
+        partial_turn=partial.turn,
+    )
+    assert [row async for row in validated_stream(source(event))] == [event]
+    event.error.message = prose
+    assert (await rejected(event)).diagnostic_details["protocol_field_path"] == "error.message"
 
 
 @pytest.mark.parametrize(
