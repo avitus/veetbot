@@ -1,0 +1,39 @@
+# ADR-0373. Review verified repairs on dev-veetbot
+
+Accepted for implementation at the owner's request on 2026-12-03. Amends the
+review destination in ADR-0372 and authorizes one exception to ADR-0281's
+per-proposal approval and new-branch rules.
+
+The owner gives standing authorization to publish each newly verified incident
+repair to the literal GitHub branch `dev-veetbot`. The owner reviews commits
+there. An ordinary chat-authored draft still uses the interactive PR workflow.
+A failed reproduction or a regression without a verified fix stays private.
+
+The repair transaction queues the tested draft in the existing proposal outbox.
+The maintenance worker compares its files, digest, test SHA-256, owner, case,
+release and passing controls to the durable repair receipt. It screens the
+added lines and the commit message with the existing offline publication screen
+before making a GitHub request. If the worker has moved to a newer release,
+it screens the complete outgoing files. Credentials stay with maintenance.
+
+Create a missing branch from the tested release. On an existing branch, parent
+the commit on its observed head and preserve all unrelated paths. Require the
+source to have its released blob and mode and require a new regression path.
+Advance the ref by fast-forward. A racing writer causes a retry against the new
+head. A conflicting edit or a previously repurposed test path requires owner
+attention. The case-specific test's commit history and a content-bound trailer
+identify a successful write after a lost response. The receipt identifies the
+tested release; checks ran on that release with the repair applied.
+
+A successful push saves the commit SHA and queues an owner notification in one
+transaction. A permanent refusal or exhausted retry budget leaves the private
+draft and alerts the owner. Promotion from this branch is a human decision.
+
+## Verification
+
+The PostgreSQL integration case exercises detection, verification receipt
+matching, privacy refusal, outbox delivery and the final owner notification.
+The GitHub adapter contract uses an installation-authenticated test remote to
+cover branch creation, preservation of unrelated commits, a lost response after
+a successful ref update, and refusal of an overlapping edit. The commit records
+the tested base, regression digest, control suite and pass count for GitHub review.

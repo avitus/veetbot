@@ -409,6 +409,7 @@ from agent_core.application.public_services import (
 from agent_core.application.recall_questions import PublicRecallQuestionService
 from agent_core.application.reconsolidation import PublicReconsolidationService
 from agent_core.application.records import RecordsService
+from agent_core.application.repair_publication import RepairBranchPublication
 from agent_core.application.run_service import RunService
 from agent_core.application.schedule_script_approvals import (
     ScheduleScriptAuthorizer,
@@ -766,6 +767,7 @@ from agent_core.ports.browser_sessions import (
 )
 from agent_core.ports.browser_upload import BrowserImageUploader
 from agent_core.ports.cockpit import WidgetBuilder, WidgetRepository
+from agent_core.ports.code import CodeScreen
 from agent_core.ports.credentials import CredentialResolver
 from agent_core.ports.determinism import Clock, IdFactory
 from agent_core.ports.dispatch import WorkerService
@@ -1090,9 +1092,11 @@ class _CockpitMaintenance:
         builder: WidgetBuilder,
         owner_names: tuple[str, ...],
         profiles: CockpitProfiles,
+        repair_screen: CodeScreen | None = None,
         feed_sources: Sequence[PlatformFeedSource] = (),
     ) -> None:
         self._settings = settings
+        self._repair_screen = repair_screen
         self._feed_sources = tuple(feed_sources)
         self._uow_factory = uow_factory
         self._clock = clock
@@ -1193,17 +1197,36 @@ class _CockpitMaintenance:
                 package_kind="job",
             )
 
-        code_proposals = (
-            CodeProposalWorker(
+        code_proposals = None
+        if settings.code_proposals_enabled:
+            publisher = GitHubCodeProposals(
+                self._client, tokens, repository=settings.cockpit_github_repository
+            )
+            repair = None
+            if self._repair_screen is not None and settings.code_source_root is not None:
+                drafts = CodeDrafts(
+                    tree=FilesystemSourceTree(
+                        settings.code_source_root, release_id=settings.release_id
+                    ),
+                    uow_factory=self._uow_factory,
+                    clock=self._clock,
+                    ids=self._ids,
+                )
+                repair = RepairBranchPublication(
+                    owner=self._principal,
+                    uow_factory=self._uow_factory,
+                    release=settings.release_id,
+                    drafts=drafts,
+                    screen=self._repair_screen,
+                    owner_names=self._owner_names,
+                    push=publisher.push_repair,
+                )
+            code_proposals = CodeProposalWorker(
                 uow_factory=self._uow_factory,
                 clock=self._clock,
-                publisher=GitHubCodeProposals(
-                    self._client, tokens, repository=settings.cockpit_github_repository
-                ),
+                publisher=publisher,
+                publish_repair=repair.publish if repair else None,
             )
-            if settings.code_proposals_enabled
-            else None
-        )
 
         async def flush_packages() -> int:
             """Flush enabled widget, job and code proposal queues through their own adapters."""
@@ -3894,6 +3917,9 @@ async def _compose(
             builder=cockpit_builder,
             owner_names=owner_names,
             profiles=cockpit_profiles,
+            repair_screen=SandboxCodeScreen(cockpit_sandbox, ids)
+            if cockpit_sandbox is not None
+            else None,
             feed_sources=platform_feed_sources(
                 email_account_ids=(
                     (settings.email_account_ids or ("default",))

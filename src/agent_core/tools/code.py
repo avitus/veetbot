@@ -16,6 +16,7 @@ from agent_core.domain.code import (
     CODE_PROPOSE_TOOL_NAME,
     CODE_READ_TOOL_NAME,
     CODE_TEST_TOOL_NAME,
+    REPAIR_BRANCH,
     CodeCheck,
     CodeCheckKind,
     CodeDraft,
@@ -640,6 +641,12 @@ class CodeProposeTool:
             "branch": proposal.branch if proposal else None,
             "pull_number": proposal.pull_number if proposal else None,
         }
+        if proposal and proposal.branch == REPAIR_BRANCH:
+            if proposal.commit_sha:
+                return _read_result(
+                    f"Review commit {proposal.commit_sha} on {REPAIR_BRANCH}.", body
+                )
+            return _read_result(f"GitHub repair on {REPAIR_BRANCH}: {draft.state.value}.", body)
         if draft.state is CodeDraftState.PROPOSED:
             text = f"Opened pull request {body['pull_url']} for the owner's review."
         elif draft.state is CodeDraftState.PROPOSING:

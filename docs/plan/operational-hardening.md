@@ -614,9 +614,15 @@ at least one test and no skips. Code and journal text stay out of push payloads.
 A claim lasts 25 minutes, with up to three attempts per case and 12 claims per
 owner in a rolling day. Failures to reach a dependency can retry after expiry.
 A newer claim fences out an old result. A release change closes the pending case.
-Draft, terminal receipt and notification commit together. The receipt identifies
+Draft and terminal verification receipt commit together. Inconclusive outcomes
+also enqueue their notification in that transaction. The receipt identifies
 the case, release, fingerprint, source location, regression SHA-256, suite and
 pass count. A successful receipt includes the draft slug and content digest.
 If the test reproduces the error but the fix fails verification, the private
-draft retains the regression alone. Other inconclusive cases get a disposition. The worker has no Git
-credentials. Review and publication use the existing owner approval boundary.
+draft retains the regression alone. Other inconclusive cases get a disposition. The repair worker has no Git credentials.
+
+Under ADR-0373 a verified draft enters the maintenance publication queue with
+the fixed destination `dev-veetbot`. Maintenance checks the receipt, applies the
+publication privacy screen and appends the repair and its regression. The owner
+receives the GitHub review alert after publication settles. A blocked publication
+produces a distinct alert. The commit includes the tested base and case trailer.

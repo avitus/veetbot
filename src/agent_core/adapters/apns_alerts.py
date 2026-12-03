@@ -91,7 +91,13 @@ def apns_alert(payload: NotificationPayload) -> dict[str, str]:
                     + _INCIDENT_IMPACT[payload.reason_code]
                 )
             elif payload.signal == "incident_repair":
-                if payload.reason_code == "ops.repair.ready_for_review":
+                if payload.reason_code == "ops.repair.branch_pushed":
+                    title = "Repair ready on GitHub"
+                    body = "Review the tested commit on the dev-veetbot branch."
+                elif payload.reason_code == "ops.repair.branch_blocked":
+                    title = "Repair could not reach GitHub"
+                    body = "The tested draft is saved. Check its publication status."
+                elif payload.reason_code == "ops.repair.ready_for_review":
                     title = "Tested fix ready for review"
                     body = "Review the regression and tested diff with agent run review-repair."
                 else:

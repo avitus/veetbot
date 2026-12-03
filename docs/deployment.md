@@ -2341,7 +2341,7 @@ case pending. The owner can inspect the receipt using `run.inspect` with
 the `incidents` operation. The service needs the execution socket and a working
 release-tagged code image. It runs independently of notification delivery.
 
-The optional automatic repair worker prepares private drafts for review. On the
+The optional automatic repair worker prepares tested fixes for GitHub review. On the
 installed release, configure the protected reliability environment with the
 owner, enabled monitor and notifications, a nonzero journal window, and
 `AGENT_INCIDENT_REPAIR_ENABLED=1`. The release must provide its matching code
@@ -2354,6 +2354,15 @@ credential (`VEETBOT_OPENAI_KEY`) in root-owned, mode-0600
 and repair timers are active. Check the service journal for the verdict and
 confirm outbox delivery separately. To stop new work, clear the flag and
 disable and stop the timer. An active oneshot can be stopped separately.
+
+Before enabling repair detection, enable the maintenance proposal publisher
+(`AGENT_COCKPIT_ENABLED=1`, `AGENT_CODE_TOOLS_ENABLED=1`,
+`AGENT_CODE_PROPOSALS_ENABLED=1`) with the release source root, offline Cockpit
+builder and existing repository GitHub App configuration. Allow the App to
+create and fast-forward the exact `dev-veetbot` ref. Confirm the maintenance
+outbox sweep is running. The repair process itself needs no GitHub key.
+Review pushed commits in the repository's `dev-veetbot` branch history. The
+owner notification follows a successful push or terminal publication failure.
 
 From the release directory with the protected reliability and release settings,
 `agent run review-repair` lists recent cases. Use
