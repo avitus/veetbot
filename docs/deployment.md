@@ -2341,9 +2341,29 @@ case pending. The owner can inspect the receipt using `run.inspect` with
 the `incidents` operation. The service needs the execution socket and a working
 release-tagged code image. It runs independently of notification delivery.
 
+The optional automatic repair worker prepares private drafts for review. On the
+installed release, configure the protected reliability environment with the
+owner, enabled monitor and notifications, a nonzero journal window, and
+`AGENT_INCIDENT_REPAIR_ENABLED=1`. The release must provide its matching code
+image and `AGENT_EXECUTION_SERVICE_SOCKET`. Put only the worker's model
+credential (`VEETBOT_OPENAI_KEY`) in root-owned, mode-0600
+`/etc/veetbot/incident-repair.env`. Install
+`deploy/systemd/veetbot-incident-repair.{service,timer}`, run
+`systemctl daemon-reload` and
+`systemctl enable --now veetbot-incident-repair.timer`. Confirm both monitoring
+and repair timers are active. Check the service journal for the verdict and
+confirm outbox delivery separately. To stop new work, clear the flag and
+disable and stop the timer. An active oneshot can be stopped separately.
+
+From the release directory with the protected reliability and release settings,
+`agent run review-repair` lists recent cases. Use
+`agent run review-repair CASE_UUID` for the outcome, control count and tested
+unified diff. If the release or draft has since changed, the command reports it.
+The owner can also inspect the incident in chat and open the named code draft.
 
 `--check` alone is read-only. Adding `--notify` requires enabled notification
-configuration and writes only alarm transitions and outbox records. Concurrent
+configuration and records alarm transitions, investigations and enabled repair
+work. Concurrent
 checks do not duplicate alerts; recovery and a later new episode each produce
 one transition. Quiet traffic does not clear an error-rate alarm. Threshold
 changes apply at the next observation; review them as operational changes.

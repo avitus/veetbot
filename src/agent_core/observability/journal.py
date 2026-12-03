@@ -195,7 +195,7 @@ async def read_journal(tenant: str, hours: int) -> tuple[list[JournalFailure], b
 
 
 def investigate(
-    records: list[JournalFailure], outcomes: dict[UUID, RunStatus]
+    records: list[JournalFailure], outcomes: dict[UUID, RunStatus], *, minimum_occurrences: int = 2
 ) -> list[JournalIncident]:
     """Count only authorized runs. A matching failed run establishes correlation, not cause."""
     groups: dict[tuple[str, str], list[JournalFailure]] = defaultdict(list)
@@ -204,7 +204,7 @@ def investigate(
             groups[(record.release_id, record.fingerprint)].append(record)
     incidents = []
     for (release, fingerprint), group in groups.items():
-        if len(group) < 2:
+        if len(group) < minimum_occurrences:
             continue
         sample = group[0]
         statuses = Counter(outcomes[r].value for r in {item.run_id for item in group})
@@ -234,7 +234,7 @@ def investigate(
                 impact=impact,
                 outcome=outcome,
                 finding=_KNOWN_EVENTS.get(
-                    sample.event, "A service exception recurred at this code location."
+                    sample.event, "A service exception was observed at this code location."
                 ),
             )
         )

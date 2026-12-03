@@ -154,6 +154,7 @@ from agent_core.adapters.persistence.device_channel import (
 from agent_core.adapters.persistence.dreaming import PostgresDreamingSchedule
 from agent_core.adapters.persistence.email import InMemoryEmailStore, PostgresEmailStore
 from agent_core.adapters.persistence.folder_repositories import PostgresFolderStore
+from agent_core.adapters.persistence.incident_repair import read_repair_review, run_repair_tick
 from agent_core.adapters.persistence.integration_secrets import (
     InMemoryIntegrationSecretStore,
     PostgresIntegrationSecretStore,
@@ -601,8 +602,11 @@ from agent_core.domain.messages import (
     ScriptedToolCall,
     ScriptedTurn,
     StopReason,
+    SystemMessage,
     TextDeltaEvent,
+    TextPart,
     UsageEvent,
+    UserMessage,
 )
 from agent_core.domain.model_settings import (
     ChatModelOption,
@@ -618,6 +622,7 @@ from agent_core.domain.policies import (
     PolicyCondition,
     PolicyDecisionType,
     PolicyProfileRecord,
+    TrustLevel,
 )
 from agent_core.domain.runs import (
     TERMINAL_RUN_STATUSES,
@@ -726,8 +731,15 @@ from agent_core.memory.semantic_deployment import (
 from agent_core.memory.source_learning import SourceLearningService
 from agent_core.model import NON_ROUTED_MODEL_POLICIES
 from agent_core.model.registry import ProviderRegistry, StaticModelRouter
+from agent_core.model.streaming import collect_turn
 from agent_core.observability.browser import BrowserOperationReport
-from agent_core.observability.journal import JournalFailure, JournalUnavailableError, read_journal
+from agent_core.observability.incident_repair import RepairResult, prepare_incident_repair
+from agent_core.observability.journal import (
+    JournalFailure,
+    JournalIncident,
+    JournalUnavailableError,
+    read_journal,
+)
 from agent_core.observability.latency import ChatLatencyReport
 from agent_core.observability.logging import configure_logging
 from agent_core.observability.memory_health import MemoryHealthReport
@@ -1776,6 +1788,7 @@ async def operator_reliability(
                     ids=random_ids(),
                     release_id=settings.release_id,
                     journal=records,
+                    prepare_repairs=os.environ.get("AGENT_INCIDENT_REPAIR_ENABLED") == "1",
                 )
             else:
                 until = clock.now()
@@ -1797,12 +1810,7 @@ async def operator_reliability(
         await engine.dispose()
 
 
-async def operator_mcp_cleanup_replay() -> str:
-    """Replay one matching investigation using the installed release's offline code image."""
-    settings = load_reliability_settings(os.environ)
-    socket = Path(os.environ.get("AGENT_EXECUTION_SERVICE_SOCKET", ""))
-    if not settings.release_id or not socket.is_absolute():
-        raise ConfigurationError("MCP cleanup replay requires a release and execution socket.")
+def _release_check_sandbox(socket: Path, release: str) -> SandboxManager:
     client = ExecutionServiceClient(socket)
     limits = ResourceLimits(
         cpu_millicores=1000,
@@ -1812,13 +1820,138 @@ async def operator_mcp_cleanup_replay() -> str:
         inodes_max=100_000,
         wall_clock_seconds=300,
     )
-    sandbox = code_check_sandbox(
+    return code_check_sandbox(
         client,
         limits=limits,
         resolve_image_digest=partial(
-            client.resolve_image_digest, f"veetbot-code-sandbox:{settings.release_id}"
+            client.resolve_image_digest, f"veetbot-code-sandbox:{release}"
         ),
     )
+
+
+async def operator_repair_review(case_id: UUID | None) -> str:
+    """List or inspect this owner's repair outcomes without a model or execution socket."""
+    settings = load_reliability_settings()
+    engine = create_engine(settings.database_url)
+    try:
+        return await read_repair_review(
+            create_session_factory(engine),
+            principal=Principal(tenant_id=settings.tenant_id, principal_id=settings.principal_id),
+            tree=FilesystemSourceTree(Path.cwd(), release_id=settings.release_id),
+            case_id=case_id,
+            events_factory=PostgresProcessEventRepository,
+            drafts_factory=PostgresCodeDraftRepository,
+        )
+    finally:
+        await engine.dispose()
+
+
+async def operator_incident_repair() -> str:
+    """Prepare one detected incident using the release's offline checker."""
+    if os.environ.get("AGENT_INCIDENT_REPAIR_ENABLED") != "1":
+        return "disabled"
+    settings = load_reliability_settings(os.environ)
+    socket = Path(os.environ.get("AGENT_EXECUTION_SERVICE_SOCKET", ""))
+    if (
+        not settings.release_id
+        or not socket.is_absolute()
+        or not settings.notification_dispatch_enabled
+    ):
+        raise ConfigurationError(
+            "Incident repair requires an owner, release, execution socket and notifications"
+        )
+    principal = Principal(tenant_id=settings.tenant_id, principal_id=settings.principal_id)
+    clock, ids = system_clock(), random_ids()
+    tree = FilesystemSourceTree(Path.cwd(), release_id=settings.release_id)
+    checker = SandboxCodeChecker(_release_check_sandbox(socket, settings.release_id), ids)
+    engine = create_engine(settings.database_url)
+    try:
+
+        async def prepare(claim: ProcessEvent, incident: JournalIncident) -> RepairResult:
+            step = 0
+
+            async def generate(instruction: str, evidence: str) -> str:
+                nonlocal step
+                from agent_core.adapters.models.openai_responses import OpenAIResponsesProvider
+
+                key = os.environ.get("VEETBOT_OPENAI_KEY")
+                if not key:
+                    raise ConfigurationError("Incident repair requires its model credential")
+                registry = ProviderRegistry.load(
+                    PACKAGE_ROOT / "models", adapters=ADAPTER_DEFINITIONS
+                )
+                resolved = await StaticModelRouter(registry, clock).resolve(
+                    "astra-6-2", tenant_id=principal.tenant_id
+                )
+                provider = OpenAIResponsesProvider(api_key=key, max_internal_attempts=1)
+                step += 1
+                try:
+                    request = ModelRequest(
+                        model_policy=resolved.policy_name,
+                        tools=[],
+                        conversation=[
+                            SystemMessage(content=[TextPart(text=instruction)]),
+                            UserMessage(
+                                trust=TrustLevel.INTERNAL_TOOL, content=[TextPart(text=evidence)]
+                            ),
+                        ],
+                        timeout_seconds=120,
+                        maximum_provider_attempts=1,
+                        maximum_output_tokens=5000,
+                    )
+                    attempt = ModelAttempt(
+                        attempt_id=ids.new_id(),
+                        run_id=claim.id,
+                        step_number=step,
+                        attempt_number=1,
+                        started_at=clock.now(),
+                    )
+                    async with asyncio.timeout(120):
+                        turn = await collect_turn(provider.stream(request, resolved, attempt))
+                    if turn.stop_reason != StopReason.END_TURN or turn.tool_calls:
+                        return "{}"
+                    return "".join(
+                        part.text
+                        for msg in turn.assistant_messages
+                        for part in msg.content
+                        if isinstance(part, TextPart)
+                    )
+                finally:
+                    await provider.close()
+
+            return await prepare_incident_repair(
+                incident,
+                tree=tree,
+                checker=checker,
+                generate=generate,
+                tenant=principal.tenant_id,
+                case_id=UUID(claim.payload["case_id"]),
+            )
+
+        await assert_schema_revision(engine)
+        async with asyncio.timeout(1200):
+            return await run_repair_tick(
+                create_session_factory(engine),
+                principal=principal,
+                release=settings.release_id,
+                prepare=prepare,
+                events_factory=PostgresProcessEventRepository,
+                drafts_factory=PostgresCodeDraftRepository,
+                outbox_factory=lambda session: PostgresNotificationOutbox(session, clock),
+                clock=clock,
+                ids=ids,
+            )
+    finally:
+        await engine.dispose()
+
+
+async def operator_mcp_cleanup_replay() -> str:
+    """Replay one matching investigation using the installed release's offline code image."""
+    settings = load_reliability_settings(os.environ)
+    socket = Path(os.environ.get("AGENT_EXECUTION_SERVICE_SOCKET", ""))
+    if not settings.release_id or not socket.is_absolute():
+        raise ConfigurationError("MCP cleanup replay requires a release and execution socket.")
+    sandbox = _release_check_sandbox(socket, settings.release_id)
     ids = random_ids()
     engine = create_engine(settings.database_url)
     try:

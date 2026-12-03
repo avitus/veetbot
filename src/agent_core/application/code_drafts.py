@@ -35,6 +35,44 @@ def _revision(release: str) -> str:
     return release.rsplit("-", 1)[-1]
 
 
+async def _read_base(tree: SourceTree, path: str) -> str | None:
+    """A path's content in the release, refusing private and protected paths."""
+    if not tree.allows(path):
+        raise CodeDraftRefusedError(
+            "code.path_refused", "That path is not tracked source, or it is private."
+        )
+    if path_is_protected(path):
+        raise CodeDraftRefusedError(
+            "code.path_protected",
+            "CI, deployment and policy files stay with people; describe the change instead.",
+        )
+    try:
+        return await tree.read_text(path)
+    except SourcePathRefusedError:
+        return None
+    except SourceNotTextError as exc:
+        raise CodeDraftRefusedError(
+            "code.not_text", "That file is binary, over 2 MiB, or not valid UTF-8."
+        ) from exc
+
+
+async def complete_draft_diff(tree: SourceTree, draft: CodeDraft) -> list[str]:
+    """A unified diff of the draft against the release, every line whole."""
+    lines: list[str] = []
+    for path in sorted(draft.files):
+        base = await _read_base(tree, path)
+        after = draft.files[path]
+        lines.extend(
+            card_file_diff(
+                base or "",
+                after or "",
+                fromfile=f"a/{path}" if base is not None else "/dev/null",
+                tofile=f"b/{path}" if after is not None else "/dev/null",
+            )
+        )
+    return lines
+
+
 class CodeDrafts:
     def __init__(
         self,
@@ -99,26 +137,6 @@ class CodeDrafts:
             )
         return draft
 
-    async def _base(self, path: str) -> str | None:
-        """A path's content in the release, refusing private and protected paths."""
-        if not self._tree.allows(path):
-            raise CodeDraftRefusedError(
-                "code.path_refused", "That path is not tracked source, or it is private."
-            )
-        if path_is_protected(path):
-            raise CodeDraftRefusedError(
-                "code.path_protected",
-                "CI, deployment and policy files stay with people; describe the change instead.",
-            )
-        try:
-            return await self._tree.read_text(path)
-        except SourcePathRefusedError:
-            return None
-        except SourceNotTextError as exc:
-            raise CodeDraftRefusedError(
-                "code.not_text", "That file is binary, over 2 MiB, or not valid UTF-8."
-            ) from exc
-
     async def edit(
         self,
         principal: Principal,
@@ -132,7 +150,7 @@ class CodeDrafts:
     ) -> CodeDraft:
         """Apply one exact replacement, whole-file write or deletion."""
         draft = await self.current(principal, slug)
-        base = await self._base(path)
+        base = await _read_base(self._tree, path)
         before = draft.files.get(path, base)
         after: str | None
         if delete:
@@ -199,20 +217,7 @@ class CodeDrafts:
             )
 
     async def complete_diff(self, draft: CodeDraft) -> list[str]:
-        """A unified diff of the draft against the release, every line whole."""
-        lines: list[str] = []
-        for path in sorted(draft.files):
-            base = await self._base(path)
-            after = draft.files[path]
-            lines.extend(
-                card_file_diff(
-                    base or "",
-                    after or "",
-                    fromfile=f"a/{path}" if base is not None else "/dev/null",
-                    tofile=f"b/{path}" if after is not None else "/dev/null",
-                )
-            )
-        return lines
+        return await complete_draft_diff(self._tree, draft)
 
     async def diff(self, draft: CodeDraft) -> list[str]:
         """The diff for reading in chat, marking any long line it clips."""
@@ -229,7 +234,7 @@ class CodeDrafts:
         for path, after in draft.files.items():
             if after is None:
                 continue
-            base = await self._base(path)
+            base = await _read_base(self._tree, path)
             matcher = difflib.SequenceMatcher(
                 None, (base or "").splitlines(), after.splitlines(), autojunk=False
             )

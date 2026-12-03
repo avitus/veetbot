@@ -171,7 +171,7 @@ class RunInspectTool:
                     "version": "1.1.0",
                     "input_schema": schema,
                     "description": self.spec.description
-                    + " incidents: recent automatic investigations of recurring service errors.",
+                    + " incidents: automatic investigations and available repair drafts.",
                 }
             )
 
@@ -221,7 +221,36 @@ class RunInspectTool:
                             )
                         incident["sandbox_replay"] = receipt
                     incidents.append(incident)
+                repairs = await uow.process_events.list_filtered(
+                    tenant_id=context.principal.tenant_id,
+                    principal_id=context.principal.principal_id,
+                    session_id=None,
+                    event_types=frozenset({"ops.repair.finished"}),
+                    limit=8,
+                )
             body: dict[str, Any] = {"incidents": incidents}
+            if repairs:
+                body["repairs"] = [
+                    {
+                        key: event.payload[key]
+                        for key in (
+                            "release_id",
+                            "fingerprint",
+                            "status",
+                            "slug",
+                            "digest",
+                            "test_sha256",
+                            "controls",
+                            "controls_passed",
+                            "error_class",
+                            "location",
+                            "case_id",
+                        )
+                        if key in event.payload
+                    }
+                    for event in reversed(repairs)
+                ]
+
             if {"code.read", "code.write"} <= context.principal.scopes:
                 for incident in incidents:
                     if (

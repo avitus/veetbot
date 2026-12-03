@@ -1136,7 +1136,9 @@ on that basis, making the reserved set four words. ADR-0131 adds `latency`,
 a read-only, aggregates-only latency report over recent Chat turns, making
 it five. ADR-0205 adds `reliability`; ADR-0307 adds `browser-report`, an
 owner-scoped, content-free report over terminal browser diagnostics. ADR-0370 adds
-`replay-mcp-cleanup` for the opt-in operator sandbox replay. A spec adding
+`replay-mcp-cleanup` for the opt-in operator sandbox replay. ADR-0372 adds
+`repair-incident` for the timer and `review-repair` for listing outcomes and
+reading a tested diff by case ID. A spec adding
 one pays exactly two costs — a line here and one more
 prompt that needs `--` — and both are cheaper than a thirteenth top-level
 noun, because the twelve is a number Section 17 states and this document's

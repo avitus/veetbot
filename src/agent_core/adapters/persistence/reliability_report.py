@@ -136,7 +136,11 @@ async def read_reliability_report(
 
 
 async def read_journal_incidents(
-    session: AsyncSession, principal: Principal, journal: list[JournalFailure]
+    session: AsyncSession,
+    principal: Principal,
+    journal: list[JournalFailure],
+    *,
+    minimum_occurrences: int = 2,
 ) -> list[JournalIncident]:
     """Correlate a bounded journal sample with runs visible to this owner."""
     owned = await session.execute(
@@ -151,7 +155,11 @@ async def read_journal_incidents(
             "run_ids": list({row.run_id for row in journal}),
         },
     )
-    return investigate(journal, {row.id: RunStatus(row.status) for row in owned})
+    return investigate(
+        journal,
+        {row.id: RunStatus(row.status) for row in owned},
+        minimum_occurrences=minimum_occurrences,
+    )
 
 
 async def reliability_report(
