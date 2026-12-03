@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import fcntl
 import json
 import math
 import os
@@ -96,7 +97,13 @@ class NativeSession:
 
 
 def final_cut_ranges(
-    work: Path, proxy: Path, clip: Clip, shot: Shot, session: NativeSession
+    work: Path,
+    proxy: Path,
+    clip: Clip,
+    shot: Shot,
+    session: NativeSession,
+    *,
+    lock_fds: tuple[int, ...] = (),
 ) -> list[Shot]:
     # The proxy is generated on the source's edit grid, zero-based and without source timecode.
     version = uuid.uuid4().hex
@@ -139,6 +146,7 @@ def final_cut_ranges(
             stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL,
             env=media.environment(),
+            pass_fds=lock_fds,
             check=True,
         ).stdout
     except (ValueError, OSError, subprocess.SubprocessError):
@@ -176,11 +184,24 @@ def final_cut_ranges(
         raise
 
 
-def guarded_ranges(proxy: Path, clip: Clip, shot: Shot, session: NativeSession) -> list[Shot]:
+def guarded_ranges(
+    state: Path, proxy: Path, clip: Clip, shot: Shot, session: NativeSession
+) -> list[Shot]:
     """Let the private GUI finish closing even if this job times out or the worker exits."""
     command = [sys.executable, "-m", "final_cut.stability"]
-    with tempfile.TemporaryFile() as request, tempfile.TemporaryFile() as reply:
-        request.write(json.dumps([str(proxy), clip.model_dump(), shot.model_dump()]).encode())
+    with (
+        (state / "native-stability.lock").open("a+b") as lease,
+        tempfile.TemporaryFile() as request,
+        tempfile.TemporaryFile() as reply,
+    ):
+        try:
+            fcntl.flock(lease, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            session.unavailable = "local_motion_control_busy"
+            raise ValueError("An earlier private analysis is still closing.") from None
+        request.write(
+            json.dumps([str(proxy), clip.model_dump(), shot.model_dump(), lease.fileno()]).encode()
+        )
         request.seek(0)
         # Run the same installed worker code, including a source checkout on development Macs.
         env = {**media.environment(), "PYTHONPATH": str(Path(__file__).resolve().parents[1])}
@@ -191,6 +212,7 @@ def guarded_ranges(proxy: Path, clip: Clip, shot: Shot, session: NativeSession) 
             stdout=reply,
             stderr=subprocess.DEVNULL,
             start_new_session=True,
+            pass_fds=(lease.fileno(),),
             env=env,
         )
         try:
@@ -208,7 +230,7 @@ def guarded_ranges(proxy: Path, clip: Clip, shot: Shot, session: NativeSession) 
 
 
 def _guard() -> None:
-    path, source, interval = json.load(sys.stdin)
+    path, source, interval, lease = json.load(sys.stdin)
     proxy = Path(path)
     session = NativeSession()
     ranges = None
@@ -223,6 +245,7 @@ def _guard() -> None:
                     Clip.model_validate(source),
                     Shot.model_validate(interval),
                     session,
+                    lock_fds=(lease,),
                 )
             ]
         except (
@@ -317,7 +340,7 @@ def screen(
     method = session.unavailable or "local_motion"
     if session.unavailable is None and FCPTOOL.is_file():
         try:
-            native = guarded_ranges(cached, clip, shot, session)
+            native = guarded_ranges(editor.state, cached, clip, shot, session)
             method = (
                 "final_cut_tags_and_local_motion" if native != [shot] else "local_motion_no_tags"
             )

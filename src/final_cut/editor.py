@@ -227,12 +227,11 @@ class Editor:
     def receipt_lock(self, grant: str) -> Iterator[None]:
         """A pending picker may expose its job receipt, even before it grants media access."""
         with self.grant_lock():
-            pending = self.state / "pending-selection.json"
+            pending, _ = self.pending_selection()
             ended = self.state / "ended-selection.json"
             if (
-                not any(
-                    p.exists() and json.loads(p.read_bytes()) == grant for p in (pending, ended)
-                )
+                pending != grant
+                and not (ended.exists() and json.loads(ended.read_bytes()) == grant)
                 and self.active() != grant
             ):
                 raise ValueError("Folder permission changed. Inspect the newly selected folder.")
@@ -244,23 +243,33 @@ class Editor:
             (self.state / "active.json").unlink(missing_ok=True)
             (self.state / "pending-selection.json").unlink(missing_ok=True)
 
+    def pending_selection(self) -> tuple[str | None, bool]:
+        """Read under the grant lock. Legacy strings can belong to manual or queued pickers."""
+        try:
+            record = json.loads((self.state / "pending-selection.json").read_bytes())
+        except FileNotFoundError:
+            return None, False
+        if isinstance(record, str):
+            return record, False
+        return str(record["reel"]), True
+
     def end_selection(self, ticket: str) -> bool:
         """Release only this unfinished choice and keep its terminal receipt readable."""
         with self.grant_lock():
             pending = self.state / "pending-selection.json"
-            if not pending.exists() or json.loads(pending.read_bytes()) != ticket:
+            if self.pending_selection()[0] != ticket:
                 return False
             write_json(self.state / "ended-selection.json", ticket)
             pending.unlink()
             return True
 
-    def begin_selection(self, ticket: str | None = None) -> str:
+    def begin_selection(self, ticket: str | None = None, *, reel: bool = False) -> str:
         ticket = ticket or uuid.uuid4().hex
         with self.grant_lock():
             if (self.state / ticket).exists():
                 raise ValueError("This folder selection handle has already been used.")
             (self.state / "ended-selection.json").unlink(missing_ok=True)
-            write_json(self.state / "pending-selection.json", ticket)
+            write_json(self.state / "pending-selection.json", {"reel": ticket} if reel else ticket)
         return ticket
 
     def select(
@@ -277,9 +286,7 @@ class Editor:
             raise ValueError("Select a directory.")
         with self.grant_lock():
             pending = self.state / "pending-selection.json"
-            if ticket is not None and (
-                not pending.exists() or json.loads(pending.read_bytes()) != ticket
-            ):
+            if ticket is not None and self.pending_selection()[0] != ticket:
                 raise ValueError("Folder access changed. Ask to select the footage folder again.")
             project = self.state / grant
             project.mkdir(mode=0o700)

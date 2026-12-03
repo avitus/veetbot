@@ -44,7 +44,7 @@ class Recommend(Strict):
 
 class HighlightReel(Strict):
     operation: Literal["highlight_reel"]
-    selection_id: Handle | None = None
+    receipt_id: Handle | None = None
     grant: Handle | None = None
     seconds: Annotated[int, Field(ge=1, le=600)]
     brief: Annotated[str, Field(max_length=1200)] = ""

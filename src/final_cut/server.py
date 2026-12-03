@@ -70,7 +70,7 @@ def create_server(endpoint: Path) -> MCPServer:
                     endpoint,
                     request.grant,
                     deadline,
-                    require_reel=isinstance(request, HighlightReel),
+                    require_reel=isinstance(request, (HighlightReel, Revision)),
                 )
                 if problem:
                     return CallToolResult(
@@ -99,8 +99,11 @@ def create_server(endpoint: Path) -> MCPServer:
             ):
                 assert failure.structured_content is not None
                 failure.structured_content["status"] = exc.status
-                if isinstance(request, HighlightReel) and request.selection_id and exc.uncertain:
-                    lookup = {"grant": request.selection_id, "job": request.selection_id}
+                if isinstance(request, HighlightReel) and request.receipt_id and exc.uncertain:
+                    lookup = {
+                        "grant": request.grant or request.receipt_id,
+                        "job": request.receipt_id,
+                    }
                     failure.structured_content.update(
                         lookup,
                         next_step="Read job_status with these handles before submitting again.",
@@ -173,7 +176,7 @@ def create_server(endpoint: Path) -> MCPServer:
                 seconds=seconds,
                 brief=brief,
                 grant=grant,
-                selection_id=uuid.uuid4().hex if grant is None else None,
+                receipt_id=uuid.uuid4().hex,
             )
         )
 

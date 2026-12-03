@@ -377,7 +377,7 @@ def serve(editor: Editor, endpoint: Path) -> None:
                 picker.lock,
                 jobs.submission(
                     request,
-                    select_folder=lambda: picker.start_reel(request.selection_id),
+                    select_folder=lambda: picker.start_reel(request.receipt_id),
                     cancel_folder=picker.cancel_reel,
                 ) as receipt,
             ):

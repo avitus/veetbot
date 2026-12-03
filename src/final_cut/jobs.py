@@ -54,6 +54,9 @@ class EditJobs:
                 job TEXT UNIQUE NOT NULL, grant_id TEXT NOT NULL, request TEXT NOT NULL,
                 status TEXT NOT NULL, stage TEXT NOT NULL, done INTEGER NOT NULL,
                 total INTEGER NOT NULL, result TEXT NOT NULL)""")
+            db.execute("""CREATE TABLE IF NOT EXISTS reel_receipts (
+                handle TEXT PRIMARY KEY,
+                job TEXT NOT NULL REFERENCES jobs(job) ON DELETE CASCADE)""")
             db.execute("""CREATE TABLE IF NOT EXISTS interruptions (
                 job TEXT PRIMARY KEY, checkpoint INTEGER NOT NULL, count INTEGER NOT NULL)""")
             db.execute("""DELETE FROM interruptions WHERE job NOT IN (
@@ -74,6 +77,7 @@ class EditJobs:
     @contextlib.contextmanager
     def db(self) -> Iterator[sqlite3.Connection]:
         with contextlib.closing(sqlite3.connect(self.path)) as db, db:
+            db.execute("PRAGMA foreign_keys=ON")
             db.row_factory = sqlite3.Row
             yield db
 
@@ -98,9 +102,9 @@ class EditJobs:
                 # A full or stopping queue cannot open a panel and suspend the current grant.
                 with self.db() as db:
                     if (
-                        request.selection_id
+                        request.receipt_id
                         and db.execute(
-                            "SELECT 1 FROM jobs WHERE grant_id=?", (request.selection_id,)
+                            "SELECT 1 FROM jobs WHERE grant_id=?", (request.receipt_id,)
                         ).fetchone()
                     ):
                         raise ValueError("This reel has a receipt. Use job_status to recover it.")
@@ -117,12 +121,23 @@ class EditJobs:
             yield self.receipt(request, request.grant, job)
 
     def _enqueue(self, request: Work, *, picking: bool) -> str:
-        raw = request.model_dump_json()
+        raw = request.model_dump_json(exclude={"receipt_id"})
+        handle = request.receipt_id if isinstance(request, HighlightReel) else None
         if request.grant is None:
             raise ValueError("An editing job requires a specific folder grant.")
         lock = self.editor.receipt_lock if picking else self.editor.grant_lock
         with lock(request.grant), self.db() as db:
             db.execute("BEGIN IMMEDIATE")
+            if handle:
+                previous = db.execute(
+                    "SELECT jobs.job,request,grant_id FROM reel_receipts "
+                    "JOIN jobs USING(job) WHERE handle=?",
+                    (handle,),
+                ).fetchone()
+                if previous:
+                    if previous["request"] != raw or previous["grant_id"] != request.grant:
+                        raise ValueError("This receipt belongs to a different reel.")
+                    return str(previous["job"])
             row = db.execute(
                 "SELECT job FROM jobs WHERE request=? AND status IN ('queued','running')", (raw,)
             ).fetchone()
@@ -130,13 +145,15 @@ class EditJobs:
                 job = str(row["job"])
             else:
                 check_capacity(db)
-                job = request.grant if picking else uuid.uuid4().hex
+                job = request.grant if picking else (handle or uuid.uuid4().hex)
                 total = len(request.shots) if isinstance(request, ReviewExcerpts) else 1
                 db.execute(
                     "INSERT INTO jobs (job,grant_id,request,status,stage,done,total,result) "
                     "VALUES (?,?,?,'queued','Queued on Mac',0,?,'{}')",
                     (job, request.grant, raw, total),
                 )
+            if handle:
+                db.execute("INSERT INTO reel_receipts(handle,job) VALUES (?,?)", (handle, job))
         self.wake.set()
         return job
 
@@ -158,7 +175,9 @@ class EditJobs:
     def status(self, grant: str, job: str, *, public: bool = False) -> Result:
         with self.editor.receipt_lock(grant), self.db() as db:
             row = db.execute(
-                "SELECT * FROM jobs WHERE job=? AND grant_id=?", (job, grant)
+                "SELECT * FROM jobs WHERE job=coalesce("
+                "(SELECT job FROM reel_receipts WHERE handle=?),?) AND grant_id=?",
+                (job, job, grant),
             ).fetchone()
             if row is None:
                 raise ValueError("Unknown editing job for this folder.")
@@ -173,11 +192,10 @@ class EditJobs:
 
     def recover_selection(self) -> None:
         # A fresh socket owner has no panel for a persisted new-folder reel.
-        pending = self.editor.state / "pending-selection.json"
         with self.editor.grant_lock():
-            if not pending.exists():
-                return
-            ticket = json.loads(pending.read_bytes())
+            ticket, is_reel = self.editor.pending_selection()
+        if ticket is None:
+            return
         with self.db() as db:
             rows = db.execute("SELECT job,request FROM jobs WHERE grant_id=?", (ticket,)).fetchall()
         for row in rows:
@@ -190,6 +208,10 @@ class EditJobs:
                     "Folder selection was interrupted. Start a new reel to choose a folder.",
                 )
                 return
+
+        # The process can exit after writing the picker ticket but before committing its job.
+        if is_reel:
+            self.editor.end_selection(ticket)
 
     def consume(self) -> None:
         delay = 0.1

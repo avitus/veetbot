@@ -226,7 +226,7 @@ current grant. Looking up an existing job receipt goes directly to the Mac,
 even across a protocol change. A Mac that predates the queue needs a worker update. Keep
 the editor state directory when upgrading to preserve the grant, coverage
 and saved cuts. A failed connection check calls for checking the worker and
-tunnel. If a new-folder reel loses its reply, Chat receives the grant and job handles to check its status before resubmitting. Resubmitting a render after a lost receipt can create another job.
+tunnel. If a reel loses its reply, Chat receives the grant and job handles to check its status before resubmitting. Resubmitting a render after a lost receipt can create another job.
 
 Chat can read a large clip inventory in sections through the capture reader.
 The Mac connector accepts inventory replies up to 1 MiB and reports an
@@ -273,7 +273,10 @@ originals immediately before publishing. For older records it checks device,
 inode, size and modification time. New records also check change time. Before a Mac worker downgrade, stop the worker and run the current
 release's `python -m final_cut.worker revoke` with its usual state directory.
 Complete revocation before starting the older binary, then select the folder
-again. This prevents an older worker from reopening a suspended grant.
+again. Revocation also clears pending reel tickets and makes screened versions
+under the prior grant inaccessible to legacy revision code. Finish any revisions
+to a screened parent with the current release before downgrading. The current
+connector requires screening support for revisions because the parent lives on the Mac.
 Retain the Mac state and use this reader or later for
 plans that reference conformed media. An older worker can use its legacy
 index for cuts it created.

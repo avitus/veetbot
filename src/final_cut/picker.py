@@ -61,8 +61,7 @@ class FolderPicker:
         if self.ticket is None:
             return
         with self.editor.grant_lock():
-            pending = self.editor.state / "pending-selection.json"
-            if pending.exists() and json.loads(pending.read_bytes()) == self.ticket:
+            if self.editor.pending_selection()[0] == self.ticket:
                 return
         self.close()
         self.reel_deadline = None
@@ -100,7 +99,7 @@ class FolderPicker:
             else:
                 if result is not None and not reel:
                     return result
-        self.ticket = self.editor.begin_selection(ticket)
+        self.ticket = self.editor.begin_selection(ticket, reel=reel)
         self.error = "The Mac could not open the folder picker. Ask to select a folder again."
         instruction = (
             "Click Use this folder to start your reel. The preview will appear in chat."

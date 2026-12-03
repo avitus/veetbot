@@ -377,3 +377,49 @@ def test_restart_counts_current_reel_review(tmp_path: Path) -> None:
     restarted.run(job, request, 40, {})
     status = restarted.status(grant, job)
     assert status["done"] == status["total"] == 2
+
+
+def test_restart_releases_only_an_orphaned_reel_picker(tmp_path: Path) -> None:
+    from final_cut.jobs import EditJobs
+
+    editor = Editor(tmp_path / "state", 0)
+    folder = tmp_path / "raw"
+    folder.mkdir()
+    grant = editor.select(folder)["grant"]
+    editor.begin_selection(reel=True)
+    jobs = EditJobs(editor, lambda _: {})
+    jobs.recover_selection()
+    assert editor.active(grant) == grant
+    editor.begin_selection()
+    jobs.recover_selection()
+    with pytest.raises(ValueError, match="incomplete"):
+        editor.active(grant)
+
+
+def test_existing_grant_retries_recover_the_same_committed_reel(tmp_path: Path) -> None:
+    from final_cut.jobs import EditJobs
+    from final_cut.protocol import HighlightReel
+
+    editor = Editor(tmp_path / "state", 0)
+    folder = tmp_path / "raw"
+    folder.mkdir()
+    grant = editor.select(folder)["grant"]
+    jobs = EditJobs(editor, lambda _: {})
+    request = HighlightReel(operation="highlight_reel", seconds=2, grant=grant, receipt_id=CLIP)
+    job = jobs.submit(request)["job"]
+    other = request.model_copy(update={"receipt_id": VERSION})
+    assert jobs.submit(other)["job"] == job
+    jobs.update(job, "complete", "Preview ready")
+    assert jobs.status(grant, VERSION)["status"] == "complete"
+    assert jobs.submit(other)["job"] == job
+
+
+async def test_legacy_worker_cannot_revise_a_screened_parent(short_socket: Path) -> None:
+    with peer(short_socket, lambda _: {"editing_protocol": 1, "highlight_reel": True}) as calls:
+        response = await create_server(short_socket).call_tool(
+            "revise",
+            {"grant": CLIP, "version": VERSION, "changes": [{"action": "remove", "index": 0}]},
+        )
+    assert isinstance(response, CallToolResult) and response.structured_content
+    assert response.structured_content["status"] == "worker_update_required"
+    assert calls == ["capabilities"]

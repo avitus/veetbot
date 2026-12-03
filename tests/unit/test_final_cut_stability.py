@@ -125,7 +125,7 @@ def test_final_cut_unavailable_does_not_repeat_failed_ui_control(
     from tempfile import TemporaryDirectory
 
     def guard(
-        proxy: Path, source: Clip, interval: Shot, session: stability.NativeSession
+        state: Path, proxy: Path, source: Clip, interval: Shot, session: stability.NativeSession
     ) -> list[Shot]:
         with TemporaryDirectory(dir=tmp_path) as private:
             return stability.final_cut_ranges(Path(private), proxy, source, interval, session)
@@ -234,3 +234,17 @@ def test_adjacent_parent_ranges_do_not_require_analysis(monkeypatch: pytest.Monk
         [shot.model_copy(update={"end": 120}), shot.model_copy(update={"first": 120})],
         {CLIP: Mock(fps="24")},
     )
+
+
+def test_detached_analysis_occupies_one_native_slot_across_jobs(tmp_path: Path) -> None:
+    import fcntl
+    from unittest.mock import Mock
+
+    from final_cut import stability
+
+    session = stability.NativeSession()
+    with (tmp_path / "native-stability.lock").open("a+b") as prior:
+        fcntl.flock(prior, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        with pytest.raises(ValueError, match="still closing"):
+            stability.guarded_ranges(tmp_path, tmp_path / "sample", Mock(), Mock(), session)
+    assert session.unavailable == "local_motion_control_busy"
