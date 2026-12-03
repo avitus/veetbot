@@ -83,7 +83,8 @@ class CodeReadTool:
             "status: release and revision. list: a directory, or the root with path ''. "
             "read: a file from start_line, in pages. search: an extended regular expression, "
             "or literal text with fixed, optionally under path. AGENTS.md routes each subject "
-            "to its design under docs/plan."
+            "to its design under docs/plan. For reusable task packages, read "
+            "src/task_library/README.md."
         ),
         input_schema={
             "type": "object",

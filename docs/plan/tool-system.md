@@ -3051,3 +3051,11 @@ review when the conversation makes it sensitive. The flag stays on the
 wrapper and never enters the destination tool's arguments. The runtime
 collects flagged effect classes from the active turn before consulting
 standing authority. A later call cannot clear a hold on that effect.
+
+## Recovery for acknowledged private inspections
+
+The paired Mac's range analyzer is a grant-bound read that can start private native
+work (ADR-0368). Its trusted tool registration sets `prevent_replay_after_dispatch`.
+The invocation records non-idempotent recovery semantics, and MCP transport recovery
+uses the same restriction. Policy evaluates the declared read and scope.
+Existing registrations use their declared idempotency for both purposes.

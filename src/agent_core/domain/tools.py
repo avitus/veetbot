@@ -63,6 +63,7 @@ class ToolSpec(BaseModel):
     timeout_seconds: int
     maximum_output_bytes: int
     allow_parallel: bool
+    prevent_replay_after_dispatch: bool = Field(default=False, exclude_if=lambda value: not value)
     kind: ToolKind = ToolKind.CAPABILITY
     target_kind: str = "in_process"
     output_trust: TrustLevel
@@ -71,6 +72,15 @@ class ToolSpec(BaseModel):
     device_id: str | None = None
     deprecated: bool = False
     model_visible: bool = True
+
+    @property
+    def recovery_idempotency(self) -> IdempotencyClass:
+        """A private read can start local work that needs a definitive acknowledgement."""
+        return (
+            IdempotencyClass.NON_IDEMPOTENT
+            if self.prevent_replay_after_dispatch
+            else self.idempotency
+        )
 
 
 def deferred_definition_text(spec: ToolSpec) -> str:

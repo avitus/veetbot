@@ -1,0 +1,1 @@
+{"inputs":"video.gray8.v1","outputs":"video.spans.v1","description":"Measure coherent camera motion. The Mac adapter also excludes Final Cut Excessive Shake ranges when available."}

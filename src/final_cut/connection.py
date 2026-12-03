@@ -8,7 +8,14 @@ import time
 from pathlib import Path
 from typing import Any
 
-from final_cut.protocol import EDITING_PROTOCOL, Capabilities, Inventory, JobStatus, Request
+from final_cut.protocol import (
+    EDITING_PROTOCOL,
+    Capabilities,
+    Inventory,
+    JobStatus,
+    ListAnalyzers,
+    Request,
+)
 
 LEGACY_REFUSAL = "The Mac declined or could not complete this operation."
 UPDATE_WORKER = (
@@ -33,10 +40,10 @@ def _set_remaining_timeout(sock: socket.socket, deadline: float) -> None:
 
 
 def exchange(endpoint: Path, request: Request, deadline: float) -> dict[str, Any]:
-    can_retry = isinstance(request, (Capabilities, Inventory, JobStatus))
+    can_retry = isinstance(request, (Capabilities, Inventory, JobStatus, ListAnalyzers))
     # Inventory can consume an already-authorized picker ticket. Repeating the read
     # is safe, but losing its first reply can leave the active grant unconfirmed.
-    uncertain_after_send = not isinstance(request, (Capabilities, JobStatus))
+    uncertain_after_send = not isinstance(request, (Capabilities, JobStatus, ListAnalyzers))
     limit = 1024 * 1024 if isinstance(request, Inventory) else 131072
     sent = False
     for attempt in range(2):
@@ -91,13 +98,20 @@ def exchange(endpoint: Path, request: Request, deadline: float) -> dict[str, Any
 
 
 def queue_problem(
-    endpoint: Path, grant: str | None, deadline: float, *, require_reel: bool = False
+    endpoint: Path,
+    grant: str | None,
+    deadline: float,
+    *,
+    require_reel: bool = False,
+    require_analyzers: bool = False,
 ) -> dict[str, str] | None:
     """Check support without opening a picker, enqueuing work or inspecting footage."""
     deadline = min(deadline, time.monotonic() + 5)
     response = exchange(endpoint, Capabilities(operation="capabilities"), deadline)
     version = response.get("editing_protocol")
     if type(version) is int and version == EDITING_PROTOCOL:
+        if (require_analyzers or require_reel) and response.get("subject_sharpness") is not True:
+            return {"status": "worker_update_required", "next_step": UPDATE_WORKER}
         if require_reel and (
             response.get("highlight_reel") is not True
             or response.get("stability_screening") is not True

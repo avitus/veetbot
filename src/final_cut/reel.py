@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import math
 import threading
 from collections.abc import Callable
+from fractions import Fraction
 from typing import Any, Protocol
 
-from final_cut import media, stability
+from final_cut import media, stability, video_tasks
 from final_cut.editor import (
     Editor,
     FolderTooLargeError,
@@ -67,13 +69,22 @@ def make_preview(
     eligible: list[Shot] = []
     native = stability.NativeSession()
     methods: dict[str, int] = {}
+    focus_methods: dict[str, int] = {}
     excluded = trimmed = 0
+    soft_frames = uncertain_frames = shake_frames = focus_gaps = short_frames = 0
+    uncertain: list[Shot] = []
     ranked: dict[str, Any] = {}
-    while candidates and len(evidence) < 64 and len(examined) < 128 and not stopping.is_set():
+    while (candidates or uncertain) and len(evidence) < 64 and not stopping.is_set():
+        ready: list[Shot] = []
+        if not candidates or len(examined) == 128:
+            ready, uncertain = uncertain, []
+            candidates = []
         for candidate in candidates:
             if stopping.is_set():
                 return None
-            if len(evidence) == 64 or len(examined) == 128:
+            # Ranking requires coverage of the initial nominations. On later
+            # batches, already queued sharp excerpts reserve the remaining slots.
+            if (ranked and len(evidence) + len(ready) >= 64) or len(examined) == 128:
                 break
             original = Shot(clip=candidate["clip"], first=candidate["first"], end=candidate["end"])
             if original in examined:
@@ -88,25 +99,60 @@ def make_preview(
                 editor.active(grant)
                 ranges, method = [], "analysis_unavailable"
             methods[method] = methods.get(method, 0) + 1
-            if not ranges:
+            if method != "analysis_unavailable":
+                shake_frames += original.end - original.first - sum(s.end - s.first for s in ranges)
+            usable_count = 0
+            if ranges:
+                stage("Checking subject sharpness")
+                try:
+                    focus, focus_method = video_tasks.focus_ranges(editor, grant, original)
+                    focus_methods[focus_method] = focus_methods.get(focus_method, 0) + 1
+                except ReelSelectionPendingError:
+                    raise
+                except (ValueError, OSError):
+                    editor.active(grant)
+                    focus = []
+                    focus_gaps += 1
+                # Both inventory formats describe one common editing frame rate.
+                fps = Fraction(inventory.get("fps") or inventory["clips"][0]["fps"])
+                for stable in ranges:
+                    minimum = min(stable.end - stable.first, math.ceil(fps))
+                    for span in focus:
+                        first, end = max(stable.first, span.first), min(stable.end, span.end)
+                        if end <= first:
+                            continue
+                        if span.state == "excluded":
+                            soft_frames += end - first
+                            continue
+                        if end - first < minimum:
+                            short_frames += end - first
+                            continue
+                        piece = Shot(clip=stable.clip, first=first, end=end)
+                        if span.state == "uncertain":
+                            uncertain.append(piece)
+                            uncertain_frames += end - first
+                        else:
+                            ready.append(piece)
+                        usable_count += end - first
+            if not usable_count:
                 excluded += 1
-            elif ranges != [original]:
+            elif usable_count < original.end - original.first:
                 trimmed += 1
-            for shot in ranges:
-                if stopping.is_set():
-                    return None
-                if len(evidence) == 64:
-                    break
-                stage("Reviewing excerpts", len(evidence), len(evidence) + 1)
-                item = execute(Excerpt(operation="excerpt", grant=grant, shot=shot), None)
-                if "evidence_id" not in item:
-                    return {
-                        "stage": "An excerpt could not be reviewed. Check the footage and model.",
-                        "gaps": [shot.model_dump()],
-                    }
-                evidence.append(item["evidence_id"])
-                eligible.append(shot)
-                stage("Reviewing excerpts", len(evidence), len(evidence))
+        for shot in ready:
+            if stopping.is_set():
+                return None
+            if len(evidence) == 64:
+                break
+            stage("Reviewing excerpts", len(evidence), len(evidence) + 1)
+            item = execute(Excerpt(operation="excerpt", grant=grant, shot=shot), None)
+            if "evidence_id" not in item:
+                return {
+                    "stage": "An excerpt could not be reviewed. Check the footage and model.",
+                    "gaps": [shot.model_dump()],
+                }
+            evidence.append(item["evidence_id"])
+            eligible.append(shot)
+            stage("Reviewing excerpts", len(evidence), len(evidence))
         if stopping.is_set():
             return None
         if evidence:
@@ -133,17 +179,28 @@ def make_preview(
             candidates = shortlist(pool, reviewed=tuple(examined))
         else:
             candidates = []
-        candidates = [
-            c
-            for c in candidates
-            if not any(
-                (c["clip"], c["first"], c["end"]) == (s.clip, s.first, s.end) for s in examined
-            )
-        ]
+        candidates = (
+            []
+            if len(examined) >= 128
+            else [
+                c
+                for c in candidates
+                if not any(
+                    (c["clip"], c["first"], c["end"]) == (s.clip, s.first, s.end) for s in examined
+                )
+            ]
+        )
     if stopping.is_set():
         return None
     report = {
         "stability_methods": methods,
+        "focus_methods": focus_methods,
+        "task_revisions": video_tasks.revisions(),
+        "shake_excluded_frames": shake_frames,
+        "soft_excluded_frames": soft_frames,
+        "short_focus_frames": short_frames,
+        "focus_uncertain_frames": uncertain_frames,
+        "focus_unmeasured_ranges": focus_gaps,
         "screened_ranges": len(examined),
         "excluded_ranges": excluded,
         "trimmed_ranges": trimmed,
@@ -153,8 +210,16 @@ def make_preview(
             "stage": "Camera stability could not be measured on the selected footage.",
             **report,
         }
+    if not eligible and focus_gaps and not focus_methods:
+        return {
+            "stage": "Subject sharpness could not be measured. Check the source files and retry.",
+            **report,
+        }
     if not eligible:
-        return {"stage": "The screened footage contains no usable stable range.", **report}
+        return {
+            "stage": "The screened footage contains no usable stable range after focus screening.",
+            **report,
+        }
     if not ranked.get("shots") or (
         ranked["additional_frames_needed"] and not (excluded or trimmed)
     ):

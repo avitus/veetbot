@@ -17,16 +17,16 @@ func label(_ item: AXUIElement) -> String {
   }.joined(separator: " ")
 }
 
-func controls(_ root: AXUIElement, until deadline: Date) -> [AXUIElement] {
-  var pending = attribute(root, "AXWindows") as? [AXUIElement] ?? []
-  var visited = Set<CFHashCode>()
+func controls(_ roots: [AXUIElement], until deadline: Date) -> [AXUIElement] {
+  var pending = roots
+  var visited = Set<AXUIElement>()
   var result = [AXUIElement]()
   var next = 0
   // Menus can expose thousands of commands. The timeline and browser are in the window content.
   while Date() < deadline && next < pending.count && result.count < 3000 {
     let item = pending[next]
     next += 1
-    guard visited.insert(CFHash(item)).inserted else { continue }
+    guard visited.insert(item).inserted else { continue }
     if ["AXMenu", "AXMenuItem", "AXMenuBar"].contains(attribute(item, "AXRole") as? String ?? "") {
       continue
     }
@@ -48,16 +48,45 @@ func pause(_ seconds: TimeInterval) {
   RunLoop.current.run(until: Date().addingTimeInterval(seconds))
 }
 
+func ancestor(_ element: AXUIElement, role: String) -> AXUIElement? {
+  var item = element
+  for _ in 0..<32 {
+    if attribute(item, "AXRole") as? String == role { return item }
+    guard let parent = attribute(item, "AXParent"),
+      CFGetTypeID(parent) == AXUIElementGetTypeID() else { return nil }
+    item = unsafeDowncast(parent, to: AXUIElement.self)
+  }
+  return nil
+}
+
+func revealEvent(_ items: [AXUIElement], library: String, event: String) {
+  // A newly opened library can start collapsed with no event selected.
+  // Its name, event, project and sample all include this job's random ID.
+  if let text = items.first(where: { label($0).contains(event) }),
+    let row = ancestor(text, role: "AXRow"),
+    let outline = ancestor(row, role: "AXOutline") {
+    if attribute(row, "AXSelected") as? Bool != true {
+      _ = AXUIElementSetAttributeValue(outline, "AXSelectedRows" as CFString, [row] as CFArray)
+    }
+  } else if let text = items.first(where: { label($0).contains(library) }),
+    let row = ancestor(text, role: "AXRow"),
+    attribute(row, "AXDisclosing") as? Bool != true {
+    _ = AXUIElementSetAttributeValue(row, "AXDisclosing" as CFString, kCFBooleanTrue)
+  }
+}
+
 func openProject(_ items: [AXUIElement], named project: String, pid: pid_t) -> Bool {
   // Final Cut can import into the browser without opening the project in the timeline.
   guard
     let item = items.first(where: {
       ["AXGroup", "AXRow", "AXCell", "AXImage"].contains(
         attribute($0, "AXRole") as? String ?? "")
-        && label($0).contains(project)
+        && label($0).contains(project) && ancestor($0, role: "AXScrollArea") != nil
     })
   else { return false }
   if AXUIElementPerformAction(item, "AXOpen" as CFString) == .success { return true }
+  // Final Cut 13 exposes the browser project as a pressable filmstrip group.
+  _ = AXUIElementPerformAction(item, kAXPressAction as CFString)
   guard let position = attribute(item, "AXPosition"), let size = attribute(item, "AXSize"),
     CFGetTypeID(position) == AXValueGetTypeID(), CFGetTypeID(size) == AXValueGetTypeID()
   else { return false }
@@ -69,28 +98,40 @@ func openProject(_ items: [AXUIElement], named project: String, pid: pid_t) -> B
   else { return false }
   point.x += bounds.width / 2
   point.y += bounds.height / 2
-  for click in 1...2 {
-    for type: CGEventType in [.leftMouseDown, .leftMouseUp] {
-      let event = CGEvent(
-        mouseEventSource: nil, mouseType: type, mouseCursorPosition: point,
-        mouseButton: .left)
-      event?.setIntegerValueField(.mouseEventClickState, value: Int64(click))
-      event?.postToPid(pid)
+  // A PID-directed mouse event must also identify the receiving window.
+  guard let windows = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements],
+      kCGNullWindowID) as? [[String: Any]] else { return false }
+  for window in windows where window[kCGWindowOwnerPID as String] as? Int32 == pid {
+    guard let number = window[kCGWindowNumber as String] as? Int,
+      let dict = window[kCGWindowBounds as String] as? NSDictionary,
+      let rect = CGRect(dictionaryRepresentation: dict), rect.contains(point),
+      window[kCGWindowLayer as String] as? Int == 0 else { continue }
+    let local = CGPoint(x: point.x - rect.minX, y: rect.maxY - point.y)
+    for click in 1...2 {
+      for type: NSEvent.EventType in [.leftMouseDown, .leftMouseUp] {
+        let event = NSEvent.mouseEvent(with: type, location: local, modifierFlags: [],
+          timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: number,
+          context: nil, eventNumber: click, clickCount: click, pressure: 1)?.cgEvent
+        event?.location = point
+        event?.postToPid(pid)
+      }
+      pause(0.05)
     }
+    return true
   }
-  return true
+  return false
 }
 
 func analyze(_ app: NSRunningApplication, _ project: String, _ library: URL) -> String {
   let root = AXUIElementCreateApplication(app.processIdentifier)
   AXUIElementSetMessagingTimeout(root, 0.5)
   let deadline = Date().addingTimeInterval(35)
-  var openedProject = false
+  var nextProjectAttempt = Date.distantPast
   var openedInspector = false
   var enabled = false
   var reachedShot = false
   while !app.isTerminated && Date() < deadline {
-    let items = controls(root, until: deadline)
+    let items = controls(attribute(root, "AXWindows") as? [AXUIElement] ?? [], until: deadline)
     // Select the uniquely named timeline item by its accessibility identity.
     // A browser row or a same-named project in another window cannot select a shot.
     if items.contains(where: { attribute($0, "AXSubrole") as? String == "AXSystemDialog" }) {
@@ -102,26 +143,18 @@ func analyze(_ app: NSRunningApplication, _ project: String, _ library: URL) -> 
         (attribute($0, "AXRole") as? String) == "AXLayoutItem" && label($0).contains(sample)
       })
     else {
-      if !openedProject {
-        openedProject = openProject(items, named: project, pid: app.processIdentifier)
+      if Date() >= nextProjectAttempt {
+        revealEvent(items, library: library.deletingPathExtension().lastPathComponent,
+          event: project.replacingOccurrences(of: "Veetbot cut ", with: "Veetbot event "))
+        if openProject(items, named: project, pid: app.processIdentifier) {
+          nextProjectAttempt = Date().addingTimeInterval(3)
+        }
       }
       pause(0.5)
       continue
     }
     reachedShot = true
-    var ancestor = target
-    var area: AXUIElement?
-    for _ in 0..<8 {
-      guard let parent = attribute(ancestor, "AXParent"),
-        CFGetTypeID(parent) == AXUIElementGetTypeID()
-      else { break }
-      ancestor = unsafeDowncast(parent, to: AXUIElement.self)
-      if attribute(ancestor, "AXRole") as? String == "AXLayoutArea" {
-        area = ancestor
-        break
-      }
-    }
-    guard let area else { return "timeline" }
+    guard let area = ancestor(target, role: "AXLayoutArea") else { return "timeline" }
     let selected = attribute(area, "AXSelectedChildren") as? [AXUIElement] ?? []
     if selected.count != 1 || !CFEqual(selected[0], target) {
       guard
@@ -132,9 +165,16 @@ func analyze(_ app: NSRunningApplication, _ project: String, _ library: URL) -> 
       pause(0.3)
       continue
     }
-    if let checkbox = items.first(where: {
+    guard let window = ancestor(target, role: "AXWindow") else { return "inspector" }
+    let inspectorItems = controls([window], until: deadline)
+    if let checkbox = inspectorItems.first(where: {
       guard attribute($0, "AXRole") as? String == "AXCheckBox" else { return false }
-      if label($0).localizedCaseInsensitiveContains("Stabilization") { return true }
+      // The adjacent Show/Hide disclosure also mentions Stabilization in AXHelp.
+      let titleText = attribute($0, "AXTitle") as? String ?? ""
+      if ["Show", "Hide"].contains(titleText) { return false }
+      if [titleText, attribute($0, "AXDescription") as? String ?? ""].contains(where: {
+        $0.localizedCaseInsensitiveContains("Stabilization")
+      }) { return true }
       guard let title = attribute($0, "AXTitleUIElement"),
         CFGetTypeID(title) == AXUIElementGetTypeID()
       else { return false }
@@ -148,14 +188,25 @@ func analyze(_ app: NSRunningApplication, _ project: String, _ library: URL) -> 
       if AXUIElementPerformAction(checkbox, kAXPressAction as CFString) != .success {
         return "inspector"
       }
-    } else if !openedInspector {
-      shortcut(app.processIdentifier, 21)  // Command-4 opens the inspector.
+    } else if let toggle = inspectorItems.first(where: {
+      attribute($0, "AXRole") as? String == "AXCheckBox" &&
+        label($0).localizedCaseInsensitiveContains("Inspector") &&
+        ancestor($0, role: "AXToolbar") != nil
+    }), (attribute(toggle, "AXValue") as? NSNumber)?.boolValue == false {
+      _ = AXUIElementPerformAction(toggle, kAXPressAction as CFString)
       openedInspector = true
-    } else if let video = items.first(where: {
-      ["AXRadioButton", "AXButton"].contains(attribute($0, "AXRole") as? String ?? "")
+    } else if let video = inspectorItems.first(where: {
+      ["AXRadioButton", "AXButton", "AXCheckBox"].contains(attribute($0, "AXRole") as? String ?? "")
         && label($0).localizedCaseInsensitiveContains("Video Inspector")
     }) {
-      _ = AXUIElementPerformAction(video, kAXPressAction as CFString)
+      if (attribute(video, "AXValue") as? NSNumber)?.boolValue != true {
+        _ = AXUIElementPerformAction(video, kAXPressAction as CFString)
+      }
+    } else if !openedInspector && !inspectorItems.contains(where: {
+      label($0).localizedCaseInsensitiveContains("Inspector") && ancestor($0, role: "AXToolbar") != nil
+    }) {
+      shortcut(app.processIdentifier, 21)
+      openedInspector = true
     }
     pause(0.5)
   }
@@ -226,7 +277,7 @@ func recover(_ record: URL) -> Bool {
   do { try FileManager.default.removeItem(at: record); return true } catch { return false }
 }
 
-func runPrivate(_ python: String, _ url: URL, _ project: String, _ library: URL) -> String {
+func runPrivate(_ python: String, _ project: String, _ library: URL) -> String {
   let record = library.deletingLastPathComponent().appendingPathComponent("owner.json")
   let appURL = URL(fileURLWithPath: "/Applications/Final Cut Pro.app")
   guard let executable = Bundle(url: appURL)?.executableURL else { return "launch" }
@@ -269,29 +320,41 @@ func runPrivate(_ python: String, _ url: URL, _ project: String, _ library: URL)
     eventID: AEEventID(kAEOpenDocuments), targetDescriptor: target,
     returnID: AEReturnID(kAutoGenerateReturnID), transactionID: AETransactionID(kAnyTransactionID))
   let files = NSAppleEventDescriptor.list()
-  files.insert(NSAppleEventDescriptor(fileURL: url), at: 1)
+  files.insert(NSAppleEventDescriptor(fileURL: library), at: 1)
   event.setParam(files, forKeyword: AEKeyword(keyDirectObject))
   var outcome = "document"
-  // Check consent without displaying a system permission prompt.
-  if AEDeterminePermissionToAutomateTarget(target.aeDesc, AEEventClass(kCoreEventClass),
-    AEEventID(kAEOpenDocuments), false) == noErr {
+  // Send Open Documents to the recorded PID. Ask the OS to refuse the send if
+  // consent is missing. A separate permission probe can race app registration.
+  let noPrompt = NSAppleEventDescriptor.SendOptions(rawValue: UInt(kAEDoNotPromptForUserConsent))
+  let openDeadline = Date().addingTimeInterval(12)
+  while child.isRunning && Date() < openDeadline {
     do {
-      _ = try event.sendEvent(options: [.noReply, .neverInteract], timeout: 2)
+      _ = try event.sendEvent(options: [.noReply, .neverInteract, noPrompt], timeout: 2)
       outcome = analyze(app, project, library)
-    } catch { outcome = "document" }
+      break
+    } catch let error as NSError {
+      if [Int(errAEEventWouldRequireUserConsent), Int(errAEEventNotPermitted)].contains(error.code) {
+        outcome = "automation"
+        break
+      }
+      if error.code != Int(procNotFound) { break }
+      pause(0.3)
+    }
   }
   _ = app.terminate()
   if waitForExit(app, seconds: 8) {
     try? FileManager.default.removeItem(at: record)
     return outcome
   }
-  return recover(record) ? "close" : "cleanup"
+  // Recovery verifies that the recorded instance exited. Preserve the analysis
+  // result so the worker can read the committed library or report the actual blocker.
+  return recover(record) ? "recovered:" + outcome : "cleanup"
 }
 
 let args = CommandLine.arguments
 if args.count == 3 && args[1] == "--recover" {
   print(recover(URL(fileURLWithPath: args[2])) ? "closed" : "cleanup")
-} else if args.count == 5 {
+} else if args.count == 4 {
   guard AXIsProcessTrusted() else { print("accessibility"); exit(0) }
-  print(runPrivate(args[1], URL(fileURLWithPath: args[2]), args[3], URL(fileURLWithPath: args[4])))
+  print(runPrivate(args[1], args[2], URL(fileURLWithPath: args[3])))
 } else { exit(2) }
