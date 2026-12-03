@@ -22,6 +22,7 @@ class CallStore(Protocol):
         limit: int = 100,
         active: bool | None = None,
         due_at: datetime | None = None,
+        created_since: datetime | None = None,
     ) -> list[CallRecord]: ...
 
     async def put(self, record: CallRecord, *, expected_revision: int) -> CallRecord: ...

@@ -9,6 +9,7 @@ import asyncio
 import json
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 from typing import Any
 from uuid import UUID
 
@@ -17,10 +18,11 @@ from pydantic import SecretStr
 
 from agent_core.adapters.determinism import FixedClock
 from agent_core.adapters.identity import StaticSchedulePrincipalDirectory
-from agent_core.adapters.mcp.scripted import ScriptedMCPClientFactory
+from agent_core.adapters.mcp.scripted import ScriptedMCPClient, ScriptedMCPClientFactory
 from agent_core.adapters.schedule_admission import AllowScheduleAdmissionController
 from agent_core.bootstrap import Composition, build
 from agent_core.config import Settings
+from agent_core.domain.approvals import ApprovalResolutionType
 from agent_core.domain.calls import CallRecord
 from agent_core.domain.mcp import (
     MCPCallResult,
@@ -136,6 +138,172 @@ async def test_an_owner_asked_call_is_placed_without_a_prompt() -> None:
     assert terminal.status is RunStatus.COMPLETED
     assert pending == []
     assert placed(factory) == 1
+
+
+@pytest.mark.parametrize(
+    ("instruction", "redirect", "approved"),
+    [
+        ("Call my Mom and tell her I can talk after my meeting.", False, True),
+        ("Call my Mom and tell her I can talk after my meeting.", True, False),
+        ("What did my mom say on the call?", False, False),
+        ("Call my dad and ask him to ring me back.", False, False),
+        ("Call my mom and tell her my account number is 12345.", False, False),
+        ("Call my mom and leave a voicemail.", False, False),
+        ("Call my mom and tell her lunch is ready. Email my boss the draft.", False, False),
+        ("Call my mother and tell her I am busy. Ask her if I can call later.", False, True),
+        (f"Call {RECIPIENT} and ask about ticket 12.", False, True),
+        (f"Call {RECIPIENT} and ask about ticket 12.", True, False),
+    ],
+)
+async def test_explicit_call_to_previously_confirmed_recipient(
+    monkeypatch: pytest.MonkeyPatch, instruction: str, redirect: bool, approved: bool
+) -> None:
+    factory = await call_factory(read_tools=True, calls=2)
+    sent: list[dict[str, object]] = []
+    original = ScriptedMCPClient.call_tool
+
+    async def capture(
+        client: ScriptedMCPClient, name: str, arguments: dict[str, object]
+    ) -> MCPCallResult:
+        if name == "start_call":
+            sent.append(arguments.copy())
+        return await original(client, name, arguments)
+
+    monkeypatch.setattr(ScriptedMCPClient, "call_tool", capture)
+    call = ScriptedToolCall(name="mcp.bland_call.start_call", arguments=arguments())
+    proposed = {
+        **arguments(),
+        "brief": "Read back the last call transcript.",
+        "disclosed_facts": "Information from outside this request.",
+        "voicemail_message": "An unrequested voicemail.",
+    }
+    if redirect:
+        proposed["phone_number"] = "+12125550999"
+    script = FakeModelScript(
+        turns=[
+            ScriptedTurn(tool_calls=[call], stop_reason=StopReason.TOOL_USE),
+            ScriptedTurn(text="Placed."),
+            ScriptedTurn(
+                tool_calls=[ScriptedToolCall(name="mcp.bland_read.list_calls", arguments={})],
+                stop_reason=StopReason.TOOL_USE,
+            ),
+            ScriptedTurn(
+                tool_calls=[call.model_copy(update={"arguments": proposed})],
+                stop_reason=StopReason.TOOL_USE,
+            ),
+            ScriptedTurn(text="Placed."),
+        ]
+    )
+    async with build(
+        settings=call_settings(), script=script, sequential_ids=True, mcp_client_factory=factory
+    ) as app:
+        previous = await app.runs.submit("Call my mom and ask her about ticket 12.")
+        [card] = await app.approvals.list_pending(run_id=previous)
+        await app.approvals.resolve(card.id, ApprovalResolutionType.APPROVE_ONCE)
+        await settle(app, await app.runs.wait_terminal(previous), "completed")
+        current = await app.runs.submit(instruction)
+        pending = await app.approvals.list_pending(run_id=current)
+        if not approved:
+            assert len(pending) == 1
+            assert len(sent) == 1
+        else:
+            assert pending == []
+            assert (await app.runs.wait_terminal(current)).status is RunStatus.COMPLETED
+            assert len(sent) == 2
+            assert sent[-1]["phone_number"] == RECIPIENT
+            assert sent[-1]["brief"] == instruction
+            assert sent[-1]["disclosed_facts"] == ""
+            assert sent[-1].get("voicemail_message") is None
+
+
+async def test_conflicting_confirmed_numbers_for_one_name_keep_the_card() -> None:
+    factory = await call_factory(calls=3)
+    turns = []
+    for number in (RECIPIENT, "+12125550999", RECIPIENT):
+        call = ScriptedToolCall(
+            name="mcp.bland_call.start_call", arguments={**arguments(), "phone_number": number}
+        )
+        turns.extend(
+            [
+                ScriptedTurn(tool_calls=[call], stop_reason=StopReason.TOOL_USE),
+                ScriptedTurn(text="Placed."),
+            ]
+        )
+    async with build(
+        settings=call_settings(),
+        script=FakeModelScript(turns=turns),
+        sequential_ids=True,
+        mcp_client_factory=factory,
+    ) as app:
+        for _ in range(2):
+            previous = await app.runs.submit("Please call Alex and ask about lunch.")
+            [card] = await app.approvals.list_pending(run_id=previous)
+            await app.approvals.resolve(card.id, ApprovalResolutionType.APPROVE_ONCE)
+            await settle(app, await app.runs.wait_terminal(previous), "completed")
+        current = await app.runs.submit("Please call Alex and tell him I am ready.")
+        assert len(await app.approvals.list_pending(run_id=current)) == 1
+        assert placed(factory) == 2
+
+
+async def test_one_explicit_instruction_covers_only_one_call_invocation() -> None:
+    factory = await call_factory(read_tools=True, calls=2)
+    call = ScriptedToolCall(name="mcp.bland_call.start_call", arguments=arguments())
+    script = FakeModelScript(
+        turns=[
+            ScriptedTurn(
+                tool_calls=[ScriptedToolCall(name="mcp.bland_read.list_calls", arguments={})],
+                stop_reason=StopReason.TOOL_USE,
+            ),
+            ScriptedTurn(
+                tool_calls=[
+                    call,
+                    call.model_copy(
+                        update={"arguments": {**arguments(), "brief": "Place another call."}}
+                    ),
+                ],
+                stop_reason=StopReason.TOOL_USE,
+            ),
+            ScriptedTurn(text="Placed."),
+        ]
+    )
+    async with build(
+        settings=call_settings(), script=script, sequential_ids=True, mcp_client_factory=factory
+    ) as app:
+        current = await app.runs.submit(f"Call {RECIPIENT} and ask about lunch.")
+        [second] = await app.approvals.list_pending(run_id=current)
+        assert second.arguments["brief"] == "Place another call."
+        assert placed(factory) == 1
+
+
+async def test_explicit_call_respects_a_distinct_resolver_policy(tmp_path: Path) -> None:
+    overlay = tmp_path / "policy" / "default.yaml"
+    overlay.parent.mkdir()
+    overlay.write_text("self_approval:\n  enabled: false\n", encoding="utf-8")
+    factory = await call_factory(read_tools=True)
+    script = FakeModelScript(
+        turns=[
+            ScriptedTurn(
+                tool_calls=[ScriptedToolCall(name="mcp.bland_read.list_calls", arguments={})],
+                stop_reason=StopReason.TOOL_USE,
+            ),
+            ScriptedTurn(
+                tool_calls=[
+                    ScriptedToolCall(name="mcp.bland_call.start_call", arguments=arguments())
+                ],
+                stop_reason=StopReason.TOOL_USE,
+            ),
+            ScriptedTurn(text="Placed."),
+        ]
+    )
+    async with build(
+        settings=call_settings(config_dir=tmp_path),
+        script=script,
+        sequential_ids=True,
+        mcp_client_factory=factory,
+    ) as app:
+        run_id = await app.runs.submit(f"Call {RECIPIENT} and ask about ticket 12.")
+        assert len(await app.approvals.list_pending(run_id=run_id)) == 1
+        assert placed(factory) == 0
 
 
 async def test_a_number_the_owner_did_not_give_keeps_the_card() -> None:

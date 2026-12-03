@@ -32,6 +32,8 @@ async def call_store_contract(store: CallStore) -> None:
     assert await store.get(foreign, "call", "call-1") is None
     assert await store.get(other, "call", "call-1") is None
     assert await store.list(foreign, "call") == []
+    assert await store.list(owner, "call", created_since=now) == [record]
+    assert await store.list(owner, "call", created_since=now + timedelta(seconds=1)) == []
     with pytest.raises(ConflictError):
         await store.put(record, expected_revision=0)
     erased = record.model_copy(update={"revision": 2, "payload": {"erased": True}})

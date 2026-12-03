@@ -1,0 +1,31 @@
+# ADR-0368. An explicit call request can name a previously confirmed recipient
+
+- Status: Proposed. The owner authorized implementation on 2026-12-03.
+- Amends [ADR-0213](0213-owner-requested-calls-without-confirmation.md) for immediate outbound calls in owner Chat.
+
+The owner asked for a call to a family member. A call to that same person and
+number already had a human-approved card. Chat asked for another approval
+32 seconds after the new instruction because the message named the recipient
+and its context included external material.
+
+In an authenticated top-level Chat, an explicit instruction such as “Call my
+mom and tell her I can talk after lunch” approves one immediate call. The
+application checks the current message, call and approval-resolution scopes,
+the deployed self-approval policy, ordinary message sensitivity checks and a
+30-minute consent window. It
+accepts a complete dial number addressed in the instruction or a name matched
+to an owner-approved call within the 30-day retention period. For a name, use
+the original owner message, its single call invocation, the number on the
+resolved card and the retained dispatch and call records. Conflicting numbers
+or insufficient evidence require an approval card. This creates no contact
+directory or permanent grant.
+
+For this authorization the calling service supplies the current owner message
+as the complete brief, with empty disclosed facts, a maximum of five minutes,
+recording disabled and hangup on voicemail. External context can help locate
+the proposed number. The application derives both authority and the outbound
+content from owner evidence. An explicit voicemail request follows the ordinary
+approval path. Reserve a single invocation under session admission, record its
+arguments hash and audit the effective brief. Existing policy denials, the
+operator switch and the dispatch reservation still apply. Scheduled calls
+retain the ADR-0213 rules.

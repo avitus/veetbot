@@ -51,7 +51,7 @@ def _organizing(arguments: dict[str, Any]) -> bool:
     )
 
 
-def _instruction(content: object) -> str:
+def owner_message_instruction(content: object) -> str:
     if isinstance(content, str):
         return content
     if isinstance(content, list) and len(content) == 1:
@@ -65,7 +65,7 @@ def _instruction(content: object) -> str:
     return ""
 
 
-async def _reserve_receipt(
+async def reserve_owner_request_receipt(
     uow: RepositoryUnitOfWork,
     principal: Principal,
     action: ProposedAction,
@@ -74,7 +74,7 @@ async def _reserve_receipt(
 ) -> EventEnvelope | None:
     """Charge once under session admission, or recover the same undispatched invocation."""
     key = f"owner.request:{action.run_id}:{source_sequence}:{operation}"
-    if operation != "send":
+    if operation not in {"send", "call"}:
         key += f":{action.target.server_id}:{action.normalized_arguments_hash}"
     existing = await uow.events.get_by_derivation(key, principal)
     if existing is not None:
@@ -104,7 +104,7 @@ async def _reserve_receipt(
 
     event_type = f"owner.request.{operation}.consumed"
     total = len(action.arguments["thread_ids"]) if operation == "organize" else 1
-    if operation != "send":
+    if operation not in {"send", "call"}:
         previous = await uow.events.latest_before(
             action.session_id, (1 << 63) - 1, event_type, principal, run_id=action.run_id
         )
@@ -305,7 +305,7 @@ class OwnerRequestAuthorizer:
                 return refused
             if operation == "private_series":
                 name = action.arguments.get("series")
-                instruction = _instruction(newest.payload.get("content"))
+                instruction = owner_message_instruction(newest.payload.get("content"))
                 if (
                     not isinstance(name, str)
                     or not name.strip()
@@ -315,7 +315,7 @@ class OwnerRequestAuthorizer:
             if operation == "send":
                 if self._now() >= newest.created_at + timedelta(minutes=30):
                     return refused
-                instruction = _instruction(newest.payload.get("content"))
+                instruction = owner_message_instruction(newest.payload.get("content"))
                 assert message is not None
                 source = message.requested_source(instruction)
                 if source is None:
@@ -348,12 +348,14 @@ class OwnerRequestAuthorizer:
                     displayed = reply.payload.get("message")
                     if (
                         not isinstance(displayed, dict)
-                        or _instruction(displayed.get("content")) != message.body
+                        or owner_message_instruction(displayed.get("content")) != message.body
                     ):
                         return refused
             reference = str(newest.id)
             if operation in {"organize", "draft", "send"}:
-                receipt = await _reserve_receipt(uow, principal, action, operation, newest.sequence)
+                receipt = await reserve_owner_request_receipt(
+                    uow, principal, action, operation, newest.sequence
+                )
                 if receipt is None:
                     return refused
                 reference = str(receipt.id)

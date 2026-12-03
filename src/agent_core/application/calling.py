@@ -20,6 +20,7 @@ from agent_core.domain.calls import (
     ProviderCall,
     call_identifier,
     call_identifier_from,
+    owner_call_arguments,
 )
 from agent_core.domain.errors import ConflictError, NotFoundError
 from agent_core.domain.mcp import MCPCallResult
@@ -121,6 +122,8 @@ class CallService:
             <= self.configuration.max_duration_minutes
         ):
             return failure("bland.configuration_changed")
+        if context.owner_call_brief is not None:
+            arguments = owner_call_arguments(arguments, context.owner_call_brief)
         key = str(context.invocation_id)
         fingerprint = hashlib.sha256(json.dumps(arguments, sort_keys=True).encode()).hexdigest()
         async with self.uow_factory() as uow, uow.calls.lock(self.owner):

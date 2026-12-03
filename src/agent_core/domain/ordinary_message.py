@@ -67,7 +67,7 @@ _PREVIOUS = re.compile(
 _GENERIC_VERB = r"(?:send|share|forward|pass|message|tell|deliver|relay)"
 
 
-def _needs_review(value: str) -> bool:
+def message_needs_review(value: str) -> bool:
     content = unicodedata.normalize("NFKC", value)
     if (
         any(len(word) > 512 for word in content.split())
@@ -127,8 +127,8 @@ class DirectMessage:
         if (
             not re.fullmatch(recipient_type, self.recipient, re.ASCII)
             or self.recipient.casefold() in _BROADCAST
-            or _needs_review(self.body)
-            or _needs_review(self.subject)
+            or message_needs_review(self.body)
+            or message_needs_review(self.subject)
         ):
             return None
         # Bind the route as well as the addressee. A connector cannot spend an

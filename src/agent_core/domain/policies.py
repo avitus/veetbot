@@ -172,6 +172,7 @@ class StandingAuthorization(BaseModel):
     # ADR-0129: what the runtime rechecks before a grant-authorized dispatch,
     # which use of the grant this was, and the approval view of the action.
     dispatch_constraint: BrowserDispatchConstraint | None = None
+    owner_call_brief: str | None = Field(default=None, max_length=4000, repr=False)
     use_ordinal: int | None = Field(default=None, ge=1)
     authorization_view: dict[str, Any] | None = None
 
@@ -181,6 +182,7 @@ class StandingAuthorization(BaseModel):
             raise ValueError("allowed standing authority requires audit evidence")
         if not self.allowed and (
             self.dispatch_constraint is not None
+            or self.owner_call_brief is not None
             or self.use_ordinal is not None
             or self.authorization_view is not None
         ):

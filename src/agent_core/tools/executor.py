@@ -1807,6 +1807,9 @@ class ToolPipeline:
                 else None
             ),
             request_approval_id=_job_request_approval_id(standing_authorization),
+            owner_call_brief=(
+                standing_authorization.owner_call_brief if standing_authorization else None
+            ),
             timeout_seconds=effective_timeout,
             monotonic_deadline=monotonic_deadline,
             maximum_output_bytes=tool.spec.maximum_output_bytes,

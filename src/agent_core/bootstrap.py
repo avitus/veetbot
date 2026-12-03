@@ -5402,7 +5402,13 @@ async def _compose(
                 )
             )
         if settings.call_enabled and settings.call_owner_requests_enabled:
-            standing_authorizers.append(OwnerCallAuthorizer(uow_factory=uow_factory, now=clock.now))
+            standing_authorizers.append(
+                OwnerCallAuthorizer(
+                    uow_factory=uow_factory,
+                    now=clock.now,
+                    explicit_call_owner=principal if ruleset.self_approval_enabled else None,
+                )
+            )
         if settings.code_mode_enabled:
             # ADR-0342 decision 11: one approval for the scripts of a request.
             standing_authorizers.append(

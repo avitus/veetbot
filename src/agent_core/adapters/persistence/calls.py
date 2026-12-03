@@ -73,6 +73,7 @@ class InMemoryCallStore:
         limit: int = 100,
         active: bool | None = None,
         due_at: datetime | None = None,
+        created_since: datetime | None = None,
     ) -> list[CallRecord]:
         _validate_limit(limit)
         selected = sorted(
@@ -82,6 +83,7 @@ class InMemoryCallStore:
                 if record.tenant_id == principal.tenant_id
                 and record.principal_id == principal.principal_id
                 and record.kind == kind
+                and (created_since is None or record.created_at >= created_since)
                 and (after is None or record.key > after)
                 and (active is None or record.payload.get("active") is active)
                 and (
@@ -142,6 +144,7 @@ class PostgresCallStore:
         limit: int = 100,
         active: bool | None = None,
         due_at: datetime | None = None,
+        created_since: datetime | None = None,
     ) -> list[CallRecord]:
         _validate_limit(limit)
         query = select(CallRecordRow).where(
@@ -149,6 +152,8 @@ class PostgresCallStore:
             CallRecordRow.principal_id == principal.principal_id,
             CallRecordRow.kind == kind,
         )
+        if created_since is not None:
+            query = query.where(CallRecordRow.created_at >= created_since)
         if active is not None:
             query = query.where(CallRecordRow.payload["active"].as_boolean() == active)
         if due_at is not None:

@@ -170,10 +170,18 @@ the owner's top-level chat or a scheduler occurrence, the newest user message
 is `USER`, nothing anywhere in the conversation came from email, the web, a
 document or a call record, and the dialed number appears in the owner's own
 messages. A scheduled occurrence's owner-approved instruction counts as the
-owner's message. Any other call keeps the card, including one whose number came
-only from memory or People. `AGENT_CALL_OWNER_REQUESTS_ENABLED=0` restores the
+owner's message. Outside the immediate Chat rule below, a number found only
+in memory or People still needs the card. `AGENT_CALL_OWNER_REQUESTS_ENABLED=0` restores the
 card for every call. Dispatch still enforces the pinned configuration, caller
 ID, recording and duration checks above.
+
+Under [ADR-0368](../adr/0368-explicit-call-to-confirmed-recipient.md), a fresh,
+explicit Chat instruction can supply the entire brief even after a call report or
+other external read. The recipient must be a number addressed in that instruction
+or a named recipient whose number the owner previously confirmed on a retained
+call. One instruction covers one invocation. The provider receives the owner’s
+current words, empty disclosed facts and hangup on voicemail. An ambiguous
+destination, sensitive instruction or requested voicemail keeps the card.
 
 "Call Riv at +1 (650) 555-0123 at 6:15" is one `schedule.create` with
 `place_call=true`, which the same authorizer allows when every number in its
@@ -434,7 +442,7 @@ performed as part of local implementation.
 
 2. **Tool separation.** Scoped read and call rosters are fixed and honestly classified with no provider administration or arbitrary API passthrough. **M27.**
 
-3. **Approval binding.** Every outbound call is approved on its card — exact recipient, brief, facts, limits, voicemail message and pinned configuration — or authorized by the owner's own request (ADR-0213); a call derived from email, web or call content always needs the card, and changes, denial, expiry and revocation prevent dispatch. **M27.**
+3. **Approval binding.** Every outbound call is approved on its card — exact recipient, brief, facts, limits, voicemail message and pinned configuration — or authorized by the owner's own request (ADRs 0213 and 0368); a call derived from email, web or call content always needs the card, and changes, denial, expiry and revocation prevent dispatch. **M27.**
 
 4. **Dispatch recovery.** Crashes or lost responses after possible dispatch never redial and preserve uncertain outcomes. **M27.**
 

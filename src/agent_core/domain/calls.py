@@ -3,7 +3,7 @@
 import hashlib
 import json
 from datetime import UTC, datetime
-from typing import Literal
+from typing import Any, Literal
 from urllib.parse import urlsplit
 from uuid import UUID
 
@@ -12,6 +12,30 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator, model_valida
 from agent_core.domain.security import contains_credential
 
 MAX_CALLBACK_BYTES = 262_144
+
+
+def same_phone_number(dialed: str, given: str) -> bool:
+    """Compare complete numbers, accepting the deployment's North American national form."""
+
+    def international(text: str) -> str:
+        digits = "".join(character for character in text if character.isdigit())
+        return f"1{digits}" if len(digits) == 10 else digits
+
+    number = international(dialed)
+    return len(number) >= 7 and number == international(given)
+
+
+def owner_call_arguments(arguments: dict[str, Any], instruction: str) -> dict[str, Any]:
+    """Only the owner's current words may reach the recipient on this authorization."""
+    return {
+        "phone_number": arguments["phone_number"],
+        "from_number": arguments["from_number"],
+        "config_revision": arguments["config_revision"],
+        "record": False,
+        "max_duration_minutes": min(arguments.get("max_duration_minutes", 5), 5),
+        "brief": instruction,
+        "disclosed_facts": "",
+    }
 
 
 class CallConfiguration(BaseModel):
