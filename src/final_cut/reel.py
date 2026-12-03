@@ -7,7 +7,12 @@ from collections.abc import Callable
 from typing import Any, Protocol
 
 from final_cut import media, stability
-from final_cut.editor import Editor, FolderTooLargeError, InventoryTimeoutError
+from final_cut.editor import (
+    Editor,
+    FolderTooLargeError,
+    InventoryTimeoutError,
+    ReelSelectionPendingError,
+)
 from final_cut.plan import Shot
 from final_cut.protocol import Cut, Excerpt, HighlightReel, Recommend
 
@@ -77,6 +82,8 @@ def make_preview(
             stage("Checking camera stability")
             try:
                 ranges, method = stability.screen(editor, grant, original, native)
+            except ReelSelectionPendingError:
+                raise
             except (ValueError, OSError):
                 editor.active(grant)
                 ranges, method = [], "analysis_unavailable"

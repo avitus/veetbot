@@ -127,7 +127,8 @@ the evidence IDs and exact failed intervals. The queue keeps the most recent
 A standalone excerpt batch resumes at its last saved range. An automatic reel
 restarts inventory and stability screening, and can reuse cached excerpts.
 Existing jobs pause while a reel awaits a new folder. Canceling the selection
-resumes those jobs under the previous grant. The Mac monitors the picker
+resumes those jobs under the previous grant. An excerpt or stability check
+interrupted by selection retries the same source range. The Mac monitors the picker
 independently of the rendering queue and expires an unanswered choice after
 15 minutes. If the disk or grant lock is unavailable, the Mac retries releasing
 the pending ticket. Media access resumes after it records the release.

@@ -23,7 +23,13 @@ from typing import Any
 
 from final_cut import media
 from final_cut.coverage import inventory_ids
-from final_cut.editor import MAX_FOLDER_CLIPS, Editor, FolderTooLargeError, InventoryTimeoutError
+from final_cut.editor import (
+    MAX_FOLDER_CLIPS,
+    Editor,
+    FolderTooLargeError,
+    InventoryTimeoutError,
+    ReelSelectionPendingError,
+)
 from final_cut.jobs import EditJobs
 from final_cut.picker import FolderPicker
 from final_cut.plan import Shot, revised
@@ -170,6 +176,8 @@ def _dispatch_media(
                 editor.active(request.grant)
                 try:
                     result = editor.excerpt(request.grant, request.shot, request.analyze)
+                except ReelSelectionPendingError:
+                    raise
                 except (OSError, ValueError, subprocess.SubprocessError) as exc:
                     editor.active(request.grant)
                     retryable = isinstance(

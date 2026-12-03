@@ -397,6 +397,8 @@ class EditJobs:
                         item = self.execute(
                             Excerpt(operation="excerpt", grant=request.grant, shot=shot)
                         )
+                    except ReelSelectionPendingError:
+                        raise
                     except (ValueError, OSError, subprocess.SubprocessError):
                         self.editor.active(request.grant)
                         item = {}

@@ -891,3 +891,65 @@ def test_confirmed_reel_choice_remains_reserved_after_restart(tmp_path: Path) ->
     assert restarted.unclaimed_choice(ticket)
     restarted.claim_choice(receipt["job"], ticket)
     assert not restarted.unclaimed_choice(ticket)
+
+
+def test_picker_pause_retries_the_same_range_after_cancellation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from unittest.mock import Mock
+
+    from final_cut.editor import ReelSelectionPendingError
+    from final_cut.jobs import EditJobs
+    from final_cut.protocol import Excerpt, ReviewExcerpts
+
+    editor = Editor(tmp_path / "state", 0)
+    folder = tmp_path / "raw"
+    folder.mkdir()
+    grant = editor.select(folder)["grant"]
+    shot = Shot(clip=CLIP, first=0, end=24)
+    paused = ReelSelectionPendingError("Picker suspended the grant before cancellation")
+    excerpt = Mock(side_effect=[paused, {"evidence_id": VERSION}])
+    monkeypatch.setattr(editor, "excerpt", excerpt)
+    with pytest.raises(ReelSelectionPendingError):
+        worker._dispatch_media(editor, Excerpt(operation="excerpt", grant=grant, shot=shot))
+    execute = Mock(side_effect=[paused, {"evidence_id": VERSION}])
+    jobs = EditJobs(editor, execute)
+    job = jobs.submit(ReviewExcerpts(operation="review_excerpts", grant=grant, shots=[shot]))["job"]
+    for expected in ["queued", "complete"]:
+        with jobs.db() as db:
+            row = db.execute("SELECT * FROM jobs WHERE job=?", (job,)).fetchone()
+        jobs.process(row)
+        status = jobs.status(grant, job)
+        assert status["status"] == expected
+        assert status["gap_count"] == 0
+    assert status["result"]["evidence"] == [VERSION]
+    assert execute.call_count == 2
+
+
+def test_picker_pause_does_not_exclude_a_reel_candidate(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from unittest.mock import Mock
+
+    from final_cut.editor import ReelSelectionPendingError
+    from final_cut.protocol import HighlightReel
+    from final_cut.reel import make_preview
+
+    editor = Mock()
+    shot = Shot(clip=CLIP, first=0, end=24)
+    editor.coverage.inspect.return_value = {
+        "status": "complete",
+        "motion_audio": {"candidates": [shot.model_dump()]},
+    }
+    monkeypatch.setattr(
+        "final_cut.stability.screen", Mock(side_effect=ReelSelectionPendingError("Paused"))
+    )
+    with pytest.raises(ReelSelectionPendingError):
+        make_preview(
+            editor,
+            CLIP,
+            HighlightReel(operation="highlight_reel", seconds=1, grant=CLIP),
+            Mock(),
+            Mock(),
+            threading.Event(),
+        )
