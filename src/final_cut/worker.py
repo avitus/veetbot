@@ -34,6 +34,7 @@ from final_cut.protocol import (
     Cut,
     Excerpt,
     Handoff,
+    HighlightReel,
     Inventory,
     JobStatus,
     Recommend,
@@ -42,13 +43,16 @@ from final_cut.protocol import (
     Revision,
     Select,
 )
+from final_cut.reel import ReelStage, make_preview
 
 
 def dispatch(
     editor: Editor, request: Request, picker: FolderPicker, *, media_lock: LockType | None = None
 ) -> dict[str, Any]:
     if isinstance(request, Capabilities):
-        return {"editing_protocol": EDITING_PROTOCOL}
+        return {"editing_protocol": EDITING_PROTOCOL, "highlight_reel": True}
+    if isinstance(request, HighlightReel):
+        raise ValueError("Use the editing queue for this operation.")
     if isinstance(request, Select):
         with picker.lock:
             return picker.start()
@@ -217,7 +221,7 @@ def playback_handler(editor: Editor, jobs: EditJobs | None = None) -> type[BaseH
                 grant, job = progress.groups()
                 try:
                     data = json.dumps(jobs.status(grant, job, public=True)).encode()
-                    with editor.grant_lock(grant):
+                    with editor.receipt_lock(grant):
                         self.connection.settimeout(2)
                         self.send_response(200)
                         self.send_header("Content-Type", "application/json")
@@ -317,9 +321,38 @@ def serve(editor: Editor, endpoint: Path) -> None:
         with media_lock:
             return dispatch(editor, request, picker)
 
+    def build_reel(
+        request: HighlightReel, grant: str, stage: ReelStage, stopping: threading.Event
+    ) -> dict[str, Any] | None:
+        if picker.ticket == grant:
+            stage("Choose a footage folder on this Mac")
+        while not stopping.is_set():
+            with picker.lock:
+                if picker.ticket != grant:
+                    break
+                try:
+                    selected = picker.result()
+                except (OSError, ValueError):
+                    return {"stage": "Folder selection ended. Choose a folder to start a new reel."}
+            if not selected or selected.get("status") != "awaiting_folder":
+                break
+            if stopping.wait(0.25):
+                return None
+        editor.active(grant)
+        with media_lock:
+            return make_preview(
+                editor, grant, request, lambda r: _dispatch_media(editor, r), stage, stopping
+            )
+
     @contextlib.contextmanager
     def handle_request(request: Request) -> Iterator[dict[str, Any]]:
-        if isinstance(request, JobStatus):
+        if isinstance(request, HighlightReel) and request.grant is None:
+            with picker.lock, jobs.submission(request, select_folder=picker.start_reel) as receipt:
+                yield receipt
+        elif isinstance(request, HighlightReel):
+            with jobs.submission(request) as receipt:
+                yield receipt
+        elif isinstance(request, JobStatus):
             yield jobs.status(request.grant, request.job)
         elif isinstance(request, ReviewExcerpts) or (
             isinstance(request, (Excerpt, Cut, Revision)) and request.background
@@ -342,7 +375,12 @@ def serve(editor: Editor, endpoint: Path) -> None:
                 with handle_request(request) as result:
                     grant = getattr(request, "grant", None) or result.get("grant")
                     if grant:
-                        with editor.grant_lock(grant):
+                        lock = (
+                            editor.receipt_lock
+                            if isinstance(request, (HighlightReel, JobStatus))
+                            else editor.grant_lock
+                        )
+                        with lock(grant):
                             self.connection.settimeout(2)
                             self.wfile.write(json.dumps(result).encode() + b"\n")
                         return
@@ -362,7 +400,7 @@ def serve(editor: Editor, endpoint: Path) -> None:
 
     with (
         worker_slot(endpoint),
-        contextlib.closing(EditJobs(editor, execute)) as jobs,
+        contextlib.closing(EditJobs(editor, execute, build_reel)) as jobs,
         ThreadingHTTPServer(("127.0.0.1", editor.port), playback_handler(editor, jobs)) as http,
         socketserver.ThreadingUnixStreamServer(str(endpoint), RPC) as rpc,
     ):

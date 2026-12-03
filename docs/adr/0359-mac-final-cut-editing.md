@@ -86,7 +86,7 @@ the Mac. Queue polling consumes no interactive runs or model tokens.
 
 A busy chat catalog omitted the folder picker while skill loading reported
 all prerequisites available. The editing prompt now declares and names its
-ten methods. A chat with the deferred-call wrapper pins these methods without
+editing methods. A chat with the deferred-call wrapper pins these methods without
 charging them to the shared index, using the existing ADR-0261 mechanism.
 Discovery, scope filtering and per-operation approval still apply.
 
@@ -97,3 +97,27 @@ can confirm queue support without creating work. The adapter reports a worker
 mismatch separately from an unreachable socket or an incomplete reply. Only
 reads retry, and both attempts share the original deadline. An operator can
 verify the negotiated version over the paired socket before marking editing ready.
+
+## One approved request through the rough cut
+
+The owner reported repeated approvals and pauses during highlight generation.
+The approved `highlight_reel` operation covers one private preview for its
+duration, editorial brief and selected folder. When the request needs a new
+folder, the Mac issues a progress receipt and opens its usual native picker.
+The pending ticket permits reading that job's status. Only a confirmed local
+selection activates media access. Revoking or replacing the grant fences
+the work. A cancelled picker cannot fall back to the previous folder.
+
+The queue drives the existing whole-folder scan, audiovisual excerpt reviews,
+recommendation and verified renderer. It reviews additional candidates when
+needed, within the existing 64-evidence bound. A gap or insufficient material
+ends the job with a reason. Completed media caches and deterministic version
+paths support worker recovery. The adapter checks for reel support before
+submission. The owner reviews the preview before a separate delivery or
+Final Cut handoff.
+
+In a macOS test VM, one reel request on two synthetic clips produced a
+72-frame H.264/AAC preview. The worker verified its digest and validated the
+timeline against Final Cut's XML DTD. Fixture observations and rankings
+isolated the queue and rendering behavior. The Chat approval regression
+checks one approved dispatch and a separate pending card for delivery.

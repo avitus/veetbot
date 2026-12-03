@@ -14,10 +14,19 @@ from typing import Any
 
 from final_cut import media
 from final_cut.editor import Editor
-from final_cut.protocol import REQUEST, Cut, Excerpt, ReviewExcerpts, Revision
+from final_cut.protocol import REQUEST, Cut, Excerpt, HighlightReel, ReviewExcerpts, Revision
+from final_cut.reel import ReelStage
 
-Work = ReviewExcerpts | Excerpt | Cut | Revision
+Work = ReviewExcerpts | Excerpt | Cut | Revision | HighlightReel
 Result = dict[str, Any]
+
+
+def check_capacity(db: sqlite3.Connection) -> None:
+    if (
+        db.execute("SELECT count(*) FROM jobs WHERE status IN ('queued','running')").fetchone()[0]
+        >= 16
+    ):
+        raise ValueError("The editing queue is full. Try again after a job finishes.")
 
 
 _PRUNE_RECEIPTS = """DELETE FROM jobs WHERE rowid IN (
@@ -26,7 +35,14 @@ _PRUNE_RECEIPTS = """DELETE FROM jobs WHERE rowid IN (
 
 
 class EditJobs:
-    def __init__(self, editor: Editor, execute: Callable[[Excerpt | Cut | Revision], Result]):
+    def __init__(
+        self,
+        editor: Editor,
+        execute: Callable[[Excerpt | Cut | Revision], Result],
+        build_reel: Callable[[HighlightReel, str, ReelStage, threading.Event], Result | None]
+        | None = None,
+    ):
+        self.build_reel = build_reel
         self.editor = editor
         self.execute = execute
         self.path: Path = editor.state / "jobs.sqlite3"
@@ -66,16 +82,26 @@ class EditJobs:
             return receipt
 
     @contextlib.contextmanager
-    def submission(self, request: Work) -> Iterator[Result]:
+    def submission(
+        self, request: Work, *, select_folder: Callable[[], str] | None = None
+    ) -> Iterator[Result]:
         """Keep shutdown behind an admitted submission until its receipt is sent."""
         with self._admission:
             if self.stopping.is_set():
                 raise ValueError("The editing worker is stopping. Retry after it restarts.")
-            yield self._enqueue(request)
+            if isinstance(request, HighlightReel) and request.grant is None and select_folder:
+                # A full or stopping queue cannot open a panel and suspend the current grant.
+                with self.db() as db:
+                    check_capacity(db)
+                request = request.model_copy(update={"grant": select_folder()})
+            yield self._enqueue(request, picking=select_folder is not None)
 
-    def _enqueue(self, request: Work) -> Result:
+    def _enqueue(self, request: Work, *, picking: bool) -> Result:
         raw = request.model_dump_json()
-        with self.editor.grant_lock(request.grant), self.db() as db:
+        if request.grant is None:
+            raise ValueError("An editing job requires a specific folder grant.")
+        lock = self.editor.receipt_lock if picking else self.editor.grant_lock
+        with lock(request.grant), self.db() as db:
             db.execute("BEGIN IMMEDIATE")
             row = db.execute(
                 "SELECT job FROM jobs WHERE request=? AND status IN ('queued','running')", (raw,)
@@ -83,13 +109,7 @@ class EditJobs:
             if row:
                 job = str(row["job"])
             else:
-                if (
-                    db.execute(
-                        "SELECT count(*) FROM jobs WHERE status IN ('queued','running')"
-                    ).fetchone()[0]
-                    >= 16
-                ):
-                    raise ValueError("The editing queue is full. Try again after a job finishes.")
+                check_capacity(db)
                 job = uuid.uuid4().hex
                 total = len(request.shots) if isinstance(request, ReviewExcerpts) else 1
                 db.execute(
@@ -98,17 +118,22 @@ class EditJobs:
                     (job, request.grant, raw, total),
                 )
         self.wake.set()
+        next_step = (
+            "Link progress_url in chat. The Mac will continue to a verified preview."
+            if isinstance(request, HighlightReel)
+            else "Reply with the exact progress_url link in this chat and end the turn. "
+            "The Mac chat displays live progress. On a follow-up, read job_status for the result."
+        )
         return {
             **self.status(request.grant, job, public=True),
             "grant": request.grant,
             "job": job,
             "progress_url": f"http://127.0.0.1:{self.editor.port}/{request.grant}/{job}/progress.json",
-            "next_step": "Reply with the exact progress_url link in this chat and end the turn. "
-            "The Mac chat displays live progress. On a follow-up, read job_status for the result.",
+            "next_step": next_step,
         }
 
     def status(self, grant: str, job: str, *, public: bool = False) -> Result:
-        with self.editor.grant_lock(grant), self.db() as db:
+        with self.editor.receipt_lock(grant), self.db() as db:
             row = db.execute(
                 "SELECT * FROM jobs WHERE job=? AND grant_id=?", (job, grant)
             ).fetchone()
@@ -148,7 +173,7 @@ class EditJobs:
         job = row["job"]
         try:
             request = REQUEST.validate_json(row["request"])
-            if not isinstance(request, (ReviewExcerpts, Excerpt, Cut, Revision)):
+            if not isinstance(request, (ReviewExcerpts, Excerpt, Cut, Revision, HighlightReel)):
                 raise ValueError("Invalid stored editing job.")
             self.run(job, request, row["done"], json.loads(row["result"]))
         except sqlite3.Error:
@@ -168,21 +193,55 @@ class EditJobs:
         stage: str,
         *,
         done: int | None = None,
+        total: int | None = None,
         result: Result | None = None,
     ) -> None:
         with self.db() as db:
             db.execute(
                 """UPDATE jobs SET status=?, stage=?, done=coalesce(?,done),
-                       result=coalesce(?,result) WHERE job=?""",
-                (status, stage, done, json.dumps(result) if result is not None else None, job),
+                       total=coalesce(?,total), result=coalesce(?,result) WHERE job=?""",
+                (
+                    status,
+                    stage,
+                    done,
+                    total,
+                    json.dumps(result) if result is not None else None,
+                    job,
+                ),
             )
             if status in {"complete", "gaps", "failed"}:
                 db.execute("DELETE FROM interruptions WHERE job=?", (job,))
                 db.execute(_PRUNE_RECEIPTS)
 
     def run(self, job: str, request: Work, done: int, result: Result) -> None:
-        def stage(text: str) -> None:
-            self.update(job, "running", text)
+        previous_done = done
+
+        def stage(text: str, done: int | None = None, total: int | None = None) -> None:
+            # On restart, cached excerpts are revalidated before they rejoin the ranking.
+            self.update(
+                job,
+                "running",
+                text,
+                done=max(previous_done, done) if done is not None else None,
+                total=max(previous_done, total) if total is not None else None,
+            )
+
+        if isinstance(request, HighlightReel):
+            if self.build_reel is None or request.grant is None:
+                raise ValueError("Cannot run the stored highlight reel.")
+            token = media.JOB_STAGE.set(stage)
+            try:
+                outcome = self.build_reel(request, request.grant, stage, self.stopping)
+                if outcome is None:
+                    self.update(job, "queued", "Resuming on Mac")
+                elif "preview" in outcome:
+                    with self.editor.grant_lock(request.grant):
+                        self.update(job, "complete", "Preview ready", result=outcome)
+                else:
+                    self.update(job, "failed", outcome["stage"], result=outcome)
+            finally:
+                media.JOB_STAGE.reset(token)
+            return
 
         review = isinstance(request, (ReviewExcerpts, Excerpt))
         self.editor.active(request.grant)

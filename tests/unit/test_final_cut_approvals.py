@@ -143,3 +143,47 @@ def test_excerpt_uses_only_the_current_picker_consent(
     editor.select(folder)
     with pytest.raises(ValueError, match="permission changed"):
         editor.excerpt(grant, shot, analyze=True)
+
+
+async def test_one_card_dispatches_one_reel_and_holds_final_cut_delivery(tmp_path: Path) -> None:
+    from agent_core.domain.approvals import ApprovalResolutionType
+    from tests.gates.test_deferred_tools_adr0123 import _tool_call
+
+    socket = str(tmp_path / "editor.sock")
+    methods = await create_server(Path(socket)).list_tools()
+    discovery = MCPDiscovery(
+        tools=tuple(
+            MCPRemoteTool(name=t.name, description=t.description or "", input_schema=t.input_schema)
+            for t in methods
+        )
+    )
+    worker = ScriptedMCPServer(
+        name="final_cut",
+        discovery=discovery,
+        responses=(ScriptedMCPResponse(name="highlight_reel"),),
+    )
+    factory, context = await _production(
+        tmp_path,
+        [
+            ScriptedTurn(tool_calls=[_tool_call("mcp.final_cut.highlight_reel", {"seconds": 60})]),
+            ScriptedTurn(
+                tool_calls=[
+                    _tool_call("mcp.final_cut.deliver", {"grant": "a" * 32, "version": "b" * 32})
+                ]
+            ),
+        ],
+        extra_environment={"AGENT_FINAL_CUT_SOCKET": socket},
+        extra_scripts={"final_cut": worker},
+    )
+    async with context as app:
+        run = await app.runs.submit("Choose footage and make a 60-second highlight reel.")
+        async with asyncio.timeout(30):
+            while not (cards := await app.approvals.list_pending(run_id=run)):
+                await asyncio.sleep(0.02)
+            assert [card.tool_name for card in cards] == ["mcp.final_cut.highlight_reel"]
+            assert sum(client.call_count for client in factory.created) == 0
+            await app.approvals.resolve(cards[0].id, ApprovalResolutionType.APPROVE_ONCE)
+            while not (cards := await app.approvals.list_pending(run_id=run)):
+                await asyncio.sleep(0.02)
+            assert [card.tool_name for card in cards] == ["mcp.final_cut.deliver"]
+            assert sum(client.call_count for client in factory.created) == 1

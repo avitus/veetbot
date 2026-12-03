@@ -4,28 +4,21 @@ Open a new Veetbot chat on the Mac running Final Cut and send this request.
 
 > Select my footage folder on this Mac and make a 60-second highlight reel. Open with the best moment, keep the natural sound, skip repeated takes, and show me the rough cut.
 
-In the **Veetbot footage folder** window, select your source directory and
-click **Use this folder**. You can take as long as you need with the Mac
-worker running. The picker shows the next step. Return to the same chat and
-send **Done** to start inspection, even if the Activity panel says **Finished**.
-If the folder exceeds the reader's clip limit, chat reports the limit so you
-can choose a smaller folder. If the picker was cancelled or the worker
-restarted during selection, ask to select the folder again. Grant-scoped
-access pauses until the new selection completes.
-
-For an existing selection, Chat checks inventory first. It can reuse the grant
-and the completed scan. If the editing worker needs an update, Chat reports
-that before choosing review ranges. A queue receipt confirms that a review
-was submitted. A pending approval has a card in Chat.
+Approve the highlight reel once in Chat. For a new selection, choose the source
+directory in the **Veetbot footage folder** window on the editing Mac and
+click **Use this folder**. For an existing selection, Chat can reuse its grant.
+The Mac scans the footage, reviews the nominated excerpts, chooses shots and
+renders the rough cut. The progress card in the same chat gains a **Play
+verified preview** link when the render is ready. You can leave the chat
+while it works. Neither folder confirmation nor completed review needs a
+follow-up message.
 
 Leave **Share transcripts and descriptions with the chat model** unchecked
-to keep the analysis local. Checking it allows the configured chat model
-to receive those notes. Source media, contact sheets, proxies and renders
-stay on the Mac in both cases. **Use this folder** authorizes listing its clips,
-inspecting excerpts and ranking reviewed ranges locally. In the default policy,
-chat can repeat those operations without another approval. Choosing another
-folder, rendering a cut or revision, and delivering or verifying a Final Cut
-project have their own approval cards.
+to keep those notes local. Source media, contact sheets, proxies and renders
+stay on the Mac. Standalone scans and reviews can reuse the selection.
+Requesting a specific revision or delivering the preview opens its own card.
+If the worker cannot review a range or find enough usable footage for the
+requested duration, the progress card reports the blocker.
 
 To check coverage first, say **“Scan my selected folder across each clip’s duration
 and show me the coverage report before choosing highlights.”** Inventory starts a
@@ -112,8 +105,7 @@ runs one queued job at a time. You can use another chat while it works.
 The assistant replies with a local progress link. In Mac chat the link displays
 the number of ranges processed, any gaps, or the render and verification
 stage. The completed render has a **Play verified preview** link. On returning
-to the conversation the card reads the current state again. To use the review
-results, say “Use the completed review to choose the shots.” Chat can retrieve
+to the conversation the card reads the current state again. For a standalone excerpt review, say “Use the completed review to choose the shots.” Chat can retrieve
 the evidence IDs and exact failed intervals. The queue keeps the most recent
 256 completed job receipts. Saved media has its usual version lifetime.
 
@@ -201,6 +193,7 @@ Limit the hosted socket and its parent directory to the Veetbot service account.
 When changing Macs, revoke the old folder grant and disconnect its tunnel
 before restarting both services with the replacement socket.
 The Mac editing worker is installed independently of the hosted services.
+Automatic highlight reels require the matching Mac worker and hosted connector.
 After installing the worker from the matching release, verify the pairing
 from the hosted connector environment with its configured socket:
 

@@ -3037,7 +3037,10 @@ its acknowledgement.
 For the exact operator-composed socket row, discovery classifies the original
 method names `inventory`, `excerpt`, `review_excerpts`, `job_status` and `recommend` as low-risk reads of an
 approved MCP resource. The Mac enforces the selected folder and its separate
-notes-sharing choice. Other methods inherit the server's external-write class. Refer to
+notes-sharing choice. The write-classified `highlight_reel` method queues folder
+selection (when requested), coverage, excerpt review, ranking and private
+preview rendering under one approval. Delivery remains a separate call.
+Other methods inherit the server's external-write class. Refer to
 [the decision](../adr/0359-mac-final-cut-editing.md) and
 [Mac setup and use](../final-cut-editing.md).
 

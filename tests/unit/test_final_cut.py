@@ -47,6 +47,7 @@ async def test_normal_mcp_registry_accepts_every_tool_and_discovers_the_skill(
     assert {tool.remote_name for tool in mapped.accepted} == {
         "inventory",
         "rough_cut",
+        "highlight_reel",
         "select_folder",
         "review_excerpts",
         "job_status",

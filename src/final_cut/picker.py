@@ -19,7 +19,7 @@ app.setActivationPolicy($.NSApplicationActivationPolicyAccessory)
 const panel = $.NSOpenPanel.openPanel
 panel.title = "Veetbot footage folder"
 panel.message = "Choose a folder for Veetbot to read. Footage stays on this Mac. " +
-    "After you click Use this folder, return to Veetbot chat and send Done to start inspection."
+    "__AFTER_SELECTION__"
 panel.prompt = "Use this folder"
 panel.canChooseFiles = false
 panel.canChooseDirectories = true
@@ -64,9 +64,16 @@ class FolderPicker:
         self.ticket = None
         self.error = None
 
-    def start(self) -> dict[str, Any]:
+    def start_reel(self) -> str:
+        self.start(reel=True)
+        assert self.ticket is not None
+        return self.ticket
+
+    def start(self, *, reel: bool = False) -> dict[str, Any]:
         self._discard_superseded()
         if self.process is not None and self.process.poll() is None:
+            if reel:
+                raise ValueError("A folder picker is already open. Finish that selection first.")
             return _PENDING
         if self.process is not None:
             # A retry can retrieve a completed choice. An explicit new request
@@ -76,12 +83,19 @@ class FolderPicker:
             except (ValueError, OSError):
                 pass
             else:
-                if result is not None:
+                if result is not None and not reel:
                     return result
         self.ticket = self.editor.begin_selection()
         self.error = "The Mac could not open the folder picker. Ask to select a folder again."
+        instruction = (
+            "Click Use this folder to start your reel. The preview will appear in chat."
+            if reel
+            else "After you click Use this folder, return to Veetbot chat and send Done "
+            "to start inspection."
+        )
+        panel = _PANEL.replace("__AFTER_SELECTION__", instruction)
         self.process = subprocess.Popen(
-            ["/usr/bin/osascript", "-l", "JavaScript", "-e", _PANEL],
+            ["/usr/bin/osascript", "-l", "JavaScript", "-e", panel],
             stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL,

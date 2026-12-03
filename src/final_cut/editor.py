@@ -223,6 +223,15 @@ class Editor:
                 self.active(grant)
             yield
 
+    @contextlib.contextmanager
+    def receipt_lock(self, grant: str) -> Iterator[None]:
+        """A pending picker may expose its job receipt, even before it grants media access."""
+        with self.grant_lock():
+            pending = self.state / "pending-selection.json"
+            if not pending.exists() or json.loads(pending.read_bytes()) != grant:
+                self.active(grant)
+            yield
+
     def revoke(self) -> None:
         with self.grant_lock():
             (self.state / "active.json").unlink(missing_ok=True)
@@ -242,7 +251,7 @@ class Editor:
             self.state.resolve()
         ):
             raise ValueError("Keep the selected source folder separate from editor outputs.")
-        grant = uuid.uuid4().hex
+        grant = ticket or uuid.uuid4().hex
         info = folder.stat()
         if not stat.S_ISDIR(info.st_mode):
             raise ValueError("Select a directory.")
