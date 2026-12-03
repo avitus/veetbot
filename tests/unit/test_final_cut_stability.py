@@ -1,0 +1,200 @@
+"""Automatic highlights retain the steady portion of a take after camera shake."""
+
+from fractions import Fraction
+from pathlib import Path
+
+import numpy as np
+import pytest
+
+from final_cut.plan import Shot
+
+CLIP = "a" * 32
+
+
+def test_read_export_keeps_steady_suffix_in_source_frames(tmp_path: Path) -> None:
+    from final_cut.stability import stable_export_ranges
+
+    source = Shot(clip=CLIP, first=120, end=240)
+    export = tmp_path / "analysis.fcpxml"
+    proxy = tmp_path / "input.mov"
+    export.write_text(
+        '<fcpxml><resources><asset id="a" start="0s"><media-rep kind="original-media" '
+        f'src="{proxy.as_uri()}"/></asset></resources><library><event>'
+        '<project name="Veetbot analysis abc"><sequence><spine>'
+        '<asset-clip ref="a" duration="5s"><adjust-stabilization/>'
+        '<analysis-marker start="0s" duration="3/2s"><stabilization-type '
+        'value="excessiveShake"/></analysis-marker></asset-clip></spine></sequence>'
+        "</project></event></library></fcpxml>"
+    )
+    assert stable_export_ranges(export, "Veetbot analysis abc", proxy, source, Fraction(24)) == [
+        Shot(clip=CLIP, first=156, end=240)
+    ]
+
+
+def test_jolts_removed_steady_subject_and_smooth_pan_kept(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from final_cut import media, stability
+
+    background = np.random.default_rng(355).integers(0, 256, (96, 160), dtype=np.uint8)
+    frames = []
+    for i in range(100):
+        # A violently oscillating camera settles, then pans while a subject moves centrally.
+        x = (7 if i % 2 else -7) if i < 30 else i - 30
+        frame = np.roll(background, x, axis=1)
+        frame[35:58, 68 + i % 12 : 80 + i % 12] = 255
+        frames.append(frame)
+    monkeypatch.setattr(media, "run", lambda _: np.stack(frames).tobytes())
+    shot = Shot(clip=CLIP, first=200, end=300)
+    ranges = stability.picture_ranges(tmp_path / "excerpt.mp4", shot, Fraction(20))
+    assert len(ranges) == 1
+    assert 230 <= ranges[0].first <= 238
+    assert ranges[0].end == 300
+
+
+def test_incomplete_measurement_is_unknown(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from final_cut import media, stability
+
+    monkeypatch.setattr(media, "run", lambda _: bytes(160 * 96 * 3))
+    with pytest.raises(ValueError, match="Incomplete"):
+        stability.picture_ranges(
+            tmp_path / "proxy.mp4", Shot(clip=CLIP, first=0, end=20), Fraction(20)
+        )
+
+
+def test_revision_only_reuses_frames_inside_its_parent(monkeypatch: pytest.MonkeyPatch) -> None:
+    from unittest.mock import Mock
+
+    from final_cut import stability
+    from final_cut.plan import Clip
+
+    shot = Shot(clip=CLIP, first=100, end=200)
+    clip = Clip(
+        id=CLIP,
+        name="take",
+        fingerprint="generation",
+        origin=0,
+        fps="25",
+        frames=300,
+        width=640,
+        height=360,
+        channels=0,
+    )
+    scan = Mock(return_value=([shot], "local_motion"))
+    monkeypatch.setattr(stability, "screen", scan)
+    stability.check_revision(
+        Mock(), "grant", [shot.model_copy(update={"end": 185})], [shot], {CLIP: clip}
+    )
+    scan.assert_not_called()
+    with pytest.raises(ValueError, match="unstable"):
+        stability.check_revision(
+            Mock(), "grant", [shot.model_copy(update={"first": 80})], [shot], {CLIP: clip}
+        )
+    scan.assert_called_once()
+
+
+@pytest.mark.parametrize("unavailable", ["toolchain", "timeline"])
+def test_final_cut_unavailable_does_not_repeat_failed_ui_control(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, unavailable: str
+) -> None:
+    from unittest.mock import Mock
+
+    from final_cut import media, stability
+    from final_cut.plan import Clip
+
+    clip = Clip(
+        id=CLIP,
+        name="take",
+        fingerprint="generation",
+        origin=0,
+        fps="25",
+        frames=100,
+        width=640,
+        height=360,
+        channels=0,
+    )
+    shot = Shot(clip=CLIP, first=20, end=80)
+    editor = Mock(state=tmp_path)
+    (tmp_path / "grant").mkdir()
+    (tmp_path / "excerpt.mp4").touch()
+    editor.excerpt_directory.return_value = tmp_path
+    editor.clips.return_value = {CLIP: clip}
+    native = tmp_path / "fcptool"
+    native.touch()
+    monkeypatch.setattr(stability, "FCPTOOL", native)
+    run = Mock(
+        side_effect=ValueError("No Swift toolchain")
+        if unavailable == "toolchain"
+        else [b"", b"timeline"]
+    )
+    monkeypatch.setattr(media, "run", run)
+    monkeypatch.setattr(stability, "picture_ranges", lambda *args: [shot])
+    session = stability.NativeSession()
+    expected = (
+        "local_motion_control_unavailable"
+        if unavailable == "toolchain"
+        else "local_motion_timeline_unconfirmed"
+    )
+    for _ in range(2):
+        assert stability.screen(editor, "grant", shot, session) == ([shot], expected)
+    assert run.call_count == (1 if unavailable == "toolchain" else 2)
+
+
+def test_analysis_requests_native_stabilization_and_reads_private_export(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import xml.etree.ElementTree as ET
+
+    from final_cut import media, stability
+    from final_cut.plan import Clip
+
+    proxy = tmp_path / "excerpt.mp4"
+    proxy.touch()
+    source = Shot(clip=CLIP, first=120, end=240)
+    clip = Clip(
+        id=CLIP,
+        name="take.mov",
+        fingerprint="generation",
+        origin=5400,
+        fps="24",
+        frames=300,
+        width=1280,
+        height=720,
+        channels=0,
+    )
+    calls = []
+
+    def run(argv: list[str], *, timeout: int) -> bytes:
+        calls.append(Path(argv[0]).name)
+        if calls[-1] == "swift":
+            xml, project, library = argv[-3:]
+            root = ET.parse(xml)
+            node = root.find("./project/sequence/spine/asset-clip")
+            assert node is not None and node.get("name") == project.replace(
+                "Veetbot cut", "Veetbot sample"
+            )
+            assert node.find("adjust-stabilization[@enabled='1']") is not None
+            local_proxy = tmp_path / (project.replace("Veetbot cut", "Veetbot sample") + ".mp4")
+            assert local_proxy.samefile(proxy)
+            assert (
+                root.find(f"./resources/asset/media-rep[@src='{local_proxy.as_uri()}']") is not None
+            )
+            assert Path(library).parent == tmp_path
+            return b"complete"
+        elif calls[-1] == "fcptool":
+            assert argv[1:3] == ["xml", "export"]
+            root = ET.parse(tmp_path / "analysis.fcpxml")
+            node = root.find("./project/sequence/spine/asset-clip")
+            assert node is not None
+            marker = ET.SubElement(node, "analysis-marker", start="1/48s", duration="47/48s")
+            ET.SubElement(marker, "stabilization-type", value="excessiveShake")
+            out = Path(argv[-1])
+            out.mkdir()
+            root.write(out / "Info.fcpxml")
+        return b""
+
+    monkeypatch.setattr(media, "run", run)
+    assert stability.final_cut_ranges(tmp_path, proxy, clip, source, stability.NativeSession()) == [
+        Shot(clip=CLIP, first=144, end=240)
+    ]
+    assert calls == ["xcode-select", "swift", "fcptool"]

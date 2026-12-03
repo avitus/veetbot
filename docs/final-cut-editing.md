@@ -13,6 +13,21 @@ verified preview** link when the render is ready. You can leave the chat
 while it works. Neither folder confirmation nor completed review needs a
 follow-up message.
 
+Before choosing automatic highlights, the Mac screens the actual moving image.
+On Final Cut Pro 13, a local helper can enable Stabilization in a private
+analysis project and read Excessive Shake tags from its XML export. The helper
+uses existing macOS Accessibility access and the installed Swift command-line
+tools. If that control is unavailable, the job continues automatically with
+local camera-motion measurements. The source and preview retain their original
+camera movement and natural sound.
+
+The editor removes unstable sections, leaves a settling margin around measured
+jolts, and reviews the remaining excerpts. It can keep a steady ending after
+a shaky opening. The job reports how it checked the footage and any duration
+shortfall. Each job screens up to 128 nominated ranges and ranks up to 64
+reviewed excerpts. If all candidates are excluded, the job reports insufficient usable
+footage. Extending a screened cut checks newly included frames.
+
 Leave **Share transcripts and descriptions with the chat model** unchecked
 to keep those notes local. Source media, contact sheets, proxies and renders
 stay on the Mac. Standalone scans and reviews can reuse the selection.

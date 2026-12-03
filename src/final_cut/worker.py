@@ -26,7 +26,7 @@ from final_cut.coverage import inventory_ids
 from final_cut.editor import MAX_FOLDER_CLIPS, Editor, FolderTooLargeError, InventoryTimeoutError
 from final_cut.jobs import EditJobs
 from final_cut.picker import FolderPicker
-from final_cut.plan import revised
+from final_cut.plan import Shot, revised
 from final_cut.protocol import (
     EDITING_PROTOCOL,
     REQUEST,
@@ -50,7 +50,11 @@ def dispatch(
     editor: Editor, request: Request, picker: FolderPicker, *, media_lock: LockType | None = None
 ) -> dict[str, Any]:
     if isinstance(request, Capabilities):
-        return {"editing_protocol": EDITING_PROTOCOL, "highlight_reel": True}
+        return {
+            "editing_protocol": EDITING_PROTOCOL,
+            "highlight_reel": True,
+            "stability_screening": True,
+        }
     if isinstance(request, HighlightReel):
         raise ValueError("Use the editing queue for this operation.")
     if isinstance(request, Select):
@@ -84,6 +88,8 @@ def _dispatch_media(
     | Handoff
     | ReviewExcerpts
     | JobStatus,
+    *,
+    screened: tuple[Shot, ...] | None = None,
 ) -> dict[str, Any]:
     if isinstance(request, Inventory):
         try:
@@ -138,6 +144,8 @@ def _dispatch_media(
             if isinstance(request, Revision):
                 return editor.cut(request.grant, shots, request.version)
             if isinstance(request, Cut):
+                if screened is not None:
+                    return editor.cut(request.grant, request.shots, stability_checked=True)
                 return editor.cut(request.grant, request.shots)
             return editor.recommend(
                 request.grant,
@@ -145,6 +153,7 @@ def _dispatch_media(
                 request.seconds,
                 request.brief,
                 current_ids=current_ids,
+                screened=screened,
             )
     if isinstance(request, Excerpt):
         # The excerpt operation only writes a grant-scoped local cache. A transient
@@ -341,7 +350,12 @@ def serve(editor: Editor, endpoint: Path) -> None:
         editor.active(grant)
         with media_lock:
             return make_preview(
-                editor, grant, request, lambda r: _dispatch_media(editor, r), stage, stopping
+                editor,
+                grant,
+                request,
+                lambda r, checked: _dispatch_media(editor, r, screened=checked),
+                stage,
+                stopping,
             )
 
     @contextlib.contextmanager

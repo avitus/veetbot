@@ -121,3 +121,25 @@ In a macOS test VM, one reel request on two synthetic clips produced a
 timeline against Final Cut's XML DTD. Fixture observations and rankings
 isolated the queue and rendering behavior. The Chat approval regression
 checks one approved dispatch and a separate pending card for delivery.
+
+## Screen camera shake before choosing automatic highlights
+
+On 2026-12-02 the owner requested unattended screening in the approved highlight
+job. The Mac asks a separate Final Cut process to analyze an original-speed
+excerpt in a disposable project. A fixed local helper enables Stabilization
+in that project when macOS permits Accessibility control. Final Cut Pro 13's
+bundled fcptool exports the private library. The worker maps positive Excessive
+Shake tags to source frames. A worker without the required control continues
+with local image measurements. The skill calls the existing highlight tool.
+
+The worker also tracks motion across four separated image regions. Sudden
+changes in camera velocity, large displacement and inconsistent background
+movement exclude the affected frame pairs and a settling margin. Editorial
+review uses the surviving source ranges. The automatic cut checks containment
+again after trimming. A revision that uses new frames must check them before
+rendering. An existing preview keeps its original editing contract.
+
+A private reel generated on the editing Mac screened 36 ranges, excluded 18
+and shortened 11. The verified 3840 × 2160 preview contained 3,596 frames,
+20 shots and natural audio. The native attempt yielded no confirmed tags on
+that run. The worker used local camera motion to choose the usable intervals.

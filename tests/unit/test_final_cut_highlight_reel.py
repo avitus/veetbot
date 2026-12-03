@@ -23,7 +23,9 @@ CLIP = "a" * 32
 VERSION = "b" * 32
 
 
-@pytest.mark.parametrize("scenario", ["choose", "reuse", "cancel", "shortfall", "review_gap"])
+@pytest.mark.parametrize(
+    "scenario", ["choose", "reuse", "cancel", "shortfall", "review_gap", "shake", "overrun"]
+)
 async def test_one_reel_request_reaches_preview_without_followup(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, scenario: str
 ) -> None:
@@ -56,6 +58,8 @@ async def test_one_reel_request_reaches_preview_without_followup(
 
     def coverage(_: Any) -> dict[str, Any]:
         candidates = [shots[0].model_dump()]
+        if scenario in {"shake", "overrun"}:
+            candidates = [Shot(clip=CLIP, first=0, end=8).model_dump()]
         return {"status": "complete", "motion_audio": {"candidates": candidates}}
 
     def excerpt(grant: str, shot: Shot, analyze: bool) -> dict[str, Any]:
@@ -70,6 +74,15 @@ async def test_one_reel_request_reaches_preview_without_followup(
         editor.active(grant)
         assert (seconds, brief) == (2, "Natural sound.")
         stages.append("rank")
+        if scenario in {"shake", "overrun"}:
+            assert evidence == [f"{4:032x}"]
+            selected = Shot(clip=CLIP, first=4 if scenario == "shake" else 0, end=8)
+            return {
+                "shots": [selected.model_dump()],
+                "additional_frames_needed": 1,
+                "additional_candidates": [],
+                "shot_reasons": [],
+            }
         return {
             "shots": [s.model_dump() for s in shots[: len(evidence)]],
             "additional_frames_needed": 2 - len(evidence),
@@ -79,13 +92,24 @@ async def test_one_reel_request_reaches_preview_without_followup(
             "shot_reasons": [],
         }
 
-    def cut(grant: str, selected: list[Shot]) -> dict[str, str]:
+    def cut(grant: str, selected: list[Shot], *, stability_checked: bool = False) -> dict[str, str]:
+        assert stability_checked
         editor.active(grant)
         stages.append("render")
-        assert selected == shots
+        if scenario == "shake":
+            assert selected == [Shot(clip=CLIP, first=4, end=8)]
+        else:
+            assert selected == shots
         return {"version": VERSION, "preview": "verified local preview"}
 
     monkeypatch.setattr("final_cut.picker.subprocess.Popen", lambda *a, **kw: Panel())
+    monkeypatch.setattr(
+        "final_cut.stability.screen",
+        lambda e, g, s, native: (
+            [s.model_copy(update={"first": 4})] if scenario in {"shake", "overrun"} else [s],
+            "local_motion",
+        ),
+    )
     monkeypatch.setattr(editor, "inventory", inventory)
     monkeypatch.setattr(editor.coverage, "inspect", coverage)
     monkeypatch.setattr(editor, "excerpt", excerpt)
@@ -129,7 +153,7 @@ async def test_one_reel_request_reaches_preview_without_followup(
                 if status["status"] in {"complete", "gaps", "failed"}:
                     break
                 time.sleep(0.02)
-            if scenario in {"cancel", "shortfall", "review_gap"}:
+            if scenario in {"cancel", "shortfall", "review_gap", "overrun"}:
                 assert status["status"] == "failed", status
                 assert "render" not in stages
                 if scenario == "cancel":
@@ -139,6 +163,10 @@ async def test_one_reel_request_reaches_preview_without_followup(
                 return
             assert status["status"] == "complete", status
             assert status["result"]["version"] == VERSION
+            if scenario == "shake":
+                assert status["result"]["additional_frames_needed"] == 1
+                assert "review 4" in stages and "review 0" not in stages
+                return
             assert status["done"] == status["total"] == 2
             assert [s for s in stages if s != "inventory"] == [
                 "review 0",
@@ -170,7 +198,7 @@ def running_worker(
 
 async def test_older_queue_never_receives_a_reel_request(tmp_path: Path) -> None:
     path = tmp_path / "edit.sock"
-    with peer(path, lambda _: {"editing_protocol": 1}) as calls:
+    with peer(path, lambda _: {"editing_protocol": 1, "highlight_reel": True}) as calls:
         result = await create_server(path).call_tool("highlight_reel", {"seconds": 2})
     assert isinstance(result, CallToolResult) and result.structured_content
     assert result.structured_content["status"] == "worker_update_required"
@@ -212,7 +240,7 @@ async def test_reel_lost_acknowledgement_does_not_open_another_picker(tmp_path: 
     with peer(
         path,
         lambda request: (
-            {"editing_protocol": 1, "highlight_reel": True}
+            {"editing_protocol": 1, "highlight_reel": True, "stability_screening": True}
             if request["operation"] == "capabilities"
             else None
         ),

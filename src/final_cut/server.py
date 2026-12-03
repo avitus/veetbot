@@ -117,6 +117,8 @@ def create_server(endpoint: Path) -> MCPServer:
             "For an explicitly new folder, omit grant so the same job opens the local picker. "
             "Otherwise call inventory first to find the current grant. If none exists, omit grant. "
             "The Mac handles coverage, review, ranking and rendering through the verified preview. "
+            "It requests Final Cut shake tags and measures camera motion before choosing shots. "
+            "Use the reported shortfall if the stable material runs short. "
             "Link progress_url immediately. No Done message or review follow-up is needed. "
             "For standalone scans, excerpt reviews or specified shots, call inventory first. "
             "Only in those workflows, use select_folder for a "

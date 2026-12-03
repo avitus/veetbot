@@ -535,6 +535,7 @@ class Editor:
         brief: str = "",
         *,
         current_ids: set[str] | None = None,
+        screened: tuple[Shot, ...] | None = None,
     ) -> dict[str, Any]:
         """Rank reviewed ranges locally; only validated frame selections leave the Mac."""
         from final_cut.observations import rank
@@ -569,7 +570,7 @@ class Editor:
                     r.clip == candidate["clip"]
                     and r.first <= candidate["first"]
                     and r.end >= candidate["end"]
-                    for r in ranges
+                    for r in (screened if screened is not None else ranges)
                 )
             ]
             if missing:
@@ -624,7 +625,9 @@ class Editor:
         additional_candidates = []
         if sweep:
             if remaining:
-                additional_candidates = shortlist(pool, reviewed=tuple(ranges))
+                additional_candidates = shortlist(
+                    pool, reviewed=screened if screened is not None else tuple(ranges)
+                )
             measurements = sweep.reasons(selected)
             reasons = [
                 {**row, **measurement}
@@ -643,11 +646,28 @@ class Editor:
         }
 
     @media.reply_budget(media.PREVIEW_TIMEOUT)
-    def cut(self, grant: str, shots: list[Shot], parent: str | None = None) -> dict[str, Any]:
+    def cut(
+        self,
+        grant: str,
+        shots: list[Shot],
+        parent: str | None = None,
+        *,
+        stability_checked: bool = False,
+    ) -> dict[str, Any]:
         clips = self.clips(grant)
         fps = validate(shots, clips)
         project = self.state / grant
+        if parent:
+            previous = json.loads((project / parent / "plan.json").read_bytes())
+            if previous.get("stability_checked"):
+                from final_cut.stability import check_revision
+
+                check_revision(
+                    self, grant, shots, [Shot.model_validate(s) for s in previous["shots"]], clips
+                )
+                stability_checked = True
         plan = {
+            **({"stability_checked": True} if stability_checked else {}),
             "schema": 2,
             "grant": grant,
             "parent": parent,

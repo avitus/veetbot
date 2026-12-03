@@ -98,7 +98,10 @@ def queue_problem(
     response = exchange(endpoint, Capabilities(operation="capabilities"), deadline)
     version = response.get("editing_protocol")
     if type(version) is int and version == EDITING_PROTOCOL:
-        if require_reel and response.get("highlight_reel") is not True:
+        if require_reel and (
+            response.get("highlight_reel") is not True
+            or response.get("stability_screening") is not True
+        ):
             return {"status": "worker_update_required", "next_step": UPDATE_WORKER}
         return None
     if grant and not require_reel and response == {"error": LEGACY_REFUSAL}:

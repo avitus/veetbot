@@ -6,7 +6,7 @@ import threading
 from collections.abc import Callable
 from typing import Any, Protocol
 
-from final_cut import media
+from final_cut import media, stability
 from final_cut.editor import Editor, FolderTooLargeError, InventoryTimeoutError
 from final_cut.plan import Shot
 from final_cut.protocol import Cut, Excerpt, HighlightReel, Recommend
@@ -20,7 +20,7 @@ def make_preview(
     editor: Editor,
     grant: str,
     request: HighlightReel,
-    execute: Callable[[Excerpt | Recommend | Cut], dict[str, Any]],
+    execute: Callable[[Excerpt | Recommend | Cut, tuple[Shot, ...] | None], dict[str, Any]],
     stage: ReelStage,
     stopping: threading.Event,
 ) -> dict[str, Any] | None:
@@ -58,60 +58,114 @@ def make_preview(
 
     candidates = coverage.get("motion_audio", {}).get("candidates", [])
     evidence: list[str] = []
-    reviewed: set[tuple[str, int, int]] = set()
-    while not stopping.is_set():
-        added = False
-        total = min(64, len(evidence) + len(candidates))
+    examined: list[Shot] = []
+    eligible: list[Shot] = []
+    native = stability.NativeSession()
+    methods: dict[str, int] = {}
+    excluded = trimmed = 0
+    ranked: dict[str, Any] = {}
+    while candidates and len(evidence) < 64 and len(examined) < 128 and not stopping.is_set():
         for candidate in candidates:
             if stopping.is_set():
                 return None
-            shot = Shot(clip=candidate["clip"], first=candidate["first"], end=candidate["end"])
-            key = (shot.clip, shot.first, shot.end)
-            if key in reviewed or len(evidence) == 64:
+            if len(evidence) == 64 or len(examined) == 128:
+                break
+            original = Shot(clip=candidate["clip"], first=candidate["first"], end=candidate["end"])
+            if original in examined:
                 continue
-            stage("Reviewing excerpts", len(evidence), total)
-            item = execute(Excerpt(operation="excerpt", grant=grant, shot=shot))
-            if "evidence_id" not in item:
-                return {
-                    "stage": "An excerpt could not be reviewed. Check the footage and local model.",
-                    "gaps": [shot.model_dump()],
-                }
-            evidence.append(item["evidence_id"])
-            reviewed.add(key)
-            stage("Reviewing excerpts", len(evidence), total)
-            added = True
-        if not added:
-            return {"stage": "Too little usable footage. Choose a shorter reel or more footage."}
+            examined.append(original)
+            stage("Checking camera stability")
+            try:
+                ranges, method = stability.screen(editor, grant, original, native)
+            except (ValueError, OSError):
+                editor.active(grant)
+                ranges, method = [], "analysis_unavailable"
+            methods[method] = methods.get(method, 0) + 1
+            if not ranges:
+                excluded += 1
+            elif ranges != [original]:
+                trimmed += 1
+            for shot in ranges:
+                if stopping.is_set():
+                    return None
+                if len(evidence) == 64:
+                    break
+                stage("Reviewing excerpts", len(evidence), len(evidence) + 1)
+                item = execute(Excerpt(operation="excerpt", grant=grant, shot=shot), None)
+                if "evidence_id" not in item:
+                    return {
+                        "stage": "An excerpt could not be reviewed. Check the footage and model.",
+                        "gaps": [shot.model_dump()],
+                    }
+                evidence.append(item["evidence_id"])
+                eligible.append(shot)
+                stage("Reviewing excerpts", len(evidence), len(evidence))
         if stopping.is_set():
             return None
-        stage("Choosing highlights")
-        ranked = execute(
-            Recommend(
-                operation="recommend",
-                grant=grant,
-                evidence=evidence,
-                seconds=request.seconds,
-                brief=request.brief,
+        if evidence:
+            stage("Choosing highlights")
+            ranked = execute(
+                Recommend(
+                    operation="recommend",
+                    grant=grant,
+                    evidence=evidence,
+                    seconds=request.seconds,
+                    brief=request.brief,
+                ),
+                tuple(examined),
             )
-        )
-        if "additional_frames_needed" not in ranked:
-            return {
-                "stage": "Footage changed during review. Check the selected sources.",
-                "details": ranked,
-            }
-        if ranked["additional_frames_needed"]:
+            if "additional_frames_needed" not in ranked:
+                return {"stage": "Footage changed during review. Check the selected sources."}
+            if not ranked["additional_frames_needed"]:
+                break
             candidates = ranked["additional_candidates"]
-            continue
-        if stopping.is_set():
-            return None
-        stage("Rendering preview")
-        cut = Cut(operation="cut", grant=grant, shots=ranked["shots"])
-        with media.reply_budget(media.PREVIEW_TIMEOUT, seconds=3600):
-            result = execute(cut)
-        if "preview" not in result:
-            return {
-                "stage": "Coverage changed before rendering. Check the selected sources.",
-                "details": result,
-            }
-        return {**result, "shot_reasons": ranked["shot_reasons"]}
-    return None
+        elif editor.coverage.sweep:
+            from final_cut.motion import shortlist
+
+            _, pool, _ = editor.coverage.sweep.snapshot()
+            candidates = shortlist(pool, reviewed=tuple(examined))
+        else:
+            candidates = []
+        candidates = [
+            c
+            for c in candidates
+            if not any(
+                (c["clip"], c["first"], c["end"]) == (s.clip, s.first, s.end) for s in examined
+            )
+        ]
+    if stopping.is_set():
+        return None
+    report = {
+        "stability_methods": methods,
+        "screened_ranges": len(examined),
+        "excluded_ranges": excluded,
+        "trimmed_ranges": trimmed,
+    }
+    if examined and methods.get("analysis_unavailable") == len(examined):
+        return {
+            "stage": "Camera stability could not be measured on the selected footage.",
+            **report,
+        }
+    if not eligible:
+        return {"stage": "The screened footage contains no usable stable range.", **report}
+    if not ranked.get("shots") or (
+        ranked["additional_frames_needed"] and not (excluded or trimmed)
+    ):
+        return {
+            "stage": "Too little usable footage. Choose a shorter reel or more footage.",
+            **report,
+        }
+    cut = Cut(operation="cut", grant=grant, shots=ranked["shots"])
+    if not all(stability.contains(eligible, shot) for shot in cut.shots):
+        raise ValueError("The automatic cut exceeds its stability-checked footage.")
+    stage("Rendering preview")
+    with media.reply_budget(media.PREVIEW_TIMEOUT, seconds=3600):
+        result = execute(cut, tuple(examined))
+    if "preview" not in result:
+        return {"stage": "Coverage changed before rendering. Check the selected sources."}
+    return {
+        **result,
+        "shot_reasons": ranked["shot_reasons"],
+        **report,
+        "additional_frames_needed": ranked["additional_frames_needed"],
+    }
