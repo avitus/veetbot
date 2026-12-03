@@ -1,0 +1,224 @@
+"""Grant-bound adapters for installed pixel analyzers and Final Cut's native evidence."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import math
+import subprocess
+import sys
+from collections.abc import Callable
+from dataclasses import asdict
+from fractions import Fraction
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+
+from final_cut import media, stability
+from final_cut.coverage import _decode
+from final_cut.editor import Editor, write_json
+from final_cut.plan import Clip, Shot
+from task_library import catalogue, lookup
+from task_library.video import Box, Samples, Span, analyze, append_span, checked_spans
+
+FOCUS = "video.subject_sharpness"
+STABILITY = "video.camera_stability"
+
+
+def installed() -> list[dict[str, str]]:
+    return [asdict(task) for task in catalogue() if task.inputs == "video.gray8.v1"]
+
+
+def revisions() -> dict[str, str]:
+    return {name: lookup(name).revision for name in (STABILITY, FOCUS)}
+
+
+def faces(raw: bytes, width: int, height: int, count: int) -> tuple[Box | None, ...]:
+    if sys.platform != "darwin":
+        return ()
+    try:
+        media.run(["/usr/bin/xcode-select", "-p"], timeout=5)
+        result = subprocess.run(
+            [
+                "/usr/bin/swift",
+                str(Path(__file__).with_name("locate_faces.swift")),
+                str(width),
+                str(height),
+            ],
+            input=raw,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            check=True,
+            timeout=min(20, media.media_time_left() or 20),
+            env=media.environment(),
+        )
+        rows = json.loads(result.stdout)
+        if not isinstance(rows, list) or len(rows) != count:
+            return ()
+        boxes: list[Box | None] = []
+        for row in rows:
+            if row is None:
+                boxes.append(None)
+                continue
+            x, y, right, bottom = row
+            if not (0 <= x < right <= width and 0 <= y < bottom <= height):
+                return ()
+            boxes.append((x, y, right, bottom))
+        return tuple(boxes)
+    except (OSError, ValueError, TypeError, subprocess.SubprocessError):
+        return ()
+
+
+def _sample_range(
+    directory: int, project: Path, clip: Clip, shot: Shot, name: str, active: Callable[[], None]
+) -> tuple[list[Span], str]:
+    fps = Fraction(clip.fps)
+    hz = min(Fraction(6), fps)
+    scale = min(1.0, 768 / max(clip.width, clip.height))
+    width, height = max(2, round(clip.width * scale)), max(2, round(clip.height * scale))
+    total = math.ceil((shot.end - shot.first) * hz / fps)
+    with (
+        media.inspection_clip(directory, clip, shot, project) as (local, interval),
+        media.edit_source(directory, local) as source,
+    ):
+        raw = _decode(
+            [
+                "ffmpeg",
+                "-nostdin",
+                "-v",
+                "error",
+                "-xerror",
+                "-threads",
+                "2",
+                "-ss",
+                f"{float(interval.first / fps):.9f}",
+                *media.source_args(source.fileno()),
+                "-map",
+                "0:v:0",
+                "-an",
+                "-vf",
+                f"trim=end_frame={shot.end - shot.first},"
+                f"select=eq(n\\,floor(selected_n*{fps / hz})),"
+                f"scale={width}:{height}:flags=area,format=gray",
+                "-fps_mode",
+                "passthrough",
+                "-threads",
+                "1",
+                "-frames:v",
+                str(total),
+                "-f",
+                "rawvideo",
+                "pipe:1",
+            ],
+            source.fileno(),
+            90,
+            active,
+            max_bytes=total * width * height,
+        )
+    if len(raw) != total * width * height:
+        raise ValueError("Incomplete subject-detail decode.")
+    frames = np.frombuffer(raw, np.uint8).reshape(total, height, width)
+    boxes = faces(raw, width, height, total) if name == FOCUS else ()
+    spans = analyze(name, Samples(frames, shot.first, shot.end, fps, hz, boxes))
+    method = "source_frames"
+    if name == FOCUS:
+        if any(boxes):
+            method = "vision_faces_and_subject_detail"
+        elif boxes:
+            method = "subject_regions"
+        else:
+            method = "subject_regions_no_face_detector"
+    return spans, method
+
+
+def run_range(
+    editor: Editor, grant: str, name: str, shot: Shot, native: stability.NativeSession | None = None
+) -> dict[str, Any]:
+    task = lookup(name)
+    if task.inputs != "video.gray8.v1":
+        raise ValueError("Choose an installed video analyzer.")
+    clip = editor.clips(grant).get(shot.clip)
+    if clip is None:
+        raise ValueError("Unknown source clip.")
+    fps = Fraction(clip.fps)
+    if shot.end > clip.frames or shot.end - shot.first > fps * 15:
+        raise ValueError("Choose up to 15 seconds inside one source clip.")
+
+    def active() -> None:
+        editor.active(grant)
+        media.media_time_left()
+
+    with (
+        editor.directory(grant) as (directory, _),
+        media.source(directory, clip.name, clip.fingerprint, clip.source_ctime_ns),
+    ):
+        if name == STABILITY:
+            good, method = stability.screen(
+                editor, grant, shot, native or stability.NativeSession()
+            )
+            spans: list[Span] = []
+            cursor = shot.first
+            for item in good:
+                append_span(spans, cursor, item.first, "excluded")
+                append_span(spans, item.first, item.end, "usable")
+                cursor = item.end
+            append_span(spans, cursor, shot.end, "excluded")
+        else:
+            project = editor.state / grant
+            key = hashlib.sha256(
+                json.dumps(
+                    [
+                        "sample-v2",
+                        task.revision,
+                        clip.model_dump(),
+                        shot.first,
+                        shot.end,
+                        sys.platform,
+                    ],
+                    sort_keys=True,
+                ).encode()
+            ).hexdigest()
+            cache = project / "video-tasks" / (key[:2] + ".json")
+            try:
+                with cache.open("rb") as stream:
+                    saved = json.loads(stream.read(65_537))
+                if saved["key"] == key:
+                    result = saved["report"]
+                    checked_spans([Span(**r) for r in result["ranges"]], shot.first, shot.end)
+                    if (result["task"], result["revision"], result["clip"]) == (
+                        name,
+                        task.revision,
+                        shot.clip,
+                    ):
+                        active()
+                        return dict(result)
+            except (FileNotFoundError, KeyError, TypeError, ValueError):
+                pass
+            spans, method = _sample_range(directory, project, clip, shot, name, active)
+        report = {
+            "task": name,
+            "revision": task.revision,
+            "method": method,
+            "clip": shot.clip,
+            "frames_by_assessment": {
+                state: sum(span.end - span.first for span in spans if span.state == state)
+                for state in ("usable", "excluded", "uncertain")
+            },
+            "ranges": [asdict(span) for span in spans],
+        }
+        with (
+            editor.grant_lock(grant),
+            media.source(directory, clip.name, clip.fingerprint, clip.source_ctime_ns),
+        ):
+            if name != STABILITY and not (
+                sys.platform == "darwin" and method.endswith("no_face_detector")
+            ):
+                cache.parent.mkdir(exist_ok=True)
+                write_json(cache, {"key": key, "report": report})
+        return report
+
+
+def focus_ranges(editor: Editor, grant: str, shot: Shot) -> tuple[list[Span], str]:
+    report = run_range(editor, grant, FOCUS, shot)
+    return [Span(**value) for value in report["ranges"]], report["method"]

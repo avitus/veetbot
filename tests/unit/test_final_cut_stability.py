@@ -93,6 +93,30 @@ def test_revision_only_reuses_frames_inside_its_parent(monkeypatch: pytest.Monke
     scan.assert_called_once()
 
 
+def test_focus_checked_revision_rejects_soft_frames_added_at_a_join(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from unittest.mock import Mock
+
+    from final_cut import stability, video_tasks
+    from final_cut.plan import Clip
+    from task_library.video import Span
+
+    shot = Shot(clip=CLIP, first=55, end=110)
+    parent = [shot.model_copy(update={"end": 100})]
+    clips: dict[str, Clip] = {CLIP: Mock(fps="24")}
+    monkeypatch.setattr(stability, "screen", lambda e, g, s, n: ([s], "local_motion"))
+    check = Mock(
+        return_value=([Span(76, 100, "usable"), Span(100, 110, "excluded")], "subject_regions")
+    )
+    monkeypatch.setattr(video_tasks, "focus_ranges", check)
+    stability.check_revision(Mock(), "grant", parent, parent, clips, focus=True)
+    check.assert_not_called()
+    with pytest.raises(ValueError, match="out-of-focus"):
+        stability.check_revision(Mock(), "grant", [shot], parent, clips, focus=True)
+    assert check.call_args.args[-1] == shot.model_copy(update={"first": 76})
+
+
 @pytest.mark.parametrize("unavailable", ["toolchain", "timeline", "export"])
 def test_final_cut_unavailable_does_not_repeat_failed_ui_control(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, unavailable: str

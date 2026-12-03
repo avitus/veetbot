@@ -24,6 +24,7 @@ import numpy as np
 
 from final_cut import media
 from final_cut.plan import Clip, Shot, timeline
+from task_library.video import Samples, analyze
 
 if TYPE_CHECKING:
     from final_cut.editor import Editor
@@ -343,43 +344,8 @@ def picture_ranges(proxy: Path, shot: Shot, fps: Fraction) -> list[Shot]:
     frames = np.frombuffer(raw, dtype=np.uint8).reshape(-1, 96, 160)
     if not len(frames) or abs(len(frames) - expected) >= 1:
         raise ValueError("Incomplete stability decode.")
-    if len(frames) < 2:
-        return []
-    # Spatially separated crops limit the influence of a subject moving across the center.
-    window = np.outer(np.hanning(64), np.hanning(64))
-    tiles = np.stack([frames[:, y : y + 64, x : x + 64] for y in (0, 32) for x in (0, 96)], axis=1)
-    spectra = np.fft.rfft2((tiles - tiles.mean(axis=(-1, -2), keepdims=True)) * window)
-    cross = spectra[1:] * spectra[:-1].conj()
-    corr = np.fft.irfft2(cross / np.maximum(abs(cross), 1e-8), s=(64, 64), axes=(-2, -1))
-    flat = corr.reshape((len(frames) - 1, 4, 4096))
-    peaks = flat.argmax(axis=2)
-    shifts = np.stack((peaks % 64, peaks // 64), axis=2)
-    shifts = ((shifts + 32) % 64 - 32) / np.array([160, 96])
-    confidence = flat.max(axis=2)
-    excluded = []
-    last = None
-    for i, (vectors, scores) in enumerate(zip(shifts, confidence, strict=True), 1):
-        good = vectors[scores >= 0.15]
-        displacement = np.median(good, axis=0) if len(good) >= 2 else None
-        if displacement is None:
-            # Very low texture can be genuinely static. Moving, untrackable frames are uncertain.
-            bad = np.abs(frames[i].astype(float) - frames[i - 1]).mean() > 3.0
-        else:
-            # Speeds are fractions of the image per second. A smooth pan has little acceleration.
-            speed = float(hz) * np.linalg.norm(displacement)
-            spread = float(hz) * np.median(np.linalg.norm(good - displacement, axis=1))
-            jump = 0 if last is None else float(hz) * np.linalg.norm(displacement - last)
-            bad = speed > 0.72 or jump > 0.30 or spread > 0.42
-        if bad:
-            # Leave room on either side of the unstable frame pair for the camera to settle.
-            excluded.append(
-                (
-                    shot.first + math.floor(((i - 1) / hz - Fraction(1, 5)) * fps),
-                    shot.first + math.ceil((i / hz + Fraction(1, 5)) * fps),
-                )
-            )
-        last = displacement
-    return remaining_ranges(shot, excluded)
+    spans = analyze("video.camera_stability", Samples(frames, shot.first, shot.end, fps, hz))
+    return [Shot(clip=shot.clip, first=r.first, end=r.end) for r in spans if r.state == "usable"]
 
 
 def screen(
@@ -419,7 +385,13 @@ def contains(ranges: list[Shot], shot: Shot) -> bool:
 
 
 def check_revision(
-    editor: Editor, grant: str, shots: list[Shot], parent: list[Shot], clips: dict[str, Clip]
+    editor: Editor,
+    grant: str,
+    shots: list[Shot],
+    parent: list[Shot],
+    clips: dict[str, Clip],
+    *,
+    focus: bool = False,
 ) -> None:
     session = NativeSession()
     for shot in shots:
@@ -441,6 +413,16 @@ def check_revision(
                     raise ValueError(
                         "The requested revision includes unstable or unverified footage."
                     )
+
+                if focus:
+                    from final_cut.video_tasks import focus_ranges
+
+                    spans, _ = focus_ranges(editor, grant, analysis)
+                    if any(
+                        s.state == "excluded" and s.first < piece.end and s.end > piece.first
+                        for s in spans
+                    ):
+                        raise ValueError("The requested revision includes out-of-focus footage.")
 
 
 if __name__ == "__main__":

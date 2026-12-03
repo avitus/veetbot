@@ -136,6 +136,8 @@ def map_discovered_tools(
             classification = (config.side_effect, config.risk, config.idempotency)
             if paired_editor and remote.name in {
                 "inventory",
+                "list_analyzers",
+                "analyze_range",
                 "excerpt",
                 "recommend",
                 "review_excerpts",

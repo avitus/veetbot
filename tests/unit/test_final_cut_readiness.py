@@ -394,7 +394,13 @@ def test_operator_protocol_check_requires_no_folder_or_media(tmp_path: Path) -> 
 
     path = tmp_path / "mac.sock"
     with peer(
-        path, lambda r: {"editing_protocol": 1, "highlight_reel": True, "stability_screening": True}
+        path,
+        lambda r: {
+            "editing_protocol": 1,
+            "highlight_reel": True,
+            "stability_screening": True,
+            "subject_sharpness": True,
+        },
     ) as calls:
         check = subprocess.run(
             [sys.executable, "-m", "final_cut.server", "--check-worker", str(path)],

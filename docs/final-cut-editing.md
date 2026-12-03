@@ -28,6 +28,21 @@ shortfall. Each job screens up to 128 nominated ranges and ranks up to 64
 reviewed excerpts. If all candidates are excluded, the job reports insufficient usable
 footage. Extending a screened cut checks newly included frames.
 
+The initial folder scan also measures subject detail before nominating ranges. The
+Mac checks nominated footage at higher resolution and uses Apple Vision face rectangles
+when available. A sharp subject can have a soft background. Repeated soft samples trim
+the affected portion of a take. Uncertain intervals are considered after sharper options.
+The receipt reports source-frame counts for shake, softness and uncertain focus. Frames
+are relative to each source. A sampling boundary approximates when focus changed.
+The automatic edit drops focus fragments shorter than one second, while a whole stable
+source range under one second can still qualify. The job reports frames removed for
+softness and for fragment length separately.
+
+To inspect one range, use `list_analyzers` and `analyze_range` under the existing folder
+grant. The Mac reports the installed revision, measurement method and frame intervals.
+Veetbot can author another package with its existing release-pinned code tools.
+Use `code.read` on `src/task_library/README.md` for the package format and fixture command.
+
 Leave **Share transcripts and descriptions with the chat model** unchecked
 to keep those notes local. Source media, contact sheets, proxies and renders
 stay on the Mac. Standalone scans and reviews can reuse the selection.
@@ -236,7 +251,7 @@ from the hosted connector environment with its configured socket:
 python -m final_cut.server --check-worker "$AGENT_FINAL_CUT_SOCKET"
 ```
 
-The check verifies the protocol version and the worker’s highlight reel and stability screening capabilities. It can run without a selected folder and does not
+The check verifies the protocol version and the worker’s highlight reel, stability and subject-sharpness capabilities. It can run without a selected folder and does not
 open a picker or submit an edit. If an older Mac already supports background
 jobs, Chat can verify that support with a read-only job lookup under the
 current grant. Looking up an existing job receipt goes directly to the Mac,

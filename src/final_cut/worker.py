@@ -36,6 +36,7 @@ from final_cut.plan import Shot, revised
 from final_cut.protocol import (
     EDITING_PROTOCOL,
     REQUEST,
+    AnalyzeRange,
     Capabilities,
     Cut,
     Excerpt,
@@ -43,6 +44,7 @@ from final_cut.protocol import (
     HighlightReel,
     Inventory,
     JobStatus,
+    ListAnalyzers,
     Recommend,
     Request,
     ReviewExcerpts,
@@ -60,11 +62,16 @@ def dispatch(
     media_lock: LockType | None = None,
     acknowledgement: contextlib.ExitStack | None = None,
 ) -> dict[str, Any]:
+    if isinstance(request, ListAnalyzers):
+        from final_cut.video_tasks import installed
+
+        return {"tasks": installed()}
     if isinstance(request, Capabilities):
         return {
             "editing_protocol": EDITING_PROTOCOL,
             "highlight_reel": True,
             "stability_screening": True,
+            "subject_sharpness": True,
         }
     if isinstance(request, HighlightReel):
         raise ValueError("Use the editing queue for this operation.")
@@ -89,6 +96,7 @@ def dispatch(
 def _dispatch_media(
     editor: Editor,
     request: Inventory
+    | AnalyzeRange
     | Recommend
     | Cut
     | Revision
@@ -99,6 +107,11 @@ def _dispatch_media(
     *,
     screened: tuple[Shot, ...] | None = None,
 ) -> dict[str, Any]:
+    if isinstance(request, AnalyzeRange):
+        from final_cut.video_tasks import run_range
+
+        with media.reply_budget("Video analysis timed out."):
+            return run_range(editor, request.grant, request.task, request.shot)
     if isinstance(request, Inventory):
         try:
             inventory = editor.inventory()

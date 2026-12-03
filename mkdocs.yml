@@ -507,4 +507,5 @@ nav:
       - "ADR-0365 — Bounded stale workflow extraction recovery": adr/0365-bounded-stale-workflow-extraction-recovery.md
       - "ADR-0366 — Investigate recurring service errors": adr/0366-recurring-error-investigations.md
       - "ADR-0367 — Report an outbound call in the chat that requested it": adr/0367-call-summaries-in-browser-bound-chats.md
+      - "ADR-0368 — Repository task library": adr/0368-repository-task-library.md
   - Changelog: changelog.md

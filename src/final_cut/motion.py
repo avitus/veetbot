@@ -16,6 +16,8 @@ from pydantic import Field
 
 from final_cut import media
 from final_cut.plan import Clip, Shot, Strict
+from task_library import lookup
+from task_library.video.subject_sharpness.task import classify
 
 if TYPE_CHECKING:
     from final_cut.editor import Editor
@@ -23,6 +25,8 @@ if TYPE_CHECKING:
 
 class Measures(Strict):
     video_samples: int = Field(gt=0)
+    sharp_pct: float = Field(default=0, ge=0, le=100)
+    soft_pct: float = Field(default=0, ge=0, le=100)
     local_motion: float = Field(ge=0, le=100)
     reversal_pct: float = Field(ge=0, le=100)
     active_audio_pct: float | None = Field(ge=0, le=100)
@@ -68,7 +72,7 @@ def measure(fd: int, clip: Clip, shot: Shot, check: Callable[[], None]) -> Measu
             "-map",
             "0:v:0",
             "-vf",
-            f"fps={hz}:round=up,scale={width}:{height}:flags=area,format=gray",
+            f"fps={hz}:round=up,scale={width * 4}:{height * 4}:flags=area,format=gray",
             "-threads",
             "1",
             "-c:v",
@@ -80,11 +84,13 @@ def measure(fd: int, clip: Clip, shot: Shot, check: Callable[[], None]) -> Measu
         fd,
         180,
         check,
-        max_bytes=(math.ceil(duration * hz) + 2) * width * height,
+        max_bytes=(math.ceil(duration * hz) + 2) * width * height * 16,
     )
-    pictures = np.frombuffer(raw, dtype=np.uint8).reshape(-1, height, width).astype(np.int16)
+    gray_frames = np.frombuffer(raw, dtype=np.uint8).reshape(-1, height * 4, width * 4)
+    pictures = gray_frames.reshape(-1, height, 4, width, 4).mean(axis=(2, 4)).astype(np.int16)
     if len(pictures) < max(1, math.floor(duration * hz)):
         raise ValueError("Incomplete motion decode.")
+    focus = [classify(frame, None) for frame in gray_frames[::3]]
     motion = reversals = 0.0
     if len(pictures) > 1:
         # Compare aligned patches across the frame. Translation that explains the whole
@@ -179,6 +185,8 @@ def measure(fd: int, clip: Clip, shot: Shot, check: Callable[[], None]) -> Measu
         high = round(100 * float((np.abs(samples) >= 0.98).mean()), 2)
     return Measures(
         video_samples=len(pictures),
+        sharp_pct=round(100 * focus.count("usable") / len(focus), 2),
+        soft_pct=round(100 * focus.count("excluded") / len(focus), 2),
         local_motion=round(motion, 3),
         reversal_pct=round(reversals, 2),
         active_audio_pct=active,
@@ -190,7 +198,9 @@ def priority(m: Measures) -> float:
     # Rank coordinated motion and audible natural sound, discount oscillating camera
     # motion and near-full-scale audio. These are screening cues, not subject labels.
     return (
-        min(m.local_motion, 15) * 3
+        m.sharp_pct * 0.15
+        - m.soft_pct * 0.45
+        + min(m.local_motion, 15) * 3
         + (m.active_audio_pct or 0) * 0.12
         - m.reversal_pct * 0.45
         - min(m.high_audio_pct or 0, 5) * 2
@@ -274,7 +284,12 @@ class MotionSweep:
         return shot.clip, shot.first, shot.end
 
     def _path(self, shot: Shot) -> Path:
-        return self.directory / "motion-v1" / shot.clip / f"{shot.first}-{shot.end}.json"
+        return (
+            self.directory
+            / ("motion-v2-" + lookup("video.subject_sharpness").revision[:16])
+            / shot.clip
+            / f"{shot.first}-{shot.end}.json"
+        )
 
     def scan(self, editor: Editor, grant: str, cancel: threading.Event) -> None:
         from final_cut.coverage import ScanCancelledError

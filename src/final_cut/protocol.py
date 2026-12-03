@@ -15,6 +15,17 @@ class Capabilities(Strict):
     operation: Literal["capabilities"]
 
 
+class ListAnalyzers(Strict):
+    operation: Literal["list_analyzers"]
+
+
+class AnalyzeRange(Strict):
+    operation: Literal["analyze_range"]
+    grant: Handle
+    task: Annotated[str, Field(pattern=r"^[a-z][a-z0-9_]*[.][a-z][a-z0-9_]*$", max_length=100)]
+    shot: Shot
+
+
 class Select(Strict):
     operation: Literal["select"]
 
@@ -85,6 +96,8 @@ class Handoff(Strict):
 
 Request = Annotated[
     Capabilities
+    | ListAnalyzers
+    | AnalyzeRange
     | Select
     | Inventory
     | Excerpt
