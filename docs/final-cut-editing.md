@@ -161,7 +161,8 @@ seconds longer and cut the last interview answer.” Each revision returns
 a new preview. If a preview is damaged, ask to render the same edit again.
 Review and approve the replacement version before delivery. Once satisfied, say, “Deliver this version and open its
 project in Final Cut.” Veetbot returns the local movie and editable XML links.
-The movie uses the approved preview's exact bytes.
+The movie uses the approved preview's exact bytes. Delivery waits for Veetbot’s private
+analysis instance to close before sending the project to Final Cut.
 There is no Final Cut Share click. The version's new library links to the originals or their local
 constant-rate working files. Keep both in place through import and reconciliation. Final Cut resolves links when it opens the project.
 

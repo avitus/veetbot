@@ -841,39 +841,53 @@ class Editor:
         return self.cut(grant, revised(self.plan(grant, version), changes), version)
 
     def deliver(self, grant: str, version: str) -> dict[str, Any]:
+        from final_cut.stability import analysis_idle
+
         shots = self.plan(grant, version)
         dest = self.state / grant / version
         preview = dest / "preview.mp4"
-        if not preview_verified(dest):
-            raise ValueError(
-                "The approved preview changed. Render the same edit and approve its new preview."
-            )
         movie = dest / "movie.mp4"
-        with self.grant_lock(grant):
-            with self.directory(grant) as (fd, _):
-                clips = self.clips(grant)
-                validate(shots, clips)
-                for cid in {shot.clip for shot in shots}:
-                    c = clips[cid]
-                    with media.source(fd, c.name, c.fingerprint, c.source_ctime_ns):
-                        if c.working_file:
-                            media.copy_fingerprint(c, Path(c.working_file))
-            # The approved preview is already the full resolution, decoded-and-verified render.
-            if not movie.exists():
-                os.link(preview, movie)
-            if not movie.samefile(preview):
-                raise ValueError("The delivered file changed on disk. Check the existing movie.")
-            launch = self._start_import(dest, version)
+        # A replay only reads the existing import receipt. A new handoff must exclude the
+        # private GUI until Launch Services has accepted the document for the editing app.
+        handoff = (
+            contextlib.nullcontext(None)
+            if (dest / "import-requested").exists()
+            else analysis_idle(self.state, "Final Cut analysis is still closing. Retry delivery.")
+        )
+        with handoff as lease:
+            self.active(grant)
+            if not preview_verified(dest):
+                raise ValueError(
+                    "The approved preview changed. Render the same edit "
+                    "and approve its new preview."
+                )
+            with self.grant_lock(grant):
+                with self.directory(grant) as (fd, _):
+                    clips = self.clips(grant)
+                    validate(shots, clips)
+                    for cid in {shot.clip for shot in shots}:
+                        c = clips[cid]
+                        with media.source(fd, c.name, c.fingerprint, c.source_ctime_ns):
+                            if c.working_file:
+                                media.copy_fingerprint(c, Path(c.working_file))
+                # The approved preview is already the full resolution, decoded-and-verified render.
+                if not movie.exists():
+                    os.link(preview, movie)
+                if not movie.samefile(preview):
+                    raise ValueError(
+                        "The delivered file changed on disk. Check the existing movie."
+                    )
+                launch = self._start_import(dest, version, lease) if lease is not None else None
 
-        # Revocation can proceed once the Open Document request has been handed to the OS.
-        if launch is not None:
-            try:
-                if launch.wait(timeout=10) != 0:
+            # Revocation can proceed once the Open Document request has been handed to the OS.
+            if launch is not None:
+                try:
+                    if launch.wait(timeout=10) != 0:
+                        (dest / "launch-failed").touch()
+                except subprocess.TimeoutExpired:
+                    launch.kill()
+                    launch.wait()
                     (dest / "launch-failed").touch()
-            except subprocess.TimeoutExpired:
-                launch.kill()
-                launch.wait()
-                (dest / "launch-failed").touch()
         self.active(grant)
         status = "Unconfirmed. Export this project as XML from Final Cut, then reconcile."
         if (dest / "confirmed").exists():
@@ -893,7 +907,7 @@ class Editor:
         }
 
     @staticmethod
-    def _start_import(dest: Path, version: str) -> subprocess.Popen[bytes] | None:
+    def _start_import(dest: Path, version: str, lease: int) -> subprocess.Popen[bytes] | None:
         receipt = dest / "import-requested"
         if receipt.exists():
             return None
@@ -910,6 +924,7 @@ class Editor:
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
                 env=media.environment(),
+                pass_fds=(lease,),
             )
         except OSError:
             (dest / "launch-failed").touch()

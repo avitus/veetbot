@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import fcntl
 import json
 import math
@@ -13,6 +14,7 @@ import tempfile
 import threading
 import uuid
 import xml.etree.ElementTree as ET
+from collections.abc import Iterator
 from dataclasses import dataclass
 from fractions import Fraction
 from pathlib import Path
@@ -256,15 +258,23 @@ def clear_native_scratch(scratch: Path) -> None:
         shutil.rmtree(scratch)
 
 
-def cleanup_analysis(state: Path) -> None:
+@contextlib.contextmanager
+def analysis_idle(state: Path, timeout_message: str) -> Iterator[int]:
+    """Exclude new private Final Cut instances until the caller releases the handoff."""
     with (
-        media.reply_budget(
-            "Private analysis is still active. Retry cleanup before downgrading.", seconds=210
-        ),
+        media.reply_budget(timeout_message, seconds=210),
         (state / "native-stability.lock").open("a+b") as lease,
     ):
         media.acquire_lock(lease, fcntl.LOCK_EX)
         clear_native_scratch(state / "native-stability-work")
+        yield lease.fileno()
+
+
+def cleanup_analysis(state: Path) -> None:
+    with analysis_idle(
+        state, "Private analysis is still active. Retry cleanup before downgrading."
+    ):
+        pass
 
 
 def _guard() -> None:
