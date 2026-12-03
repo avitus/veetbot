@@ -584,3 +584,18 @@ and notification commit together under the existing owner lock. The push uses
 fixed wording for completed, failed or unresolved linked runs. Repeated checks
 of that fingerprint on that release deliver once. The CLI can recompute current
 observations and the chat can read the initial findings through `run.inspect`.
+
+## MCP cleanup sandbox replay (ADR-0370)
+
+The separate opt-in replay service selects one pending investigation for the
+configured owner and installed release. The cleanup event must contain the
+MCPTransportError and CancelledError chain and identify an HTTP transport, or
+predate transport recording. The service runs Veetbot's reviewed regression in
+a fresh offline sandbox. A reproduced verdict requires both passing controls,
+the expected failing variant, pre-release AnyIO task-group cancellation and an
+exact fingerprint match. Three passes record `not_reproduced`. Other completed
+checks record `inconclusive`. A sandbox or database failure leaves the case
+pending. Concurrent ticks share an owner-and-release transaction lock. The
+durable receipt contains the verdict, fingerprint, release and fixture digest.
+The journal also records the transport kind and whether a child HTTP read error
+was present on unwind, without recording exception messages or endpoints.

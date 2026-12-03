@@ -13,7 +13,7 @@ import threading
 from collections.abc import AsyncIterator
 from contextlib import AsyncExitStack, asynccontextmanager
 from types import TracebackType
-from typing import Any, Self
+from typing import Any, NamedTuple, Self
 from urllib.parse import urlsplit
 
 import anyio
@@ -40,6 +40,11 @@ from agent_core.domain.mcp import (
 
 _STDIO_SPAWN_LOCK = threading.Lock()
 type _ExitArguments = tuple[type[BaseException] | None, BaseException | None, TracebackType | None]
+
+
+class _OwnerExit(NamedTuple):
+    failure: BaseException | None
+    http_read_error_on_unwind: bool
 
 
 def _exact_environment_stdio_client(parameters: StdioServerParameters) -> Transport:
@@ -136,7 +141,7 @@ class SDKMCPClient:
         self._http_proxy_url = http_proxy_url
         self._stack: AsyncExitStack | None = None
         self._client: Client | None = None
-        self._owner: asyncio.Task[BaseException | None] | None = None
+        self._owner: asyncio.Task[_OwnerExit] | None = None
         self._ready: asyncio.Future[None] | None = None
         self._shutdown: asyncio.Future[_ExitArguments] | None = None
         self._abort_scope: anyio.CancelScope | None = None
@@ -164,7 +169,7 @@ class SDKMCPClient:
         if self._abort_scope is not None:
             self._abort_scope.cancel()
         try:
-            failure = await asyncio.shield(owner)
+            failure = (await asyncio.shield(owner)).failure
         except asyncio.CancelledError as exc:
             caller = asyncio.current_task()
             if not owner.cancelled() or (caller is not None and caller.cancelling()):
@@ -254,7 +259,7 @@ class SDKMCPClient:
         owner = asyncio.create_task(self._connection_lifetime(ready, shutdown))
         self._owner = owner
 
-        def complete_cancelled_startup(_owner: asyncio.Task[BaseException | None]) -> None:
+        def complete_cancelled_startup(_owner: asyncio.Task[_OwnerExit]) -> None:
             """Wake startup even if shutdown cancelled its owner before its first step."""
             if not ready.done():
                 ready.set_exception(MCPTransportError())
@@ -277,9 +282,10 @@ class SDKMCPClient:
         self,
         ready: asyncio.Future[None],
         shutdown: asyncio.Future[_ExitArguments],
-    ) -> BaseException | None:
+    ) -> _OwnerExit:
         """Enter and unwind every SDK context in this task, isolating its failures."""
         failure: BaseException | None = None
+        http_read_error_on_unwind = False
         exit_arguments: _ExitArguments = (None, None, None)
         try:
             # This scope precedes every SDK scope and exits after all of them. Its
@@ -309,9 +315,14 @@ class SDKMCPClient:
                     except BaseException as exc:
                         if failure is None:
                             failure = exc
+                        elif isinstance(failure, asyncio.CancelledError) and isinstance(
+                            exc, BaseExceptionGroup
+                        ):
+                            # The task group reports its child failure when its context exits.
+                            http_read_error_on_unwind = exc.subgroup(httpx2.ReadError) is not None
         finally:
             self._abort_scope = None
-        return failure
+        return _OwnerExit(failure, http_read_error_on_unwind)
 
     def _request_close(self, arguments: _ExitArguments) -> None:
         """Request shutdown without cancelling callers or an active SDK cleanup."""
@@ -380,8 +391,9 @@ class SDKMCPClient:
         if owner is None:
             return
         self._request_close((exc_type, exc, traceback))
+        http_read_error_on_unwind = False
         try:
-            failure = await asyncio.shield(owner)
+            failure, http_read_error_on_unwind = await asyncio.shield(owner)
         except asyncio.CancelledError as exc:
             caller = asyncio.current_task()
             if not owner.cancelled() or (caller is not None and caller.cancelling()):
@@ -396,7 +408,9 @@ class SDKMCPClient:
         if failure is not None:
             if isinstance(failure, (MCPUnauthorizedError, MCPTransportError)):
                 raise failure
-            raise MCPTransportError from failure
+            raise MCPTransportError(
+                http_read_error_on_unwind=http_read_error_on_unwind
+            ) from failure
 
     async def _close_owned(
         self,

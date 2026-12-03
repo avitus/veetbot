@@ -639,3 +639,28 @@ async def test_a_check_must_name_its_targets_and_skips_files_it_cannot_read(
     )
     assert set(harness.checker.files) == {"src/app.py"}
     assert "Not applied, outside what checks read: docs/new.md" in _text(result)
+
+
+async def test_failed_regression_receipt_identifies_tested_draft_and_filter(
+    harness: Harness,
+) -> None:
+    await _open(harness)
+    await _edit(harness, old="other = 2", new="other = 3")
+    harness.checker.result = CodeCheckResult(
+        passed=False, exit_code=1, output="1 failed", seconds=1
+    )
+    arguments = {
+        "slug": "fix-limit",
+        "kind": "pytest",
+        "targets": ["tests/unit"],
+        "keyword": "cleanup",
+    }
+    result = await harness.test.execute(arguments, _context())
+    draft = await harness.toolset.drafts.current(principal(), "fix-limit")
+    assert result.structured is not None and result.structured["passed"] is False
+    assert result.structured["receipt"] == {
+        **arguments,
+        "release": RELEASE,
+        "draft_digest": draft_digest(draft),
+    }
+    assert draft_digest(draft) in _text(result)

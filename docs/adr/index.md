@@ -41,6 +41,7 @@ title: Architecture Decisions
 - [ADR-0366: Investigate recurring service errors (Accepted for implementation)](0366-recurring-error-investigations.md)
 - [ADR-0367. Report an outbound call in the chat that requested it (Accepted)](0367-call-summaries-in-browser-bound-chats.md)
 - [ADR-0368. Ship agent-authored task packages with Veetbot (Accepted)](0368-repository-task-library.md)
+- [ADR-0370: Reproduce MCP cleanup failures in the release sandbox (Accepted for implementation)](0370-mcp-cleanup-sandbox-replay.md)
 
 ADRs record deliberate architectural decisions. They are canonical Markdown. A
 material architectural change requires a new ADR; requirements in the

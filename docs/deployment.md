@@ -2330,6 +2330,18 @@ recent findings. A journal read failure exits 1 even if the database alarm check
 succeeded. A bounded sample reports `journal_truncated`. The incident scope and
 limits are specified in [operational hardening](plan/operational-hardening.md#automatic-journal-investigations-adr-0366).
 
+The optional MCP replay uses the same owner and database settings from
+`/etc/veetbot/reliability.env` and the installed release's execution socket and
+image tag. Install `deploy/systemd/veetbot-mcp-cleanup-replay.{service,timer}`
+in the system unit directory, reload systemd, and enable and start
+`veetbot-mcp-cleanup-replay.timer` to opt in. Disable and stop the timer to end
+future checks. A tick runs `agent run replay-mcp-cleanup` and prints its verdict,
+`idle` or `busy`. Infrastructure failure exits unsuccessfully and leaves the
+case pending. The owner can inspect the receipt using `run.inspect` with
+the `incidents` operation. The service needs the execution socket and a working
+release-tagged code image. It runs independently of notification delivery.
+
+
 `--check` alone is read-only. Adding `--notify` requires enabled notification
 configuration and writes only alarm transitions and outbox records. Concurrent
 checks do not duplicate alerts; recovery and a later new episode each produce

@@ -39,6 +39,7 @@ from agent_core.bootstrap import (
     build_notification_worker,
     build_schedule_worker,
     build_surface_worker,
+    operator_mcp_cleanup_replay,
     operator_memory_health,
     operator_reliability,
     serve_execution_service,
@@ -97,7 +98,16 @@ from agent_core.observability.reliability import (
 from agent_core.ports.dispatch import WorkerService
 
 RUN_RESERVED_WORDS = frozenset(
-    {"get", "events", "cancel", "export", "latency", "reliability", "browser-report"}
+    {
+        "get",
+        "events",
+        "cancel",
+        "export",
+        "latency",
+        "reliability",
+        "replay-mcp-cleanup",
+        "browser-report",
+    }
 )
 DEFAULT_RUN_WAIT_TIMEOUT_SECONDS = 300.0
 EVENT_READ_TIMEOUT_SECONDS = 30.0
@@ -725,6 +735,23 @@ def run_export(
         typer.echo(str(exc), err=True)
         raise typer.Exit(1) from exc
     typer.echo(artifact.model_dump_json() if json_output else str(artifact.id))
+
+
+@run_app.command("replay-mcp-cleanup")
+def run_mcp_cleanup_replay() -> None:
+    """Replay the reviewed MCP cleanup regression for a matching investigation."""
+    try:
+        verdict = asyncio.run(operator_mcp_cleanup_replay())
+    except ConfigurationError:
+        typer.echo(
+            "MCP cleanup replay requires valid owner, release and socket settings.", err=True
+        )
+        raise typer.Exit(1) from None
+    except Exception as exc:
+        fields = failure_fields(exc, phase="mcp_cleanup_replay")
+        typer.echo(f"MCP cleanup replay unavailable ({fields['error_fingerprint']}).", err=True)
+        raise typer.Exit(1) from None
+    typer.echo(verdict)
 
 
 @run_app.command("reliability")

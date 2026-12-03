@@ -160,6 +160,7 @@ from agent_core.adapters.persistence.integration_secrets import (
 )
 from agent_core.adapters.persistence.jobs import InMemoryJobStore, PostgresJobStore
 from agent_core.adapters.persistence.latency_report import chat_latency_report
+from agent_core.adapters.persistence.mcp_cleanup_replay import replay_pending_cleanup
 from agent_core.adapters.persistence.memory import (
     InMemoryAgentRepository,
     InMemoryApprovalRepository,
@@ -1402,6 +1403,11 @@ DEFAULT_AGENT_INSTRUCTIONS = (
     "cockpit.read's diagnostics for a widget. A tile showing Paused is the device's watchdog, "
     "not a paused schedule. Where enabled, code.read, code.draft, code.test and code.propose "
     "read your source, then change, test and propose it for the owner's review. "
+    "For an owner-requested MCP cleanup diagnosis, inspect incidents. Use the release-matched "
+    "sandbox_case draft and code.read to design a small offline lifecycle experiment. Write the "
+    "pytest with code.draft. Run a control and a one-change regression via code.test. "
+    "Collect the cancellation initiator and first-party cause chain. Distinguish a sandbox trigger "
+    "from its attribution in production. Retain the failing draft and report its check receipt. "
     "When the owner asks you to learn from or remember a named "
     "website, proactively retain useful separate observations with memory.learn after reading "
     "it. Use observations with call_id and an exact 8-512 character quote; omit claim and "
@@ -1783,6 +1789,48 @@ async def operator_reliability(
                     "journal_truncated": truncated,
                     "journal_unavailable": unavailable,
                 }
+            )
+    finally:
+        await engine.dispose()
+
+
+async def operator_mcp_cleanup_replay() -> str:
+    """Replay one matching investigation using the installed release's offline code image."""
+    settings = load_reliability_settings(os.environ)
+    socket = Path(os.environ.get("AGENT_EXECUTION_SERVICE_SOCKET", ""))
+    if not settings.release_id or not socket.is_absolute():
+        raise ConfigurationError("MCP cleanup replay requires a release and execution socket.")
+    client = ExecutionServiceClient(socket)
+    limits = ResourceLimits(
+        cpu_millicores=1000,
+        memory_bytes=512 * 1024**2,
+        pids_max=128,
+        workspace_bytes=1024**3,
+        inodes_max=100_000,
+        wall_clock_seconds=300,
+    )
+    sandbox = code_check_sandbox(
+        client,
+        limits=limits,
+        resolve_image_digest=partial(
+            client.resolve_image_digest, f"veetbot-code-sandbox:{settings.release_id}"
+        ),
+    )
+    ids = random_ids()
+    engine = create_engine(settings.database_url)
+    try:
+        async with asyncio.timeout(330):
+            await assert_schema_revision(engine)
+            return await replay_pending_cleanup(
+                create_session_factory(engine),
+                events_factory=PostgresProcessEventRepository,
+                principal=Principal(
+                    tenant_id=settings.tenant_id, principal_id=settings.principal_id
+                ),
+                release=settings.release_id,
+                checker=SandboxCodeChecker(sandbox, ids),
+                clock=system_clock(),
+                ids=ids,
             )
     finally:
         await engine.dispose()
@@ -3838,7 +3886,11 @@ async def _compose(
         if integration_secrets is not None:
             registry.register(MCPStoredKeyJobRunTool(job_toolset))
     registry.register(RunInspectTool(uow_factory, legacy=True))
-    registry.register(RunInspectTool(uow_factory))
+    registry.register(
+        RunInspectTool(
+            uow_factory, code_release=settings.release_id if settings.code_tools_enabled else None
+        )
+    )
     if settings.code_tools_enabled and settings.code_source_root is not None:
         source_tree = FilesystemSourceTree(
             settings.code_source_root, release_id=settings.release_id

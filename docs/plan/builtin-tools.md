@@ -2138,7 +2138,11 @@ Version 1.1 of `run.inspect` adds `incidents`. With `run.read` and
 `notification.read`, it returns the three most recent investigations for the
 calling tenant and principal, newest first. Each carries its observation time,
 release, fingerprint, safe code evidence, occurrence count and distinct run
-outcomes. Pinned version 1.0 retains its original schema.
+outcomes. An investigation with a completed sandbox replay includes its verdict
+and test SHA-256. A reproduced case describes the trigger observed in the sandbox.
+An owner with code read/write scopes and enabled code tools
+also receives a stable draft slug for the newest qualifying MCP cleanup case on
+the current release. Pinned version 1.0 retains its original schema.
 
 **`code.read`.** It reads `AGENT_CODE_SOURCE_ROOT`, the running release's
 directory. A release has no `.git` and keeps private files beside its source, so
@@ -2161,7 +2165,9 @@ ruff, mypy or the Cockpit tests, with validated repository paths and a validated
 keyword. Networking is off, the root is read-only, the environment is empty and
 the run has no credentials. A timeout or a malformed report is an error, never a
 pass. Tests that need PostgreSQL, Docker or a browser cannot pass here, so a pass
-is partial evidence and hosted CI remains the full verification.
+is partial evidence and hosted CI remains the full verification. A completed
+check includes a receipt naming the release, draft slug and digest, check kind,
+targets and keyword.
 
 **`code.propose`.** It asks the owner through the ordinary `publication` approval,
 which no `tool_rules` entry skips, and shows the whole diff and summary. The

@@ -14,6 +14,7 @@ from uuid import UUID
 from pydantic import BaseModel, ConfigDict
 
 from agent_core.config import RELEASE_ID_PATTERN
+from agent_core.domain.mcp import MCPTransport
 from agent_core.domain.runs import RunStatus
 
 MAX_RECORDS = 1024
@@ -57,6 +58,8 @@ class JournalIncident(BaseModel):
     causes: tuple[str, ...]
     impact: str
     outcome: Literal["failed", "completed", "unresolved"]
+    mcp_transports: tuple[MCPTransport, ...] = ()
+    http_read_error_observations: int = 0
 
 
 @dataclass(frozen=True)
@@ -69,6 +72,8 @@ class JournalFailure:
     location: str | None
     deepest_location: str | None
     causes: tuple[str, ...]
+    mcp_transport: MCPTransport | None = None
+    http_read_error_on_unwind: bool = False
 
 
 def _location(frame: object) -> str | None:
@@ -118,6 +123,7 @@ def journal_failure(line: bytes, tenant: str) -> JournalFailure | None:
         if isinstance(chain, list)
         else ()
     )
+    transport = row.get("mcp_transport")
     return JournalFailure(
         run_id,
         release,
@@ -129,6 +135,12 @@ def journal_failure(line: bytes, tenant: str) -> JournalFailure | None:
         locations[0] if locations else None,
         locations[-1] if locations else None,
         causes,
+        MCPTransport(transport)
+        if name == "mcp_connection_close_failed" and transport in ("http", "stdio")
+        else None,
+        name == "mcp_connection_close_failed"
+        and transport == "http"
+        and row.get("mcp_http_read_error_on_unwind") is True,
     )
 
 
@@ -217,6 +229,8 @@ def investigate(
                 occurrences=len(group),
                 run_outcomes=dict(statuses),
                 causes=sample.causes,
+                http_read_error_observations=sum(r.http_read_error_on_unwind for r in group),
+                mcp_transports=tuple(sorted({r.mcp_transport for r in group if r.mcp_transport})),
                 impact=impact,
                 outcome=outcome,
                 finding=_KNOWN_EVENTS.get(
