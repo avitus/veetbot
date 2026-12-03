@@ -208,7 +208,8 @@ class EditJobs:
             if ticket is None:
                 return
             if self.editor.recorded_grant() == ticket:
-                self.editor.release_selection(ticket, receipt=False)
+                with contextlib.suppress(OSError):
+                    self.editor.release_selection(ticket, receipt=False)
                 return
             with self.db() as db:
                 rows = db.execute(
@@ -227,6 +228,11 @@ class EditJobs:
         with self._admission, self.editor.grant_lock():
             ticket, reel = self.editor.pending_selection()
             if not reel or ticket is None:
+                return None
+            if self.editor.recorded_grant() == ticket:
+                # Post-commit housekeeping may have failed; the new grant is already authoritative.
+                with contextlib.suppress(OSError):
+                    self.editor.release_selection(ticket, receipt=False)
                 return None
             with self.db() as db:
                 row = db.execute(

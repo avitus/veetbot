@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import contextlib
 import json
 import subprocess
 import threading
 import time
+from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 
@@ -59,6 +61,17 @@ class FolderPicker:
         self.reel_deadline: float | None = None
         self.reel_outcomes: dict[str, dict[str, Any]] = {}
         self.stopping = threading.Event()
+        self.manual_reply = False
+
+    @contextlib.contextmanager
+    def hold_manual_reply(self) -> Iterator[None]:
+        # Entered under the picker lock, released after the socket write or a failed handoff.
+        self.manual_reply = True
+        try:
+            yield
+        finally:
+            with self.lock:
+                self.manual_reply = False
 
     def _discard_superseded(self) -> None:
         if self.ticket is None:
@@ -144,6 +157,11 @@ class FolderPicker:
 
     def start(self, *, reel: bool = False, ticket: str | None = None) -> dict[str, Any]:
         self._discard_superseded()
+        if self.manual_reply:
+            message = "The Mac is sending the previous folder choice. Retry after its reply."
+            if reel:
+                raise ValueError(message)
+            return {"status": "editor_busy", "next_step": message}
         active = self.editor.recorded_grant()
         if active is not None and self.reel_outcomes.get(active, {}).get("grant") == active:
             message = "The queue is collecting the previous folder choice. Check reel progress."

@@ -770,3 +770,58 @@ def test_late_folder_cannot_publish_active_grant(
         editor.select(folder, ticket=ticket, deadline=1)
     assert editor.recorded_grant() == prior
     assert not (editor.state / ticket).exists()
+
+
+def test_committed_choice_outlives_marker_cleanup_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    editor = Editor(tmp_path / "state", 0)
+    folder = tmp_path / "raw"
+    folder.mkdir()
+    prior = editor.select(folder)["grant"]
+    ticket = editor.begin_selection(reel=True)
+    pending = editor.state / "pending-selection.json"
+    unlink = Path.unlink
+
+    def fail_cleanup(path: Path, missing_ok: bool = False) -> None:
+        if path == pending:
+            raise OSError("Transient cleanup failure")
+        unlink(path, missing_ok=missing_ok)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "unlink", fail_cleanup)
+        assert editor.select(folder, ticket=ticket)["grant"] == ticket
+        assert editor.active(ticket) == ticket
+        with pytest.raises(ValueError):
+            editor.active(prior)
+
+
+def test_reel_respects_standalone_reply_until_sent(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from unittest.mock import Mock
+
+    from final_cut.picker import FolderPicker
+    from final_cut.protocol import Select
+
+    editor = Editor(tmp_path / "state", 0)
+    folder = tmp_path / "raw"
+    folder.mkdir()
+    panel = Mock(returncode=0)
+    panel.poll.return_value = 0
+    panel.communicate.return_value = (
+        json.dumps({"folder": str(folder), "share_notes": False}).encode(),
+        None,
+    )
+    monkeypatch.setattr("final_cut.picker.subprocess.Popen", lambda *args, **kw: panel)
+    picker = FolderPicker(editor)
+    picker.start()
+    with contextlib.ExitStack() as reply:
+        chosen = worker.dispatch(editor, Select(operation="select"), picker, acknowledgement=reply)
+        with picker.lock, pytest.raises(ValueError, match="reply"):
+            picker.start_reel()
+        assert editor.active(chosen["grant"]) == chosen["grant"]
+    with picker.lock:
+        assert picker.start_reel() != chosen["grant"]
+        picker.stopping.set()
+        picker.close()

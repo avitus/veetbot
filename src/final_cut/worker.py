@@ -47,7 +47,12 @@ from final_cut.reel import ReelStage, make_preview
 
 
 def dispatch(
-    editor: Editor, request: Request, picker: FolderPicker, *, media_lock: LockType | None = None
+    editor: Editor,
+    request: Request,
+    picker: FolderPicker,
+    *,
+    media_lock: LockType | None = None,
+    acknowledgement: contextlib.ExitStack | None = None,
 ) -> dict[str, Any]:
     if isinstance(request, Capabilities):
         return {
@@ -57,12 +62,14 @@ def dispatch(
         }
     if isinstance(request, HighlightReel):
         raise ValueError("Use the editing queue for this operation.")
-    if isinstance(request, Select):
+    if isinstance(request, (Select, Inventory)):
         with picker.lock:
-            return picker.start()
-    if isinstance(request, Inventory):
-        with picker.lock:
-            selection = picker.result()
+            selection = picker.start() if isinstance(request, Select) else picker.result()
+            if selection and "grant" in selection and acknowledgement is not None:
+                acknowledgement.enter_context(picker.hold_manual_reply())
+        if isinstance(request, Select):
+            assert selection is not None
+            return selection
         if selection and selection.get("status") == "awaiting_folder":
             return selection
     if media_lock is None:
@@ -380,7 +387,10 @@ def serve(editor: Editor, endpoint: Path) -> None:
             with jobs.submission(request) as receipt:
                 yield receipt
         else:
-            yield dispatch(editor, request, picker, media_lock=media_lock)
+            with contextlib.ExitStack() as acknowledgement:
+                yield dispatch(
+                    editor, request, picker, media_lock=media_lock, acknowledgement=acknowledgement
+                )
 
     class RPC(socketserver.StreamRequestHandler):
         def handle(self) -> None:

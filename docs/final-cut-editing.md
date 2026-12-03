@@ -129,7 +129,9 @@ restarts inventory and stability screening, and can reuse cached excerpts.
 Existing jobs pause while a reel awaits a new folder. Canceling the selection
 resumes those jobs under the previous grant. The Mac monitors the picker
 independently of the rendering queue and expires an unanswered choice after
-15 minutes. A new reel leaves a completed standalone choice available to its
+15 minutes. If the disk or grant lock is unavailable, the Mac retries releasing
+the pending ticket. Media access resumes after it records the release.
+A new reel leaves a completed standalone choice available to its
 original caller. If the worker restarts
 while that picker is open, the receipt explains how to start a new reel.
 After three worker interruptions without a new checkpoint, the receipt reports

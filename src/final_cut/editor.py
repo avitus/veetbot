@@ -324,6 +324,10 @@ class Editor:
             if ticket is not None and self.pending_selection()[0] != ticket:
                 raise ValueError("Folder access changed. Ask to select the footage folder again.")
             check_deadline(deadline)
+            ended = self.state / "ended-selection.json"
+            if ended.exists() and isinstance(legacy := json.loads(ended.read_bytes()), str):
+                # Scope the earlier single-ticket format before publishing a replacement grant.
+                write_json(ended, {"scope": self.recorded_grant(), "tickets": [legacy]})
             project = self.state / grant
             project.mkdir(mode=0o700)
             write_json(
@@ -341,13 +345,16 @@ class Editor:
                 (project / "grant.json").unlink()
                 project.rmdir()
                 raise
-            (self.state / "ended-selection.json").unlink(missing_ok=True)
-            pending.unlink(missing_ok=True)
+            # Publishing active.json committed the choice. These files are already fenced by scope.
+            with contextlib.suppress(OSError):
+                ended.unlink(missing_ok=True)
+            with contextlib.suppress(OSError):
+                pending.unlink(missing_ok=True)
         return {"grant": grant, "share_notes": share_notes}
 
     def check_selection(self) -> None:
         pending, reel = self.pending_selection()
-        if pending:
+        if pending and self.recorded_grant() != pending:
             error = ReelSelectionPendingError if reel else ValueError
             raise error("Folder selection is incomplete. Ask to select the footage folder again.")
 
