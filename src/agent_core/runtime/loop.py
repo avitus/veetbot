@@ -25,6 +25,7 @@ from agent_core.domain.browser import (
 from agent_core.domain.context import ContextPlan, WorkingState
 from agent_core.domain.errors import (
     ApprovalRequiredError,
+    BudgetExceededError,
     ChildRunRequiredError,
     ContextOverflow,
     NotFoundError,
@@ -83,7 +84,7 @@ from agent_core.ports.notifications import RunNotificationProducer
 from agent_core.ports.persistence import PromoteFollowUps, UnitOfWorkFactory
 from agent_core.ports.repositories import BudgetLedger
 from agent_core.runtime.response_text import response_text_stream
-from agent_core.runtime.skill_draft_text import draft_preparer
+from agent_core.runtime.skill_draft_text import DraftSizeFeedback, draft_preparer
 
 type ToolDispatch = Callable[..., Awaitable[list[ToolResultItem]]]
 type ModelEventCallback = Callable[[Run, ModelEvent], Awaitable[None]]
@@ -1266,6 +1267,7 @@ async def _invoke_model(
     *,
     retain_response: bool = True,
     allow_retries: bool = True,
+    draft_feedback: DraftSizeFeedback | None = None,
 ) -> ModelTurn | RunOutcome:
     """Consume one bounded model attempt sequence and persist authoritative usage.
 
@@ -1367,7 +1369,9 @@ async def _invoke_model(
                         context.uow_factory,
                         context.principal.tenant_id,
                         context.context_plan.skill_pins,
+                        context.checkpoint.working_state.get("skill_rewrite_command"),
                     ),
+                    draft_feedback,
                 ):
                     if event.sequence != expected_sequence:
                         return _failure(
@@ -1577,6 +1581,14 @@ def guard_tool_turn(
     )
     if context.checkpoint.working_state.get("browser_workflow_report_only"):
         synthesis_reserve = "browser_workflow"
+    if context.checkpoint.working_state.get("skill_rewrite_command"):
+        return _failure(
+            context,
+            FailureReason.MODEL_PERMANENT_ERROR,
+            "UnexpectedToolCall",
+            "The model requested a tool while rewriting a skill draft for review.",
+            step,
+        )
     if requested_synthesis == "call_dispatched":
         return _failure(
             context,
@@ -1699,7 +1711,8 @@ async def run_loop(context: RunContext) -> RunOutcome:
         if await _just_dispatched_call(context):
             synthesis_reserve = "call_dispatched"
         context.budgets.check(context.run, BudgetScope.STEP)
-        if synthesis_reserve is None:
+        rewriting = context.checkpoint.working_state.get("skill_rewrite_command")
+        if synthesis_reserve is None and not rewriting:
             # A run already writing its final answer leaves follow-ups for the
             # terminal transition to settle (ADR-0324).
             await read_follow_ups(context)
@@ -1727,11 +1740,15 @@ async def run_loop(context: RunContext) -> RunOutcome:
         request = await build_with_pressure(context, step)
         _apply_context_origin_trust(context.checkpoint, request)
         loop_synthesis = _loop_synthesis_needed(context)
+        if rewriting:
+            request = request.model_copy(update={"tool_choice": "none"})
+        feedback = DraftSizeFeedback()
         invoked = await _invoke_model(
             context,
             step,
             request,
             synthesis_reserve or ("repeated_tool_calls" if loop_synthesis else None),
+            draft_feedback=feedback,
         )
         if isinstance(invoked, RunOutcome):
             return invoked
@@ -1753,6 +1770,24 @@ async def run_loop(context: RunContext) -> RunOutcome:
             context.checkpoint.provider_continuation = None
         context.checkpoint.conversation.extend(turn.assistant_messages)
         context.checkpoint.conversation.extend(turn.tool_calls)
+        if (
+            feedback.drafts == 1
+            and feedback.problem
+            and not rewriting
+            and not turn.tool_calls
+            and turn.stop_reason is StopReason.END_TURN
+            and synthesis_reserve is None
+        ):
+            try:
+                context.budgets.check(context.run, BudgetScope.STEP)
+                context.budgets.check(context.run, BudgetScope.ATTEMPT)
+            except BudgetExceededError:
+                pass  # Deliver the measured refusal when another step cannot run.
+            else:
+                context.checkpoint.working_state["skill_rewrite_command"] = feedback.command
+                context.checkpoint.conversation.append(feedback.rewrite_instruction())
+                await checkpoint(context, "model_response")
+                continue
         await checkpoint(context, "model_response")
 
         if not turn.tool_calls:

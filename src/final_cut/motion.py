@@ -278,7 +278,7 @@ class MotionSweep:
 
     def scan(self, editor: Editor, grant: str, cancel: threading.Event) -> None:
         from final_cut.coverage import ScanCancelledError
-        from final_cut.editor import write_json
+        from final_cut.editor import ReelSelectionPendingError, write_json
 
         def active() -> None:
             if cancel.is_set():
@@ -323,7 +323,7 @@ class MotionSweep:
                             write_json(path, row.model_dump())
                             with self.lock:
                                 self.rows[key] = row
-        except ScanCancelledError:
+        except (ScanCancelledError, ReelSelectionPendingError):
             return
         except (OSError, ValueError):
             self.storage_retry_after = time.time() + 60

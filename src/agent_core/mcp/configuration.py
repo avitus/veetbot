@@ -265,6 +265,7 @@ FINAL_CUT_SKILL_TOOLS = tuple(
     for name in (
         "inventory",
         "select_folder",
+        "highlight_reel",
         "review_excerpts",
         "excerpt",
         "job_status",

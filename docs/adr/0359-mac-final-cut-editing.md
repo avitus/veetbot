@@ -86,7 +86,7 @@ the Mac. Queue polling consumes no interactive runs or model tokens.
 
 A busy chat catalog omitted the folder picker while skill loading reported
 all prerequisites available. The editing prompt now declares and names its
-ten methods. A chat with the deferred-call wrapper pins these methods without
+editing methods. A chat with the deferred-call wrapper pins these methods without
 charging them to the shared index, using the existing ADR-0261 mechanism.
 Discovery, scope filtering and per-operation approval still apply.
 
@@ -97,3 +97,60 @@ can confirm queue support without creating work. The adapter reports a worker
 mismatch separately from an unreachable socket or an incomplete reply. Only
 reads retry, and both attempts share the original deadline. An operator can
 verify the negotiated version over the paired socket before marking editing ready.
+
+## One approved request through the rough cut
+
+The owner reported repeated approvals and pauses during highlight generation.
+The approved `highlight_reel` operation covers one private preview for its
+duration, editorial brief and selected folder. When the request needs a new
+folder, the Mac issues a progress receipt and opens its usual native picker.
+The connector allocates an opaque lookup handle before dispatch so a lost
+reply can be recovered through job status. The pending ticket permits reading
+that job's status. An interrupted or expired choice releases the picker and
+records a terminal receipt. Only a confirmed local selection activates media
+access. Revoking or replacing the grant fences
+the work. A cancelled picker cannot fall back to the previous folder.
+
+The private analysis helper opens the document in its own Final Cut process.
+A local record identifies the process and its launch time. An unconfirmed
+exit preserves the scratch library for bounded recovery by the next job.
+While a reel awaits a folder, the queue parks older work and resumes it if
+the previous grant remains valid. The picker records a terminal failure even
+while the consumer is occupied. The queue persists each new-folder reservation
+until its requesting job starts using the confirmed grant.
+
+The queue drives the existing whole-folder scan, audiovisual excerpt reviews,
+recommendation and verified renderer. It reviews additional candidates when
+needed, within the existing 64-evidence bound. A gap or insufficient material
+ends the job with a reason. Completed media caches and deterministic version
+paths support worker recovery. The adapter checks for reel support before
+submission. The owner reviews the preview before a separate delivery or
+Final Cut handoff.
+
+In a macOS test VM, one reel request on two synthetic clips produced a
+72-frame H.264/AAC preview. The worker verified its digest and validated the
+timeline against Final Cut's XML DTD. Fixture observations and rankings
+isolated the queue and rendering behavior. The Chat approval regression
+checks one approved dispatch and a separate pending card for delivery.
+
+## Screen camera shake before choosing automatic highlights
+
+On 2026-12-02 the owner requested unattended screening in the approved highlight
+job. The Mac asks a separate Final Cut process to analyze an original-speed
+excerpt in a disposable project. A fixed local helper enables Stabilization
+in that project when macOS permits Accessibility control. Final Cut Pro 13's
+bundled fcptool exports the private library. The worker maps positive Excessive
+Shake tags to source frames. A worker without the required control continues
+with local image measurements. The skill calls the existing highlight tool.
+
+The worker also tracks motion across four separated image regions. Sudden
+changes in camera velocity, large displacement and inconsistent background
+movement exclude the affected frame pairs and a settling margin. Editorial
+review uses the surviving source ranges. The automatic cut checks containment
+again after trimming. A revision that uses new frames must check them before
+rendering. An existing preview keeps its original editing contract.
+
+A private reel generated on the editing Mac screened 36 ranges, excluded 18
+and shortened 11. The verified 3840 × 2160 preview contained 3,596 frames,
+20 shots and natural audio. The native attempt yielded no confirmed tags on
+that run. The worker used local camera motion to choose the usable intervals.

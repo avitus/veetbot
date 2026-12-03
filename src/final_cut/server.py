@@ -5,12 +5,13 @@ from __future__ import annotations
 import argparse
 import json
 import time
+import uuid
 from pathlib import Path
 from typing import Annotated
 
 from mcp.server import MCPServer
 from mcp.types import CallToolResult, TextContent
-from pydantic import WithJsonSchema
+from pydantic import Field, WithJsonSchema
 
 from final_cut.connection import EditorConnectionError, exchange, queue_problem
 from final_cut.plan import Change, Handle, Shot
@@ -20,6 +21,7 @@ from final_cut.protocol import (
     Evidence,
     Excerpt,
     Handoff,
+    HighlightReel,
     Inventory,
     JobStatus,
     Recommend,
@@ -49,10 +51,27 @@ Changes = Annotated[
 ]
 
 
-def error(message: str, *, uncertain: bool = False) -> CallToolResult:
+def error(
+    message: str,
+    *,
+    uncertain: bool = False,
+    request: Request | None = None,
+    status: str | None = None,
+) -> CallToolResult:
+    text = message
+    details = {"effect_status": "unknown" if uncertain else "not_applied"}
+    if status:
+        details["status"] = status
+    if uncertain and isinstance(request, HighlightReel) and request.receipt_id:
+        details.update(
+            grant=request.grant or request.receipt_id,
+            job=request.receipt_id,
+            next_step="Read job_status with these handles before submitting again.",
+        )
+        text = f"{message} {json.dumps(details)}"
     return CallToolResult(
-        content=[TextContent(type="text", text=message)],
-        structured_content={"effect_status": "unknown" if uncertain else "not_applied"},
+        content=[TextContent(type="text", text=text)],
+        structured_content=details,
         is_error=True,
     )
 
@@ -63,8 +82,13 @@ def create_server(endpoint: Path) -> MCPServer:
     def call(request: Request) -> CallToolResult:
         deadline = time.monotonic() + 300
         try:
-            if isinstance(request, (Excerpt, ReviewExcerpts, Cut, Revision)):
-                problem = queue_problem(endpoint, request.grant, deadline)
+            if isinstance(request, (Excerpt, ReviewExcerpts, Cut, Revision, HighlightReel)):
+                problem = queue_problem(
+                    endpoint,
+                    request.grant,
+                    deadline,
+                    require_reel=isinstance(request, (HighlightReel, Revision)),
+                )
                 if problem:
                     return CallToolResult(
                         content=[TextContent(type="text", text=problem["next_step"])],
@@ -85,13 +109,21 @@ def create_server(endpoint: Path) -> MCPServer:
                     # The owner needs the blocker before reading a large, captured clip list.
                     result = {**problem, **{k: v for k, v in result.items() if k not in problem}}
         except EditorConnectionError as exc:
-            failure = error(str(exc), uncertain=exc.uncertain)
-            if isinstance(request, (Inventory, Excerpt, ReviewExcerpts, Cut, Revision, JobStatus)):
-                assert failure.structured_content is not None
-                failure.structured_content["status"] = exc.status
-            return failure
+            status = (
+                exc.status
+                if isinstance(
+                    request,
+                    (Inventory, Excerpt, ReviewExcerpts, Cut, Revision, JobStatus, HighlightReel),
+                )
+                else None
+            )
+            return error(str(exc), uncertain=exc.uncertain, request=request, status=status)
         if "error" in result:
-            return error(str(result["error"]), uncertain=isinstance(request, (Handoff, Inventory)))
+            return error(
+                str(result["error"]),
+                uncertain=isinstance(request, (Handoff, Inventory, HighlightReel)),
+                request=request,
+            )
         return CallToolResult(
             content=[TextContent(type="text", text=json.dumps(result))], structured_content=result
         )
@@ -100,7 +132,18 @@ def create_server(endpoint: Path) -> MCPServer:
     def editing() -> str:
         """Edit and revise a highlight reel on the owner's Final Cut Mac."""
         return (
-            "Call mcp.final_cut.inventory first for the current selection. Use select_folder for a "
+            "For a highlight reel or automatic rough cut, use mcp.final_cut.highlight_reel "
+            "once with seconds and the owner's brief. Pass the current grant to reuse a selection. "
+            "For an explicitly new folder, omit grant so the same job opens the local picker. "
+            "Otherwise call inventory first to find the current grant. If none exists, omit grant. "
+            "The Mac handles coverage, review, ranking and rendering through the verified preview. "
+            "It requests Final Cut shake tags and measures camera motion before choosing shots. "
+            "Use the reported shortfall if the stable material runs short. "
+            "After an uncertain reel reply, use its handles with job_status. If the receipt "
+            "has expired or its grant changed, report the unknown outcome without resubmitting. "
+            "Link progress_url immediately. No Done message or review follow-up is needed. "
+            "For standalone scans, excerpt reviews or specified shots, call inventory first. "
+            "Only in those workflows, use select_folder for a "
             "missing grant or a requested new folder. A typed path does not grant access. "
             "Invoke these methods with tool.call under the mcp.final_cut prefix: "
             "inventory(), select_folder(), review_excerpts(grant, shots), "
@@ -126,6 +169,24 @@ def create_server(endpoint: Path) -> MCPServer:
             "Use revise on the named parent with only the requested shot edits. Deliver the "
             "approved version and link its movie and editable XML. Report movie verification "
             "and Final Cut import separately."
+        )
+
+    @server.tool()
+    def highlight_reel(
+        seconds: Annotated[int, Field(ge=1, le=600)],
+        brief: Annotated[str, Field(max_length=1200)] = "",
+        grant: Handle | None = None,
+    ) -> CallToolResult:
+        """Make a verified private reel preview. Omit grant to choose a new folder on the Mac.
+        One background job scans, reviews, ranks and renders. Link its progress_url in chat."""
+        return call(
+            HighlightReel(
+                operation="highlight_reel",
+                seconds=seconds,
+                brief=brief,
+                grant=grant,
+                receipt_id=uuid.uuid4().hex,
+            )
         )
 
     @server.tool()
@@ -219,7 +280,7 @@ if __name__ == "__main__":
     args = parser.parse_args()
     if args.check_worker:
         try:
-            problem = queue_problem(args.socket, None, time.monotonic() + 5)
+            problem = queue_problem(args.socket, None, time.monotonic() + 5, require_reel=True)
         except EditorConnectionError as exc:
             parser.exit(1, f"{exc}\n")
         if problem:

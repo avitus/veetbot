@@ -482,3 +482,86 @@ async def test_old_chat_cannot_offer_or_queue_a_stale_update(tmp_path: Path, pat
             saved = await app.runs.wait_terminal(submitted)
             assert f"{name}@3" in (saved.final_message or "")
             assert (folder / "SKILL.md").read_text() == current + change
+
+
+@pytest.mark.parametrize("outcome", ["fits", "oversized", "budget", "wrong-skill", "tool-call"])
+async def test_oversized_update_gets_one_validated_rewrite(tmp_path: Path, outcome: str) -> None:
+    from agent_core.adapters.models.fake import FakeModelProvider
+    from agent_core.domain.messages import TextPart, UserMessage
+    from agent_core.domain.runs import RunLimits
+
+    name = "weekly-review"
+    folder = tmp_path / name
+    folder.mkdir()
+    manifest = "---\nname: weekly-review\nversion: 1.0.0\ndescription: Review.\n---\n"
+    original = manifest + "Keep the original notes.\n"
+    (folder / "SKILL.md").write_text(original)
+    command = f"/skill update {name} 1\n"
+    long_body = "x" * 10374  # 3,462 tokens under the package estimator.
+    rejected = f"```text\n{command}{manifest}{long_body}\n```\n"
+    revised = original + "List decisions first.\n"
+    good = f"```text\n{command}{revised}```\n"
+    replies = {
+        "fits": ScriptedTurn(text=good),
+        "budget": ScriptedTurn(text=good),
+        "oversized": ScriptedTurn(text=rejected),
+        "wrong-skill": ScriptedTurn(text=good.replace(command, "/skill create weekly-review\n")),
+        "tool-call": ScriptedTurn(tool_calls=[ScriptedToolCall(name="skill.manage", arguments={})]),
+    }
+    script = FakeModelScript(
+        turns=[
+            ScriptedTurn(
+                tool_calls=[
+                    ScriptedToolCall(
+                        name="skill.load", arguments={"name": name, "path": "SKILL.md"}
+                    )
+                ]
+            ),
+            ScriptedTurn(text=rejected),
+            replies[outcome],
+        ]
+    )
+    settings = replace(
+        memory_settings(), skill_authoring_enabled=True, managed_skills_root=tmp_path
+    )
+    limits = RunLimits(max_model_calls=2) if outcome == "budget" else None
+    async with build(settings=settings, storage="memory", script=script, limits=limits) as app:
+        session = await app.services.sessions.create(app.principal, "general", {})
+        run_id = await app.runs.submit("Update weekly-review to list decisions first.", session.id)
+        run = await app.runs.wait_terminal(run_id)
+        assert not await app.approvals.list_pending(run_id=run_id)
+        assert (folder / "SKILL.md").read_text() == original
+        if outcome == "budget":
+            assert run.status is RunStatus.COMPLETED
+            assert run.model_call_count == 2
+            assert "3462" in (run.final_message or "")
+            return
+        if outcome == "tool-call":
+            assert run.status is RunStatus.FAILED
+            assert run.failure and run.failure.error_class == "UnexpectedToolCall"
+            assert run.tool_call_count == 1  # Only the original skill.load ran.
+            return
+        assert run.status is RunStatus.COMPLETED, run.failure
+        assert run.model_call_count == 3
+        provider = app.executor._model_provider
+        assert isinstance(provider, FakeModelProvider)
+        repair = provider.requests[-1]
+        assert repair.tool_choice == "none"
+        assert any(
+            "3462" in part.text and "3000" in part.text and command.strip() in part.text
+            for item in repair.conversation
+            if isinstance(item, UserMessage) and item.trust is TrustLevel.PLATFORM
+            for part in item.content
+            if isinstance(part, TextPart)
+        )
+        if outcome == "fits":
+            assert run.final_message == good
+            submitted = await app.runs.submit(command + revised, session.id)
+            [approval] = await app.approvals.list_pending(run_id=submitted)
+            assert "+List decisions first." in approval.arguments["canonical_diff"]
+        elif outcome == "wrong-skill":
+            assert "/skill create" not in (run.final_message or "")
+            assert "changed the skill command" in (run.final_message or "")
+        else:
+            assert command not in (run.final_message or "")
+            assert "3462" in (run.final_message or "")

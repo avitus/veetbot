@@ -14,6 +14,7 @@ import tempfile
 import time
 import uuid
 import xml.etree.ElementTree as ET
+from _thread import LockType
 from collections import Counter
 from collections.abc import Iterator
 from fractions import Fraction
@@ -36,6 +37,10 @@ REVIEW_CACHE_BYTES = 8 * 1024**3
 REVIEW_CACHE_RANGES = 2048
 # One 512 KiB coverage sheet per clip, up to 512 MiB per snapshot.
 MAX_FOLDER_CLIPS = 1024
+
+
+class ReelSelectionPendingError(ValueError):
+    """An earlier queued job can resume when a reel's temporary picker releases the grant."""
 
 
 class FolderTooLargeError(ValueError):
@@ -68,13 +73,19 @@ def check_review_capacity(project: Path, addition: int = 1) -> None:
         )
 
 
-def write_json(path: Path, value: Any) -> None:
+def check_deadline(deadline: float | None) -> None:
+    if deadline is not None and time.monotonic() >= deadline:
+        raise TimeoutError("Folder selection expired.")
+
+
+def write_json(path: Path, value: Any, *, deadline: float | None = None) -> None:
     with contextlib.ExitStack() as cleanup:
         with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as output:
             cleanup.callback(Path(output.name).unlink, missing_ok=True)
             output.write(json.dumps(value, sort_keys=True).encode())
             output.flush()
             os.fsync(output.fileno())
+        check_deadline(deadline)
         os.replace(output.name, path)
 
 
@@ -223,35 +234,101 @@ class Editor:
                 self.active(grant)
             yield
 
+    @contextlib.contextmanager
+    def receipt_lock(self, grant: str) -> Iterator[None]:
+        """A pending picker may expose its job receipt, even before it grants media access."""
+        with self.grant_lock():
+            pending, _ = self.pending_selection()
+            if pending != grant and grant not in self.ended_tickets() and self.active() != grant:
+                raise ValueError("Folder permission changed. Inspect the newly selected folder.")
+            yield
+
     def revoke(self) -> None:
         with self.grant_lock():
+            (self.state / "ended-selection.json").unlink(missing_ok=True)
             (self.state / "active.json").unlink(missing_ok=True)
             (self.state / "pending-selection.json").unlink(missing_ok=True)
 
-    def begin_selection(self) -> str:
-        ticket = uuid.uuid4().hex
+    def pending_selection(self) -> tuple[str | None, bool]:
+        """Read under the grant lock. Legacy strings can belong to manual or queued pickers."""
+        try:
+            record = json.loads((self.state / "pending-selection.json").read_bytes())
+        except FileNotFoundError:
+            return None, False
+        if isinstance(record, str):
+            return record, False
+        return str(record["reel"]), True
+
+    def recorded_grant(self) -> str | None:
+        try:
+            return str(json.loads((self.state / "active.json").read_bytes()))
+        except FileNotFoundError:
+            return None
+
+    def ended_tickets(self) -> list[str]:
+        """Receipt-only handles. Read and write under the grant lock."""
+        try:
+            record = json.loads((self.state / "ended-selection.json").read_bytes())
+        except FileNotFoundError:
+            return []
+        if isinstance(record, str):
+            return [record]
+        return list(record["tickets"]) if record["scope"] == self.recorded_grant() else []
+
+    def release_selection(self, ticket: str, *, receipt: bool) -> bool:
+        """Under the grant lock, finish exactly this pending transition."""
+        if self.pending_selection()[0] != ticket:
+            return False
+        if receipt:
+            tickets = self.ended_tickets()
+            if ticket not in tickets:
+                tickets.append(ticket)
+            # The queue retains 256 terminal receipts and up to 16 unfinished jobs.
+            write_json(
+                self.state / "ended-selection.json",
+                {"scope": self.recorded_grant(), "tickets": tickets[-272:]},
+            )
+        (self.state / "pending-selection.json").unlink()
+        return True
+
+    def end_selection(self, ticket: str, *, receipt: bool = True) -> bool:
         with self.grant_lock():
-            write_json(self.state / "pending-selection.json", ticket)
+            return self.release_selection(ticket, receipt=receipt)
+
+    def begin_selection(self, ticket: str | None = None, *, reel: bool = False) -> str:
+        ticket = ticket or uuid.uuid4().hex
+        with self.grant_lock():
+            if (self.state / ticket).exists():
+                raise ValueError("This folder selection handle has already been used.")
+            write_json(self.state / "pending-selection.json", {"reel": ticket} if reel else ticket)
         return ticket
 
     def select(
-        self, folder: Path, share_notes: bool = False, *, ticket: str | None = None
+        self,
+        folder: Path,
+        share_notes: bool = False,
+        *,
+        ticket: str | None = None,
+        deadline: float | None = None,
     ) -> dict[str, Any]:
         folder = folder.resolve(strict=True)
         if self.state.resolve().is_relative_to(folder) or folder.is_relative_to(
             self.state.resolve()
         ):
             raise ValueError("Keep the selected source folder separate from editor outputs.")
-        grant = uuid.uuid4().hex
+        grant = ticket or uuid.uuid4().hex
         info = folder.stat()
         if not stat.S_ISDIR(info.st_mode):
             raise ValueError("Select a directory.")
         with self.grant_lock():
             pending = self.state / "pending-selection.json"
-            if ticket is not None and (
-                not pending.exists() or json.loads(pending.read_bytes()) != ticket
-            ):
+            if ticket is not None and self.pending_selection()[0] != ticket:
                 raise ValueError("Folder access changed. Ask to select the footage folder again.")
+            check_deadline(deadline)
+            ended = self.state / "ended-selection.json"
+            if ended.exists() and isinstance(legacy := json.loads(ended.read_bytes()), str):
+                # Scope the earlier single-ticket format before publishing a replacement grant.
+                write_json(ended, {"scope": self.recorded_grant(), "tickets": [legacy]})
             project = self.state / grant
             project.mkdir(mode=0o700)
             write_json(
@@ -263,9 +340,24 @@ class Editor:
                     "share_notes": share_notes,
                 },
             )
-            write_json(self.state / "active.json", grant)
-            pending.unlink(missing_ok=True)
+            try:
+                write_json(self.state / "active.json", grant, deadline=deadline)
+            except TimeoutError:
+                (project / "grant.json").unlink()
+                project.rmdir()
+                raise
+            # Publishing active.json committed the choice. These files are already fenced by scope.
+            with contextlib.suppress(OSError):
+                ended.unlink(missing_ok=True)
+            with contextlib.suppress(OSError):
+                pending.unlink(missing_ok=True)
         return {"grant": grant, "share_notes": share_notes}
+
+    def check_selection(self) -> None:
+        pending, reel = self.pending_selection()
+        if pending and self.recorded_grant() != pending:
+            error = ReelSelectionPendingError if reel else ValueError
+            raise error("Folder selection is incomplete. Ask to select the footage folder again.")
 
     def active(self, grant: str | None = None) -> str:
         try:
@@ -274,10 +366,8 @@ class Editor:
             raise ValueError(
                 "Select a footage folder on the Mac. The previous grant may have been revoked."
             ) from None
-        if grant is not None and (self.state / "pending-selection.json").exists():
-            raise ValueError(
-                "Folder selection is incomplete. Ask to select the footage folder again."
-            )
+        if grant is not None:
+            self.check_selection()
         if grant is not None and grant != active:
             raise ValueError("Folder permission changed. Inspect the newly selected folder.")
         return active
@@ -297,10 +387,7 @@ class Editor:
             os.close(fd)
 
     def inventory(self, expected_grant: str | None = None) -> dict[str, Any]:
-        if (self.state / "pending-selection.json").exists():
-            raise ValueError(
-                "Folder selection is incomplete. Ask to select the footage folder again."
-            )
+        self.check_selection()
         grant = self.active(expected_grant)
         project = self.state / grant
         timings = project / "native-timing-2.json"
@@ -526,6 +613,7 @@ class Editor:
         brief: str = "",
         *,
         current_ids: set[str] | None = None,
+        screened: tuple[Shot, ...] | None = None,
     ) -> dict[str, Any]:
         """Rank reviewed ranges locally; only validated frame selections leave the Mac."""
         from final_cut.observations import rank
@@ -560,7 +648,7 @@ class Editor:
                     r.clip == candidate["clip"]
                     and r.first <= candidate["first"]
                     and r.end >= candidate["end"]
-                    for r in ranges
+                    for r in (screened if screened is not None else ranges)
                 )
             ]
             if missing:
@@ -615,7 +703,9 @@ class Editor:
         additional_candidates = []
         if sweep:
             if remaining:
-                additional_candidates = shortlist(pool, reviewed=tuple(ranges))
+                additional_candidates = shortlist(
+                    pool, reviewed=screened if screened is not None else tuple(ranges)
+                )
             measurements = sweep.reasons(selected)
             reasons = [
                 {**row, **measurement}
@@ -634,11 +724,28 @@ class Editor:
         }
 
     @media.reply_budget(media.PREVIEW_TIMEOUT)
-    def cut(self, grant: str, shots: list[Shot], parent: str | None = None) -> dict[str, Any]:
+    def cut(
+        self,
+        grant: str,
+        shots: list[Shot],
+        parent: str | None = None,
+        *,
+        stability_checked: bool = False,
+    ) -> dict[str, Any]:
         clips = self.clips(grant)
         fps = validate(shots, clips)
         project = self.state / grant
+        if parent:
+            previous = json.loads((project / parent / "plan.json").read_bytes())
+            if previous.get("stability_checked"):
+                from final_cut.stability import check_revision
+
+                check_revision(
+                    self, grant, shots, [Shot.model_validate(s) for s in previous["shots"]], clips
+                )
+                stability_checked = True
         plan = {
+            **({"stability_checked": True} if stability_checked else {}),
             "schema": 2,
             "grant": grant,
             "parent": parent,
@@ -734,40 +841,60 @@ class Editor:
     def revise(self, grant: str, version: str, changes: list[Change]) -> dict[str, Any]:
         return self.cut(grant, revised(self.plan(grant, version), changes), version)
 
-    def deliver(self, grant: str, version: str) -> dict[str, Any]:
+    def deliver(
+        self, grant: str, version: str, *, media_lock: LockType | None = None
+    ) -> dict[str, Any]:
+        from final_cut.stability import analysis_idle
+
+        if media_lock is not None and media_lock.locked():
+            return media.editor_busy()
         shots = self.plan(grant, version)
         dest = self.state / grant / version
         preview = dest / "preview.mp4"
-        if not preview_verified(dest):
-            raise ValueError(
-                "The approved preview changed. Render the same edit and approve its new preview."
-            )
         movie = dest / "movie.mp4"
-        with self.grant_lock(grant):
-            with self.directory(grant) as (fd, _):
-                clips = self.clips(grant)
-                validate(shots, clips)
-                for cid in {shot.clip for shot in shots}:
-                    c = clips[cid]
-                    with media.source(fd, c.name, c.fingerprint, c.source_ctime_ns):
-                        if c.working_file:
-                            media.copy_fingerprint(c, Path(c.working_file))
-            # The approved preview is already the full resolution, decoded-and-verified render.
-            if not movie.exists():
-                os.link(preview, movie)
-            if not movie.samefile(preview):
-                raise ValueError("The delivered file changed on disk. Check the existing movie.")
-            launch = self._start_import(dest, version)
+        # A replay only reads the existing import receipt. A new handoff must exclude the
+        # private GUI until Launch Services has accepted the document for the editing app.
+        handoff = (
+            contextlib.nullcontext(None)
+            if (dest / "import-requested").exists()
+            else analysis_idle(self.state, "Final Cut analysis is still closing. Retry delivery.")
+        )
+        with handoff as lease, media.foreground_slot(media_lock) as acquired:
+            if not acquired:
+                return media.editor_busy()
+            self.active(grant)
+            if not preview_verified(dest):
+                raise ValueError(
+                    "The approved preview changed. Render the same edit "
+                    "and approve its new preview."
+                )
+            with self.grant_lock(grant):
+                with self.directory(grant) as (fd, _):
+                    clips = self.clips(grant)
+                    validate(shots, clips)
+                    for cid in {shot.clip for shot in shots}:
+                        c = clips[cid]
+                        with media.source(fd, c.name, c.fingerprint, c.source_ctime_ns):
+                            if c.working_file:
+                                media.copy_fingerprint(c, Path(c.working_file))
+                # The approved preview is already the full resolution, decoded-and-verified render.
+                if not movie.exists():
+                    os.link(preview, movie)
+                if not movie.samefile(preview):
+                    raise ValueError(
+                        "The delivered file changed on disk. Check the existing movie."
+                    )
+                launch = self._start_import(dest, version, lease) if lease is not None else None
 
-        # Revocation can proceed once the Open Document request has been handed to the OS.
-        if launch is not None:
-            try:
-                if launch.wait(timeout=10) != 0:
+            # Revocation can proceed once the Open Document request has been handed to the OS.
+            if launch is not None:
+                try:
+                    if launch.wait(timeout=10) != 0:
+                        (dest / "launch-failed").touch()
+                except subprocess.TimeoutExpired:
+                    launch.kill()
+                    launch.wait()
                     (dest / "launch-failed").touch()
-            except subprocess.TimeoutExpired:
-                launch.kill()
-                launch.wait()
-                (dest / "launch-failed").touch()
         self.active(grant)
         status = "Unconfirmed. Export this project as XML from Final Cut, then reconcile."
         if (dest / "confirmed").exists():
@@ -787,7 +914,7 @@ class Editor:
         }
 
     @staticmethod
-    def _start_import(dest: Path, version: str) -> subprocess.Popen[bytes] | None:
+    def _start_import(dest: Path, version: str, lease: int) -> subprocess.Popen[bytes] | None:
         receipt = dest / "import-requested"
         if receipt.exists():
             return None
@@ -804,6 +931,7 @@ class Editor:
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
                 env=media.environment(),
+                pass_fds=(lease,),
             )
         except OSError:
             (dest / "launch-failed").touch()

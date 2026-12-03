@@ -4,28 +4,36 @@ Open a new Veetbot chat on the Mac running Final Cut and send this request.
 
 > Select my footage folder on this Mac and make a 60-second highlight reel. Open with the best moment, keep the natural sound, skip repeated takes, and show me the rough cut.
 
-In the **Veetbot footage folder** window, select your source directory and
-click **Use this folder**. You can take as long as you need with the Mac
-worker running. The picker shows the next step. Return to the same chat and
-send **Done** to start inspection, even if the Activity panel says **Finished**.
-If the folder exceeds the reader's clip limit, chat reports the limit so you
-can choose a smaller folder. If the picker was cancelled or the worker
-restarted during selection, ask to select the folder again. Grant-scoped
-access pauses until the new selection completes.
+Approve the highlight reel once in Chat. For a new selection, choose the source
+directory in the **Veetbot footage folder** window on the editing Mac and
+click **Use this folder**. For an existing selection, Chat can reuse its grant.
+The Mac scans the footage, reviews the nominated excerpts, chooses shots and
+renders the rough cut. The progress card in the same chat gains a **Play
+verified preview** link when the render is ready. You can leave the chat
+while it works. Neither folder confirmation nor completed review needs a
+follow-up message.
 
-For an existing selection, Chat checks inventory first. It can reuse the grant
-and the completed scan. If the editing worker needs an update, Chat reports
-that before choosing review ranges. A queue receipt confirms that a review
-was submitted. A pending approval has a card in Chat.
+Before choosing automatic highlights, the Mac screens the actual moving image.
+On Final Cut Pro 13, a local helper can enable Stabilization in a private
+analysis project and read Excessive Shake tags from its XML export. The helper
+uses existing macOS Accessibility access and the installed Swift command-line
+tools. If that control is unavailable, the job continues automatically with
+local camera-motion measurements. The source and preview retain their original
+camera movement and natural sound.
+
+The editor removes unstable sections, leaves a settling margin around measured
+jolts, and reviews the remaining excerpts. It can keep a steady ending after
+a shaky opening. The job reports how it checked the footage and any duration
+shortfall. Each job screens up to 128 nominated ranges and ranks up to 64
+reviewed excerpts. If all candidates are excluded, the job reports insufficient usable
+footage. Extending a screened cut checks newly included frames.
 
 Leave **Share transcripts and descriptions with the chat model** unchecked
-to keep the analysis local. Checking it allows the configured chat model
-to receive those notes. Source media, contact sheets, proxies and renders
-stay on the Mac in both cases. **Use this folder** authorizes listing its clips,
-inspecting excerpts and ranking reviewed ranges locally. In the default policy,
-chat can repeat those operations without another approval. Choosing another
-folder, rendering a cut or revision, and delivering or verifying a Final Cut
-project have their own approval cards.
+to keep those notes local. Source media, contact sheets, proxies and renders
+stay on the Mac. Standalone scans and reviews can reuse the selection.
+Requesting a specific revision or delivering the preview opens its own card.
+If the worker cannot review a range or find enough usable footage for the
+requested duration, the progress card reports the blocker.
 
 To check coverage first, say **“Scan my selected folder across each clip’s duration
 and show me the coverage report before choosing highlights.”** Inventory starts a
@@ -112,19 +120,36 @@ runs one queued job at a time. You can use another chat while it works.
 The assistant replies with a local progress link. In Mac chat the link displays
 the number of ranges processed, any gaps, or the render and verification
 stage. The completed render has a **Play verified preview** link. On returning
-to the conversation the card reads the current state again. To use the review
-results, say “Use the completed review to choose the shots.” Chat can retrieve
+to the conversation the card reads the current state again. For a standalone excerpt review, say “Use the completed review to choose the shots.” Chat can retrieve
 the evidence IDs and exact failed intervals. The queue keeps the most recent
 256 completed job receipts. Saved media has its usual version lifetime.
 
-A worker restart resumes unfinished jobs from their last completed range.
+A standalone excerpt batch resumes at its last saved range. An automatic reel
+restarts inventory and stability screening, and can reuse cached excerpts.
+If a picker interrupts only the final receipt, the worker keeps the completed
+render privately and verifies its digest before publishing it under the same
+grant. A damaged render is rebuilt.
+Existing jobs pause while a reel awaits a new folder. Canceling the selection
+resumes those jobs under the previous grant. An excerpt or stability check
+interrupted by selection retries the same source range. The Mac monitors the picker
+independently of the rendering queue and expires an unanswered choice after
+15 minutes. If the disk or grant lock is unavailable, the Mac retries releasing
+the pending ticket. Media access resumes after it records the release.
+A canceled or expired choice marks its reel receipt failed and releases its
+queue slot even during another render. A confirmed choice stays reserved for
+its requesting job across a worker restart.
+A new reel leaves a completed standalone choice available to its
+original caller. If the worker restarts
+while that picker is open, the receipt explains how to start a new reel.
 After three worker interruptions without a new checkpoint, the receipt reports
 failure. Check the Mac and resubmit the job. Once shutdown begins, new submissions
 receive a retry message. A graceful shutdown lets the active
 range or preview finish before releasing the worker socket. A folder change
 blocks publication for the old grant. An already running decoder can still
 occupy the editor until it finishes or reaches the preview time limit.
-If the folder grant changes, old receipts become inaccessible. If a job fails,
+Canceling or expiring a reel picker restores the prior grant before the worker
+updates the queue receipt. Opening another picker keeps retained receipts readable. Replacing or revoking
+the folder grant ends access to those receipts. If a job fails,
 check its status and the selected source before submitting it again. Up to
 16 jobs can wait or run at once, up to 2,048 ranges across full batches.
 Foreground media operations can report that the editor is busy. Status requests
@@ -137,7 +162,9 @@ seconds longer and cut the last interview answer.” Each revision returns
 a new preview. If a preview is damaged, ask to render the same edit again.
 Review and approve the replacement version before delivery. Once satisfied, say, “Deliver this version and open its
 project in Final Cut.” Veetbot returns the local movie and editable XML links.
-The movie uses the approved preview's exact bytes.
+The movie uses the approved preview's exact bytes. Delivery waits for Veetbot’s private
+analysis instance to close before sending the project to Final Cut. Other media
+operations can continue during this wait.
 There is no Final Cut Share click. The version's new library links to the originals or their local
 constant-rate working files. Keep both in place through import and reconciliation. Final Cut resolves links when it opens the project.
 
@@ -201,6 +228,7 @@ Limit the hosted socket and its parent directory to the Veetbot service account.
 When changing Macs, revoke the old folder grant and disconnect its tunnel
 before restarting both services with the replacement socket.
 The Mac editing worker is installed independently of the hosted services.
+Automatic highlight reels require the matching Mac worker and hosted connector.
 After installing the worker from the matching release, verify the pairing
 from the hosted connector environment with its configured socket:
 
@@ -208,15 +236,14 @@ from the hosted connector environment with its configured socket:
 python -m final_cut.server --check-worker "$AGENT_FINAL_CUT_SOCKET"
 ```
 
-The check asks the connected worker for its protocol version and exits
-successfully on a match. It can run without a selected folder and does not
+The check verifies the protocol version and the worker’s highlight reel and stability screening capabilities. It can run without a selected folder and does not
 open a picker or submit an edit. If an older Mac already supports background
 jobs, Chat can verify that support with a read-only job lookup under the
 current grant. Looking up an existing job receipt goes directly to the Mac,
 even across a protocol change. A Mac that predates the queue needs a worker update. Keep
 the editor state directory when upgrading to preserve the grant, coverage
 and saved cuts. A failed connection check calls for checking the worker and
-tunnel. Resubmitting a render after a lost receipt can create another job.
+tunnel. If a reel loses its reply, Chat receives the grant and job handles to check its status before resubmitting. Resubmitting a render after a lost receipt can create another job.
 
 Chat can read a large clip inventory in sections through the capture reader.
 The Mac connector accepts inventory replies up to 1 MiB and reports an
@@ -262,8 +289,14 @@ render rechecks its open source after encoding and reopens the selected
 originals immediately before publishing. For older records it checks device,
 inode, size and modification time. New records also check change time. Before a Mac worker downgrade, stop the worker and run the current
 release's `python -m final_cut.worker revoke` with its usual state directory.
-Complete revocation before starting the older binary, then select the folder
-again. This prevents an older worker from reopening a suspended grant.
+With the worker stopped, run the current release's
+`python -m final_cut.worker cleanup-analysis` against the same state directory.
+This waits for a detached analyzer and removes its private workspace after
+confirming process exit. If cleanup is unconfirmed, retry it before starting the older
+binary. After revocation and successful cleanup, select the folder again. Revocation also clears pending reel tickets and makes screened versions
+under the prior grant inaccessible to legacy revision code. Finish any revisions
+to a screened parent with the current release before downgrading. The current
+connector requires screening support for revisions because the parent lives on the Mac.
 Retain the Mac state and use this reader or later for
 plans that reference conformed media. An older worker can use its legacy
 index for cuts it created.

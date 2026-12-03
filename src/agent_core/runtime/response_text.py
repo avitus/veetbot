@@ -16,7 +16,7 @@ from agent_core.domain.messages import (
     TextPart,
 )
 from agent_core.domain.policies import TrustLevel
-from agent_core.runtime.skill_draft_text import PrepareDraft, SkillDraftText
+from agent_core.runtime.skill_draft_text import DraftSizeFeedback, PrepareDraft, SkillDraftText
 
 _OPEN = '<untrusted trust="'
 _CLOSE = "</untrusted:"
@@ -130,18 +130,22 @@ async def _clean_message(
     return message.model_copy(update={"content": content})
 
 
-async def _clean_turn(turn: ModelTurn, prepare: PrepareDraft | None) -> ModelTurn:
-    return turn.model_copy(
-        update={
-            "assistant_messages": [
-                await _clean_message(message, prepare) for message in turn.assistant_messages
-            ]
-        }
-    )
+async def _clean_turn(
+    turn: ModelTurn, prepare: PrepareDraft | None, feedback: DraftSizeFeedback | None = None
+) -> ModelTurn:
+    messages = []
+    for message in turn.assistant_messages:
+        review = prepare
+        if feedback and prepare and message is turn.assistant_messages[-1]:
+            review = feedback.observe(prepare)
+        messages.append(await _clean_message(message, review))
+    return turn.model_copy(update={"assistant_messages": messages})
 
 
 async def response_text_stream(
-    source: AsyncIterable[ModelEvent], prepare: PrepareDraft | None = None
+    source: AsyncIterable[ModelEvent],
+    prepare: PrepareDraft | None = None,
+    feedback: DraftSizeFeedback | None = None,
 ) -> AsyncIterator[ModelEvent]:
     """Filter an already validated attempt before callbacks, history and checkpoints.
 
@@ -171,7 +175,9 @@ async def response_text_stream(
                 continue
             event = event.model_copy(update={"text": text})
         elif isinstance(event, ModelCompletedEvent):
-            event = event.model_copy(update={"turn": await _clean_turn(event.turn, prepare)})
+            event = event.model_copy(
+                update={"turn": await _clean_turn(event.turn, prepare, feedback)}
+            )
         elif isinstance(event, ModelFailedEvent) and event.partial_turn is not None:
             event = event.model_copy(
                 update={"partial_turn": await _clean_turn(event.partial_turn, prepare)}

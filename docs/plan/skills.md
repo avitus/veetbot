@@ -1617,8 +1617,11 @@ To create a skill from a document, ask in a general chat, “Draft a skill named
 the guide while preparing the draft. Before showing the copyable command,
 Veetbot validates the complete package. If the description puts the manifest
 over its 75-token budget, Veetbot shortens the description and checks the
-package again. The instructions and required tools are preserved. If the
-draft still fails validation, the chat reports the reason. Review the
+package again. If the instruction body exceeds 3,000 estimated tokens, Chat
+uses one more model step, when the run budget permits, to draft a shorter
+procedure from the original request and sources. Updates use the same pinned
+revision. Chat validates the new block before review. If it still exceeds
+the limit, Chat reports the measured size. Review the
 validated block and request any changes. Send the contents of the final block
 as a new message in that chat. For example:
 

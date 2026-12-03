@@ -393,7 +393,9 @@ def test_operator_protocol_check_requires_no_folder_or_media(tmp_path: Path) -> 
     import sys
 
     path = tmp_path / "mac.sock"
-    with peer(path, lambda r: {"editing_protocol": 1}) as calls:
+    with peer(
+        path, lambda r: {"editing_protocol": 1, "highlight_reel": True, "stability_screening": True}
+    ) as calls:
         check = subprocess.run(
             [sys.executable, "-m", "final_cut.server", "--check-worker", str(path)],
             capture_output=True,
@@ -402,7 +404,7 @@ def test_operator_protocol_check_requires_no_folder_or_media(tmp_path: Path) -> 
             check=True,
         )
     assert calls == ["capabilities"] and "protocol 1 ready" in check.stdout
-    with peer(tmp_path / "old.sock", lambda r: LEGACY_REFUSAL) as calls:
+    with peer(tmp_path / "old.sock", lambda r: {"editing_protocol": 1}) as calls:
         check = subprocess.run(
             [
                 sys.executable,

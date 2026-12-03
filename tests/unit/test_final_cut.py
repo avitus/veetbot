@@ -47,6 +47,7 @@ async def test_normal_mcp_registry_accepts_every_tool_and_discovers_the_skill(
     assert {tool.remote_name for tool in mapped.accepted} == {
         "inventory",
         "rough_cut",
+        "highlight_reel",
         "select_folder",
         "review_excerpts",
         "job_status",
@@ -944,3 +945,88 @@ def test_verified_movie_from_camera_timecode_source(tmp_path: Path, proxy: bool)
     streams = media.probe(["-i", str(tmp_path / "result.mp4")])["streams"]
     assert [s["codec_type"] for s in streams] == ["video", "audio"]
     assert int(streams[0]["nb_frames"]) == 18
+
+
+def test_delivery_waits_for_private_final_cut_exit_before_claiming_import(
+    prepared_delivery: tuple[Editor, str, str, Path, Path], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import fcntl
+    import subprocess
+    from unittest.mock import Mock
+
+    from final_cut import media, stability
+
+    editor, grant, version, work, _ = prepared_delivery
+    lock = editor.state / "native-stability.lock"
+    scratch = editor.state / "native-stability-work"
+    scratch.mkdir()
+    owner = scratch / "owner.json"
+    owner.touch()
+    child = Mock()
+
+    def accepted(*args: object, **kwargs: object) -> int:
+        assert not owner.exists()
+        with lock.open("a+b") as contender, pytest.raises(BlockingIOError):
+            fcntl.flock(contender, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        return 0
+
+    child.wait.side_effect = accepted
+    launch = Mock(return_value=child)
+    monkeypatch.setattr(subprocess, "Popen", launch)
+    with lock.open("a+b") as analyzer:
+        fcntl.flock(analyzer, fcntl.LOCK_EX)
+        with (
+            media.reply_budget("Private analysis busy.", seconds=1),
+            pytest.raises(ValueError, match="Private analysis busy"),
+        ):
+            editor.deliver(grant, version)
+    assert not (work / "import-requested").exists()
+    launch.assert_not_called()
+
+    def recover(path: Path) -> None:
+        assert path == scratch
+        raise ValueError("Private Final Cut process remains open.")
+
+    monkeypatch.setattr(stability, "clear_native_scratch", recover)
+    with pytest.raises(ValueError, match="remains open"):
+        editor.deliver(grant, version)
+    assert not (work / "import-requested").exists()
+    launch.assert_not_called()
+    monkeypatch.setattr(
+        stability, "clear_native_scratch", lambda path: (path / "owner.json").unlink()
+    )
+    assert editor.deliver(grant, version)["movie_verified"]
+    launch.assert_called_once()
+    child.wait.assert_called_once()
+    assert editor.deliver(grant, version)["movie_verified"]
+    launch.assert_called_once()
+
+
+def test_waiting_delivery_leaves_media_slot_available(
+    prepared_delivery: tuple[Editor, str, str, Path, Path], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import contextlib
+    import threading
+    from collections.abc import Iterator
+
+    from final_cut import stability
+    from final_cut.picker import FolderPicker
+    from final_cut.protocol import Handoff
+    from final_cut.worker import dispatch
+
+    editor, grant, version, work, _ = prepared_delivery
+    slot = threading.Lock()
+    picker = FolderPicker(editor)
+    request = Handoff(operation="deliver", grant=grant, version=version)
+
+    @contextlib.contextmanager
+    def wait_for_analysis(state: Path, message: str) -> Iterator[int]:
+        assert slot.acquire(blocking=False), "Waiting for analysis must leave other media work free"
+        try:
+            yield 7
+        finally:
+            slot.release()
+
+    monkeypatch.setattr(stability, "analysis_idle", wait_for_analysis)
+    assert dispatch(editor, request, picker, media_lock=slot)["status"] == "editor_busy"
+    assert not (work / "import-requested").exists()

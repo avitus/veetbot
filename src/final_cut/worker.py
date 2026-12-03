@@ -23,10 +23,16 @@ from typing import Any
 
 from final_cut import media
 from final_cut.coverage import inventory_ids
-from final_cut.editor import MAX_FOLDER_CLIPS, Editor, FolderTooLargeError, InventoryTimeoutError
+from final_cut.editor import (
+    MAX_FOLDER_CLIPS,
+    Editor,
+    FolderTooLargeError,
+    InventoryTimeoutError,
+    ReelSelectionPendingError,
+)
 from final_cut.jobs import EditJobs
 from final_cut.picker import FolderPicker
-from final_cut.plan import revised
+from final_cut.plan import Shot, revised
 from final_cut.protocol import (
     EDITING_PROTOCOL,
     REQUEST,
@@ -34,6 +40,7 @@ from final_cut.protocol import (
     Cut,
     Excerpt,
     Handoff,
+    HighlightReel,
     Inventory,
     JobStatus,
     Recommend,
@@ -42,32 +49,41 @@ from final_cut.protocol import (
     Revision,
     Select,
 )
+from final_cut.reel import ReelStage, make_preview
 
 
 def dispatch(
-    editor: Editor, request: Request, picker: FolderPicker, *, media_lock: LockType | None = None
+    editor: Editor,
+    request: Request,
+    picker: FolderPicker,
+    *,
+    media_lock: LockType | None = None,
+    acknowledgement: contextlib.ExitStack | None = None,
 ) -> dict[str, Any]:
     if isinstance(request, Capabilities):
-        return {"editing_protocol": EDITING_PROTOCOL}
-    if isinstance(request, Select):
+        return {
+            "editing_protocol": EDITING_PROTOCOL,
+            "highlight_reel": True,
+            "stability_screening": True,
+        }
+    if isinstance(request, HighlightReel):
+        raise ValueError("Use the editing queue for this operation.")
+    if isinstance(request, (Select, Inventory)):
         with picker.lock:
-            return picker.start()
-    if isinstance(request, Inventory):
-        with picker.lock:
-            selection = picker.result()
+            selection = picker.start() if isinstance(request, Select) else picker.result()
+            if selection and "grant" in selection and acknowledgement is not None:
+                acknowledgement.enter_context(picker.hold_manual_reply())
+        if isinstance(request, Select):
+            assert selection is not None
+            return selection
         if selection and selection.get("status") == "awaiting_folder":
             return selection
-    if media_lock is None:
+    if isinstance(request, Handoff) and request.operation == "deliver":
+        return editor.deliver(request.grant, request.version, media_lock=media_lock)
+    with media.foreground_slot(media_lock) as acquired:
+        if not acquired:
+            return media.editor_busy()
         return _dispatch_media(editor, request)
-    if not media_lock.acquire(blocking=False):
-        return {
-            "status": "editor_busy",
-            "next_step": "Check the active progress link. Resume when it finishes.",
-        }
-    try:
-        return _dispatch_media(editor, request)
-    finally:
-        media_lock.release()
 
 
 def _dispatch_media(
@@ -80,6 +96,8 @@ def _dispatch_media(
     | Handoff
     | ReviewExcerpts
     | JobStatus,
+    *,
+    screened: tuple[Shot, ...] | None = None,
 ) -> dict[str, Any]:
     if isinstance(request, Inventory):
         try:
@@ -134,6 +152,8 @@ def _dispatch_media(
             if isinstance(request, Revision):
                 return editor.cut(request.grant, shots, request.version)
             if isinstance(request, Cut):
+                if screened is not None:
+                    return editor.cut(request.grant, request.shots, stability_checked=True)
                 return editor.cut(request.grant, request.shots)
             return editor.recommend(
                 request.grant,
@@ -141,6 +161,7 @@ def _dispatch_media(
                 request.seconds,
                 request.brief,
                 current_ids=current_ids,
+                screened=screened,
             )
     if isinstance(request, Excerpt):
         # The excerpt operation only writes a grant-scoped local cache. A transient
@@ -150,6 +171,8 @@ def _dispatch_media(
                 editor.active(request.grant)
                 try:
                     result = editor.excerpt(request.grant, request.shot, request.analyze)
+                except ReelSelectionPendingError:
+                    raise
                 except (OSError, ValueError, subprocess.SubprocessError) as exc:
                     editor.active(request.grant)
                     retryable = isinstance(
@@ -170,8 +193,7 @@ def _dispatch_media(
             raise AssertionError("Unreachable excerpt retry state.")
     if isinstance(request, (ReviewExcerpts, JobStatus)):
         raise ValueError("Use the editing queue for this operation.")
-    if request.operation == "deliver":
-        return editor.deliver(request.grant, request.version)
+    assert request.operation == "reconcile"
     return editor.reconcile(request.grant, request.version)
 
 
@@ -217,7 +239,7 @@ def playback_handler(editor: Editor, jobs: EditJobs | None = None) -> type[BaseH
                 grant, job = progress.groups()
                 try:
                     data = json.dumps(jobs.status(grant, job, public=True)).encode()
-                    with editor.grant_lock(grant):
+                    with editor.receipt_lock(grant):
                         self.connection.settimeout(2)
                         self.send_response(200)
                         self.send_header("Content-Type", "application/json")
@@ -317,9 +339,58 @@ def serve(editor: Editor, endpoint: Path) -> None:
         with media_lock:
             return dispatch(editor, request, picker)
 
+    def build_reel(
+        request: HighlightReel, job: str, stage: ReelStage, stopping: threading.Event
+    ) -> dict[str, Any] | None:
+        grant = request.grant
+        assert grant is not None
+        if picker.ticket == grant:
+            stage("Choose a footage folder on this Mac")
+        while not stopping.is_set():
+            with picker.lock:
+                selected = picker.reel_status(grant)
+                if (
+                    selected is None
+                    and editor.recorded_grant() != grant
+                    and editor.end_selection(grant)
+                ):
+                    return {"stage": "Picker interrupted. Start a new reel to choose a folder."}
+                if selected and "stage" in selected:
+                    return selected
+                if not selected or selected.get("status") != "awaiting_folder":
+                    editor.active(grant)
+                    jobs.claim_choice(job, grant)
+                    break
+            if stopping.wait(0.25):
+                return None
+        else:
+            return None
+        with media_lock:
+            return make_preview(
+                editor,
+                grant,
+                request,
+                lambda r, checked: _dispatch_media(editor, r, screened=checked),
+                stage,
+                stopping,
+            )
+
     @contextlib.contextmanager
     def handle_request(request: Request) -> Iterator[dict[str, Any]]:
-        if isinstance(request, JobStatus):
+        if isinstance(request, HighlightReel) and request.grant is None:
+            with (
+                picker.lock,
+                jobs.submission(
+                    request,
+                    select_folder=lambda: picker.start_reel(request.receipt_id),
+                    cancel_folder=lambda ticket: picker.cancel_reel(ticket, receipt=False),
+                ) as receipt,
+            ):
+                yield receipt
+        elif isinstance(request, HighlightReel):
+            with jobs.submission(request) as receipt:
+                yield receipt
+        elif isinstance(request, JobStatus):
             yield jobs.status(request.grant, request.job)
         elif isinstance(request, ReviewExcerpts) or (
             isinstance(request, (Excerpt, Cut, Revision)) and request.background
@@ -327,7 +398,10 @@ def serve(editor: Editor, endpoint: Path) -> None:
             with jobs.submission(request) as receipt:
                 yield receipt
         else:
-            yield dispatch(editor, request, picker, media_lock=media_lock)
+            with contextlib.ExitStack() as acknowledgement:
+                yield dispatch(
+                    editor, request, picker, media_lock=media_lock, acknowledgement=acknowledgement
+                )
 
     class RPC(socketserver.StreamRequestHandler):
         def handle(self) -> None:
@@ -342,7 +416,12 @@ def serve(editor: Editor, endpoint: Path) -> None:
                 with handle_request(request) as result:
                     grant = getattr(request, "grant", None) or result.get("grant")
                     if grant:
-                        with editor.grant_lock(grant):
+                        lock = (
+                            editor.receipt_lock
+                            if isinstance(request, (HighlightReel, JobStatus))
+                            else editor.grant_lock
+                        )
+                        with lock(grant):
                             self.connection.settimeout(2)
                             self.wfile.write(json.dumps(result).encode() + b"\n")
                         return
@@ -362,10 +441,13 @@ def serve(editor: Editor, endpoint: Path) -> None:
 
     with (
         worker_slot(endpoint),
-        contextlib.closing(EditJobs(editor, execute)) as jobs,
+        contextlib.closing(EditJobs(editor, execute, build_reel)) as jobs,
         ThreadingHTTPServer(("127.0.0.1", editor.port), playback_handler(editor, jobs)) as http,
         socketserver.ThreadingUnixStreamServer(str(endpoint), RPC) as rpc,
     ):
+        jobs.recover_selection()
+        picker.fail_choice = jobs.fail_choice
+        picker.unclaimed_choice = jobs.unclaimed_choice
         jobs.thread.start()
         os.chmod(endpoint, 0o600)
         threading.Thread(target=http.serve_forever, daemon=True).start()
@@ -377,14 +459,16 @@ def serve(editor: Editor, endpoint: Path) -> None:
             editor.coverage.cancel.set()
             if editor.coverage.thread:
                 editor.coverage.thread.join()
-            picker.close()
+            picker.stopping.set()
+            with picker.lock:
+                picker.close()
             http.shutdown()
             endpoint.unlink(missing_ok=True)
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("action", choices=("serve", "select", "revoke"))
+    parser.add_argument("action", choices=("serve", "select", "revoke", "cleanup-analysis"))
     parser.add_argument(
         "--state", type=Path, default=Path.home() / "Library/Application Support/Veetbot/Edit"
     )
@@ -395,6 +479,13 @@ def main() -> None:
     editor = Editor(args.state, args.port, args.model)
     if args.action == "revoke":
         editor.revoke()
+    elif args.action == "cleanup-analysis":
+        from final_cut.stability import cleanup_analysis
+
+        try:
+            cleanup_analysis(editor.state)
+        except (OSError, ValueError):
+            parser.exit(1, "Private analysis cleanup is unconfirmed. Retry before downgrading.\n")
     elif args.action == "select":
         picker = FolderPicker(editor)
         try:
