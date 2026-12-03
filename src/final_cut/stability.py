@@ -19,6 +19,7 @@ from dataclasses import dataclass
 from fractions import Fraction
 from pathlib import Path
 from typing import TYPE_CHECKING
+from urllib.parse import unquote, urlsplit
 
 import numpy as np
 
@@ -45,6 +46,25 @@ def remaining_ranges(shot: Shot, excluded: list[tuple[int, int]]) -> list[Shot]:
     return result
 
 
+def _matches_proxy(uri: str, proxy: Path) -> bool:
+    # Final Cut can export /var for a library opened through macOS's /private/var.
+    location = urlsplit(uri)
+    if (
+        location.scheme != "file"
+        or location.netloc not in {"", "localhost"}
+        or location.query
+        or location.fragment
+    ):
+        return False
+    path = Path(unquote(location.path))
+    if not path.is_absolute() or path.name != proxy.name:
+        return False
+    try:
+        return path == proxy or path.parent.samefile(proxy.parent)
+    except OSError:
+        return False
+
+
 def stable_export_ranges(
     export: Path, project: str, proxy: Path, shot: Shot, fps: Fraction
 ) -> list[Shot]:
@@ -58,25 +78,49 @@ def stable_export_ranges(
     if len(projects) != 1:
         raise ValueError("Unexpected stabilization project.")
     nodes = projects[0].findall("./sequence/spine/*")
-    if len(nodes) != 1 or nodes[0].tag != "asset-clip":
+    if len(nodes) != 1 or nodes[0].tag not in {"asset-clip", "clip"}:
         raise ValueError("Unexpected stabilization timeline.")
     node = nodes[0]
-    assets = [a for a in root.findall("./resources/asset") if a.get("id") == node.get("ref")]
+    # Final Cut rewrites an A/V asset with stabilization as clip > video > audio.
+    # Only accept a single picture on the original zero-based, unretimed grid.
+    picture = node if node.tag == "asset-clip" else node.find("video")
+    if picture is None or not picture.get("ref"):
+        raise ValueError("Unexpected stabilization picture.")
+    reference = picture.attrib["ref"]
+    for component in node.iter():
+        if component is node or component is picture:
+            if (
+                Fraction(component.get("start", "0s").removesuffix("s")) != 0
+                or Fraction(component.get("offset", "0s").removesuffix("s")) != 0
+                or Fraction(component.attrib["duration"].removesuffix("s")) * fps
+                != shot.end - shot.first
+            ):
+                raise ValueError("Unexpected stabilization range.")
+        elif component.tag in {
+            "timeMap",
+            "clip",
+            "asset-clip",
+            "ref-clip",
+            "mc-clip",
+            "sync-clip",
+            "video",
+            "spine",
+            "gap",
+            "transition",
+            "title",
+        }:
+            raise ValueError("Unexpected stabilization timeline.")
+    assets = [a for a in root.findall("./resources/asset") if a.get("id") == reference]
     if len(assets) != 1 or not any(
-        rep.get("src") == proxy.as_uri() for rep in assets[0].findall("media-rep")
+        _matches_proxy(rep.get("src", ""), proxy)
+        for rep in assets[0].findall("media-rep[@kind='original-media']")
     ):
         raise ValueError("Unexpected stabilization source.")
-    start = Fraction(node.get("start", "0s").removesuffix("s"))
-    if (
-        start != 0
-        or Fraction(node.attrib["duration"].removesuffix("s")) * fps != shot.end - shot.first
-    ):
-        raise ValueError("Unexpected stabilization range.")
-    # A library export can carry analysis on either the browser clip or the timeline clip.
+    # Browser asset markers and the verified picture and wrapper use proxy-local time.
+    owners = {node, picture}
+    owners.update(item for item in root.iter("asset-clip") if item.get("ref") == reference)
     excluded = []
-    for clip in root.iter("asset-clip"):
-        if clip.get("ref") != node.get("ref"):
-            continue
+    for clip in owners:
         for marker in clip.findall("analysis-marker"):
             if marker.find("stabilization-type[@value='excessiveShake']") is None:
                 continue
@@ -124,7 +168,7 @@ def final_cut_ranges(
             "width": max(2, round(clip.width / clip.height * 180) * 2),
         }
     )
-    library = work / "Shake.fcpbundle"
+    library = work / f"Veetbot shake {version}.fcpbundle"
     project = f"Veetbot cut {version}"
     item = Shot(clip=clip.id, first=0, end=local.frames)
     root = ET.fromstring(timeline(version, [item], {clip.id: local}, work, library))
@@ -132,8 +176,19 @@ def final_cut_ranges(
     assert node is not None
     node.set("name", sample)
     ET.SubElement(node, "adjust-stabilization", enabled="1", type="automatic")
+    # Name the browser event as well as the project so the private instance can
+    # reveal the imported project when it starts with an empty browser.
+    imported_project = root.find("./project")
+    assert imported_project is not None
+    root.remove(imported_project)
+    ET.SubElement(root, "event", name=f"Veetbot event {version}").append(imported_project)
     document = work / "analysis.fcpxml"
     ET.ElementTree(root).write(document, encoding="utf-8", xml_declaration=True)
+    try:
+        media.run([str(FCPTOOL), "xml", "import", str(document), "--new", str(library)], timeout=30)
+    except (ValueError, OSError, subprocess.SubprocessError):
+        session.unavailable = "local_motion_import_unavailable"
+        raise
     try:
         # Avoid a developer tools installation dialog on machines without a Swift toolchain.
         media.run(["/usr/bin/xcode-select", "-p"], timeout=5)
@@ -143,7 +198,6 @@ def final_cut_ranges(
                 "/usr/bin/swift",
                 str(Path(__file__).with_name("analyze_shake.swift")),
                 sys.executable,
-                str(document),
                 project,
                 str(library),
             ],
@@ -159,7 +213,12 @@ def final_cut_ranges(
         session.unavailable = "local_motion_control_unavailable"
         raise
     outcome = status.strip().decode("ascii", errors="replace")
-    if outcome != "complete":
+    # Quiet analysis files are only a completion hint. A closed library can
+    # already contain positive tags when that hint times out.
+    partial = outcome == "analysis"
+    if (work / "owner.json").exists():
+        outcome, partial = "cleanup", False
+    if outcome != "complete" and not partial:
         reason = (
             outcome
             if outcome
@@ -167,6 +226,7 @@ def final_cut_ranges(
                 "accessibility",
                 "launch",
                 "document",
+                "automation",
                 "cleanup",
                 "dialog",
                 "timeline",
@@ -184,12 +244,16 @@ def final_cut_ranges(
         media.run(
             [str(FCPTOOL), "xml", "export", str(library), "--output", str(export)], timeout=45
         )
-        return stable_export_ranges(
+        good = stable_export_ranges(
             export / "Info.fcpxml", project, named_proxy, shot, Fraction(clip.fps)
         )
     except (OSError, ValueError, KeyError, ZeroDivisionError, ET.ParseError):
         session.unavailable = "local_motion_export_unavailable"
         raise
+    if partial and good == [shot]:
+        session.unavailable = "local_motion_analysis_unconfirmed"
+        raise ValueError("Final Cut returned no positive evidence before the analysis deadline.")
+    return good
 
 
 def guarded_ranges(
@@ -363,7 +427,9 @@ def screen(
         try:
             native = guarded_ranges(editor.state, cached, clip, shot, session)
             method = (
-                "final_cut_tags_and_local_motion" if native != [shot] else "local_motion_no_tags"
+                "final_cut_tags_and_local_motion"
+                if native != [shot]
+                else "final_cut_no_tags_and_local_motion"
             )
         except (OSError, ValueError, KeyError, ZeroDivisionError, ET.ParseError):
             session.unavailable = session.unavailable or "local_motion_export_unavailable"

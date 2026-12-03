@@ -15,9 +15,13 @@ follow-up message.
 
 Before choosing automatic highlights, the Mac screens the actual moving image.
 On Final Cut Pro 13, a local helper can enable Stabilization in a private
-analysis project and read Excessive Shake tags from its XML export. The helper
-uses existing macOS Accessibility access and the installed Swift command-line
-tools. If that control is unavailable, the job continues automatically with
+analysis project and read Excessive Shake tags from its XML export. The worker creates
+a private library with Final Cut’s `fcptool`, opens its named project, selects the
+timeline clip and switches to the video inspector. After confirming the private process exited, it reads
+any saved shake tags. If the analysis times out, only positive tags count as native
+evidence. The job receipt distinguishes a completed export with zero tags from an
+unavailable native check. The helper uses existing macOS Accessibility access
+and the installed Swift command-line tools. If that control is unavailable, the job continues automatically with
 local camera-motion measurements. The source and preview retain their original
 camera movement and natural sound.
 

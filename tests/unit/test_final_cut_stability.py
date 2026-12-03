@@ -31,6 +31,105 @@ def test_read_export_keeps_steady_suffix_in_source_frames(tmp_path: Path) -> Non
     ]
 
 
+@pytest.mark.parametrize("invalid", ["", "shifted_video", "retimed", "other_picture"])
+def test_stabilized_av_export_maps_wrapped_video_to_its_source(
+    tmp_path: Path, invalid: str
+) -> None:
+    import xml.etree.ElementTree as ET
+
+    from final_cut.stability import stable_export_ranges
+
+    proxy = tmp_path / "private proxy.mp4"
+    root = ET.fromstring(
+        '<fcpxml><resources><asset id="r3"><media-rep kind="original-media"/></asset></resources>'
+        '<library><event><project name="private"><sequence><spine><clip offset="0s" duration="5s">'
+        '<video ref="r3" offset="0s" duration="5s"><adjust-stabilization type="automatic"/>'
+        '<audio ref="r3" lane="-1" offset="0s" duration="5s"/></video>'
+        '<analysis-marker start="1s" duration="1s"><stabilization-type value="excessiveShake"/>'
+        "</analysis-marker></clip></spine></sequence></project></event></library></fcpxml>"
+    )
+    rep = root.find(".//media-rep")
+    video = root.find(".//video")
+    assert rep is not None and video is not None
+    rep.set("src", proxy.as_uri())
+    if invalid == "shifted_video":
+        video.set("start", "1s")
+    elif invalid == "retimed":
+        ET.SubElement(video, "timeMap")
+    elif invalid == "other_picture":
+        ET.SubElement(video, "asset-clip", ref="another", lane="1")
+    export = tmp_path / "native.fcpxml"
+    ET.ElementTree(root).write(export)
+    shot = Shot(clip=CLIP, first=120, end=240)
+    if invalid:
+        with pytest.raises(ValueError):
+            stable_export_ranges(export, "private", proxy, shot, Fraction(24))
+        return
+    assert stable_export_ranges(export, "private", proxy, shot, Fraction(24)) == [
+        Shot(clip=CLIP, first=120, end=144),
+        Shot(clip=CLIP, first=168, end=240),
+    ]
+
+
+def test_bundled_fcptool_round_trip_preserves_native_shake_interval(tmp_path: Path) -> None:
+    import shutil
+    import subprocess
+    import xml.etree.ElementTree as ET
+
+    from final_cut.plan import Clip, timeline
+    from final_cut.stability import FCPTOOL, stable_export_ranges
+
+    if not FCPTOOL.is_file() or not shutil.which("ffmpeg"):
+        pytest.skip("Requires Final Cut Pro and FFmpeg on the editing Mac")
+    work = tmp_path.resolve()
+    clip = Clip(
+        id=CLIP,
+        name="Veetbot sample.mp4",
+        fingerprint="fixture",
+        fps="24",
+        origin=0,
+        frames=96,
+        height=360,
+        width=640,
+        channels=0,
+    )
+    proxy = work / clip.name
+    subprocess.run(
+        [
+            "ffmpeg",
+            "-v",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=s=640x360:r=24:d=4",
+            "-c:v",
+            "libx264",
+            str(proxy),
+        ],
+        check=True,
+        timeout=30,
+    )
+    shot = Shot(clip=CLIP, first=0, end=96)
+    library = work / "Roundtrip.fcpbundle"
+    root = ET.fromstring(timeline("fixture", [shot], {CLIP: clip}, work, library))
+    node = root.find("./project/sequence/spine/asset-clip")
+    assert node is not None
+    marker = ET.SubElement(node, "analysis-marker", start="1s", duration="1s")
+    ET.SubElement(marker, "stabilization-type", value="excessiveShake")
+    document = work / "input.fcpxml"
+    ET.ElementTree(root).write(document, encoding="utf-8", xml_declaration=True)
+    export = work / "output.fcpxmld"
+    for args in (
+        ["import", str(document), "--new", str(library)],
+        ["export", str(library), "--output", str(export)],
+    ):
+        subprocess.run([str(FCPTOOL), "xml", *args], check=True, timeout=45)
+    assert stable_export_ranges(
+        export / "Info.fcpxml", "Veetbot cut fixture", proxy, shot, Fraction(24)
+    ) == [Shot(clip=CLIP, first=0, end=24), Shot(clip=CLIP, first=48, end=96)]
+
+
 def test_jolts_removed_steady_subject_and_smooth_pan_kept(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -117,7 +216,7 @@ def test_focus_checked_revision_rejects_soft_frames_added_at_a_join(
     assert check.call_args.args[-1] == shot.model_copy(update={"first": 76})
 
 
-@pytest.mark.parametrize("unavailable", ["toolchain", "timeline", "export"])
+@pytest.mark.parametrize("unavailable", ["import", "toolchain", "timeline", "export"])
 def test_final_cut_unavailable_does_not_repeat_failed_ui_control(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, unavailable: str
 ) -> None:
@@ -159,27 +258,32 @@ def test_final_cut_unavailable_does_not_repeat_failed_ui_control(
         return_value=Mock(stdout=b"timeline" if unavailable == "timeline" else b"complete")
     )
     monkeypatch.setattr("final_cut.stability.subprocess.run", swift)
-    run = Mock(
-        side_effect=ValueError("No toolchain")
-        if unavailable == "toolchain"
-        else [b"", ValueError("Export failed")]
-    )
+    replies: list[bytes | ValueError] = [b"", b"", b""]
+    failed_call = {"import": 0, "toolchain": 1, "export": 2}.get(unavailable)
+    if failed_call is not None:
+        replies[failed_call] = ValueError("Native operation failed")
+    run = Mock(side_effect=replies)
     monkeypatch.setattr(media, "run", run)
     monkeypatch.setattr(stability, "picture_ranges", lambda *args: [shot])
     session = stability.NativeSession()
     expected = {
+        "import": "local_motion_import_unavailable",
         "toolchain": "local_motion_control_unavailable",
         "timeline": "local_motion_timeline_unconfirmed",
         "export": "local_motion_export_unavailable",
     }[unavailable]
     for _ in range(2):
         assert stability.screen(editor, "grant", shot, session) == ([shot], expected)
-    assert run.call_count == (2 if unavailable == "export" else 1)
-    assert swift.call_count == (0 if unavailable == "toolchain" else 1)
+    assert run.call_count == {"import": 1, "toolchain": 2, "timeline": 2, "export": 3}[unavailable]
+    assert swift.call_count == int(unavailable in {"timeline", "export"})
 
 
+@pytest.mark.parametrize(
+    ("outcome", "tagged"),
+    [(b"complete", True), (b"analysis", True), (b"analysis", False), (b"cleanup", True)],
+)
 def test_analysis_requests_native_stabilization_and_reads_private_export(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, outcome: bytes, tagged: bool
 ) -> None:
     import xml.etree.ElementTree as ET
 
@@ -205,9 +309,10 @@ def test_analysis_requests_native_stabilization_and_reads_private_export(
     def run(argv: list[str], *, timeout: int) -> bytes:
         calls.append(Path(argv[0]).name)
         if calls[-1] == "swift":
-            xml, project, library = argv[-3:]
-            root = ET.parse(xml)
-            node = root.find("./project/sequence/spine/asset-clip")
+            project, library = argv[-2:]
+            root = ET.parse(tmp_path / "analysis.fcpxml")
+            assert Path(library).is_dir()
+            node = root.find("./event/project/sequence/spine/asset-clip")
             assert node is not None and node.get("name") == project.replace(
                 "Veetbot cut", "Veetbot sample"
             )
@@ -218,14 +323,18 @@ def test_analysis_requests_native_stabilization_and_reads_private_export(
                 root.find(f"./resources/asset/media-rep[@src='{local_proxy.as_uri()}']") is not None
             )
             assert Path(library).parent == tmp_path
-            return b"complete"
+            return outcome
+        elif argv[1:3] == ["xml", "import"]:
+            assert argv[-2] == "--new"
+            Path(argv[-1]).mkdir()
         elif calls[-1] == "fcptool":
             assert argv[1:3] == ["xml", "export"]
             root = ET.parse(tmp_path / "analysis.fcpxml")
-            node = root.find("./project/sequence/spine/asset-clip")
+            node = root.find("./event/project/sequence/spine/asset-clip")
             assert node is not None
-            marker = ET.SubElement(node, "analysis-marker", start="1/48s", duration="47/48s")
-            ET.SubElement(marker, "stabilization-type", value="excessiveShake")
+            if tagged:
+                marker = ET.SubElement(node, "analysis-marker", start="1/48s", duration="47/48s")
+                ET.SubElement(marker, "stabilization-type", value="excessiveShake")
             out = Path(argv[-1])
             out.mkdir()
             root.write(out / "Info.fcpxml")
@@ -238,10 +347,17 @@ def test_analysis_requests_native_stabilization_and_reads_private_export(
         lambda argv, **kw: CompletedProcess(argv, 0, stdout=run(argv, timeout=0)),
     )
     monkeypatch.setattr(media, "run", run)
-    assert stability.final_cut_ranges(tmp_path, proxy, clip, source, stability.NativeSession()) == [
+    session = stability.NativeSession()
+    if outcome == b"cleanup" or not tagged:
+        with pytest.raises(ValueError):
+            stability.final_cut_ranges(tmp_path, proxy, clip, source, session)
+        assert session.unavailable == "local_motion_" + outcome.decode() + "_unconfirmed"
+        assert calls.count("fcptool") == (1 if outcome == b"cleanup" else 2)
+        return
+    assert stability.final_cut_ranges(tmp_path, proxy, clip, source, session) == [
         Shot(clip=CLIP, first=144, end=240)
     ]
-    assert calls == ["xcode-select", "swift", "fcptool"]
+    assert calls == ["fcptool", "xcode-select", "swift", "fcptool"]
 
 
 def test_adjacent_parent_ranges_do_not_require_analysis(monkeypatch: pytest.MonkeyPatch) -> None:
