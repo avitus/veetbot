@@ -216,7 +216,9 @@ title: Current Milestone
   service errors under [ADR-0366](../adr/0366-recurring-error-investigations.md).
   The production timer recorded the MCP cleanup incident on 2026-12-03.
   The owner then authorized sandbox reproduction and a Veetbot-authored failing
-  regression under [ADR-0370](../adr/0370-mcp-cleanup-sandbox-replay.md).
+  regression under [ADR-0370](../adr/0370-mcp-cleanup-sandbox-replay.md). The owner subsequently
+  authorized Veetbot to repair that defect in an isolated draft and verify
+  the unchanged regression and controls for delivery to `dev`.
 
 - **Milestone 33 — General memory search and recall:** the owner authorized
   the six-stage plan on 2026-10-11 under ADR-0178.

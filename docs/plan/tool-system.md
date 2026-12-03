@@ -1444,6 +1444,14 @@ shielded, bounded stdio shutdown; it never natively cancels an owner during
 teardown. Failed forced cleanup remains owned for retry and surfaces a shutdown
 error instead of reporting successful closure.
 
+For an established HTTP connection, a failed response read can terminate an SDK
+child and cancel the owner's shutdown wait. The operation reports the SDK's
+connection-closed signal as a transport failure. Ordinary release recognizes
+the same connection's already-reported failure when the unwound exception group
+contains only HTTP read errors. A mixed group or a background failure that no
+request observed still raises on release. An optional prompt's JSON-RPC error
+code alone cannot establish that the transport closed.
+
 Mapping a remote tool declaration into a `ToolSpec` is where the untrusted
 input meets our type system, and every field is either derived or forced:
 
