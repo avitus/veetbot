@@ -275,8 +275,11 @@ render rechecks its open source after encoding and reopens the selected
 originals immediately before publishing. For older records it checks device,
 inode, size and modification time. New records also check change time. Before a Mac worker downgrade, stop the worker and run the current
 release's `python -m final_cut.worker revoke` with its usual state directory.
-Complete revocation before starting the older binary, then select the folder
-again. Revocation also clears pending reel tickets and makes screened versions
+With the worker stopped, run the current release's
+`python -m final_cut.worker cleanup-analysis` against the same state directory.
+This waits for a detached analyzer and removes its private workspace after
+confirming process exit. If cleanup is unconfirmed, retry it before starting the older
+binary. After revocation and successful cleanup, select the folder again. Revocation also clears pending reel tickets and makes screened versions
 under the prior grant inaccessible to legacy revision code. Finish any revisions
 to a screened parent with the current release before downgrading. The current
 connector requires screening support for revisions because the parent lives on the Mac.

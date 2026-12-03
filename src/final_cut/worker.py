@@ -456,7 +456,7 @@ def serve(editor: Editor, endpoint: Path) -> None:
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("action", choices=("serve", "select", "revoke"))
+    parser.add_argument("action", choices=("serve", "select", "revoke", "cleanup-analysis"))
     parser.add_argument(
         "--state", type=Path, default=Path.home() / "Library/Application Support/Veetbot/Edit"
     )
@@ -467,6 +467,13 @@ def main() -> None:
     editor = Editor(args.state, args.port, args.model)
     if args.action == "revoke":
         editor.revoke()
+    elif args.action == "cleanup-analysis":
+        from final_cut.stability import cleanup_analysis
+
+        try:
+            cleanup_analysis(editor.state)
+        except (OSError, ValueError):
+            parser.exit(1, "Private analysis cleanup is unconfirmed. Retry before downgrading.\n")
     elif args.action == "select":
         picker = FolderPicker(editor)
         try:

@@ -236,6 +236,37 @@ def guarded_ranges(
     return [Shot.model_validate(value) for value in result["ranges"]]
 
 
+def clear_native_scratch(scratch: Path) -> None:
+    """Called while holding the native lease. Retain scratch if ownership is unconfirmed."""
+    owner = scratch / "owner.json"
+    if owner.exists():
+        media.run(["/usr/bin/xcode-select", "-p"], timeout=5)
+        status = media.run(
+            [
+                "/usr/bin/swift",
+                str(Path(__file__).with_name("analyze_shake.swift")),
+                "--recover",
+                str(owner),
+            ],
+            timeout=20,
+        )
+        if status.strip() != b"closed" or owner.exists():
+            raise ValueError("Previous native analysis is still closing.")
+    if scratch.exists():
+        shutil.rmtree(scratch)
+
+
+def cleanup_analysis(state: Path) -> None:
+    with (
+        media.reply_budget(
+            "Private analysis is still active. Retry cleanup before downgrading.", seconds=210
+        ),
+        (state / "native-stability.lock").open("a+b") as lease,
+    ):
+        media.acquire_lock(lease, fcntl.LOCK_EX)
+        clear_native_scratch(state / "native-stability-work")
+
+
 def _guard() -> None:
     state, path, source, interval, lease = json.load(sys.stdin)
     proxy = Path(path)
@@ -244,23 +275,9 @@ def _guard() -> None:
     scratch = Path(state) / "native-stability-work"
     owner = scratch / "owner.json"
     try:
-        if owner.exists():
-            session.unavailable = "local_motion_cleanup_unconfirmed"
-            media.run(["/usr/bin/xcode-select", "-p"], timeout=5)
-            status = media.run(
-                [
-                    "/usr/bin/swift",
-                    str(Path(__file__).with_name("analyze_shake.swift")),
-                    "--recover",
-                    str(owner),
-                ],
-                timeout=20,
-            )
-            if status.strip() != b"closed" or owner.exists():
-                raise ValueError("Previous native analysis is still closing.")
-            session.unavailable = None
-        if scratch.exists():
-            shutil.rmtree(scratch)
+        session.unavailable = "local_motion_cleanup_unconfirmed"
+        clear_native_scratch(scratch)
+        session.unavailable = None
         scratch.mkdir(mode=0o700)
         ranges = [
             s.model_dump()

@@ -109,6 +109,8 @@ class EditJobs:
                     ):
                         raise ValueError("This reel has a receipt. Use job_status to recover it.")
                     check_capacity(db)
+                # Wake a sleeping consumer even if admission stops before a job row exists.
+                self.wake.set()
                 ticket = select_folder()
                 request = request.model_copy(update={"grant": ticket})
             try:
@@ -220,18 +222,32 @@ class EditJobs:
             if is_reel:
                 self.editor.release_selection(ticket, receipt=False)
 
+    def picker_to_service(self) -> str | None:
+        # Admission owns this lock through commit. A missing row after that point is an orphan.
+        with self._admission, self.editor.grant_lock():
+            ticket, reel = self.editor.pending_selection()
+            if not reel or ticket is None:
+                return None
+            with self.db() as db:
+                row = db.execute(
+                    "SELECT status FROM jobs WHERE grant_id=? AND job=?", (ticket, ticket)
+                ).fetchone()
+            if row is not None and row["status"] in {"queued", "running"}:
+                return ticket
+            self.editor.release_selection(ticket, receipt=row is not None)
+            return None
+
     def consume(self) -> None:
         delay = 0.1
         while not self.stopping.is_set():
             self.wake.clear()
             try:
-                with self.editor.grant_lock():
-                    ticket, reel = self.editor.pending_selection()
+                ticket = self.picker_to_service()
                 with self.db() as db:
                     row = db.execute(
                         "SELECT * FROM jobs WHERE status IN ('queued','running') "
                         "ORDER BY CASE WHEN grant_id=? THEN 0 ELSE 1 END, rowid LIMIT 1",
-                        (ticket if reel else None,),
+                        (ticket,),
                     ).fetchone()
                 if row is None:
                     if not self.stopping.is_set():
@@ -239,8 +255,8 @@ class EditJobs:
                 else:
                     self.process(row)
                 delay = 0.1
-            except sqlite3.Error:
-                # Reread the committed range and result after the store recovers.
+            except (sqlite3.Error, OSError):
+                # Retry durable picker release and queue reads after storage recovers.
                 self.stopping.wait(delay)
                 delay = min(5.0, 2 * delay)
 

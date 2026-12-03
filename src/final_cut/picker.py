@@ -53,6 +53,7 @@ class FolderPicker:
         self.lock = threading.Lock()
         self.editor = editor
         self.process: subprocess.Popen[bytes] | None = None
+        self.closing: subprocess.Popen[bytes] | None = None
         self.ticket: str | None = None
         self.error: str | None = None
         self.reel_deadline: float | None = None
@@ -69,12 +70,18 @@ class FolderPicker:
         self.error = None
 
     def cancel_reel(self, ticket: str, *, receipt: bool = True) -> None:
+        try:
+            self.editor.end_selection(ticket, receipt=receipt)
+        except OSError:
+            # The FIFO reconciles the durable marker after admission or the job finishes.
+            return
+        finally:
+            if self.ticket == ticket:
+                self.close()
         if self.ticket == ticket:
-            self.close()
             self.reel_deadline = None
             self.ticket = None
             self.error = None
-        self.editor.end_selection(ticket, receipt=receipt)
 
     def start_reel(self, ticket: str | None = None) -> str:
         self.start(reel=True, ticket=ticket)
@@ -83,6 +90,9 @@ class FolderPicker:
 
     def start(self, *, reel: bool = False, ticket: str | None = None) -> dict[str, Any]:
         self._discard_superseded()
+        if self.closing is not None and self.closing.poll() is None:
+            raise ValueError("The previous folder picker is still closing. Retry shortly.")
+        self.closing = None
         if self.reel_deadline is not None or (
             self.process is not None and self.process.poll() is None
         ):
@@ -168,7 +178,17 @@ class FolderPicker:
         return grant
 
     def close(self) -> None:
-        if self.process is not None:
-            self.process.terminate()
-            self.process.communicate()
-            self.process = None
+        process = self.process
+        if process is None:
+            return
+        self.process = None
+        try:
+            process.terminate()
+            try:
+                process.communicate(timeout=1)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                process.communicate(timeout=1)
+        except (OSError, subprocess.TimeoutExpired):
+            # Retain one handle for reaping without holding the FIFO or allowing a second panel.
+            self.closing = process

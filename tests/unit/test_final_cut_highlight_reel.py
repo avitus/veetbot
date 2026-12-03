@@ -51,7 +51,7 @@ async def test_one_reel_request_reaches_preview_without_followup(
         def terminate(self) -> None:
             release.set()
 
-        def communicate(self) -> tuple[bytes, None]:
+        def communicate(self, timeout: float | None = None) -> tuple[bytes, None]:
             if scenario == "cancel":
                 return b"cancelled", None
             return json.dumps({"folder": str(source), "share_notes": False}).encode(), None
@@ -552,3 +552,70 @@ def test_interrupt_during_picker_recovery_preserves_failure_reason(
     jobs.recover_selection()
     assert "interrupted" in jobs.status(ticket, receipt["job"])["stage"]
     assert editor.pending_selection()[0] is None
+
+
+def test_consumer_retries_picker_release_after_storage_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from unittest.mock import Mock
+
+    from final_cut.jobs import EditJobs
+    from final_cut.picker import FolderPicker
+    from final_cut.protocol import Cut, HighlightReel
+
+    editor = Editor(tmp_path / "state", 0)
+    folder = tmp_path / "raw"
+    folder.mkdir()
+    prior = editor.select(folder)["grant"]
+    picker = FolderPicker(editor)
+    jobs = EditJobs(editor, lambda _: {"preview": "verified", "version": VERSION})
+    old = jobs.submit(Cut(operation="cut", grant=prior, shots=[Shot(clip=CLIP, first=0, end=2)]))[
+        "job"
+    ]
+    with jobs.submission(
+        HighlightReel(operation="highlight_reel", seconds=2),
+        select_folder=lambda: editor.begin_selection(reel=True),
+    ) as receipt:
+        picker.ticket = receipt["grant"]
+    ticket = receipt["grant"]
+    with monkeypatch.context() as patch:
+        patch.setattr(
+            editor, "end_selection", Mock(side_effect=OSError("Transient storage failure"))
+        )
+        picker.cancel_reel(ticket)
+    assert picker.ticket == ticket and editor.pending_selection()[0] == ticket
+    jobs.update(receipt["job"], "failed", "Picker expired")
+    with contextlib.closing(jobs):
+        jobs.thread.start()
+        for _ in range(150):
+            if jobs.status(prior, old)["status"] == "complete":
+                break
+            time.sleep(0.01)
+        assert jobs.status(prior, old)["status"] == "complete"
+        assert jobs.status(ticket, receipt["job"])["stage"] == "Picker expired"
+
+
+def test_slow_picker_shutdown_releases_grant_before_waiting(tmp_path: Path) -> None:
+    import subprocess
+    from unittest.mock import Mock
+
+    from final_cut.picker import FolderPicker
+
+    editor = Editor(tmp_path / "state", 0)
+    picker = FolderPicker(editor)
+    ticket = editor.begin_selection(reel=True)
+    picker.ticket = ticket
+    process = Mock()
+    process.poll.return_value = None
+
+    def timeout(*, timeout: int) -> None:
+        assert timeout > 0 and editor.pending_selection()[0] is None
+        raise subprocess.TimeoutExpired("picker", timeout)
+
+    process.communicate.side_effect = timeout
+    picker.process = process
+    picker.cancel_reel(ticket)
+    assert picker.ticket is None and picker.closing is process
+    process.kill.assert_called_once()
+    with pytest.raises(ValueError, match="still closing"):
+        picker.start_reel()

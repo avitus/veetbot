@@ -276,3 +276,27 @@ def test_mac_recovery_discards_a_reused_pid_without_signaling_it(tmp_path: Path)
     )
     assert reply.stdout.strip() == "closed"
     assert not record.exists()
+
+
+def test_downgrade_cleanup_requires_confirmed_native_exit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from final_cut import media, stability
+
+    scratch = tmp_path / "native-stability-work"
+    scratch.mkdir()
+    owner = scratch / "owner.json"
+    owner.touch()
+    monkeypatch.setattr(media, "run", lambda *args, **kwargs: b"cleanup")
+    with pytest.raises(ValueError, match="still closing"):
+        stability.cleanup_analysis(tmp_path)
+    assert owner.exists()
+
+    def recovered(argv: list[str], *, timeout: int) -> bytes:
+        if argv[0] == "/usr/bin/swift":
+            owner.unlink()
+        return b"closed"
+
+    monkeypatch.setattr(media, "run", recovered)
+    stability.cleanup_analysis(tmp_path)
+    assert not scratch.exists()
