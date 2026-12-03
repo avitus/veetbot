@@ -57,6 +57,8 @@ class FolderPicker:
         self.ticket: str | None = None
         self.error: str | None = None
         self.reel_deadline: float | None = None
+        self.reel_outcomes: dict[str, dict[str, Any]] = {}
+        self.stopping = threading.Event()
 
     def _discard_superseded(self) -> None:
         if self.ticket is None:
@@ -70,6 +72,9 @@ class FolderPicker:
         self.error = None
 
     def cancel_reel(self, ticket: str, *, receipt: bool = True) -> None:
+        if not receipt and self.ticket == ticket:
+            # Admission failed. No queued job will collect an outcome for this panel.
+            self.reel_deadline = None
         try:
             self.editor.end_selection(ticket, receipt=receipt)
         except OSError:
@@ -86,10 +91,65 @@ class FolderPicker:
     def start_reel(self, ticket: str | None = None) -> str:
         self.start(reel=True, ticket=ticket)
         assert self.ticket is not None
-        return self.ticket
+        opened = self.ticket
+        try:
+            threading.Thread(
+                target=self._watch_reel, args=(opened,), daemon=True, name="reel-folder-picker"
+            ).start()
+        except RuntimeError:
+            self.cancel_reel(opened, receipt=False)
+            raise
+        return opened
+
+    def _watch_reel(self, ticket: str) -> None:
+        delay = 0.1
+        while not self.stopping.wait(delay):
+            with self.lock:
+                if self.ticket != ticket or self.reel_deadline is None:
+                    return
+                if self.process is None:
+                    # A storage error kept the durable ticket. Retry even if the FIFO is busy.
+                    self.cancel_reel(ticket)
+                    delay = min(5.0, 2 * delay)
+                else:
+                    self._advance_reel(ticket)
+
+    def _advance_reel(self, ticket: str) -> dict[str, Any] | None:
+        if ticket in self.reel_outcomes:
+            return self.reel_outcomes[ticket]
+        if self.ticket != ticket or self.reel_deadline is None:
+            return None
+        try:
+            if time.monotonic() >= self.reel_deadline:
+                raise TimeoutError
+            result = self.result(reel_ticket=ticket)
+            if result is None or result.get("status") == "awaiting_folder":
+                return result
+        except TimeoutError:
+            self.cancel_reel(ticket)
+            result = {"stage": "Picker expired. Start a new reel to choose a folder."}
+        except (OSError, ValueError):
+            self.cancel_reel(ticket)
+            result = {"stage": "Folder selection ended. Choose a folder to start a new reel."}
+        self.reel_outcomes[ticket] = result
+        # A single worker admits at most 16 unfinished jobs. Bound unclaimed terminal outcomes.
+        if len(self.reel_outcomes) > 256:
+            del self.reel_outcomes[next(iter(self.reel_outcomes))]
+        return result
+
+    def reel_status(self, ticket: str) -> dict[str, Any] | None:
+        result = self._advance_reel(ticket)
+        self.reel_outcomes.pop(ticket, None)
+        return result
 
     def start(self, *, reel: bool = False, ticket: str | None = None) -> dict[str, Any]:
         self._discard_superseded()
+        active = self.editor.recorded_grant()
+        if active is not None and self.reel_outcomes.get(active, {}).get("grant") == active:
+            message = "The queue is collecting the previous folder choice. Check reel progress."
+            if reel:
+                raise ValueError(message)
+            return {"status": "editor_busy", "next_step": message}
         if self.closing is not None and self.closing.poll() is None:
             raise ValueError("The previous folder picker is still closing. Retry shortly.")
         self.closing = None
@@ -148,7 +208,10 @@ class FolderPicker:
             return None
         if not wait and process.poll() is None:
             return _PENDING
-        output, _ = process.communicate()
+        try:
+            output, _ = process.communicate(timeout=None if wait else 1)
+        except subprocess.TimeoutExpired:
+            raise ValueError("The Mac could not read the completed folder selection.") from None
         self.process = None
         self.error = "The Mac could not complete folder selection. Ask to select a folder again."
         if process.returncode:
@@ -165,6 +228,8 @@ class FolderPicker:
         folder, notes = choice.get("folder"), choice.get("share_notes")
         if not isinstance(folder, str) or not Path(folder).is_absolute() or type(notes) is not bool:
             raise ValueError(self.error)
+        if self.reel_deadline is not None and time.monotonic() >= self.reel_deadline:
+            raise TimeoutError
         try:
             grant = self.editor.select(Path(folder), notes, ticket=self.ticket)
         except ValueError as exc:

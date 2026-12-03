@@ -15,7 +15,6 @@ import stat
 import subprocess
 import sys
 import threading
-import time
 from _thread import LockType
 from collections.abc import Iterator
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -338,23 +337,11 @@ def serve(editor: Editor, endpoint: Path) -> None:
             stage("Choose a footage folder on this Mac")
         while not stopping.is_set():
             with picker.lock:
-                if picker.ticket != grant:
-                    if editor.end_selection(grant):
-                        return {"stage": "Picker interrupted. Start a new reel to choose a folder."}
-                    break
-                try:
-                    selected = picker.result(reel_ticket=grant)
-                    if (
-                        selected
-                        and selected.get("status") == "awaiting_folder"
-                        and picker.reel_deadline is not None
-                        and time.monotonic() >= picker.reel_deadline
-                    ):
-                        picker.cancel_reel(grant)
-                        return {"stage": "Picker expired. Start a new reel to choose a folder."}
-                except (OSError, ValueError):
-                    picker.cancel_reel(grant)
-                    return {"stage": "Folder selection ended. Choose a folder to start a new reel."}
+                selected = picker.reel_status(grant)
+                if selected is None and editor.end_selection(grant):
+                    return {"stage": "Picker interrupted. Start a new reel to choose a folder."}
+                if selected and "stage" in selected:
+                    return selected
             if not selected or selected.get("status") != "awaiting_folder":
                 break
             if stopping.wait(0.25):
@@ -449,7 +436,9 @@ def serve(editor: Editor, endpoint: Path) -> None:
             editor.coverage.cancel.set()
             if editor.coverage.thread:
                 editor.coverage.thread.join()
-            picker.close()
+            picker.stopping.set()
+            with picker.lock:
+                picker.close()
             http.shutdown()
             endpoint.unlink(missing_ok=True)
 

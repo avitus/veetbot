@@ -619,3 +619,82 @@ def test_slow_picker_shutdown_releases_grant_before_waiting(tmp_path: Path) -> N
     process.kill.assert_called_once()
     with pytest.raises(ValueError, match="still closing"):
         picker.start_reel()
+
+
+def test_picker_expires_without_a_free_queue_consumer(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from unittest.mock import Mock
+
+    from final_cut.picker import FolderPicker
+
+    editor = Editor(tmp_path / "state", 0)
+    source = tmp_path / "originals"
+    source.mkdir()
+    prior = editor.select(source)["grant"]
+    panel = Mock()
+    panel.poll.return_value = None
+    monkeypatch.setattr("final_cut.picker.subprocess.Popen", lambda *args, **kw: panel)
+    monkeypatch.setattr("final_cut.picker.REEL_PICKER_TIMEOUT", 0.05)
+    picker = FolderPicker(editor)
+    with picker.lock:
+        ticket = picker.start_reel()
+    try:
+        for _ in range(100):
+            if editor.pending_selection()[0] is None:
+                break
+            time.sleep(0.01)
+        assert editor.active(prior) == prior
+        with picker.lock:
+            status = picker.reel_status(ticket)
+        assert status and "expired" in status["stage"]
+        panel.terminate.assert_called_once()
+    finally:
+        with picker.lock:
+            picker.close()
+
+
+@pytest.mark.parametrize("late", [False, True])
+def test_busy_queue_accepts_only_a_timely_reel_choice(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, late: bool
+) -> None:
+    from unittest.mock import Mock
+
+    from final_cut.picker import FolderPicker
+
+    editor = Editor(tmp_path / "state", 0)
+    folder = tmp_path / "raw"
+    folder.mkdir()
+    prior = editor.select(folder)["grant"]
+    panel = Mock(returncode=0)
+    panel.poll.return_value = 0
+    panel.communicate.return_value = (
+        json.dumps({"folder": str(folder), "share_notes": False}).encode(),
+        None,
+    )
+    monkeypatch.setattr("final_cut.picker.subprocess.Popen", lambda *args, **kw: panel)
+    if late:
+        monkeypatch.setattr("final_cut.picker.REEL_PICKER_TIMEOUT", 0)
+    picker = FolderPicker(editor)
+    with picker.lock:
+        ticket = picker.start_reel()
+    try:
+        for _ in range(100):
+            if editor.pending_selection()[0] is None:
+                break
+            time.sleep(0.01)
+        assert editor.active(prior if late else ticket) == (prior if late else ticket)
+        with picker.lock:
+            if not late:
+                with pytest.raises(ValueError, match="collecting"):
+                    picker.start_reel()
+            result = picker.reel_status(ticket)
+        assert result
+        if late:
+            assert "expired" in result["stage"]
+        else:
+            assert result["grant"] == ticket
+    finally:
+        picker.stopping.set()
+        with picker.lock:
+            picker.close()
