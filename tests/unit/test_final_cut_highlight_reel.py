@@ -243,6 +243,10 @@ async def test_older_queue_never_receives_a_reel_request(short_socket: Path) -> 
             {"grant": CLIP, "clip": CLIP, "first": 2, "end": 5, "task": "video.subject_sharpness"},
         ),
         ("highlight_reel", {"grant": CLIP, "seconds": 2}),
+        (
+            "revise",
+            {"grant": CLIP, "version": VERSION, "changes": [{"action": "remove", "index": 0}]},
+        ),
     ],
 )
 async def test_shake_only_worker_reports_missing_focus_before_work(

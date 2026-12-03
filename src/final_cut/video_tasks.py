@@ -19,6 +19,7 @@ from final_cut import media, stability
 from final_cut.coverage import _decode
 from final_cut.editor import Editor, write_json
 from final_cut.plan import Clip, Shot
+from final_cut.screening_revision import screening_revision
 from task_library import catalogue, lookup
 from task_library.video import Box, Samples, Span, analyze, checked_spans
 
@@ -27,11 +28,19 @@ STABILITY = "video.camera_stability"
 
 
 def installed() -> list[dict[str, str]]:
-    return [asdict(task) for task in catalogue() if task.inputs == "video.gray8.v1"]
+    return [
+        {
+            **asdict(task),
+            "package_revision": task.revision,
+            "revision": screening_revision(task.name),
+        }
+        for task in catalogue()
+        if task.inputs == "video.gray8.v1"
+    ]
 
 
 def revisions() -> dict[str, str]:
-    return {name: lookup(name).revision for name in (STABILITY, FOCUS)}
+    return {name: screening_revision(name) for name in (STABILITY, FOCUS)}
 
 
 def faces(raw: bytes, width: int, height: int, count: int) -> tuple[Box | None, ...]:
@@ -138,6 +147,7 @@ def run_range(
     task = lookup(name)
     if task.inputs != "video.gray8.v1":
         raise ValueError("Choose an installed video analyzer.")
+    revision = screening_revision(name)
     clip = editor.clips(grant).get(shot.clip)
     if clip is None:
         raise ValueError("Unknown source clip.")
@@ -165,7 +175,7 @@ def run_range(
                 json.dumps(
                     [
                         "sample-v2",
-                        task.revision,
+                        revision,
                         clip.model_dump(),
                         shot.first,
                         shot.end,
@@ -184,7 +194,7 @@ def run_range(
                     checked_spans([Span(**r) for r in result["ranges"]], shot.first, shot.end)
                     if (result["task"], result["revision"], result["clip"]) == (
                         name,
-                        task.revision,
+                        revision,
                         shot.clip,
                     ):
                         cached_report = dict(result)
@@ -200,7 +210,7 @@ def run_range(
             spans, method = _sample_range(directory, project, clip, shot, name, active)
         report = {
             "task": name,
-            "revision": task.revision,
+            "revision": revision,
             "method": method,
             "clip": shot.clip,
             "frames_by_assessment": {

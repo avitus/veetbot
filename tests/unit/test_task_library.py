@@ -145,6 +145,7 @@ async def test_exact_source_focus_intervals_and_cached_grant_checks(
     assert calls == ["capabilities", "analyze_range"]
     assert isinstance(response, CallToolResult) and response.structured_content
     report = response.structured_content
+    assert report["revision"] == video_tasks.revisions()[video_tasks.FOCUS]
     assert report["frames_by_assessment"] == {
         "excluded": acquired - 4,
         "usable": 47 - acquired,
@@ -184,3 +185,42 @@ async def test_exact_source_focus_intervals_and_cached_grant_checks(
     editor.revoke()
     with pytest.raises(ValueError):
         video_tasks.run_range(editor, grant, video_tasks.FOCUS, shot)
+
+
+def test_mac_screening_revision_changes_when_only_native_analysis_changes(tmp_path: Path) -> None:
+    import json
+    import os
+    import shutil
+    import subprocess
+    import sys
+
+    import final_cut
+    import task_library
+
+    for package in (final_cut, task_library):
+        assert package.__file__ is not None
+        shutil.copytree(Path(package.__file__).parent, tmp_path / package.__name__)
+    env = {**os.environ, "PYTHONPATH": str(tmp_path)}
+
+    def revisions() -> dict[str, str]:
+        return dict(
+            json.loads(
+                subprocess.check_output(
+                    [
+                        sys.executable,
+                        "-c",
+                        "from final_cut.video_tasks import installed, revisions; import json; "
+                        "listed = {t['name']: t['revision'] for t in installed()}; "
+                        "assert all(listed[k] == v for k, v in revisions().items()); "
+                        "print(json.dumps(listed))",
+                    ],
+                    cwd=tmp_path,
+                    env=env,
+                )
+            )
+        )
+
+    before = revisions()
+    helper = tmp_path / "final_cut" / "analyze_shake.swift"
+    helper.write_bytes(helper.read_bytes() + b"\n// Simulated worker update\n")
+    assert revisions()["video.camera_stability"] != before["video.camera_stability"]

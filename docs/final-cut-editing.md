@@ -45,7 +45,12 @@ source range under one second can still qualify. The job reports frames removed 
 softness and for fragment length separately.
 
 To inspect one range, use `list_analyzers` and `analyze_range` under the existing folder
-grant. The Mac reports the installed revision, measurement method and frame intervals.
+grant. The Mac reports the measurement method, frame intervals and screening revision.
+The screening revision identifies the task package, worker code and shared video interface.
+A release that changes them remeasures cached assessments before reusing them.
+Standalone camera analysis can occupy the editing Mac’s media slot and open a private
+Final Cut library for up to 15 seconds of selected footage. Revocation withholds the
+result while the private helper finishes closing.
 Untrackable movement is reported as uncertain and kept out of the automatic edit.
 If the connection drops after dispatch, Veetbot reports an unknown outcome and stops
 automatic retries because the private analysis may still be running.
@@ -320,7 +325,9 @@ confirming process exit. If cleanup is unconfirmed, retry it before starting the
 binary. After revocation and successful cleanup, select the folder again. Revocation also clears pending reel tickets and makes screened versions
 under the prior grant inaccessible to legacy revision code. Finish any revisions
 to a screened parent with the current release before downgrading. The current
-connector requires screening support for revisions because the parent lives on the Mac.
+connector requires focus and stability support for every revision because the parent
+lives on the Mac. During a mixed-version upgrade it asks for the matching worker,
+including when the parent was created before focus screening.
 Retain the Mac state and use this reader or later for
 plans that reference conformed media. An older worker can use its legacy
 index for cuts it created.
