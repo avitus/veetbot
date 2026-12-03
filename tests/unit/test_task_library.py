@@ -125,7 +125,7 @@ async def test_exact_source_focus_intervals_and_cached_grant_checks(
             "0",
             str(movie),
         ],
-        input=soft.tobytes() * 24 + sharp.tobytes() * 24,
+        input=soft.tobytes() * 24 + sharp.tobytes() * 476,
         check=True,
     )
     editor = Editor(tmp_path / "state", 0)
@@ -156,17 +156,29 @@ async def test_exact_source_focus_intervals_and_cached_grant_checks(
         {"first": acquired, "end": 47, "state": "usable"},
     ]
     edge = video_tasks.run_range(
-        editor, grant, video_tasks.FOCUS, shot.model_copy(update={"first": 47, "end": 48})
+        editor, grant, video_tasks.FOCUS, shot.model_copy(update={"first": 499, "end": 500})
     )
-    assert edge["ranges"] == [{"first": 47, "end": 48, "state": "usable"}]
+    assert edge["ranges"] == [{"first": 499, "end": 500, "state": "usable"}]
     monkeypatch.setattr(
         video_tasks, "_decode", lambda *a, **kw: pytest.fail("Recomputed cached measurement")
     )
     assert video_tasks.run_range(editor, grant, video_tasks.FOCUS, shot) == report
     with pytest.raises(ValueError, match="15 seconds"):
-        video_tasks.run_range(editor, grant, video_tasks.FOCUS, shot.model_copy(update={"end": 99}))
-    movie.rename(source / "old.mov")
-    movie.write_bytes(b"Changed source generation")
+        video_tasks.run_range(
+            editor, grant, video_tasks.FOCUS, shot.model_copy(update={"end": 499})
+        )
+    with pytest.raises(ValueError, match="inside the source"):
+        video_tasks.run_range(
+            editor, grant, video_tasks.FOCUS, shot.model_copy(update={"first": 500, "end": 501})
+        )
+    from task_library.video import Span, checked_spans
+
+    def replace_during_read(spans: list[Span], first: int, end: int) -> list[Span]:
+        movie.rename(source / "old.mov")
+        movie.write_bytes(b"Changed source generation")
+        return checked_spans(spans, first, end)
+
+    monkeypatch.setattr(video_tasks, "checked_spans", replace_during_read)
     with pytest.raises(ValueError, match="source changed"):
         video_tasks.run_range(editor, grant, video_tasks.FOCUS, shot)
     editor.revoke()

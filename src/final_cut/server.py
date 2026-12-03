@@ -119,7 +119,16 @@ def create_server(endpoint: Path) -> MCPServer:
                 exc.status
                 if isinstance(
                     request,
-                    (Inventory, Excerpt, ReviewExcerpts, Cut, Revision, JobStatus, HighlightReel),
+                    (
+                        AnalyzeRange,
+                        Inventory,
+                        Excerpt,
+                        ReviewExcerpts,
+                        Cut,
+                        Revision,
+                        JobStatus,
+                        HighlightReel,
+                    ),
                 )
                 else None
             )

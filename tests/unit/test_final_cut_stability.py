@@ -31,7 +31,9 @@ def test_read_export_keeps_steady_suffix_in_source_frames(tmp_path: Path) -> Non
     ]
 
 
-@pytest.mark.parametrize("invalid", ["", "shifted_video", "retimed", "other_picture"])
+@pytest.mark.parametrize(
+    "invalid", ["", "shifted_video", "retimed", "other_picture", "disabled_video", "disabled_clip"]
+)
 def test_stabilized_av_export_maps_wrapped_video_to_its_source(
     tmp_path: Path, invalid: str
 ) -> None:
@@ -52,7 +54,11 @@ def test_stabilized_av_export_maps_wrapped_video_to_its_source(
     video = root.find(".//video")
     assert rep is not None and video is not None
     rep.set("src", proxy.as_uri())
-    if invalid == "shifted_video":
+    if invalid.startswith("disabled_"):
+        component = root.find(".//" + invalid.removeprefix("disabled_"))
+        assert component is not None
+        component.set("enabled", "0")
+    elif invalid == "shifted_video":
         video.set("start", "1s")
     elif invalid == "retimed":
         ET.SubElement(video, "timeMap")
@@ -145,7 +151,8 @@ def test_jolts_removed_steady_subject_and_smooth_pan_kept(
         frames.append(frame)
     monkeypatch.setattr(media, "run", lambda _: np.stack(frames).tobytes())
     shot = Shot(clip=CLIP, first=200, end=300)
-    ranges = stability.picture_ranges(tmp_path / "excerpt.mp4", shot, Fraction(20))
+    spans = stability.picture_spans(tmp_path / "excerpt.mp4", shot, Fraction(20))
+    ranges = [s for s in spans if s.state == "usable"]
     assert len(ranges) == 1
     assert 230 <= ranges[0].first <= 238
     assert ranges[0].end == 300
@@ -156,7 +163,7 @@ def test_incomplete_measurement_is_unknown(tmp_path: Path, monkeypatch: pytest.M
 
     monkeypatch.setattr(media, "run", lambda _: bytes(160 * 96 * 3))
     with pytest.raises(ValueError, match="Incomplete"):
-        stability.picture_ranges(
+        stability.picture_spans(
             tmp_path / "proxy.mp4", Shot(clip=CLIP, first=0, end=20), Fraction(20)
         )
 
@@ -264,7 +271,11 @@ def test_final_cut_unavailable_does_not_repeat_failed_ui_control(
         replies[failed_call] = ValueError("Native operation failed")
     run = Mock(side_effect=replies)
     monkeypatch.setattr(media, "run", run)
-    monkeypatch.setattr(stability, "picture_ranges", lambda *args: [shot])
+    from task_library.video import Span
+
+    monkeypatch.setattr(
+        stability, "picture_spans", lambda *args: [Span(shot.first, shot.end, "usable")]
+    )
     session = stability.NativeSession()
     expected = {
         "import": "local_motion_import_unavailable",
@@ -280,7 +291,14 @@ def test_final_cut_unavailable_does_not_repeat_failed_ui_control(
 
 @pytest.mark.parametrize(
     ("outcome", "tagged"),
-    [(b"complete", True), (b"analysis", True), (b"analysis", False), (b"cleanup", True)],
+    [
+        (b"complete", True),
+        (b"analysis", True),
+        (b"analysis", False),
+        (b"recovered:complete", True),
+        (b"recovered:complete", False),
+        (b"cleanup", True),
+    ],
 )
 def test_analysis_requests_native_stabilization_and_reads_private_export(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, outcome: bytes, tagged: bool
@@ -292,7 +310,7 @@ def test_analysis_requests_native_stabilization_and_reads_private_export(
 
     proxy = tmp_path / "excerpt.mp4"
     proxy.touch()
-    source = Shot(clip=CLIP, first=120, end=240)
+    source = Shot(clip=CLIP, first=120, end=240, gain_db=-3)
     clip = Clip(
         id=CLIP,
         name="take.mov",
@@ -348,15 +366,16 @@ def test_analysis_requests_native_stabilization_and_reads_private_export(
     )
     monkeypatch.setattr(media, "run", run)
     session = stability.NativeSession()
-    if outcome == b"cleanup" or not tagged:
+    if outcome == b"cleanup":
         with pytest.raises(ValueError):
             stability.final_cut_ranges(tmp_path, proxy, clip, source, session)
         assert session.unavailable == "local_motion_" + outcome.decode() + "_unconfirmed"
         assert calls.count("fcptool") == (1 if outcome == b"cleanup" else 2)
         return
-    assert stability.final_cut_ranges(tmp_path, proxy, clip, source, session) == [
-        Shot(clip=CLIP, first=144, end=240)
-    ]
+    result = stability.final_cut_ranges(tmp_path, proxy, clip, source, session)
+    assert [(s.first, s.end) for s in result] == [(144 if tagged else 120, 240)]
+    assert session.partial is (outcome != b"complete")
+    assert session.unavailable is None
     assert calls == ["fcptool", "xcode-select", "swift", "fcptool"]
 
 
@@ -440,3 +459,38 @@ def test_downgrade_cleanup_requires_confirmed_native_exit(
     monkeypatch.setattr(media, "run", recovered)
     stability.cleanup_analysis(tmp_path)
     assert not scratch.exists()
+
+
+@pytest.mark.parametrize("partial", [True, False])
+@pytest.mark.parametrize("tagged", [True, False])
+def test_native_provenance_and_uncertain_motion_reach_the_range_report(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, tagged: bool, partial: bool
+) -> None:
+    from unittest.mock import Mock
+
+    from final_cut import stability
+    from task_library.video import Span
+
+    shot = Shot(clip=CLIP, first=50, end=100, gain_db=-6)
+    editor = Mock()
+    editor.excerpt_directory.return_value = tmp_path
+    (tmp_path / "excerpt.mp4").touch()
+    monkeypatch.setattr(stability, "FCPTOOL", tmp_path / "excerpt.mp4")
+    monkeypatch.setattr(stability, "picture_spans", lambda *args: [Span(50, 100, "uncertain")])
+    interval = Shot(clip=CLIP, first=60 if tagged else 50, end=100)
+    monkeypatch.setattr(stability, "guarded_ranges", lambda *args: [interval])
+    spans, method = stability.screen_spans(
+        editor, "grant", shot, Mock(fps="24"), stability.NativeSession(partial=partial)
+    )
+    assert spans == ([Span(50, 60, "excluded")] if tagged else []) + [
+        Span(interval.first, 100, "uncertain")
+    ]
+    assert (
+        method
+        == {
+            (False, False): "final_cut_no_tags_and_local_motion",
+            (False, True): "local_motion_analysis_unconfirmed",
+            (True, False): "final_cut_tags_and_local_motion",
+            (True, True): "final_cut_partial_tags_and_local_motion",
+        }[tagged, partial]
+    )

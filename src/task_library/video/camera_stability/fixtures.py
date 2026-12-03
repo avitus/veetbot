@@ -15,3 +15,7 @@ def verify() -> None:
     result = analyze("video.camera_stability", Samples(frames, 50, 100, Fraction(20), Fraction(20)))
     assert result[0].state == "excluded"
     assert result[-1].state == "usable" and 65 <= result[-1].first <= 72
+    flat = np.zeros((8, 96, 160), dtype=np.uint8)
+    flat[::2] = 40
+    unknown = analyze("video.camera_stability", Samples(flat, 0, 8, Fraction(20), Fraction(20)))
+    assert len(unknown) == 1 and unknown[0].state == "uncertain"

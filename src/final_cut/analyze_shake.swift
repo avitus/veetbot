@@ -348,7 +348,7 @@ func runPrivate(_ python: String, _ project: String, _ library: URL) -> String {
   }
   // Recovery verifies that the recorded instance exited. Preserve the analysis
   // result so the worker can read the committed library or report the actual blocker.
-  return recover(record) ? outcome : "cleanup"
+  return recover(record) ? "recovered:" + outcome : "cleanup"
 }
 
 let args = CommandLine.arguments

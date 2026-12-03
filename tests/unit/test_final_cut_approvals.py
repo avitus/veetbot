@@ -77,6 +77,7 @@ def test_only_exact_inspection_methods_on_the_paired_adapter_are_reads() -> None
     )
     for config, configured_socket, name, inspection in [
         (paired, socket, "excerpt", True),
+        (paired, socket, "analyze_range", True),
         (paired, socket, "review_excerpts", True),
         (paired, socket, "job_status", True),
         (other, socket, "review_excerpts", False),
@@ -101,6 +102,10 @@ def test_only_exact_inspection_methods_on_the_paired_adapter_are_reads() -> None
             config, (method,), final_cut_socket=configured_socket
         ).accepted
         assert item.spec.required_scopes == config.required_scopes
+        if name == "analyze_range":
+            assert item.spec.side_effect is SideEffectClass.NETWORK_READ
+            assert item.spec.idempotency is IdempotencyClass.NON_IDEMPOTENT
+            continue
         assert (item.spec.side_effect, item.spec.idempotency) == (
             (SideEffectClass.NETWORK_READ, IdempotencyClass.READ_ONLY)
             if inspection

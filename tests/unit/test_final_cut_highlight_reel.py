@@ -1086,3 +1086,88 @@ def test_expired_picker_restores_grant_before_queue_storage_recovers(tmp_path: P
     picker.fail_choice = jobs.fail_choice
     picker.cancel_reel(ticket)
     assert jobs.status(ticket, receipt["job"])["stage"] == "Picker expired"
+
+
+def test_unmeasured_focus_is_reported_as_a_measurement_failure(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from unittest.mock import Mock
+
+    from final_cut.protocol import HighlightReel
+    from final_cut.reel import make_preview
+
+    shot = Shot(clip=CLIP, first=0, end=24)
+    editor = Mock()
+    editor.inventory.return_value = {"fps": "24"}
+    editor.coverage.sweep = None
+    editor.coverage.inspect.return_value = {
+        "status": "complete",
+        "motion_audio": {"candidates": [shot.model_dump()]},
+    }
+    monkeypatch.setattr("final_cut.stability.screen", Mock(return_value=([shot], "local_motion")))
+    monkeypatch.setattr(
+        "final_cut.video_tasks.focus_ranges", Mock(side_effect=ValueError("Decode failed"))
+    )
+    result = make_preview(
+        editor,
+        CLIP,
+        HighlightReel(operation="highlight_reel", seconds=1, grant=CLIP),
+        Mock(),
+        Mock(),
+        threading.Event(),
+    )
+    assert result and "sharpness could not be measured" in result["stage"]
+    assert result["focus_unmeasured_ranges"] == 1
+
+
+def test_additional_screening_stops_at_the_last_evidence_slot(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from unittest.mock import Mock
+
+    from final_cut.protocol import HighlightReel
+    from final_cut.reel import make_preview
+    from task_library.video import Span
+
+    # Nine distinct short candidates initially yield 63 reviewable pieces.
+    candidates = [Shot(clip=f"{i:032x}", first=0, end=175) for i in range(12)]
+    editor = Mock()
+    editor.inventory.return_value = {"fps": "24"}
+    editor.coverage.inspect.return_value = {
+        "status": "complete",
+        "motion_audio": {"candidates": [s.model_dump() for s in candidates[:9]]},
+    }
+    screen = Mock(side_effect=lambda editor, grant, shot, native: ([shot], "local_motion"))
+    monkeypatch.setattr("final_cut.stability.screen", screen)
+    focus = []
+    for first in range(0, 175, 25):
+        focus.extend([Span(first, first + 24, "usable"), Span(first + 24, first + 25, "excluded")])
+    monkeypatch.setattr(
+        "final_cut.video_tasks.focus_ranges", Mock(return_value=(focus, "subject_regions"))
+    )
+    execute = Mock(
+        side_effect=[
+            *[{"evidence_id": f"{i:032x}"} for i in range(63)],
+            {
+                "additional_frames_needed": 1,
+                "additional_candidates": [s.model_dump() for s in candidates[9:]],
+            },
+            {"evidence_id": f"{63:032x}"},
+            {
+                "additional_frames_needed": 0,
+                "shots": [candidates[0].model_copy(update={"end": 1})],
+                "shot_reasons": [],
+            },
+            {"preview": "receipt"},
+        ]
+    )
+    result = make_preview(
+        editor,
+        CLIP,
+        HighlightReel(operation="highlight_reel", seconds=1, grant=CLIP),
+        execute,
+        Mock(),
+        threading.Event(),
+    )
+    assert result and result["preview"] == "receipt"
+    assert screen.call_count == 10

@@ -20,7 +20,7 @@ from final_cut.coverage import _decode
 from final_cut.editor import Editor, write_json
 from final_cut.plan import Clip, Shot
 from task_library import catalogue, lookup
-from task_library.video import Box, Samples, Span, analyze, append_span, checked_spans
+from task_library.video import Box, Samples, Span, analyze, checked_spans
 
 FOCUS = "video.subject_sharpness"
 STABILITY = "video.camera_stability"
@@ -142,7 +142,9 @@ def run_range(
     if clip is None:
         raise ValueError("Unknown source clip.")
     fps = Fraction(clip.fps)
-    if shot.end > clip.frames or shot.end - shot.first > fps * 15:
+    if shot.end > clip.frames:
+        raise ValueError("Choose frames inside the source clip.")
+    if shot.end - shot.first > fps * 15:
         raise ValueError("Choose up to 15 seconds inside one source clip.")
 
     def active() -> None:
@@ -154,16 +156,9 @@ def run_range(
         media.source(directory, clip.name, clip.fingerprint, clip.source_ctime_ns),
     ):
         if name == STABILITY:
-            good, method = stability.screen(
-                editor, grant, shot, native or stability.NativeSession()
+            spans, method = stability.screen_spans(
+                editor, grant, shot, clip, native or stability.NativeSession()
             )
-            spans: list[Span] = []
-            cursor = shot.first
-            for item in good:
-                append_span(spans, cursor, item.first, "excluded")
-                append_span(spans, item.first, item.end, "usable")
-                cursor = item.end
-            append_span(spans, cursor, shot.end, "excluded")
         else:
             project = editor.state / grant
             key = hashlib.sha256(
@@ -180,6 +175,7 @@ def run_range(
                 ).encode()
             ).hexdigest()
             cache = project / "video-tasks" / (key[:2] + ".json")
+            cached_report = None
             try:
                 with cache.open("rb") as stream:
                     saved = json.loads(stream.read(65_537))
@@ -191,10 +187,16 @@ def run_range(
                         task.revision,
                         shot.clip,
                     ):
-                        active()
-                        return dict(result)
+                        cached_report = dict(result)
             except (FileNotFoundError, KeyError, TypeError, ValueError):
                 pass
+            if cached_report is not None:
+                with (
+                    editor.grant_lock(grant),
+                    media.source(directory, clip.name, clip.fingerprint, clip.source_ctime_ns),
+                ):
+                    media.media_time_left()
+                    return cached_report
             spans, method = _sample_range(directory, project, clip, shot, name, active)
         report = {
             "task": name,
@@ -211,6 +213,7 @@ def run_range(
             editor.grant_lock(grant),
             media.source(directory, clip.name, clip.fingerprint, clip.source_ctime_ns),
         ):
+            media.media_time_left()
             if name != STABILITY and not (
                 sys.platform == "darwin" and method.endswith("no_face_detector")
             ):

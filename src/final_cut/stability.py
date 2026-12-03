@@ -25,7 +25,7 @@ import numpy as np
 
 from final_cut import media
 from final_cut.plan import Clip, Shot, timeline
-from task_library.video import Samples, analyze
+from task_library.video import Samples, Span, analyze, append_span
 
 if TYPE_CHECKING:
     from final_cut.editor import Editor
@@ -90,7 +90,8 @@ def stable_export_ranges(
     for component in node.iter():
         if component is node or component is picture:
             if (
-                Fraction(component.get("start", "0s").removesuffix("s")) != 0
+                component.get("enabled", "1") != "1"
+                or Fraction(component.get("start", "0s").removesuffix("s")) != 0
                 or Fraction(component.get("offset", "0s").removesuffix("s")) != 0
                 or Fraction(component.attrib["duration"].removesuffix("s")) * fps
                 != shot.end - shot.first
@@ -142,6 +143,7 @@ class NativeSession:
     """An unavailable Mac control needs only one attempt per queue job."""
 
     unavailable: str | None = None
+    partial: bool = False
 
 
 def final_cut_ranges(
@@ -215,10 +217,12 @@ def final_cut_ranges(
     outcome = status.strip().decode("ascii", errors="replace")
     # Quiet analysis files are only a completion hint. A closed library can
     # already contain positive tags when that hint times out.
-    partial = outcome == "analysis"
+    recovered = outcome.startswith("recovered:")
+    outcome = outcome.removeprefix("recovered:")
+    session.partial = recovered or outcome == "analysis"
     if (work / "owner.json").exists():
-        outcome, partial = "cleanup", False
-    if outcome != "complete" and not partial:
+        outcome = "cleanup"
+    if outcome not in {"analysis", "complete"}:
         reason = (
             outcome
             if outcome
@@ -250,9 +254,6 @@ def final_cut_ranges(
     except (OSError, ValueError, KeyError, ZeroDivisionError, ET.ParseError):
         session.unavailable = "local_motion_export_unavailable"
         raise
-    if partial and good == [shot]:
-        session.unavailable = "local_motion_analysis_unconfirmed"
-        raise ValueError("Final Cut returned no positive evidence before the analysis deadline.")
     return good
 
 
@@ -279,7 +280,9 @@ def guarded_ranges(
         request.seek(0)
         # Run the same installed worker code, including a source checkout on development Macs.
         env = {**media.environment(), "PYTHONPATH": str(Path(__file__).resolve().parents[1])}
-        timeout = min(180, media.media_time_left() or 180)
+        # Recovery (25s), import (30s), toolchain (5s), UI (145s), export (45s)
+        # and interpreter startup all share the caller's remaining reply window.
+        timeout = min(260, media.media_time_left() or 260)
         child = subprocess.Popen(
             command,
             stdin=request,
@@ -298,6 +301,7 @@ def guarded_ranges(
         reply.seek(0)
         result = json.load(reply)
     session.unavailable = result["unavailable"]
+    session.partial = result["partial"]
     if result["ranges"] is None:
         raise ValueError("Final Cut analysis was unavailable.")
     return [Shot.model_validate(value) for value in result["ranges"]]
@@ -377,10 +381,14 @@ def _guard() -> None:
     finally:
         if scratch.exists() and not owner.exists():
             shutil.rmtree(scratch)
-    print(json.dumps({"ranges": ranges, "unavailable": session.unavailable}))
+    print(
+        json.dumps(
+            {"ranges": ranges, "unavailable": session.unavailable, "partial": session.partial}
+        )
+    )
 
 
-def picture_ranges(proxy: Path, shot: Shot, fps: Fraction) -> list[Shot]:
+def picture_spans(proxy: Path, shot: Shot, fps: Fraction) -> list[Span]:
     """Track background motion across four image regions."""
     hz = min(fps, Fraction(20))
     expected = (shot.end - shot.first) * hz / fps
@@ -408,15 +416,12 @@ def picture_ranges(proxy: Path, shot: Shot, fps: Fraction) -> list[Shot]:
     frames = np.frombuffer(raw, dtype=np.uint8).reshape(-1, 96, 160)
     if not len(frames) or abs(len(frames) - expected) >= 1:
         raise ValueError("Incomplete stability decode.")
-    spans = analyze("video.camera_stability", Samples(frames, shot.first, shot.end, fps, hz))
-    return [Shot(clip=shot.clip, first=r.first, end=r.end) for r in spans if r.state == "usable"]
+    return analyze("video.camera_stability", Samples(frames, shot.first, shot.end, fps, hz))
 
 
-def screen(
-    editor: Editor, grant: str, shot: Shot, session: NativeSession
-) -> tuple[list[Shot], str]:
-    clip = editor.clips(grant)[shot.clip]
-    fps = Fraction(clip.fps)
+def screen_spans(
+    editor: Editor, grant: str, shot: Shot, clip: Clip, session: NativeSession
+) -> tuple[list[Span], str]:
     cached = editor.excerpt_directory(grant, shot, analyze=True) / "excerpt.mp4"
     if not cached.is_file():
         editor.excerpt(grant, shot, analyze=False)
@@ -426,24 +431,46 @@ def screen(
     if session.unavailable is None and FCPTOOL.is_file():
         try:
             native = guarded_ranges(editor.state, cached, clip, shot, session)
-            method = (
-                "final_cut_tags_and_local_motion"
-                if native != [shot]
-                else "final_cut_no_tags_and_local_motion"
-            )
+            if contains(native, shot):
+                method = (
+                    "local_motion_analysis_unconfirmed"
+                    if session.partial
+                    else "final_cut_no_tags_and_local_motion"
+                )
+            elif session.partial:
+                method = "final_cut_partial_tags_and_local_motion"
+            else:
+                method = "final_cut_tags_and_local_motion"
         except (OSError, ValueError, KeyError, ZeroDivisionError, ET.ParseError):
             session.unavailable = session.unavailable or "local_motion_export_unavailable"
             method = session.unavailable
     editor.active(grant)
-    local = picture_ranges(cached, shot, fps)
+    local = picture_spans(cached, shot, Fraction(clip.fps))
     editor.active(grant)
-    good = []
-    for a in native:
-        for b in local:
-            start, end = max(a.first, b.first), min(a.end, b.end)
-            if end - start >= min(shot.end - shot.first, math.ceil(fps)):
-                good.append(Shot(clip=shot.clip, first=start, end=end))
-    return good, method
+    spans: list[Span] = []
+    cursor = shot.first
+    for interval in native:
+        append_span(spans, cursor, interval.first, "excluded")
+        for span in local:
+            append_span(
+                spans, max(interval.first, span.first), min(interval.end, span.end), span.state
+            )
+        cursor = interval.end
+    append_span(spans, cursor, shot.end, "excluded")
+    return spans, method
+
+
+def screen(
+    editor: Editor, grant: str, shot: Shot, session: NativeSession
+) -> tuple[list[Shot], str]:
+    clip = editor.clips(grant)[shot.clip]
+    spans, method = screen_spans(editor, grant, shot, clip, session)
+    minimum = min(shot.end - shot.first, math.ceil(Fraction(clip.fps)))
+    return [
+        Shot(clip=shot.clip, first=s.first, end=s.end)
+        for s in spans
+        if s.state == "usable" and s.end - s.first >= minimum
+    ], method
 
 
 def contains(ranges: list[Shot], shot: Shot) -> bool:

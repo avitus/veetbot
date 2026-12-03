@@ -18,9 +18,11 @@ On Final Cut Pro 13, a local helper can enable Stabilization in a private
 analysis project and read Excessive Shake tags from its XML export. The worker creates
 a private library with Final Cut’s `fcptool`, opens its named project, selects the
 timeline clip and switches to the video inspector. After confirming the private process exited, it reads
-any saved shake tags. If the analysis times out, only positive tags count as native
-evidence. The job receipt distinguishes a completed export with zero tags from an
-unavailable native check. The helper uses existing macOS Accessibility access
+any saved shake tags. When analysis times out or the helper has to force the private
+instance to close, the receipt identifies any saved tags as partial evidence.
+A tag-free partial export leaves native analysis unconfirmed for that range.
+The helper tries Final Cut again on the next range. A completed tag-free export
+has its own receipt. The helper uses existing macOS Accessibility access
 and the installed Swift command-line tools. If that control is unavailable, the job continues automatically with
 local camera-motion measurements. The source and preview retain their original
 camera movement and natural sound.
@@ -44,6 +46,9 @@ softness and for fragment length separately.
 
 To inspect one range, use `list_analyzers` and `analyze_range` under the existing folder
 grant. The Mac reports the installed revision, measurement method and frame intervals.
+Untrackable movement is reported as uncertain and kept out of the automatic edit.
+If the connection drops after dispatch, Veetbot reports an unknown outcome and stops
+automatic retries because the private analysis may still be running.
 Veetbot can author another package with its existing release-pinned code tools.
 Use `code.read` on `src/task_library/README.md` for the package format and fixture command.
 

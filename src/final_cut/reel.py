@@ -82,7 +82,9 @@ def make_preview(
         for candidate in candidates:
             if stopping.is_set():
                 return None
-            if len(evidence) == 64 or len(examined) == 128:
+            # Ranking requires coverage of the initial nominations. On later
+            # batches, already queued sharp excerpts reserve the remaining slots.
+            if (ranked and len(evidence) + len(ready) >= 64) or len(examined) == 128:
                 break
             original = Shot(clip=candidate["clip"], first=candidate["first"], end=candidate["end"])
             if original in examined:
@@ -206,6 +208,11 @@ def make_preview(
     if examined and methods.get("analysis_unavailable") == len(examined):
         return {
             "stage": "Camera stability could not be measured on the selected footage.",
+            **report,
+        }
+    if not eligible and focus_gaps and not focus_methods:
+        return {
+            "stage": "Subject sharpness could not be measured. Check the source files and retry.",
             **report,
         }
     if not eligible:
