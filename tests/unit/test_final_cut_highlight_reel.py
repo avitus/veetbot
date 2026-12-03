@@ -479,3 +479,76 @@ def test_unfinished_reel_selection_suspends_and_resumes_existing_work(tmp_path: 
             time.sleep(0.01)
         assert jobs.status(grant, old)["status"] == "complete"
         assert jobs.status(new, new)["status"] == "failed"
+
+
+def test_ended_receipt_survives_next_picker_until_grant_changes(tmp_path: Path) -> None:
+    from final_cut.jobs import EditJobs
+    from final_cut.protocol import HighlightReel
+
+    editor = Editor(tmp_path / "state", 0)
+    folder = tmp_path / "raw"
+    folder.mkdir()
+    editor.select(folder)
+    jobs = EditJobs(editor, lambda _: {})
+    with jobs.submission(
+        HighlightReel(operation="highlight_reel", seconds=2),
+        select_folder=lambda: editor.begin_selection(reel=True),
+    ) as receipt:
+        ticket = receipt["grant"]
+    jobs.recover_selection()
+    next_ticket = editor.begin_selection(reel=True)
+    assert jobs.status(ticket, receipt["job"])["status"] == "failed"
+    with pytest.raises(ValueError):
+        editor.active(ticket)
+    editor.select(folder, ticket=next_ticket)
+    with pytest.raises(ValueError):
+        jobs.status(ticket, receipt["job"])
+
+
+def test_restart_finishes_committed_folder_transition(tmp_path: Path) -> None:
+    from final_cut.jobs import EditJobs
+    from final_cut.protocol import HighlightReel
+
+    editor = Editor(tmp_path / "state", 0)
+    folder = tmp_path / "raw"
+    folder.mkdir()
+    jobs = EditJobs(editor, lambda _: {})
+    with jobs.submission(
+        HighlightReel(operation="highlight_reel", seconds=2),
+        select_folder=lambda: editor.begin_selection(reel=True),
+    ) as receipt:
+        ticket = receipt["grant"]
+    pending = editor.state / "pending-selection.json"
+    marker = pending.read_bytes()
+    editor.select(folder, ticket=ticket)
+    pending.write_bytes(marker)  # Active grant committed, pending-file unlink interrupted.
+    jobs.recover_selection()
+    assert editor.active(ticket) == ticket
+    assert jobs.status(ticket, receipt["job"])["status"] == "queued"
+
+
+def test_interrupt_during_picker_recovery_preserves_failure_reason(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from final_cut.jobs import EditJobs
+    from final_cut.protocol import HighlightReel
+
+    editor = Editor(tmp_path / "state", 0)
+    jobs = EditJobs(editor, lambda _: {})
+    with jobs.submission(
+        HighlightReel(operation="highlight_reel", seconds=2),
+        select_folder=lambda: editor.begin_selection(reel=True),
+    ) as receipt:
+        ticket = receipt["grant"]
+    with monkeypatch.context() as patch:
+
+        def interrupt(ticket: str, *, receipt: bool) -> bool:
+            raise OSError("Interrupted before release")
+
+        patch.setattr(editor, "release_selection", interrupt)
+        with pytest.raises(OSError, match="Interrupted"):
+            jobs.recover_selection()
+    assert "interrupted" in jobs.status(ticket, receipt["job"])["stage"]
+    jobs.recover_selection()
+    assert "interrupted" in jobs.status(ticket, receipt["job"])["stage"]
+    assert editor.pending_selection()[0] is None

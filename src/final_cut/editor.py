@@ -232,12 +232,7 @@ class Editor:
         """A pending picker may expose its job receipt, even before it grants media access."""
         with self.grant_lock():
             pending, _ = self.pending_selection()
-            ended = self.state / "ended-selection.json"
-            if (
-                pending != grant
-                and not (ended.exists() and json.loads(ended.read_bytes()) == grant)
-                and self.active() != grant
-            ):
+            if pending != grant and grant not in self.ended_tickets() and self.active() != grant:
                 raise ValueError("Folder permission changed. Inspect the newly selected folder.")
             yield
 
@@ -257,22 +252,47 @@ class Editor:
             return record, False
         return str(record["reel"]), True
 
-    def end_selection(self, ticket: str) -> bool:
-        """Release only this unfinished choice and keep its terminal receipt readable."""
+    def recorded_grant(self) -> str | None:
+        try:
+            return str(json.loads((self.state / "active.json").read_bytes()))
+        except FileNotFoundError:
+            return None
+
+    def ended_tickets(self) -> list[str]:
+        """Receipt-only handles. Read and write under the grant lock."""
+        try:
+            record = json.loads((self.state / "ended-selection.json").read_bytes())
+        except FileNotFoundError:
+            return []
+        if isinstance(record, str):
+            return [record]
+        return list(record["tickets"]) if record["scope"] == self.recorded_grant() else []
+
+    def release_selection(self, ticket: str, *, receipt: bool) -> bool:
+        """Under the grant lock, finish exactly this pending transition."""
+        if self.pending_selection()[0] != ticket:
+            return False
+        if receipt:
+            tickets = self.ended_tickets()
+            if ticket not in tickets:
+                tickets.append(ticket)
+            # The queue retains 256 terminal receipts and up to 16 unfinished jobs.
+            write_json(
+                self.state / "ended-selection.json",
+                {"scope": self.recorded_grant(), "tickets": tickets[-272:]},
+            )
+        (self.state / "pending-selection.json").unlink()
+        return True
+
+    def end_selection(self, ticket: str, *, receipt: bool = True) -> bool:
         with self.grant_lock():
-            pending = self.state / "pending-selection.json"
-            if self.pending_selection()[0] != ticket:
-                return False
-            write_json(self.state / "ended-selection.json", ticket)
-            pending.unlink()
-            return True
+            return self.release_selection(ticket, receipt=receipt)
 
     def begin_selection(self, ticket: str | None = None, *, reel: bool = False) -> str:
         ticket = ticket or uuid.uuid4().hex
         with self.grant_lock():
             if (self.state / ticket).exists():
                 raise ValueError("This folder selection handle has already been used.")
-            (self.state / "ended-selection.json").unlink(missing_ok=True)
             write_json(self.state / "pending-selection.json", {"reel": ticket} if reel else ticket)
         return ticket
 
@@ -303,8 +323,8 @@ class Editor:
                     "share_notes": share_notes,
                 },
             )
-            (self.state / "ended-selection.json").unlink(missing_ok=True)
             write_json(self.state / "active.json", grant)
+            (self.state / "ended-selection.json").unlink(missing_ok=True)
             pending.unlink(missing_ok=True)
         return {"grant": grant, "share_notes": share_notes}
 

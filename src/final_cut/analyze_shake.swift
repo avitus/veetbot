@@ -213,33 +213,46 @@ func waitForExit(_ app: NSRunningApplication, seconds: TimeInterval) -> Bool {
 func recover(_ record: URL) -> Bool {
   guard let data = try? Data(contentsOf: record),
     let owner = try? JSONDecoder().decode(Owner.self, from: data) else { return false }
-  let running = NSRunningApplication(processIdentifier: owner.pid)
   let current = identity(owner.pid)
-  if (running?.bundleIdentifier == nil || current == nil) && kill(owner.pid, 0) == 0 {
-    return false
-  }
-  if let app = running,
-    app.bundleIdentifier == "com.apple.FinalCut", current?.seconds == owner.seconds,
-    current?.micros == owner.micros {
-    _ = app.forceTerminate()
-    if !waitForExit(app, seconds: 3) { return false }
-  }
+  if let current {
+    if current.seconds == owner.seconds && current.micros == owner.micros {
+      guard let app = NSRunningApplication(processIdentifier: owner.pid),
+        let bundle = app.bundleIdentifier else { return false }
+      guard bundle == "com.apple.FinalCut" else { return false }
+      _ = app.forceTerminate()
+      if !waitForExit(app, seconds: 3) { return false }
+    }
+  } else if kill(owner.pid, 0) == 0 || errno != ESRCH { return false }
   do { try FileManager.default.removeItem(at: record); return true } catch { return false }
 }
 
-func runPrivate(_ url: URL, _ project: String, _ library: URL) -> String {
+func runPrivate(_ python: String, _ url: URL, _ project: String, _ library: URL) -> String {
   let record = library.deletingLastPathComponent().appendingPathComponent("owner.json")
   let appURL = URL(fileURLWithPath: "/Applications/Final Cut Pro.app")
   guard let executable = Bundle(url: appURL)?.executableURL else { return "launch" }
   // A directly launched child has a known PID before it receives the scratch document.
   let child = Process()
-  child.executableURL = executable
-  child.arguments = ["-ApplePersistenceIgnoreState", "YES"]
+  // The bootstrap cannot exec Final Cut until its PID and birth time are durable.
+  // EOF closes the gate if the supervisor exits before recording ownership.
+  let gate = Pipe()
+  child.standardInput = gate
+  child.executableURL = URL(fileURLWithPath: python)
+  child.arguments = ["-I", "-c", """
+    import os, sys
+    if os.read(0, 1) == b'1':
+        os.execv(sys.argv[1], [sys.argv[1], '-ApplePersistenceIgnoreState', 'YES'])
+    """, executable.path]
   child.standardOutput = FileHandle.nullDevice
   child.standardError = FileHandle.nullDevice
   do { try child.run() } catch { return "launch" }
   let pid = child.processIdentifier
   defer { if child.isRunning { kill(pid, SIGKILL) } }
+  guard let owner = identity(pid) else { return "launch" }
+  do {
+    try JSONEncoder().encode(owner).write(to: record, options: .atomic)
+    try gate.fileHandleForWriting.write(contentsOf: Data([49]))
+    try gate.fileHandleForWriting.close()
+  } catch { return "launch" }
   let deadline = Date().addingTimeInterval(15)
   var running: NSRunningApplication?
   while child.isRunning && Date() < deadline {
@@ -250,10 +263,7 @@ func runPrivate(_ url: URL, _ project: String, _ library: URL) -> String {
     }
     pause(0.2)
   }
-  guard let app = running, let owner = identity(pid) else { return "launch" }
-  do {
-    try JSONEncoder().encode(owner).write(to: record, options: .atomic)
-  } catch { return "launch" }
+  guard let app = running else { return "launch" }
   let target = NSAppleEventDescriptor(processIdentifier: pid)
   let event = NSAppleEventDescriptor(eventClass: AEEventClass(kCoreEventClass),
     eventID: AEEventID(kAEOpenDocuments), targetDescriptor: target,
@@ -281,7 +291,7 @@ func runPrivate(_ url: URL, _ project: String, _ library: URL) -> String {
 let args = CommandLine.arguments
 if args.count == 3 && args[1] == "--recover" {
   print(recover(URL(fileURLWithPath: args[2])) ? "closed" : "cleanup")
-} else if args.count == 4 {
+} else if args.count == 5 {
   guard AXIsProcessTrusted() else { print("accessibility"); exit(0) }
-  print(runPrivate(URL(fileURLWithPath: args[1]), args[2], URL(fileURLWithPath: args[3])))
+  print(runPrivate(args[1], URL(fileURLWithPath: args[2]), args[3], URL(fileURLWithPath: args[4])))
 } else { exit(2) }

@@ -68,13 +68,13 @@ class FolderPicker:
         self.ticket = None
         self.error = None
 
-    def cancel_reel(self, ticket: str) -> None:
+    def cancel_reel(self, ticket: str, *, receipt: bool = True) -> None:
         if self.ticket == ticket:
             self.close()
             self.reel_deadline = None
             self.ticket = None
             self.error = None
-        self.editor.end_selection(ticket)
+        self.editor.end_selection(ticket, receipt=receipt)
 
     def start_reel(self, ticket: str | None = None) -> str:
         self.start(reel=True, ticket=ticket)
@@ -118,7 +118,7 @@ class FolderPicker:
             )
         except OSError:
             if reel:
-                self.cancel_reel(self.ticket)
+                self.cancel_reel(self.ticket, receipt=False)
             raise
         if reel:
             self.reel_deadline = time.monotonic() + REEL_PICKER_TIMEOUT

@@ -139,6 +139,7 @@ def final_cut_ranges(
             [
                 "/usr/bin/swift",
                 str(Path(__file__).with_name("analyze_shake.swift")),
+                sys.executable,
                 str(document),
                 project,
                 str(library),

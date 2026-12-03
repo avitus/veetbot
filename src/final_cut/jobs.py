@@ -191,27 +191,34 @@ class EditJobs:
             return {**view, "job": job, "result": result}
 
     def recover_selection(self) -> None:
-        # A fresh socket owner has no panel for a persisted new-folder reel.
+        # Hold the grant fence through the database commit and release of the pending ticket.
+        interrupted = "Folder selection was interrupted. Start a new reel to choose a folder."
         with self.editor.grant_lock():
-            ticket, is_reel = self.editor.pending_selection()
-        if ticket is None:
-            return
-        with self.db() as db:
-            rows = db.execute("SELECT job,request FROM jobs WHERE grant_id=?", (ticket,)).fetchall()
-        for row in rows:
-            if isinstance(
-                REQUEST.validate_json(row["request"]), HighlightReel
-            ) and self.editor.end_selection(ticket):
-                self.update(
-                    row["job"],
-                    "failed",
-                    "Folder selection was interrupted. Start a new reel to choose a folder.",
+            # A canceled picker can also have closed before its running job published the result.
+            with self.db() as db:
+                db.executemany(
+                    "UPDATE jobs SET status='failed', stage=? WHERE grant_id=? "
+                    "AND status IN ('queued','running')",
+                    [(interrupted, t) for t in self.editor.ended_tickets()],
                 )
+                db.execute(_PRUNE_RECEIPTS)
+            ticket, is_reel = self.editor.pending_selection()
+            if ticket is None:
                 return
-
-        # The process can exit after writing the picker ticket but before committing its job.
-        if is_reel:
-            self.editor.end_selection(ticket)
+            if self.editor.recorded_grant() == ticket:
+                self.editor.release_selection(ticket, receipt=False)
+                return
+            with self.db() as db:
+                rows = db.execute(
+                    "SELECT job,request FROM jobs WHERE grant_id=?", (ticket,)
+                ).fetchall()
+            for row in rows:
+                if isinstance(REQUEST.validate_json(row["request"]), HighlightReel):
+                    self.update(row["job"], "failed", interrupted)
+                    self.editor.release_selection(ticket, receipt=True)
+                    return
+            if is_reel:
+                self.editor.release_selection(ticket, receipt=False)
 
     def consume(self) -> None:
         delay = 0.1

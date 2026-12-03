@@ -248,3 +248,31 @@ def test_detached_analysis_occupies_one_native_slot_across_jobs(tmp_path: Path) 
         with pytest.raises(ValueError, match="still closing"):
             stability.guarded_ranges(tmp_path, tmp_path / "sample", Mock(), Mock(), session)
     assert session.unavailable == "local_motion_control_busy"
+
+
+def test_mac_recovery_discards_a_reused_pid_without_signaling_it(tmp_path: Path) -> None:
+    import json
+    import os
+    import subprocess
+    import sys
+
+    from final_cut import stability
+
+    if sys.platform != "darwin":
+        pytest.skip("Final Cut process ownership uses macOS birth timestamps")
+    record = tmp_path / "owner.json"
+    record.write_text(json.dumps({"pid": os.getpid(), "seconds": 0, "micros": 0}))
+    reply = subprocess.run(
+        [
+            "/usr/bin/swift",
+            str(Path(stability.__file__).with_name("analyze_shake.swift")),
+            "--recover",
+            str(record),
+        ],
+        check=True,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert reply.stdout.strip() == "closed"
+    assert not record.exists()

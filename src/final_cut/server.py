@@ -139,6 +139,8 @@ def create_server(endpoint: Path) -> MCPServer:
             "The Mac handles coverage, review, ranking and rendering through the verified preview. "
             "It requests Final Cut shake tags and measures camera motion before choosing shots. "
             "Use the reported shortfall if the stable material runs short. "
+            "After an uncertain reel reply, use its handles with job_status. If the receipt "
+            "has expired or its grant changed, report the unknown outcome without resubmitting. "
             "Link progress_url immediately. No Done message or review follow-up is needed. "
             "For standalone scans, excerpt reviews or specified shots, call inventory first. "
             "Only in those workflows, use select_folder for a "
