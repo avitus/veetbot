@@ -14,6 +14,7 @@ import tempfile
 import time
 import uuid
 import xml.etree.ElementTree as ET
+from _thread import LockType
 from collections import Counter
 from collections.abc import Iterator
 from fractions import Fraction
@@ -840,9 +841,13 @@ class Editor:
     def revise(self, grant: str, version: str, changes: list[Change]) -> dict[str, Any]:
         return self.cut(grant, revised(self.plan(grant, version), changes), version)
 
-    def deliver(self, grant: str, version: str) -> dict[str, Any]:
+    def deliver(
+        self, grant: str, version: str, *, media_lock: LockType | None = None
+    ) -> dict[str, Any]:
         from final_cut.stability import analysis_idle
 
+        if media_lock is not None and media_lock.locked():
+            return media.editor_busy()
         shots = self.plan(grant, version)
         dest = self.state / grant / version
         preview = dest / "preview.mp4"
@@ -854,7 +859,9 @@ class Editor:
             if (dest / "import-requested").exists()
             else analysis_idle(self.state, "Final Cut analysis is still closing. Retry delivery.")
         )
-        with handoff as lease:
+        with handoff as lease, media.foreground_slot(media_lock) as acquired:
+            if not acquired:
+                return media.editor_busy()
             self.active(grant)
             if not preview_verified(dest):
                 raise ValueError(

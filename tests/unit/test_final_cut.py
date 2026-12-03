@@ -1000,3 +1000,33 @@ def test_delivery_waits_for_private_final_cut_exit_before_claiming_import(
     child.wait.assert_called_once()
     assert editor.deliver(grant, version)["movie_verified"]
     launch.assert_called_once()
+
+
+def test_waiting_delivery_leaves_media_slot_available(
+    prepared_delivery: tuple[Editor, str, str, Path, Path], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import contextlib
+    import threading
+    from collections.abc import Iterator
+
+    from final_cut import stability
+    from final_cut.picker import FolderPicker
+    from final_cut.protocol import Handoff
+    from final_cut.worker import dispatch
+
+    editor, grant, version, work, _ = prepared_delivery
+    slot = threading.Lock()
+    picker = FolderPicker(editor)
+    request = Handoff(operation="deliver", grant=grant, version=version)
+
+    @contextlib.contextmanager
+    def wait_for_analysis(state: Path, message: str) -> Iterator[int]:
+        assert slot.acquire(blocking=False), "Waiting for analysis must leave other media work free"
+        try:
+            yield 7
+        finally:
+            slot.release()
+
+    monkeypatch.setattr(stability, "analysis_idle", wait_for_analysis)
+    assert dispatch(editor, request, picker, media_lock=slot)["status"] == "editor_busy"
+    assert not (work / "import-requested").exists()

@@ -78,17 +78,12 @@ def dispatch(
             return selection
         if selection and selection.get("status") == "awaiting_folder":
             return selection
-    if media_lock is None:
+    if isinstance(request, Handoff) and request.operation == "deliver":
+        return editor.deliver(request.grant, request.version, media_lock=media_lock)
+    with media.foreground_slot(media_lock) as acquired:
+        if not acquired:
+            return media.editor_busy()
         return _dispatch_media(editor, request)
-    if not media_lock.acquire(blocking=False):
-        return {
-            "status": "editor_busy",
-            "next_step": "Check the active progress link. Resume when it finishes.",
-        }
-    try:
-        return _dispatch_media(editor, request)
-    finally:
-        media_lock.release()
 
 
 def _dispatch_media(
@@ -198,8 +193,7 @@ def _dispatch_media(
             raise AssertionError("Unreachable excerpt retry state.")
     if isinstance(request, (ReviewExcerpts, JobStatus)):
         raise ValueError("Use the editing queue for this operation.")
-    if request.operation == "deliver":
-        return editor.deliver(request.grant, request.version)
+    assert request.operation == "reconcile"
     return editor.reconcile(request.grant, request.version)
 
 

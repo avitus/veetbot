@@ -14,6 +14,7 @@ import stat
 import subprocess
 import tempfile
 import time
+from _thread import LockType
 from collections.abc import Callable, Iterator
 from contextvars import ContextVar
 from fractions import Fraction
@@ -23,6 +24,26 @@ from typing import Any, BinaryIO
 from PIL import Image, ImageDraw
 
 from final_cut.plan import Clip, Shot, timecode_frames, validate
+
+
+def editor_busy() -> dict[str, str]:
+    return {
+        "status": "editor_busy",
+        "next_step": "Check the active progress link. Resume when it finishes.",
+    }
+
+
+@contextlib.contextmanager
+def foreground_slot(lock: LockType | None) -> Iterator[bool]:
+    if lock is None:
+        yield True
+    elif lock.acquire(blocking=False):
+        try:
+            yield True
+        finally:
+            lock.release()
+    else:
+        yield False
 
 
 def environment() -> dict[str, str]:
