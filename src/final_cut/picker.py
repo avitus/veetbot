@@ -97,11 +97,12 @@ class FolderPicker:
             reason or self.release_reason or "Folder selection ended. Start a new reel."
         )
         try:
+            # Invalidate late choices and restore the prior grant before queue storage can block.
+            self.editor.end_selection(ticket, receipt=receipt)
             if receipt and self.fail_choice is not None:
                 self.fail_choice(ticket, self.release_reason)
-            self.editor.end_selection(ticket, receipt=receipt)
         except (OSError, sqlite3.Error):
-            # The FIFO reconciles the durable marker after admission or the job finishes.
+            # The watcher retries while live. Restart also reconciles receipt-only tickets.
             return
         finally:
             if self.ticket == ticket:

@@ -1007,3 +1007,35 @@ def test_finished_reel_waits_for_receipt_without_rescreening(tmp_path: Path, res
             restarted.status(grant, job)
     else:
         assert restarted.status(grant, job)["result"]["version"] == VERSION
+
+
+def test_expired_picker_restores_grant_before_queue_storage_recovers(tmp_path: Path) -> None:
+    import sqlite3
+
+    from final_cut.jobs import EditJobs
+    from final_cut.picker import FolderPicker
+    from final_cut.protocol import HighlightReel
+
+    editor = Editor(tmp_path / "state", 0)
+    folder = tmp_path / "footage"
+    folder.mkdir()
+    prior = editor.select(folder)["grant"]
+    jobs = EditJobs(editor, lambda _: {})
+    picker = FolderPicker(editor)
+    with jobs.submission(
+        HighlightReel(operation="highlight_reel", seconds=2),
+        select_folder=lambda: editor.begin_selection(reel=True),
+    ) as receipt:
+        ticket = picker.ticket = receipt["grant"]
+
+    def busy(handle: str, reason: str) -> None:
+        raise sqlite3.OperationalError("Database is locked")
+
+    picker.fail_choice = busy
+    picker.cancel_reel(ticket, reason="Picker expired")
+    assert editor.active(prior) == prior
+    with pytest.raises(ValueError, match="Folder access changed"):
+        editor.select(folder, ticket=ticket)
+    picker.fail_choice = jobs.fail_choice
+    picker.cancel_reel(ticket)
+    assert jobs.status(ticket, receipt["job"])["stage"] == "Picker expired"

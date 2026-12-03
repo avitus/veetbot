@@ -147,7 +147,8 @@ receive a retry message. A graceful shutdown lets the active
 range or preview finish before releasing the worker socket. A folder change
 blocks publication for the old grant. An already running decoder can still
 occupy the editor until it finishes or reaches the preview time limit.
-Opening another picker keeps retained receipts readable. Replacing or revoking
+Canceling or expiring a reel picker restores the prior grant before the worker
+updates the queue receipt. Opening another picker keeps retained receipts readable. Replacing or revoking
 the folder grant ends access to those receipts. If a job fails,
 check its status and the selected source before submitting it again. Up to
 16 jobs can wait or run at once, up to 2,048 ranges across full batches.
