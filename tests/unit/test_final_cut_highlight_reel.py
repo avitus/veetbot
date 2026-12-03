@@ -698,3 +698,75 @@ def test_busy_queue_accepts_only_a_timely_reel_choice(
         picker.stopping.set()
         with picker.lock:
             picker.close()
+
+
+def test_reel_preserves_an_uncollected_manual_choice(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from unittest.mock import Mock
+
+    from final_cut.picker import FolderPicker
+
+    editor = Editor(tmp_path / "state", 0)
+    folder = tmp_path / "raw"
+    folder.mkdir()
+    prior = editor.select(folder)["grant"]
+    panel = Mock(returncode=0)
+    panel.poll.return_value = 0
+    panel.communicate.return_value = (
+        json.dumps({"folder": str(folder), "share_notes": False}).encode(),
+        None,
+    )
+    opener = Mock(return_value=panel)
+    monkeypatch.setattr("final_cut.picker.subprocess.Popen", opener)
+    picker = FolderPicker(editor)
+    picker.start()
+    ticket = picker.ticket
+    with pytest.raises(ValueError, match="folder"):
+        picker.start_reel()
+    assert editor.recorded_grant() == prior and picker.ticket == ticket
+    result = picker.result()
+    assert result and result["grant"] == ticket
+    opener.assert_called_once()
+
+
+@pytest.mark.parametrize("delay", ["lock", "publish"])
+def test_late_folder_cannot_publish_active_grant(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, delay: str
+) -> None:
+    import os
+    from unittest.mock import Mock
+
+    from final_cut import editor as editor_module
+
+    editor = Editor(tmp_path / "state", 0)
+    folder = tmp_path / "raw"
+    folder.mkdir()
+    prior = editor.select(folder)["grant"]
+    ticket = editor.begin_selection(reel=True)
+    now = 0
+    monkeypatch.setattr(editor_module, "time", Mock(monotonic=lambda: now))
+    acquire = editor.grant_lock
+
+    @contextlib.contextmanager
+    def lock() -> Iterator[None]:
+        nonlocal now
+        with acquire():
+            if delay == "lock":
+                now = 2
+            yield
+
+    monkeypatch.setattr(editor, "grant_lock", lock)
+    fsync = os.fsync
+
+    def flush(fd: int) -> None:
+        nonlocal now
+        fsync(fd)
+        if delay == "publish":
+            now = 2
+
+    monkeypatch.setattr(os, "fsync", flush)
+    with pytest.raises(TimeoutError):
+        editor.select(folder, ticket=ticket, deadline=1)
+    assert editor.recorded_grant() == prior
+    assert not (editor.state / ticket).exists()

@@ -72,13 +72,19 @@ def check_review_capacity(project: Path, addition: int = 1) -> None:
         )
 
 
-def write_json(path: Path, value: Any) -> None:
+def check_deadline(deadline: float | None) -> None:
+    if deadline is not None and time.monotonic() >= deadline:
+        raise TimeoutError("Folder selection expired.")
+
+
+def write_json(path: Path, value: Any, *, deadline: float | None = None) -> None:
     with contextlib.ExitStack() as cleanup:
         with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as output:
             cleanup.callback(Path(output.name).unlink, missing_ok=True)
             output.write(json.dumps(value, sort_keys=True).encode())
             output.flush()
             os.fsync(output.fileno())
+        check_deadline(deadline)
         os.replace(output.name, path)
 
 
@@ -297,7 +303,12 @@ class Editor:
         return ticket
 
     def select(
-        self, folder: Path, share_notes: bool = False, *, ticket: str | None = None
+        self,
+        folder: Path,
+        share_notes: bool = False,
+        *,
+        ticket: str | None = None,
+        deadline: float | None = None,
     ) -> dict[str, Any]:
         folder = folder.resolve(strict=True)
         if self.state.resolve().is_relative_to(folder) or folder.is_relative_to(
@@ -312,6 +323,7 @@ class Editor:
             pending = self.state / "pending-selection.json"
             if ticket is not None and self.pending_selection()[0] != ticket:
                 raise ValueError("Folder access changed. Ask to select the footage folder again.")
+            check_deadline(deadline)
             project = self.state / grant
             project.mkdir(mode=0o700)
             write_json(
@@ -323,7 +335,12 @@ class Editor:
                     "share_notes": share_notes,
                 },
             )
-            write_json(self.state / "active.json", grant)
+            try:
+                write_json(self.state / "active.json", grant, deadline=deadline)
+            except TimeoutError:
+                (project / "grant.json").unlink()
+                project.rmdir()
+                raise
             (self.state / "ended-selection.json").unlink(missing_ok=True)
             pending.unlink(missing_ok=True)
         return {"grant": grant, "share_notes": share_notes}

@@ -154,10 +154,12 @@ class FolderPicker:
             raise ValueError("The previous folder picker is still closing. Retry shortly.")
         self.closing = None
         if self.reel_deadline is not None or (
-            self.process is not None and self.process.poll() is None
+            self.process is not None and (reel or self.process.poll() is None)
         ):
             if reel:
-                raise ValueError("A folder picker is already open. Finish that selection first.")
+                raise ValueError(
+                    "A folder choice is already open or awaiting collection. Finish it first."
+                )
             return _PENDING
         if self.process is not None:
             # A retry can retrieve a completed choice. An explicit new request
@@ -231,7 +233,9 @@ class FolderPicker:
         if self.reel_deadline is not None and time.monotonic() >= self.reel_deadline:
             raise TimeoutError
         try:
-            grant = self.editor.select(Path(folder), notes, ticket=self.ticket)
+            grant = self.editor.select(
+                Path(folder), notes, ticket=self.ticket, deadline=self.reel_deadline
+            )
         except ValueError as exc:
             self._discard_superseded()
             if self.ticket is None:

@@ -129,7 +129,8 @@ restarts inventory and stability screening, and can reuse cached excerpts.
 Existing jobs pause while a reel awaits a new folder. Canceling the selection
 resumes those jobs under the previous grant. The Mac monitors the picker
 independently of the rendering queue and expires an unanswered choice after
-15 minutes. If the worker restarts
+15 minutes. A new reel leaves a completed standalone choice available to its
+original caller. If the worker restarts
 while that picker is open, the receipt explains how to start a new reel.
 After three worker interruptions without a new checkpoint, the receipt reports
 failure. Check the Mac and resubmit the job. Once shutdown begins, new submissions
