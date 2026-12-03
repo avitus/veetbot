@@ -43,3 +43,19 @@ production logs show the cancelled owner and lack the original child exception.
 Future logging counts observations where the task group also reported an HTTP
 read error while unwinding. A sandbox match alone cannot attribute a particular
 historical production cancellation to a peer read error.
+
+## Owner-directed repair
+
+On 2026-12-03 Veetbot run `57754ae6-c295-4a72-961a-e280138cdbd3` reproduced
+the failure against dev revision `2ab2c2c0` before editing its own sandbox
+draft. It observed the SDK reporting a closed connection to the request while
+the connection owner's shutdown wait was cancelled. Its repair correlates those
+observations within one HTTP connection and checks the unwound exception group
+before treating ordinary release as successful.
+
+Draft `mcp-cleanup-repair` at digest `95e5ec60c761522496a1fb9a18e34cef`
+passed the original three cases, all 14 existing SDK lifecycle tests and both
+new request-side tests. The latter verify that the tool caller still receives a
+transport failure and an independent teardown error still reaches the closer.
+The ordinary unit suite now collects the same archived test used by the offline
+replay. This verification used local sandbox images.
