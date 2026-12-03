@@ -289,6 +289,13 @@ misleading prefix of row contents. Selection, schemas, row verification and
 approvals are unchanged. Stable collection identity and live-site acceptance
 remain separate.
 
+The W3 privacy continuation in [ADR-0371](adr/0371-extraction-privacy-across-pinned-scopes.md)
+applies composed slot/host exclusions to legacy document-only extraction and
+articles as well as widened reads. Collection/row/cell selection, summaries,
+form labels and article links retain their visit bounds; editor descendants
+never become additional form rows. Content scopes and action authority stay
+unchanged. This is local construction, not live-site acceptance.
+
 ### Production diagnosis — 2026-10-18
 
 A read-only inspection of retained October 11–18 production records found 12

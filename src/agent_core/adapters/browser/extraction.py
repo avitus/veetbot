@@ -19,9 +19,10 @@ EXTRACTION_SCRIPT = (
     + PAGE_TEXT_HELPERS
     + """
     const openShadow = request.scope === 'main_document_and_open_shadow';
+    // A pinned text scope never disables composed-ancestor privacy checks.
     const cellSummary = (node, limit = 256, excludeCollections = true, budget = null,
                          excludeArticles = false) =>
-        summary(node, limit, excludeCollections, budget, excludeArticles, openShadow);
+        summary(node, limit, excludeCollections, budget, excludeArticles, openShadow, true);
     const cellSelector = 'td,th,[role="cell"],[role="gridcell"]'
         + ',[role="columnheader"],[role="rowheader"]';
     const kindOf = node => {
@@ -39,7 +40,7 @@ EXTRACTION_SCRIPT = (
     while (node && sourceNodes < 8192) {
         sourceNodes++;
         let skip = blocked(node);
-        if (openShadow && !skip) {
+        if (!skip) {
             const ancestors = ancestorExclusion(node, document.body, 8192 - sourceNodes);
             sourceNodes += ancestors.visits;
             skip = ancestors.skip;
@@ -129,7 +130,7 @@ EXTRACTION_SCRIPT = (
             scanned++;
             let skip = blocked(child)
                 || child.nodeType === 1 && child.matches(collectionSelector);
-            if (openShadow && !skip) {
+            if (!skip) {
                 const ancestors = ancestorExclusion(child, row, 256 - scanned);
                 scanned += ancestors.visits;
                 skip = ancestors.skip;
@@ -163,12 +164,12 @@ EXTRACTION_SCRIPT = (
         for (const element of labels) {
             // Referenced labels can sit outside the visible form. Their ancestors
             // share the cell's traversal budget and must not hide secret text.
-            let ancestor = openShadow ? composedParent(element) : element.parentElement;
+            let ancestor = composedParent(element);
             let hidden = false;
             while (ancestor && budget.remaining > 0) {
                 budget.remaining--;
                 if (blocked(ancestor)) { hidden = true; break; }
-                ancestor = openShadow ? composedParent(ancestor) : ancestor.parentElement;
+                ancestor = composedParent(ancestor);
             }
             if (hidden) continue;
             if (ancestor) { truncated = true; break; }
@@ -186,8 +187,14 @@ EXTRACTION_SCRIPT = (
         const links = new Set();
         while (child && scanned < 256) {
             scanned++;
-            const skip = blocked(child) || child.nodeType === 1
+            let skip = blocked(child) || child.nodeType === 1
                 && child.matches('article,[role="article"],' + collectionSelector);
+            if (!skip) {
+                const ancestors = ancestorExclusion(child, article, 256 - scanned);
+                scanned += ancestors.visits;
+                skip = ancestors.skip;
+                if (ancestors.limited) break;
+            }
             if (!skip && child.nodeType === 1 && child.tagName === 'TIME' && visible(child)) {
                 const anchor = child.closest('a[href]');
                 // The link and timestamp must belong to this visible article.
@@ -230,7 +237,7 @@ EXTRACTION_SCRIPT = (
         let skip = blocked(node, request.kind === 'form')
             || request.kind !== 'articles' && node.nodeType === 1
                 && node.matches(collectionSelector);
-        if (openShadow && !skip) {
+        if (!skip) {
             const ancestors = ancestorExclusion(node, source, 4096 - result.row_nodes);
             result.row_nodes += ancestors.visits;
             skip = ancestors.skip;
@@ -276,7 +283,7 @@ EXTRACTION_SCRIPT = (
         }
         // An editor's descendants are values, never additional form rows.
         const editable = node.nodeType === 1 && (node.matches('input,select,textarea')
-            || openShadow && node.matches('[role="textbox"],[role="searchbox"],'
+            || node.matches('[role="textbox"],[role="searchbox"],'
                 + '[role="combobox"],[role="spinbutton"]'));
         node = advance(node, source, !skip && !editable && !article, openShadow);
     }

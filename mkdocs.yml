@@ -510,4 +510,5 @@ nav:
       - "ADR-0368 — An explicit call request can name a previously confirmed recipient": adr/0368-explicit-call-to-confirmed-recipient.md
       - "ADR-0369 — Bounded browser collection labels": adr/0369-bounded-browser-collection-labels.md
       - "ADR-0370 — Reproduce MCP cleanup failures in the release sandbox": adr/0370-mcp-cleanup-sandbox-replay.md
+      - "ADR-0371 — Extraction privacy across pinned scopes": adr/0371-extraction-privacy-across-pinned-scopes.md
   - Changelog: changelog.md

@@ -2011,6 +2011,18 @@ assigned light nodes outside a shadow collection's subtree are not adopted as
 rows. Frames, closed roots and nested collections are excluded. Wider indexes
 still describe the currently visible collection, not stable identity.
 
+[ADR-0371](../adr/0371-extraction-privacy-across-pinned-scopes.md) applies the
+same composed-ancestor privacy checks to pinned document-only extraction and
+articles, without widening their content traversal or ID-resolution scope.
+Collection, row, cell, summary, form-label and timestamp-link walks charge those
+checks to their existing budgets. Hidden, transparent and editable slot
+ancestors cannot supply evidence, including positional cells or article links.
+Every form reader prunes editor descendants; legacy metadata row kinds remain
+unchanged. Exhausted scans retain explicit limits/truncation or missing links.
+Previously misclassified private slotted content no longer consumes a visible
+collection or cell index. Schemas, versions, references and approvals remain
+unchanged; retained observations and older providers are not rewritten.
+
 ### Bounded readable snapshots (ADR-0162)
 
 Version 1.5.0 replaces whole-body readable-text acquisition with a filtered,
