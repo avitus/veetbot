@@ -41,6 +41,7 @@ title: Architecture Decisions
 - [ADR-0366: Investigate recurring service errors (Accepted for implementation)](0366-recurring-error-investigations.md)
 - [ADR-0367. Report an outbound call in the chat that requested it (Accepted)](0367-call-summaries-in-browser-bound-chats.md)
 - [ADR-0368. An explicit call request can name a previously confirmed recipient (Proposed)](0368-explicit-call-to-confirmed-recipient.md)
+- [ADR-0369: Bounded browser collection labels (Accepted)](0369-bounded-browser-collection-labels.md)
 
 ADRs record deliberate architectural decisions. They are canonical Markdown. A
 material architectural change requires a new ADR; requirements in the

@@ -281,6 +281,14 @@ within existing recovery and workflow budgets. Persisted allowance, normal row
 acceptance, current approval and no-replay rules remain. No deployed recipe or
 broader live-site acceptance changes.
 
+The next W3 slice gives extracted tables, lists and forms complete bounded
+collection labels ([ADR-0369](adr/0369-bounded-browser-collection-labels.md)).
+The existing informational name uses explicit ARIA naming or a native table
+caption; missing, private or truncated evidence yields no name instead of a
+misleading prefix of row contents. Selection, schemas, row verification and
+approvals are unchanged. Stable collection identity and live-site acceptance
+remain separate.
+
 ### Production diagnosis — 2026-10-18
 
 A read-only inspection of retained October 11–18 production records found 12

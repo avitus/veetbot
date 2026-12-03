@@ -56,7 +56,62 @@ EXTRACTION_SCRIPT = (
         row_nodes: 0, row_scan_limit_reached: false, omitted_rows: 0
     };
     if (!source) return result;
-    result.source_name = request.kind === 'articles' ? '' : cellSummary(source).text;
+    const collectionLabel = () => {
+        if (request.kind === 'articles') return '';
+        const budget = {remaining: 256};
+        const eligible = element => {
+            let ancestor = element;
+            while (ancestor) {
+                if (budget.remaining <= 0 || blocked(ancestor)) return false;
+                budget.remaining--;
+                ancestor = composedParent(ancestor);
+            }
+            return true;
+        };
+        if (!eligible(source)) return '';
+        const readLabel = element => {
+            if (!eligible(element)) return null;
+            // Privacy follows slots/hosts even when this pinned read cannot
+            // traverse their shadow contents.
+            const item = summary(element, 256, true, budget, false, openShadow, true);
+            return item.text && !item.text_truncated ? item.text : null;
+        };
+        // A declared but unusable name never falls back to weaker evidence.
+        if (source.hasAttribute('aria-labelledby')) {
+            const rawIds = source.getAttribute('aria-labelledby');
+            if (rawIds.length > 1024) return '';
+            const ids = rawIds.trim().split(/\\s+/).filter(Boolean);
+            if (!ids.length || ids.length > 8) return '';
+            const scope = openShadow ? source.getRootNode() : source.ownerDocument;
+            let text = '';
+            for (const id of ids) {
+                const element = scope.getElementById(id);
+                if (!element) return '';
+                const part = readLabel(element);
+                if (part === null) return '';
+                text += (text ? ' ' : '') + part;
+                if (text.length > 256) return '';
+            }
+            return text;
+        }
+        if (source.hasAttribute('aria-label')) {
+            const value = source.getAttribute('aria-label');
+            return value.length <= 256 ? value.replace(/\\s+/g, ' ').trim() : '';
+        }
+        if (source.tagName !== 'TABLE') return '';
+        let child = source.firstChild, caption = null, scanned = 0;
+        while (child && scanned < 256) {
+            scanned++;
+            if (child.nodeType === 1 && child.tagName === 'CAPTION') {
+                if (caption) return '';
+                caption = child;
+            }
+            child = child.nextSibling;
+        }
+        if (child || !caption) return '';
+        return readLabel(caption) || '';
+    };
+    result.source_name = collectionLabel();
     const spanning = node => {
         if (!node.matches(cellSelector))
             return false;
