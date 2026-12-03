@@ -49,6 +49,7 @@ async def check_reliability(
     ids: IdFactory,
     release_id: str | None,
     journal: list[JournalFailure] | None = None,
+    prepare_repairs: bool = False,
 ) -> ReliabilityReport:
     """Serialize each owner's checks and commit episode state with its notification."""
 
@@ -147,9 +148,33 @@ async def check_reliability(
 
     # Commit the database alarms before any incident-specific query or write.
     async with _owner_transaction(sessions, scope) as session:
-        incidents = await read_journal_incidents(session, principal, journal)
+        observations = await read_journal_incidents(
+            session, principal, journal, minimum_occurrences=1 if prepare_repairs else 2
+        )
+        incidents = [item for item in observations if item.occurrences >= 2]
         outbox = outbox_factory(session)
         events = events_factory(session)
+        if prepare_repairs:
+            for item in observations:
+                if item.release_id != release_id:
+                    continue
+                key = f"ops.repair.detected:{scope}:{item.release_id}:{item.fingerprint}"
+                if await events.get_by_derivation(key) is None:
+                    await events.append(
+                        ProcessEvent(
+                            id=ids.new_id(),
+                            created_at=now,
+                            event_type="ops.repair.detected",
+                            actor_type="operator",
+                            actor_id=principal.principal_id,
+                            derivation_key=key,
+                            payload={
+                                "tenant_id": principal.tenant_id,
+                                "principal_id": principal.principal_id,
+                                "incident": item.model_dump(mode="json"),
+                            },
+                        )
+                    )
         for incident in incidents:
             key = f"ops.incident:{scope}:{incident.release_id}:{incident.fingerprint}"
             if await events.get_by_derivation(key) is not None:

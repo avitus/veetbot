@@ -1,0 +1,259 @@
+"""Durable owner-scoped incident claims and atomic repair-review handoff."""
+
+from __future__ import annotations
+
+from collections.abc import Awaitable, Callable
+from datetime import timedelta
+from uuid import UUID
+
+from sqlalchemy import text
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+
+from agent_core.application.code_drafts import complete_draft_diff
+from agent_core.domain.agents import Principal
+from agent_core.domain.code import CodeDraft, draft_digest
+from agent_core.domain.errors import ConflictError
+from agent_core.domain.events import ProcessEvent
+from agent_core.domain.notifications import (
+    NOTIFICATION_TITLES,
+    NewNotification,
+    NotificationKind,
+    NotificationPayload,
+    NotificationSeverity,
+)
+from agent_core.observability.incident_repair import RepairResult
+from agent_core.observability.journal import JournalIncident
+from agent_core.ports.code import CodeDraftRepository, SourceTree
+from agent_core.ports.determinism import Clock, IdFactory
+from agent_core.ports.events import ProcessEventRepository
+from agent_core.ports.notifications import NotificationOutbox
+
+# Claims commit before model or sandbox I/O. A timed-out/crashed worker cannot
+# overwrite a newer claim. Even repeatedly crashing attempts count toward the cap.
+_PENDING = text("""
+    SELECT d.id, d.payload->'incident' AS incident, tries.n AS attempts
+    FROM process_events d
+    LEFT JOIN LATERAL (
+        SELECT count(*) AS n, max(a.created_at) AS latest FROM process_events a
+        WHERE a.event_type='ops.repair.claimed' AND a.payload->>'case_id'=d.id::text
+    ) tries ON true
+    WHERE d.event_type='ops.repair.detected'
+      AND d.payload->>'tenant_id'=:tenant AND d.payload->>'principal_id'=:owner
+      AND NOT EXISTS (SELECT 1 FROM process_events r
+                      WHERE r.derivation_key='ops.repair.result:' || d.id::text)
+      AND (tries.latest IS NULL OR tries.latest < :expired)
+    ORDER BY d.created_at, d.id LIMIT 1
+""")
+_DAILY = text("""
+    SELECT count(*) FROM process_events WHERE event_type='ops.repair.claimed'
+    AND payload->>'tenant_id'=:tenant AND payload->>'principal_id'=:owner AND created_at>=:since
+""")
+
+
+async def run_repair_tick(
+    sessions: async_sessionmaker[AsyncSession],
+    *,
+    principal: Principal,
+    release: str,
+    prepare: Callable[[ProcessEvent, JournalIncident], Awaitable[RepairResult]],
+    events_factory: Callable[[AsyncSession], ProcessEventRepository],
+    drafts_factory: Callable[[AsyncSession], CodeDraftRepository],
+    outbox_factory: Callable[[AsyncSession], NotificationOutbox],
+    clock: Clock,
+    ids: IdFactory,
+) -> str:
+    tenant, owner = principal.tenant_id, principal.principal_id
+    scope = {"tenant_id": tenant, "principal_id": owner}
+    now = clock.now()
+    lock = {"key": f"incident-repair/{tenant}/{owner}"}
+    async with sessions.begin() as session:
+        if not await session.scalar(
+            text("select pg_try_advisory_xact_lock(hashtextextended(:key,0))"), lock
+        ):
+            return "busy"
+        case = (
+            await session.execute(
+                _PENDING,
+                {
+                    "tenant": tenant,
+                    "owner": owner,
+                    "expired": now - timedelta(minutes=25),
+                },
+            )
+        ).one_or_none()
+        if case is None:
+            return "idle"
+        if (
+            await session.scalar(
+                _DAILY, {"tenant": tenant, "owner": owner, "since": now - timedelta(days=1)}
+            )
+        ) >= 12:
+            return "daily_limit"
+        incident = JournalIncident.model_validate(case.incident)
+        attempt = int(case.attempts) + 1
+        claim = ProcessEvent(
+            id=ids.new_id(),
+            created_at=now,
+            actor_type="operator",
+            actor_id=owner,
+            event_type="ops.repair.claimed",
+            derivation_key=f"ops.repair.claim:{case.id}:{attempt}",
+            payload={**scope, "case_id": str(case.id), "attempt": attempt},
+        )
+        await events_factory(session).append(claim)
+    # Each attempt has a finite lease. Infrastructure failures can retry on a
+    # later tick; after three sends the owner receives the unresolved outcome.
+    if incident.release_id != release:
+        result = RepairResult("release_changed")
+    elif attempt > 3:
+        result = RepairResult("unavailable")
+    else:
+        try:
+            result = await prepare(claim, incident)
+        except Exception:
+            if attempt < 3:
+                raise
+            result = RepairResult("unavailable")
+    async with sessions.begin() as session:
+        await session.execute(text("select pg_advisory_xact_lock(hashtextextended(:key,0))"), lock)
+        await session.execute(
+            text("select set_config('agent_core.tenant_id', :tenant, true)"), {"tenant": tenant}
+        )
+        events = events_factory(session)
+        final_key = f"ops.repair.result:{case.id}"
+        if (
+            await events.get_by_derivation(final_key) is not None
+            or await events.get_by_derivation(f"ops.repair.claim:{case.id}:{attempt + 1}")
+            is not None
+        ):
+            return "superseded"
+        now = clock.now()
+        receipt = {
+            **scope,
+            "case_id": str(case.id),
+            "fingerprint": incident.fingerprint,
+            "release_id": incident.release_id,
+            "error_class": incident.error_class,
+            "location": incident.deepest_location or incident.location,
+            "controls_passed": result.controls_passed,
+            "status": result.status,
+            "test_sha256": result.test_sha256,
+            "controls": result.controls,
+        }
+        if result.files is not None:
+            draft = CodeDraft(
+                id=ids.new_id(),
+                tenant_id=tenant,
+                principal_id=owner,
+                slug=f"repair-{case.id.hex}",
+                base_release=release,
+                base_revision=release.rsplit("-", 1)[-1],
+                files=result.files,
+                created_at=now,
+                updated_at=now,
+            )
+            try:
+                await drafts_factory(session).put(draft, expected_version=None)
+            except ConflictError:
+                receipt["status"] = "draft_conflict"
+            else:
+                receipt.update(slug=draft.slug, digest=draft_digest(draft))
+        await events.append(
+            ProcessEvent(
+                id=ids.new_id(),
+                created_at=now,
+                actor_type="operator",
+                actor_id=owner,
+                event_type="ops.repair.finished",
+                derivation_key=final_key,
+                payload=receipt,
+            )
+        )
+        notification_id = case.id
+        kind = NotificationKind.OPS_ALERT
+        await outbox_factory(session).enqueue(
+            NewNotification(
+                id=notification_id,
+                tenant_id=tenant,
+                principal_id=owner,
+                kind=kind,
+                dedupe_key=final_key,
+                priority=10,
+                payload=NotificationPayload(
+                    kind=kind,
+                    title=NOTIFICATION_TITLES[kind],
+                    signal="incident_repair",
+                    severity=NotificationSeverity.WARN,
+                    reason_code=f"ops.repair.{receipt['status']}",
+                    release_id=incident.release_id,
+                    notification_id=notification_id,
+                ),
+                expires_at=now + timedelta(hours=24),
+                next_attempt_at=now,
+                created_at=now,
+            )
+        )
+    return str(receipt["status"])
+
+
+async def read_repair_review(
+    sessions: async_sessionmaker[AsyncSession],
+    *,
+    principal: Principal,
+    tree: SourceTree,
+    case_id: UUID | None,
+    events_factory: Callable[[AsyncSession], ProcessEventRepository],
+    drafts_factory: Callable[[AsyncSession], CodeDraftRepository],
+) -> str:
+    """Show only the owner's recorded result and the exact tested draft."""
+    async with sessions.begin() as session:
+        await session.execute(
+            text("select set_config('agent_core.tenant_id', :tenant, true)"),
+            {"tenant": principal.tenant_id},
+        )
+        if case_id is None:
+            cases = await events_factory(session).list_filtered(
+                tenant_id=principal.tenant_id,
+                principal_id=principal.principal_id,
+                session_id=None,
+                event_types=frozenset({"ops.repair.finished"}),
+                limit=8,
+            )
+            return (
+                "\n".join(
+                    f"{event.payload['case_id']}  {event.payload['status']}  "
+                    f"{event.payload.get('location') or event.payload['fingerprint']}"
+                    for event in reversed(cases)
+                )
+                or "No completed repair checks."
+            )
+        event = await events_factory(session).get_by_derivation(f"ops.repair.result:{case_id}")
+        if (
+            event is None
+            or event.event_type != "ops.repair.finished"
+            or event.payload.get("tenant_id") != principal.tenant_id
+            or event.payload.get("principal_id") != principal.principal_id
+        ):
+            return "Repair case not found."
+        receipt = event.payload
+        location = receipt.get("location") or "unknown location"
+        report = [
+            f"{case_id}  {receipt['status']}  {receipt['release_id']}",
+            f"{receipt.get('error_class', 'Error')} at {location}",
+        ]
+        if "slug" in receipt:
+            draft = await drafts_factory(session).get(principal, receipt["slug"])
+            report.append(f"Draft {draft.slug} ({receipt['digest']})")
+            report.append(f"Regression SHA-256 {receipt['test_sha256']}")
+            if receipt["status"] == "ready_for_review":
+                report.append("Regression failed on the base and passed with the fix.")
+                report.append(
+                    f"Controls passed: {receipt['controls_passed']} ({receipt['controls']})"
+                )
+            else:
+                report.append("The regression reproduced the error. The fix could not be verified.")
+            if draft_digest(draft) == receipt["digest"] and tree.release_id == draft.base_release:
+                report.extend(await complete_draft_diff(tree, draft))
+            else:
+                report.append("The draft or installed release has changed since verification.")
+        return "\n".join(report)

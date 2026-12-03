@@ -44,6 +44,7 @@ title: Architecture Decisions
 - [ADR-0369: Bounded browser collection labels (Accepted)](0369-bounded-browser-collection-labels.md)
 - [ADR-0370: Reproduce MCP cleanup failures in the release sandbox (Accepted for implementation)](0370-mcp-cleanup-sandbox-replay.md)
 - [ADR-0371: Extraction privacy across pinned scopes (Accepted)](0371-extraction-privacy-across-pinned-scopes.md)
+- [ADR-0372. Prepare tested incident repairs for owner review (Accepted)](0372-unattended-incident-repair.md)
 
 ADRs record deliberate architectural decisions. They are canonical Markdown. A
 material architectural change requires a new ADR; requirements in the

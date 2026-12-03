@@ -1,0 +1,24 @@
+[Unit]
+Description=Prepare a sandbox-tested repair for a newly detected error
+After=veetbot-execution.service
+Requires=veetbot-execution.service
+
+[Service]
+Type=oneshot
+User=veetbot
+Group=veetbot
+WorkingDirectory=/opt/veetbot/current
+EnvironmentFile=/etc/veetbot/reliability.env
+EnvironmentFile=/etc/veetbot/incident-repair.env
+EnvironmentFile=/opt/veetbot/current/.release.env
+RuntimeDirectory=veetbot-incident-repair
+RuntimeDirectoryMode=0700
+Environment=HOME=/run/veetbot-incident-repair
+ExecStart=/opt/veetbot/current/.venv/bin/agent run repair-incident
+TimeoutStartSec=21min
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectHome=true
+ProtectSystem=strict
+InaccessiblePaths=-/run/docker.sock
+UMask=0077

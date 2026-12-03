@@ -39,9 +39,11 @@ from agent_core.bootstrap import (
     build_notification_worker,
     build_schedule_worker,
     build_surface_worker,
+    operator_incident_repair,
     operator_mcp_cleanup_replay,
     operator_memory_health,
     operator_reliability,
+    operator_repair_review,
     serve_execution_service,
 )
 from agent_core.bootstrap import fixed_clock as fixed_clock
@@ -105,6 +107,8 @@ RUN_RESERVED_WORDS = frozenset(
         "export",
         "latency",
         "reliability",
+        "repair-incident",
+        "review-repair",
         "replay-mcp-cleanup",
         "browser-report",
     }
@@ -735,6 +739,28 @@ def run_export(
         typer.echo(str(exc), err=True)
         raise typer.Exit(1) from exc
     typer.echo(artifact.model_dump_json() if json_output else str(artifact.id))
+
+
+@run_app.command("review-repair")
+def review_repair(case_id: Annotated[UUID | None, typer.Argument()] = None) -> None:
+    """List recent repair outcomes, or read the tested diff for one case."""
+    try:
+        typer.echo(asyncio.run(operator_repair_review(case_id)))
+    except Exception as exc:
+        fields = failure_fields(exc, phase="repair_review")
+        typer.echo(f"Repair review unavailable ({fields['error_fingerprint']}).", err=True)
+        raise typer.Exit(1) from None
+
+
+@run_app.command("repair-incident")
+def repair_incident() -> None:
+    """Prepare a tested, private draft for one detected error."""
+    try:
+        typer.echo(asyncio.run(operator_incident_repair()))
+    except Exception as exc:
+        fields = failure_fields(exc, phase="incident_repair")
+        typer.echo(f"Incident repair unavailable ({fields['error_fingerprint']}).", err=True)
+        raise typer.Exit(1) from None
 
 
 @run_app.command("replay-mcp-cleanup")

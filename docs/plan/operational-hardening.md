@@ -599,3 +599,24 @@ pending. Concurrent ticks share an owner-and-release transaction lock. The
 durable receipt contains the verdict, fingerprint, release and fixture digest.
 The journal also records the transport kind and whether a child HTTP read error
 was present on unwind, without recording exception messages or endpoints.
+
+## Automatic repair drafts (ADR-0372)
+
+When enabled, the monitor queues each new owner-correlated fingerprint on the
+installed release at its first observation. The two-observation alarm keeps its
+existing threshold. A second timer claims one case per tick. The worker sends a
+bounded source excerpt and independent control examples to the model and runs
+up to three isolated checks through the release execution socket. Review requires
+one failing regression at the recorded file, line and exception class, one pass
+of the identical test with the source edit, and a passing component suite with
+at least one test and no skips. Code and journal text stay out of push payloads.
+
+A claim lasts 25 minutes, with up to three attempts per case and 12 claims per
+owner in a rolling day. Failures to reach a dependency can retry after expiry.
+A newer claim fences out an old result. A release change closes the pending case.
+Draft, terminal receipt and notification commit together. The receipt identifies
+the case, release, fingerprint, source location, regression SHA-256, suite and
+pass count. A successful receipt includes the draft slug and content digest.
+If the test reproduces the error but the fix fails verification, the private
+draft retains the regression alone. Other inconclusive cases get a disposition. The worker has no Git
+credentials. Review and publication use the existing owner approval boundary.

@@ -90,6 +90,13 @@ def apns_alert(payload: NotificationPayload) -> dict[str, str]:
                     "Veetbot investigated a recurring service error. "
                     + _INCIDENT_IMPACT[payload.reason_code]
                 )
+            elif payload.signal == "incident_repair":
+                if payload.reason_code == "ops.repair.ready_for_review":
+                    title = "Tested fix ready for review"
+                    body = "Review the regression and tested diff with agent run review-repair."
+                else:
+                    title = "Error needs investigation"
+                    body = "Use agent run review-repair to see the outcome."
             elif payload.signal == "release_rollback":
                 body = "The application was rolled back to a previous release."
             else:

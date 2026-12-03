@@ -2142,7 +2142,9 @@ outcomes. An investigation with a completed sandbox replay includes its verdict
 and test SHA-256. A reproduced case describes the trigger observed in the sandbox.
 An owner with code read/write scopes and enabled code tools
 also receives a stable draft slug for the newest qualifying MCP cleanup case on
-the current release. Pinned version 1.0 retains its original schema.
+the current release. When available, `repairs` lists the eight latest automatic
+repair outcomes for this owner, including the case, tested draft and verification
+identity. The existing `code.draft show` operation reads the named draft. Pinned version 1.0 retains its original schema.
 
 **`code.read`.** It reads `AGENT_CODE_SOURCE_ROOT`, the running release's
 directory. A release has no `.git` and keeps private files beside its source, so
