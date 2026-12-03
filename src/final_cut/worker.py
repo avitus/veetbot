@@ -15,6 +15,7 @@ import stat
 import subprocess
 import sys
 import threading
+import time
 from _thread import LockType
 from collections.abc import Iterator
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -338,10 +339,21 @@ def serve(editor: Editor, endpoint: Path) -> None:
         while not stopping.is_set():
             with picker.lock:
                 if picker.ticket != grant:
+                    if editor.end_selection(grant):
+                        return {"stage": "Picker interrupted. Start a new reel to choose a folder."}
                     break
                 try:
-                    selected = picker.result()
+                    selected = picker.result(reel_ticket=grant)
+                    if (
+                        selected
+                        and selected.get("status") == "awaiting_folder"
+                        and picker.reel_deadline is not None
+                        and time.monotonic() >= picker.reel_deadline
+                    ):
+                        picker.cancel_reel(grant)
+                        return {"stage": "Picker expired. Start a new reel to choose a folder."}
                 except (OSError, ValueError):
+                    picker.cancel_reel(grant)
                     return {"stage": "Folder selection ended. Choose a folder to start a new reel."}
             if not selected or selected.get("status") != "awaiting_folder":
                 break
@@ -361,7 +373,14 @@ def serve(editor: Editor, endpoint: Path) -> None:
     @contextlib.contextmanager
     def handle_request(request: Request) -> Iterator[dict[str, Any]]:
         if isinstance(request, HighlightReel) and request.grant is None:
-            with picker.lock, jobs.submission(request, select_folder=picker.start_reel) as receipt:
+            with (
+                picker.lock,
+                jobs.submission(
+                    request,
+                    select_folder=lambda: picker.start_reel(request.selection_id),
+                    cancel_folder=picker.cancel_reel,
+                ) as receipt,
+            ):
                 yield receipt
         elif isinstance(request, HighlightReel):
             with jobs.submission(request) as receipt:
@@ -418,6 +437,7 @@ def serve(editor: Editor, endpoint: Path) -> None:
         ThreadingHTTPServer(("127.0.0.1", editor.port), playback_handler(editor, jobs)) as http,
         socketserver.ThreadingUnixStreamServer(str(endpoint), RPC) as rpc,
     ):
+        jobs.recover_selection()
         jobs.thread.start()
         os.chmod(endpoint, 0o600)
         threading.Thread(target=http.serve_forever, daemon=True).start()

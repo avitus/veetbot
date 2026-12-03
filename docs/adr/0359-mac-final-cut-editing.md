@@ -104,9 +104,15 @@ The owner reported repeated approvals and pauses during highlight generation.
 The approved `highlight_reel` operation covers one private preview for its
 duration, editorial brief and selected folder. When the request needs a new
 folder, the Mac issues a progress receipt and opens its usual native picker.
-The pending ticket permits reading that job's status. Only a confirmed local
-selection activates media access. Revoking or replacing the grant fences
+The connector allocates an opaque lookup handle before dispatch so a lost
+reply can be recovered through job status. The pending ticket permits reading
+that job's status. An interrupted or expired choice releases the picker and
+records a terminal receipt. Only a confirmed local selection activates media
+access. Revoking or replacing the grant fences
 the work. A cancelled picker cannot fall back to the previous folder.
+
+The private analysis helper owns its scratch library until its own Final Cut
+instance exits, even when the queue falls back to local measurements.
 
 The queue drives the existing whole-folder scan, audiovisual excerpt reviews,
 recommendation and verified renderer. It reviews additional candidates when

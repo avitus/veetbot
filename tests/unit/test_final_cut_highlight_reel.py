@@ -16,6 +16,7 @@ from mcp.types import CallToolResult
 from final_cut import worker
 from final_cut.editor import Editor
 from final_cut.plan import Shot
+from final_cut.reel import ReelStage
 from final_cut.server import create_server
 from tests.unit.test_final_cut_readiness import peer
 
@@ -24,12 +25,15 @@ VERSION = "b" * 32
 
 
 @pytest.mark.parametrize(
-    "scenario", ["choose", "reuse", "cancel", "shortfall", "review_gap", "shake", "overrun"]
+    "scenario",
+    ["choose", "reuse", "cancel", "expire", "shortfall", "review_gap", "shake", "overrun"],
 )
 async def test_one_reel_request_reaches_preview_without_followup(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, scenario: str
 ) -> None:
-    choose_folder = scenario in {"choose", "cancel"}
+    if scenario == "expire":
+        monkeypatch.setattr("final_cut.picker.REEL_PICKER_TIMEOUT", 0)
+    choose_folder = scenario in {"choose", "cancel", "expire"}
     editor = Editor(tmp_path / "state", 0)
     source = tmp_path / "originals"
     source.mkdir()
@@ -138,13 +142,16 @@ async def test_one_reel_request_reaches_preview_without_followup(
             assert receipt and receipt["progress_url"]
             grant, job = receipt["grant"], receipt["job"]
             if choose_folder:
+                assert grant == job
+            if choose_folder:
                 assert grant != old_grant and not stages
                 pending = await server.call_tool("job_status", {"grant": grant, "job": job})
                 assert isinstance(pending, CallToolResult) and pending.structured_content
-                assert pending.structured_content["status"] in {"queued", "running"}
+                assert pending.structured_content["status"] in {"queued", "running", "failed"}
                 with pytest.raises(ValueError):
                     editor.active(grant)
-            release.set()
+            if scenario != "expire":
+                release.set()
             for _ in range(300):
                 response = await server.call_tool("job_status", {"grant": grant, "job": job})
                 assert isinstance(response, CallToolResult)
@@ -153,11 +160,12 @@ async def test_one_reel_request_reaches_preview_without_followup(
                 if status["status"] in {"complete", "gaps", "failed"}:
                     break
                 time.sleep(0.02)
-            if scenario in {"cancel", "shortfall", "review_gap", "overrun"}:
+            if scenario in {"cancel", "expire", "shortfall", "review_gap", "overrun"}:
                 assert status["status"] == "failed", status
                 assert "render" not in stages
-                if scenario == "cancel":
+                if scenario in {"cancel", "expire"}:
                     assert not stages
+                    assert editor.active(old_grant) == old_grant
                 if scenario == "review_gap":
                     assert status["gap_count"] == 1 and "rank" not in stages
                 return
@@ -196,8 +204,14 @@ def running_worker(
         thread.join(3)
 
 
-async def test_older_queue_never_receives_a_reel_request(tmp_path: Path) -> None:
-    path = tmp_path / "edit.sock"
+@pytest.fixture
+def short_socket() -> Iterator[Path]:
+    with tempfile.TemporaryDirectory(dir="/tmp") as short:
+        yield Path(short) / "edit.sock"
+
+
+async def test_older_queue_never_receives_a_reel_request(short_socket: Path) -> None:
+    path = short_socket
     with peer(path, lambda _: {"editing_protocol": 1, "highlight_reel": True}) as calls:
         result = await create_server(path).call_tool("highlight_reel", {"seconds": 2})
     assert isinstance(result, CallToolResult) and result.structured_content
@@ -235,8 +249,8 @@ def test_reel_declined_by_queue_never_opens_a_picker(tmp_path: Path) -> None:
     assert editor.active(grant) == grant
 
 
-async def test_reel_lost_acknowledgement_does_not_open_another_picker(tmp_path: Path) -> None:
-    path = tmp_path / "edit.sock"
+async def test_reel_lost_acknowledgement_does_not_open_another_picker(short_socket: Path) -> None:
+    path = short_socket
     with peer(
         path,
         lambda request: (
@@ -247,7 +261,11 @@ async def test_reel_lost_acknowledgement_does_not_open_another_picker(tmp_path: 
     ) as calls:
         result = await create_server(path).call_tool("highlight_reel", {"seconds": 60})
     assert isinstance(result, CallToolResult) and result.is_error
-    assert result.structured_content == {"effect_status": "unknown", "status": "reply_incomplete"}
+    assert result.structured_content
+    assert result.structured_content["effect_status"] == "unknown"
+    assert result.structured_content["status"] == "reply_incomplete"
+    assert len(result.structured_content["grant"]) == 32
+    assert result.structured_content["grant"] == result.structured_content["job"]
     assert calls == ["capabilities", "highlight_reel"]
 
 
@@ -268,3 +286,94 @@ def test_worker_rejects_invalid_reel_requests(invalid: dict[str, Any]) -> None:
 
     with pytest.raises(ValidationError):
         REQUEST.validate_python({"operation": "highlight_reel", "seconds": 60, **invalid})
+
+
+def test_receipt_survives_unfinished_selection(tmp_path: Path) -> None:
+    from final_cut.jobs import EditJobs
+    from final_cut.protocol import HighlightReel
+
+    editor = Editor(tmp_path / "state", 0)
+    folder = tmp_path / "raw"
+    folder.mkdir()
+    grant = editor.select(folder)["grant"]
+    jobs = EditJobs(editor, lambda _: {})
+    job = jobs.submit(HighlightReel(operation="highlight_reel", seconds=2, grant=grant))["job"]
+    editor.begin_selection()
+    assert jobs.status(grant, job)["status"] == "queued"
+    with pytest.raises(ValueError, match="incomplete"):
+        editor.active(grant)
+
+
+@pytest.mark.parametrize("committed", [False, True])
+def test_picker_is_released_only_before_admission_commits(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, committed: bool
+) -> None:
+    import sqlite3
+    from unittest.mock import Mock
+
+    from final_cut.jobs import EditJobs
+    from final_cut.picker import FolderPicker
+    from final_cut.protocol import HighlightReel
+
+    editor = Editor(tmp_path / "state", 0)
+    folder = tmp_path / "raw"
+    folder.mkdir()
+    active = editor.select(folder)["grant"]
+    picker = FolderPicker(editor)
+    panel = Mock()
+    monkeypatch.setattr("final_cut.picker.subprocess.Popen", lambda *args, **kw: panel)
+    jobs = EditJobs(editor, lambda _: {})
+    monkeypatch.setattr(
+        jobs, "receipt" if committed else "_enqueue", Mock(side_effect=sqlite3.OperationalError())
+    )
+    with (
+        pytest.raises(sqlite3.OperationalError),
+        jobs.submission(
+            HighlightReel(operation="highlight_reel", seconds=2),
+            select_folder=picker.start_reel,
+            cancel_folder=picker.cancel_reel,
+        ),
+    ):
+        pytest.fail("The receipt failed")
+    if committed:
+        assert picker.ticket
+        assert jobs.status(picker.ticket, picker.ticket)["status"] == "queued"
+        panel.terminate.assert_not_called()
+        # Even after confirmation, only this reel can consume the panel result.
+        panel.poll.return_value = 0
+        with pytest.raises(ValueError, match="already open"):
+            picker.start_reel()
+        pending = picker.result()
+        assert pending and pending["status"] == "awaiting_folder"
+        restarted = EditJobs(editor, lambda _: {})
+        restarted.recover_selection()
+        assert "interrupted" in restarted.status(picker.ticket, picker.ticket)["stage"]
+        picker.close()
+    else:
+        panel.terminate.assert_called_once()
+    assert editor.active(active) == active
+
+
+def test_restart_counts_current_reel_review(tmp_path: Path) -> None:
+    from final_cut.jobs import EditJobs
+    from final_cut.protocol import HighlightReel
+
+    editor = Editor(tmp_path / "state", 0)
+    folder = tmp_path / "raw"
+    folder.mkdir()
+    grant = editor.select(folder)["grant"]
+    request = HighlightReel(operation="highlight_reel", seconds=2, grant=grant)
+    jobs = EditJobs(editor, lambda _: {})
+    job = jobs.submit(request)["job"]
+    jobs.update(job, "running", "Reviewing excerpts", done=40, total=40)
+
+    def resume(
+        req: HighlightReel, selected: str, stage: ReelStage, stopping: threading.Event
+    ) -> dict[str, str]:
+        stage("Reviewing excerpts", 2, 2)
+        return {"preview": "verified", "version": VERSION}
+
+    restarted = EditJobs(editor, lambda _: {}, resume)
+    restarted.run(job, request, 40, {})
+    status = restarted.status(grant, job)
+    assert status["done"] == status["total"] == 2

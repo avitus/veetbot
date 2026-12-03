@@ -2,9 +2,13 @@
 
 from __future__ import annotations
 
+import json
 import math
 import os
+import subprocess
+import sys
 import tempfile
+import threading
 import uuid
 import xml.etree.ElementTree as ET
 from dataclasses import dataclass
@@ -122,7 +126,8 @@ def final_cut_ranges(
     try:
         # Avoid a developer tools installation dialog on machines without a Swift toolchain.
         media.run(["/usr/bin/xcode-select", "-p"], timeout=5)
-        status = media.run(
+        # The guardian owns this scratch directory until its GUI instance has exited.
+        status = subprocess.run(
             [
                 "/usr/bin/swift",
                 str(Path(__file__).with_name("analyze_shake.swift")),
@@ -130,9 +135,13 @@ def final_cut_ranges(
                 project,
                 str(library),
             ],
-            timeout=135,
-        )
-    except ValueError:
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            env=media.environment(),
+            check=True,
+        ).stdout
+    except (ValueError, OSError, subprocess.SubprocessError):
         session.unavailable = "local_motion_control_unavailable"
         raise
     outcome = status.strip().decode("ascii", errors="replace")
@@ -155,10 +164,77 @@ def final_cut_ranges(
         session.unavailable = f"local_motion_{reason}_unconfirmed"
         raise ValueError("Final Cut did not confirm the analysis.")
     export = work / "result.fcpxmld"
-    media.run([str(FCPTOOL), "xml", "export", str(library), "--output", str(export)], timeout=45)
-    return stable_export_ranges(
-        export / "Info.fcpxml", project, named_proxy, shot, Fraction(clip.fps)
-    )
+    try:
+        media.run(
+            [str(FCPTOOL), "xml", "export", str(library), "--output", str(export)], timeout=45
+        )
+        return stable_export_ranges(
+            export / "Info.fcpxml", project, named_proxy, shot, Fraction(clip.fps)
+        )
+    except (OSError, ValueError, KeyError, ZeroDivisionError, ET.ParseError):
+        session.unavailable = "local_motion_export_unavailable"
+        raise
+
+
+def guarded_ranges(proxy: Path, clip: Clip, shot: Shot, session: NativeSession) -> list[Shot]:
+    """Let the private GUI finish closing even if this job times out or the worker exits."""
+    command = [sys.executable, "-m", "final_cut.stability"]
+    with tempfile.TemporaryFile() as request, tempfile.TemporaryFile() as reply:
+        request.write(json.dumps([str(proxy), clip.model_dump(), shot.model_dump()]).encode())
+        request.seek(0)
+        # Run the same installed worker code, including a source checkout on development Macs.
+        env = {**media.environment(), "PYTHONPATH": str(Path(__file__).resolve().parents[1])}
+        timeout = min(180, media.media_time_left() or 180)
+        child = subprocess.Popen(
+            command,
+            stdin=request,
+            stdout=reply,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+            env=env,
+        )
+        try:
+            child.wait(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            threading.Thread(target=child.wait, daemon=True).start()
+            session.unavailable = "local_motion_control_unavailable"
+            raise ValueError("Final Cut analysis timed out.") from None
+        reply.seek(0)
+        result = json.load(reply)
+    session.unavailable = result["unavailable"]
+    if result["ranges"] is None:
+        raise ValueError("Final Cut analysis was unavailable.")
+    return [Shot.model_validate(value) for value in result["ranges"]]
+
+
+def _guard() -> None:
+    path, source, interval = json.load(sys.stdin)
+    proxy = Path(path)
+    session = NativeSession()
+    ranges = None
+    # Creating the scratch beside the proxy also keeps the hard link on its filesystem.
+    with tempfile.TemporaryDirectory(dir=proxy.parent) as scratch:
+        try:
+            ranges = [
+                s.model_dump()
+                for s in final_cut_ranges(
+                    Path(scratch),
+                    proxy,
+                    Clip.model_validate(source),
+                    Shot.model_validate(interval),
+                    session,
+                )
+            ]
+        except (
+            OSError,
+            ValueError,
+            KeyError,
+            ZeroDivisionError,
+            ET.ParseError,
+            subprocess.SubprocessError,
+        ):
+            session.unavailable = session.unavailable or "local_motion_export_unavailable"
+    print(json.dumps({"ranges": ranges, "unavailable": session.unavailable}))
 
 
 def picture_ranges(proxy: Path, shot: Shot, fps: Fraction) -> list[Shot]:
@@ -237,21 +313,19 @@ def screen(
     if not cached.is_file():
         editor.excerpt(grant, shot, analyze=False)
         cached = editor.excerpt_directory(grant, shot, analyze=False) / "excerpt.mp4"
-    with tempfile.TemporaryDirectory(dir=editor.state / grant) as scratch:
-        native = [shot]
-        method = session.unavailable or "local_motion"
-        if session.unavailable is None and FCPTOOL.is_file():
-            try:
-                native = final_cut_ranges(Path(scratch), cached, clip, shot, session)
-                method = (
-                    "final_cut_tags_and_local_motion"
-                    if native != [shot]
-                    else "local_motion_no_tags"
-                )
-            except (OSError, ValueError, KeyError, ZeroDivisionError, ET.ParseError):
-                method = session.unavailable or "local_motion_export_unavailable"
-        editor.active(grant)
-        local = picture_ranges(cached, shot, fps)
+    native = [shot]
+    method = session.unavailable or "local_motion"
+    if session.unavailable is None and FCPTOOL.is_file():
+        try:
+            native = guarded_ranges(cached, clip, shot, session)
+            method = (
+                "final_cut_tags_and_local_motion" if native != [shot] else "local_motion_no_tags"
+            )
+        except (OSError, ValueError, KeyError, ZeroDivisionError, ET.ParseError):
+            session.unavailable = session.unavailable or "local_motion_export_unavailable"
+            method = session.unavailable
+    editor.active(grant)
+    local = picture_ranges(cached, shot, fps)
     editor.active(grant)
     good = []
     for a in native:
@@ -271,21 +345,25 @@ def check_revision(
 ) -> None:
     session = NativeSession()
     for shot in shots:
-        if contains(parent, shot):
-            continue
+        missing = remaining_ranges(shot, [(s.first, s.end) for s in parent if s.clip == shot.clip])
         fps = Fraction(clips[shot.clip].fps)
         step = max(1, int(fps * 8))
-        for first in range(shot.first, shot.end, step):
-            last = min(shot.end, first + step)
-            piece = Shot(clip=shot.clip, first=first, end=last)
-            if contains(parent, piece):
-                continue
-            # Overlap the independent windows so motion at a boundary is still observed.
-            analysis = Shot(
-                clip=shot.clip,
-                first=max(shot.first, first - math.ceil(fps)),
-                end=min(shot.end, last + math.ceil(fps)),
-            )
-            usable, _ = screen(editor, grant, analysis, session)
-            if not contains(usable, piece):
-                raise ValueError("The requested revision includes unstable or unverified footage.")
+        for gap in missing:
+            for first in range(gap.first, gap.end, step):
+                last = min(gap.end, first + step)
+                piece = Shot(clip=shot.clip, first=first, end=last)
+                # Include checked neighbors so the analysis can measure motion at each join.
+                analysis = Shot(
+                    clip=shot.clip,
+                    first=max(shot.first, first - math.ceil(fps)),
+                    end=min(shot.end, last + math.ceil(fps)),
+                )
+                usable, _ = screen(editor, grant, analysis, session)
+                if not contains(usable, piece):
+                    raise ValueError(
+                        "The requested revision includes unstable or unverified footage."
+                    )
+
+
+if __name__ == "__main__":
+    _guard()

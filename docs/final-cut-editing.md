@@ -124,7 +124,10 @@ to the conversation the card reads the current state again. For a standalone exc
 the evidence IDs and exact failed intervals. The queue keeps the most recent
 256 completed job receipts. Saved media has its usual version lifetime.
 
-A worker restart resumes unfinished jobs from their last completed range.
+A standalone excerpt batch resumes at its last saved range. An automatic reel
+restarts inventory and stability screening, and can reuse cached excerpts.
+An unanswered reel picker expires after 15 minutes. If the worker restarts
+while that picker is open, the receipt explains how to start a new reel.
 After three worker interruptions without a new checkpoint, the receipt reports
 failure. Check the Mac and resubmit the job. Once shutdown begins, new submissions
 receive a retry message. A graceful shutdown lets the active
@@ -216,15 +219,14 @@ from the hosted connector environment with its configured socket:
 python -m final_cut.server --check-worker "$AGENT_FINAL_CUT_SOCKET"
 ```
 
-The check asks the connected worker for its protocol version and exits
-successfully on a match. It can run without a selected folder and does not
+The check verifies the protocol version and the worker’s highlight reel and stability screening capabilities. It can run without a selected folder and does not
 open a picker or submit an edit. If an older Mac already supports background
 jobs, Chat can verify that support with a read-only job lookup under the
 current grant. Looking up an existing job receipt goes directly to the Mac,
 even across a protocol change. A Mac that predates the queue needs a worker update. Keep
 the editor state directory when upgrading to preserve the grant, coverage
 and saved cuts. A failed connection check calls for checking the worker and
-tunnel. Resubmitting a render after a lost receipt can create another job.
+tunnel. If a new-folder reel loses its reply, Chat receives the grant and job handles to check its status before resubmitting. Resubmitting a render after a lost receipt can create another job.
 
 Chat can read a large clip inventory in sections through the capture reader.
 The Mac connector accepts inventory replies up to 1 MiB and reports an

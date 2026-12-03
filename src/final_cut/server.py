@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import json
 import time
+import uuid
 from pathlib import Path
 from typing import Annotated
 
@@ -98,6 +99,15 @@ def create_server(endpoint: Path) -> MCPServer:
             ):
                 assert failure.structured_content is not None
                 failure.structured_content["status"] = exc.status
+                if isinstance(request, HighlightReel) and request.selection_id and exc.uncertain:
+                    lookup = {"grant": request.selection_id, "job": request.selection_id}
+                    failure.structured_content.update(
+                        lookup,
+                        next_step="Read job_status with these handles before submitting again.",
+                    )
+                    failure.content.append(
+                        TextContent(type="text", text=json.dumps(failure.structured_content))
+                    )
             return failure
         if "error" in result:
             return error(
@@ -158,7 +168,13 @@ def create_server(endpoint: Path) -> MCPServer:
         """Make a verified private reel preview. Omit grant to choose a new folder on the Mac.
         One background job scans, reviews, ranks and renders. Link its progress_url in chat."""
         return call(
-            HighlightReel(operation="highlight_reel", seconds=seconds, brief=brief, grant=grant)
+            HighlightReel(
+                operation="highlight_reel",
+                seconds=seconds,
+                brief=brief,
+                grant=grant,
+                selection_id=uuid.uuid4().hex if grant is None else None,
+            )
         )
 
     @server.tool()
@@ -252,7 +268,7 @@ if __name__ == "__main__":
     args = parser.parse_args()
     if args.check_worker:
         try:
-            problem = queue_problem(args.socket, None, time.monotonic() + 5)
+            problem = queue_problem(args.socket, None, time.monotonic() + 5, require_reel=True)
         except EditorConnectionError as exc:
             parser.exit(1, f"{exc}\n")
         if problem:

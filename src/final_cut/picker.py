@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import subprocess
 import threading
+import time
 from pathlib import Path
 from typing import Any
 
@@ -37,6 +38,8 @@ panel.runModal === $.NSModalResponseOK
     : "cancelled"
 """
 
+REEL_PICKER_TIMEOUT = 15 * 60
+
 _PENDING = {
     "status": "awaiting_folder",
     "next_step": "Tell the owner this edit is waiting for their reply. Ask them to choose "
@@ -52,6 +55,7 @@ class FolderPicker:
         self.process: subprocess.Popen[bytes] | None = None
         self.ticket: str | None = None
         self.error: str | None = None
+        self.reel_deadline: float | None = None
 
     def _discard_superseded(self) -> None:
         if self.ticket is None:
@@ -61,17 +65,28 @@ class FolderPicker:
             if pending.exists() and json.loads(pending.read_bytes()) == self.ticket:
                 return
         self.close()
+        self.reel_deadline = None
         self.ticket = None
         self.error = None
 
-    def start_reel(self) -> str:
-        self.start(reel=True)
+    def cancel_reel(self, ticket: str) -> None:
+        if self.ticket == ticket:
+            self.close()
+            self.reel_deadline = None
+            self.ticket = None
+            self.error = None
+        self.editor.end_selection(ticket)
+
+    def start_reel(self, ticket: str | None = None) -> str:
+        self.start(reel=True, ticket=ticket)
         assert self.ticket is not None
         return self.ticket
 
-    def start(self, *, reel: bool = False) -> dict[str, Any]:
+    def start(self, *, reel: bool = False, ticket: str | None = None) -> dict[str, Any]:
         self._discard_superseded()
-        if self.process is not None and self.process.poll() is None:
+        if self.reel_deadline is not None or (
+            self.process is not None and self.process.poll() is None
+        ):
             if reel:
                 raise ValueError("A folder picker is already open. Finish that selection first.")
             return _PENDING
@@ -85,7 +100,7 @@ class FolderPicker:
             else:
                 if result is not None and not reel:
                     return result
-        self.ticket = self.editor.begin_selection()
+        self.ticket = self.editor.begin_selection(ticket)
         self.error = "The Mac could not open the folder picker. Ask to select a folder again."
         instruction = (
             "Click Use this folder to start your reel. The preview will appear in chat."
@@ -94,18 +109,29 @@ class FolderPicker:
             "to start inspection."
         )
         panel = _PANEL.replace("__AFTER_SELECTION__", instruction)
-        self.process = subprocess.Popen(
-            ["/usr/bin/osascript", "-l", "JavaScript", "-e", panel],
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.DEVNULL,
-            env=environment(),
-        )
+        try:
+            self.process = subprocess.Popen(
+                ["/usr/bin/osascript", "-l", "JavaScript", "-e", panel],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+                env=environment(),
+            )
+        except OSError:
+            if reel:
+                self.cancel_reel(self.ticket)
+            raise
+        if reel:
+            self.reel_deadline = time.monotonic() + REEL_PICKER_TIMEOUT
         self.error = None
         return _PENDING
 
-    def result(self, *, wait: bool = False) -> dict[str, Any] | None:
+    def result(
+        self, *, wait: bool = False, reel_ticket: str | None = None
+    ) -> dict[str, Any] | None:
         self._discard_superseded()
+        if self.reel_deadline is not None and self.ticket != reel_ticket:
+            return _PENDING
         if self.error:
             raise ValueError(self.error)
         process = self.process
@@ -138,6 +164,7 @@ class FolderPicker:
                 return None
             self.error = str(exc)
             raise
+        self.reel_deadline = None
         self.error = None
         return grant
 

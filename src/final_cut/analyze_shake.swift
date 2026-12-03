@@ -212,17 +212,29 @@ let appURL = URL(fileURLWithPath: "/Applications/Final Cut Pro.app")
 var launched: NSRunningApplication?
 var finished = false
 NSWorkspace.shared.open([url], withApplicationAt: appURL, configuration: config) { app, _ in
-  launched = app
-  finished = true
+  DispatchQueue.main.async {
+    launched = app
+    finished = true
+  }
 }
 let launchDeadline = Date().addingTimeInterval(15)
-while !finished && Date() < launchDeadline { pause(0.1) }
+// The queue's deadline is independent. A late completion still owns the process it created.
+while !finished { pause(0.1) }
 guard let app = launched, !existing.contains(app.processIdentifier) else {
   print("launch")
   exit(0)
 }
-let outcome = analyze(app, args[2], library)
+let outcome = Date() < launchDeadline ? analyze(app, args[2], library) : "launch"
 _ = app.terminate()
 let closeDeadline = Date().addingTimeInterval(8)
 while !app.isTerminated && Date() < closeDeadline { pause(0.2) }
-print(app.isTerminated ? outcome : "close")
+if !app.isTerminated {
+  // Only this helper's new instance can reach here. Retain its scratch until it exits.
+  while !app.isTerminated {
+    _ = app.forceTerminate()
+    pause(0.5)
+  }
+  print("close")
+} else {
+  print(outcome)
+}

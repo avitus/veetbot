@@ -228,18 +228,38 @@ class Editor:
         """A pending picker may expose its job receipt, even before it grants media access."""
         with self.grant_lock():
             pending = self.state / "pending-selection.json"
-            if not pending.exists() or json.loads(pending.read_bytes()) != grant:
-                self.active(grant)
+            ended = self.state / "ended-selection.json"
+            if (
+                not any(
+                    p.exists() and json.loads(p.read_bytes()) == grant for p in (pending, ended)
+                )
+                and self.active() != grant
+            ):
+                raise ValueError("Folder permission changed. Inspect the newly selected folder.")
             yield
 
     def revoke(self) -> None:
         with self.grant_lock():
+            (self.state / "ended-selection.json").unlink(missing_ok=True)
             (self.state / "active.json").unlink(missing_ok=True)
             (self.state / "pending-selection.json").unlink(missing_ok=True)
 
-    def begin_selection(self) -> str:
-        ticket = uuid.uuid4().hex
+    def end_selection(self, ticket: str) -> bool:
+        """Release only this unfinished choice and keep its terminal receipt readable."""
         with self.grant_lock():
+            pending = self.state / "pending-selection.json"
+            if not pending.exists() or json.loads(pending.read_bytes()) != ticket:
+                return False
+            write_json(self.state / "ended-selection.json", ticket)
+            pending.unlink()
+            return True
+
+    def begin_selection(self, ticket: str | None = None) -> str:
+        ticket = ticket or uuid.uuid4().hex
+        with self.grant_lock():
+            if (self.state / ticket).exists():
+                raise ValueError("This folder selection handle has already been used.")
+            (self.state / "ended-selection.json").unlink(missing_ok=True)
             write_json(self.state / "pending-selection.json", ticket)
         return ticket
 
@@ -272,6 +292,7 @@ class Editor:
                     "share_notes": share_notes,
                 },
             )
+            (self.state / "ended-selection.json").unlink(missing_ok=True)
             write_json(self.state / "active.json", grant)
             pending.unlink(missing_ok=True)
         return {"grant": grant, "share_notes": share_notes}

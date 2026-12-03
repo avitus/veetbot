@@ -93,7 +93,7 @@ def test_revision_only_reuses_frames_inside_its_parent(monkeypatch: pytest.Monke
     scan.assert_called_once()
 
 
-@pytest.mark.parametrize("unavailable", ["toolchain", "timeline"])
+@pytest.mark.parametrize("unavailable", ["toolchain", "timeline", "export"])
 def test_final_cut_unavailable_does_not_repeat_failed_ui_control(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, unavailable: str
 ) -> None:
@@ -122,22 +122,36 @@ def test_final_cut_unavailable_does_not_repeat_failed_ui_control(
     native = tmp_path / "fcptool"
     native.touch()
     monkeypatch.setattr(stability, "FCPTOOL", native)
+    from tempfile import TemporaryDirectory
+
+    def guard(
+        proxy: Path, source: Clip, interval: Shot, session: stability.NativeSession
+    ) -> list[Shot]:
+        with TemporaryDirectory(dir=tmp_path) as private:
+            return stability.final_cut_ranges(Path(private), proxy, source, interval, session)
+
+    monkeypatch.setattr(stability, "guarded_ranges", guard)
+    swift = Mock(
+        return_value=Mock(stdout=b"timeline" if unavailable == "timeline" else b"complete")
+    )
+    monkeypatch.setattr("final_cut.stability.subprocess.run", swift)
     run = Mock(
-        side_effect=ValueError("No Swift toolchain")
+        side_effect=ValueError("No toolchain")
         if unavailable == "toolchain"
-        else [b"", b"timeline"]
+        else [b"", ValueError("Export failed")]
     )
     monkeypatch.setattr(media, "run", run)
     monkeypatch.setattr(stability, "picture_ranges", lambda *args: [shot])
     session = stability.NativeSession()
-    expected = (
-        "local_motion_control_unavailable"
-        if unavailable == "toolchain"
-        else "local_motion_timeline_unconfirmed"
-    )
+    expected = {
+        "toolchain": "local_motion_control_unavailable",
+        "timeline": "local_motion_timeline_unconfirmed",
+        "export": "local_motion_export_unavailable",
+    }[unavailable]
     for _ in range(2):
         assert stability.screen(editor, "grant", shot, session) == ([shot], expected)
-    assert run.call_count == (1 if unavailable == "toolchain" else 2)
+    assert run.call_count == (2 if unavailable == "export" else 1)
+    assert swift.call_count == (0 if unavailable == "toolchain" else 1)
 
 
 def test_analysis_requests_native_stabilization_and_reads_private_export(
@@ -193,8 +207,30 @@ def test_analysis_requests_native_stabilization_and_reads_private_export(
             root.write(out / "Info.fcpxml")
         return b""
 
+    from subprocess import CompletedProcess
+
+    monkeypatch.setattr(
+        "final_cut.stability.subprocess.run",
+        lambda argv, **kw: CompletedProcess(argv, 0, stdout=run(argv, timeout=0)),
+    )
     monkeypatch.setattr(media, "run", run)
     assert stability.final_cut_ranges(tmp_path, proxy, clip, source, stability.NativeSession()) == [
         Shot(clip=CLIP, first=144, end=240)
     ]
     assert calls == ["xcode-select", "swift", "fcptool"]
+
+
+def test_adjacent_parent_ranges_do_not_require_analysis(monkeypatch: pytest.MonkeyPatch) -> None:
+    from unittest.mock import Mock
+
+    from final_cut import stability
+
+    shot = Shot(clip=CLIP, first=0, end=240)
+    monkeypatch.setattr(stability, "screen", lambda *args: pytest.fail("Already screened"))
+    stability.check_revision(
+        Mock(),
+        "grant",
+        [shot],
+        [shot.model_copy(update={"end": 120}), shot.model_copy(update={"first": 120})],
+        {CLIP: Mock(fps="24")},
+    )

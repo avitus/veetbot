@@ -60,8 +60,8 @@ class EditJobs:
                 SELECT job FROM jobs WHERE status IN ('queued','running'))""")
             db.execute("""INSERT INTO interruptions SELECT job, done, 1 FROM jobs
                 WHERE status='running' ON CONFLICT(job) DO UPDATE SET
-                count=CASE WHEN checkpoint=excluded.checkpoint THEN count+1 ELSE 1 END,
-                checkpoint=excluded.checkpoint""")
+                count=CASE WHEN checkpoint>=excluded.checkpoint THEN count+1 ELSE 1 END,
+                checkpoint=max(checkpoint, excluded.checkpoint)""")
             db.execute("""UPDATE jobs SET status='failed',
                 stage='Repeated worker interruptions. Check the Mac and submit again.'
                 WHERE status='running' AND job IN (SELECT job FROM interruptions WHERE count>=3)""")
@@ -83,20 +83,40 @@ class EditJobs:
 
     @contextlib.contextmanager
     def submission(
-        self, request: Work, *, select_folder: Callable[[], str] | None = None
+        self,
+        request: Work,
+        *,
+        select_folder: Callable[[], str] | None = None,
+        cancel_folder: Callable[[str], None] | None = None,
     ) -> Iterator[Result]:
         """Keep shutdown behind an admitted submission until its receipt is sent."""
         with self._admission:
             if self.stopping.is_set():
                 raise ValueError("The editing worker is stopping. Retry after it restarts.")
+            ticket = None
             if isinstance(request, HighlightReel) and request.grant is None and select_folder:
                 # A full or stopping queue cannot open a panel and suspend the current grant.
                 with self.db() as db:
+                    if (
+                        request.selection_id
+                        and db.execute(
+                            "SELECT 1 FROM jobs WHERE grant_id=?", (request.selection_id,)
+                        ).fetchone()
+                    ):
+                        raise ValueError("This reel has a receipt. Use job_status to recover it.")
                     check_capacity(db)
-                request = request.model_copy(update={"grant": select_folder()})
-            yield self._enqueue(request, picking=select_folder is not None)
+                ticket = select_folder()
+                request = request.model_copy(update={"grant": ticket})
+            try:
+                job = self._enqueue(request, picking=ticket is not None)
+            except Exception:
+                if ticket is not None and cancel_folder is not None:
+                    cancel_folder(ticket)
+                raise
+            assert request.grant is not None
+            yield self.receipt(request, request.grant, job)
 
-    def _enqueue(self, request: Work, *, picking: bool) -> Result:
+    def _enqueue(self, request: Work, *, picking: bool) -> str:
         raw = request.model_dump_json()
         if request.grant is None:
             raise ValueError("An editing job requires a specific folder grant.")
@@ -110,7 +130,7 @@ class EditJobs:
                 job = str(row["job"])
             else:
                 check_capacity(db)
-                job = uuid.uuid4().hex
+                job = request.grant if picking else uuid.uuid4().hex
                 total = len(request.shots) if isinstance(request, ReviewExcerpts) else 1
                 db.execute(
                     "INSERT INTO jobs (job,grant_id,request,status,stage,done,total,result) "
@@ -118,6 +138,9 @@ class EditJobs:
                     (job, request.grant, raw, total),
                 )
         self.wake.set()
+        return job
+
+    def receipt(self, request: Work, grant: str, job: str) -> Result:
         next_step = (
             "Link progress_url in chat. The Mac will continue to a verified preview."
             if isinstance(request, HighlightReel)
@@ -125,7 +148,7 @@ class EditJobs:
             "The Mac chat displays live progress. On a follow-up, read job_status for the result."
         )
         return {
-            **self.status(request.grant, job, public=True),
+            **self.status(grant, job, public=True),
             "grant": request.grant,
             "job": job,
             "progress_url": f"http://127.0.0.1:{self.editor.port}/{request.grant}/{job}/progress.json",
@@ -147,6 +170,26 @@ class EditJobs:
                     view["version"] = result["version"]
                 return view
             return {**view, "job": job, "result": result}
+
+    def recover_selection(self) -> None:
+        # A fresh socket owner has no panel for a persisted new-folder reel.
+        pending = self.editor.state / "pending-selection.json"
+        with self.editor.grant_lock():
+            if not pending.exists():
+                return
+            ticket = json.loads(pending.read_bytes())
+        with self.db() as db:
+            rows = db.execute("SELECT job,request FROM jobs WHERE grant_id=?", (ticket,)).fetchall()
+        for row in rows:
+            if isinstance(
+                REQUEST.validate_json(row["request"]), HighlightReel
+            ) and self.editor.end_selection(ticket):
+                self.update(
+                    row["job"],
+                    "failed",
+                    "Folder selection was interrupted. Start a new reel to choose a folder.",
+                )
+                return
 
     def consume(self) -> None:
         delay = 0.1
@@ -214,21 +257,13 @@ class EditJobs:
                 db.execute(_PRUNE_RECEIPTS)
 
     def run(self, job: str, request: Work, done: int, result: Result) -> None:
-        previous_done = done
-
         def stage(text: str, done: int | None = None, total: int | None = None) -> None:
-            # On restart, cached excerpts are revalidated before they rejoin the ranking.
-            self.update(
-                job,
-                "running",
-                text,
-                done=max(previous_done, done) if done is not None else None,
-                total=max(previous_done, total) if total is not None else None,
-            )
+            self.update(job, "running", text, done=done, total=total)
 
         if isinstance(request, HighlightReel):
             if self.build_reel is None or request.grant is None:
                 raise ValueError("Cannot run the stored highlight reel.")
+            stage("Starting reel", 0, 0)
             token = media.JOB_STAGE.set(stage)
             try:
                 outcome = self.build_reel(request, request.grant, stage, self.stopping)
