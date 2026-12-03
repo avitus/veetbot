@@ -50,10 +50,19 @@ class EditJobs:
         self.stopping = threading.Event()
         self._admission = threading.Lock()
         with self.db() as db:
+            db.execute("BEGIN IMMEDIATE")
             db.execute("""CREATE TABLE IF NOT EXISTS jobs (
                 job TEXT UNIQUE NOT NULL, grant_id TEXT NOT NULL, request TEXT NOT NULL,
                 status TEXT NOT NULL, stage TEXT NOT NULL, done INTEGER NOT NULL,
                 total INTEGER NOT NULL, result TEXT NOT NULL)""")
+            if "picker_unclaimed" not in {r["name"] for r in db.execute("PRAGMA table_info(jobs)")}:
+                db.execute(
+                    "ALTER TABLE jobs ADD COLUMN picker_unclaimed INTEGER NOT NULL DEFAULT 0"
+                )
+                db.execute("""UPDATE jobs SET picker_unclaimed=1 WHERE job=grant_id
+                              AND json_valid(request)
+                              AND json_extract(request,'$.operation')='highlight_reel'
+                              AND status IN ('queued','running')""")
             db.execute("""CREATE TABLE IF NOT EXISTS reel_receipts (
                 handle TEXT PRIMARY KEY,
                 job TEXT NOT NULL REFERENCES jobs(job) ON DELETE CASCADE)""")
@@ -150,9 +159,10 @@ class EditJobs:
                 job = request.grant if picking else (handle or uuid.uuid4().hex)
                 total = len(request.shots) if isinstance(request, ReviewExcerpts) else 1
                 db.execute(
-                    "INSERT INTO jobs (job,grant_id,request,status,stage,done,total,result) "
-                    "VALUES (?,?,?,'queued','Queued on Mac',0,?,'{}')",
-                    (job, request.grant, raw, total),
+                    "INSERT INTO jobs (job,grant_id,request,status,stage,done,total,result,"
+                    "picker_unclaimed) "
+                    "VALUES (?,?,?,'queued','Queued on Mac',0,?,'{}',?)",
+                    (job, request.grant, raw, total, int(picking)),
                 )
             if handle:
                 db.execute("INSERT INTO reel_receipts(handle,job) VALUES (?,?)", (handle, job))
@@ -191,6 +201,36 @@ class EditJobs:
                     view["version"] = result["version"]
                 return view
             return {**view, "job": job, "result": result}
+
+    def unclaimed_choice(self, ticket: str) -> bool:
+        with self.db() as db:
+            return (
+                db.execute(
+                    """SELECT 1 FROM jobs WHERE grant_id=? AND picker_unclaimed=1
+                                 AND status IN ('queued','running') LIMIT 1""",
+                    (ticket,),
+                ).fetchone()
+                is not None
+            )
+
+    def claim_choice(self, job: str, ticket: str) -> None:
+        with self.db() as db:
+            db.execute(
+                "UPDATE jobs SET picker_unclaimed=0 WHERE job=? AND grant_id=? "
+                "AND picker_unclaimed=1",
+                (job, ticket),
+            )
+
+    def fail_choice(self, ticket: str, reason: str) -> None:
+        with self.db() as db:
+            row = db.execute(
+                """SELECT job FROM jobs WHERE grant_id=? AND picker_unclaimed=1
+                                AND status IN ('queued','running')""",
+                (ticket,),
+            ).fetchone()
+        if row is not None:
+            self.update(row["job"], "failed", reason, result={"stage": reason})
+            self.wake.set()
 
     def recover_selection(self) -> None:
         # Hold the grant fence through the database commit and release of the pending ticket.
@@ -296,11 +336,12 @@ class EditJobs:
         done: int | None = None,
         total: int | None = None,
         result: Result | None = None,
-    ) -> None:
+    ) -> bool:
         with self.db() as db:
-            db.execute(
+            changed = db.execute(
                 """UPDATE jobs SET status=?, stage=?, done=coalesce(?,done),
-                       total=coalesce(?,total), result=coalesce(?,result) WHERE job=?""",
+                       total=coalesce(?,total), result=coalesce(?,result)
+                       WHERE job=? AND status IN ('queued','running')""",
                 (
                     status,
                     stage,
@@ -313,6 +354,7 @@ class EditJobs:
             if status in {"complete", "gaps", "failed"}:
                 db.execute("DELETE FROM interruptions WHERE job=?", (job,))
                 db.execute(_PRUNE_RECEIPTS)
+            return changed.rowcount > 0
 
     def run(self, job: str, request: Work, done: int, result: Result) -> None:
         def stage(text: str, done: int | None = None, total: int | None = None) -> None:
@@ -321,10 +363,11 @@ class EditJobs:
         if isinstance(request, HighlightReel):
             if self.build_reel is None or request.grant is None:
                 raise ValueError("Cannot run the stored highlight reel.")
-            stage("Starting reel", 0, 0)
+            if not self.update(job, "running", "Starting reel", done=0, total=0):
+                return
             token = media.JOB_STAGE.set(stage)
             try:
-                outcome = self.build_reel(request, request.grant, stage, self.stopping)
+                outcome = self.build_reel(request, job, stage, self.stopping)
                 if outcome is None:
                     self.update(job, "queued", "Resuming on Mac")
                 elif "preview" in outcome:

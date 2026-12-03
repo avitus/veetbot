@@ -4,10 +4,11 @@ from __future__ import annotations
 
 import contextlib
 import json
+import sqlite3
 import subprocess
 import threading
 import time
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from pathlib import Path
 from typing import Any
 
@@ -62,6 +63,9 @@ class FolderPicker:
         self.reel_outcomes: dict[str, dict[str, Any]] = {}
         self.stopping = threading.Event()
         self.manual_reply = False
+        self.fail_choice: Callable[[str, str], None] | None = None
+        self.unclaimed_choice: Callable[[str], bool] | None = None
+        self.release_reason: str | None = None
 
     @contextlib.contextmanager
     def hold_manual_reply(self) -> Iterator[None]:
@@ -81,21 +85,28 @@ class FolderPicker:
                 return
         self.close()
         self.reel_deadline = None
+        self.release_reason = None
         self.ticket = None
         self.error = None
 
-    def cancel_reel(self, ticket: str, *, receipt: bool = True) -> None:
+    def cancel_reel(self, ticket: str, *, receipt: bool = True, reason: str | None = None) -> None:
         if not receipt and self.ticket == ticket:
             # Admission failed. No queued job will collect an outcome for this panel.
             self.reel_deadline = None
+        self.release_reason = (
+            reason or self.release_reason or "Folder selection ended. Start a new reel."
+        )
         try:
+            if receipt and self.fail_choice is not None:
+                self.fail_choice(ticket, self.release_reason)
             self.editor.end_selection(ticket, receipt=receipt)
-        except OSError:
+        except (OSError, sqlite3.Error):
             # The FIFO reconciles the durable marker after admission or the job finishes.
             return
         finally:
             if self.ticket == ticket:
                 self.close()
+        self.release_reason = None
         if self.ticket == ticket:
             self.reel_deadline = None
             self.ticket = None
@@ -139,11 +150,11 @@ class FolderPicker:
             if result is None or result.get("status") == "awaiting_folder":
                 return result
         except TimeoutError:
-            self.cancel_reel(ticket)
             result = {"stage": "Picker expired. Start a new reel to choose a folder."}
+            self.cancel_reel(ticket, reason=result["stage"])
         except (OSError, ValueError):
-            self.cancel_reel(ticket)
             result = {"stage": "Folder selection ended. Choose a folder to start a new reel."}
+            self.cancel_reel(ticket, reason=result["stage"])
         self.reel_outcomes[ticket] = result
         # A single worker admits at most 16 unfinished jobs. Bound unclaimed terminal outcomes.
         if len(self.reel_outcomes) > 256:
@@ -163,7 +174,10 @@ class FolderPicker:
                 raise ValueError(message)
             return {"status": "editor_busy", "next_step": message}
         active = self.editor.recorded_grant()
-        if active is not None and self.reel_outcomes.get(active, {}).get("grant") == active:
+        if active is not None and (
+            self.reel_outcomes.get(active, {}).get("grant") == active
+            or (self.unclaimed_choice is not None and self.unclaimed_choice(active))
+        ):
             message = "The queue is collecting the previous folder choice. Check reel progress."
             if reel:
                 raise ValueError(message)

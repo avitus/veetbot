@@ -338,22 +338,31 @@ def serve(editor: Editor, endpoint: Path) -> None:
             return dispatch(editor, request, picker)
 
     def build_reel(
-        request: HighlightReel, grant: str, stage: ReelStage, stopping: threading.Event
+        request: HighlightReel, job: str, stage: ReelStage, stopping: threading.Event
     ) -> dict[str, Any] | None:
+        grant = request.grant
+        assert grant is not None
         if picker.ticket == grant:
             stage("Choose a footage folder on this Mac")
         while not stopping.is_set():
             with picker.lock:
                 selected = picker.reel_status(grant)
-                if selected is None and editor.end_selection(grant):
+                if (
+                    selected is None
+                    and editor.recorded_grant() != grant
+                    and editor.end_selection(grant)
+                ):
                     return {"stage": "Picker interrupted. Start a new reel to choose a folder."}
                 if selected and "stage" in selected:
                     return selected
-            if not selected or selected.get("status") != "awaiting_folder":
-                break
+                if not selected or selected.get("status") != "awaiting_folder":
+                    editor.active(grant)
+                    jobs.claim_choice(job, grant)
+                    break
             if stopping.wait(0.25):
                 return None
-        editor.active(grant)
+        else:
+            return None
         with media_lock:
             return make_preview(
                 editor,
@@ -435,6 +444,8 @@ def serve(editor: Editor, endpoint: Path) -> None:
         socketserver.ThreadingUnixStreamServer(str(endpoint), RPC) as rpc,
     ):
         jobs.recover_selection()
+        picker.fail_choice = jobs.fail_choice
+        picker.unclaimed_choice = jobs.unclaimed_choice
         jobs.thread.start()
         os.chmod(endpoint, 0o600)
         threading.Thread(target=http.serve_forever, daemon=True).start()

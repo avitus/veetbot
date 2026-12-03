@@ -131,6 +131,9 @@ resumes those jobs under the previous grant. The Mac monitors the picker
 independently of the rendering queue and expires an unanswered choice after
 15 minutes. If the disk or grant lock is unavailable, the Mac retries releasing
 the pending ticket. Media access resumes after it records the release.
+A canceled or expired choice marks its reel receipt failed and releases its
+queue slot even during another render. A confirmed choice stays reserved for
+its requesting job across a worker restart.
 A new reel leaves a completed standalone choice available to its
 original caller. If the worker restarts
 while that picker is open, the receipt explains how to start a new reel.

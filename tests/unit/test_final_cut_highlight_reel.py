@@ -825,3 +825,69 @@ def test_reel_respects_standalone_reply_until_sent(
         assert picker.start_reel() != chosen["grant"]
         picker.stopping.set()
         picker.close()
+
+
+def test_picker_publishes_expiry_with_no_available_consumer(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from unittest.mock import Mock
+
+    from final_cut.jobs import EditJobs
+    from final_cut.picker import FolderPicker
+    from final_cut.protocol import HighlightReel
+
+    editor = Editor(tmp_path / "state", 0)
+    panel = Mock()
+    panel.poll.return_value = None
+    monkeypatch.setattr("final_cut.picker.subprocess.Popen", lambda *a, **kw: panel)
+    monkeypatch.setattr("final_cut.picker.REEL_PICKER_TIMEOUT", 0.05)
+    jobs = EditJobs(editor, lambda _: {})
+    picker = FolderPicker(editor)
+    picker.fail_choice = jobs.fail_choice
+    try:
+        with (
+            picker.lock,
+            jobs.submission(
+                HighlightReel(operation="highlight_reel", seconds=2),
+                select_folder=picker.start_reel,
+            ) as receipt,
+        ):
+            ticket = receipt["grant"]
+        for _ in range(150):
+            if jobs.status(ticket, receipt["job"])["status"] == "failed":
+                break
+            time.sleep(0.01)
+        jobs.update(receipt["job"], "running", "A stale consumer tried to start the job")
+        assert "expired" in jobs.status(ticket, receipt["job"])["stage"]
+        assert jobs.status(ticket, receipt["job"])["status"] == "failed"
+    finally:
+        picker.stopping.set()
+        with picker.lock:
+            picker.close()
+
+
+def test_confirmed_reel_choice_remains_reserved_after_restart(tmp_path: Path) -> None:
+    from final_cut.jobs import EditJobs
+    from final_cut.picker import FolderPicker
+    from final_cut.protocol import HighlightReel
+
+    editor = Editor(tmp_path / "state", 0)
+    folder = tmp_path / "raw"
+    folder.mkdir()
+    jobs = EditJobs(editor, lambda _: {})
+    with jobs.submission(
+        HighlightReel(operation="highlight_reel", seconds=2),
+        select_folder=lambda: editor.begin_selection(reel=True),
+    ) as receipt:
+        ticket = receipt["grant"]
+    editor.select(folder, ticket=ticket)
+    restarted = EditJobs(editor, lambda _: {})
+    restarted.recover_selection()
+    picker = FolderPicker(editor)
+    picker.unclaimed_choice = restarted.unclaimed_choice
+    with pytest.raises(ValueError, match="collecting"):
+        picker.start_reel()
+    restarted.claim_choice("not-that-job", ticket)
+    assert restarted.unclaimed_choice(ticket)
+    restarted.claim_choice(receipt["job"], ticket)
+    assert not restarted.unclaimed_choice(ticket)
