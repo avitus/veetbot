@@ -161,3 +161,95 @@ async def test_incident_delivery_failure_preserves_database_alarm_and_retries_at
                 ).scalar_one() == 2
         finally:
             await engine.dispose()
+
+
+async def test_replay_claim_is_scoped_and_concurrent_ticks_share_one_receipt() -> None:
+    """A failed check retries, then one concurrent tick records the reviewed fixture."""
+    from unittest.mock import AsyncMock
+
+    from agent_core.adapters.persistence.database import create_session_factory
+    from agent_core.adapters.persistence.mcp_cleanup_replay import (
+        FIXTURE_SHA256,
+        replay_pending_cleanup,
+    )
+    from agent_core.adapters.persistence.repositories import PostgresProcessEventRepository
+    from agent_core.bootstrap import random_ids, system_clock
+    from agent_core.domain.agents import Principal
+    from agent_core.domain.code import CodeCheckResult
+    from agent_core.domain.events import ProcessEvent
+    from agent_core.ports.code import CodeChecker
+
+    engine = create_engine(database_settings().database_url)
+    ids, clock = random_ids(), system_clock()
+    sessions = create_session_factory(engine)
+    owner = Principal(tenant_id="fixture", principal_id="owner")
+    release = "20261203-181055-ca2ee5e"
+    checker = AsyncMock(spec=CodeChecker)
+
+    async def tick(principal: Principal = owner, revision: str = release) -> str:
+        return await replay_pending_cleanup(
+            sessions,
+            events_factory=PostgresProcessEventRepository,
+            principal=principal,
+            release=revision,
+            checker=checker,
+            clock=clock,
+            ids=ids,
+        )
+
+    try:
+        event = ProcessEvent(
+            id=ids.new_id(),
+            actor_type="operator",
+            created_at=clock.now(),
+            derivation_key="fixture:investigation",
+            event_type="ops.incident.investigated",
+            payload={
+                "tenant_id": owner.tenant_id,
+                "principal_id": owner.principal_id,
+                "incident": {
+                    "release_id": release,
+                    "event": "mcp_connection_close_failed",
+                    "fingerprint": "a" * 64,
+                    "causes": ["MCPTransportError", "CancelledError"],
+                },
+            },
+        )
+        async with sessions.begin() as session:
+            await PostgresProcessEventRepository(session).append(event)
+        assert await tick(owner.model_copy(update={"principal_id": "other"})) == "idle"
+        assert await tick(revision="other") == "idle"
+        checker.run.assert_not_awaited()
+        checker.run.side_effect = RuntimeError("unavailable")
+        with pytest.raises(RuntimeError, match="unavailable"):
+            await tick()
+
+        entered, resume = asyncio.Event(), asyncio.Event()
+
+        async def check(**_kwargs: Any) -> CodeCheckResult:
+            entered.set()
+            await resume.wait()
+            return CodeCheckResult(passed=True, exit_code=0, output="3 passed in 0.12s")
+
+        checker.run.side_effect = check
+        async with asyncio.timeout(10), asyncio.TaskGroup() as group:
+            first = group.create_task(tick())
+            await entered.wait()
+            assert await tick() == "busy"
+            resume.set()
+        assert first.result() == "not_reproduced"
+        assert await tick() == "idle"
+        async with sessions() as session:
+            receipt = await PostgresProcessEventRepository(session).get_by_derivation(
+                f"ops.incident.replay:{event.id}"
+            )
+        assert receipt is not None and receipt.payload == {
+            "tenant_id": "fixture",
+            "principal_id": "owner",
+            "release_id": release,
+            "test_sha256": FIXTURE_SHA256,
+            "fingerprint": "a" * 64,
+            "verdict": "not_reproduced",
+        }
+    finally:
+        await engine.dispose()

@@ -1523,12 +1523,16 @@ class MCPRuntime:
         if client is not None:
             try:
                 await self._close_preparation_client(client)
-            except Exception:
+            except Exception as exc:
                 logger.exception(
                     "mcp_connection_close_failed",
                     extra={
                         "session_id": str(connection.session_id),
                         "server_id": connection.config.server_id,
+                        "mcp_transport": connection.config.transport.value,
+                        "mcp_http_read_error_on_unwind": (
+                            isinstance(exc, MCPTransportError) and exc.http_read_error_on_unwind
+                        ),
                     },
                 )
             finally:

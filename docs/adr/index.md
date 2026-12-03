@@ -42,6 +42,7 @@ title: Architecture Decisions
 - [ADR-0367. Report an outbound call in the chat that requested it (Accepted)](0367-call-summaries-in-browser-bound-chats.md)
 - [ADR-0368. An explicit call request can name a previously confirmed recipient (Proposed)](0368-explicit-call-to-confirmed-recipient.md)
 - [ADR-0369: Bounded browser collection labels (Accepted)](0369-bounded-browser-collection-labels.md)
+- [ADR-0370: Reproduce MCP cleanup failures in the release sandbox (Accepted for implementation)](0370-mcp-cleanup-sandbox-replay.md)
 
 ADRs record deliberate architectural decisions. They are canonical Markdown. A
 material architectural change requires a new ADR; requirements in the

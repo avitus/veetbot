@@ -88,3 +88,17 @@ def test_reliability_check_reports_degradation_and_only_notifies_explicitly(
     assert result.exit_code == 2, result.output
     assert json.loads(result.output)["internal_errors"] == 3
     assert calls == [notify]
+
+
+def test_mcp_cleanup_replay_fails_closed_without_release_identity(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("DEPLOYMENT_MODE", "development")
+    monkeypatch.setenv("AUTH_MODE", "dev")
+    monkeypatch.setenv("DATABASE_URL", "postgresql+asyncpg://unused/diagnosis")
+    monkeypatch.delenv("VEETBOT_RELEASE_ID", raising=False)
+    assert "replay-mcp-cleanup" in CliRunner().invoke(main.app, ["run", "--help"]).output
+    result = CliRunner().invoke(main.app, ["run", "replay-mcp-cleanup"])
+    assert result.exit_code == 1
+    assert "release" in result.output.lower()
+    assert "unused" not in result.output

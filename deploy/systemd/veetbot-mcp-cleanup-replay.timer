@@ -1,0 +1,10 @@
+[Unit]
+Description=Check for a pending MCP cleanup replay every five minutes
+
+[Timer]
+OnBootSec=3min
+OnUnitActiveSec=5min
+RandomizedDelaySec=15s
+
+[Install]
+WantedBy=timers.target

@@ -56,7 +56,7 @@ async def test_completed_runs_release_real_sdk_transports_without_accumulation()
         for index in range(2)
     )
     clients: list[SDKMCPClient] = []
-    owners: list[asyncio.Task[BaseException | None]] = []
+    owners: list[asyncio.Task[object]] = []
 
     class TrackedClient(SDKMCPClient):
         async def __aenter__(self) -> TrackedClient:
@@ -477,3 +477,45 @@ async def test_real_sdk_server_exit_is_a_transport_error_not_caller_cancellation
         await asyncio.sleep(0)
     finally:
         await asyncio.create_task(client.__aexit__(None, None, None))
+
+
+async def test_http_child_read_error_is_evidence_on_cancelled_owner_exit(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from contextlib import AsyncExitStack
+
+    import anyio
+    import httpx2
+
+    client = SDKMCPClient(
+        MCPServerConfig(
+            tenant_id="local",
+            server_id="fixture",
+            transport=MCPTransport.HTTP,
+            endpoint="https://fixture.invalid/mcp",
+        ),
+        None,
+        {},
+    )
+    trigger = asyncio.Event()
+
+    async def read_response() -> None:
+        await trigger.wait()
+        raise httpx2.ReadError("private remote detail")
+
+    async def open_group() -> None:
+        client._stack = AsyncExitStack()
+        group = await client._stack.enter_async_context(anyio.create_task_group())
+        group.start_soon(read_response)
+
+    monkeypatch.setattr(client, "_open_owned", open_group)
+    await client.__aenter__()
+    owner = client._owner
+    assert owner is not None
+    trigger.set()
+    await asyncio.wait_for(asyncio.shield(owner), 3)
+    with pytest.raises(MCPTransportError) as caught:
+        await client.__aexit__(None, None, None)
+    assert isinstance(caught.value.__cause__, asyncio.CancelledError)
+    assert caught.value.http_read_error_on_unwind
+    assert "private remote detail" not in str(caught.value)

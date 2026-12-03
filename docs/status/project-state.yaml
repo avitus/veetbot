@@ -2122,6 +2122,7 @@ milestones:
       - encrypted off-host daily backup with manifest and restore rehearsal
       - host health check with deduplicated alerts through the outbox
       - ADR-0366 owner-authorized recurring journal error investigations and visible recall fallback
+      - ADR-0370 owner-authorized sandbox diagnosis and regression for recurring MCP cleanup failures
       - cloud and host firewall, SSH hardening, proxy rate limits
       - one-command code rollback and pre-migration dump
     deferred_scope:

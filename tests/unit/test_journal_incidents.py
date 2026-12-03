@@ -17,6 +17,8 @@ def test_investigation_carries_safe_cause_chain_and_distinguishes_user_impact() 
         "tenant_id": "local",
         "run_id": str(run_id),
         "error_class": "MCPTransportError",
+        "mcp_transport": "http",
+        "mcp_http_read_error_on_unwind": True,
         "error_fingerprint": "a" * 64,
         "event": "mcp_connection_close_failed",
         "level": "error",
@@ -31,6 +33,17 @@ def test_investigation_carries_safe_cause_chain_and_distinguishes_user_impact() 
     assert not investigate([record], {run_id: RunStatus.FAILED})
     (result,) = investigate([record, record], {run_id: RunStatus.COMPLETED})
     assert result.causes == ("MCPTransportError", "CancelledError")
+    assert result.http_read_error_observations == 2
+    assert result.mcp_transports == ("http",)
+    for value in (None, "private endpoint"):
+        sample = journal_failure(json.dumps({**row, "mcp_transport": value}).encode(), "local")
+        assert sample is not None
+        (unknown,) = investigate([sample, sample], {run_id: RunStatus.COMPLETED})
+        assert unknown.mcp_transports == ()
+    stdio = journal_failure(json.dumps({**row, "mcp_transport": "stdio"}).encode(), "local")
+    assert stdio is not None
+    (mixed,) = investigate([stdio, record], {run_id: RunStatus.COMPLETED})
+    assert mixed.mcp_transports == ("http", "stdio")
     assert "completed" in result.impact
     assert "private value" not in result.model_dump_json()
     (failed,) = investigate([record, record], {run_id: RunStatus.FAILED})

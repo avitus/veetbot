@@ -471,7 +471,16 @@ class CodeTestTool:
                 "The sandbox reached no verdict. Nothing is known about this draft yet.",
                 ToolFailureKind.UPSTREAM_ERROR,
             )
+        digest = draft_digest(draft)
         body = {
+            "receipt": {
+                "slug": draft.slug,
+                "release": draft.base_release,
+                "draft_digest": digest,
+                "kind": arguments["kind"],
+                "targets": list(targets),
+                "keyword": arguments.get("keyword"),
+            },
             "passed": result.passed,
             "exit_code": result.exit_code,
             "timed_out": result.timed_out,
@@ -480,7 +489,10 @@ class CodeTestTool:
         verdict = "passed" if result.passed else "did not pass"
         skipped = sorted(set(draft.files) - set(applied))
         note = f" Not applied, outside what checks read: {', '.join(skipped)}." if skipped else ""
-        text = f"{arguments['kind']} {verdict}.{note}\n{result.output[-_PAGE_BYTES:]}"
+        text = (
+            f"{arguments['kind']} {verdict}. Release {draft.base_release}, draft {digest}."
+            f"{note}\n{result.output[-_PAGE_BYTES:]}"
+        )
         return ToolResult(
             ok=True,
             content=[TextPart(text=text)],
