@@ -6,6 +6,7 @@ import fcntl
 import json
 import math
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -147,6 +148,7 @@ def final_cut_ranges(
             stderr=subprocess.DEVNULL,
             env=media.environment(),
             pass_fds=lock_fds,
+            timeout=145,
             check=True,
         ).stdout
     except (ValueError, OSError, subprocess.SubprocessError):
@@ -160,6 +162,8 @@ def final_cut_ranges(
             in {
                 "accessibility",
                 "launch",
+                "document",
+                "cleanup",
                 "dialog",
                 "timeline",
                 "selection",
@@ -200,7 +204,9 @@ def guarded_ranges(
             session.unavailable = "local_motion_control_busy"
             raise ValueError("An earlier private analysis is still closing.") from None
         request.write(
-            json.dumps([str(proxy), clip.model_dump(), shot.model_dump(), lease.fileno()]).encode()
+            json.dumps(
+                [str(state), str(proxy), clip.model_dump(), shot.model_dump(), lease.fileno()]
+            ).encode()
         )
         request.seek(0)
         # Run the same installed worker code, including a source checkout on development Macs.
@@ -230,33 +236,54 @@ def guarded_ranges(
 
 
 def _guard() -> None:
-    path, source, interval, lease = json.load(sys.stdin)
+    state, path, source, interval, lease = json.load(sys.stdin)
     proxy = Path(path)
     session = NativeSession()
     ranges = None
-    # Creating the scratch beside the proxy also keeps the hard link on its filesystem.
-    with tempfile.TemporaryDirectory(dir=proxy.parent) as scratch:
-        try:
-            ranges = [
-                s.model_dump()
-                for s in final_cut_ranges(
-                    Path(scratch),
-                    proxy,
-                    Clip.model_validate(source),
-                    Shot.model_validate(interval),
-                    session,
-                    lock_fds=(lease,),
-                )
-            ]
-        except (
-            OSError,
-            ValueError,
-            KeyError,
-            ZeroDivisionError,
-            ET.ParseError,
-            subprocess.SubprocessError,
-        ):
-            session.unavailable = session.unavailable or "local_motion_export_unavailable"
+    scratch = Path(state) / "native-stability-work"
+    owner = scratch / "owner.json"
+    try:
+        if owner.exists():
+            session.unavailable = "local_motion_cleanup_unconfirmed"
+            media.run(["/usr/bin/xcode-select", "-p"], timeout=5)
+            status = media.run(
+                [
+                    "/usr/bin/swift",
+                    str(Path(__file__).with_name("analyze_shake.swift")),
+                    "--recover",
+                    str(owner),
+                ],
+                timeout=20,
+            )
+            if status.strip() != b"closed" or owner.exists():
+                raise ValueError("Previous native analysis is still closing.")
+            session.unavailable = None
+        if scratch.exists():
+            shutil.rmtree(scratch)
+        scratch.mkdir(mode=0o700)
+        ranges = [
+            s.model_dump()
+            for s in final_cut_ranges(
+                scratch,
+                proxy,
+                Clip.model_validate(source),
+                Shot.model_validate(interval),
+                session,
+                lock_fds=(lease,),
+            )
+        ]
+    except (
+        OSError,
+        ValueError,
+        KeyError,
+        ZeroDivisionError,
+        ET.ParseError,
+        subprocess.SubprocessError,
+    ):
+        session.unavailable = session.unavailable or "local_motion_export_unavailable"
+    finally:
+        if scratch.exists() and not owner.exists():
+            shutil.rmtree(scratch)
     print(json.dumps({"ranges": ranges, "unavailable": session.unavailable}))
 
 

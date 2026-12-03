@@ -423,3 +423,59 @@ async def test_legacy_worker_cannot_revise_a_screened_parent(short_socket: Path)
     assert isinstance(response, CallToolResult) and response.structured_content
     assert response.structured_content["status"] == "worker_update_required"
     assert calls == ["capabilities"]
+
+
+async def test_reel_postcommit_error_carries_lookup_handles(short_socket: Path) -> None:
+    with peer(
+        short_socket,
+        lambda r: (
+            {"editing_protocol": 1, "highlight_reel": True, "stability_screening": True}
+            if r["operation"] == "capabilities"
+            else {"error": "Queue storage unavailable"}
+        ),
+    ):
+        response = await create_server(short_socket).call_tool(
+            "highlight_reel", {"grant": CLIP, "seconds": 2}
+        )
+    assert isinstance(response, CallToolResult) and response.structured_content
+    assert response.structured_content["effect_status"] == "unknown"
+    assert response.structured_content["grant"] == CLIP
+    assert len(response.structured_content["job"]) == 32
+
+
+def test_unfinished_reel_selection_suspends_and_resumes_existing_work(tmp_path: Path) -> None:
+    from final_cut.jobs import EditJobs
+    from final_cut.protocol import Cut, HighlightReel
+
+    editor = Editor(tmp_path / "state", 0)
+    folder = tmp_path / "raw"
+    folder.mkdir()
+    grant = editor.select(folder)["grant"]
+
+    def cancel(
+        req: HighlightReel, ticket: str, stage: ReelStage, stopping: threading.Event
+    ) -> dict[str, str]:
+        editor.end_selection(ticket)
+        return {"stage": "Folder selection ended."}
+
+    jobs = EditJobs(editor, lambda _: {"preview": "verified", "version": VERSION}, cancel)
+    old = jobs.submit(Cut(operation="cut", grant=grant, shots=[Shot(clip=CLIP, first=0, end=24)]))[
+        "job"
+    ]
+    with jobs.submission(
+        HighlightReel(operation="highlight_reel", seconds=2),
+        select_folder=lambda: editor.begin_selection(reel=True),
+    ) as receipt:
+        new = receipt["job"]
+    with jobs.db() as db:
+        row = db.execute("SELECT * FROM jobs WHERE job=?", (old,)).fetchone()
+    jobs.process(row)
+    assert jobs.status(grant, old)["status"] == "queued"
+    with contextlib.closing(jobs):
+        jobs.thread.start()
+        for _ in range(150):
+            if jobs.status(grant, old)["status"] == "complete":
+                break
+            time.sleep(0.01)
+        assert jobs.status(grant, old)["status"] == "complete"
+        assert jobs.status(new, new)["status"] == "failed"

@@ -191,50 +191,97 @@ func analyze(_ app: NSRunningApplication, _ project: String, _ library: URL) -> 
   return "analysis"
 }
 
-let args = CommandLine.arguments
-guard args.count == 4 else { exit(2) }
-guard AXIsProcessTrusted() else {
-  print("accessibility")
-  exit(0)
+struct Owner: Codable {
+  let pid: Int32
+  let seconds: UInt64
+  let micros: UInt64
 }
-let url = URL(fileURLWithPath: args[1])
-let library = URL(fileURLWithPath: args[3])
-let existing = Set(
-  NSRunningApplication.runningApplications(withBundleIdentifier: "com.apple.FinalCut")
-    .map(\.processIdentifier))
-let config = NSWorkspace.OpenConfiguration()
-config.createsNewApplicationInstance = true
-config.activates = false
-config.addsToRecentItems = false
-config.promptsUserIfNeeded = false
-config.arguments = ["-ApplePersistenceIgnoreState", "YES"]
-let appURL = URL(fileURLWithPath: "/Applications/Final Cut Pro.app")
-var launched: NSRunningApplication?
-var finished = false
-NSWorkspace.shared.open([url], withApplicationAt: appURL, configuration: config) { app, _ in
-  DispatchQueue.main.async {
-    launched = app
-    finished = true
+
+func identity(_ pid: Int32) -> Owner? {
+  var info = proc_bsdinfo()
+  let size = Int32(MemoryLayout<proc_bsdinfo>.size)
+  guard proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &info, size) == size else { return nil }
+  return Owner(pid: pid, seconds: info.pbi_start_tvsec, micros: info.pbi_start_tvusec)
+}
+
+func waitForExit(_ app: NSRunningApplication, seconds: TimeInterval) -> Bool {
+  let deadline = Date().addingTimeInterval(seconds)
+  while !app.isTerminated && Date() < deadline { pause(0.1) }
+  return app.isTerminated
+}
+
+func recover(_ record: URL) -> Bool {
+  guard let data = try? Data(contentsOf: record),
+    let owner = try? JSONDecoder().decode(Owner.self, from: data) else { return false }
+  let running = NSRunningApplication(processIdentifier: owner.pid)
+  let current = identity(owner.pid)
+  if (running?.bundleIdentifier == nil || current == nil) && kill(owner.pid, 0) == 0 {
+    return false
   }
-}
-let launchDeadline = Date().addingTimeInterval(15)
-// The queue's deadline is independent. A late completion still owns the process it created.
-while !finished { pause(0.1) }
-guard let app = launched, !existing.contains(app.processIdentifier) else {
-  print("launch")
-  exit(0)
-}
-let outcome = Date() < launchDeadline ? analyze(app, args[2], library) : "launch"
-_ = app.terminate()
-let closeDeadline = Date().addingTimeInterval(8)
-while !app.isTerminated && Date() < closeDeadline { pause(0.2) }
-if !app.isTerminated {
-  // Only this helper's new instance can reach here. Retain its scratch until it exits.
-  while !app.isTerminated {
+  if let app = running,
+    app.bundleIdentifier == "com.apple.FinalCut", current?.seconds == owner.seconds,
+    current?.micros == owner.micros {
     _ = app.forceTerminate()
-    pause(0.5)
+    if !waitForExit(app, seconds: 3) { return false }
   }
-  print("close")
-} else {
-  print(outcome)
+  do { try FileManager.default.removeItem(at: record); return true } catch { return false }
 }
+
+func runPrivate(_ url: URL, _ project: String, _ library: URL) -> String {
+  let record = library.deletingLastPathComponent().appendingPathComponent("owner.json")
+  let appURL = URL(fileURLWithPath: "/Applications/Final Cut Pro.app")
+  guard let executable = Bundle(url: appURL)?.executableURL else { return "launch" }
+  // A directly launched child has a known PID before it receives the scratch document.
+  let child = Process()
+  child.executableURL = executable
+  child.arguments = ["-ApplePersistenceIgnoreState", "YES"]
+  child.standardOutput = FileHandle.nullDevice
+  child.standardError = FileHandle.nullDevice
+  do { try child.run() } catch { return "launch" }
+  let pid = child.processIdentifier
+  defer { if child.isRunning { kill(pid, SIGKILL) } }
+  let deadline = Date().addingTimeInterval(15)
+  var running: NSRunningApplication?
+  while child.isRunning && Date() < deadline {
+    if let app = NSRunningApplication(processIdentifier: pid),
+      app.bundleIdentifier == "com.apple.FinalCut" {
+      running = app
+      break
+    }
+    pause(0.2)
+  }
+  guard let app = running, let owner = identity(pid) else { return "launch" }
+  do {
+    try JSONEncoder().encode(owner).write(to: record, options: .atomic)
+  } catch { return "launch" }
+  let target = NSAppleEventDescriptor(processIdentifier: pid)
+  let event = NSAppleEventDescriptor(eventClass: AEEventClass(kCoreEventClass),
+    eventID: AEEventID(kAEOpenDocuments), targetDescriptor: target,
+    returnID: AEReturnID(kAutoGenerateReturnID), transactionID: AETransactionID(kAnyTransactionID))
+  let files = NSAppleEventDescriptor.list()
+  files.insert(NSAppleEventDescriptor(fileURL: url), at: 1)
+  event.setParam(files, forKeyword: AEKeyword(keyDirectObject))
+  var outcome = "document"
+  // Check consent without displaying a system permission prompt.
+  if AEDeterminePermissionToAutomateTarget(target.aeDesc, AEEventClass(kCoreEventClass),
+    AEEventID(kAEOpenDocuments), false) == noErr {
+    do {
+      _ = try event.sendEvent(options: [.noReply, .neverInteract], timeout: 2)
+      outcome = analyze(app, project, library)
+    } catch { outcome = "document" }
+  }
+  _ = app.terminate()
+  if waitForExit(app, seconds: 8) {
+    try? FileManager.default.removeItem(at: record)
+    return outcome
+  }
+  return recover(record) ? "close" : "cleanup"
+}
+
+let args = CommandLine.arguments
+if args.count == 3 && args[1] == "--recover" {
+  print(recover(URL(fileURLWithPath: args[2])) ? "closed" : "cleanup")
+} else if args.count == 4 {
+  guard AXIsProcessTrusted() else { print("accessibility"); exit(0) }
+  print(runPrivate(URL(fileURLWithPath: args[1]), args[2], URL(fileURLWithPath: args[3])))
+} else { exit(2) }

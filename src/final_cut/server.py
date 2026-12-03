@@ -51,10 +51,27 @@ Changes = Annotated[
 ]
 
 
-def error(message: str, *, uncertain: bool = False) -> CallToolResult:
+def error(
+    message: str,
+    *,
+    uncertain: bool = False,
+    request: Request | None = None,
+    status: str | None = None,
+) -> CallToolResult:
+    text = message
+    details = {"effect_status": "unknown" if uncertain else "not_applied"}
+    if status:
+        details["status"] = status
+    if uncertain and isinstance(request, HighlightReel) and request.receipt_id:
+        details.update(
+            grant=request.grant or request.receipt_id,
+            job=request.receipt_id,
+            next_step="Read job_status with these handles before submitting again.",
+        )
+        text = f"{message} {json.dumps(details)}"
     return CallToolResult(
-        content=[TextContent(type="text", text=message)],
-        structured_content={"effect_status": "unknown" if uncertain else "not_applied"},
+        content=[TextContent(type="text", text=text)],
+        structured_content=details,
         is_error=True,
     )
 
@@ -92,30 +109,20 @@ def create_server(endpoint: Path) -> MCPServer:
                     # The owner needs the blocker before reading a large, captured clip list.
                     result = {**problem, **{k: v for k, v in result.items() if k not in problem}}
         except EditorConnectionError as exc:
-            failure = error(str(exc), uncertain=exc.uncertain)
-            if isinstance(
-                request,
-                (Inventory, Excerpt, ReviewExcerpts, Cut, Revision, JobStatus, HighlightReel),
-            ):
-                assert failure.structured_content is not None
-                failure.structured_content["status"] = exc.status
-                if isinstance(request, HighlightReel) and request.receipt_id and exc.uncertain:
-                    lookup = {
-                        "grant": request.grant or request.receipt_id,
-                        "job": request.receipt_id,
-                    }
-                    failure.structured_content.update(
-                        lookup,
-                        next_step="Read job_status with these handles before submitting again.",
-                    )
-                    failure.content.append(
-                        TextContent(type="text", text=json.dumps(failure.structured_content))
-                    )
-            return failure
+            status = (
+                exc.status
+                if isinstance(
+                    request,
+                    (Inventory, Excerpt, ReviewExcerpts, Cut, Revision, JobStatus, HighlightReel),
+                )
+                else None
+            )
+            return error(str(exc), uncertain=exc.uncertain, request=request, status=status)
         if "error" in result:
             return error(
                 str(result["error"]),
                 uncertain=isinstance(request, (Handoff, Inventory, HighlightReel)),
+                request=request,
             )
         return CallToolResult(
             content=[TextContent(type="text", text=json.dumps(result))], structured_content=result

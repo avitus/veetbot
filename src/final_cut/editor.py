@@ -38,6 +38,10 @@ REVIEW_CACHE_RANGES = 2048
 MAX_FOLDER_CLIPS = 1024
 
 
+class ReelSelectionPendingError(ValueError):
+    """An earlier queued job can resume when a reel's temporary picker releases the grant."""
+
+
 class FolderTooLargeError(ValueError):
     def __init__(self) -> None:
         super().__init__(f"Select a folder with at most {MAX_FOLDER_CLIPS} clips.")
@@ -304,6 +308,12 @@ class Editor:
             pending.unlink(missing_ok=True)
         return {"grant": grant, "share_notes": share_notes}
 
+    def check_selection(self) -> None:
+        pending, reel = self.pending_selection()
+        if pending:
+            error = ReelSelectionPendingError if reel else ValueError
+            raise error("Folder selection is incomplete. Ask to select the footage folder again.")
+
     def active(self, grant: str | None = None) -> str:
         try:
             active = str(json.loads((self.state / "active.json").read_bytes()))
@@ -311,10 +321,8 @@ class Editor:
             raise ValueError(
                 "Select a footage folder on the Mac. The previous grant may have been revoked."
             ) from None
-        if grant is not None and (self.state / "pending-selection.json").exists():
-            raise ValueError(
-                "Folder selection is incomplete. Ask to select the footage folder again."
-            )
+        if grant is not None:
+            self.check_selection()
         if grant is not None and grant != active:
             raise ValueError("Folder permission changed. Inspect the newly selected folder.")
         return active
@@ -334,10 +342,7 @@ class Editor:
             os.close(fd)
 
     def inventory(self, expected_grant: str | None = None) -> dict[str, Any]:
-        if (self.state / "pending-selection.json").exists():
-            raise ValueError(
-                "Folder selection is incomplete. Ask to select the footage folder again."
-            )
+        self.check_selection()
         grant = self.active(expected_grant)
         project = self.state / grant
         timings = project / "native-timing-2.json"

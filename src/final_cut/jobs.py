@@ -13,7 +13,7 @@ from pathlib import Path
 from typing import Any
 
 from final_cut import media
-from final_cut.editor import Editor
+from final_cut.editor import Editor, ReelSelectionPendingError
 from final_cut.protocol import REQUEST, Cut, Excerpt, HighlightReel, ReviewExcerpts, Revision
 from final_cut.reel import ReelStage
 
@@ -218,10 +218,13 @@ class EditJobs:
         while not self.stopping.is_set():
             self.wake.clear()
             try:
+                with self.editor.grant_lock():
+                    ticket, reel = self.editor.pending_selection()
                 with self.db() as db:
                     row = db.execute(
                         "SELECT * FROM jobs WHERE status IN ('queued','running') "
-                        "ORDER BY rowid LIMIT 1"
+                        "ORDER BY CASE WHEN grant_id=? THEN 0 ELSE 1 END, rowid LIMIT 1",
+                        (ticket if reel else None,),
                     ).fetchone()
                 if row is None:
                     if not self.stopping.is_set():
@@ -241,6 +244,10 @@ class EditJobs:
             if not isinstance(request, (ReviewExcerpts, Excerpt, Cut, Revision, HighlightReel)):
                 raise ValueError("Invalid stored editing job.")
             self.run(job, request, row["done"], json.loads(row["result"]))
+        except ReelSelectionPendingError:
+            self.update(job, "queued", "Waiting for folder selection")
+            # The picker row normally commits before this read. Avoid spinning during admission.
+            self.stopping.wait(0.05)
         except sqlite3.Error:
             raise
         except Exception:

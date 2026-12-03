@@ -111,8 +111,11 @@ records a terminal receipt. Only a confirmed local selection activates media
 access. Revoking or replacing the grant fences
 the work. A cancelled picker cannot fall back to the previous folder.
 
-The private analysis helper owns its scratch library until its own Final Cut
-instance exits, even when the queue falls back to local measurements.
+The private analysis helper opens the document in its own Final Cut process.
+A local record identifies the process and its launch time. An unconfirmed
+exit preserves the scratch library for bounded recovery by the next job.
+While a reel awaits a folder, the queue parks older work and resumes it if
+the previous grant remains valid.
 
 The queue drives the existing whole-folder scan, audiovisual excerpt reviews,
 recommendation and verified renderer. It reviews additional candidates when

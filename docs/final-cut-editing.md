@@ -126,7 +126,9 @@ the evidence IDs and exact failed intervals. The queue keeps the most recent
 
 A standalone excerpt batch resumes at its last saved range. An automatic reel
 restarts inventory and stability screening, and can reuse cached excerpts.
-An unanswered reel picker expires after 15 minutes. If the worker restarts
+Existing jobs pause while a reel awaits a new folder. Canceling the selection
+resumes those jobs under the previous grant. An unanswered reel picker expires
+after 15 minutes. If the worker restarts
 while that picker is open, the receipt explains how to start a new reel.
 After three worker interruptions without a new checkpoint, the receipt reports
 failure. Check the Mac and resubmit the job. Once shutdown begins, new submissions
