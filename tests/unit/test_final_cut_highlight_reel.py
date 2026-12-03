@@ -953,3 +953,57 @@ def test_picker_pause_does_not_exclude_a_reel_candidate(
             Mock(),
             threading.Event(),
         )
+
+
+@pytest.mark.parametrize("resume", ["cancel", "damaged", "replace"])
+def test_finished_reel_waits_for_receipt_without_rescreening(tmp_path: Path, resume: str) -> None:
+    from final_cut.editor import movie_digest
+    from final_cut.jobs import EditJobs
+    from final_cut.protocol import HighlightReel
+
+    editor = Editor(tmp_path / "state", 0)
+    folder = tmp_path / "raw"
+    folder.mkdir()
+    grant = editor.select(folder)["grant"]
+    version = editor.state / grant / VERSION
+    version.mkdir()
+    preview = version / "preview.mp4"
+    renders: list[str] = []
+
+    def render(
+        req: HighlightReel, job: str, stage: ReelStage, stopping: threading.Event
+    ) -> dict[str, str]:
+        preview.write_bytes(b"verified render")
+        (version / "verified.json").write_text(json.dumps(movie_digest(preview)))
+        if not renders:
+            renders.append(editor.begin_selection(reel=True))
+        else:
+            renders.append("replacement")
+        return {"preview": "private preview", "version": VERSION}
+
+    jobs = EditJobs(editor, lambda _: {}, render)
+    receipt = jobs.submit(HighlightReel(operation="highlight_reel", grant=grant, seconds=2))
+    job = receipt["job"]
+
+    def consume(queue: EditJobs) -> None:
+        with queue.db() as db:
+            row = db.execute("SELECT * FROM jobs WHERE job=?", (job,)).fetchone()
+        queue.process(row)
+
+    consume(jobs)
+    assert jobs.status(grant, job)["status"] == "queued"
+    assert jobs.status(grant, job)["result"] == {}
+    if resume == "replace":
+        editor.select(folder, ticket=renders[0])
+    else:
+        editor.end_selection(renders[0])
+    if resume == "damaged":
+        preview.write_bytes(b"changed")
+    restarted = EditJobs(editor, lambda _: {}, render)
+    consume(restarted)
+    assert len(renders) == (2 if resume == "damaged" else 1)
+    if resume == "replace":
+        with pytest.raises(ValueError):
+            restarted.status(grant, job)
+    else:
+        assert restarted.status(grant, job)["result"]["version"] == VERSION

@@ -126,6 +126,9 @@ the evidence IDs and exact failed intervals. The queue keeps the most recent
 
 A standalone excerpt batch resumes at its last saved range. An automatic reel
 restarts inventory and stability screening, and can reuse cached excerpts.
+If a picker interrupts only the final receipt, the worker keeps the completed
+render privately and verifies its digest before publishing it under the same
+grant. A damaged render is rebuilt.
 Existing jobs pause while a reel awaits a new folder. Canceling the selection
 resumes those jobs under the previous grant. An excerpt or stability check
 interrupted by selection retries the same source range. The Mac monitors the picker

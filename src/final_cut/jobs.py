@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import contextlib
 import json
+import re
 import sqlite3
 import subprocess
 import threading
@@ -13,7 +14,7 @@ from pathlib import Path
 from typing import Any
 
 from final_cut import media
-from final_cut.editor import Editor, ReelSelectionPendingError
+from final_cut.editor import Editor, ReelSelectionPendingError, preview_verified
 from final_cut.protocol import REQUEST, Cut, Excerpt, HighlightReel, ReviewExcerpts, Revision
 from final_cut.reel import ReelStage
 
@@ -66,6 +67,11 @@ class EditJobs:
             db.execute("""CREATE TABLE IF NOT EXISTS reel_receipts (
                 handle TEXT PRIMARY KEY,
                 job TEXT NOT NULL REFERENCES jobs(job) ON DELETE CASCADE)""")
+            db.execute("""CREATE TABLE IF NOT EXISTS pending_reel_previews (
+                job TEXT PRIMARY KEY REFERENCES jobs(job) ON DELETE CASCADE,
+                outcome TEXT NOT NULL)""")
+            db.execute("""DELETE FROM pending_reel_previews WHERE job NOT IN
+                (SELECT job FROM jobs WHERE status IN ('queued','running'))""")
             db.execute("""CREATE TABLE IF NOT EXISTS interruptions (
                 job TEXT PRIMARY KEY, checkpoint INTEGER NOT NULL, count INTEGER NOT NULL)""")
             db.execute("""DELETE FROM interruptions WHERE job NOT IN (
@@ -352,9 +358,32 @@ class EditJobs:
                 ),
             )
             if status in {"complete", "gaps", "failed"}:
+                db.execute("DELETE FROM pending_reel_previews WHERE job=?", (job,))
                 db.execute("DELETE FROM interruptions WHERE job=?", (job,))
                 db.execute(_PRUNE_RECEIPTS)
             return changed.rowcount > 0
+
+    def publish_saved_preview(self, job: str, grant: str) -> bool:
+        with self.db() as db:
+            row = db.execute(
+                "SELECT outcome FROM pending_reel_previews WHERE job=?", (job,)
+            ).fetchone()
+        if row is None:
+            return False
+        self.editor.active(grant)
+        outcome = json.loads(row["outcome"])
+        version = outcome.get("version")
+        if (
+            isinstance(version, str)
+            and re.fullmatch("[a-f0-9]{32}", version)
+            and preview_verified(self.editor.state / grant / version)
+        ):
+            with self.editor.grant_lock(grant):
+                self.update(job, "complete", "Preview ready", result=outcome)
+            return True
+        with self.db() as db:
+            db.execute("DELETE FROM pending_reel_previews WHERE job=?", (job,))
+        return False
 
     def run(self, job: str, request: Work, done: int, result: Result) -> None:
         def stage(text: str, done: int | None = None, total: int | None = None) -> None:
@@ -363,6 +392,8 @@ class EditJobs:
         if isinstance(request, HighlightReel):
             if self.build_reel is None or request.grant is None:
                 raise ValueError("Cannot run the stored highlight reel.")
+            if self.publish_saved_preview(job, request.grant):
+                return
             if not self.update(job, "running", "Starting reel", done=0, total=0):
                 return
             token = media.JOB_STAGE.set(stage)
@@ -371,8 +402,19 @@ class EditJobs:
                 if outcome is None:
                     self.update(job, "queued", "Resuming on Mac")
                 elif "preview" in outcome:
-                    with self.editor.grant_lock(request.grant):
-                        self.update(job, "complete", "Preview ready", result=outcome)
+                    try:
+                        with self.editor.grant_lock(request.grant):
+                            self.update(job, "complete", "Preview ready", result=outcome)
+                    except ReelSelectionPendingError:
+                        # Keep the result private until its grant can publish a completion receipt.
+                        with self.db() as db:
+                            db.execute(
+                                """INSERT OR REPLACE INTO pending_reel_previews
+                                SELECT job,? FROM jobs WHERE job=?
+                                AND status IN ('queued','running')""",
+                                (json.dumps(outcome), job),
+                            )
+                        raise
                 else:
                     self.update(job, "failed", outcome["stage"], result=outcome)
             finally:
