@@ -30,6 +30,7 @@ MAXIMUM_DRAFT_FILES = 40
 MAXIMUM_DRAFT_BYTES = 1024 * 1024
 BRANCH_PREFIX = "veetbot/"
 BASE_BRANCH = "dev"
+REPAIR_BRANCH = "dev-veetbot"
 # These decide what runs with credentials or what the platform allows, so a
 # person changes them. ADR-0281.
 PROTECTED_PREFIXES = (".circleci/", ".github/", "deploy/", "policy/", "src/agent_core/policy/")
@@ -152,3 +153,24 @@ class CodeReceipt(BaseModel):
     commit_sha: str
     pull_number: int
     pull_url: str
+
+
+class RepairProof(BaseModel):
+    """Content-free verification evidence suitable for the public commit."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+    case_id: UUID
+    regression_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
+    controls: str = Field(pattern=r"^tests/(unit|contract)/test_[a-zA-Z0-9_]+\.py$", max_length=240)
+    controls_passed: int = Field(gt=0, strict=True)
+
+
+def repair_commit_message(draft: CodeDraft, proof: RepairProof, path: str) -> str:
+    return (
+        f"Repair {path.rsplit('/', 1)[-1]} and add its regression\n\n"
+        "The regression failed on the release and passed with this fix.\n"
+        f"{proof.controls}: {proof.controls_passed} passed.\n\n"
+        f"Regression-SHA256: {proof.regression_sha256}\n"
+        f"Tested-base: {draft.base_revision}\nReading-Lane: A\n"
+        f"Veetbot-Repair: {proof.case_id} {draft_digest(draft)}"
+    )

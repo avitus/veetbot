@@ -2192,7 +2192,9 @@ entry; the maintenance role's worker, the only holder of the key, creates a new
 request to `dev`. A retry finds its own branch by commit trailer and its open pull
 request. The adapter refuses any other ref or a protected path before calling
 GitHub, and it has no merge, review or force operation. A push starts no CI, and
-the ordinary review loop applies.
+the ordinary review loop applies. ADR-0373 separately authorizes the maintenance
+outbox to publish verified incident repairs to `dev-veetbot`. That route requires
+an owner-scoped sandbox receipt and the public-repository screen.
 
 ## Code mode tool (ADR-0342)
 

@@ -202,17 +202,39 @@ async def test_unavailable_journal_preserves_queue_alarms_and_reports_incomplete
         await engine.dispose()
 
 
+@pytest.mark.parametrize("verified", [True, False])
 async def test_first_error_claim_and_review_are_owned_atomic_and_idempotent(
     monkeypatch: pytest.MonkeyPatch,
+    verified: bool,
 ) -> None:
+    import hashlib
+    from unittest.mock import AsyncMock
     from uuid import UUID
 
+    import httpx
+
     from agent_core import bootstrap
+    from agent_core.adapters.cockpit.github import GitHubAppTokens
+    from agent_core.adapters.code.github import GitHubCodeProposals
+    from agent_core.adapters.code.source_tree import FilesystemSourceTree
+    from agent_core.application.code_drafts import CodeDrafts
+    from agent_core.application.code_proposals import CodeProposalWorker
+    from agent_core.application.repair_publication import RepairBranchPublication
+    from agent_core.domain.errors import ConflictError
     from agent_core.observability.incident_repair import RepairResult
     from agent_core.observability.journal import JournalFailure, JournalIncident
     from agent_core.observability.reliability import ReliabilityThresholds
+    from tests.contract.fake_github import APP_ID, INSTALLATION_ID, NAME, OWNER
+    from tests.contract.test_code_proposal_publisher_contract import KEY, ProposalRemote
 
-    release = "20261203-000000-abcdef1"
+    clock = bootstrap.system_clock()
+    remote = ProposalRemote(private_key_pem=KEY, now=clock.now)
+    source = "src/agent_core/context/estimator.py"
+    base = remote._commit(
+        remote._tree({source: remote._blob(Path(source).read_text())}), [], "release"
+    )
+    remote.refs["refs/heads/dev"] = base
+    release = "20261203-000000-" + base[:7]
     settings = database_settings()
     for key, value in {
         "AGENT_INCIDENT_REPAIR_ENABLED": "1",
@@ -252,14 +274,24 @@ async def test_first_error_claim_and_review_are_owned_atomic_and_idempotent(
 
     started, finish = asyncio.Event(), asyncio.Event()
 
-    async def prepare(incident: JournalIncident, **_: object) -> RepairResult:
+    async def prepare(incident: JournalIncident, *, case_id: UUID, **_: object) -> RepairResult:
         assert incident.occurrences == 1 and incident.fingerprint == failure.fingerprint
         started.set()
         await finish.wait()
+        test = "def test_incident_regression():\n    assert 1 + 1 == 2\n"
+        if not verified:
+            return RepairResult(
+                "fix_unverified",
+                {f"tests/unit/test_incident_{case_id.hex}.py": test},
+                hashlib.sha256(test.encode()).hexdigest(),
+            )
         return RepairResult(
             "ready_for_review",
-            {"tests/unit/test_repaired.py": "assert True\n"},
-            "a" * 64,
+            {
+                f"tests/unit/test_incident_{case_id.hex}.py": test,
+                source: Path(source).read_text() + "\n",
+            },
+            hashlib.sha256(test.encode()).hexdigest(),
             "tests/unit/test_control.py",
             2,
         )
@@ -273,7 +305,7 @@ async def test_first_error_claim_and_review_are_owned_atomic_and_idempotent(
     finally:
         finish.set()
         status = await worker
-    assert status == "ready_for_review"
+    assert status == ("ready_for_review" if verified else "fix_unverified")
     assert await bootstrap.operator_incident_repair() == "idle"
     engine = create_engine(settings.database_url)
     try:
@@ -292,22 +324,103 @@ async def test_first_error_claim_and_review_are_owned_atomic_and_idempotent(
                 "ops.repair.finished",
             ]
             receipt = events[-1].payload
+            if not verified:
+                assert await connection.scalar(text("select state from code_drafts")) == "open"
+                assert await connection.scalar(text("select proposal from code_drafts")) is None
+                assert (
+                    await connection.scalar(
+                        text(
+                            "select count(*) from notification_outbox where "
+                            "payload->>'reason_code'='ops.repair.fix_unverified'"
+                        )
+                    )
+                    == 1
+                )
+                assert remote.requests == []
+                return
             assert (
                 receipt["controls_passed"] == 2 and receipt["location"] == failure.deepest_location
             )
             assert (
                 await connection.execute(text("select state from code_drafts"))
-            ).scalar_one() == "open"
+            ).scalar_one() == "proposing"
             assert (
                 await connection.execute(
                     text(
-                        "select id from notification_outbox where "
+                        "select count(*) from notification_outbox where "
                         "payload->>'reason_code'='ops.repair.ready_for_review'"
                     )
                 )
-            ).scalar_one() == UUID(receipt["case_id"])
+            ).scalar_one() == 0
+        async with (
+            build(settings=settings, storage="postgres") as app,
+            httpx.AsyncClient(transport=remote.transport()) as client,
+        ):
+            github = GitHubCodeProposals(
+                client,
+                GitHubAppTokens(
+                    client,
+                    app_id=APP_ID,
+                    installation_id=INSTALLATION_ID,
+                    private_key_pem=KEY,
+                    clock=clock,
+                ),
+                repository=f"{OWNER}/{NAME}",
+            )
+            screen = AsyncMock()
+            screen.screen.return_value = ()
+            push = AsyncMock(wraps=github.push_repair)
+            publication = RepairBranchPublication(
+                owner=PRINCIPAL,
+                uow_factory=app.uow_factory,
+                release=release,
+                drafts=CodeDrafts(
+                    tree=FilesystemSourceTree(Path.cwd(), release_id=release),
+                    uow_factory=app.uow_factory,
+                    clock=app.clock,
+                    ids=app.ids,
+                ),
+                screen=screen,
+                owner_names=(),
+                push=push,
+            )
+            async with app.uow_factory() as uow:
+                draft = await uow.code_drafts.get(PRINCIPAL, receipt["slug"])
+            with pytest.raises(ConflictError):
+                await publication.publish(draft.model_copy(update={"files": {}}))
+            screen.screen.assert_not_awaited()
+            screen.screen.return_value = ("finding",)
+            with pytest.raises(ConflictError):
+                await publication.publish(draft)
+            push.assert_not_awaited()
+            assert remote.requests == []
+            screen.screen.return_value = ()
+            publisher = CodeProposalWorker(
+                uow_factory=app.uow_factory,
+                clock=app.clock,
+                publisher=github,
+                publish_repair=publication.publish,
+            )
+            assert await publisher.run_once() == 1 and await publisher.run_once() == 0
+            push.assert_awaited_once()
+            assert push.await_args and push.await_args.args[1].case_id == UUID(receipt["case_id"])
+        async with engine.connect() as connection:
+            assert (
+                await connection.scalar(
+                    text(
+                        "select count(*) from notification_outbox "
+                        "where payload->>'reason_code'='ops.repair.branch_pushed'"
+                    )
+                )
+                == 1
+            )
         review = await bootstrap.operator_repair_review(UUID(receipt["case_id"]))
-        assert receipt["digest"] in review and "+++ b/tests/unit/test_repaired.py" in review
+        sha = remote.refs["refs/heads/dev-veetbot"]
+        assert "GitHub dev-veetbot commit " + sha in review
+        assert "tests/unit/test_control.py: 2 passed" in remote.commits[sha].message
+        assert remote.files_at(sha) == draft.files
+        assert remote.refs["refs/heads/dev"] == base and not remote.pulls
+        assert receipt["digest"] in review and "+++ b/tests/unit/test_incident_" in review
         monkeypatch.setenv("DEPLOYMENT_MODE", "production")
         monkeypatch.setenv("AUTH_MODE", "token")
         monkeypatch.setenv("AUTH_TENANT_ID", "local")

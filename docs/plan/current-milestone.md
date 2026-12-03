@@ -220,6 +220,7 @@ title: Current Milestone
   authorized Veetbot to repair that defect in an isolated draft and verify
   the unchanged regression and controls for delivery to `dev`. The owner authorized
   first-observation repair drafts under [ADR-0372](../adr/0372-unattended-incident-repair.md).
+  The owner selected GitHub branch review under [ADR-0373](../adr/0373-github-repair-review.md).
 
 - **Milestone 33 — General memory search and recall:** the owner authorized
   the six-stage plan on 2026-10-11 under ADR-0178.

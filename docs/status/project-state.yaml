@@ -2126,6 +2126,7 @@ milestones:
       - ADR-0366 owner-authorized recurring journal error investigations and visible recall fallback
       - ADR-0370 owner-authorized sandbox diagnosis and regression for recurring MCP cleanup failures
       - ADR-0372 owner-authorized first-observation sandbox repair drafts for review
+      - ADR-0373 owner-authorized GitHub review on the dev-veetbot branch for verified repairs
       - cloud and host firewall, SSH hardening, proxy rate limits
       - one-command code rollback and pre-migration dump
     deferred_scope:

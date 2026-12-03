@@ -225,6 +225,26 @@ _ALERT_CASES = [
         "Review the regression and tested diff with agent run review-repair.",
     ),
     (
+        "ops_alert",
+        {
+            "signal": "incident_repair",
+            "severity": "info",
+            "reason_code": "ops.repair.branch_pushed",
+        },
+        "Repair ready on GitHub",
+        "Review the tested commit on the dev-veetbot branch.",
+    ),
+    (
+        "ops_alert",
+        {
+            "signal": "incident_repair",
+            "severity": "warn",
+            "reason_code": "ops.repair.branch_blocked",
+        },
+        "Repair could not reach GitHub",
+        "The tested draft is saved. Check its publication status.",
+    ),
+    (
         "ops_recovered",
         {"signal": "disk_free", "severity": "recovered", "reason_code": "ops.disk_free"},
         "Production recovered",

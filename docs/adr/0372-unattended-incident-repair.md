@@ -14,7 +14,8 @@ The worker asks for a repair only after an offline check fails at that location
 with that exception. The review draft contains the same regression that failed,
 the tested implementation change and an independent passing suite. Each outcome
 has an owner-scoped receipt and notification. Publication requires the existing
-owner-directed proposal flow.
+owner-directed proposal flow in this original milestone.
+[ADR-0373](0373-github-repair-review.md) supersedes that handoff for new verified repairs.
 
 A component needs released source and an offline control suite. The worker
 recognizes registered components and discovers existing unit suites that import

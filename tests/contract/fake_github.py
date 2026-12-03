@@ -85,7 +85,8 @@ class FakeGitHubRemote:
     # Object model -------------------------------------------------------------
 
     def _blob(self, text: str) -> str:
-        sha = _sha("blob", text)
+        data = text.encode()
+        sha = hashlib.sha1(f"blob {len(data)}\0".encode() + data, usedforsecurity=False).hexdigest()
         self.blobs[sha] = text
         return sha
 
@@ -301,7 +302,14 @@ class FakeGitHubRemote:
                 return httpx.Response(404, json={"message": "Not Found"})
             per_page = int(request.url.params.get("per_page", "30"))
             page = int(request.url.params.get("page", "1"))
-            chain = self._ancestry(head)[(page - 1) * per_page : page * per_page]
+            chain = self._ancestry(head)
+            if selected_path := request.url.params.get("path"):
+                chain = [
+                    sha
+                    for sha in chain
+                    if any(entry["filename"] == selected_path for entry in self._changed(sha))
+                ]
+            chain = chain[(page - 1) * per_page : page * per_page]
             return httpx.Response(200, json=[self._public_commit(sha) for sha in chain])
         if method == "GET" and route.startswith("/commits/"):
             sha = route.removeprefix("/commits/")

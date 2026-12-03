@@ -2,13 +2,14 @@
 
 Only the maintenance role holds the App's private key. A proposal creates new
 Git objects, one new `veetbot/` branch and one pull request to `dev`. The adapter
-has no call that moves an existing ref, merges or reviews, and a bad draft is
+keeps the separately authorized repair ref update out of the PR path. A bad draft is
 refused before any request. A retry after a lost response recognizes its own
 branch by the commit trailer and refuses a branch it did not write.
 """
 
 from __future__ import annotations
 
+import hashlib
 import re
 from collections.abc import Mapping
 from typing import Any
@@ -20,10 +21,14 @@ from agent_core.adapters.cockpit.github import GITHUB_API_URL, GitHubAppTokens
 from agent_core.domain.code import (
     BASE_BRANCH,
     BRANCH_PREFIX,
+    REPAIR_BRANCH,
     CodeDraft,
     CodeProposal,
     CodeReceipt,
+    RepairProof,
+    draft_digest,
     path_is_protected,
+    repair_commit_message,
 )
 from agent_core.domain.errors import ConflictError
 from agent_core.ports.cockpit import WidgetRepositoryUnavailableError
@@ -65,6 +70,11 @@ def _path_allowed(path: str) -> bool:
     if any(part in {"", "."} or part.lower() == ".git" for part in path.split("/")):
         return False
     return not path_is_protected(f"{path.lower()}/")
+
+
+def _blob_id(content: str) -> str:
+    data = content.encode("utf-8")
+    return hashlib.sha1(f"blob {len(data)}\0".encode() + data, usedforsecurity=False).hexdigest()
 
 
 def _checked_proposal(draft: CodeDraft) -> CodeProposal:
@@ -165,6 +175,109 @@ class GitHubCodeProposals:
             pull_url=str(pull["html_url"]),
         )
 
+    async def push_repair(self, draft: CodeDraft, proof: RepairProof) -> str:
+        """Append only the verified paths to the owner-designated review branch."""
+        case_id = proof.case_id
+        test = f"tests/unit/test_incident_{case_id.hex}.py"
+        sources = set(draft.files) - {test}
+        if (
+            not draft.proposal
+            or draft.proposal.branch != REPAIR_BRANCH
+            or draft.slug != f"repair-{case_id.hex}"
+            or test not in draft.files
+            or len(sources) != 1
+            or not next(iter(sources)).startswith("src/agent_core/")
+            or not _BASE_REVISION.fullmatch(draft.base_revision)
+            or any(not _path_allowed(p) or body is None for p, body in draft.files.items())
+        ):
+            raise CodeProposalRefusedError("Invalid incident repair.")
+        trailer = f"Veetbot-Repair: {case_id} {draft_digest(draft)}"
+        ref = await self._request("GET", f"/git/ref/heads/{REPAIR_BRANCH}", accept=(200, 404))
+        exists = ref.status_code == 200
+        if exists:
+            history = await self._request(
+                "GET", "/commits", params={"sha": REPAIR_BRANCH, "path": test, "per_page": 1}
+            )
+            if history.json():
+                last = history.json()[0]
+                if last["commit"]["message"].rstrip().endswith("\n" + trailer):
+                    published = await self._listing(last["commit"]["tree"]["sha"])
+                    if all(
+                        body is not None and published.get(path, {}).get("sha") == _blob_id(body)
+                        for path, body in draft.files.items()
+                    ):
+                        return str(last["sha"])
+                raise CodeProposalRefusedError(
+                    "The review branch already has history for this case."
+                )
+        base = (await self._request("GET", f"/commits/{draft.base_revision}")).json()
+        if not base["sha"].startswith(draft.base_revision):
+            raise CodeProposalRefusedError("GitHub resolved another release.")
+        parent = ref.json()["object"]["sha"] if exists else base["sha"]
+        base_tree = base["commit"]["tree"]["sha"]
+        head_tree = (
+            base_tree
+            if parent == base["sha"]
+            else (await self._request("GET", f"/git/commits/{parent}")).json()["tree"]["sha"]
+        )
+        original = await self._listing(base_tree)
+        current = original if head_tree == base_tree else await self._listing(head_tree)
+        source = next(iter(sources))
+        if test in original or original.get(source, {}).get("mode") not in (_REGULAR, _EXECUTABLE):
+            raise CodeProposalRefusedError("The regression or source differs from its release.")
+        for path in draft.files:
+            if current.get(path) != original.get(path):
+                raise CodeProposalRefusedError("A tested path changed on the review branch.")
+            parts = path.split("/")
+            for depth in range(1, len(parts)):
+                ancestor = current.get("/".join(parts[:depth]))
+                if ancestor is not None and ancestor["type"] != "tree":
+                    raise CodeProposalRefusedError(
+                        "A parent directory changed on the review branch."
+                    )
+        entries = [
+            {
+                "path": path,
+                "type": "blob",
+                "mode": current.get(path, {}).get("mode", _REGULAR),
+                "content": body,
+            }
+            for path, body in sorted(draft.files.items())
+        ]
+        tree = await self._request(
+            "POST", "/git/trees", json_body={"base_tree": head_tree, "tree": entries}, accept=(201,)
+        )
+        commit = await self._request(
+            "POST",
+            "/git/commits",
+            json_body={
+                "message": repair_commit_message(draft, proof, source),
+                "tree": tree.json()["sha"],
+                "parents": [parent],
+            },
+            accept=(201,),
+        )
+        sha = str(commit.json()["sha"])
+        if exists:
+            await self._request(
+                "PATCH", f"/git/refs/heads/{REPAIR_BRANCH}", json_body={"sha": sha, "force": False}
+            )
+        else:
+            await self._request(
+                "POST",
+                "/git/refs",
+                json_body={"ref": f"refs/heads/{REPAIR_BRANCH}", "sha": sha},
+                accept=(201,),
+            )
+        return sha
+
+    async def _listing(self, tree_sha: str) -> dict[str, dict[str, Any]]:
+        listing = await self._request("GET", f"/git/trees/{tree_sha}", params={"recursive": "1"})
+        body = listing.json()
+        if body.get("truncated"):
+            raise WidgetRepositoryUnavailableError("the tree is too large to list")
+        return {item["path"]: item for item in body["tree"]}
+
     async def _own_head(self, draft_id: UUID, branch: str) -> str | None:
         """The branch's head if this draft wrote it, None if the branch is free."""
         ref = await self._request("GET", f"/git/ref/heads/{branch}", accept=(200, 404))
@@ -222,11 +335,8 @@ class GitHubCodeProposals:
         delete is already satisfied, so it is not sent.
         """
 
-        listing = await self._request("GET", f"/git/trees/{tree_sha}", params={"recursive": "1"})
-        body = listing.json()
-        if body.get("truncated"):
-            raise WidgetRepositoryUnavailableError("the release tree is too large to list")
-        modes = {str(item["path"]): str(item["mode"]) for item in body["tree"]}
+        listing = await self._listing(tree_sha)
+        modes = {path: item["mode"] for path, item in listing.items()}
         entries: list[dict[str, Any]] = []
         for path, content in sorted(draft.files.items()):
             if content is not None:

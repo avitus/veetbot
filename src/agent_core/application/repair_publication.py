@@ -1,0 +1,96 @@
+"""Owner-authorized GitHub delivery of the exact tested incident draft."""
+
+from __future__ import annotations
+
+import hashlib
+from collections.abc import Awaitable, Callable
+from uuid import UUID
+
+from agent_core.application.cockpit import screen_names, screen_settings_values
+from agent_core.application.code_drafts import CodeDrafts
+from agent_core.domain.agents import Principal
+from agent_core.domain.code import CodeDraft, RepairProof, draft_digest, repair_commit_message
+from agent_core.domain.errors import ConflictError
+from agent_core.ports.code import CodeScreen
+from agent_core.ports.persistence import UnitOfWorkFactory
+
+
+class RepairBranchPublication:
+    def __init__(
+        self,
+        *,
+        owner: Principal,
+        uow_factory: UnitOfWorkFactory,
+        release: str | None,
+        drafts: CodeDrafts,
+        screen: CodeScreen,
+        owner_names: tuple[str, ...],
+        push: Callable[[CodeDraft, RepairProof], Awaitable[str]],
+    ) -> None:
+        self.owner = owner
+        self.uow_factory = uow_factory
+        self.release = release
+        self.drafts = drafts
+        self.screen = screen
+        self.owner_names = owner_names
+        self.push = push
+
+    async def publish(self, draft: CodeDraft) -> str:
+        if (
+            draft.tenant_id != self.owner.tenant_id
+            or draft.principal_id != self.owner.principal_id
+            or not draft.slug.startswith("repair-")
+        ):
+            raise ConflictError("Invalid repair owner or slug.")
+        try:
+            case = UUID(hex=draft.slug.removeprefix("repair-"))
+        except ValueError as exc:
+            raise ConflictError("Invalid repair case.") from exc
+        async with self.uow_factory() as uow:
+            event = await uow.process_events.get_by_derivation(f"ops.repair.result:{case}")
+            receipt = event.payload if event and event.event_type == "ops.repair.finished" else {}
+            test_path = f"tests/unit/test_incident_{case.hex}.py"
+            test = draft.files.get(test_path)
+            source_path = str(receipt.get("location", "")).rpartition(":")[0]
+            if (
+                not test
+                or receipt.get("status") != "ready_for_review"
+                or receipt.get("tenant_id") != draft.tenant_id
+                or receipt.get("principal_id") != draft.principal_id
+                or receipt.get("case_id") != str(case)
+                or receipt.get("slug") != draft.slug
+                or receipt.get("release_id") != draft.base_release
+                or receipt.get("digest") != draft_digest(draft)
+                or receipt.get("test_sha256") != hashlib.sha256(test.encode()).hexdigest()
+                or not receipt.get("controls")
+                or receipt.get("controls_passed", 0) <= 0
+                or set(draft.files) != {test_path, f"src/{source_path}"}
+            ):
+                raise ConflictError("The draft does not match a verified repair receipt.")
+            proof = RepairProof(
+                case_id=case,
+                regression_sha256=receipt["test_sha256"],
+                controls=receipt["controls"],
+                controls_passed=receipt["controls_passed"],
+            )
+            names = await screen_names(uow, self.owner, self.owner_names)
+            values = await screen_settings_values(uow, self.owner)
+        # The receipt still binds the original tested release after a rollout.
+        # With no local copy of that base, screen all outgoing file contents.
+        added = (
+            await self.drafts.added_lines(draft)
+            if self.release == draft.base_release
+            else {p: content for p, content in draft.files.items() if content is not None}
+        )
+        findings = await self.screen.screen(
+            tenant_id=draft.tenant_id,
+            run_id=case,
+            lease_epoch=0,
+            added_lines=added,
+            commit_message=repair_commit_message(draft, proof, source_path),
+            names=names,
+            settings_values=values,
+        )
+        if findings:
+            raise ConflictError("The publication screen refused the repair.")
+        return await self.push(draft, proof)

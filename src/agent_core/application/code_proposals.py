@@ -1,19 +1,33 @@
-"""Open approved code proposals from the outbox (ADR-0281).
+"""Publish approved PRs and verified repairs from the outbox (ADRs 0281 and 0373).
 
 The tool records the owner's approved proposal in PostgreSQL. This worker runs
 in the maintenance role, the only one holding the GitHub key, and publishes each
 due draft outside any transaction. Publishing is idempotent, so a draft whose
-outcome could not be saved is simply published again and finds its pull request.
+outcome could not be saved is simply published again and finds its pull request or repair commit.
 """
 
 from __future__ import annotations
 
 import logging
 import re
+from collections.abc import Awaitable, Callable
 from datetime import timedelta
 
-from agent_core.domain.code import CodeDraft, CodeDraftState, CodeProposal, CodeReceipt
+from agent_core.domain.code import (
+    REPAIR_BRANCH,
+    CodeDraft,
+    CodeDraftState,
+    CodeProposal,
+    CodeReceipt,
+)
 from agent_core.domain.errors import ConflictError
+from agent_core.domain.notifications import (
+    NOTIFICATION_TITLES,
+    NewNotification,
+    NotificationKind,
+    NotificationPayload,
+    NotificationSeverity,
+)
 from agent_core.ports.cockpit import WidgetRepositoryUnavailableError
 from agent_core.ports.code import CodeProposalPublisher
 from agent_core.ports.determinism import Clock
@@ -60,10 +74,12 @@ class CodeProposalWorker:
         uow_factory: UnitOfWorkFactory,
         clock: Clock,
         publisher: CodeProposalPublisher,
+        publish_repair: Callable[[CodeDraft], Awaitable[str]] | None = None,
     ) -> None:
         self._uow_factory = uow_factory
         self._clock = clock
         self._publisher = publisher
+        self._publish_repair = publish_repair
 
     async def run_once(self) -> int:
         """Attempt every due draft once; return how many became proposed."""
@@ -89,7 +105,13 @@ class CodeProposalWorker:
             logger.warning("code_proposal_missing", extra={"draft_id": str(draft.id)})
             return 0
         try:
-            receipt = await self._publisher.publish(draft)
+            if proposal.branch == REPAIR_BRANCH:
+                if self._publish_repair is None:
+                    raise WidgetRepositoryUnavailableError("Repair publication is unavailable.")
+                sha = await self._publish_repair(draft)
+                opened = proposal.model_copy(update={"commit_sha": sha, "last_error": None})
+            else:
+                opened = self._opened(proposal, await self._publisher.publish(draft))
         except Exception as error:
             category = _failure_category(error)
             logger.warning(
@@ -104,7 +126,7 @@ class CodeProposalWorker:
             state = CodeDraftState.OPEN if gave_up else CodeDraftState.PROPOSING
             await self._save(draft, state, retried)
             return 0
-        await self._save(draft, CodeDraftState.PROPOSED, self._opened(proposal, receipt))
+        await self._save(draft, CodeDraftState.PROPOSED, opened)
         return 1
 
     @staticmethod
@@ -141,3 +163,31 @@ class CodeProposalWorker:
                 ),
                 expected_version=draft.version,
             )
+            if proposal.branch == REPAIR_BRANCH and state != CodeDraftState.PROPOSING:
+                reason = "branch_pushed" if proposal.commit_sha else "branch_blocked"
+                now = self._clock.now()
+                kind = NotificationKind.OPS_ALERT
+                await uow.notification_outbox.enqueue(
+                    NewNotification(
+                        id=draft.id,
+                        tenant_id=draft.tenant_id,
+                        principal_id=draft.principal_id,
+                        kind=kind,
+                        priority=10,
+                        dedupe_key=f"ops.repair.publication:{draft.id}",
+                        payload=NotificationPayload(
+                            kind=kind,
+                            title=NOTIFICATION_TITLES[kind],
+                            notification_id=draft.id,
+                            signal="incident_repair",
+                            severity=NotificationSeverity.INFO
+                            if proposal.commit_sha
+                            else NotificationSeverity.WARN,
+                            reason_code=f"ops.repair.{reason}",
+                            release_id=draft.base_release,
+                        ),
+                        expires_at=now + timedelta(hours=24),
+                        next_attempt_at=now,
+                        created_at=now,
+                    )
+                )

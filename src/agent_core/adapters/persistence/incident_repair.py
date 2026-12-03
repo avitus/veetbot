@@ -11,7 +11,13 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from agent_core.application.code_drafts import complete_draft_diff
 from agent_core.domain.agents import Principal
-from agent_core.domain.code import CodeDraft, draft_digest
+from agent_core.domain.code import (
+    REPAIR_BRANCH,
+    CodeDraft,
+    CodeDraftState,
+    CodeProposal,
+    draft_digest,
+)
 from agent_core.domain.errors import ConflictError
 from agent_core.domain.events import ProcessEvent
 from agent_core.domain.notifications import (
@@ -149,6 +155,17 @@ async def run_repair_tick(
                 base_release=release,
                 base_revision=release.rsplit("-", 1)[-1],
                 files=result.files,
+                state=CodeDraftState.PROPOSING
+                if result.status == "ready_for_review"
+                else CodeDraftState.OPEN,
+                proposal=CodeProposal(
+                    title="Verified incident repair",
+                    body="",
+                    branch=REPAIR_BRANCH,
+                    next_attempt_at=now,
+                )
+                if result.status == "ready_for_review"
+                else None,
                 created_at=now,
                 updated_at=now,
             )
@@ -169,6 +186,9 @@ async def run_repair_tick(
                 payload=receipt,
             )
         )
+        if receipt["status"] == "ready_for_review":
+            # Maintenance notifies once the branch actually points at the tested commit.
+            return str(receipt["status"])
         notification_id = case.id
         kind = NotificationKind.OPS_ALERT
         await outbox_factory(session).enqueue(
@@ -244,6 +264,13 @@ async def read_repair_review(
         if "slug" in receipt:
             draft = await drafts_factory(session).get(principal, receipt["slug"])
             report.append(f"Draft {draft.slug} ({receipt['digest']})")
+            if draft.proposal and draft.proposal.branch == REPAIR_BRANCH:
+                if draft.proposal.commit_sha:
+                    report.append(f"GitHub {REPAIR_BRANCH} commit {draft.proposal.commit_sha}")
+                elif draft.proposal.last_error:
+                    report.append(f"GitHub publication: {draft.proposal.last_error}")
+                else:
+                    report.append(f"Queued for GitHub branch {REPAIR_BRANCH}")
             report.append(f"Regression SHA-256 {receipt['test_sha256']}")
             if receipt["status"] == "ready_for_review":
                 report.append("Regression failed on the base and passed with the fix.")
