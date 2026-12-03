@@ -18,7 +18,7 @@ from agent_core.domain.mcp import (
     server_access,
 )
 from agent_core.domain.ordinary_message import DIRECT_MESSAGE_METHODS, direct_message_fields
-from agent_core.domain.policies import IdempotencyClass, SideEffectClass, TrustLevel
+from agent_core.domain.policies import SideEffectClass, TrustLevel
 from agent_core.domain.tools import ToolSource, ToolSpec
 from agent_core.mcp.configuration import is_paired_final_cut
 from agent_core.tools.registry import validate_registration
@@ -151,9 +151,6 @@ def map_discovered_tools(
             ):
                 classification = OWNER_ACCESS_CLASSIFICATIONS[MCPServerAccess.CHANGES]
             side_effect, risk, idempotency = classification
-            if paired_editor and remote.name == "analyze_range":
-                # A lost reply can leave the private Final Cut analysis running.
-                idempotency = IdempotencyClass.NON_IDEMPOTENT
             spec = validate_registration(
                 ToolSpec(
                     name=f"mcp.{config.server_id}.{normalize_remote_name(remote.name)}",
@@ -172,6 +169,7 @@ def map_discovered_tools(
                         else config.maximum_output_bytes
                     ),
                     allow_parallel=False,
+                    prevent_replay_after_dispatch=paired_editor and remote.name == "analyze_range",
                     target_kind="mcp",
                     output_trust=TrustLevel.EXTERNAL_UNTRUSTED,
                     source=ToolSource.MCP,

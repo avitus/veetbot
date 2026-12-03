@@ -136,7 +136,7 @@ def create_server(endpoint: Path) -> MCPServer:
         if "error" in result:
             return error(
                 str(result["error"]),
-                uncertain=isinstance(request, (Handoff, Inventory, HighlightReel)),
+                uncertain=isinstance(request, (AnalyzeRange, Handoff, Inventory, HighlightReel)),
                 request=request,
             )
         return CallToolResult(

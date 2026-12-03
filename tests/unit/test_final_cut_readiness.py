@@ -424,3 +424,30 @@ def test_operator_protocol_check_requires_no_folder_or_media(tmp_path: Path) -> 
             timeout=15,
         )
     assert calls == ["capabilities"] and check.returncode != 0 and "worker" in check.stderr
+
+
+@pytest.mark.parametrize("reply", [None, {"error": "The folder grant was revoked."}])
+async def test_unsuccessful_range_reply_after_dispatch_is_unconfirmed(
+    tmp_path: Path, reply: dict[str, str] | None
+) -> None:
+    path = tmp_path / "edit.sock"
+
+    def respond(req: dict[str, Any]) -> dict[str, Any] | None:
+        if req["operation"] == "capabilities":
+            return {"editing_protocol": 1, "subject_sharpness": True}
+        return reply
+
+    with peer(path, respond) as calls:
+        result = await create_server(path).call_tool(
+            "analyze_range",
+            {
+                "task": "video.camera_stability",
+                "grant": GRANT,
+                "clip": "b" * 32,
+                "first": 0,
+                "end": 12,
+            },
+        )
+    assert calls == ["capabilities", "analyze_range"]
+    assert isinstance(result, CallToolResult) and result.is_error and result.structured_content
+    assert result.structured_content["effect_status"] == "unknown"
