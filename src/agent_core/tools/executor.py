@@ -2123,7 +2123,10 @@ class ToolPipeline:
             # A tool can fail before its interceptor is reached. Close its unsent
             # entry as well; preserve specific transport and validation errors.
             settled = await self._undispatched_call_failure(invocation, principal)
-            if settled is not None and result.failure.kind is ToolFailureKind.OUTCOME_UNKNOWN:
+            if settled is not None and (
+                result.failure.kind is ToolFailureKind.OUTCOME_UNKNOWN
+                or result.failure.external_text == settled.reason_code
+            ):
                 result = ToolResult(ok=False, content=[], failure=settled)
         prepared_update = _PreparedContextUpdate()
         if result.ok:

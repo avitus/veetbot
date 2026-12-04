@@ -17,8 +17,10 @@ from uuid import NAMESPACE_URL, UUID, uuid5
 from agent_core.domain.agents import Principal
 from agent_core.domain.calls import (
     CALL_AWAITING_ADMISSION,
+    CALL_CONSENT_EXPIRED,
     CALL_DISPATCH_INTERRUPTED,
     CALL_SUPERSEDED,
+    EXPLICIT_CALL_CONSENT_WINDOW,
     MAX_CALLBACK_BYTES,
     CallConfiguration,
     CallRecord,
@@ -258,7 +260,7 @@ class CallService:
                 if reason := previous.undispatched_reason:
                     return failure(reason)
                 return failure("bland.outcome_unknown", uncertain=True)
-            if seed is not None and not await self._admit_owner_call(uow, context, seed):
+            if seed is not None and (refusal := await self._owner_call_refusal(uow, context, seed)):
                 await self._put(
                     uow.calls,
                     "dispatch",
@@ -267,10 +269,10 @@ class CallService:
                         **reservation,
                         "active": False,
                         "status": "not_dispatched",
-                        "reason": CALL_SUPERSEDED,
+                        "reason": refusal,
                     },
                 )
-                return failure(CALL_SUPERSEDED)
+                return failure(refusal)
             if await uow.calls.list(self.owner, "dispatch", limit=1, active=True):
                 if previous is not None:
                     await self._put(
@@ -291,20 +293,27 @@ class CallService:
             )
         return None
 
-    async def _admit_owner_call(
+    async def _owner_call_refusal(
         self, uow: RepositoryUnitOfWork, context: ToolExecutionContext, seed_sequence: int
-    ) -> bool:
-        """Check the owner instruction under the session admission lock."""
+    ) -> str | None:
+        """Check the owner instruction and any consent expiry under session admission."""
         queued = await uow.pending_inputs.list_for_run(context.run_id, self.owner)
         latest = await uow.events.latest_before(
             context.session_id, (1 << 63) - 1, "user.message.created", self.owner
         )
-        return (
-            not queued
-            and latest is not None
-            and latest.run_id == context.run_id
-            and latest.sequence == seed_sequence
-        )
+        if (
+            queued
+            or latest is None
+            or latest.run_id != context.run_id
+            or latest.sequence != seed_sequence
+        ):
+            return CALL_SUPERSEDED
+        if (
+            context.owner_call_brief is not None
+            and self.clock.now() >= latest.created_at + EXPLICIT_CALL_CONSENT_WINDOW
+        ):
+            return CALL_CONSENT_EXPIRED
+        return None
 
     async def receive(self, body: bytes, signature: str, secret: str) -> bool:
         if len(body) > MAX_CALLBACK_BYTES:

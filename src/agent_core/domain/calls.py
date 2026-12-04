@@ -3,7 +3,7 @@
 import hashlib
 import json
 import re
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import Any, Literal
 from urllib.parse import urlsplit
 from uuid import UUID
@@ -17,6 +17,8 @@ OWNER_CALL_AUTHORIZATION_KIND = "owner_call_request"
 CALL_DISPATCH_INTERRUPTED = "bland.dispatch_interrupted"
 CALL_AWAITING_ADMISSION = "awaiting_admission"
 CALL_SUPERSEDED = "bland.owner_request_superseded"
+CALL_CONSENT_EXPIRED = "bland.owner_request_expired"
+EXPLICIT_CALL_CONSENT_WINDOW = timedelta(minutes=30)
 
 
 def owner_dial_number(value: str) -> str | None:
@@ -133,6 +135,8 @@ class CallRecord(BaseModel):
         reason = self.payload.get("reason")
         if reason in ("owner_request_superseded", CALL_SUPERSEDED):
             return CALL_SUPERSEDED
+        if reason == CALL_CONSENT_EXPIRED:
+            return CALL_CONSENT_EXPIRED
         if reason == CALL_DISPATCH_INTERRUPTED:
             return CALL_DISPATCH_INTERRUPTED
         return "bland.busy" if reason == "bland.busy" else "bland.dispatch_rejected"

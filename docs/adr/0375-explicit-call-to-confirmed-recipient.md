@@ -29,7 +29,9 @@ approval path. Reserve a single invocation under session admission, record its
 arguments hash and audit the effective brief. Existing policy denials, the
 operator switch and the dispatch reservation still apply. At dispatch, serialize
 the request with session admission and check both queued follow-ups and the
-latest owner message before claiming the owner-wide active call slot. A later
+latest owner message before claiming the owner-wide active call slot. For a
+confirmed-recipient grant, recheck the 30-minute consent window under the same
+lock. At expiry the owner must issue a fresh instruction. A later
 instruction admitted before the active reservation commits retires the call,
 including during worker recovery. An instruction admitted after that commit
 can arrive before the provider receives the call and does not cancel it.

@@ -49,6 +49,9 @@ TOOL_MESSAGES: dict[str, str] = {
         "use memory.learn with exact source evidence when available."
     ),
     "tool.output_invalid": "The tool returned data outside its declared contract.",
+    "bland.owner_request_expired": (
+        "The 30-minute permission to place this call expired. A new owner request is needed."
+    ),
     "bland.owner_request_superseded": "A newer owner message stopped the call before dispatch.",
     "bland.busy": "Another call is already active.",
     "bland.dispatch_rejected": "The call was not placed.",

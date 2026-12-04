@@ -2,7 +2,7 @@
 
 import re
 from collections.abc import Callable
-from datetime import datetime, timedelta
+from datetime import datetime
 
 from agent_core.application.named_call_request import (
     confirmed_recipient,
@@ -14,6 +14,7 @@ from agent_core.application.owner_request_authorization import reserve_owner_req
 from agent_core.domain.agents import Principal, owned_by
 from agent_core.domain.argument_views import approval_argument_view
 from agent_core.domain.calls import (
+    EXPLICIT_CALL_CONSENT_WINDOW,
     OWNER_CALL_AUTHORIZATION_KIND,
     owner_call_arguments,
     same_phone_number,
@@ -138,7 +139,7 @@ class OwnerCallAuthorizer:
                     and owned_by(self._explicit_call_owner, principal)
                     and "approval.resolve" in principal.scopes
                     and session_is_owner_chat(session.metadata)
-                    and seed.created_at + timedelta(minutes=30) > self._now()
+                    and seed.created_at + EXPLICIT_CALL_CONSENT_WINDOW > self._now()
                 ):
                     return refused
                 instruction = owner_instruction(seed, principal)

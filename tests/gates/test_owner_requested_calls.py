@@ -1042,10 +1042,10 @@ async def test_call_admission_timeout_reports_retryable_unsent_call(
     if recover:
         _restart_before_tool_result(monkeypatch)
 
-    async def timeout_admission(*args: Any) -> bool:
+    async def timeout_admission(*args: Any) -> str | None:
         raise TimeoutError
 
-    monkeypatch.setattr(CallService, "_admit_owner_call", timeout_admission)
+    monkeypatch.setattr(CallService, "_owner_call_refusal", timeout_admission)
     factory = await call_factory()
     script = FakeModelScript(
         turns=[
@@ -1120,3 +1120,46 @@ async def test_worker_loss_before_call_admission_recovers_without_an_unknown_out
         late = await service_call(*delayed[0])
         assert late.is_error and late.structured == {"effect_status": "not_applied"}
         assert placed(factory) == 0
+
+
+@pytest.mark.parametrize("seconds", [1799, 1800, 1801])
+async def test_confirmed_recipient_consent_is_current_at_dispatch(seconds: int) -> None:
+    factory = await call_factory(read_tools=True)
+    script = FakeModelScript(
+        turns=[
+            ScriptedTurn(
+                tool_calls=[ScriptedToolCall(name="mcp.bland_read.list_calls", arguments={})],
+                stop_reason=StopReason.TOOL_USE,
+            ),
+            ScriptedTurn(
+                tool_calls=[
+                    ScriptedToolCall(name="mcp.bland_call.start_call", arguments=arguments())
+                ],
+                stop_reason=StopReason.TOOL_USE,
+            ),
+            ScriptedTurn(text="Done."),
+        ]
+    )
+    async with build(
+        settings=call_settings(),
+        script=script,
+        fixed_clock_at=NOW,
+        sequential_ids=True,
+        mcp_client_factory=factory,
+    ) as app:
+        assert app.services.calls is not None
+        app.services.calls.clock = FixedClock(NOW + timedelta(seconds=seconds))
+        run_id = await app.runs.submit(f"Call {RECIPIENT} and ask about lunch.")
+        await app.runs.wait_terminal(run_id)
+        async with app.uow_factory() as uow:
+            [dispatch] = await uow.calls.list(app.principal, "dispatch")
+            invocations = await uow.invocations.list_for_run(run_id, app.principal)
+            [call] = [
+                entry for entry in invocations if entry.tool_name == "mcp.bland_call.start_call"
+            ]
+        assert placed(factory) == int(seconds < 1800)
+        if seconds >= 1800:
+            assert dispatch.payload["status"] == "not_dispatched"
+            assert dispatch.undispatched_reason == "bland.owner_request_expired"
+            assert call.outcome and call.outcome.reason_code == dispatch.undispatched_reason
+            assert not call.outcome.retryable
