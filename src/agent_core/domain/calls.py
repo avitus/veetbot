@@ -14,6 +14,7 @@ from agent_core.domain.security import contains_credential
 
 MAX_CALLBACK_BYTES = 262_144
 OWNER_CALL_AUTHORIZATION_KIND = "owner_call_request"
+CALL_DISPATCH_INTERRUPTED = "bland.dispatch_interrupted"
 
 
 def owner_dial_number(value: str) -> str | None:

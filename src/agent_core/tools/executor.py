@@ -43,7 +43,7 @@ from agent_core.domain.browser_task_grants import (
     BrowserTaskGrantOffer,
     TaskGrantNotCovered,
 )
-from agent_core.domain.calls import OWNER_CALL_AUTHORIZATION_KIND
+from agent_core.domain.calls import CALL_DISPATCH_INTERRUPTED, OWNER_CALL_AUTHORIZATION_KIND
 from agent_core.domain.captures import (
     CAPTURE_METADATA_KEY,
     CAPTURE_READER_TOOL_NAME,
@@ -1247,6 +1247,19 @@ class ToolPipeline:
             return persisted
         return decision
 
+    async def _call_interrupted_before_send(
+        self, invocation: ToolInvocation, principal: Principal
+    ) -> bool:
+        if invocation.tool_name != "mcp.bland_call.start_call":
+            return False
+        async with self._uow_factory() as uow:
+            record = await uow.calls.get(principal, "dispatch", str(invocation.id))
+        return (
+            record is not None
+            and record.payload.get("status") == "not_dispatched"
+            and record.payload.get("reason") == CALL_DISPATCH_INTERRUPTED
+        )
+
     async def _execute_once(
         self,
         *,
@@ -1380,6 +1393,24 @@ class ToolPipeline:
         if recovery is ToolRecoveryAction.RETURN_OUTCOME:
             raise ConflictError("terminal tool invocation has no persisted outcome")
         if recovery is ToolRecoveryAction.MARK_UNCERTAIN:
+            if await self._call_interrupted_before_send(invocation, principal):
+                return await self._finish(
+                    run,
+                    call,
+                    tool,
+                    invocation,
+                    ToolResult(
+                        ok=False,
+                        content=[],
+                        failure=ToolFailure(
+                            kind=ToolFailureKind.UPSTREAM_ERROR,
+                            reason_code=CALL_DISPATCH_INTERRUPTED,
+                            detail=message_for(CALL_DISPATCH_INTERRUPTED),
+                            retryable=True,
+                        ),
+                    ),
+                    lease,
+                )
             outcome = ToolOutcome(
                 status=ToolOutcomeStatus.UNCERTAIN,
                 action=call.name,
@@ -1966,6 +1997,7 @@ class ToolPipeline:
                     invocation.effect_sent_at is not None
                     and invocation.idempotency_class is IdempotencyClass.NON_IDEMPOTENT
                     and not media_generation
+                    and not await self._call_interrupted_before_send(invocation, principal)
                 )
                 browser_uncertain = timeout_uncertain and browser_operation
                 result = ToolResult(

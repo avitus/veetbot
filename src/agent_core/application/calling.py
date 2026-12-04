@@ -14,6 +14,7 @@ from uuid import NAMESPACE_URL, UUID, uuid5
 
 from agent_core.domain.agents import Principal
 from agent_core.domain.calls import (
+    CALL_DISPATCH_INTERRUPTED,
     MAX_CALLBACK_BYTES,
     CallConfiguration,
     CallRecord,
@@ -138,6 +139,12 @@ class CallService:
                     )
                 if previous.payload.get("reason") == "owner_request_superseded":
                     return failure("bland.owner_request_superseded")
+                if previous.payload.get("status") == "not_dispatched":
+                    return failure(
+                        CALL_DISPATCH_INTERRUPTED
+                        if previous.payload.get("reason") == CALL_DISPATCH_INTERRUPTED
+                        else "bland.dispatch_rejected"
+                    )
                 return failure("bland.outcome_unknown", uncertain=True)
             if await uow.calls.list(self.owner, "dispatch", limit=1, active=True):
                 return failure("bland.busy")
@@ -180,7 +187,12 @@ class CallService:
                     uow.calls,
                     "dispatch",
                     key,
-                    {**row.payload, "active": False, "status": "not_dispatched"},
+                    {
+                        **row.payload,
+                        "active": False,
+                        "status": "not_dispatched",
+                        "reason": CALL_DISPATCH_INTERRUPTED,
+                    },
                 )
             raise
         try:

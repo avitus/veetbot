@@ -49,6 +49,7 @@ TOOL_MESSAGES: dict[str, str] = {
         "use memory.learn with exact source evidence when available."
     ),
     "tool.output_invalid": "The tool returned data outside its declared contract.",
+    "bland.dispatch_interrupted": "The call was interrupted before it reached the provider.",
     "tool.timeout": "The tool did not finish within its allowed time.",
     "tool.internal_error": "The tool could not complete because of an internal error.",
     "tool.outcome_unknown": "The outcome of this call is unknown. Do not repeat it.",

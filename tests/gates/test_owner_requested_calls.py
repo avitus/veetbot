@@ -990,3 +990,63 @@ def test_explicit_country_code_is_never_replaced_by_a_national_prefix() -> None:
     assert not same_phone_number("+13312345678", "+3312345678")
     assert same_phone_number("+3312345678", "+33 12 34 56 78")
     assert same_phone_number("+14155550123", "(415) 555-0123")
+
+
+@pytest.mark.parametrize("recover", [False, True], ids=["live-timeout", "recovery"])
+async def test_call_admission_timeout_reports_retryable_unsent_call(
+    monkeypatch: pytest.MonkeyPatch,
+    recover: bool,
+) -> None:
+    from agent_core.application.calling import CallService
+    from agent_core.tools.executor import ToolPipeline
+
+    if recover:
+        # Lose the worker after the dispatch settles but before its tool outcome commits.
+        class WorkerStoppedError(Exception):
+            pass
+
+        finish = ToolPipeline._finish
+        execute_once = ToolPipeline._execute_once
+
+        async def interrupt_finish(*args: Any, **kwargs: Any) -> Any:
+            monkeypatch.setattr(ToolPipeline, "_finish", finish)
+            raise WorkerStoppedError
+
+        async def recover_invocation(pipeline: ToolPipeline, **kwargs: Any) -> Any:
+            try:
+                return await execute_once(pipeline, **kwargs)
+            except WorkerStoppedError:
+                return await execute_once(pipeline, **kwargs)
+
+        monkeypatch.setattr(ToolPipeline, "_finish", interrupt_finish)
+        monkeypatch.setattr(ToolPipeline, "_execute_once", recover_invocation)
+
+    async def timeout_admission(*args: Any) -> bool:
+        raise TimeoutError
+
+    monkeypatch.setattr(CallService, "_admit_owner_call", timeout_admission)
+    factory = await call_factory()
+    script = FakeModelScript(
+        turns=[
+            ScriptedTurn(
+                tool_calls=[
+                    ScriptedToolCall(name="mcp.bland_call.start_call", arguments=arguments())
+                ],
+                stop_reason=StopReason.TOOL_USE,
+            ),
+            ScriptedTurn(text="The call did not start."),
+        ]
+    )
+    async with build(
+        settings=call_settings(), script=script, sequential_ids=True, mcp_client_factory=factory
+    ) as app:
+        run_id = await app.runs.submit(f"Call {RECIPIENT} and ask about lunch.")
+        await app.runs.wait_terminal(run_id)
+        async with app.uow_factory() as uow:
+            [invocation] = await uow.invocations.list_for_run(run_id, app.principal)
+            dispatch = await uow.calls.get(app.principal, "dispatch", str(invocation.id))
+        assert placed(factory) == 0
+        assert dispatch and dispatch.payload["status"] == "not_dispatched"
+        expected = "bland.dispatch_interrupted" if recover else "tool.timeout"
+        assert invocation.outcome and invocation.outcome.reason_code == expected
+        assert invocation.outcome.retryable
