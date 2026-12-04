@@ -28,9 +28,12 @@ identify a successful write after a lost response. If either tested path has cha
 historical commit SHA and notify the owner of the later edits. The receipt identifies the
 tested release; checks ran on that release with the repair applied.
 
-A successful push saves the commit SHA and queues an owner notification in one
-transaction. A permanent refusal or exhausted retry budget leaves the private
-draft and alerts the owner. Promotion from this branch is a human decision.
+The final publication receipt records the case’s draft slug, digest, outcome and
+historical SHA alongside the owner notification in one transaction. Reopening
+the draft preserves this audit record. A permanent refusal returns the draft to
+the owner. After write retries run out, an unconfirmed alert is sent once and
+maintenance checks only the branch history every six hours until GitHub yields
+a verdict. This reconciliation cannot write to the branch. Promotion from this branch is a human decision.
 
 ## Verification
 

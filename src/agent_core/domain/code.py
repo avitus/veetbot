@@ -110,6 +110,10 @@ def draft_digest(draft: CodeDraft) -> str:
     return content_digest(draft.base_release, draft.base_revision, draft.files)
 
 
+def repair_publication_result_key(slug: str, digest: str) -> str:
+    return f"ops.repair.publication.result:{slug}:{digest}"
+
+
 class CodeCheckKind(StrEnum):
     PYTEST = "pytest"
     RUFF = "ruff"

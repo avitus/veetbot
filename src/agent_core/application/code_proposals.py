@@ -12,6 +12,7 @@ import logging
 import re
 from collections.abc import Awaitable, Callable
 from datetime import timedelta
+from uuid import uuid5
 
 from agent_core.domain.code import (
     REPAIR_BRANCH,
@@ -19,8 +20,11 @@ from agent_core.domain.code import (
     CodeDraftState,
     CodeProposal,
     CodeReceipt,
+    draft_digest,
+    repair_publication_result_key,
 )
 from agent_core.domain.errors import ConflictError
+from agent_core.domain.events import ProcessEvent
 from agent_core.domain.notifications import (
     NOTIFICATION_TITLES,
     NewNotification,
@@ -74,7 +78,7 @@ class CodeProposalWorker:
         uow_factory: UnitOfWorkFactory,
         clock: Clock,
         publisher: CodeProposalPublisher,
-        publish_repair: Callable[[CodeDraft], Awaitable[str]] | None = None,
+        publish_repair: Callable[[CodeDraft, bool], Awaitable[str]] | None = None,
     ) -> None:
         self._uow_factory = uow_factory
         self._clock = clock
@@ -108,7 +112,7 @@ class CodeProposalWorker:
             if proposal.branch == REPAIR_BRANCH:
                 if self._publish_repair is None:
                     raise WidgetRepositoryUnavailableError("Repair publication is unavailable.")
-                sha = await self._publish_repair(draft)
+                sha = await self._publish_repair(draft, proposal.last_error == "branch_unconfirmed")
                 opened = proposal.model_copy(update={"commit_sha": sha, "last_error": None})
             else:
                 opened = self._opened(proposal, await self._publisher.publish(draft))
@@ -123,6 +127,22 @@ class CodeProposalWorker:
                 extra={"draft_id": str(draft.id), "category": category},
                 exc_info=category == _PUBLICATION_ERROR,
             )
+            if (
+                proposal.branch == REPAIR_BRANCH
+                and category != _REFUSED
+                and proposal.attempts + 1 >= _MAXIMUM_ATTEMPTS
+            ):
+                # Stop writing. A delayed lookup can settle an ambiguous ref update
+                # without spending another write attempt or sending duplicate alerts.
+                pending = proposal.model_copy(
+                    update={
+                        "last_error": "branch_unconfirmed",
+                        "attempts": max(proposal.attempts, _MAXIMUM_ATTEMPTS),
+                        "next_attempt_at": self._clock.now() + timedelta(hours=6),
+                    }
+                )
+                await self._save(draft, CodeDraftState.PROPOSING, pending)
+                return 0
             retried = self._retried(proposal, category)
             # A refusal cannot succeed later, and an outage must not retry forever. The
             # draft goes back to the chat with its reason, and nothing was merged.
@@ -167,7 +187,10 @@ class CodeProposalWorker:
                 ),
                 expected_version=draft.version,
             )
-            if proposal.branch == REPAIR_BRANCH and state != CodeDraftState.PROPOSING:
+            unconfirmed = proposal.last_error == "branch_unconfirmed"
+            if proposal.branch == REPAIR_BRANCH and (
+                unconfirmed or state != CodeDraftState.PROPOSING
+            ):
                 if proposal.last_error == "branch_changed":
                     reason = "branch_changed"
                 elif proposal.commit_sha:
@@ -177,19 +200,49 @@ class CodeProposalWorker:
                 else:
                     reason = "branch_unconfirmed"
                 now = self._clock.now()
+                if not unconfirmed:
+                    digest = draft_digest(draft)
+                    key = repair_publication_result_key(draft.slug, digest)
+                    await uow.process_events.append(
+                        ProcessEvent(
+                            id=uuid5(draft.id, key),
+                            event_type="ops.repair.publication.settled",
+                            created_at=now,
+                            derivation_key=key,
+                            actor_type="operator",
+                            actor_id=draft.principal_id,
+                            payload={
+                                "tenant_id": draft.tenant_id,
+                                "principal_id": draft.principal_id,
+                                "slug": draft.slug,
+                                "digest": digest,
+                                "release_id": draft.base_release,
+                                "reason": reason,
+                                "commit_sha": proposal.commit_sha,
+                            },
+                        )
+                    )
+                if (
+                    unconfirmed
+                    and draft.proposal
+                    and draft.proposal.last_error == "branch_unconfirmed"
+                ):
+                    return
+                notification_id = uuid5(draft.id, "unconfirmed") if unconfirmed else draft.id
+                dedupe_key = f"ops.repair.publication:{notification_id}"
                 kind = NotificationKind.OPS_ALERT
                 await uow.notification_outbox.enqueue(
                     NewNotification(
-                        id=draft.id,
+                        id=notification_id,
                         tenant_id=draft.tenant_id,
                         principal_id=draft.principal_id,
                         kind=kind,
                         priority=10,
-                        dedupe_key=f"ops.repair.publication:{draft.id}",
+                        dedupe_key=dedupe_key,
                         payload=NotificationPayload(
                             kind=kind,
                             title=NOTIFICATION_TITLES[kind],
-                            notification_id=draft.id,
+                            notification_id=notification_id,
                             signal="incident_repair",
                             severity=NotificationSeverity.INFO
                             if reason == "branch_pushed"

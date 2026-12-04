@@ -209,6 +209,7 @@ async def test_first_error_claim_and_review_are_owned_atomic_and_idempotent(
     edited: bool,
 ) -> None:
     import hashlib
+    from datetime import timedelta
     from unittest.mock import AsyncMock
     from uuid import UUID
 
@@ -218,6 +219,7 @@ async def test_first_error_claim_and_review_are_owned_atomic_and_idempotent(
     from agent_core.adapters.cockpit.github import GitHubAppTokens
     from agent_core.adapters.code.github import GitHubCodeProposals
     from agent_core.adapters.code.source_tree import FilesystemSourceTree
+    from agent_core.adapters.determinism import FixedClock
     from agent_core.application.code_drafts import CodeDrafts
     from agent_core.application.code_proposals import CodeProposalWorker
     from agent_core.application.repair_publication import RepairBranchPublication
@@ -398,9 +400,10 @@ async def test_first_error_claim_and_review_are_owned_atomic_and_idempotent(
             push.assert_not_awaited()
             assert remote.requests == []
             screen.screen.return_value = ()
+            sweep_clock = FixedClock(clock.now())
             publisher = CodeProposalWorker(
                 uow_factory=app.uow_factory,
-                clock=app.clock,
+                clock=sweep_clock,
                 publisher=github,
                 publish_repair=publication.publish,
             )
@@ -415,12 +418,32 @@ async def test_first_error_claim_and_review_are_owned_atomic_and_idempotent(
                     message="Adjust regression",
                     branch="dev-veetbot",
                 )
+            if edited:
+                monkeypatch.setattr("agent_core.application.code_proposals._MAXIMUM_ATTEMPTS", 1)
+                remote.fail_next(
+                    "GET", f"/repos/{OWNER}/{NAME}/git/ref/heads/dev-veetbot", "unavailable"
+                )
+                assert await publisher.run_once() == 0
+                assert await publisher.run_once() == 0
+                sweep_clock.advance(timedelta(days=1))
+                remote.fail_next(
+                    "GET", f"/repos/{OWNER}/{NAME}/git/ref/heads/dev-veetbot", "unavailable"
+                )
+                assert await publisher.run_once() == 0
+                sweep_clock.advance(timedelta(days=1))
             screen.screen.return_value = ("new private name",)
             assert await publisher.run_once() == 1 and await publisher.run_once() == 0
             assert remote.refs["refs/heads/dev-veetbot"] == head
             push.assert_awaited_once()
             assert push.await_args and push.await_args.args[1].case_id == UUID(receipt["case_id"])
         async with engine.connect() as connection:
+            alerts = await connection.scalar(
+                text(
+                    "select count(*) from notification_outbox "
+                    "where payload->>'reason_code'='ops.repair.branch_unconfirmed'"
+                )
+            )
+            assert alerts == int(edited)
             assert (
                 await connection.scalar(
                     text(
@@ -444,6 +467,18 @@ async def test_first_error_claim_and_review_are_owned_atomic_and_idempotent(
         assert remote.files_at(sha) == draft.files
         assert remote.refs["refs/heads/dev"] == base and not remote.pulls
         assert receipt["digest"] in review and "+++ b/tests/unit/test_incident_" in review
+        async with build(settings=settings, storage="postgres") as reopened:
+            drafts = CodeDrafts(
+                tree=FilesystemSourceTree(Path.cwd(), release_id=release),
+                uow_factory=reopened.uow_factory,
+                clock=reopened.clock,
+                ids=reopened.ids,
+            )
+            assert (await drafts.open(PRINCIPAL, receipt["slug"])).proposal is None
+        historical = await bootstrap.operator_repair_review(UUID(receipt["case_id"]))
+        assert "GitHub dev-veetbot commit " + sha in historical
+        if edited:
+            assert "changed after publication" in historical
         monkeypatch.setenv("DEPLOYMENT_MODE", "production")
         monkeypatch.setenv("AUTH_MODE", "token")
         monkeypatch.setenv("AUTH_TENANT_ID", "local")

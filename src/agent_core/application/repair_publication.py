@@ -41,7 +41,7 @@ class RepairBranchPublication:
         self.reconcile = reconcile
         self.clock = clock
 
-    async def publish(self, draft: CodeDraft) -> str:
+    async def publish(self, draft: CodeDraft, read_only: bool = False) -> str:
         if (
             draft.tenant_id != self.owner.tenant_id
             or draft.principal_id != self.owner.principal_id
@@ -85,6 +85,8 @@ class RepairBranchPublication:
             landed = await self.reconcile(draft, proof)
             if landed is not None:
                 return landed
+        if read_only:
+            raise ConflictError("The write budget ended without a matching published commit.")
         async with self.uow_factory() as uow:
             names = await screen_names(uow, self.owner, self.owner_names)
             values = await screen_settings_values(uow, self.owner)

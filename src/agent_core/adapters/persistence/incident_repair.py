@@ -17,8 +17,9 @@ from agent_core.domain.code import (
     CodeDraftState,
     CodeProposal,
     draft_digest,
+    repair_publication_result_key,
 )
-from agent_core.domain.errors import ConflictError
+from agent_core.domain.errors import ConflictError, NotFoundError
 from agent_core.domain.events import ProcessEvent
 from agent_core.domain.notifications import (
     NOTIFICATION_TITLES,
@@ -270,9 +271,34 @@ async def read_repair_review(
             f"{receipt.get('error_class', 'Error')} at {location}",
         ]
         if "slug" in receipt:
-            draft = await drafts_factory(session).get(principal, receipt["slug"])
-            report.append(f"Draft {draft.slug} ({receipt['digest']})")
-            if draft.proposal and draft.proposal.branch == REPAIR_BRANCH:
+            try:
+                draft = await drafts_factory(session).get(principal, receipt["slug"])
+            except NotFoundError:
+                draft = None
+            report.append(f"Draft {receipt['slug']} ({receipt['digest']})")
+            settled = await events_factory(session).get_by_derivation(
+                repair_publication_result_key(receipt["slug"], receipt["digest"])
+            )
+            if (
+                settled
+                and settled.event_type == "ops.repair.publication.settled"
+                and all(
+                    settled.payload.get(k) == receipt[k]
+                    for k in ("tenant_id", "principal_id", "release_id", "slug", "digest")
+                )
+            ):
+                if sha := settled.payload.get("commit_sha"):
+                    report.append(f"GitHub {REPAIR_BRANCH} commit {sha}")
+                if settled.payload["reason"] == "branch_changed":
+                    report.append("The tested files changed after publication.")
+                elif not sha:
+                    report.append(f"GitHub publication: {settled.payload['reason']}")
+            elif (
+                draft
+                and draft_digest(draft) == receipt["digest"]
+                and draft.proposal
+                and draft.proposal.branch == REPAIR_BRANCH
+            ):
                 if draft.proposal.commit_sha:
                     report.append(f"GitHub {REPAIR_BRANCH} commit {draft.proposal.commit_sha}")
                     if draft.proposal.last_error == "branch_changed":
@@ -289,7 +315,11 @@ async def read_repair_review(
                 )
             else:
                 report.append("The regression reproduced the error. The fix could not be verified.")
-            if draft_digest(draft) == receipt["digest"] and tree.release_id == draft.base_release:
+            if (
+                draft
+                and draft_digest(draft) == receipt["digest"]
+                and tree.release_id == draft.base_release
+            ):
                 report.extend(await complete_draft_diff(tree, draft))
             else:
                 report.append("The draft or installed release has changed since verification.")
