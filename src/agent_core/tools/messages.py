@@ -292,6 +292,8 @@ TOOL_MESSAGES: dict[str, str] = {
         "from it. Call records.import instead: the owner reviews every value on an "
         "approval card before it is saved."
     ),
+    "records.owner_chat_required": "Open an owner chat to access project tables.",
+    "records.table_request_invalid": "Check the table name, row key and revision.",
     "records.invalid_arguments": (
         "An argument has an invalid shape or value; check the observed time or window "
         "edge format and the component names."

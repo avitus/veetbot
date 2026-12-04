@@ -44,6 +44,7 @@ title: Architecture Decisions
 - [ADR-0370: Reproduce MCP cleanup failures in the release sandbox (Accepted for implementation)](0370-mcp-cleanup-sandbox-replay.md)
 - [ADR-0372. Prepare tested incident repairs for owner review (Accepted)](0372-unattended-incident-repair.md)
 - [ADR-0373. Review verified repairs on dev-veetbot (Accepted)](0373-github-repair-review.md)
+- [ADR-0374. Store working project catalogs in PostgreSQL](0374-project-tables.md)
 
 ADRs record deliberate architectural decisions. They are canonical Markdown. A
 material architectural change requires a new ADR; requirements in the

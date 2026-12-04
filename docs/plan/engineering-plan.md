@@ -4372,7 +4372,7 @@ and notes, forced row-level security, value-free deletion events, a formation
 eligibility rule so that a reading never becomes a belief, and a body-region
 catalog item with an absolute cap and a stability gate. No SQL surface, HTTP
 route or native screen is included. This parallel workstream does not advance
-the sequential verified ceiling.
+the sequential verified ceiling. [ADR-0374](../adr/0374-project-tables.md) adds owner-created PostgreSQL project catalogs alongside numeric series.
 
 ### Milestone 35: Cockpit mode and agent-authored widgets
 

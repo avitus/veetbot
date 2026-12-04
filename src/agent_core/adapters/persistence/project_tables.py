@@ -1,0 +1,189 @@
+"""Owner-namespaced physical PostgreSQL relations containing keyed metadata."""
+
+import hashlib
+import json
+import re
+from typing import Any
+
+from sqlalchemy import text
+from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine
+
+from agent_core.domain.agents import Principal
+from agent_core.domain.hazards import contains_secret_material
+from agent_core.ports.project_tables import MAX_BATCH, MAX_PAGE, TABLE_PATTERN, ProjectTableError
+
+_SCHEMA = "veetbot_projects"
+_MAX_FIELDS_BYTES = 8192
+_FIELD = re.compile(r"[a-z][a-z0-9_]{0,47}")
+
+
+def _prefix(owner: Principal) -> str:
+    identity = json.dumps([owner.tenant_id, owner.principal_id]).encode()
+    return "p" + hashlib.sha256(identity).hexdigest()[:30] + "_"
+
+
+def _relation(prefix: str, table: str) -> str:
+    if not re.fullmatch(TABLE_PATTERN, table):
+        raise ProjectTableError(
+            "Use a lowercase table name of up to 30 letters, digits or underscores."
+        )
+    return f'{_SCHEMA}."{prefix}{table}"'
+
+
+def _validate_key(key: str) -> None:
+    if not 1 <= len(key) <= 160 or "\x00" in key or contains_secret_material(key):
+        raise ProjectTableError("Use a stable row key of up to 160 characters without credentials.")
+
+
+def _validate_fields(fields: dict[str, Any]) -> str:
+    encoded = json.dumps(fields, allow_nan=False, ensure_ascii=False)
+    if not fields or len(fields) > 64 or len(encoded.encode()) > _MAX_FIELDS_BYTES:
+        raise ProjectTableError("Each row holds 1 to 64 fields and at most 8 KiB.")
+    for name, value in fields.items():
+        if not _FIELD.fullmatch(name) or not isinstance(value, str | int | float | type(None)):
+            raise ProjectTableError("Use lowercase field names and scalar JSON values.")
+        if "\x00" in str(value) or contains_secret_material(f"{name}={value}"):
+            raise ProjectTableError("A metadata field contains a null byte or credential material.")
+    return encoded
+
+
+async def _tables(conn: AsyncConnection, prefix: str) -> list[str]:
+    names = await conn.scalars(
+        text(
+            "SELECT tablename FROM pg_catalog.pg_tables WHERE schemaname = :schema "
+            "AND starts_with(tablename::text, :prefix) ORDER BY tablename"
+        ),
+        {"schema": _SCHEMA, "prefix": prefix},
+    )
+    return [name[len(prefix) :] for name in names]
+
+
+async def _identity(conn: AsyncConnection, owner: Principal) -> None:
+    await conn.execute(
+        text(
+            "SELECT set_config('agent_core.tenant_id', :tenant, true), "
+            "set_config('agent_core.principal_id', :principal, true)"
+        ),
+        {"tenant": owner.tenant_id, "principal": owner.principal_id},
+    )
+
+
+async def write_project_rows(
+    conn: AsyncConnection, owner: Principal, table: str, rows: list[dict[str, Any]]
+) -> dict[str, Any]:
+    """Create or patch a catalog within the caller's transaction."""
+    prefix = _prefix(owner)
+    relation = _relation(prefix, table)
+    if not 1 <= len(rows) <= MAX_BATCH or len({r["key"] for r in rows}) != len(rows):
+        raise ProjectTableError("Send one batch of up to 300 rows with distinct keys.")
+    for row in rows:
+        _validate_key(row["key"])
+    await _identity(conn, owner)
+    # Serialize discovery, first creation, quota and revisions for this owner.
+    await conn.execute(
+        text("SELECT pg_advisory_xact_lock(hashtextextended(:owner, 0))"), {"owner": prefix}
+    )
+    tables = await _tables(conn, prefix)
+    if table not in tables:
+        if len(tables) >= 128:
+            raise ProjectTableError("An owner can keep up to 128 project tables.")
+        await conn.execute(
+            text(f"""
+            CREATE TABLE {relation} (
+                key text COLLATE "C" PRIMARY KEY, fields jsonb NOT NULL,
+                revision bigint NOT NULL,
+                tenant_id text NOT NULL DEFAULT current_setting('agent_core.tenant_id'),
+                principal_id text NOT NULL DEFAULT current_setting('agent_core.principal_id')
+            )""")
+        )
+        await conn.execute(text(f"ALTER TABLE {relation} ENABLE ROW LEVEL SECURITY"))
+        await conn.execute(text(f"ALTER TABLE {relation} FORCE ROW LEVEL SECURITY"))
+        await conn.execute(
+            text(f"""
+            CREATE POLICY project_owner ON {relation}
+            USING (tenant_id = current_setting('agent_core.tenant_id', true)
+               AND principal_id = current_setting('agent_core.principal_id', true))""")
+        )
+    current = {
+        r.key: r
+        for r in await conn.execute(
+            text(f"SELECT key, fields, revision FROM {relation} WHERE key = ANY(:keys)"),
+            {"keys": [r["key"] for r in rows]},
+        )
+    }
+    changes = []
+    for row in rows:
+        key, fields = row["key"], row["fields"]
+        previous = current.get(key)
+        merged = {**(previous.fields if previous else {}), **fields}
+        encoded = _validate_fields(merged)
+        # PostgreSQL JSON distinguishes booleans and numbers, unlike Python equality.
+        if previous and json.dumps(merged, sort_keys=True) == json.dumps(
+            previous.fields, sort_keys=True
+        ):
+            continue
+        revision = previous.revision if previous else 0
+        if row.get("expected_revision", 0) != revision:
+            raise ProjectTableError(f"Read row {key!r} and send its current expected_revision.")
+        changes.append({"key": key, "fields": encoded, "revision": revision + 1})
+    count = int(await conn.scalar(text(f"SELECT count(*) FROM {relation}")) or 0)
+    count += len(rows) - len(current)
+    if count > 50000:
+        raise ProjectTableError("A project table can keep up to 50,000 rows.")
+    if changes:
+        await conn.execute(
+            text(
+                f"INSERT INTO {relation} (key, fields, revision) "
+                "VALUES (:key, CAST(:fields AS jsonb), :revision) "
+                "ON CONFLICT (key) DO UPDATE SET fields = excluded.fields, "
+                "revision = excluded.revision"
+            ),
+            changes,
+        )
+    return {"table": table, "saved": len(rows), "total_rows": count}
+
+
+class PostgresProjectTables:
+    def __init__(self, engine: AsyncEngine) -> None:
+        self._engine = engine
+
+    async def write(
+        self, owner: Principal, table: str, rows: list[dict[str, Any]]
+    ) -> dict[str, Any]:
+        async with self._engine.begin() as conn:
+            return await write_project_rows(conn, owner, table, rows)
+
+    async def read(
+        self, owner: Principal, table: str | None, *, key: str | None, after: str | None, limit: int
+    ) -> dict[str, Any]:
+        prefix = _prefix(owner)
+        for cursor in (key, after):
+            if cursor is not None:
+                _validate_key(cursor)
+        if not 1 <= limit <= MAX_PAGE or (key is not None and after is not None):
+            raise ProjectTableError("Choose a key or a page cursor and a limit from 1 to 16.")
+        async with self._engine.begin() as conn:
+            await _identity(conn, owner)
+            if table is None:
+                if key is not None or after is not None:
+                    raise ProjectTableError("Choose a table before looking up its rows.")
+                return {"tables": await _tables(conn, prefix)}
+            relation = _relation(prefix, table)
+            if table not in await _tables(conn, prefix):
+                raise ProjectTableError(
+                    "Unknown project table. Read without a table name to list them."
+                )
+            predicate = "key = :key" if key is not None else "key > :key"
+            result = await conn.execute(
+                text(
+                    f"SELECT key, fields, revision FROM {relation} "
+                    f"WHERE {predicate} ORDER BY key LIMIT :limit"
+                ),
+                {"key": key if key is not None else after or "", "limit": limit + 1},
+            )
+            rows = [dict(r) for r in result.mappings()]
+        return {
+            "table": table,
+            "rows": rows[:limit],
+            "next": rows[limit - 1]["key"] if len(rows) > limit else None,
+        }

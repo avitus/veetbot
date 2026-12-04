@@ -4,6 +4,10 @@ title: Current Milestone
 
 # Current milestone
 
+- **Project tables.** The owner authorized PostgreSQL catalogs for reusable project
+  metadata on 2026-12-04. [ADR-0374](../adr/0374-project-tables.md) covers creation,
+  updates and read-back from owner chat.
+
 - **Code mode — ADR-0342:** On 2026-11-21 the owner asked for code mode on the
   existing Docker sandbox and authorized its implementation.
   [The decision](../adr/0342-code-mode-over-the-sandbox-bridge.md) adds
