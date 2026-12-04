@@ -2391,7 +2391,23 @@ This pauses ordinary proposal publication too. If suspending GitHub access as
 well, remove the App’s grant for the review branch after the worker stops processing
 proposals. To resume, restore the branch grant first, remove the pause drop-in,
 reload systemd and restart maintenance. Queued drafts retain their retry budget during the pause.
-The separate repair timer controls preparation of new drafts.
+The separate repair timer controls preparation of new drafts. Keep the pause
+in place for the entire rollback to a release without this publisher. Pending
+drafts remain readable there. Its ordinary proposal worker cannot settle a
+repair.
+
+If a worker stopped between reserving and sending a ref update, or lost the
+reply, the owner can recover the prepared commit on GitHub. Get its full SHA
+from the case's `Prepared GitHub commit` line in `agent run review-repair CASE_UUID`.
+Open that commit in the configured GitHub repository and verify its two files
+and test evidence. To accept it, fetch that SHA in a clean checkout and push
+`git push origin <prepared-sha>:refs/heads/dev-veetbot` without force.
+A late original request targets the same commit. If the branch has advanced
+and the push is rejected, review the intervening changes first. For unrelated
+changes, cherry-pick the prepared commit on the current branch, preserving its
+case trailer and exact tested files, and push normally. Maintenance recognizes
+the matching commit and settles the case on its next reconciliation. A conflict
+in a tested file needs a newly tested change.
 
 From the release directory with the protected reliability and release settings,
 `agent run review-repair` lists recent cases. Use

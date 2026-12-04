@@ -303,6 +303,9 @@ async def read_repair_review(
                     report.append(f"GitHub {REPAIR_BRANCH} commit {draft.proposal.commit_sha}")
                     if draft.proposal.last_error == "branch_changed":
                         report.append("The tested files changed after publication.")
+                elif reserved := draft.proposal.reserved_ref:
+                    report.append("GitHub publication is unconfirmed.")
+                    report.append(f"Prepared GitHub commit {reserved[1]}")
                 elif draft.proposal.last_error:
                     report.append(f"GitHub publication: {draft.proposal.last_error}")
                 else:

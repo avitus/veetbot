@@ -141,9 +141,7 @@ class CodeProposalWorker:
                     proposal = guarded.proposal
 
                 sha = await self._publish_repair(draft, dispatched)
-                opened = proposal.model_copy(
-                    update={"commit_sha": sha, "last_error": None, "ref_dispatch_version": None}
-                )
+                opened = proposal.model_copy(update={"commit_sha": sha, "last_error": None})
             else:
                 opened = self._opened(proposal, await self._publisher.publish(draft))
         except PublishedRepairChangedError as changed:
@@ -151,11 +149,13 @@ class CodeProposalWorker:
                 update={
                     "commit_sha": changed.commit_sha,
                     "last_error": "branch_changed",
-                    "ref_dispatch_version": None,
                 }
             )
         except Exception as error:
             category = _failure_category(error)
+            reservation = proposal.reserved_ref
+            if reservation and category not in (_REFUSED, "github_preflight_unavailable"):
+                category = "branch_unconfirmed"
             logger.warning(
                 "code_proposal_publish_failed",
                 extra={"draft_id": str(draft.id), "category": category},
@@ -180,7 +180,9 @@ class CodeProposalWorker:
                 # without spending another write attempt or sending duplicate alerts.
                 pending = proposal.model_copy(
                     update={
-                        "last_error": "branch_unconfirmed",
+                        "last_error": f"ref_waiting:{reservation[0]}:{reservation[1]}"
+                        if reservation
+                        else "branch_unconfirmed",
                         "attempts": max(proposal.attempts, _MAXIMUM_ATTEMPTS),
                         "next_attempt_at": self._clock.now() + timedelta(hours=6),
                     }

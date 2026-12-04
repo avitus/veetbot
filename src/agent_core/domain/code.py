@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 from collections.abc import Mapping
 from datetime import datetime
 from enum import StrEnum
@@ -58,10 +59,17 @@ class CodeProposal(BaseModel):
     attempts: int = Field(default=0, ge=0)
     next_attempt_at: datetime
     last_error: str | None = Field(default=None, max_length=500)
-    ref_dispatch_version: int | None = Field(default=None, ge=1, exclude_if=lambda v: v is None)
     commit_sha: str | None = None
     pull_number: int | None = None
     pull_url: str | None = None
+
+    @property
+    def reserved_ref(self) -> tuple[int, str] | None:
+        """Keep the attempt and object identity in the rollback-compatible status field."""
+        match = re.fullmatch(
+            r"ref_(?:dispatched|waiting):([1-9][0-9]*):([0-9a-f]{40})", self.last_error or ""
+        )
+        return (int(match[1]), match[2]) if match else None
 
 
 class CodeDraft(BaseModel):

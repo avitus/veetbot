@@ -36,7 +36,7 @@ class RepairBranchPublication:
         owner_names: tuple[str, ...],
         clock: Clock,
         reconcile: Callable[[CodeDraft, RepairProof], Awaitable[str | None]],
-        push: Callable[[CodeDraft, RepairProof, Callable[[], Awaitable[None]]], Awaitable[str]],
+        push: Callable[[CodeDraft, RepairProof, Callable[[str], Awaitable[None]]], Awaitable[str]],
     ) -> None:
         self.owner = owner
         self.uow_factory = uow_factory
@@ -92,11 +92,11 @@ class RepairBranchPublication:
                 controls=receipt["controls"],
                 controls_passed=receipt["controls_passed"],
             )
-            dispatch = proposal.ref_dispatch_version
+            dispatch = proposal.reserved_ref
             outstanding = (
                 dispatch is not None
                 and await uow.process_events.get_by_derivation(
-                    f"ops.repair.ref_rejected:{draft.id}:{dispatch}"
+                    f"ops.repair.ref_rejected:{draft.id}:{dispatch[0]}"
                 )
                 is None
             )
@@ -139,14 +139,16 @@ class RepairBranchPublication:
 
         reserved: CodeDraft | None = None
 
-        async def record_dispatch() -> None:
+        async def record_dispatch(sha: str) -> None:
             nonlocal reserved
             version = draft.version + 1
             guarded = draft.model_copy(
                 update={
                     "version": version,
                     "updated_at": self.clock.now(),
-                    "proposal": proposal.model_copy(update={"ref_dispatch_version": version}),
+                    "proposal": proposal.model_copy(
+                        update={"last_error": f"ref_dispatched:{version}:{sha}"}
+                    ),
                 }
             )
             # This CAS grants exactly one ref request, even if the sweep's lock

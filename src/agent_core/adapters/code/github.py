@@ -196,7 +196,7 @@ class GitHubCodeProposals:
         self,
         draft: CodeDraft,
         proof: RepairProof,
-        before_ref: Callable[[], Awaitable[None]] | None = None,
+        before_ref: Callable[[str], Awaitable[None]] | None = None,
     ) -> str:
         """Append only the verified paths to the owner-designated review branch."""
         case_id = proof.case_id
@@ -267,12 +267,19 @@ class GitHubCodeProposals:
             accept=(201,),
         )
         sha = str(commit.json()["sha"])
+        if not re.fullmatch(r"[0-9a-f]{40}", sha):
+            raise WidgetRepositoryUnavailableError("GitHub returned an invalid prepared commit.")
+
+        async def reserve() -> None:
+            if before_ref is not None:
+                await before_ref(sha)
+
         if exists:
             await self._request(
                 "PATCH",
                 f"/git/refs/heads/{REPAIR_BRANCH}",
                 json_body={"sha": sha, "force": False},
-                before_send=before_ref,
+                before_send=reserve if before_ref is not None else None,
             )
         else:
             await self._request(
@@ -280,7 +287,7 @@ class GitHubCodeProposals:
                 "/git/refs",
                 json_body={"ref": f"refs/heads/{REPAIR_BRANCH}", "sha": sha},
                 accept=(201,),
-                before_send=before_ref,
+                before_send=reserve if before_ref is not None else None,
             )
         return sha
 

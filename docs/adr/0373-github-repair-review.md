@@ -15,6 +15,9 @@ release and passing controls to the durable repair receipt. It screens the
 added lines and the commit message with the existing offline publication screen
 before its first GitHub request. After preparing Git objects and obtaining the installation token, the publisher
 reserves one ref request by comparing and advancing the durable draft version.
+The existing proposal status records the version and prepared Git commit SHA so
+that older releases can still decode a pending draft. The owner can recover the
+prepared object on GitHub after the publisher stops mid-request.
 A stale worker cannot reserve a request. After a reservation, successors only
 inspect branch history unless GitHub explicitly rejected that specific request.
 The rejection receipt names the reserved version, so a late response cannot

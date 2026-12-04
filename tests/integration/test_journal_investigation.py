@@ -202,11 +202,15 @@ async def test_unavailable_journal_preserves_queue_alarms_and_reports_incomplete
         await engine.dispose()
 
 
-@pytest.mark.parametrize(("verified", "edited"), [(True, False), (True, True), (False, False)])
+@pytest.mark.parametrize(
+    ("verified", "edited", "interrupted"),
+    [(True, False, False), (True, True, False), (True, True, True), (False, False, False)],
+)
 async def test_first_error_claim_and_review_are_owned_atomic_and_idempotent(
     monkeypatch: pytest.MonkeyPatch,
     verified: bool,
     edited: bool,
+    interrupted: bool,
 ) -> None:
     import hashlib
     from datetime import timedelta
@@ -472,7 +476,48 @@ async def test_first_error_claim_and_review_are_owned_atomic_and_idempotent(
                 assert await first == 1
                 head = landed = remote.refs["refs/heads/dev-veetbot"]
             else:
-                landed = await publication.publish(draft)
+                if interrupted:
+
+                    def stop_sender() -> None:
+                        raise RuntimeError("process stopped before delivery")
+
+                    remote.before_create_ref = stop_sender
+                    with pytest.raises(RuntimeError, match="process stopped"):
+                        await publication.publish(draft)
+                    assert "refs/heads/dev-veetbot" not in remote.refs
+                    assert await publisher.run_once() == 0
+                    sweep_clock.advance(timedelta(days=1))
+                    recovery_report = await bootstrap.operator_repair_review(
+                        UUID(receipt["case_id"])
+                    )
+                    line = next(
+                        (
+                            x
+                            for x in recovery_report.splitlines()
+                            if x.startswith("Prepared GitHub commit ")
+                        ),
+                        "",
+                    )
+                    assert line, "Owner needs the prepared commit after an interrupted dispatch"
+                    landed = line.removeprefix("Prepared GitHub commit ")
+                    assert remote.files_at(landed) == draft.files
+                    remote.refs["refs/heads/dev-veetbot"] = landed
+                else:
+                    landed = await publication.publish(draft)
+                async with engine.connect() as connection:
+                    stored = await connection.scalar(text("select proposal from code_drafts"))
+                    # The previous release forbids extra fields when reading a draft.
+                    assert set(stored) <= {
+                        "title",
+                        "body",
+                        "branch",
+                        "attempts",
+                        "next_attempt_at",
+                        "last_error",
+                        "commit_sha",
+                        "pull_number",
+                        "pull_url",
+                    }
                 test_path = f"tests/unit/test_incident_{UUID(receipt['case_id']).hex}.py"
                 head = remote.commit_as_person(
                     {test_path: "# owner revision"},
