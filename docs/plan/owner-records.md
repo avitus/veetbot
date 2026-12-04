@@ -996,3 +996,16 @@ existing requirement.
 - Whether the catalog should name the unit of a one-component series inline
   (`weight (kg)`) or after the count; the renderer above does the former and
   a change is a renderer change, not a contract change.
+
+## Project catalogs
+
+[ADR-0374](../adr/0374-project-tables.md) extends PostgreSQL owner installations
+with project tables alongside numeric series. Use `records.write_table` to create
+a named catalog and save keyed rows, and `records.read_table` to list catalogs,
+page through rows or read a key before correcting its fields.
+The records-enabled PostgreSQL general agent advertises both tools in its
+instructions and reaches them through `tool.call`. A new chat picks up the
+new agent version after release. The migration reserves the private
+`veetbot_projects` schema. If the worker and migration use different database
+roles, grant only the owner-serving worker USAGE and CREATE in that schema.
+Keep this schema in database backups. Downgrade refuses while it contains tables.

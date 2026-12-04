@@ -1,3 +1,4 @@
+# ADR-0374: The owner authorized agent-created PostgreSQL project tables.
 # ADR-0371: Owner-authorized W3 continuation enforces composed privacy across
 # pinned extraction scopes. No content-scope, authority or gate expansion.
 # ADR-0369: Owner-authorized W3 continuation adds bounded informational

@@ -30,6 +30,19 @@ from agent_core.ports.persistence import RepositoryUnitOfWork, UnitOfWorkFactory
 _ROUTINE_LABELS = frozenset({"INBOX", "UNREAD", "STARRED", "IMPORTANT"})
 
 
+# Only an affirmative owner instruction can cover new private rows taken from
+# outside the conversation. Existing rows still need their reviewed revision.
+_PROJECT_IMPORT = re.compile(
+    r"(?:please\s+)?(?:store|save|record|persist|put)\s+(?:(?:the|this|my|these)\s+)?"
+    r"(?:(?:video|editing|project|clip|reel|source|footage)\s+){0,4}"
+    r"(?:data|metadata|catalog|inventory|rows|clips|records)\s+"
+    r"(?:in|into|to)\s+(?:(?:a|the|your|my|our|its)\s+)?"
+    r"(?:(?:veetbot(?:'s)?|postgres(?:ql)?|project)\s+){0,2}"
+    r"(?:database|table|postgres(?:ql)?)[.!]?",
+    re.IGNORECASE,
+)
+
+
 def _organizing(arguments: dict[str, Any]) -> bool:
     threads = arguments.get("thread_ids")
     if (
@@ -260,6 +273,12 @@ class OwnerRequestAuthorizer:
             and not turn.conversation_untrusted
         ):
             operation = "private_series"
+        elif (
+            action.name == "records.write_table"
+            and action.target.kind == "in_process"
+            and action.side_effect is SideEffectClass.EXTERNAL_WRITE
+        ):
+            operation = "private_table"
         elif native_sms:
             recipient, body = action.arguments.get("recipient"), action.arguments.get("body")
             if (
@@ -303,6 +322,14 @@ class OwnerRequestAuthorizer:
                 return refused
             if operation == "canvas_read" and await magicpath_login(uow, principal) is None:
                 return refused
+            if operation == "private_table" and (
+                turn.conversation_untrusted or action.origin_trust is not TrustLevel.USER
+            ):
+                instruction = owner_message_instruction(newest.payload.get("content")).strip()
+                if not _PROJECT_IMPORT.fullmatch(instruction) or any(
+                    row.get("expected_revision", 0) != 0 for row in action.arguments["rows"]
+                ):
+                    return refused
             if operation == "private_series":
                 name = action.arguments.get("series")
                 instruction = owner_message_instruction(newest.payload.get("content"))
