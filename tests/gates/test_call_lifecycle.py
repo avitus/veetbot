@@ -642,14 +642,47 @@ async def test_waiting_for_session_admission_leaves_other_chat_free_to_call(
                 yield chat
 
         monkeypatch.setattr(uow.sessions, "admission", signal_admission)
-        async with admission(owner_call.session_id, principal()):
-            waiting = asyncio.create_task(
-                service.invoke(owner_call, "bland_call", "start_call", arguments(), accepted)
-            )
-            await asyncio.wait_for(entered.wait(), 2)
-            other = await service.invoke(
-                other_chat, "bland_call", "start_call", arguments(), accepted
-            )
-    retired = await waiting
+        async with asyncio.TaskGroup() as tasks:
+            async with admission(owner_call.session_id, principal()):
+                waiting = tasks.create_task(
+                    service.invoke(owner_call, "bland_call", "start_call", arguments(), accepted)
+                )
+                async with asyncio.timeout(2):
+                    await entered.wait()
+                    other = await service.invoke(
+                        other_chat, "bland_call", "start_call", arguments(), accepted
+                    )
+            retired = await asyncio.wait_for(waiting, 2)
     assert not other.is_error and retired.is_error
     assert submitted == [str(other_chat.invocation_id)]
+
+
+@pytest.mark.parametrize("earlier_sender", [False, True])
+async def test_reservation_teardown_failure_retires_only_its_own_attempt(
+    monkeypatch: pytest.MonkeyPatch, earlier_sender: bool
+) -> None:
+    clock, factory = await memory_uow_factory()
+    service = CallService(factory, clock, principal(), call_configuration())
+    context = tool_context()
+    submitted = []
+
+    async def accepted(args: dict[str, Any]) -> MCPCallResult:
+        submitted.append(args["request_id"])
+        return MCPCallResult(structured={"provider_call_id": CALL_ID, "status": "accepted"})
+
+    if earlier_sender:
+        await service.invoke(context, "bland_call", "start_call", arguments(), accepted)
+    reserve = service._reserve_dispatch
+
+    async def fail_after_commit(*args: Any) -> Any:
+        await reserve(*args)
+        raise TimeoutError
+
+    monkeypatch.setattr(service, "_reserve_dispatch", fail_after_commit)
+    with pytest.raises(TimeoutError):
+        await service.invoke(context, "bland_call", "start_call", arguments(), accepted)
+    async with factory() as uow:
+        record = await uow.calls.get(principal(), "dispatch", str(context.invocation_id))
+    assert record and record.payload["active"] is earlier_sender
+    assert record.payload["status"] == ("accepted" if earlier_sender else "not_dispatched")
+    assert len(submitted) == int(earlier_sender)

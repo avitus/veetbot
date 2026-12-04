@@ -1373,8 +1373,19 @@ release cannot serve project-table requests while the schema is parked.
    `f51e92b047c3`, and `veetbot_projects_parked` is unused. Take and verify a
    current database backup that includes the catalogs. Record the catalog
    relation OIDs and the worker-role preflight from [Owner records](plan/owner-records.md).
-2. As the schema owner or migration administrator, park the populated schema
-   and provide the migration with an empty one in a single transaction.
+2. Use the same effective database role for parking and for the outgoing
+   release's Alembic downgrade. It must own the populated schema and have
+   CREATE on the database, or be a suitably privileged administrator. Confirm
+   the following checks pass as that role. It will own the empty replacement
+   schema it creates, which allows the downgrade to drop it.
+
+   ```sql
+   SELECT pg_has_role(current_user, nspowner, 'USAGE') AS can_act_as_owner,
+          has_database_privilege(current_database(), 'CREATE') AS can_create_schema
+   FROM pg_namespace WHERE nspname = 'veetbot_projects';
+   ```
+
+   Park the populated schema and create the empty replacement in one transaction.
 
    ```sql
    BEGIN;

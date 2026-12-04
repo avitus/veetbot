@@ -7,6 +7,7 @@ import hashlib
 import hmac
 import json
 import logging
+import secrets
 from collections.abc import Awaitable, Callable
 from contextlib import nullcontext
 from datetime import datetime, timedelta
@@ -15,6 +16,7 @@ from uuid import NAMESPACE_URL, UUID, uuid5
 
 from agent_core.domain.agents import Principal
 from agent_core.domain.calls import (
+    CALL_AWAITING_ADMISSION,
     CALL_DISPATCH_INTERRUPTED,
     CALL_SUPERSEDED,
     MAX_CALLBACK_BYTES,
@@ -129,7 +131,10 @@ class CallService:
             arguments = owner_call_arguments(arguments, context.owner_call_brief)
         key = str(context.invocation_id)
         fingerprint = hashlib.sha256(json.dumps(arguments, sort_keys=True).encode()).hexdigest()
+        # A private attempt token fences cleanup across commit and connection teardown.
+        attempt_token = secrets.token_hex(16)
         reservation: dict[str, Any] = {
+            "attempt_token": attempt_token,
             "fingerprint": fingerprint,
             "account_id": self.configuration.account_id,
             "config_revision": self.configuration.revision,
@@ -140,20 +145,25 @@ class CallService:
             "session_id": str(context.session_id),
             "follow_up": CALL_FOLLOW_UP_WANTED,
         }
-        reserved_here = False
         try:
             await context.mark_effect_sent()
             existing = await self._reserve_dispatch(context, key, reservation, cancellation)
             if existing is not None:
                 return existing
-            reserved_here = True
             cancellation.raise_if_cancelled()
         except BaseException:
             async with self.uow_factory() as uow, uow.calls.lock(self.owner):
                 row = await uow.calls.get(self.owner, "dispatch", key)
                 # A concurrent or earlier sender may own this invocation. Only
                 # settle an absent record or the reservation this attempt acquired.
-                if row is None or reserved_here:
+                if (
+                    row is None
+                    or row.payload.get("status") == CALL_AWAITING_ADMISSION
+                    or (
+                        row.payload.get("status") == "uncertain"
+                        and row.payload.get("attempt_token") == attempt_token
+                    )
+                ):
                     await self._put(
                         uow.calls,
                         "dispatch",
@@ -227,7 +237,19 @@ class CallService:
             uow.calls.lock(self.owner),
         ):
             previous = await uow.calls.get(self.owner, "dispatch", key)
-            if previous is not None:
+            if previous is not None and previous.payload.get("status") == CALL_AWAITING_ADMISSION:
+                if (
+                    seed is None
+                    or previous.payload.get("run_id") != str(context.run_id)
+                    or previous.payload.get("session_id") != str(context.session_id)
+                ):
+                    return failure("bland.approval_changed")
+            elif previous is not None:
+                if (
+                    previous.undispatched_reason == CALL_DISPATCH_INTERRUPTED
+                    and "fingerprint" not in previous.payload
+                ):
+                    return failure(CALL_DISPATCH_INTERRUPTED)
                 if previous.payload.get("fingerprint") != reservation["fingerprint"]:
                     return failure("bland.approval_changed")
                 provider_id = previous.payload.get("provider_call_id")
@@ -252,6 +274,18 @@ class CallService:
                 )
                 return failure(CALL_SUPERSEDED)
             if await uow.calls.list(self.owner, "dispatch", limit=1, active=True):
+                if previous is not None:
+                    await self._put(
+                        uow.calls,
+                        "dispatch",
+                        key,
+                        {
+                            **reservation,
+                            "active": False,
+                            "status": "not_dispatched",
+                            "reason": "bland.busy",
+                        },
+                    )
                 return failure("bland.busy")
             cancellation.raise_if_cancelled()
             await self._put(

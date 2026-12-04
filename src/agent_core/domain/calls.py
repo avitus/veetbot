@@ -15,6 +15,7 @@ from agent_core.domain.security import contains_credential
 MAX_CALLBACK_BYTES = 262_144
 OWNER_CALL_AUTHORIZATION_KIND = "owner_call_request"
 CALL_DISPATCH_INTERRUPTED = "bland.dispatch_interrupted"
+CALL_AWAITING_ADMISSION = "awaiting_admission"
 CALL_SUPERSEDED = "bland.owner_request_superseded"
 
 
@@ -134,7 +135,7 @@ class CallRecord(BaseModel):
             return CALL_SUPERSEDED
         if reason == CALL_DISPATCH_INTERRUPTED:
             return CALL_DISPATCH_INTERRUPTED
-        return "bland.dispatch_rejected"
+        return "bland.busy" if reason == "bland.busy" else "bland.dispatch_rejected"
 
     @field_validator("payload")
     @classmethod

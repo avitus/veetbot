@@ -1067,3 +1067,44 @@ async def test_call_admission_timeout_reports_retryable_unsent_call(
         expected = "bland.dispatch_interrupted" if recover else "tool.timeout"
         assert invocation.outcome and invocation.outcome.reason_code == expected
         assert invocation.outcome.retryable
+
+
+async def test_worker_loss_before_call_admission_recovers_without_an_unknown_outcome(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    factory = await call_factory()
+    script = FakeModelScript(
+        turns=[
+            ScriptedTurn(
+                tool_calls=[
+                    ScriptedToolCall(name="mcp.bland_call.start_call", arguments=arguments())
+                ],
+                stop_reason=StopReason.TOOL_USE,
+            ),
+            ScriptedTurn(text="The call did not start."),
+        ]
+    )
+    async with build(
+        settings=call_settings(), script=script, sequential_ids=True, mcp_client_factory=factory
+    ) as app:
+        service_call = app.mcp._call_interceptor
+        delayed = []
+
+        async def lost_worker(*args: Any) -> Any:
+            delayed.append(args)
+            raise RuntimeError("Worker stopped before entering the call service")
+
+        # Lose the worker after the watermark and before CallService can run cleanup.
+        monkeypatch.setattr(app.mcp, "_call_interceptor", lost_worker)
+        _restart_before_tool_result(monkeypatch)
+        run_id = await app.runs.submit(f"Call {RECIPIENT} and ask about lunch.")
+        await app.runs.wait_terminal(run_id)
+        async with app.uow_factory() as uow:
+            [invocation] = await uow.invocations.list_for_run(run_id, app.principal)
+        assert placed(factory) == 0
+        assert invocation.outcome and invocation.outcome.reason_code == "bland.dispatch_interrupted"
+        assert invocation.outcome.retryable
+        assert service_call is not None
+        late = await service_call(*delayed[0])
+        assert late.is_error and late.structured == {"effect_status": "not_applied"}
+        assert placed(factory) == 0

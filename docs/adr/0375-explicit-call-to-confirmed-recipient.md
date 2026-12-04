@@ -30,7 +30,11 @@ arguments hash and audit the effective brief. Existing policy denials, the
 operator switch and the dispatch reservation still apply. At dispatch, serialize
 the request with session admission and check both queued follow-ups and the
 latest owner message before claiming the owner-wide active call slot. A later
-instruction retires the unsent call, including during worker recovery. If admission
+instruction admitted before the active reservation commits retires the call,
+including during worker recovery. An instruction admitted after that commit
+can arrive before the provider receives the call and does not cancel it.
+The executor records an inactive dispatch alongside its effect watermark so
+recovery can retire a request still waiting for admission. If admission
 is interrupted before provider submission, the service records that outcome.
 Timeout handling and recovery use this record to report a retryable failure.
 An unconfirmed provider submission remains uncertain. Write
