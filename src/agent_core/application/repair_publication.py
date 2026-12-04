@@ -10,7 +10,13 @@ from uuid import UUID, uuid5
 from agent_core.application.cockpit import screen_names, screen_settings_values
 from agent_core.application.code_drafts import CodeDrafts
 from agent_core.domain.agents import Principal
-from agent_core.domain.code import CodeDraft, RepairProof, draft_digest, repair_commit_message
+from agent_core.domain.code import (
+    CodeDraft,
+    RepairProof,
+    draft_digest,
+    repair_commit_message,
+    repair_object_upload_key,
+)
 from agent_core.domain.errors import ConflictError
 from agent_core.domain.events import ProcessEvent
 from agent_core.ports.cockpit import WidgetRepositoryUnavailableError
@@ -39,7 +45,9 @@ class RepairBranchPublication:
         owner_names: tuple[str, ...],
         clock: Clock,
         reconcile: Callable[[CodeDraft, RepairProof], Awaitable[str | None]],
-        push: Callable[[CodeDraft, RepairProof, Callable[[str], Awaitable[None]]], Awaitable[str]],
+        push: Callable[
+            [CodeDraft, RepairProof, Callable[[str | None], Awaitable[None]]], Awaitable[str]
+        ],
     ) -> None:
         self.owner = owner
         self.uow_factory = uow_factory
@@ -72,7 +80,7 @@ class RepairBranchPublication:
     async def publish(
         self,
         draft: CodeDraft,
-        on_dispatch: Callable[[CodeDraft], None] | None = None,
+        on_version_change: Callable[[CodeDraft], None] | None = None,
     ) -> str:
         proposal = draft.proposal
         if (
@@ -161,34 +169,54 @@ class RepairBranchPublication:
         if findings:
             raise ConflictError("The publication screen refused the repair.")
 
+        current = draft
         reserved: CodeDraft | None = None
 
-        async def record_dispatch(sha: str) -> None:
-            nonlocal reserved
+        async def authorize(sha: str | None) -> None:
+            """Fence the content transfer first and the specific ref mutation separately."""
+            nonlocal current, reserved
             if self._pending_rejections:
                 raise RepairPreflightUnavailableError(
                     "A previous rejection is awaiting persistence."
                 )
-            version = draft.version + 1
-            guarded = draft.model_copy(
-                update={
-                    "version": version,
-                    "updated_at": self.clock.now(),
-                    "proposal": proposal.model_copy(
-                        update={"last_error": f"ref_dispatched:{version}:{sha}"}
-                    ),
-                }
+            version = current.version + 1
+            now = self.clock.now()
+            progress = (
+                proposal
+                if sha is None
+                else proposal.model_copy(update={"last_error": f"ref_dispatched:{version}:{sha}"})
             )
-            # This CAS grants exactly one ref request, even if the sweep's lock
-            # session is lost. Successors can only observe an outstanding grant.
+            guarded = current.model_copy(
+                update={"version": version, "updated_at": now, "proposal": progress}
+            )
             async with self.uow_factory() as uow:
-                await uow.code_drafts.put(guarded, expected_version=draft.version)
-            reserved = guarded
-            if on_dispatch is not None:
-                on_dispatch(guarded)
+                await uow.code_drafts.put(guarded, expected_version=current.version)
+                if sha is None:
+                    key = repair_object_upload_key(draft)
+                    await uow.process_events.append(
+                        ProcessEvent(
+                            id=uuid5(draft.id, key),
+                            event_type="ops.repair.objects_authorized",
+                            created_at=now,
+                            derivation_key=key,
+                            actor_type="operator",
+                            actor_id=draft.principal_id,
+                            payload={
+                                "case_id": str(case),
+                                "tenant_id": draft.tenant_id,
+                                "principal_id": draft.principal_id,
+                                "digest": draft_digest(draft),
+                            },
+                        )
+                    )
+            current = guarded
+            if sha is not None:
+                reserved = guarded
+            if on_version_change is not None:
+                on_version_change(guarded)
 
         try:
-            return await self.push(draft, proof, record_dispatch)
+            return await self.push(draft, proof, authorize)
         except RepairRefRejectedError:
             if reserved is None:
                 raise

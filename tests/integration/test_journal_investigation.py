@@ -207,6 +207,7 @@ async def test_unavailable_journal_preserves_queue_alarms_and_reports_incomplete
     [
         (True, False, None),
         (True, False, "withdraw"),
+        (True, False, "withdraw-upload"),
         (True, True, None),
         (True, True, "recover"),
         (True, True, "close"),
@@ -439,12 +440,24 @@ async def test_first_error_claim_and_review_are_owned_atomic_and_idempotent(
                         and queued.proposal.last_error == "github_preflight_unavailable"
                     )
                 sweep_clock.advance(timedelta(days=1))
-                if interrupted == "withdraw":
+                if interrupted in ("withdraw", "withdraw-upload"):
                     from typer.testing import CliRunner
 
                     from agent_core.cli.main import app as cli
 
                     command = ["run", "review-repair", receipt["case_id"], "--withdraw"]
+                    if interrupted == "withdraw-upload":
+                        # Lose the reply from the content upload before a ref was reserved.
+                        remote.fail_next("POST", f"/repos/{OWNER}/{NAME}/git/trees", "lost")
+                        assert await publisher.run_once() == 0
+                        sweep_clock.advance(timedelta(days=1))
+                        async with app.uow_factory() as uow:
+                            queued = await uow.code_drafts.get(PRINCIPAL, receipt["slug"])
+                    previous_uploads = sum(
+                        r.method == "POST"
+                        and r.path.endswith(("/git/trees", "/git/commits", "/git/refs"))
+                        for r in remote.requests
+                    )
                     wrong_action = await asyncio.to_thread(
                         CliRunner().invoke, cli, [*command[:-1], "--close-unconfirmed"]
                     )
@@ -452,10 +465,23 @@ async def test_first_error_claim_and_review_are_owned_atomic_and_idempotent(
                     for _ in range(2):
                         withdrawn = await asyncio.to_thread(CliRunner().invoke, cli, command)
                         assert withdrawn.exit_code == 0 and "Withdrawn by owner" in withdrawn.output
+                        if interrupted == "withdraw-upload":
+                            assert "GitHub may hold screened repair objects." in withdrawn.output
+                            assert previous_uploads == 1
+                        else:
+                            assert "No repair object upload was authorized." in withdrawn.output
+                            assert previous_uploads == 0
                     assert await publisher.run_once() == 0
                     with pytest.raises(ConflictError):
                         await publication.publish(queued)
-                    assert not any(r.path.endswith("/git/refs") for r in remote.requests)
+                    assert (
+                        sum(
+                            r.method == "POST"
+                            and r.path.endswith(("/git/trees", "/git/commits", "/git/refs"))
+                            for r in remote.requests
+                        )
+                        == previous_uploads
+                    )
                     return
                 screen.screen.side_effect = CodeScreenUnavailableError("temporarily offline")
                 assert await publisher.run_once() == 0
@@ -476,11 +502,18 @@ async def test_first_error_claim_and_review_are_owned_atomic_and_idempotent(
                     PostgresProcessEventRepository,
                 )
 
+                append_event = PostgresProcessEventRepository.append
+
+                async def fail_receipt(repo: PostgresProcessEventRepository, event: Any) -> Any:
+                    if event.event_type == "ops.repair.ref_rejected":
+                        raise OSError("journal unavailable")
+                    return await append_event(repo, event)
+
                 with monkeypatch.context() as write_outage:
                     write_outage.setattr(
                         PostgresProcessEventRepository,
                         "append",
-                        AsyncMock(side_effect=OSError("journal unavailable")),
+                        fail_receipt,
                     )
                     write_outage.setattr(
                         publisher, "_save", AsyncMock(side_effect=OSError("outbox unavailable"))

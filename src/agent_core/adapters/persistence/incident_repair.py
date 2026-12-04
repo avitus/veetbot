@@ -17,6 +17,7 @@ from agent_core.domain.code import (
     CodeDraftState,
     CodeProposal,
     draft_digest,
+    repair_object_upload_key,
     repair_publication_result_key,
 )
 from agent_core.domain.errors import ConflictError, NotFoundError
@@ -324,6 +325,7 @@ async def review_repair_case(
                     ),
                     expected_version=draft.version,
                 )
+                uploaded = await events.get_by_derivation(repair_object_upload_key(draft))
                 settled = ProcessEvent(
                     id=uuid5(draft.id, result_key),
                     event_type="ops.repair.publication.settled",
@@ -338,6 +340,7 @@ async def review_repair_case(
                         },
                         "reason": "owner_withdrew" if withdraw else "owner_closed_unconfirmed",
                         "prepared_sha": reserved[1] if reserved else None,
+                        "object_upload_authorized": uploaded is not None,
                         "commit_sha": None,
                     },
                 )
@@ -352,6 +355,11 @@ async def review_repair_case(
             ):
                 if settled.payload["reason"] == "owner_withdrew":
                     report.append("Withdrawn by owner. There is no outstanding GitHub ref request.")
+                    report.append(
+                        "No repair object upload was authorized."
+                        if settled.payload.get("object_upload_authorized") is False
+                        else "GitHub may hold screened repair objects."
+                    )
                     return "\n".join(report)
                 if settled.payload["reason"] == "owner_closed_unconfirmed":
                     report.extend(

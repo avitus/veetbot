@@ -2414,8 +2414,11 @@ draft, stops further reconciliation, and preserves the prepared SHA and owner
 decision in the case history. An earlier request could still land on GitHub.
 Inspect the branch there before making a subsequent change. To withdraw a queued
 repair before a ref request is outstanding, use `agent run review-repair
-CASE_UUID --withdraw`. The draft-version check also fences workers that had
-already started preparing a Git object. A release filesystem or screening outage
+CASE_UUID --withdraw`. The receipt records whether the publisher had already authorized uploading
+the screened tree and commit to GitHub. If withdrawal wins that version check,
+the worker cannot upload repair files. An upload already authorized may finish
+after withdrawal and leave unreferenced objects on GitHub. A second version
+check prevents an unreserved ref update in either case. A release filesystem or screening outage
 leaves an unreserved repair queued for retry or withdrawal.
 
 From the release directory with the protected reliability and release settings,

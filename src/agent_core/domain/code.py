@@ -119,6 +119,10 @@ def draft_digest(draft: CodeDraft) -> str:
     return content_digest(draft.base_release, draft.base_revision, draft.files)
 
 
+def repair_object_upload_key(draft: CodeDraft) -> str:
+    return f"ops.repair.objects_authorized:{draft.id}:{draft_digest(draft)}"
+
+
 def repair_publication_result_key(slug: str, digest: str) -> str:
     return f"ops.repair.publication.result:{slug}:{digest}"
 

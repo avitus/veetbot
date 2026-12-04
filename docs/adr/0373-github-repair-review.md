@@ -13,7 +13,11 @@ The repair transaction queues the tested draft in the existing proposal outbox.
 The maintenance worker compares its files, digest, test SHA-256, owner, case,
 release and passing controls to the durable repair receipt. It screens the
 added lines and the commit message with the existing offline publication screen
-before its first GitHub request. After preparing Git objects and obtaining the installation token, the publisher
+before its first GitHub request. Before uploading the tree and commit, a
+draft-version check atomically records permission to transfer the screened
+content. Withdrawal before this check fences the transfer. Later withdrawal
+records that screened objects might already be on GitHub or still in flight.
+After preparing Git objects and obtaining the installation token, the publisher
 reserves one ref request by comparing and advancing the durable draft version.
 The existing proposal status records the version and prepared Git commit SHA so
 that older releases can still decode a pending draft. The owner can recover the
