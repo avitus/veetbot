@@ -33,7 +33,11 @@ from agent_core.domain.notifications import (
     NotificationSeverity,
 )
 from agent_core.ports.cockpit import WidgetRepositoryUnavailableError
-from agent_core.ports.code import CodeProposalPublisher, PublishedRepairChangedError
+from agent_core.ports.code import (
+    CodeProposalPublisher,
+    PublishedRepairChangedError,
+    RepairWriteUnconfirmedError,
+)
 from agent_core.ports.determinism import Clock
 from agent_core.ports.persistence import UnitOfWorkFactory
 
@@ -54,6 +58,8 @@ def _failure_category(error: Exception) -> str:
     The same rule as the Cockpit's `_retry_reason`, plus the adapter's refusal.
     """
 
+    if isinstance(error, RepairWriteUnconfirmedError):
+        return "branch_unconfirmed"
     if isinstance(error, ConflictError):
         return _REFUSED
     if not isinstance(error, WidgetRepositoryUnavailableError):
@@ -130,7 +136,7 @@ class CodeProposalWorker:
             if (
                 proposal.branch == REPAIR_BRANCH
                 and category != _REFUSED
-                and proposal.attempts + 1 >= _MAXIMUM_ATTEMPTS
+                and (category == "branch_unconfirmed" or proposal.attempts + 1 >= _MAXIMUM_ATTEMPTS)
             ):
                 # Stop writing. A delayed lookup can settle an ambiguous ref update
                 # without spending another write attempt or sending duplicate alerts.

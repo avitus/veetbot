@@ -12,7 +12,7 @@ from agent_core.domain.agents import Principal
 from agent_core.domain.code import CodeDraft, RepairProof, draft_digest, repair_commit_message
 from agent_core.domain.errors import ConflictError
 from agent_core.domain.events import ProcessEvent
-from agent_core.ports.code import CodeScreen
+from agent_core.ports.code import CodeScreen, RepairWriteUnconfirmedError
 from agent_core.ports.determinism import Clock
 from agent_core.ports.persistence import UnitOfWorkFactory
 
@@ -82,11 +82,18 @@ class RepairBranchPublication:
             intent_key = f"ops.repair.publication.attempt:{case}:{draft_digest(draft)}"
             attempted = await uow.process_events.get_by_derivation(intent_key)
         if attempted is not None:
-            landed = await self.reconcile(draft, proof)
+            try:
+                landed = await self.reconcile(draft, proof)
+            except ConflictError as error:
+                raise RepairWriteUnconfirmedError(
+                    "The attempted write could not be confirmed."
+                ) from error
             if landed is not None:
                 return landed
+            if read_only:
+                raise RepairWriteUnconfirmedError("The attempted write is not visible yet.")
         if read_only:
-            raise ConflictError("The write budget ended without a matching published commit.")
+            raise ConflictError("No screened publication attempt was recorded.")
         async with self.uow_factory() as uow:
             names = await screen_names(uow, self.owner, self.owner_names)
             values = await screen_settings_values(uow, self.owner)
@@ -107,6 +114,8 @@ class RepairBranchPublication:
             settings_values=values,
         )
         if findings:
+            if attempted is not None:
+                raise RepairWriteUnconfirmedError("Further writes failed the privacy screen.")
             raise ConflictError("The publication screen refused the repair.")
         if attempted is None:
             async with self.uow_factory() as uow:

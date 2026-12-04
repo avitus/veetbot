@@ -431,6 +431,11 @@ async def test_first_error_claim_and_review_are_owned_atomic_and_idempotent(
                 )
                 assert await publisher.run_once() == 0
                 sweep_clock.advance(timedelta(days=1))
+                # A lookup that predates the ref update cannot prove a lost write failed.
+                with monkeypatch.context() as snapshot:
+                    snapshot.setattr(publication, "reconcile", AsyncMock(return_value=None))
+                    assert await publisher.run_once() == 0
+                sweep_clock.advance(timedelta(days=1))
             screen.screen.return_value = ("new private name",)
             assert await publisher.run_once() == 1 and await publisher.run_once() == 0
             assert remote.refs["refs/heads/dev-veetbot"] == head

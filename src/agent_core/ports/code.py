@@ -18,6 +18,10 @@ from agent_core.domain.code import (
 )
 
 
+class RepairWriteUnconfirmedError(Exception):
+    """A screened write might still land. Only observe the ref from now on."""
+
+
 class PublishedRepairChangedError(Exception):
     """The tested commit is in branch history and the current files have changed."""
 

@@ -1,4 +1,5 @@
 [Unit]
+ConditionPathExists=/opt/veetbot/current/deploy/systemd/veetbot-incident-repair.service
 Description=Prepare a sandbox-tested repair for a newly detected error
 After=veetbot-execution.service
 Requires=veetbot-execution.service

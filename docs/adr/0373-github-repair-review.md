@@ -32,8 +32,9 @@ The final publication receipt records the case’s draft slug, digest, outcome a
 historical SHA alongside the owner notification in one transaction. Reopening
 the draft preserves this audit record. A permanent refusal returns the draft to
 the owner. After write retries run out, an unconfirmed alert is sent once and
-maintenance checks only the branch history every six hours until GitHub yields
-a verdict. This reconciliation cannot write to the branch. Promotion from this branch is a human decision.
+maintenance checks only the branch history every six hours until it finds the published commit. An absent ref or unmatched history is an
+unconfirmed observation while an earlier write might still land. This reconciliation
+cannot write to the branch. Promotion from this branch is a human decision.
 
 ## Verification
 

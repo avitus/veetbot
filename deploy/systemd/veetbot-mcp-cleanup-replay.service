@@ -1,4 +1,5 @@
 [Unit]
+ConditionPathExists=/opt/veetbot/current/deploy/systemd/veetbot-mcp-cleanup-replay.service
 Description=Replay a recurring MCP cleanup error in the release sandbox
 After=veetbot-execution.service
 Requires=veetbot-execution.service

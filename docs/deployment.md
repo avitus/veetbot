@@ -2355,10 +2355,26 @@ and repair timers are active. Check the service journal for the verdict and
 confirm outbox delivery separately. To stop new work, clear the flag and
 disable and stop the timer. An active oneshot can be stopped separately.
 
-Before enabling repair detection, enable the maintenance proposal publisher
-(`AGENT_COCKPIT_ENABLED=1`, `AGENT_CODE_TOOLS_ENABLED=1`,
-`AGENT_CODE_PROPOSALS_ENABLED=1`) with the release source root, offline Cockpit
-builder and existing repository GitHub App configuration. Allow the App to
+Before enabling repair detection, install the maintenance opt-in from the active
+release. Verify `AGENT_COCKPIT_ENABLED=1`, the offline Cockpit builder, and the
+repository GitHub App configuration. As root, run:
+
+```sh
+cd /opt/veetbot/current
+install -m 0600 deploy/ops/incident-repair-publisher-off.env /etc/veetbot/
+install -d -m 0755 /etc/systemd/system/veetbot-maintenance.service.d
+install -m 0644 deploy/ops/incident-repair-publisher.conf \
+  /etc/systemd/system/veetbot-maintenance.service.d/60-incident-repair.conf
+systemctl daemon-reload
+systemctl restart veetbot-maintenance.service
+```
+
+The drop-in starts with publication disabled and reads the active release’s
+publisher settings only when present. Rolling back to an older release
+automatically disables its proposal sweep on restart, preserving queued and
+unconfirmed rows. Returning to a compatible release resumes their processing.
+
+Allow the App to
 create and fast-forward the exact `dev-veetbot` ref. Apply a separate ruleset
 that prohibits force updates and deletion on that ref for every actor, including
 the App and administrators. Confirm the maintenance
@@ -2368,12 +2384,13 @@ owner can look up the tested commit even if someone later changed its files.
 Notifications distinguish those edits, a confirmed push, a blocked update and an
 unconfirmed remote outcome after retries.
 
-To hold queued repairs, set `AGENT_CODE_PROPOSALS_ENABLED=0` for the maintenance
-unit and restart it. Confirm the worker is healthy with its proposal sweep disabled.
+To hold queued repairs, add a later maintenance drop-in that loads
+`EnvironmentFile=/etc/veetbot/incident-repair-publisher-off.env`. Run
+`systemctl daemon-reload` and restart the maintenance unit. Confirm the worker is healthy with its proposal sweep disabled.
 This pauses ordinary proposal publication too. If suspending GitHub access as
 well, remove the App’s grant for the review branch after the worker stops processing
-proposals. To resume, restore the branch grant first, enable the proposal sweep
-and restart maintenance. Queued drafts retain their retry budget during the pause.
+proposals. To resume, restore the branch grant first, remove the pause drop-in,
+reload systemd and restart maintenance. Queued drafts retain their retry budget during the pause.
 The separate repair timer controls preparation of new drafts.
 
 From the release directory with the protected reliability and release settings,
