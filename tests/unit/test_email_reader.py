@@ -1355,6 +1355,34 @@ def test_an_indented_block_led_by_two_dashes_is_code_not_history() -> None:
     assert "Jamie Example" in result and "SELECT 1" in result
 
 
+@pytest.mark.parametrize("attribution_prefix", ["", "> "])
+def test_reply_history_with_a_plain_only_paragraph_reads_once(attribution_prefix: str) -> None:
+    from agent_core.api.email import prepare_reading_text
+
+    note = "Thursday works for me."
+    header = "On Wed, Dec 2, 2026 at 1:15 PM Sam <sam@example.com> wrote:"
+    question = "Could we move our meeting?"
+    detail = "The room is available all afternoon."
+    extra = "Dial-in details from the plain copy."
+    body = f"{note}\n\n{attribution_prefix}{header}\n>\n> {question}\n>\n> {extra}\n>\n> {detail}"
+    html = (
+        f"<p>{note}</p><p>{header.replace('<', '&lt;').replace('>', '&gt;')}</p>"
+        f"<blockquote><p>{question}</p><p>{detail}</p></blockquote>"
+        '<img src="https://example.com/footer.png" alt="Footer">'
+    )
+    result = prepare_reading_text(
+        {
+            "subject": "Meeting",
+            "messages": [{"subject": "Meeting", "body": body, "reader_html": html}],
+        }
+    )
+    message = cast(list[dict[str, str]], result["messages"])[0]
+    for reader in (message["reader_body"], message["reader_image_body"]):
+        assert reader.startswith(f"{note}\n\nOn Wed,")
+        assert reader.count("wrote:") == reader.count(question) == reader.count(detail) == 1
+        assert reader.index(question) < reader.index(extra) < reader.index(detail)
+
+
 def test_reply_alternatives_are_compared_line_by_line() -> None:
     """A link the reader labelled by host, or a repeat shown once, is not missing prose."""
     from agent_core.application.email_reader import merge_image_body

@@ -675,6 +675,23 @@ def reading_body(
     return cleaned
 
 
+def _mime_paragraphs(text: str) -> Iterator[str]:
+    """A blank quoted line separates paragraphs inside a mailer's quoted reply."""
+    paragraph: list[str] = []
+    fence: tuple[str, int] | None = None
+    for line in text.splitlines():
+        _, content = _quoted(line)
+        inside = fence
+        fence = fence_after(content, fence)
+        if content.strip() or inside or fence:
+            paragraph.append(line)
+        elif paragraph:
+            yield "\n".join(paragraph)
+            paragraph = []
+    if paragraph:
+        yield "\n".join(paragraph)
+
+
 def merge_image_body(
     plain: str, rich: str, html_text: str, *, require_overlap: bool = False
 ) -> str:
@@ -729,7 +746,7 @@ def merge_image_body(
     # The plain part in order: the words of what matched, or a missing paragraph.
     plan: list[tuple[bool, str]] = []
     overlaps = False
-    for paragraph in re.split(r"\n\s*\n", plain):
+    for paragraph in _mime_paragraphs(plain):
         whole = held(paragraph)
         if whole:
             overlaps = True
