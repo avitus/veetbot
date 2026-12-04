@@ -15,7 +15,9 @@ from agent_core.domain.events import ProcessEvent
 from agent_core.ports.cockpit import WidgetRepositoryUnavailableError
 from agent_core.ports.code import (
     CodeScreen,
+    CodeScreenUnavailableError,
     RepairPreflightUnavailableError,
+    RepairRefRejectedError,
     RepairWriteUnconfirmedError,
 )
 from agent_core.ports.determinism import Clock
@@ -46,9 +48,15 @@ class RepairBranchPublication:
         self.reconcile = reconcile
         self.clock = clock
 
-    async def publish(self, draft: CodeDraft, read_only: bool = False) -> str:
+    async def publish(
+        self,
+        draft: CodeDraft,
+        on_dispatch: Callable[[CodeDraft], None] | None = None,
+    ) -> str:
+        proposal = draft.proposal
         if (
-            draft.tenant_id != self.owner.tenant_id
+            proposal is None
+            or draft.tenant_id != self.owner.tenant_id
             or draft.principal_id != self.owner.principal_id
             or not draft.slug.startswith("repair-")
         ):
@@ -84,21 +92,24 @@ class RepairBranchPublication:
                 controls=receipt["controls"],
                 controls_passed=receipt["controls_passed"],
             )
-            intent_key = f"ops.repair.publication.attempt:{case}:{draft_digest(draft)}"
-            attempted = await uow.process_events.get_by_derivation(intent_key)
-        if attempted is not None:
+            dispatch = proposal.ref_dispatch_version
+            outstanding = (
+                dispatch is not None
+                and await uow.process_events.get_by_derivation(
+                    f"ops.repair.ref_rejected:{draft.id}:{dispatch}"
+                )
+                is None
+            )
+        if outstanding:
             try:
                 landed = await self.reconcile(draft, proof)
-            except ConflictError as error:
+            except (ConflictError, WidgetRepositoryUnavailableError) as error:
                 raise RepairWriteUnconfirmedError(
                     "The attempted write could not be confirmed."
                 ) from error
             if landed is not None:
                 return landed
-            if read_only:
-                raise RepairWriteUnconfirmedError("The attempted write is not visible yet.")
-        if read_only:
-            raise RepairPreflightUnavailableError("There was no ref dispatch to reconcile.")
+            raise RepairWriteUnconfirmedError("The attempted write is not visible yet.")
         async with self.uow_factory() as uow:
             names = await screen_names(uow, self.owner, self.owner_names)
             values = await screen_settings_values(uow, self.owner)
@@ -109,49 +120,67 @@ class RepairBranchPublication:
             if self.release == draft.base_release
             else {p: content for p, content in draft.files.items() if content is not None}
         )
-        findings = await self.screen.screen(
-            tenant_id=draft.tenant_id,
-            run_id=case,
-            lease_epoch=0,
-            added_lines=added,
-            commit_message=repair_commit_message(draft, proof, source_path),
-            names=names,
-            settings_values=values,
-        )
+        try:
+            findings = await self.screen.screen(
+                tenant_id=draft.tenant_id,
+                run_id=case,
+                lease_epoch=0,
+                added_lines=added,
+                commit_message=repair_commit_message(draft, proof, source_path),
+                names=names,
+                settings_values=values,
+            )
+        except CodeScreenUnavailableError as error:
+            raise RepairPreflightUnavailableError(
+                "The publication screen is unavailable."
+            ) from error
         if findings:
-            if attempted is not None:
-                raise RepairWriteUnconfirmedError("Further writes failed the privacy screen.")
             raise ConflictError("The publication screen refused the repair.")
-        dispatched = attempted is not None
+
+        reserved: CodeDraft | None = None
 
         async def record_dispatch() -> None:
-            nonlocal dispatched
-            if dispatched:
-                return
+            nonlocal reserved
+            version = draft.version + 1
+            guarded = draft.model_copy(
+                update={
+                    "version": version,
+                    "updated_at": self.clock.now(),
+                    "proposal": proposal.model_copy(update={"ref_dispatch_version": version}),
+                }
+            )
+            # This CAS grants exactly one ref request, even if the sweep's lock
+            # session is lost. Successors can only observe an outstanding grant.
             async with self.uow_factory() as uow:
-                await uow.process_events.append(
-                    ProcessEvent(
-                        id=uuid5(draft.id, intent_key),
-                        event_type="ops.repair.publication.attempt",
-                        created_at=self.clock.now(),
-                        derivation_key=intent_key,
-                        actor_type="operator",
-                        actor_id=draft.principal_id,
-                        payload={
-                            "tenant_id": draft.tenant_id,
-                            "principal_id": draft.principal_id,
-                            "case_id": str(case),
-                            "digest": draft_digest(draft),
-                        },
-                    )
-                )
-            dispatched = True
+                await uow.code_drafts.put(guarded, expected_version=draft.version)
+            reserved = guarded
+            if on_dispatch is not None:
+                on_dispatch(guarded)
 
         try:
             return await self.push(draft, proof, record_dispatch)
+        except RepairRefRejectedError:
+            if reserved is None:
+                raise
+            key = f"ops.repair.ref_rejected:{draft.id}:{reserved.version}"
+            async with self.uow_factory() as uow:
+                await uow.process_events.append(
+                    ProcessEvent(
+                        id=uuid5(draft.id, key),
+                        event_type="ops.repair.ref_rejected",
+                        created_at=self.clock.now(),
+                        derivation_key=key,
+                        actor_type="operator",
+                        actor_id=draft.principal_id,
+                        payload={"case_id": str(case), "dispatch_version": reserved.version},
+                    )
+                )
+            raise
         except WidgetRepositoryUnavailableError as error:
-            if not dispatched:
+            if reserved is None:
                 raise RepairPreflightUnavailableError(
                     "GitHub preparation was unavailable."
                 ) from error
-            raise
+            raise RepairWriteUnconfirmedError(
+                "The ref request has no confirmed outcome."
+            ) from error

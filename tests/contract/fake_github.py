@@ -174,6 +174,8 @@ class FakeGitHubRemote:
             self._faults.remove(fault)
         if self.outage or (fault is not None and fault[2] == "unavailable"):
             return httpx.Response(503, json={"message": "Service Unavailable"})
+        if fault is not None and fault[2] == "forbidden":
+            return httpx.Response(403)
         response = self._route(request, path, body)
         if fault is not None and fault[2] == "lost":
             raise httpx.ReadError("connection reset after the request was applied", request=request)

@@ -58,6 +58,7 @@ class CodeProposal(BaseModel):
     attempts: int = Field(default=0, ge=0)
     next_attempt_at: datetime
     last_error: str | None = Field(default=None, max_length=500)
+    ref_dispatch_version: int | None = Field(default=None, ge=1, exclude_if=lambda v: v is None)
     commit_sha: str | None = None
     pull_number: int | None = None
     pull_url: str | None = None

@@ -32,7 +32,7 @@ from agent_core.domain.code import (
 )
 from agent_core.domain.errors import ConflictError
 from agent_core.ports.cockpit import WidgetRepositoryUnavailableError
-from agent_core.ports.code import PublishedRepairChangedError
+from agent_core.ports.code import PublishedRepairChangedError, RepairRefRejectedError
 
 DRAFT_TRAILER = "Veetbot-Code-Draft"
 _REPOSITORY = re.compile(r"^[A-Za-z0-9-]{1,39}/[A-Za-z0-9._-]{1,100}$")
@@ -158,9 +158,22 @@ class GitHubCodeProposals:
                 ) from error
             if response.status_code == 401 and attempt == 0:
                 self._tokens.invalidate()
-                continue
+                if before_send is None:
+                    continue
             if response.status_code in accept:
                 return response
+            if before_send is not None and response.status_code in (
+                400,
+                401,
+                403,
+                404,
+                409,
+                422,
+                429,
+            ):
+                raise RepairRefRejectedError(
+                    f"GitHub rejected the ref request ({response.status_code})."
+                )
             raise WidgetRepositoryUnavailableError(
                 f"GitHub answered {response.status_code} to {method} {path}"
             )

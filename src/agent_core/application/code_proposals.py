@@ -89,7 +89,8 @@ class CodeProposalWorker:
         clock: Clock,
         publisher: CodeProposalPublisher,
         publication_guard: Callable[[], AbstractAsyncContextManager[bool]] | None = None,
-        publish_repair: Callable[[CodeDraft, bool], Awaitable[str]] | None = None,
+        publish_repair: Callable[[CodeDraft, Callable[[CodeDraft], None]], Awaitable[str]]
+        | None = None,
     ) -> None:
         self._uow_factory = uow_factory
         self._clock = clock
@@ -132,13 +133,26 @@ class CodeProposalWorker:
             if proposal.branch == REPAIR_BRANCH:
                 if self._publish_repair is None:
                     raise WidgetRepositoryUnavailableError("Repair publication is unavailable.")
-                sha = await self._publish_repair(draft, proposal.last_error == "branch_unconfirmed")
-                opened = proposal.model_copy(update={"commit_sha": sha, "last_error": None})
+
+                def dispatched(guarded: CodeDraft) -> None:
+                    nonlocal draft, proposal
+                    draft = guarded
+                    assert guarded.proposal is not None
+                    proposal = guarded.proposal
+
+                sha = await self._publish_repair(draft, dispatched)
+                opened = proposal.model_copy(
+                    update={"commit_sha": sha, "last_error": None, "ref_dispatch_version": None}
+                )
             else:
                 opened = self._opened(proposal, await self._publisher.publish(draft))
         except PublishedRepairChangedError as changed:
             opened = proposal.model_copy(
-                update={"commit_sha": changed.commit_sha, "last_error": "branch_changed"}
+                update={
+                    "commit_sha": changed.commit_sha,
+                    "last_error": "branch_changed",
+                    "ref_dispatch_version": None,
+                }
             )
         except Exception as error:
             category = _failure_category(error)

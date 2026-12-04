@@ -228,6 +228,7 @@ async def test_first_error_claim_and_review_are_owned_atomic_and_idempotent(
     from agent_core.observability.incident_repair import RepairResult
     from agent_core.observability.journal import JournalFailure, JournalIncident
     from agent_core.observability.reliability import ReliabilityThresholds
+    from agent_core.ports.code import CodeScreenUnavailableError
     from tests.contract.fake_github import APP_ID, INSTALLATION_ID, NAME, OWNER
     from tests.contract.test_code_proposal_publisher_contract import KEY, ProposalRemote
 
@@ -413,6 +414,27 @@ async def test_first_error_claim_and_review_are_owned_atomic_and_idempotent(
             # private name must block any new write without hiding the landed commit.
             if not edited:
                 monkeypatch.setattr("agent_core.application.code_proposals._MAXIMUM_ATTEMPTS", 1)
+                screen.screen.side_effect = CodeScreenUnavailableError("temporarily offline")
+                assert await publisher.run_once() == 0
+                async with app.uow_factory() as uow:
+                    waiting = await uow.code_drafts.get(PRINCIPAL, receipt["slug"])
+                assert waiting.proposal is not None
+                assert waiting.proposal.last_error == "github_preflight_unavailable"
+                assert not remote.requests
+                screen.screen.side_effect = None
+                sweep_clock.advance(timedelta(days=1))
+                # A stale selector must lose its ref write even if its lock session died.
+                with pytest.raises(ConflictError):
+                    await publication.publish(draft)
+                assert not any(r.path.endswith("/git/refs") for r in remote.requests)
+                remote.fail_next("POST", f"/repos/{OWNER}/{NAME}/git/refs", "forbidden")
+                assert await publisher.run_once() == 0
+                async with app.uow_factory() as uow:
+                    waiting = await uow.code_drafts.get(PRINCIPAL, receipt["slug"])
+                assert waiting.proposal is not None
+                assert waiting.proposal.last_error == "github_preflight_unavailable"
+                assert "refs/heads/dev-veetbot" not in remote.refs
+                sweep_clock.advance(timedelta(days=1))
                 remote.fail_next(
                     "GET", f"/repos/{OWNER}/{NAME}/git/ref/heads/dev-veetbot", "unavailable"
                 )
@@ -478,7 +500,7 @@ async def test_first_error_claim_and_review_are_owned_atomic_and_idempotent(
                 screen.screen.return_value = ("new private name",)
                 assert await publisher.run_once() == 1 and await publisher.run_once() == 0
             assert remote.refs["refs/heads/dev-veetbot"] == head
-            assert push.await_count == (1 if edited else 2)
+            assert push.await_count == (1 if edited else 4)
             assert push.await_args and push.await_args.args[1].case_id == UUID(receipt["case_id"])
         async with engine.connect() as connection:
             alerts = await connection.scalar(

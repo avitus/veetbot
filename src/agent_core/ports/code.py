@@ -22,6 +22,10 @@ class RepairPreflightUnavailableError(Exception):
     """Repository preparation failed before any ref update was dispatched."""
 
 
+class RepairRefRejectedError(RepairPreflightUnavailableError):
+    """GitHub explicitly rejected this ref request without applying it."""
+
+
 class RepairWriteUnconfirmedError(Exception):
     """A screened write might still land. Only observe the ref from now on."""
 

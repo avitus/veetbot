@@ -13,10 +13,12 @@ The repair transaction queues the tested draft in the existing proposal outbox.
 The maintenance worker compares its files, digest, test SHA-256, owner, case,
 release and passing controls to the durable repair receipt. It screens the
 added lines and the commit message with the existing offline publication screen
-before its first GitHub request. The publisher records dispatch after preparing the Git objects and obtaining its
-installation token, immediately before sending the ref mutation. A recorded dispatch lets a
-retry inspect the public branch for the exact landed commit before screening
-again. Every new write requires a clean screen. Failures before dispatch retain a
+before its first GitHub request. After preparing Git objects and obtaining the installation token, the publisher
+reserves one ref request by comparing and advancing the durable draft version.
+A stale worker cannot reserve a request. After a reservation, successors only
+inspect branch history unless GitHub explicitly rejected that specific request.
+The rejection receipt names the reserved version, so a late response cannot
+authorize another attempt after a different request. Every new write requires a clean screen. Failures before dispatch retain a
 write-capable retry after a six-hour backoff. One database session advisory lock
 covers selecting the due proposals, publishing and saving their outcomes. A
 second maintenance worker skips that sweep. No transaction spans GitHub I/O. If the worker has moved to a newer release,
