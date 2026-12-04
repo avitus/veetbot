@@ -1729,7 +1729,7 @@ class ToolPipeline:
                     deep=True,
                 )
                 async with self._uow_factory() as uow:
-                    if owner_call_seed is not None:
+                    if pending.tool_name == "mcp.bland_call.start_call":
                         # The same commit as the watermark proves this call is still unsent.
                         async with uow.calls.lock(principal):
                             dispatch_key = str(pending.id)
@@ -2115,6 +2115,16 @@ class ToolPipeline:
                         retryable=False,
                     ),
                 )
+        if (
+            result.failure is not None
+            and invocation.tool_name == "mcp.bland_call.start_call"
+            and result.failure.kind is not ToolFailureKind.TIMEOUT
+        ):
+            # A tool can fail before its interceptor is reached. Close its unsent
+            # entry as well; preserve specific transport and validation errors.
+            settled = await self._undispatched_call_failure(invocation, principal)
+            if settled is not None and result.failure.kind is ToolFailureKind.OUTCOME_UNKNOWN:
+                result = ToolResult(ok=False, content=[], failure=settled)
         prepared_update = _PreparedContextUpdate()
         if result.ok:
             try:

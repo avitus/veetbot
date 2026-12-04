@@ -238,11 +238,9 @@ class CallService:
         ):
             previous = await uow.calls.get(self.owner, "dispatch", key)
             if previous is not None and previous.payload.get("status") == CALL_AWAITING_ADMISSION:
-                if (
-                    seed is None
-                    or previous.payload.get("run_id") != str(context.run_id)
-                    or previous.payload.get("session_id") != str(context.session_id)
-                ):
+                if previous.payload.get("run_id") != str(context.run_id) or previous.payload.get(
+                    "session_id"
+                ) != str(context.session_id):
                     return failure("bland.approval_changed")
             elif previous is not None:
                 if (

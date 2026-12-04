@@ -33,8 +33,9 @@ latest owner message before claiming the owner-wide active call slot. A later
 instruction admitted before the active reservation commits retires the call,
 including during worker recovery. An instruction admitted after that commit
 can arrive before the provider receives the call and does not cancel it.
-The executor records an inactive dispatch alongside its effect watermark so
-recovery can retire a request still waiting for admission. If admission
+For every outbound call, including one approved on a card, the executor
+records an inactive dispatch alongside its effect watermark. Recovery can
+retire it until the calling service has claimed the active reservation. If admission
 is interrupted before provider submission, the service records that outcome.
 Timeout handling and recovery use this record to report a retryable failure.
 An unconfirmed provider submission remains uncertain. Write

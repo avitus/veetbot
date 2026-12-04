@@ -926,27 +926,31 @@ def test_international_access_prefix_requires_an_explicit_plus(recipient: str) -
     assert requested_recipient(f"Call {recipient.replace('0044', '+44')}") is not None
 
 
-def _restart_before_tool_result(monkeypatch: pytest.MonkeyPatch) -> None:
+class _WorkerStoppedError(BaseException):
+    """Simulate process loss without passing through ordinary tool error handling."""
+
+
+def _restart_before_tool_result(
+    monkeypatch: pytest.MonkeyPatch, *, stop_at_finish: bool = True
+) -> None:
     from agent_core.tools.executor import ToolPipeline
 
     # Lose the worker after the dispatch settles but before its tool outcome commits.
-    class WorkerStoppedError(Exception):
-        pass
-
     finish = ToolPipeline._finish
     execute_once = ToolPipeline._execute_once
 
     async def interrupt_finish(*args: Any, **kwargs: Any) -> Any:
         monkeypatch.setattr(ToolPipeline, "_finish", finish)
-        raise WorkerStoppedError
+        raise _WorkerStoppedError
 
     async def recover_invocation(pipeline: ToolPipeline, **kwargs: Any) -> Any:
         try:
             return await execute_once(pipeline, **kwargs)
-        except WorkerStoppedError:
+        except _WorkerStoppedError:
             return await execute_once(pipeline, **kwargs)
 
-    monkeypatch.setattr(ToolPipeline, "_finish", interrupt_finish)
+    if stop_at_finish:
+        monkeypatch.setattr(ToolPipeline, "_finish", interrupt_finish)
     monkeypatch.setattr(ToolPipeline, "_execute_once", recover_invocation)
 
 
@@ -1069,8 +1073,10 @@ async def test_call_admission_timeout_reports_retryable_unsent_call(
         assert invocation.outcome.retryable
 
 
+@pytest.mark.parametrize("card_approved", [False, True], ids=["owner-request", "approval-card"])
 async def test_worker_loss_before_call_admission_recovers_without_an_unknown_outcome(
     monkeypatch: pytest.MonkeyPatch,
+    card_approved: bool,
 ) -> None:
     factory = await call_factory()
     script = FakeModelScript(
@@ -1092,12 +1098,18 @@ async def test_worker_loss_before_call_admission_recovers_without_an_unknown_out
 
         async def lost_worker(*args: Any) -> Any:
             delayed.append(args)
-            raise RuntimeError("Worker stopped before entering the call service")
+            raise _WorkerStoppedError
 
         # Lose the worker after the watermark and before CallService can run cleanup.
         monkeypatch.setattr(app.mcp, "_call_interceptor", lost_worker)
-        _restart_before_tool_result(monkeypatch)
-        run_id = await app.runs.submit(f"Call {RECIPIENT} and ask about lunch.")
+        _restart_before_tool_result(monkeypatch, stop_at_finish=False)
+        recipient = "my mom" if card_approved else RECIPIENT
+        run_id = await app.runs.submit(f"Call {recipient} and ask about lunch.")
+        if card_approved:
+            [card] = await app.approvals.list_pending(run_id=run_id)
+            async with app.uow_factory() as uow:
+                assert await uow.calls.list(app.principal, "dispatch") == []
+            await app.approvals.resolve(card.id, ApprovalResolutionType.APPROVE_ONCE)
         await app.runs.wait_terminal(run_id)
         async with app.uow_factory() as uow:
             [invocation] = await uow.invocations.list_for_run(run_id, app.principal)
