@@ -275,6 +275,8 @@ async def read_repair_review(
             if draft.proposal and draft.proposal.branch == REPAIR_BRANCH:
                 if draft.proposal.commit_sha:
                     report.append(f"GitHub {REPAIR_BRANCH} commit {draft.proposal.commit_sha}")
+                    if draft.proposal.last_error == "branch_changed":
+                        report.append("The tested files changed after publication.")
                 elif draft.proposal.last_error:
                     report.append(f"GitHub publication: {draft.proposal.last_error}")
                 else:

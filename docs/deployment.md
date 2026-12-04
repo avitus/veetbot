@@ -2364,11 +2364,17 @@ that prohibits force updates and deletion on that ref for every actor, including
 the App and administrators. Confirm the maintenance
 outbox sweep is running. The repair process itself needs no GitHub key.
 Review pushed commits in the repository's `dev-veetbot` branch history. The
-owner notification reports a confirmed push, a blocked update, or an unconfirmed
-remote outcome after retries. To suspend queued repair writes as well as detection,
-remove the maintenance App from the exact review branch’s creation/update
-allowlist. Restore that grant to resume. Stopping the repair timer alone leaves
-verified drafts in the maintenance queue.
+owner can look up the tested commit even if someone later changed its files.
+Notifications distinguish those edits, a confirmed push, a blocked update and an
+unconfirmed remote outcome after retries.
+
+To hold queued repairs, set `AGENT_CODE_PROPOSALS_ENABLED=0` for the maintenance
+unit and restart it. Confirm the worker is healthy with its proposal sweep disabled.
+This pauses ordinary proposal publication too. If suspending GitHub access as
+well, remove the App’s grant for the review branch after the worker stops processing
+proposals. To resume, restore the branch grant first, enable the proposal sweep
+and restart maintenance. Queued drafts retain their retry budget during the pause.
+The separate repair timer controls preparation of new drafts.
 
 From the release directory with the protected reliability and release settings,
 `agent run review-repair` lists recent cases. Use

@@ -18,6 +18,14 @@ from agent_core.domain.code import (
 )
 
 
+class PublishedRepairChangedError(Exception):
+    """The tested commit is in branch history and the current files have changed."""
+
+    def __init__(self, commit_sha: str) -> None:
+        super().__init__("A tested path changed on the review branch.")
+        self.commit_sha = commit_sha
+
+
 class SourcePathRefusedError(ValueError):
     """The path is outside tracked source, or names something private or generated."""
 

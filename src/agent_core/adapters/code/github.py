@@ -32,6 +32,7 @@ from agent_core.domain.code import (
 )
 from agent_core.domain.errors import ConflictError
 from agent_core.ports.cockpit import WidgetRepositoryUnavailableError
+from agent_core.ports.code import PublishedRepairChangedError
 
 DRAFT_TRAILER = "Veetbot-Code-Draft"
 _REPOSITORY = re.compile(r"^[A-Za-z0-9-]{1,39}/[A-Za-z0-9._-]{1,100}$")
@@ -267,27 +268,36 @@ class GitHubCodeProposals:
 
     async def _landed_repair(self, draft: CodeDraft, proof: RepairProof, head: str) -> str | None:
         test = f"tests/unit/test_incident_{proof.case_id.hex}.py"
-        history = await self._request(
-            "GET", "/commits", params={"sha": head, "path": test, "per_page": 1}
-        )
-        if not history.json():
-            return None
-        last = history.json()[0]
         trailer = f"Veetbot-Repair: {proof.case_id} {draft_digest(draft)}"
-        if not last["commit"]["message"].rstrip().endswith("\n" + trailer):
-            raise CodeProposalRefusedError("The review branch already has history for this case.")
-        published = await self._listing(last["commit"]["tree"]["sha"])
-        for path, body in draft.files.items():
-            if body is None or published.get(path, {}).get("sha") != _blob_id(body):
+        page = 1
+        while True:
+            response = await self._request(
+                "GET", "/commits", params={"sha": head, "path": test, "per_page": 100, "page": page}
+            )
+            history = response.json()
+            for entry in history:
+                if not entry["commit"]["message"].rstrip().endswith("\n" + trailer):
+                    continue
+                published = await self._listing(entry["commit"]["tree"]["sha"])
+                if not all(
+                    body is not None and published.get(path, {}).get("sha") == _blob_id(body)
+                    for path, body in draft.files.items()
+                ):
+                    continue
+                sha = str(entry["sha"])
+                if head != sha:
+                    commit = (await self._request("GET", f"/git/commits/{head}")).json()
+                    current = await self._listing(commit["tree"]["sha"])
+                    if any(current.get(path) != published[path] for path in draft.files):
+                        raise PublishedRepairChangedError(sha)
+                return sha
+            if page == 1 and not history:
+                return None
+            if len(history) < 100:
                 raise CodeProposalRefusedError(
-                    "The prior commit does not contain the tested files."
+                    "The review branch already has history for this case."
                 )
-        if head != last["sha"]:
-            commit = (await self._request("GET", f"/git/commits/{head}")).json()
-            current = await self._listing(commit["tree"]["sha"])
-            if any(current.get(path) != published[path] for path in draft.files):
-                raise CodeProposalRefusedError("A tested path changed on the review branch.")
-        return str(last["sha"])
+            page += 1
 
     async def _listing(self, tree_sha: str) -> dict[str, dict[str, Any]]:
         listing = await self._request("GET", f"/git/trees/{tree_sha}", params={"recursive": "1"})

@@ -643,9 +643,10 @@ class CodeProposeTool:
         }
         if proposal and proposal.branch == REPAIR_BRANCH:
             if proposal.commit_sha:
-                return _read_result(
-                    f"Review commit {proposal.commit_sha} on {REPAIR_BRANCH}.", body
-                )
+                message = f"Review commit {proposal.commit_sha} on {REPAIR_BRANCH}."
+                if proposal.last_error == "branch_changed":
+                    message += " The tested files changed after publication."
+                return _read_result(message, body)
             return _read_result(f"GitHub repair on {REPAIR_BRANCH}: {draft.state.value}.", body)
         if draft.state is CodeDraftState.PROPOSED:
             text = f"Opened pull request {body['pull_url']} for the owner's review."

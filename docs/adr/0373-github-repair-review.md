@@ -24,8 +24,8 @@ source to have its released blob and mode and require a new regression path.
 Advance the ref by fast-forward. A racing writer causes a retry against the new
 head. A conflicting edit or a previously repurposed test path requires owner
 attention. The case-specific test's commit history and a content-bound trailer
-identify a successful write after a lost response. Both tested paths must still
-match on the observed branch head. The receipt identifies the
+identify a successful write after a lost response. If either tested path has changed on the observed branch head, retain the
+historical commit SHA and notify the owner of the later edits. The receipt identifies the
 tested release; checks ran on that release with the repair applied.
 
 A successful push saves the commit SHA and queues an owner notification in one

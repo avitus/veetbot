@@ -255,6 +255,16 @@ _ALERT_CASES = [
         "Veetbot could not confirm the commit. Check dev-veetbot on GitHub.",
     ),
     (
+        "ops_alert",
+        {
+            "signal": "incident_repair",
+            "severity": "warn",
+            "reason_code": "ops.repair.branch_changed",
+        },
+        "Published repair changed",
+        "Review the original commit and later edits on dev-veetbot.",
+    ),
+    (
         "ops_recovered",
         {"signal": "disk_free", "severity": "recovered", "reason_code": "ops.disk_free"},
         "Production recovered",

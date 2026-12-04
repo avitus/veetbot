@@ -29,7 +29,7 @@ from agent_core.domain.notifications import (
     NotificationSeverity,
 )
 from agent_core.ports.cockpit import WidgetRepositoryUnavailableError
-from agent_core.ports.code import CodeProposalPublisher
+from agent_core.ports.code import CodeProposalPublisher, PublishedRepairChangedError
 from agent_core.ports.determinism import Clock
 from agent_core.ports.persistence import UnitOfWorkFactory
 
@@ -112,6 +112,10 @@ class CodeProposalWorker:
                 opened = proposal.model_copy(update={"commit_sha": sha, "last_error": None})
             else:
                 opened = self._opened(proposal, await self._publisher.publish(draft))
+        except PublishedRepairChangedError as changed:
+            opened = proposal.model_copy(
+                update={"commit_sha": changed.commit_sha, "last_error": "branch_changed"}
+            )
         except Exception as error:
             category = _failure_category(error)
             logger.warning(
@@ -164,7 +168,9 @@ class CodeProposalWorker:
                 expected_version=draft.version,
             )
             if proposal.branch == REPAIR_BRANCH and state != CodeDraftState.PROPOSING:
-                if proposal.commit_sha:
+                if proposal.last_error == "branch_changed":
+                    reason = "branch_changed"
+                elif proposal.commit_sha:
                     reason = "branch_pushed"
                 elif proposal.last_error == _REFUSED:
                     reason = "branch_blocked"
@@ -186,7 +192,7 @@ class CodeProposalWorker:
                             notification_id=draft.id,
                             signal="incident_repair",
                             severity=NotificationSeverity.INFO
-                            if proposal.commit_sha
+                            if reason == "branch_pushed"
                             else NotificationSeverity.WARN,
                             reason_code=f"ops.repair.{reason}",
                             release_id=draft.base_release,

@@ -202,10 +202,11 @@ async def test_unavailable_journal_preserves_queue_alarms_and_reports_incomplete
         await engine.dispose()
 
 
-@pytest.mark.parametrize("verified", [True, False])
+@pytest.mark.parametrize(("verified", "edited"), [(True, False), (True, True), (False, False)])
 async def test_first_error_claim_and_review_are_owned_atomic_and_idempotent(
     monkeypatch: pytest.MonkeyPatch,
     verified: bool,
+    edited: bool,
 ) -> None:
     import hashlib
     from unittest.mock import AsyncMock
@@ -406,9 +407,17 @@ async def test_first_error_claim_and_review_are_owned_atomic_and_idempotent(
             # GitHub accepted a write, but the outbox settlement was lost. A new
             # private name must block any new write without hiding the landed commit.
             landed = await publication.publish(draft)
+            head = landed
+            if edited:
+                test_path = f"tests/unit/test_incident_{UUID(receipt['case_id']).hex}.py"
+                head = remote.commit_as_person(
+                    {test_path: "# owner revision"},
+                    message="Adjust regression",
+                    branch="dev-veetbot",
+                )
             screen.screen.return_value = ("new private name",)
             assert await publisher.run_once() == 1 and await publisher.run_once() == 0
-            assert remote.refs["refs/heads/dev-veetbot"] == landed
+            assert remote.refs["refs/heads/dev-veetbot"] == head
             push.assert_awaited_once()
             assert push.await_args and push.await_args.args[1].case_id == UUID(receipt["case_id"])
         async with engine.connect() as connection:
@@ -416,13 +425,20 @@ async def test_first_error_claim_and_review_are_owned_atomic_and_idempotent(
                 await connection.scalar(
                     text(
                         "select count(*) from notification_outbox "
-                        "where payload->>'reason_code'='ops.repair.branch_pushed'"
-                    )
+                        "where payload->>'reason_code'=:reason"
+                    ),
+                    {
+                        "reason": "ops.repair.branch_changed"
+                        if edited
+                        else "ops.repair.branch_pushed"
+                    },
                 )
                 == 1
             )
         review = await bootstrap.operator_repair_review(UUID(receipt["case_id"]))
-        sha = remote.refs["refs/heads/dev-veetbot"]
+        sha = landed
+        if edited:
+            assert "changed after publication" in review
         assert "GitHub dev-veetbot commit " + sha in review
         assert "tests/unit/test_control.py: 2 passed" in remote.commits[sha].message
         assert remote.files_at(sha) == draft.files
