@@ -3,8 +3,8 @@
 from __future__ import annotations
 
 from collections.abc import Awaitable, Callable
-from datetime import timedelta
-from uuid import UUID
+from datetime import datetime, timedelta
+from uuid import UUID, uuid5
 
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
@@ -225,22 +225,25 @@ async def run_repair_tick(
     return str(receipt["status"])
 
 
-async def read_repair_review(
+async def review_repair_case(
     sessions: async_sessionmaker[AsyncSession],
     *,
     principal: Principal,
     tree: SourceTree,
     case_id: UUID | None,
+    close_at: datetime | None = None,
     events_factory: Callable[[AsyncSession], ProcessEventRepository],
     drafts_factory: Callable[[AsyncSession], CodeDraftRepository],
 ) -> str:
-    """Show only the owner's recorded result and the exact tested draft."""
+    """Inspect an owner-scoped case or explicitly close its unconfirmed publication."""
     async with sessions.begin() as session:
         await session.execute(
             text("select set_config('agent_core.tenant_id', :tenant, true)"),
             {"tenant": principal.tenant_id},
         )
         if case_id is None:
+            if close_at is not None:
+                raise ConflictError("Closing an unconfirmed publication requires its case ID.")
             cases = await events_factory(session).list_filtered(
                 tenant_id=principal.tenant_id,
                 principal_id=principal.principal_id,
@@ -263,6 +266,8 @@ async def read_repair_review(
             or event.payload.get("tenant_id") != principal.tenant_id
             or event.payload.get("principal_id") != principal.principal_id
         ):
+            if close_at is not None:
+                raise NotFoundError("Repair case not found.")
             return "Repair case not found."
         receipt = event.payload
         location = receipt.get("location") or "unknown location"
@@ -270,15 +275,58 @@ async def read_repair_review(
             f"{case_id}  {receipt['status']}  {receipt['release_id']}",
             f"{receipt.get('error_class', 'Error')} at {location}",
         ]
+        if close_at is not None and "slug" not in receipt:
+            raise ConflictError("This case has no pending publication.")
         if "slug" in receipt:
             try:
                 draft = await drafts_factory(session).get(principal, receipt["slug"])
             except NotFoundError:
                 draft = None
             report.append(f"Draft {receipt['slug']} ({receipt['digest']})")
-            settled = await events_factory(session).get_by_derivation(
-                repair_publication_result_key(receipt["slug"], receipt["digest"])
-            )
+            result_key = repair_publication_result_key(receipt["slug"], receipt["digest"])
+            events = events_factory(session)
+            settled = await events.get_by_derivation(result_key)
+            if close_at is not None and settled is None:
+                if (
+                    draft is None
+                    or draft.state != CodeDraftState.PROPOSING
+                    or draft_digest(draft) != receipt["digest"]
+                    or draft.proposal is None
+                    or draft.proposal.branch != REPAIR_BRANCH
+                    or not (draft.proposal.last_error or "").startswith("ref_waiting:")
+                    or (reserved := draft.proposal.reserved_ref) is None
+                ):
+                    raise ConflictError("Only a repair waiting for confirmation can be closed.")
+                # The version check orders closure against an active publisher.
+                # Closing local work cannot cancel a ref request already authorized.
+                await drafts_factory(session).put(
+                    draft.model_copy(
+                        update={
+                            "state": CodeDraftState.DISCARDED,
+                            "version": draft.version + 1,
+                            "updated_at": close_at,
+                        }
+                    ),
+                    expected_version=draft.version,
+                )
+                settled = ProcessEvent(
+                    id=uuid5(draft.id, result_key),
+                    event_type="ops.repair.publication.settled",
+                    created_at=close_at,
+                    derivation_key=result_key,
+                    actor_type="operator",
+                    actor_id=principal.principal_id,
+                    payload={
+                        **{
+                            k: receipt[k]
+                            for k in ("tenant_id", "principal_id", "release_id", "slug", "digest")
+                        },
+                        "reason": "owner_closed_unconfirmed",
+                        "prepared_sha": reserved[1],
+                        "commit_sha": None,
+                    },
+                )
+                await events.append(settled)
             if (
                 settled
                 and settled.event_type == "ops.repair.publication.settled"
@@ -287,6 +335,16 @@ async def read_repair_review(
                     for k in ("tenant_id", "principal_id", "release_id", "slug", "digest")
                 )
             ):
+                if settled.payload["reason"] == "owner_closed_unconfirmed":
+                    report.extend(
+                        (
+                            "Closed by owner. An earlier GitHub request could still land.",
+                            f"Prepared GitHub commit {settled.payload['prepared_sha']}",
+                        )
+                    )
+                    return "\n".join(report)
+                if close_at is not None:
+                    raise ConflictError("This repair already has a publication outcome.")
                 if sha := settled.payload.get("commit_sha"):
                     report.append(f"GitHub {REPAIR_BRANCH} commit {sha}")
                 if settled.payload["reason"] == "branch_changed":

@@ -155,7 +155,7 @@ from agent_core.adapters.persistence.device_channel import (
 from agent_core.adapters.persistence.dreaming import PostgresDreamingSchedule
 from agent_core.adapters.persistence.email import InMemoryEmailStore, PostgresEmailStore
 from agent_core.adapters.persistence.folder_repositories import PostgresFolderStore
-from agent_core.adapters.persistence.incident_repair import read_repair_review, run_repair_tick
+from agent_core.adapters.persistence.incident_repair import review_repair_case, run_repair_tick
 from agent_core.adapters.persistence.integration_secrets import (
     InMemoryIntegrationSecretStore,
     PostgresIntegrationSecretStore,
@@ -1854,16 +1854,17 @@ def _release_check_sandbox(socket: Path, release: str) -> SandboxManager:
     )
 
 
-async def operator_repair_review(case_id: UUID | None) -> str:
+async def operator_repair_review(case_id: UUID | None, *, close_unconfirmed: bool = False) -> str:
     """List or inspect this owner's repair outcomes without a model or execution socket."""
     settings = load_reliability_settings()
     engine = create_engine(settings.database_url)
     try:
-        return await read_repair_review(
+        return await review_repair_case(
             create_session_factory(engine),
             principal=Principal(tenant_id=settings.tenant_id, principal_id=settings.principal_id),
             tree=FilesystemSourceTree(Path.cwd(), release_id=settings.release_id),
             case_id=case_id,
+            close_at=system_clock().now() if close_unconfirmed else None,
             events_factory=PostgresProcessEventRepository,
             drafts_factory=PostgresCodeDraftRepository,
         )

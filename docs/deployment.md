@@ -2407,7 +2407,12 @@ and the push is rejected, review the intervening changes first. For unrelated
 changes, cherry-pick the prepared commit on the current branch, preserving its
 case trailer and exact tested files, and push normally. Maintenance recognizes
 the matching commit and settles the case on its next reconciliation. A conflict
-in a tested file needs a newly tested change.
+in a tested file needs a newly tested change. To decline the prepared commit or
+retire the case after a conflict, run `agent run review-repair CASE_UUID
+--close-unconfirmed` with the protected owner configuration. This releases the
+draft, stops further reconciliation, and preserves the prepared SHA and owner
+decision in the case history. An earlier request could still land on GitHub.
+Inspect the branch there before making a subsequent change.
 
 From the release directory with the protected reliability and release settings,
 `agent run review-repair` lists recent cases. Use

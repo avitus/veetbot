@@ -43,7 +43,9 @@ the draft preserves this audit record. A permanent refusal returns the draft to
 the owner. After write retries run out, an unconfirmed alert is sent once and
 maintenance checks only the branch history every six hours until it finds the published commit. An absent ref or unmatched history is an
 unconfirmed observation while an earlier write might still land. This reconciliation
-cannot write to the branch. Promotion from this branch is a human decision.
+cannot write to the branch. The owner can explicitly close an unconfirmed case.
+Closure releases the draft with a durable, owner-scoped disposition and the prepared
+SHA. It does not claim that GitHub rejected an already authorized request. Promotion from this branch is a human decision.
 
 ## Verification
 

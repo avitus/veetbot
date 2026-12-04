@@ -204,13 +204,19 @@ async def test_unavailable_journal_preserves_queue_alarms_and_reports_incomplete
 
 @pytest.mark.parametrize(
     ("verified", "edited", "interrupted"),
-    [(True, False, False), (True, True, False), (True, True, True), (False, False, False)],
+    [
+        (True, False, None),
+        (True, True, None),
+        (True, True, "recover"),
+        (True, True, "close"),
+        (False, False, None),
+    ],
 )
 async def test_first_error_claim_and_review_are_owned_atomic_and_idempotent(
     monkeypatch: pytest.MonkeyPatch,
     verified: bool,
     edited: bool,
-    interrupted: bool,
+    interrupted: str | None,
 ) -> None:
     import hashlib
     from datetime import timedelta
@@ -501,6 +507,44 @@ async def test_first_error_claim_and_review_are_owned_atomic_and_idempotent(
                     assert line, "Owner needs the prepared commit after an interrupted dispatch"
                     landed = line.removeprefix("Prepared GitHub commit ")
                     assert remote.files_at(landed) == draft.files
+                    if interrupted == "close":
+                        from typer.testing import CliRunner
+
+                        from agent_core.cli.main import app as cli
+
+                        command = [
+                            "run",
+                            "review-repair",
+                            receipt["case_id"],
+                            "--close-unconfirmed",
+                        ]
+                        with monkeypatch.context() as foreign:
+                            foreign.setenv("DEPLOYMENT_MODE", "production")
+                            foreign.setenv("AUTH_MODE", "token")
+                            foreign.setenv("AUTH_TENANT_ID", "local")
+                            foreign.setenv("AUTH_PRINCIPAL_ID", "another-owner")
+                            denied = await asyncio.to_thread(CliRunner().invoke, cli, command)
+                            assert (
+                                denied.exit_code == 1 and "Repair case not found." in denied.output
+                            )
+                            assert landed not in denied.output
+                        missing_id = await asyncio.to_thread(
+                            CliRunner().invoke, cli, ["run", "review-repair", "--close-unconfirmed"]
+                        )
+                        assert missing_id.exit_code == 1
+                        reply = await asyncio.to_thread(CliRunner().invoke, cli, command)
+                        assert reply.exit_code == 0, reply.output
+                        assert "Closed by owner" in reply.output and landed in reply.output
+                        assert await publisher.run_once() == 0
+                        async with app.uow_factory() as uow:
+                            discarded = await uow.code_drafts.get(PRINCIPAL, receipt["slug"])
+                            assert discarded.state.value == "discarded"
+                        await publication.drafts.open(PRINCIPAL, receipt["slug"])
+                        again = await asyncio.to_thread(CliRunner().invoke, cli, command)
+                        assert again.exit_code == 0 and "Closed by owner" in again.output
+                        assert landed in again.output and "could still land" in again.output
+                        assert "refs/heads/dev-veetbot" not in remote.refs
+                        return
                     remote.refs["refs/heads/dev-veetbot"] = landed
                 else:
                     landed = await publication.publish(draft)
