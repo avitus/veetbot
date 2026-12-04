@@ -43,6 +43,7 @@ from agent_core.domain.browser_task_grants import (
     BrowserTaskGrantOffer,
     TaskGrantNotCovered,
 )
+from agent_core.domain.calls import OWNER_CALL_AUTHORIZATION_KIND
 from agent_core.domain.captures import (
     CAPTURE_METADATA_KEY,
     CAPTURE_READER_TOOL_NAME,
@@ -1807,6 +1808,12 @@ class ToolPipeline:
                 else None
             ),
             request_approval_id=_job_request_approval_id(standing_authorization),
+            owner_call_seed_sequence=(
+                run.seed_event_sequence
+                if standing_authorization is not None
+                and standing_authorization.authorization_kind == OWNER_CALL_AUTHORIZATION_KIND
+                else None
+            ),
             owner_call_brief=(
                 standing_authorization.owner_call_brief if standing_authorization else None
             ),

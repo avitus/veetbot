@@ -182,6 +182,8 @@ class ToolExecutionContext:
     # Trusted runtime state, never a model argument.
     request_approval_id: UUID | None = None
     owner_call_brief: str | None = field(default=None, repr=False)
+    # The last dispatch gate compares this grant's seed with admitted owner inputs.
+    owner_call_seed_sequence: int | None = None
     # The event-loop time at which the pipeline stops this call. `timeout_seconds`
     # was measured before the call's pre-effect work, so a tool that must finish
     # inside the limit counts down to this instead. Trusted runtime state.

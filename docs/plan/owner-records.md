@@ -1007,5 +1007,34 @@ The records-enabled PostgreSQL general agent advertises both tools in its
 instructions and reaches them through `tool.call`. A new chat picks up the
 new agent version after release. The migration reserves the private
 `veetbot_projects` schema. If the worker and migration use different database
-roles, grant only the owner-serving worker USAGE and CREATE in that schema.
+roles, grant the owner-serving worker USAGE and CREATE in that schema. Existing
+catalogs also require SELECT, INSERT and UPDATE on each table. When an import
+role owns a catalog, its owner can grant those three privileges on that
+specific relation or transfer ownership to the worker.
+
+Before enabling the tools, connect as the owner-serving worker and run:
+
+```sql
+SELECT has_schema_privilege('veetbot_projects', 'USAGE') AS can_discover,
+       has_schema_privilege('veetbot_projects', 'CREATE') AS can_create;
+
+SELECT c.relname, pg_get_userbyid(c.relowner) AS table_owner,
+       has_table_privilege(c.oid, 'SELECT') AS can_read,
+       has_table_privilege(c.oid, 'INSERT') AS can_insert,
+       has_table_privilege(c.oid, 'UPDATE') AS can_update,
+       c.relrowsecurity, c.relforcerowsecurity, p.policyname, p.cmd,
+       p.roles, p.qual, p.with_check
+FROM pg_class c
+LEFT JOIN pg_policies p ON p.schemaname = 'veetbot_projects' AND p.tablename = c.relname
+WHERE c.relnamespace = 'veetbot_projects'::regnamespace AND c.relkind = 'r'
+ORDER BY c.relname, p.policyname;
+```
+
+Confirm both schema privileges and all five table booleans are true. Each
+relation should have exactly the `project_owner` policy for ALL commands and
+PUBLIC. Its predicate must match both the tenant and principal transaction
+settings. The generated policy inherits that predicate for writes through a
+null `with_check`. Reconcile unexpected ownership, grants or policies before
+activating the new roster.
+
 Keep this schema in database backups. Downgrade refuses while it contains tables.

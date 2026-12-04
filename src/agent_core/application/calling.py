@@ -136,6 +136,8 @@ class CallService:
                     return result(
                         {"provider_call_id": provider_id, "status": previous.payload["status"]}
                     )
+                if previous.payload.get("reason") == "owner_request_superseded":
+                    return failure("bland.owner_request_superseded")
                 return failure("bland.outcome_unknown", uncertain=True)
             if await uow.calls.list(self.owner, "dispatch", limit=1, active=True):
                 return failure("bland.busy")
@@ -165,6 +167,10 @@ class CallService:
         try:
             cancellation.raise_if_cancelled()
             await context.mark_effect_sent()
+            if context.owner_call_seed_sequence is not None and not await self._admit_owner_call(
+                context, key, context.owner_call_seed_sequence
+            ):
+                return failure("bland.owner_request_superseded")
             cancellation.raise_if_cancelled()
         except BaseException:
             async with self.uow_factory() as uow, uow.calls.lock(self.owner):
@@ -219,6 +225,41 @@ class CallService:
             )
             await self._enqueue(uow.calls, provider_id)
         return result({"provider_call_id": provider_id, "status": "accepted"})
+
+    async def _admit_owner_call(
+        self, context: ToolExecutionContext, key: str, seed_sequence: int
+    ) -> bool:
+        """Order dispatch against owner follow-ups under the same session admission lock."""
+        async with (
+            self.uow_factory() as uow,
+            uow.sessions.admission(context.session_id, self.owner),
+            uow.calls.lock(self.owner),
+        ):
+            queued = await uow.pending_inputs.list_for_run(context.run_id, self.owner)
+            latest = await uow.events.latest_before(
+                context.session_id, (1 << 63) - 1, "user.message.created", self.owner
+            )
+            if (
+                not queued
+                and latest
+                and latest.run_id == context.run_id
+                and latest.sequence == seed_sequence
+            ):
+                return True
+            row = await uow.calls.get(self.owner, "dispatch", key)
+            assert row is not None
+            await self._put(
+                uow.calls,
+                "dispatch",
+                key,
+                {
+                    **row.payload,
+                    "active": False,
+                    "status": "not_dispatched",
+                    "reason": "owner_request_superseded",
+                },
+            )
+            return False
 
     async def receive(self, body: bytes, signature: str, secret: str) -> bool:
         if len(body) > MAX_CALLBACK_BYTES:

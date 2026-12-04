@@ -2,6 +2,7 @@
 
 import hashlib
 import json
+import re
 from datetime import UTC, datetime
 from typing import Any, Literal
 from urllib.parse import urlsplit
@@ -12,17 +13,24 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator, model_valida
 from agent_core.domain.security import contains_credential
 
 MAX_CALLBACK_BYTES = 262_144
+OWNER_CALL_AUTHORIZATION_KIND = "owner_call_request"
+
+
+def owner_dial_number(value: str) -> str | None:
+    """Normalize an explicit international number or the deployment's national form."""
+    compact = re.sub(r"[\s().-]", "", value)
+    if re.fullmatch(r"\+[1-9][0-9]{7,14}", compact):
+        return compact
+    if re.fullmatch(r"[2-9][0-9]{9}", compact):
+        return f"+1{compact}"
+    if re.fullmatch(r"1[2-9][0-9]{9}", compact):
+        return f"+{compact}"
+    return None
 
 
 def same_phone_number(dialed: str, given: str) -> bool:
-    """Compare complete numbers, accepting the deployment's North American national form."""
-
-    def international(text: str) -> str:
-        digits = "".join(character for character in text if character.isdigit())
-        return f"1{digits}" if len(digits) == 10 else digits
-
-    number = international(dialed)
-    return len(number) >= 7 and number == international(given)
+    number = owner_dial_number(dialed)
+    return number is not None and number == owner_dial_number(given)
 
 
 def owner_call_arguments(arguments: dict[str, Any], instruction: str) -> dict[str, Any]:

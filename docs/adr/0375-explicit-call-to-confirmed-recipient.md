@@ -27,5 +27,8 @@ the proposed number. The application derives both authority and the outbound
 content from owner evidence. An explicit voicemail request follows the ordinary
 approval path. Reserve a single invocation under session admission, record its
 arguments hash and audit the effective brief. Existing policy denials, the
-operator switch and the dispatch reservation still apply. Scheduled calls
+operator switch and the dispatch reservation still apply. At dispatch, serialize
+the request with session admission and check both queued follow-ups and the
+latest owner message. A later instruction retires the unsent call. Write
+international numbers with their explicit plus prefix. Scheduled calls
 retain the ADR-0213 rules.

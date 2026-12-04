@@ -10,7 +10,7 @@ from agent_core.application.calling import RETENTION
 from agent_core.application.owner_request_authorization import owner_message_instruction
 from agent_core.domain.agents import Principal
 from agent_core.domain.approvals import ApprovalStatus
-from agent_core.domain.calls import same_phone_number
+from agent_core.domain.calls import owner_dial_number, same_phone_number
 from agent_core.domain.errors import NotFoundError
 from agent_core.domain.events import EventEnvelope
 from agent_core.domain.ordinary_message import message_needs_review
@@ -29,7 +29,6 @@ _FAMILY = re.compile(
     re.IGNORECASE,
 )
 _NAME = re.compile(r"[A-Z][^\W\d_]*(?:[-'\u2019][^\W\d_]+)*(?: [A-Z][^\W\d_]*){0,3}")
-_LITERAL_NUMBER = re.compile(r"\+?[\d(][\d ().-]{6,}\d")
 _DEICTIC = {"him", "her", "them", "me", "us", "it", "there", "someone", "the", "my", "that", "this"}
 
 
@@ -46,10 +45,11 @@ def requested_recipient(instruction: str) -> CallRecipient | None:
     if match is None:
         return None
     name = match["name"]
-    if _LITERAL_NUMBER.fullmatch(name):
-        return CallRecipient(None, name)
+    if literal := owner_dial_number(name):
+        return CallRecipient(None, literal)
     name, separator, number = name.partition(" at ")
-    if separator and not _LITERAL_NUMBER.fullmatch(number):
+    normalized = owner_dial_number(number) if separator else None
+    if separator and normalized is None:
         return None
     if _FAMILY.fullmatch(name):
         label = name.casefold().removeprefix("my ")
@@ -58,7 +58,7 @@ def requested_recipient(instruction: str) -> CallRecipient | None:
         label = name.casefold()
     else:
         return None
-    return CallRecipient(label, number or None)
+    return CallRecipient(label, normalized)
 
 
 def owner_instruction(event: EventEnvelope, principal: Principal) -> str:

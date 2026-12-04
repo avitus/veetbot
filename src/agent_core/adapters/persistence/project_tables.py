@@ -35,7 +35,7 @@ def _validate_key(key: str) -> None:
         raise ProjectTableError("Use a stable row key of up to 160 characters without credentials.")
 
 
-def _validate_fields(fields: dict[str, Any]) -> str:
+def _validate_fields(fields: dict[str, Any]) -> None:
     encoded = json.dumps(fields, allow_nan=False, ensure_ascii=False)
     if not fields or len(fields) > 64 or len(encoded.encode()) > _MAX_FIELDS_BYTES:
         raise ProjectTableError("Each row holds 1 to 64 fields and at most 8 KiB.")
@@ -44,7 +44,6 @@ def _validate_fields(fields: dict[str, Any]) -> str:
             raise ProjectTableError("Use lowercase field names and scalar JSON values.")
         if "\x00" in str(value) or contains_secret_material(f"{name}={value}"):
             raise ProjectTableError("A metadata field contains a null byte or credential material.")
-    return encoded
 
 
 async def _tables(conn: AsyncConnection, prefix: str) -> list[str]:
@@ -78,6 +77,7 @@ async def write_project_rows(
         raise ProjectTableError("Send one batch of up to 300 rows with distinct keys.")
     for row in rows:
         _validate_key(row["key"])
+        _validate_fields(row["fields"])
     await _identity(conn, owner)
     # Serialize discovery, first creation, quota and revisions for this owner.
     await conn.execute(
@@ -107,25 +107,28 @@ async def write_project_rows(
     current = {
         r.key: r
         for r in await conn.execute(
-            text(f"SELECT key, fields, revision FROM {relation} WHERE key = ANY(:keys)"),
-            {"keys": [r["key"] for r in rows]},
+            text(
+                "SELECT r.key, r.fields, r.revision, r.fields @> patch.value AS unchanged "
+                f"FROM {relation} AS r JOIN jsonb_each(CAST(:patches AS jsonb)) AS patch "
+                "ON patch.key = r.key"
+            ),
+            {"patches": json.dumps({row["key"]: row["fields"] for row in rows})},
         )
     }
     changes = []
     for row in rows:
         key, fields = row["key"], row["fields"]
         previous = current.get(key)
-        merged = {**(previous.fields if previous else {}), **fields}
-        encoded = _validate_fields(merged)
-        # PostgreSQL JSON distinguishes booleans and numbers, unlike Python equality.
-        if previous and json.dumps(merged, sort_keys=True) == json.dumps(
-            previous.fields, sort_keys=True
-        ):
+        # Compare the incoming fields in PostgreSQL, where JSONB numeric equality
+        # includes exponent notation and keeps booleans distinct from numbers.
+        if previous and previous.unchanged:
             continue
+        if previous:
+            _validate_fields({**previous.fields, **fields})
         revision = previous.revision if previous else 0
         if row.get("expected_revision", 0) != revision:
             raise ProjectTableError(f"Read row {key!r} and send its current expected_revision.")
-        changes.append({"key": key, "fields": encoded, "revision": revision + 1})
+        changes.append({"key": key, "fields": json.dumps(fields), "revision": revision + 1})
     count = int(await conn.scalar(text(f"SELECT count(*) FROM {relation}")) or 0)
     count += len(rows) - len(current)
     if count > 50000:
@@ -133,9 +136,9 @@ async def write_project_rows(
     if changes:
         await conn.execute(
             text(
-                f"INSERT INTO {relation} (key, fields, revision) "
+                f"INSERT INTO {relation} AS stored (key, fields, revision) "
                 "VALUES (:key, CAST(:fields AS jsonb), :revision) "
-                "ON CONFLICT (key) DO UPDATE SET fields = excluded.fields, "
+                "ON CONFLICT (key) DO UPDATE SET fields = stored.fields || excluded.fields, "
                 "revision = excluded.revision"
             ),
             changes,

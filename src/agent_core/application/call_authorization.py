@@ -13,7 +13,11 @@ from agent_core.application.named_call_request import (
 from agent_core.application.owner_request_authorization import reserve_owner_request_receipt
 from agent_core.domain.agents import Principal, owned_by
 from agent_core.domain.argument_views import approval_argument_view
-from agent_core.domain.calls import owner_call_arguments, same_phone_number
+from agent_core.domain.calls import (
+    OWNER_CALL_AUTHORIZATION_KIND,
+    owner_call_arguments,
+    same_phone_number,
+)
 from agent_core.domain.errors import NotFoundError
 from agent_core.domain.job_request_grants import session_is_owner_chat
 from agent_core.domain.policies import (
@@ -30,7 +34,6 @@ from agent_core.domain.runs import Run, RunKind
 from agent_core.domain.sessions import SESSION_SCHEDULE_ID_METADATA_KEY
 from agent_core.ports.persistence import UnitOfWorkFactory
 
-OWNER_CALL_AUTHORIZATION_KIND = "owner_call_request"
 START_CALL_TOOL_NAME = "mcp.bland_call.start_call"
 CALL_SCOPE = "mcp.bland_call.use"
 SCHEDULE_CREATE_TOOL_NAME = "schedule.create"

@@ -254,3 +254,21 @@ async def test_chat_can_choose_storage_for_a_reusable_collection(
             assert result["tables"] == (["seed_inventory"] if can_write else [])
         finally:
             await engine.dispose()
+
+
+async def test_jsonb_numeric_replay_and_boolean_changes(catalog_database: str) -> None:
+    engine = create_engine(catalog_database)
+    store = PostgresProjectTables(engine)
+    row = {"key": "one", "fields": {"amount": 1e20, "flag": True}}
+    try:
+        await store.write(principal(), "amounts", [row])
+        await store.write(principal(), "amounts", [row])
+        changed = {"key": "one", "fields": {"flag": 1}}
+        with pytest.raises(ProjectTableError, match="expected_revision"):
+            await store.write(principal(), "amounts", [changed])
+        await store.write(principal(), "amounts", [{**changed, "expected_revision": 1}])
+        result = await store.read(principal(), "amounts", key="one", after=None, limit=1)
+        assert result["rows"][0]["revision"] == 2
+        assert type(result["rows"][0]["fields"]["flag"]) is int
+    finally:
+        await engine.dispose()

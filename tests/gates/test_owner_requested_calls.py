@@ -916,3 +916,77 @@ async def test_a_call_plan_cannot_change_after_its_first_call() -> None:
 
     reasons = [patched.value.reason, replaced.value.reason]
     assert reasons == ["schedule.call_plan_started", "schedule.call_plan_started"]
+
+
+@pytest.mark.parametrize("recipient", ["00442079460958", "Alice at 00442079460958"])
+def test_international_access_prefix_requires_an_explicit_plus(recipient: str) -> None:
+    from agent_core.application.named_call_request import requested_recipient
+
+    assert requested_recipient(f"Call {recipient}") is None
+    assert requested_recipient(f"Call {recipient.replace('0044', '+44')}") is not None
+
+
+@pytest.mark.parametrize("outside_read", [True, False], ids=["explicit", "trusted-number"])
+async def test_withdrawal_after_call_authorization_prevents_dispatch(
+    monkeypatch: pytest.MonkeyPatch, outside_read: bool
+) -> None:
+    from agent_core.application.calling import CallService
+    from agent_core.domain.views import TextContentBlock
+
+    factory = await call_factory(read_tools=outside_read)
+    calls = ["mcp.bland_read.list_calls"] if outside_read else []
+    calls.append("mcp.bland_call.start_call")
+    turns = [
+        ScriptedTurn(
+            tool_calls=[
+                ScriptedToolCall(
+                    name=name, arguments=arguments() if name.endswith("start_call") else {}
+                )
+            ],
+            stop_reason=StopReason.TOOL_USE,
+        )
+        for name in calls
+    ]
+    async with build(
+        settings=call_settings(run_steering_enabled=True),
+        script=FakeModelScript(turns=[*turns, ScriptedTurn(text="Stopped.")]),
+        sequential_ids=True,
+        mcp_client_factory=factory,
+    ) as app:
+        invoke = CallService.invoke
+        withdrawals = []
+
+        async def withdraw(
+            service: CallService, context: Any, server: str, name: str, args: Any, operation: Any
+        ) -> MCPCallResult:
+            if name == "start_call":
+                original_mark = context.mark_effect_sent
+
+                async def mark_then_withdraw() -> None:
+                    await original_mark()
+                    held = await app.services.runs.submit(
+                        app.principal,
+                        context.session_id,
+                        [TextContentBlock(text="Do not call.")],
+                        None,
+                        None,
+                    )
+                    withdrawals.append(held.pending_input_id)
+
+                context = replace(context, mark_effect_sent=mark_then_withdraw)
+            return await invoke(service, context, server, name, args, operation)
+
+        # The composition binds the interceptor before this test interposes.
+        monkeypatch.setattr(app.mcp, "_call_interceptor", withdraw.__get__(app.services.calls))
+        run = await app.runs.submit(f"Call {RECIPIENT} and ask about lunch.")
+        await app.runs.wait_terminal(run)
+        assert len(withdrawals) == 1 and withdrawals[0] is not None
+        assert placed(factory) == 0
+
+
+def test_explicit_country_code_is_never_replaced_by_a_national_prefix() -> None:
+    from agent_core.domain.calls import same_phone_number
+
+    assert not same_phone_number("+13312345678", "+3312345678")
+    assert same_phone_number("+3312345678", "+33 12 34 56 78")
+    assert same_phone_number("+14155550123", "(415) 555-0123")
