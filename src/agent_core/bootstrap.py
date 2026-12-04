@@ -1234,7 +1234,7 @@ class _CockpitMaintenance:
                 uow_factory=self._uow_factory,
                 clock=self._clock,
                 publisher=publisher,
-                publish_repair=repair.publish if repair else None,
+                repair=repair,
                 publication_guard=self._publication_guard.hold,
             )
 

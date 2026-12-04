@@ -418,7 +418,7 @@ async def test_first_error_claim_and_review_are_owned_atomic_and_idempotent(
                 uow_factory=app.uow_factory,
                 clock=sweep_clock,
                 publisher=github,
-                publish_repair=publication.publish,
+                repair=publication,
                 publication_guard=ProposalSweepGuard(engine).hold,
             )
             # GitHub accepted a write, but the outbox settlement was lost. A new
@@ -471,11 +471,31 @@ async def test_first_error_claim_and_review_are_owned_atomic_and_idempotent(
                     await publication.publish(draft)
                 assert not any(r.path.endswith("/git/refs") for r in remote.requests)
                 remote.fail_next("POST", f"/repos/{OWNER}/{NAME}/git/refs", "forbidden")
+                # Both local transactions fail after GitHub explicitly denies the ref.
+                from agent_core.adapters.persistence.repositories import (
+                    PostgresProcessEventRepository,
+                )
+
+                with monkeypatch.context() as write_outage:
+                    write_outage.setattr(
+                        PostgresProcessEventRepository,
+                        "append",
+                        AsyncMock(side_effect=OSError("journal unavailable")),
+                    )
+                    write_outage.setattr(
+                        publisher, "_save", AsyncMock(side_effect=OSError("outbox unavailable"))
+                    )
+                    assert await publisher.run_once() == 0
+                async with app.uow_factory() as uow:
+                    unknown = await uow.code_drafts.get(PRINCIPAL, receipt["slug"])
+                    assert unknown.proposal and unknown.proposal.reserved_ref
+                requests_after_denial = len(remote.requests)
                 assert await publisher.run_once() == 0
                 async with app.uow_factory() as uow:
                     waiting = await uow.code_drafts.get(PRINCIPAL, receipt["slug"])
                 assert waiting.proposal is not None
                 assert waiting.proposal.last_error == "github_preflight_unavailable"
+                assert len(remote.requests) == requests_after_denial
                 assert "refs/heads/dev-veetbot" not in remote.refs
                 sweep_clock.advance(timedelta(days=1))
                 remote.fail_next(
@@ -506,7 +526,7 @@ async def test_first_error_claim_and_review_are_owned_atomic_and_idempotent(
                             uow_factory=app.uow_factory,
                             clock=sweep_clock,
                             publisher=github,
-                            publish_repair=publication.publish,
+                            repair=publication,
                             publication_guard=ProposalSweepGuard(engine).hold,
                         )
                         assert await second.run_once() == 0

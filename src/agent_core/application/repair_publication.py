@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import logging
 from collections.abc import Awaitable, Callable
 from uuid import UUID, uuid5
 
@@ -22,6 +23,8 @@ from agent_core.ports.code import (
 )
 from agent_core.ports.determinism import Clock
 from agent_core.ports.persistence import UnitOfWorkFactory
+
+logger = logging.getLogger(__name__)
 
 
 class RepairBranchPublication:
@@ -47,6 +50,24 @@ class RepairBranchPublication:
         self.push = push
         self.reconcile = reconcile
         self.clock = clock
+        self._pending_rejections: dict[str, ProcessEvent] = {}
+
+    async def flush_rejections(self) -> None:
+        """Retain an observed denial until its idempotent database transaction commits."""
+        for key, event in tuple(self._pending_rejections.items()):
+            try:
+                async with self.uow_factory() as uow:
+                    await uow.process_events.append(event)
+            except Exception as error:
+                logger.warning(
+                    "repair_rejection_receipt_deferred",
+                    extra={
+                        "case_id": event.payload["case_id"],
+                        "error_type": type(error).__name__,
+                    },
+                )
+                return
+            self._pending_rejections.pop(key, None)
 
     async def publish(
         self,
@@ -144,6 +165,10 @@ class RepairBranchPublication:
 
         async def record_dispatch(sha: str) -> None:
             nonlocal reserved
+            if self._pending_rejections:
+                raise RepairPreflightUnavailableError(
+                    "A previous rejection is awaiting persistence."
+                )
             version = draft.version + 1
             guarded = draft.model_copy(
                 update={
@@ -168,18 +193,16 @@ class RepairBranchPublication:
             if reserved is None:
                 raise
             key = f"ops.repair.ref_rejected:{draft.id}:{reserved.version}"
-            async with self.uow_factory() as uow:
-                await uow.process_events.append(
-                    ProcessEvent(
-                        id=uuid5(draft.id, key),
-                        event_type="ops.repair.ref_rejected",
-                        created_at=self.clock.now(),
-                        derivation_key=key,
-                        actor_type="operator",
-                        actor_id=draft.principal_id,
-                        payload={"case_id": str(case), "dispatch_version": reserved.version},
-                    )
-                )
+            self._pending_rejections[key] = ProcessEvent(
+                id=uuid5(draft.id, key),
+                event_type="ops.repair.ref_rejected",
+                created_at=self.clock.now(),
+                derivation_key=key,
+                actor_type="operator",
+                actor_id=draft.principal_id,
+                payload={"case_id": str(case), "dispatch_version": reserved.version},
+            )
+            await self.flush_rejections()
             raise
         except WidgetRepositoryUnavailableError as error:
             if reserved is None:

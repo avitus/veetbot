@@ -21,7 +21,11 @@ prepared object on GitHub after the publisher stops mid-request.
 A stale worker cannot reserve a request. After a reservation, successors only
 inspect branch history unless GitHub explicitly rejected that specific request.
 The rejection receipt names the reserved version, so a late response cannot
-authorize another attempt after a different request. Every new write requires a clean screen. Failures before dispatch retain a
+authorize another attempt after a different request. A surviving worker retains
+an explicit denial until PostgreSQL commits the receipt. It retries that local
+write on every outbox sweep, including an idle sweep, before granting any new
+ref request. If the worker dies with no durable outcome, its successors have
+only the reservation and follow the unconfirmed recovery procedure. Every new write requires a clean screen. Failures before dispatch retain a
 write-capable retry after a six-hour backoff. One database session advisory lock
 covers selecting the due proposals, publishing and saving their outcomes. A
 second maintenance worker skips that sweep. No transaction spans GitHub I/O. If the worker has moved to a newer release,

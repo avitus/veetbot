@@ -10,11 +10,12 @@ from __future__ import annotations
 
 import logging
 import re
-from collections.abc import Awaitable, Callable
+from collections.abc import Callable
 from contextlib import AbstractAsyncContextManager
 from datetime import timedelta
 from uuid import uuid5
 
+from agent_core.application.repair_publication import RepairBranchPublication
 from agent_core.domain.code import (
     REPAIR_BRANCH,
     CodeDraft,
@@ -89,15 +90,14 @@ class CodeProposalWorker:
         clock: Clock,
         publisher: CodeProposalPublisher,
         publication_guard: Callable[[], AbstractAsyncContextManager[bool]] | None = None,
-        publish_repair: Callable[[CodeDraft, Callable[[CodeDraft], None]], Awaitable[str]]
-        | None = None,
+        repair: RepairBranchPublication | None = None,
     ) -> None:
         self._uow_factory = uow_factory
         self._clock = clock
         self._publisher = publisher
-        self._publish_repair = publish_repair
+        self._repair = repair
         self._guard = publication_guard
-        if publish_repair is not None and publication_guard is None:
+        if repair is not None and publication_guard is None:
             raise ValueError("Repair publication requires an exclusive sweep guard.")
 
     async def run_once(self) -> int:
@@ -109,6 +109,8 @@ class CodeProposalWorker:
             return await self._sweep() if acquired else 0
 
     async def _sweep(self) -> int:
+        if self._repair is not None:
+            await self._repair.flush_rejections()
         async with self._uow_factory() as uow:
             due = await uow.code_drafts.due_proposals(self._clock.now(), limit=_BATCH)
         proposed = 0
@@ -131,7 +133,7 @@ class CodeProposalWorker:
             return 0
         try:
             if proposal.branch == REPAIR_BRANCH:
-                if self._publish_repair is None:
+                if self._repair is None:
                     raise WidgetRepositoryUnavailableError("Repair publication is unavailable.")
 
                 def dispatched(guarded: CodeDraft) -> None:
@@ -140,7 +142,7 @@ class CodeProposalWorker:
                     assert guarded.proposal is not None
                     proposal = guarded.proposal
 
-                sha = await self._publish_repair(draft, dispatched)
+                sha = await self._repair.publish(draft, dispatched)
                 opened = proposal.model_copy(update={"commit_sha": sha, "last_error": None})
             else:
                 opened = self._opened(proposal, await self._publisher.publish(draft))
