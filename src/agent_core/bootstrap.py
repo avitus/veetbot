@@ -135,6 +135,7 @@ from agent_core.adapters.persistence.cockpit import (
 from agent_core.adapters.persistence.code_drafts import (
     InMemoryCodeDraftRepository,
     PostgresCodeDraftRepository,
+    ProposalSweepGuard,
 )
 from agent_core.adapters.persistence.database import (
     assert_schema_revision,
@@ -1096,10 +1097,12 @@ class _CockpitMaintenance:
         builder: WidgetBuilder,
         owner_names: tuple[str, ...],
         profiles: CockpitProfiles,
+        publication_guard: ProposalSweepGuard,
         repair_screen: CodeScreen | None = None,
         feed_sources: Sequence[PlatformFeedSource] = (),
     ) -> None:
         self._settings = settings
+        self._publication_guard = publication_guard
         self._repair_screen = repair_screen
         self._feed_sources = tuple(feed_sources)
         self._uow_factory = uow_factory
@@ -1232,6 +1235,7 @@ class _CockpitMaintenance:
                 clock=self._clock,
                 publisher=publisher,
                 publish_repair=repair.publish if repair else None,
+                publication_guard=self._publication_guard.hold,
             )
 
         async def flush_packages() -> int:
@@ -3578,6 +3582,7 @@ async def build_surface_worker(
 
 async def _compose(
     *,
+    publication_guard: ProposalSweepGuard,
     storage: Literal["memory", "postgres"],
     recall_schema_sha256: str | None,
     settings: Settings,
@@ -3912,6 +3917,7 @@ async def _compose(
             )
         cockpit_maintenance = _CockpitMaintenance(
             settings,
+            publication_guard=publication_guard,
             uow_factory=uow_factory,
             clock=clock,
             ids=ids,
@@ -4017,6 +4023,7 @@ async def _compose(
             assert cockpit_builder is not None
             cockpit_maintenance = _CockpitMaintenance(
                 settings,
+                publication_guard=publication_guard,
                 uow_factory=uow_factory,
                 clock=clock,
                 ids=ids,
@@ -8193,6 +8200,7 @@ async def build(
                 )
                 one_click_transport = HttpOneClickTransport(unsubscribe_proxy.url)
         composition, model_providers = await _compose(
+            publication_guard=ProposalSweepGuard(engine),
             storage=storage,
             recall_schema_sha256=recall_schema_sha256,
             settings=effective_settings,

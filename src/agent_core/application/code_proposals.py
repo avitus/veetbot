@@ -11,6 +11,7 @@ from __future__ import annotations
 import logging
 import re
 from collections.abc import Awaitable, Callable
+from contextlib import AbstractAsyncContextManager
 from datetime import timedelta
 from uuid import uuid5
 
@@ -36,6 +37,7 @@ from agent_core.ports.cockpit import WidgetRepositoryUnavailableError
 from agent_core.ports.code import (
     CodeProposalPublisher,
     PublishedRepairChangedError,
+    RepairPreflightUnavailableError,
     RepairWriteUnconfirmedError,
 )
 from agent_core.ports.determinism import Clock
@@ -58,6 +60,8 @@ def _failure_category(error: Exception) -> str:
     The same rule as the Cockpit's `_retry_reason`, plus the adapter's refusal.
     """
 
+    if isinstance(error, RepairPreflightUnavailableError):
+        return "github_preflight_unavailable"
     if isinstance(error, RepairWriteUnconfirmedError):
         return "branch_unconfirmed"
     if isinstance(error, ConflictError):
@@ -84,16 +88,26 @@ class CodeProposalWorker:
         uow_factory: UnitOfWorkFactory,
         clock: Clock,
         publisher: CodeProposalPublisher,
+        publication_guard: Callable[[], AbstractAsyncContextManager[bool]] | None = None,
         publish_repair: Callable[[CodeDraft, bool], Awaitable[str]] | None = None,
     ) -> None:
         self._uow_factory = uow_factory
         self._clock = clock
         self._publisher = publisher
         self._publish_repair = publish_repair
+        self._guard = publication_guard
+        if publish_repair is not None and publication_guard is None:
+            raise ValueError("Repair publication requires an exclusive sweep guard.")
 
     async def run_once(self) -> int:
         """Attempt every due draft once; return how many became proposed."""
 
+        if self._guard is None:
+            return await self._sweep()
+        async with self._guard() as acquired:
+            return await self._sweep() if acquired else 0
+
+    async def _sweep(self) -> int:
         async with self._uow_factory() as uow:
             due = await uow.code_drafts.due_proposals(self._clock.now(), limit=_BATCH)
         proposed = 0
@@ -138,6 +152,16 @@ class CodeProposalWorker:
                 and category != _REFUSED
                 and (category == "branch_unconfirmed" or proposal.attempts + 1 >= _MAXIMUM_ATTEMPTS)
             ):
+                if category == "github_preflight_unavailable":
+                    pending = proposal.model_copy(
+                        update={
+                            "last_error": category,
+                            "attempts": _MAXIMUM_ATTEMPTS,
+                            "next_attempt_at": self._clock.now() + timedelta(hours=6),
+                        }
+                    )
+                    await self._save(draft, CodeDraftState.PROPOSING, pending)
+                    return 0
                 # Stop writing. A delayed lookup can settle an ambiguous ref update
                 # without spending another write attempt or sending duplicate alerts.
                 pending = proposal.model_copy(
@@ -193,20 +217,20 @@ class CodeProposalWorker:
                 ),
                 expected_version=draft.version,
             )
-            unconfirmed = proposal.last_error == "branch_unconfirmed"
-            if proposal.branch == REPAIR_BRANCH and (
-                unconfirmed or state != CodeDraftState.PROPOSING
-            ):
+            waiting = state == CodeDraftState.PROPOSING and proposal.attempts >= _MAXIMUM_ATTEMPTS
+            if proposal.branch == REPAIR_BRANCH and (waiting or state != CodeDraftState.PROPOSING):
                 if proposal.last_error == "branch_changed":
                     reason = "branch_changed"
                 elif proposal.commit_sha:
                     reason = "branch_pushed"
+                elif proposal.last_error == "github_preflight_unavailable":
+                    reason = "branch_waiting"
                 elif proposal.last_error == _REFUSED:
                     reason = "branch_blocked"
                 else:
                     reason = "branch_unconfirmed"
                 now = self._clock.now()
-                if not unconfirmed:
+                if not waiting:
                     digest = draft_digest(draft)
                     key = repair_publication_result_key(draft.slug, digest)
                     await uow.process_events.append(
@@ -229,12 +253,13 @@ class CodeProposalWorker:
                         )
                     )
                 if (
-                    unconfirmed
+                    waiting
                     and draft.proposal
-                    and draft.proposal.last_error == "branch_unconfirmed"
+                    and draft.proposal.attempts >= _MAXIMUM_ATTEMPTS
+                    and draft.proposal.last_error == proposal.last_error
                 ):
                     return
-                notification_id = uuid5(draft.id, "unconfirmed") if unconfirmed else draft.id
+                notification_id = uuid5(draft.id, reason) if waiting else draft.id
                 dedupe_key = f"ops.repair.publication:{notification_id}"
                 kind = NotificationKind.OPS_ALERT
                 await uow.notification_outbox.enqueue(

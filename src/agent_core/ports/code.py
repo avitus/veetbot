@@ -18,6 +18,10 @@ from agent_core.domain.code import (
 )
 
 
+class RepairPreflightUnavailableError(Exception):
+    """Repository preparation failed before any ref update was dispatched."""
+
+
 class RepairWriteUnconfirmedError(Exception):
     """A screened write might still land. Only observe the ref from now on."""
 

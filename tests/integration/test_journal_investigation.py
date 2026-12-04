@@ -7,7 +7,7 @@ import shlex
 import sys
 from dataclasses import replace
 from pathlib import Path
-from typing import Never
+from typing import Any, Never
 
 import pytest
 from sqlalchemy import text
@@ -220,6 +220,7 @@ async def test_first_error_claim_and_review_are_owned_atomic_and_idempotent(
     from agent_core.adapters.code.github import GitHubCodeProposals
     from agent_core.adapters.code.source_tree import FilesystemSourceTree
     from agent_core.adapters.determinism import FixedClock
+    from agent_core.adapters.persistence.code_drafts import ProposalSweepGuard
     from agent_core.application.code_drafts import CodeDrafts
     from agent_core.application.code_proposals import CodeProposalWorker
     from agent_core.application.repair_publication import RepairBranchPublication
@@ -406,12 +407,50 @@ async def test_first_error_claim_and_review_are_owned_atomic_and_idempotent(
                 clock=sweep_clock,
                 publisher=github,
                 publish_repair=publication.publish,
+                publication_guard=ProposalSweepGuard(engine).hold,
             )
             # GitHub accepted a write, but the outbox settlement was lost. A new
             # private name must block any new write without hiding the landed commit.
-            landed = await publication.publish(draft)
-            head = landed
-            if edited:
+            if not edited:
+                monkeypatch.setattr("agent_core.application.code_proposals._MAXIMUM_ATTEMPTS", 1)
+                remote.fail_next(
+                    "GET", f"/repos/{OWNER}/{NAME}/git/ref/heads/dev-veetbot", "unavailable"
+                )
+                assert await publisher.run_once() == 0
+                async with app.uow_factory() as uow:
+                    waiting = await uow.code_drafts.get(PRINCIPAL, receipt["slug"])
+                assert (
+                    waiting.proposal
+                    and waiting.proposal.last_error == "github_preflight_unavailable"
+                )
+                sweep_clock.advance(timedelta(days=1))
+                entered, proceed = asyncio.Event(), asyncio.Event()
+
+                async def pause_first(*args: Any) -> str:
+                    if not entered.is_set():
+                        entered.set()
+                        await proceed.wait()
+                    return await github.push_repair(*args)
+
+                push.side_effect = pause_first
+                first = asyncio.create_task(publisher.run_once())
+                try:
+                    async with asyncio.timeout(10):
+                        await entered.wait()
+                        second = CodeProposalWorker(
+                            uow_factory=app.uow_factory,
+                            clock=sweep_clock,
+                            publisher=github,
+                            publish_repair=publication.publish,
+                            publication_guard=ProposalSweepGuard(engine).hold,
+                        )
+                        assert await second.run_once() == 0
+                finally:
+                    proceed.set()
+                assert await first == 1
+                head = landed = remote.refs["refs/heads/dev-veetbot"]
+            else:
+                landed = await publication.publish(draft)
                 test_path = f"tests/unit/test_incident_{UUID(receipt['case_id']).hex}.py"
                 head = remote.commit_as_person(
                     {test_path: "# owner revision"},
@@ -436,10 +475,10 @@ async def test_first_error_claim_and_review_are_owned_atomic_and_idempotent(
                     snapshot.setattr(publication, "reconcile", AsyncMock(return_value=None))
                     assert await publisher.run_once() == 0
                 sweep_clock.advance(timedelta(days=1))
-            screen.screen.return_value = ("new private name",)
-            assert await publisher.run_once() == 1 and await publisher.run_once() == 0
+                screen.screen.return_value = ("new private name",)
+                assert await publisher.run_once() == 1 and await publisher.run_once() == 0
             assert remote.refs["refs/heads/dev-veetbot"] == head
-            push.assert_awaited_once()
+            assert push.await_count == (1 if edited else 2)
             assert push.await_args and push.await_args.args[1].case_id == UUID(receipt["case_id"])
         async with engine.connect() as connection:
             alerts = await connection.scalar(
@@ -449,6 +488,13 @@ async def test_first_error_claim_and_review_are_owned_atomic_and_idempotent(
                 )
             )
             assert alerts == int(edited)
+            waiting_alerts = await connection.scalar(
+                text(
+                    "select count(*) from notification_outbox "
+                    "where payload->>'reason_code'='ops.repair.branch_waiting'"
+                )
+            )
+            assert waiting_alerts == int(not edited)
             assert (
                 await connection.scalar(
                     text(

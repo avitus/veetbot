@@ -12,7 +12,12 @@ from agent_core.domain.agents import Principal
 from agent_core.domain.code import CodeDraft, RepairProof, draft_digest, repair_commit_message
 from agent_core.domain.errors import ConflictError
 from agent_core.domain.events import ProcessEvent
-from agent_core.ports.code import CodeScreen, RepairWriteUnconfirmedError
+from agent_core.ports.cockpit import WidgetRepositoryUnavailableError
+from agent_core.ports.code import (
+    CodeScreen,
+    RepairPreflightUnavailableError,
+    RepairWriteUnconfirmedError,
+)
 from agent_core.ports.determinism import Clock
 from agent_core.ports.persistence import UnitOfWorkFactory
 
@@ -29,7 +34,7 @@ class RepairBranchPublication:
         owner_names: tuple[str, ...],
         clock: Clock,
         reconcile: Callable[[CodeDraft, RepairProof], Awaitable[str | None]],
-        push: Callable[[CodeDraft, RepairProof], Awaitable[str]],
+        push: Callable[[CodeDraft, RepairProof, Callable[[], Awaitable[None]]], Awaitable[str]],
     ) -> None:
         self.owner = owner
         self.uow_factory = uow_factory
@@ -93,7 +98,7 @@ class RepairBranchPublication:
             if read_only:
                 raise RepairWriteUnconfirmedError("The attempted write is not visible yet.")
         if read_only:
-            raise ConflictError("No screened publication attempt was recorded.")
+            raise RepairPreflightUnavailableError("There was no ref dispatch to reconcile.")
         async with self.uow_factory() as uow:
             names = await screen_names(uow, self.owner, self.owner_names)
             values = await screen_settings_values(uow, self.owner)
@@ -117,7 +122,12 @@ class RepairBranchPublication:
             if attempted is not None:
                 raise RepairWriteUnconfirmedError("Further writes failed the privacy screen.")
             raise ConflictError("The publication screen refused the repair.")
-        if attempted is None:
+        dispatched = attempted is not None
+
+        async def record_dispatch() -> None:
+            nonlocal dispatched
+            if dispatched:
+                return
             async with self.uow_factory() as uow:
                 await uow.process_events.append(
                     ProcessEvent(
@@ -135,4 +145,13 @@ class RepairBranchPublication:
                         },
                     )
                 )
-        return await self.push(draft, proof)
+            dispatched = True
+
+        try:
+            return await self.push(draft, proof, record_dispatch)
+        except WidgetRepositoryUnavailableError as error:
+            if not dispatched:
+                raise RepairPreflightUnavailableError(
+                    "GitHub preparation was unavailable."
+                ) from error
+            raise

@@ -11,7 +11,7 @@ from __future__ import annotations
 
 import hashlib
 import re
-from collections.abc import Mapping
+from collections.abc import Awaitable, Callable, Mapping
 from typing import Any
 from uuid import UUID
 
@@ -133,10 +133,13 @@ class GitHubCodeProposals:
         json_body: object = None,
         params: Mapping[str, str | int] | None = None,
         accept: tuple[int, ...] = (200,),
+        before_send: Callable[[], Awaitable[None]] | None = None,
     ) -> httpx.Response:
         """Send one repository request, replacing a rejected token once."""
         for attempt in range(2):
             token = await self._tokens.token()
+            if before_send is not None:
+                await before_send()
             try:
                 response = await self._client.request(
                     method,
@@ -176,7 +179,12 @@ class GitHubCodeProposals:
             pull_url=str(pull["html_url"]),
         )
 
-    async def push_repair(self, draft: CodeDraft, proof: RepairProof) -> str:
+    async def push_repair(
+        self,
+        draft: CodeDraft,
+        proof: RepairProof,
+        before_ref: Callable[[], Awaitable[None]] | None = None,
+    ) -> str:
         """Append only the verified paths to the owner-designated review branch."""
         case_id = proof.case_id
         test = f"tests/unit/test_incident_{case_id.hex}.py"
@@ -248,7 +256,10 @@ class GitHubCodeProposals:
         sha = str(commit.json()["sha"])
         if exists:
             await self._request(
-                "PATCH", f"/git/refs/heads/{REPAIR_BRANCH}", json_body={"sha": sha, "force": False}
+                "PATCH",
+                f"/git/refs/heads/{REPAIR_BRANCH}",
+                json_body={"sha": sha, "force": False},
+                before_send=before_ref,
             )
         else:
             await self._request(
@@ -256,6 +267,7 @@ class GitHubCodeProposals:
                 "/git/refs",
                 json_body={"ref": f"refs/heads/{REPAIR_BRANCH}", "sha": sha},
                 accept=(201,),
+                before_send=before_ref,
             )
         return sha
 
