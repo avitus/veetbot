@@ -611,7 +611,9 @@ one failing regression at the recorded file, line and exception class, one pass
 of the identical test with the source edit, and a passing component suite with
 at least one test and no skips. Code and journal text stay out of push payloads.
 
-A claim lasts 25 minutes, with up to three attempts per case and 12 claims per
+The worker checks the released source and control suite before reserving a claim.
+Cases outside the supported components receive a disposition without consuming
+the model and sandbox quota. A claim lasts 25 minutes, with up to three attempts per case and 12 claims per
 owner in a rolling day. Failures to reach a dependency can retry after expiry.
 A newer claim fences out an old result. A release change closes the pending case.
 Draft and terminal verification receipt commit together. Inconclusive outcomes

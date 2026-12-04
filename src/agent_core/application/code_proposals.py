@@ -164,7 +164,12 @@ class CodeProposalWorker:
                 expected_version=draft.version,
             )
             if proposal.branch == REPAIR_BRANCH and state != CodeDraftState.PROPOSING:
-                reason = "branch_pushed" if proposal.commit_sha else "branch_blocked"
+                if proposal.commit_sha:
+                    reason = "branch_pushed"
+                elif proposal.last_error == _REFUSED:
+                    reason = "branch_blocked"
+                else:
+                    reason = "branch_unconfirmed"
                 now = self._clock.now()
                 kind = NotificationKind.OPS_ALERT
                 await uow.notification_outbox.enqueue(

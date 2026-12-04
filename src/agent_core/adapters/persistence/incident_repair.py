@@ -27,7 +27,11 @@ from agent_core.domain.notifications import (
     NotificationPayload,
     NotificationSeverity,
 )
-from agent_core.observability.incident_repair import RepairResult
+from agent_core.observability.incident_repair import (
+    RepairInputs,
+    RepairResult,
+    inspect_repair_inputs,
+)
 from agent_core.observability.journal import JournalIncident
 from agent_core.ports.code import CodeDraftRepository, SourceTree
 from agent_core.ports.determinism import Clock, IdFactory
@@ -61,7 +65,8 @@ async def run_repair_tick(
     *,
     principal: Principal,
     release: str,
-    prepare: Callable[[ProcessEvent, JournalIncident], Awaitable[RepairResult]],
+    tree: SourceTree,
+    prepare: Callable[[ProcessEvent, JournalIncident, RepairInputs], Awaitable[RepairResult]],
     events_factory: Callable[[AsyncSession], ProcessEventRepository],
     drafts_factory: Callable[[AsyncSession], CodeDraftRepository],
     outbox_factory: Callable[[AsyncSession], NotificationOutbox],
@@ -89,33 +94,36 @@ async def run_repair_tick(
         ).one_or_none()
         if case is None:
             return "idle"
-        if (
-            await session.scalar(
-                _DAILY, {"tenant": tenant, "owner": owner, "since": now - timedelta(days=1)}
-            )
-        ) >= 12:
-            return "daily_limit"
         incident = JournalIncident.model_validate(case.incident)
         attempt = int(case.attempts) + 1
-        claim = ProcessEvent(
-            id=ids.new_id(),
-            created_at=now,
-            actor_type="operator",
-            actor_id=owner,
-            event_type="ops.repair.claimed",
-            derivation_key=f"ops.repair.claim:{case.id}:{attempt}",
-            payload={**scope, "case_id": str(case.id), "attempt": attempt},
-        )
-        await events_factory(session).append(claim)
-    # Each attempt has a finite lease. Infrastructure failures can retry on a
-    # later tick; after three sends the owner receives the unresolved outcome.
-    if incident.release_id != release:
-        result = RepairResult("release_changed")
-    elif attempt > 3:
-        result = RepairResult("unavailable")
+        if incident.release_id != release:
+            inspected: RepairInputs | RepairResult = RepairResult("release_changed")
+        elif attempt > 3:
+            inspected = RepairResult("unavailable")
+        else:
+            inspected = await inspect_repair_inputs(incident, tree)
+        if isinstance(inspected, RepairInputs):
+            if (
+                await session.scalar(
+                    _DAILY, {"tenant": tenant, "owner": owner, "since": now - timedelta(days=1)}
+                )
+            ) >= 12:
+                return "daily_limit"
+            claim = ProcessEvent(
+                id=ids.new_id(),
+                created_at=now,
+                actor_type="operator",
+                actor_id=owner,
+                event_type="ops.repair.claimed",
+                derivation_key=f"ops.repair.claim:{case.id}:{attempt}",
+                payload={**scope, "case_id": str(case.id), "attempt": attempt},
+            )
+            await events_factory(session).append(claim)
+    if isinstance(inspected, RepairResult):
+        result = inspected
     else:
         try:
-            result = await prepare(claim, incident)
+            result = await prepare(claim, incident, inspected)
         except Exception:
             if attempt < 3:
                 raise

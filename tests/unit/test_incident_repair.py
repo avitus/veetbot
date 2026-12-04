@@ -41,6 +41,13 @@ INCIDENT = JournalIncident(
     ("red", "regression", "patch", "control", "status"),
     [
         (RED, REGRESSION, "n / 3", "6 passed", "ready_for_review"),
+        (
+            RED,
+            REGRESSION.replace("== 2", "== 2 or True"),
+            "n / 3",
+            "6 passed",
+            "insufficient_evidence",
+        ),
         (RED.replace(":2:", ":9:"), REGRESSION, "n / 3", "6 passed", "not_reproduced"),
         (
             RED.replace("ZeroDivisionError", "KeyError"),

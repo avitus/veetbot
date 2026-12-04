@@ -245,6 +245,16 @@ _ALERT_CASES = [
         "The tested draft is saved. Check its publication status.",
     ),
     (
+        "ops_alert",
+        {
+            "signal": "incident_repair",
+            "severity": "warn",
+            "reason_code": "ops.repair.branch_unconfirmed",
+        },
+        "Check repair publication",
+        "Veetbot could not confirm the commit. Check dev-veetbot on GitHub.",
+    ),
+    (
         "ops_recovered",
         {"signal": "disk_free", "severity": "recovered", "reason_code": "ops.disk_free"},
         "Production recovered",

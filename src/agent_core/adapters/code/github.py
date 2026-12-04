@@ -191,25 +191,12 @@ class GitHubCodeProposals:
             or any(not _path_allowed(p) or body is None for p, body in draft.files.items())
         ):
             raise CodeProposalRefusedError("Invalid incident repair.")
-        trailer = f"Veetbot-Repair: {case_id} {draft_digest(draft)}"
         ref = await self._request("GET", f"/git/ref/heads/{REPAIR_BRANCH}", accept=(200, 404))
         exists = ref.status_code == 200
         if exists:
-            history = await self._request(
-                "GET", "/commits", params={"sha": REPAIR_BRANCH, "path": test, "per_page": 1}
-            )
-            if history.json():
-                last = history.json()[0]
-                if last["commit"]["message"].rstrip().endswith("\n" + trailer):
-                    published = await self._listing(last["commit"]["tree"]["sha"])
-                    if all(
-                        body is not None and published.get(path, {}).get("sha") == _blob_id(body)
-                        for path, body in draft.files.items()
-                    ):
-                        return str(last["sha"])
-                raise CodeProposalRefusedError(
-                    "The review branch already has history for this case."
-                )
+            landed = await self._landed_repair(draft, proof, ref.json()["object"]["sha"])
+            if landed:
+                return landed
         base = (await self._request("GET", f"/commits/{draft.base_revision}")).json()
         if not base["sha"].startswith(draft.base_revision):
             raise CodeProposalRefusedError("GitHub resolved another release.")
@@ -270,6 +257,37 @@ class GitHubCodeProposals:
                 accept=(201,),
             )
         return sha
+
+    async def reconcile_repair(self, draft: CodeDraft, proof: RepairProof) -> str | None:
+        """Read only the public branch and its case-specific commit history."""
+        ref = await self._request("GET", f"/git/ref/heads/{REPAIR_BRANCH}", accept=(200, 404))
+        if ref.status_code == 404:
+            return None
+        return await self._landed_repair(draft, proof, ref.json()["object"]["sha"])
+
+    async def _landed_repair(self, draft: CodeDraft, proof: RepairProof, head: str) -> str | None:
+        test = f"tests/unit/test_incident_{proof.case_id.hex}.py"
+        history = await self._request(
+            "GET", "/commits", params={"sha": head, "path": test, "per_page": 1}
+        )
+        if not history.json():
+            return None
+        last = history.json()[0]
+        trailer = f"Veetbot-Repair: {proof.case_id} {draft_digest(draft)}"
+        if not last["commit"]["message"].rstrip().endswith("\n" + trailer):
+            raise CodeProposalRefusedError("The review branch already has history for this case.")
+        published = await self._listing(last["commit"]["tree"]["sha"])
+        for path, body in draft.files.items():
+            if body is None or published.get(path, {}).get("sha") != _blob_id(body):
+                raise CodeProposalRefusedError(
+                    "The prior commit does not contain the tested files."
+                )
+        if head != last["sha"]:
+            commit = (await self._request("GET", f"/git/commits/{head}")).json()
+            current = await self._listing(commit["tree"]["sha"])
+            if any(current.get(path) != published[path] for path in draft.files):
+                raise CodeProposalRefusedError("A tested path changed on the review branch.")
+        return str(last["sha"])
 
     async def _listing(self, tree_sha: str) -> dict[str, dict[str, Any]]:
         listing = await self._request("GET", f"/git/trees/{tree_sha}", params={"recursive": "1"})

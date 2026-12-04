@@ -2359,10 +2359,16 @@ Before enabling repair detection, enable the maintenance proposal publisher
 (`AGENT_COCKPIT_ENABLED=1`, `AGENT_CODE_TOOLS_ENABLED=1`,
 `AGENT_CODE_PROPOSALS_ENABLED=1`) with the release source root, offline Cockpit
 builder and existing repository GitHub App configuration. Allow the App to
-create and fast-forward the exact `dev-veetbot` ref. Confirm the maintenance
+create and fast-forward the exact `dev-veetbot` ref. Apply a separate ruleset
+that prohibits force updates and deletion on that ref for every actor, including
+the App and administrators. Confirm the maintenance
 outbox sweep is running. The repair process itself needs no GitHub key.
 Review pushed commits in the repository's `dev-veetbot` branch history. The
-owner notification follows a successful push or terminal publication failure.
+owner notification reports a confirmed push, a blocked update, or an unconfirmed
+remote outcome after retries. To suspend queued repair writes as well as detection,
+remove the maintenance App from the exact review branch’s creation/update
+allowlist. Restore that grant to resume. Stopping the repair timer alone leaves
+verified drafts in the maintenance queue.
 
 From the release directory with the protected reliability and release settings,
 `agent run review-repair` lists recent cases. Use

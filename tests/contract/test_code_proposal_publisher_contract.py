@@ -613,6 +613,11 @@ async def test_repair_commits_to_the_shared_review_branch_and_preserves_other_wo
         )
     assert remote.refs[target] == current
 
+    remote.commit_as_person(
+        {"src/agent_core/context/estimator.py": "later"}, message="Owner edit", branch="dev-veetbot"
+    )
+    with pytest.raises(CodeProposalRefusedError, match="tested path changed"):
+        await wired.adapter.push_repair(draft, proof)
     del remote.refs[target]
     first = await wired.adapter.push_repair(draft, proof)
     assert remote.refs[target] == first and remote.commits[first].parents == [base]

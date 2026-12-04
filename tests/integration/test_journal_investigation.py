@@ -382,6 +382,8 @@ async def test_first_error_claim_and_review_are_owned_atomic_and_idempotent(
                 ),
                 screen=screen,
                 owner_names=(),
+                clock=app.clock,
+                reconcile=github.reconcile_repair,
                 push=push,
             )
             async with app.uow_factory() as uow:
@@ -401,7 +403,12 @@ async def test_first_error_claim_and_review_are_owned_atomic_and_idempotent(
                 publisher=github,
                 publish_repair=publication.publish,
             )
+            # GitHub accepted a write, but the outbox settlement was lost. A new
+            # private name must block any new write without hiding the landed commit.
+            landed = await publication.publish(draft)
+            screen.screen.return_value = ("new private name",)
             assert await publisher.run_once() == 1 and await publisher.run_once() == 0
+            assert remote.refs["refs/heads/dev-veetbot"] == landed
             push.assert_awaited_once()
             assert push.await_args and push.await_args.args[1].case_id == UUID(receipt["case_id"])
         async with engine.connect() as connection:
@@ -455,7 +462,23 @@ async def test_expired_repair_claim_retries_but_persistent_outage_settles(
     settings = database_settings()
     async with build(settings=settings, storage="postgres") as app:
         run = await app.runs.submit("test fixture")
-    record = JournalFailure(run, release, "d" * 64, "service_error", "ValueError", None, None, ())
+    record = JournalFailure(
+        run,
+        release,
+        "d" * 64,
+        "service_error",
+        "ValueError",
+        None,
+        "agent_core/context/estimator.py:25",
+        (),
+    )
+    for index in range(12):
+        unmapped = replace(
+            record, fingerprint=f"{index:064x}", deepest_location="agent_core/cli/main.py:12"
+        )
+        monkeypatch.setattr(bootstrap, "read_journal", AsyncMock(return_value=([unmapped], False)))
+        await bootstrap.operator_reliability(1, True, ReliabilityThresholds(), journal_hours=1)
+        assert await bootstrap.operator_incident_repair() == "needs_investigation"
     monkeypatch.setattr(bootstrap, "read_journal", AsyncMock(return_value=([record], False)))
     await bootstrap.operator_reliability(1, True, ReliabilityThresholds(), journal_hours=1)
     prepare = AsyncMock(side_effect=OSError("synthetic outage"))

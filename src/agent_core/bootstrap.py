@@ -734,7 +734,11 @@ from agent_core.model import NON_ROUTED_MODEL_POLICIES
 from agent_core.model.registry import ProviderRegistry, StaticModelRouter
 from agent_core.model.streaming import collect_turn
 from agent_core.observability.browser import BrowserOperationReport
-from agent_core.observability.incident_repair import RepairResult, prepare_incident_repair
+from agent_core.observability.incident_repair import (
+    RepairInputs,
+    RepairResult,
+    prepare_incident_repair,
+)
 from agent_core.observability.journal import (
     JournalFailure,
     JournalIncident,
@@ -1219,6 +1223,8 @@ class _CockpitMaintenance:
                     drafts=drafts,
                     screen=self._repair_screen,
                     owner_names=self._owner_names,
+                    clock=self._clock,
+                    reconcile=publisher.reconcile_repair,
                     push=publisher.push_repair,
                 )
             code_proposals = CodeProposalWorker(
@@ -1882,7 +1888,9 @@ async def operator_incident_repair() -> str:
     engine = create_engine(settings.database_url)
     try:
 
-        async def prepare(claim: ProcessEvent, incident: JournalIncident) -> RepairResult:
+        async def prepare(
+            claim: ProcessEvent, incident: JournalIncident, inputs: RepairInputs
+        ) -> RepairResult:
             step = 0
 
             async def generate(instruction: str, evidence: str) -> str:
@@ -1941,6 +1949,7 @@ async def operator_incident_repair() -> str:
                 generate=generate,
                 tenant=principal.tenant_id,
                 case_id=UUID(claim.payload["case_id"]),
+                inputs=inputs,
             )
 
         await assert_schema_revision(engine)
@@ -1950,6 +1959,7 @@ async def operator_incident_repair() -> str:
                 principal=principal,
                 release=settings.release_id,
                 prepare=prepare,
+                tree=tree,
                 events_factory=PostgresProcessEventRepository,
                 drafts_factory=PostgresCodeDraftRepository,
                 outbox_factory=lambda session: PostgresNotificationOutbox(session, clock),

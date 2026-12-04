@@ -4,14 +4,16 @@ from __future__ import annotations
 
 import hashlib
 from collections.abc import Awaitable, Callable
-from uuid import UUID
+from uuid import UUID, uuid5
 
 from agent_core.application.cockpit import screen_names, screen_settings_values
 from agent_core.application.code_drafts import CodeDrafts
 from agent_core.domain.agents import Principal
 from agent_core.domain.code import CodeDraft, RepairProof, draft_digest, repair_commit_message
 from agent_core.domain.errors import ConflictError
+from agent_core.domain.events import ProcessEvent
 from agent_core.ports.code import CodeScreen
+from agent_core.ports.determinism import Clock
 from agent_core.ports.persistence import UnitOfWorkFactory
 
 
@@ -25,6 +27,8 @@ class RepairBranchPublication:
         drafts: CodeDrafts,
         screen: CodeScreen,
         owner_names: tuple[str, ...],
+        clock: Clock,
+        reconcile: Callable[[CodeDraft, RepairProof], Awaitable[str | None]],
         push: Callable[[CodeDraft, RepairProof], Awaitable[str]],
     ) -> None:
         self.owner = owner
@@ -34,6 +38,8 @@ class RepairBranchPublication:
         self.screen = screen
         self.owner_names = owner_names
         self.push = push
+        self.reconcile = reconcile
+        self.clock = clock
 
     async def publish(self, draft: CodeDraft) -> str:
         if (
@@ -73,6 +79,13 @@ class RepairBranchPublication:
                 controls=receipt["controls"],
                 controls_passed=receipt["controls_passed"],
             )
+            intent_key = f"ops.repair.publication.attempt:{case}:{draft_digest(draft)}"
+            attempted = await uow.process_events.get_by_derivation(intent_key)
+        if attempted is not None:
+            landed = await self.reconcile(draft, proof)
+            if landed is not None:
+                return landed
+        async with self.uow_factory() as uow:
             names = await screen_names(uow, self.owner, self.owner_names)
             values = await screen_settings_values(uow, self.owner)
         # The receipt still binds the original tested release after a rollout.
@@ -93,4 +106,22 @@ class RepairBranchPublication:
         )
         if findings:
             raise ConflictError("The publication screen refused the repair.")
+        if attempted is None:
+            async with self.uow_factory() as uow:
+                await uow.process_events.append(
+                    ProcessEvent(
+                        id=uuid5(draft.id, intent_key),
+                        event_type="ops.repair.publication.attempt",
+                        created_at=self.clock.now(),
+                        derivation_key=intent_key,
+                        actor_type="operator",
+                        actor_id=draft.principal_id,
+                        payload={
+                            "tenant_id": draft.tenant_id,
+                            "principal_id": draft.principal_id,
+                            "case_id": str(case),
+                            "digest": draft_digest(draft),
+                        },
+                    )
+                )
         return await self.push(draft, proof)

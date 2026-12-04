@@ -94,6 +94,9 @@ def apns_alert(payload: NotificationPayload) -> dict[str, str]:
                 if payload.reason_code == "ops.repair.branch_pushed":
                     title = "Repair ready on GitHub"
                     body = "Review the tested commit on the dev-veetbot branch."
+                elif payload.reason_code == "ops.repair.branch_unconfirmed":
+                    title = "Check repair publication"
+                    body = "Veetbot could not confirm the commit. Check dev-veetbot on GitHub."
                 elif payload.reason_code == "ops.repair.branch_blocked":
                     title = "Repair could not reach GitHub"
                     body = "The tested draft is saved. Check its publication status."
