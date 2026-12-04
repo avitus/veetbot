@@ -15,9 +15,15 @@ follow-up message.
 
 Before choosing automatic highlights, the Mac screens the actual moving image.
 On Final Cut Pro 13, a local helper can enable Stabilization in a private
-analysis project and read Excessive Shake tags from its XML export. The helper
-uses existing macOS Accessibility access and the installed Swift command-line
-tools. If that control is unavailable, the job continues automatically with
+analysis project and read Excessive Shake tags from its XML export. The worker creates
+a private library with Final Cut’s `fcptool`, opens its named project, selects the
+timeline clip and switches to the video inspector. After confirming the private process exited, it reads
+any saved shake tags. When analysis times out or the helper has to force the private
+instance to close, the receipt identifies any saved tags as partial evidence.
+A tag-free partial export leaves native analysis unconfirmed for that range.
+The helper tries Final Cut again on the next range. A completed tag-free export
+has its own receipt. The helper uses existing macOS Accessibility access
+and the installed Swift command-line tools. If that control is unavailable, the job continues automatically with
 local camera-motion measurements. The source and preview retain their original
 camera movement and natural sound.
 
@@ -27,6 +33,29 @@ a shaky opening. The job reports how it checked the footage and any duration
 shortfall. Each job screens up to 128 nominated ranges and ranks up to 64
 reviewed excerpts. If all candidates are excluded, the job reports insufficient usable
 footage. Extending a screened cut checks newly included frames.
+
+The initial folder scan also measures subject detail before nominating ranges. The
+Mac checks nominated footage at higher resolution and uses Apple Vision face rectangles
+when available. A sharp subject can have a soft background. Repeated soft samples trim
+the affected portion of a take. Uncertain intervals are considered after sharper options.
+The receipt reports source-frame counts for shake, softness and uncertain focus. Frames
+are relative to each source. A sampling boundary approximates when focus changed.
+The automatic edit drops focus fragments shorter than one second, while a whole stable
+source range under one second can still qualify. The job reports frames removed for
+softness and for fragment length separately.
+
+To inspect one range, use `list_analyzers` and `analyze_range` under the existing folder
+grant. The Mac reports the measurement method, frame intervals and screening revision.
+The screening revision identifies the task package, worker code and shared video interface.
+A release that changes them remeasures cached assessments before reusing them.
+Standalone camera analysis can occupy the editing Mac’s media slot and open a private
+Final Cut library for up to 15 seconds of selected footage. Revocation withholds the
+result while the private helper finishes closing.
+Untrackable movement is reported as uncertain and kept out of the automatic edit.
+If the connection drops after dispatch, Veetbot reports an unknown outcome and stops
+automatic retries because the private analysis may still be running.
+Veetbot can author another package with its existing release-pinned code tools.
+Use `code.read` on `src/task_library/README.md` for the package format and fixture command.
 
 Leave **Share transcripts and descriptions with the chat model** unchecked
 to keep those notes local. Source media, contact sheets, proxies and renders
@@ -236,7 +265,7 @@ from the hosted connector environment with its configured socket:
 python -m final_cut.server --check-worker "$AGENT_FINAL_CUT_SOCKET"
 ```
 
-The check verifies the protocol version and the worker’s highlight reel and stability screening capabilities. It can run without a selected folder and does not
+The check verifies the protocol version and the worker’s highlight reel, stability and subject-sharpness capabilities. It can run without a selected folder and does not
 open a picker or submit an edit. If an older Mac already supports background
 jobs, Chat can verify that support with a read-only job lookup under the
 current grant. Looking up an existing job receipt goes directly to the Mac,
@@ -296,7 +325,9 @@ confirming process exit. If cleanup is unconfirmed, retry it before starting the
 binary. After revocation and successful cleanup, select the folder again. Revocation also clears pending reel tickets and makes screened versions
 under the prior grant inaccessible to legacy revision code. Finish any revisions
 to a screened parent with the current release before downgrading. The current
-connector requires screening support for revisions because the parent lives on the Mac.
+connector requires focus and stability support for every revision because the parent
+lives on the Mac. During a mixed-version upgrade it asks for the matching worker,
+including when the parent was created before focus screening.
 Retain the Mac state and use this reader or later for
 plans that reference conformed media. An older worker can use its legacy
 index for cuts it created.

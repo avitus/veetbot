@@ -183,6 +183,8 @@ async def test_a_new_release_makes_a_draft_stale_instead_of_mixing_two_bases(
     await _open(harness)
     await _edit(harness, old="other = 2", new="other = 3")
     harness.tree._release_id = "20261102-120000-def5678"
+    shown = await harness.draft.execute({"operation": "show", "slug": "fix-limit"}, _context())
+    assert shown.failure and shown.failure.reason_code == "code.draft_stale"
     stale = await _edit(harness, old="other = 3", new="other = 4")
     assert stale.failure is not None
     assert stale.failure.reason_code == "code.draft_stale"

@@ -267,6 +267,19 @@ class RunInspectTool:
                             "fingerprint": incident["fingerprint"],
                             "draft_slug": f"mcp-cleanup-{suffix}",
                             "observed_transports": incident["mcp_transports"],
+                            "instructions": (
+                                "For an owner-requested diagnosis, use code.read and this draft "
+                                "to design an offline lifecycle experiment. Write a pytest with "
+                                "code.draft. Run a control and a one-change regression with "
+                                "code.test. Record who initiated cancellation and the first-party "
+                                "cause chain. Report the failing draft and check receipt. "
+                                "Distinguish the sandbox trigger from production attribution. "
+                                "For an owner-requested fix, run "
+                                "tests/unit/test_mcp_http_cleanup_diagnosis.py on the unchanged "
+                                "base. Fix the product code, then rerun the same regression, "
+                                "both controls and the affected lifecycle tests. Report the "
+                                "tested draft and results."
+                            ),
                         }
                         break
             return ToolResult(

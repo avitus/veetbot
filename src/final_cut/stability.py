@@ -19,11 +19,13 @@ from dataclasses import dataclass
 from fractions import Fraction
 from pathlib import Path
 from typing import TYPE_CHECKING
+from urllib.parse import unquote, urlsplit
 
 import numpy as np
 
 from final_cut import media
 from final_cut.plan import Clip, Shot, timeline
+from task_library.video import Samples, Span, analyze, append_span
 
 if TYPE_CHECKING:
     from final_cut.editor import Editor
@@ -44,6 +46,25 @@ def remaining_ranges(shot: Shot, excluded: list[tuple[int, int]]) -> list[Shot]:
     return result
 
 
+def _matches_proxy(uri: str, proxy: Path) -> bool:
+    # Final Cut can export /var for a library opened through macOS's /private/var.
+    location = urlsplit(uri)
+    if (
+        location.scheme != "file"
+        or location.netloc not in {"", "localhost"}
+        or location.query
+        or location.fragment
+    ):
+        return False
+    path = Path(unquote(location.path))
+    if not path.is_absolute() or path.name != proxy.name:
+        return False
+    try:
+        return path == proxy or path.parent.samefile(proxy.parent)
+    except OSError:
+        return False
+
+
 def stable_export_ranges(
     export: Path, project: str, proxy: Path, shot: Shot, fps: Fraction
 ) -> list[Shot]:
@@ -57,25 +78,50 @@ def stable_export_ranges(
     if len(projects) != 1:
         raise ValueError("Unexpected stabilization project.")
     nodes = projects[0].findall("./sequence/spine/*")
-    if len(nodes) != 1 or nodes[0].tag != "asset-clip":
+    if len(nodes) != 1 or nodes[0].tag not in {"asset-clip", "clip"}:
         raise ValueError("Unexpected stabilization timeline.")
     node = nodes[0]
-    assets = [a for a in root.findall("./resources/asset") if a.get("id") == node.get("ref")]
+    # Final Cut rewrites an A/V asset with stabilization as clip > video > audio.
+    # Only accept a single picture on the original zero-based, unretimed grid.
+    picture = node if node.tag == "asset-clip" else node.find("video")
+    if picture is None or not picture.get("ref"):
+        raise ValueError("Unexpected stabilization picture.")
+    reference = picture.attrib["ref"]
+    for component in node.iter():
+        if component is node or component is picture:
+            if (
+                component.get("enabled", "1") != "1"
+                or Fraction(component.get("start", "0s").removesuffix("s")) != 0
+                or Fraction(component.get("offset", "0s").removesuffix("s")) != 0
+                or Fraction(component.attrib["duration"].removesuffix("s")) * fps
+                != shot.end - shot.first
+            ):
+                raise ValueError("Unexpected stabilization range.")
+        elif component.tag in {
+            "timeMap",
+            "clip",
+            "asset-clip",
+            "ref-clip",
+            "mc-clip",
+            "sync-clip",
+            "video",
+            "spine",
+            "gap",
+            "transition",
+            "title",
+        }:
+            raise ValueError("Unexpected stabilization timeline.")
+    assets = [a for a in root.findall("./resources/asset") if a.get("id") == reference]
     if len(assets) != 1 or not any(
-        rep.get("src") == proxy.as_uri() for rep in assets[0].findall("media-rep")
+        _matches_proxy(rep.get("src", ""), proxy)
+        for rep in assets[0].findall("media-rep[@kind='original-media']")
     ):
         raise ValueError("Unexpected stabilization source.")
-    start = Fraction(node.get("start", "0s").removesuffix("s"))
-    if (
-        start != 0
-        or Fraction(node.attrib["duration"].removesuffix("s")) * fps != shot.end - shot.first
-    ):
-        raise ValueError("Unexpected stabilization range.")
-    # A library export can carry analysis on either the browser clip or the timeline clip.
+    # Browser asset markers and the verified picture and wrapper use proxy-local time.
+    owners = {node, picture}
+    owners.update(item for item in root.iter("asset-clip") if item.get("ref") == reference)
     excluded = []
-    for clip in root.iter("asset-clip"):
-        if clip.get("ref") != node.get("ref"):
-            continue
+    for clip in owners:
         for marker in clip.findall("analysis-marker"):
             if marker.find("stabilization-type[@value='excessiveShake']") is None:
                 continue
@@ -97,6 +143,7 @@ class NativeSession:
     """An unavailable Mac control needs only one attempt per queue job."""
 
     unavailable: str | None = None
+    partial: bool = False
 
 
 def final_cut_ranges(
@@ -123,7 +170,7 @@ def final_cut_ranges(
             "width": max(2, round(clip.width / clip.height * 180) * 2),
         }
     )
-    library = work / "Shake.fcpbundle"
+    library = work / f"Veetbot shake {version}.fcpbundle"
     project = f"Veetbot cut {version}"
     item = Shot(clip=clip.id, first=0, end=local.frames)
     root = ET.fromstring(timeline(version, [item], {clip.id: local}, work, library))
@@ -131,8 +178,19 @@ def final_cut_ranges(
     assert node is not None
     node.set("name", sample)
     ET.SubElement(node, "adjust-stabilization", enabled="1", type="automatic")
+    # Name the browser event as well as the project so the private instance can
+    # reveal the imported project when it starts with an empty browser.
+    imported_project = root.find("./project")
+    assert imported_project is not None
+    root.remove(imported_project)
+    ET.SubElement(root, "event", name=f"Veetbot event {version}").append(imported_project)
     document = work / "analysis.fcpxml"
     ET.ElementTree(root).write(document, encoding="utf-8", xml_declaration=True)
+    try:
+        media.run([str(FCPTOOL), "xml", "import", str(document), "--new", str(library)], timeout=30)
+    except (ValueError, OSError, subprocess.SubprocessError):
+        session.unavailable = "local_motion_import_unavailable"
+        raise
     try:
         # Avoid a developer tools installation dialog on machines without a Swift toolchain.
         media.run(["/usr/bin/xcode-select", "-p"], timeout=5)
@@ -142,7 +200,6 @@ def final_cut_ranges(
                 "/usr/bin/swift",
                 str(Path(__file__).with_name("analyze_shake.swift")),
                 sys.executable,
-                str(document),
                 project,
                 str(library),
             ],
@@ -158,7 +215,14 @@ def final_cut_ranges(
         session.unavailable = "local_motion_control_unavailable"
         raise
     outcome = status.strip().decode("ascii", errors="replace")
-    if outcome != "complete":
+    # Quiet analysis files are only a completion hint. A closed library can
+    # already contain positive tags when that hint times out.
+    recovered = outcome.startswith("recovered:")
+    outcome = outcome.removeprefix("recovered:")
+    session.partial = recovered or outcome == "analysis"
+    if (work / "owner.json").exists():
+        outcome = "cleanup"
+    if outcome not in {"analysis", "complete"}:
         reason = (
             outcome
             if outcome
@@ -166,6 +230,7 @@ def final_cut_ranges(
                 "accessibility",
                 "launch",
                 "document",
+                "automation",
                 "cleanup",
                 "dialog",
                 "timeline",
@@ -183,12 +248,13 @@ def final_cut_ranges(
         media.run(
             [str(FCPTOOL), "xml", "export", str(library), "--output", str(export)], timeout=45
         )
-        return stable_export_ranges(
+        good = stable_export_ranges(
             export / "Info.fcpxml", project, named_proxy, shot, Fraction(clip.fps)
         )
     except (OSError, ValueError, KeyError, ZeroDivisionError, ET.ParseError):
         session.unavailable = "local_motion_export_unavailable"
         raise
+    return good
 
 
 def guarded_ranges(
@@ -214,7 +280,9 @@ def guarded_ranges(
         request.seek(0)
         # Run the same installed worker code, including a source checkout on development Macs.
         env = {**media.environment(), "PYTHONPATH": str(Path(__file__).resolve().parents[1])}
-        timeout = min(180, media.media_time_left() or 180)
+        # Recovery (25s), import (30s), toolchain (5s), UI (145s), export (45s)
+        # and interpreter startup all share the caller's remaining reply window.
+        timeout = min(260, media.media_time_left() or 260)
         child = subprocess.Popen(
             command,
             stdin=request,
@@ -233,6 +301,7 @@ def guarded_ranges(
         reply.seek(0)
         result = json.load(reply)
     session.unavailable = result["unavailable"]
+    session.partial = result["partial"]
     if result["ranges"] is None:
         raise ValueError("Final Cut analysis was unavailable.")
     return [Shot.model_validate(value) for value in result["ranges"]]
@@ -312,10 +381,14 @@ def _guard() -> None:
     finally:
         if scratch.exists() and not owner.exists():
             shutil.rmtree(scratch)
-    print(json.dumps({"ranges": ranges, "unavailable": session.unavailable}))
+    print(
+        json.dumps(
+            {"ranges": ranges, "unavailable": session.unavailable, "partial": session.partial}
+        )
+    )
 
 
-def picture_ranges(proxy: Path, shot: Shot, fps: Fraction) -> list[Shot]:
+def picture_spans(proxy: Path, shot: Shot, fps: Fraction) -> list[Span]:
     """Track background motion across four image regions."""
     hz = min(fps, Fraction(20))
     expected = (shot.end - shot.first) * hz / fps
@@ -343,50 +416,12 @@ def picture_ranges(proxy: Path, shot: Shot, fps: Fraction) -> list[Shot]:
     frames = np.frombuffer(raw, dtype=np.uint8).reshape(-1, 96, 160)
     if not len(frames) or abs(len(frames) - expected) >= 1:
         raise ValueError("Incomplete stability decode.")
-    if len(frames) < 2:
-        return []
-    # Spatially separated crops limit the influence of a subject moving across the center.
-    window = np.outer(np.hanning(64), np.hanning(64))
-    tiles = np.stack([frames[:, y : y + 64, x : x + 64] for y in (0, 32) for x in (0, 96)], axis=1)
-    spectra = np.fft.rfft2((tiles - tiles.mean(axis=(-1, -2), keepdims=True)) * window)
-    cross = spectra[1:] * spectra[:-1].conj()
-    corr = np.fft.irfft2(cross / np.maximum(abs(cross), 1e-8), s=(64, 64), axes=(-2, -1))
-    flat = corr.reshape((len(frames) - 1, 4, 4096))
-    peaks = flat.argmax(axis=2)
-    shifts = np.stack((peaks % 64, peaks // 64), axis=2)
-    shifts = ((shifts + 32) % 64 - 32) / np.array([160, 96])
-    confidence = flat.max(axis=2)
-    excluded = []
-    last = None
-    for i, (vectors, scores) in enumerate(zip(shifts, confidence, strict=True), 1):
-        good = vectors[scores >= 0.15]
-        displacement = np.median(good, axis=0) if len(good) >= 2 else None
-        if displacement is None:
-            # Very low texture can be genuinely static. Moving, untrackable frames are uncertain.
-            bad = np.abs(frames[i].astype(float) - frames[i - 1]).mean() > 3.0
-        else:
-            # Speeds are fractions of the image per second. A smooth pan has little acceleration.
-            speed = float(hz) * np.linalg.norm(displacement)
-            spread = float(hz) * np.median(np.linalg.norm(good - displacement, axis=1))
-            jump = 0 if last is None else float(hz) * np.linalg.norm(displacement - last)
-            bad = speed > 0.72 or jump > 0.30 or spread > 0.42
-        if bad:
-            # Leave room on either side of the unstable frame pair for the camera to settle.
-            excluded.append(
-                (
-                    shot.first + math.floor(((i - 1) / hz - Fraction(1, 5)) * fps),
-                    shot.first + math.ceil((i / hz + Fraction(1, 5)) * fps),
-                )
-            )
-        last = displacement
-    return remaining_ranges(shot, excluded)
+    return analyze("video.camera_stability", Samples(frames, shot.first, shot.end, fps, hz))
 
 
-def screen(
-    editor: Editor, grant: str, shot: Shot, session: NativeSession
-) -> tuple[list[Shot], str]:
-    clip = editor.clips(grant)[shot.clip]
-    fps = Fraction(clip.fps)
+def screen_spans(
+    editor: Editor, grant: str, shot: Shot, clip: Clip, session: NativeSession
+) -> tuple[list[Span], str]:
     cached = editor.excerpt_directory(grant, shot, analyze=True) / "excerpt.mp4"
     if not cached.is_file():
         editor.excerpt(grant, shot, analyze=False)
@@ -396,22 +431,46 @@ def screen(
     if session.unavailable is None and FCPTOOL.is_file():
         try:
             native = guarded_ranges(editor.state, cached, clip, shot, session)
-            method = (
-                "final_cut_tags_and_local_motion" if native != [shot] else "local_motion_no_tags"
-            )
+            if contains(native, shot):
+                method = (
+                    "local_motion_analysis_unconfirmed"
+                    if session.partial
+                    else "final_cut_no_tags_and_local_motion"
+                )
+            elif session.partial:
+                method = "final_cut_partial_tags_and_local_motion"
+            else:
+                method = "final_cut_tags_and_local_motion"
         except (OSError, ValueError, KeyError, ZeroDivisionError, ET.ParseError):
             session.unavailable = session.unavailable or "local_motion_export_unavailable"
             method = session.unavailable
     editor.active(grant)
-    local = picture_ranges(cached, shot, fps)
+    local = picture_spans(cached, shot, Fraction(clip.fps))
     editor.active(grant)
-    good = []
-    for a in native:
-        for b in local:
-            start, end = max(a.first, b.first), min(a.end, b.end)
-            if end - start >= min(shot.end - shot.first, math.ceil(fps)):
-                good.append(Shot(clip=shot.clip, first=start, end=end))
-    return good, method
+    spans: list[Span] = []
+    cursor = shot.first
+    for interval in native:
+        append_span(spans, cursor, interval.first, "excluded")
+        for span in local:
+            append_span(
+                spans, max(interval.first, span.first), min(interval.end, span.end), span.state
+            )
+        cursor = interval.end
+    append_span(spans, cursor, shot.end, "excluded")
+    return spans, method
+
+
+def screen(
+    editor: Editor, grant: str, shot: Shot, session: NativeSession
+) -> tuple[list[Shot], str]:
+    clip = editor.clips(grant)[shot.clip]
+    spans, method = screen_spans(editor, grant, shot, clip, session)
+    minimum = min(shot.end - shot.first, math.ceil(Fraction(clip.fps)))
+    return [
+        Shot(clip=shot.clip, first=s.first, end=s.end)
+        for s in spans
+        if s.state == "usable" and s.end - s.first >= minimum
+    ], method
 
 
 def contains(ranges: list[Shot], shot: Shot) -> bool:
@@ -419,7 +478,13 @@ def contains(ranges: list[Shot], shot: Shot) -> bool:
 
 
 def check_revision(
-    editor: Editor, grant: str, shots: list[Shot], parent: list[Shot], clips: dict[str, Clip]
+    editor: Editor,
+    grant: str,
+    shots: list[Shot],
+    parent: list[Shot],
+    clips: dict[str, Clip],
+    *,
+    focus: bool = False,
 ) -> None:
     session = NativeSession()
     for shot in shots:
@@ -441,6 +506,16 @@ def check_revision(
                     raise ValueError(
                         "The requested revision includes unstable or unverified footage."
                     )
+
+                if focus:
+                    from final_cut.video_tasks import focus_ranges
+
+                    spans, _ = focus_ranges(editor, grant, analysis)
+                    if any(
+                        s.state == "excluded" and s.first < piece.end and s.end > piece.first
+                        for s in spans
+                    ):
+                        raise ValueError("The requested revision includes out-of-focus footage.")
 
 
 if __name__ == "__main__":

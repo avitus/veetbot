@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 from collections.abc import Mapping
 from datetime import datetime
 from enum import StrEnum
@@ -62,6 +63,14 @@ class CodeProposal(BaseModel):
     pull_number: int | None = None
     pull_url: str | None = None
 
+    @property
+    def reserved_ref(self) -> tuple[int, str] | None:
+        """Keep the attempt and object identity in the rollback-compatible status field."""
+        match = re.fullmatch(
+            r"ref_(?:dispatched|waiting):([1-9][0-9]*):([0-9a-f]{40})", self.last_error or ""
+        )
+        return (int(match[1]), match[2]) if match else None
+
 
 class CodeDraft(BaseModel):
     """One owner-scoped set of whole-file changes against a running release.
@@ -108,6 +117,14 @@ def content_digest(base_release: str, base_revision: str, files: Mapping[str, st
 def draft_digest(draft: CodeDraft) -> str:
     """The digest of a draft's content; its state and version do not change it."""
     return content_digest(draft.base_release, draft.base_revision, draft.files)
+
+
+def repair_object_upload_key(draft: CodeDraft) -> str:
+    return f"ops.repair.objects_authorized:{draft.id}:{draft_digest(draft)}"
+
+
+def repair_publication_result_key(slug: str, digest: str) -> str:
+    return f"ops.repair.publication.result:{slug}:{digest}"
 
 
 class CodeCheckKind(StrEnum):

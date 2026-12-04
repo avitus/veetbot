@@ -735,16 +735,27 @@ class Editor:
         clips = self.clips(grant)
         fps = validate(shots, clips)
         project = self.state / grant
+        from final_cut.video_tasks import revisions
+
+        tasks = revisions() if stability_checked else {}
         if parent:
             previous = json.loads((project / parent / "plan.json").read_bytes())
             if previous.get("stability_checked"):
                 from final_cut.stability import check_revision
 
+                tasks = revisions() if previous.get("task_revisions") else {}
+                reusable = previous["shots"] if tasks == previous.get("task_revisions", {}) else []
                 check_revision(
-                    self, grant, shots, [Shot.model_validate(s) for s in previous["shots"]], clips
+                    self,
+                    grant,
+                    shots,
+                    [Shot.model_validate(s) for s in reusable],
+                    clips,
+                    focus=bool(tasks),
                 )
                 stability_checked = True
         plan = {
+            **({"task_revisions": tasks} if tasks else {}),
             **({"stability_checked": True} if stability_checked else {}),
             "schema": 2,
             "grant": grant,

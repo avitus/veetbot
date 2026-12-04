@@ -742,10 +742,31 @@ def run_export(
 
 
 @run_app.command("review-repair")
-def review_repair(case_id: Annotated[UUID | None, typer.Argument()] = None) -> None:
-    """List recent repair outcomes, or read the tested diff for one case."""
+def review_repair(
+    case_id: Annotated[UUID | None, typer.Argument()] = None,
+    close_unconfirmed: Annotated[
+        bool,
+        typer.Option(
+            "--close-unconfirmed",
+            help="Close this unconfirmed case. An earlier GitHub request can still land.",
+        ),
+    ] = False,
+    withdraw: Annotated[
+        bool, typer.Option("--withdraw", help="Withdraw a repair with no outstanding ref request.")
+    ] = False,
+) -> None:
+    """List recent repair outcomes, or inspect or retire one owner's case."""
     try:
-        typer.echo(asyncio.run(operator_repair_review(case_id)))
+        typer.echo(
+            asyncio.run(
+                operator_repair_review(
+                    case_id, close_unconfirmed=close_unconfirmed, withdraw=withdraw
+                )
+            )
+        )
+    except (ConflictError, NotFoundError) as exc:
+        typer.echo(str(exc), err=True)
+        raise typer.Exit(1) from exc
     except Exception as exc:
         fields = failure_fields(exc, phase="repair_review")
         typer.echo(f"Repair review unavailable ({fields['error_fingerprint']}).", err=True)

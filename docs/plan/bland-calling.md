@@ -175,7 +175,7 @@ in memory or People still needs the card. `AGENT_CALL_OWNER_REQUESTS_ENABLED=0` 
 card for every call. Dispatch still enforces the pinned configuration, caller
 ID, recording and duration checks above.
 
-Under [ADR-0368](../adr/0368-explicit-call-to-confirmed-recipient.md), a fresh,
+Under [ADR-0375](../adr/0375-explicit-call-to-confirmed-recipient.md), a fresh,
 explicit Chat instruction can supply the entire brief even after a call report or
 other external read. The recipient must be a number addressed in that instruction
 or a named recipient whose number the owner previously confirmed on a retained
@@ -442,7 +442,7 @@ performed as part of local implementation.
 
 2. **Tool separation.** Scoped read and call rosters are fixed and honestly classified with no provider administration or arbitrary API passthrough. **M27.**
 
-3. **Approval binding.** Every outbound call is approved on its card — exact recipient, brief, facts, limits, voicemail message and pinned configuration — or authorized by the owner's own request (ADRs 0213 and 0368); a call derived from email, web or call content always needs the card, and changes, denial, expiry and revocation prevent dispatch. **M27.**
+3. **Approval binding.** Every outbound call is approved on its card — exact recipient, brief, facts, limits, voicemail message and pinned configuration — or authorized by the owner's own request (ADRs 0213 and 0375); a call derived from email, web or call content always needs the card, and changes, denial, expiry and revocation prevent dispatch. **M27.**
 
 4. **Dispatch recovery.** Crashes or lost responses after possible dispatch never redial and preserve uncertain outcomes. **M27.**
 

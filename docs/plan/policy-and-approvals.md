@@ -1786,6 +1786,6 @@ The same check covers an explicitly referenced, visible plain-text draft. A depl
 requirement. The approval floor for other methods on the same server still
 applies. Each automatic decision records its authority on the invocation.
 
-[ADR-0368](../adr/0368-explicit-call-to-confirmed-recipient.md) also accepts one
+[ADR-0375](../adr/0375-explicit-call-to-confirmed-recipient.md) also accepts one
 explicit immediate call in owner Chat with an independently bound destination
 and the current owner message as the entire outbound brief.

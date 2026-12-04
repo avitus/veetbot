@@ -17,6 +17,7 @@ from final_cut.connection import EditorConnectionError, exchange, queue_problem
 from final_cut.plan import Change, Handle, Shot
 from final_cut.protocol import (
     EDITING_PROTOCOL,
+    AnalyzeRange,
     Cut,
     Evidence,
     Excerpt,
@@ -24,6 +25,7 @@ from final_cut.protocol import (
     HighlightReel,
     Inventory,
     JobStatus,
+    ListAnalyzers,
     Recommend,
     Request,
     ReviewExcerpts,
@@ -82,19 +84,23 @@ def create_server(endpoint: Path) -> MCPServer:
     def call(request: Request) -> CallToolResult:
         deadline = time.monotonic() + 300
         try:
-            if isinstance(request, (Excerpt, ReviewExcerpts, Cut, Revision, HighlightReel)):
+            if isinstance(request, (ListAnalyzers, AnalyzeRange)):
+                problem = queue_problem(endpoint, None, deadline, require_analyzers=True)
+            elif isinstance(request, (Excerpt, ReviewExcerpts, Cut, Revision, HighlightReel)):
                 problem = queue_problem(
                     endpoint,
                     request.grant,
                     deadline,
                     require_reel=isinstance(request, (HighlightReel, Revision)),
                 )
-                if problem:
-                    return CallToolResult(
-                        content=[TextContent(type="text", text=problem["next_step"])],
-                        structured_content={"effect_status": "not_applied", **problem},
-                        is_error=True,
-                    )
+            else:
+                problem = None
+            if problem:
+                return CallToolResult(
+                    content=[TextContent(type="text", text=problem["next_step"])],
+                    structured_content={"effect_status": "not_applied", **problem},
+                    is_error=True,
+                )
             result = exchange(endpoint, request, deadline)
             if (
                 isinstance(request, Inventory)
@@ -113,7 +119,16 @@ def create_server(endpoint: Path) -> MCPServer:
                 exc.status
                 if isinstance(
                     request,
-                    (Inventory, Excerpt, ReviewExcerpts, Cut, Revision, JobStatus, HighlightReel),
+                    (
+                        AnalyzeRange,
+                        Inventory,
+                        Excerpt,
+                        ReviewExcerpts,
+                        Cut,
+                        Revision,
+                        JobStatus,
+                        HighlightReel,
+                    ),
                 )
                 else None
             )
@@ -121,7 +136,7 @@ def create_server(endpoint: Path) -> MCPServer:
         if "error" in result:
             return error(
                 str(result["error"]),
-                uncertain=isinstance(request, (Handoff, Inventory, HighlightReel)),
+                uncertain=isinstance(request, (AnalyzeRange, Handoff, Inventory, HighlightReel)),
                 request=request,
             )
         return CallToolResult(
@@ -137,11 +152,13 @@ def create_server(endpoint: Path) -> MCPServer:
             "For an explicitly new folder, omit grant so the same job opens the local picker. "
             "Otherwise call inventory first to find the current grant. If none exists, omit grant. "
             "The Mac handles coverage, review, ranking and rendering through the verified preview. "
-            "It requests Final Cut shake tags and measures camera motion before choosing shots. "
+            "It requests Final Cut shake tags and measures camera motion and subject sharpness. "
             "Use the reported shortfall if the stable material runs short. "
             "After an uncertain reel reply, use its handles with job_status. If the receipt "
             "has expired or its grant changed, report the unknown outcome without resubmitting. "
             "Link progress_url immediately. No Done message or review follow-up is needed. "
+            "Use list_analyzers and analyze_range for standalone measurements. "
+            "Author analyzers with code.read, code.draft and code.test under src/task_library. "
             "For standalone scans, excerpt reviews or specified shots, call inventory first. "
             "Only in those workflows, use select_folder for a "
             "missing grant or a requested new folder. A typed path does not grant access. "
@@ -169,6 +186,25 @@ def create_server(endpoint: Path) -> MCPServer:
             "Use revise on the named parent with only the requested shot edits. Deliver the "
             "approved version and link its movie and editable XML. Report movie verification "
             "and Final Cut import separately."
+        )
+
+    @server.tool()
+    def list_analyzers() -> CallToolResult:
+        """List the installed video task packages and their revisions on the editing Mac."""
+        return call(ListAnalyzers(operation="list_analyzers"))
+
+    @server.tool()
+    def analyze_range(
+        task: str, grant: Handle, clip: Handle, first: int, end: int
+    ) -> CallToolResult:
+        """Run a listed analyzer on up to 15 seconds. Return source-relative frame intervals."""
+        return call(
+            AnalyzeRange(
+                operation="analyze_range",
+                task=task,
+                grant=grant,
+                shot=Shot(clip=clip, first=first, end=end),
+            )
         )
 
     @server.tool()

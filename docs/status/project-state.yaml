@@ -3,6 +3,7 @@
 # pinned extraction scopes. No content-scope, authority or gate expansion.
 # ADR-0369: Owner-authorized W3 continuation adds bounded informational
 # collection labels. No selection, deployed recipe, authority or gate moves.
+# ADR-0368: Owner-authorized repository task packages and subject sharpness on the editing Mac.
 # ADR-0365: Owner-authorized W4/W6 continuation adds opt-in bounded stale
 # extraction recovery. No deployed recipe, authority or gate moves.
 # ADR-0364: Owner-authorized W4/W6 continuation adds forward branches on

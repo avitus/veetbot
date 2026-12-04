@@ -91,25 +91,43 @@ def _regression(source: str, module: str) -> bool:
         )
         if any(n not in safe_imports and not n.startswith("agent_core.domain.") for n in names):
             return False
-    # Keep simple local data flow from the component to a behavioral assertion.
+    result_names: set[str] = set()
+
+    def subject_value(node: ast.expr) -> bool:
+        if isinstance(node, ast.Name):
+            return node.id in result_names
+        if isinstance(node, (ast.Attribute, ast.Subscript)):
+            return subject_value(node.value)
+        if isinstance(node, ast.Call):
+            return (isinstance(node.func, ast.Name) and node.func.id in subject_names) or (
+                isinstance(node.func, ast.Attribute) and subject_value(node.func.value)
+            )
+        return False
+
     observed = False
     for statement in test.body:
         if isinstance(statement, ast.Assign):
-            if not all(isinstance(target, ast.Name) for target in statement.targets):
-                return False
-            derived = any(
-                isinstance(n, ast.Name) and n.id in subject_names for n in ast.walk(statement.value)
-            )
+            derived = subject_value(statement.value)
             for target in statement.targets:
-                if isinstance(target, ast.Name):
-                    if derived:
-                        subject_names.add(target.id)
-                    else:
-                        subject_names.discard(target.id)
+                if not isinstance(target, ast.Name) or target.id in subject_names:
+                    return False
+                if derived:
+                    result_names.add(target.id)
+                else:
+                    result_names.discard(target.id)
         elif isinstance(statement, ast.Assert):
-            observed |= any(
-                isinstance(n, ast.Name) and n.id in subject_names for n in ast.walk(statement.test)
-            )
+            condition = statement.test
+            if (
+                isinstance(condition, ast.Compare)
+                and len(condition.ops) == 1
+                and isinstance(condition.ops[0], (ast.Eq, ast.Is))
+                and subject_value(condition.left)
+            ):
+                try:
+                    ast.literal_eval(condition.comparators[0])
+                except (ValueError, TypeError):
+                    continue
+                observed = True
         elif not isinstance(statement, (ast.ImportFrom, ast.Import, ast.Expr)):
             return False
     return (
@@ -243,15 +261,18 @@ async def _component(tree: SourceTree, path: str) -> tuple[str, str, str] | None
     return None
 
 
-async def prepare_incident_repair(
-    incident: JournalIncident,
-    *,
-    tree: SourceTree,
-    checker: CodeChecker,
-    generate: Generate,
-    tenant: str,
-    case_id: UUID,
-) -> RepairResult:
+@dataclass(frozen=True)
+class RepairInputs:
+    path: str
+    line: int
+    source: str
+    controls: str
+    examples: str
+
+
+async def inspect_repair_inputs(
+    incident: JournalIncident, tree: SourceTree
+) -> RepairInputs | RepairResult:
     location = incident.deepest_location or incident.location or ""
     path, _, line = location.rpartition(":")
     if (
@@ -260,13 +281,31 @@ async def prepare_incident_repair(
         or tree.release_id != incident.release_id
     ):
         return RepairResult("needs_investigation")
-    target = f"src/{path}"
     component = await _component(tree, path)
     if component is None:
         return RepairResult("needs_investigation")
     source, controls, examples = component
     if len(source) > 64000 or int(line) not in range(1, len(source.splitlines()) + 1):
         return RepairResult("insufficient_evidence")
+    return RepairInputs(path, int(line), source, controls, examples)
+
+
+async def prepare_incident_repair(
+    incident: JournalIncident,
+    *,
+    tree: SourceTree,
+    checker: CodeChecker,
+    generate: Generate,
+    tenant: str,
+    case_id: UUID,
+    inputs: RepairInputs | None = None,
+) -> RepairResult:
+    inspected = inputs or await inspect_repair_inputs(incident, tree)
+    if isinstance(inspected, RepairResult):
+        return inspected
+    path, line = inspected.path, inspected.line
+    source, controls, examples = inspected.source, inspected.controls, inspected.examples
+    target = f"src/{path}"
     test_path = f"tests/unit/test_incident_{case_id.hex}.py"
     evidence = {
         "path": target,
@@ -293,7 +332,8 @@ async def prepare_incident_repair(
             "Write one deterministic, passing-after-repair behavioral pytest that reaches the "
             "reported exception using valid synthetic inputs. Exercise actual public behavior. "
             "Import the target module with from ... import. Use one zero-argument function "
-            "test_incident_regression with a meaningful assert. No fixtures, mocks, environmental "
+            "test_incident_regression. Compare the result or its field to an expected literal. "
+            "No fixtures, mocks, environmental "
             'access, injected exceptions or deliberate failures. Return JSON {"test":"..."} only. '
             "If the contract or evidence is insufficient return {}.",
             json.dumps(evidence),

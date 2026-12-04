@@ -1284,7 +1284,7 @@ class ToolPipeline:
                 tool_version=tool.spec.version,
                 tool_source=tool.spec.source,
                 server_id=tool.spec.server_id,
-                idempotency_class=tool.spec.idempotency,
+                idempotency_class=tool.spec.recovery_idempotency,
                 side_effect=tool.spec.side_effect,
                 risk=tool.spec.risk,
                 status=ToolInvocationStatus.PROPOSED,
@@ -2678,7 +2678,7 @@ class ToolPipeline:
                 or not tool.spec.required_scopes.issubset(principal.scopes)
                 or tool.spec.side_effect not in read_only_effects
                 or not tool.spec.allow_parallel
-                or tool.spec.idempotency is not IdempotencyClass.READ_ONLY
+                or tool.spec.recovery_idempotency is not IdempotencyClass.READ_ONLY
             ):
                 return False
         return True

@@ -40,13 +40,14 @@ title: Architecture Decisions
 - [ADR-0365: Bounded stale workflow extraction recovery (Accepted)](0365-bounded-stale-workflow-extraction-recovery.md)
 - [ADR-0366: Investigate recurring service errors (Accepted for implementation)](0366-recurring-error-investigations.md)
 - [ADR-0367. Report an outbound call in the chat that requested it (Accepted)](0367-call-summaries-in-browser-bound-chats.md)
-- [ADR-0368. An explicit call request can name a previously confirmed recipient (Proposed)](0368-explicit-call-to-confirmed-recipient.md)
+- [ADR-0368. Ship agent-authored task packages with Veetbot (Accepted)](0368-repository-task-library.md)
 - [ADR-0369: Bounded browser collection labels (Accepted)](0369-bounded-browser-collection-labels.md)
 - [ADR-0370: Reproduce MCP cleanup failures in the release sandbox (Accepted for implementation)](0370-mcp-cleanup-sandbox-replay.md)
 - [ADR-0371: Extraction privacy across pinned scopes (Accepted)](0371-extraction-privacy-across-pinned-scopes.md)
 - [ADR-0372. Prepare tested incident repairs for owner review (Accepted)](0372-unattended-incident-repair.md)
 - [ADR-0373. Review verified repairs on dev-veetbot (Accepted)](0373-github-repair-review.md)
 - [ADR-0374. Store working project catalogs in PostgreSQL](0374-project-tables.md)
+- [ADR-0375. An explicit call request can name a previously confirmed recipient (Proposed)](0375-explicit-call-to-confirmed-recipient.md)
 
 ADRs record deliberate architectural decisions. They are canonical Markdown. A
 material architectural change requires a new ADR; requirements in the

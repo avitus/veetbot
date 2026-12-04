@@ -2355,14 +2355,71 @@ and repair timers are active. Check the service journal for the verdict and
 confirm outbox delivery separately. To stop new work, clear the flag and
 disable and stop the timer. An active oneshot can be stopped separately.
 
-Before enabling repair detection, enable the maintenance proposal publisher
-(`AGENT_COCKPIT_ENABLED=1`, `AGENT_CODE_TOOLS_ENABLED=1`,
-`AGENT_CODE_PROPOSALS_ENABLED=1`) with the release source root, offline Cockpit
-builder and existing repository GitHub App configuration. Allow the App to
-create and fast-forward the exact `dev-veetbot` ref. Confirm the maintenance
+Before enabling repair detection, install the maintenance opt-in from the active
+release. Verify `AGENT_COCKPIT_ENABLED=1`, the offline Cockpit builder, and the
+repository GitHub App configuration. As root, run:
+
+```sh
+cd /opt/veetbot/current
+install -m 0600 deploy/ops/incident-repair-publisher-off.env /etc/veetbot/
+install -d -m 0755 /etc/systemd/system/veetbot-maintenance.service.d
+install -m 0644 deploy/ops/incident-repair-publisher.conf \
+  /etc/systemd/system/veetbot-maintenance.service.d/60-incident-repair.conf
+systemctl daemon-reload
+systemctl restart veetbot-maintenance.service
+```
+
+The drop-in starts with publication disabled and reads the active release’s
+publisher settings only when present. Rolling back to an older release
+automatically disables its proposal sweep on restart, preserving queued and
+unconfirmed rows. Returning to a compatible release resumes their processing.
+
+Allow the App to
+create and fast-forward the exact `dev-veetbot` ref. Apply a separate ruleset
+that prohibits force updates and deletion on that ref for every actor, including
+the App and administrators. Confirm the maintenance
 outbox sweep is running. The repair process itself needs no GitHub key.
 Review pushed commits in the repository's `dev-veetbot` branch history. The
-owner notification follows a successful push or terminal publication failure.
+owner can look up the tested commit even if someone later changed its files.
+Notifications distinguish those edits, a confirmed push, a blocked update and an
+unconfirmed remote outcome after retries.
+
+To hold queued repairs, add a later maintenance drop-in that loads
+`EnvironmentFile=/etc/veetbot/incident-repair-publisher-off.env`. Run
+`systemctl daemon-reload` and restart the maintenance unit. Confirm the worker is healthy with its proposal sweep disabled.
+This pauses ordinary proposal publication too. If suspending GitHub access as
+well, remove the App’s grant for the review branch after the worker stops processing
+proposals. To resume, restore the branch grant first, remove the pause drop-in,
+reload systemd and restart maintenance. Queued drafts retain their retry budget during the pause.
+The separate repair timer controls preparation of new drafts. Keep the pause
+in place for the entire rollback to a release without this publisher. Pending
+drafts remain readable there. Its ordinary proposal worker cannot settle a
+repair.
+
+If a worker stopped between reserving and sending a ref update, or lost the
+reply, the owner can recover the prepared commit on GitHub. Get its full SHA
+from the case's `Prepared GitHub commit` line in `agent run review-repair CASE_UUID`.
+Open that commit in the configured GitHub repository and verify its two files
+and test evidence. To accept it, fetch that SHA in a clean checkout and push
+`git push origin <prepared-sha>:refs/heads/dev-veetbot` without force.
+A late original request targets the same commit. If the branch has advanced
+and the push is rejected, review the intervening changes first. For unrelated
+changes, cherry-pick the prepared commit on the current branch, preserving its
+case trailer and exact tested files, and push normally. Maintenance recognizes
+the matching commit and settles the case on its next reconciliation. A conflict
+in a tested file needs a newly tested change. To decline the prepared commit or
+retire the case after a conflict, run `agent run review-repair CASE_UUID
+--close-unconfirmed` with the protected owner configuration. This releases the
+draft, stops further reconciliation, and preserves the prepared SHA and owner
+decision in the case history. An earlier request could still land on GitHub.
+Inspect the branch there before making a subsequent change. To withdraw a queued
+repair before a ref request is outstanding, use `agent run review-repair
+CASE_UUID --withdraw`. The receipt records whether the publisher had already authorized uploading
+the screened tree and commit to GitHub. If withdrawal wins that version check,
+the worker cannot upload repair files. An upload already authorized may finish
+after withdrawal and leave unreferenced objects on GitHub. A second version
+check prevents an unreserved ref update in either case. A release filesystem or screening outage
+leaves an unreserved repair queued for retry or withdrawal.
 
 From the release directory with the protected reliability and release settings,
 `agent run review-repair` lists recent cases. Use

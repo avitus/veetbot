@@ -1150,7 +1150,8 @@ class MCPRuntime:
     @staticmethod
     def _non_idempotent_effect(spec: ToolSpec) -> bool:
         return (
-            spec.idempotency not in {IdempotencyClass.READ_ONLY, IdempotencyClass.IDEMPOTENT}
+            spec.recovery_idempotency
+            not in {IdempotencyClass.READ_ONLY, IdempotencyClass.IDEMPOTENT}
             and spec.side_effect is not SideEffectClass.NONE
         )
 
@@ -1236,7 +1237,8 @@ class MCPRuntime:
             },
         )
         if (
-            spec.idempotency not in {IdempotencyClass.READ_ONLY, IdempotencyClass.IDEMPOTENT}
+            spec.recovery_idempotency
+            not in {IdempotencyClass.READ_ONLY, IdempotencyClass.IDEMPOTENT}
             and spec.side_effect is not SideEffectClass.NONE
             and not safe_to_retry
         ):
@@ -1365,7 +1367,7 @@ class MCPRuntime:
                         detail="MCP server reported a normalized provider failure",
                         retryable=(
                             (
-                                spec.idempotency
+                                spec.recovery_idempotency
                                 in {IdempotencyClass.READ_ONLY, IdempotencyClass.IDEMPOTENT}
                                 or effect_status == "not_applied"
                             )

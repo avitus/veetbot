@@ -1,4 +1,4 @@
-# ADR-0368. An explicit call request can name a previously confirmed recipient
+# ADR-0375. An explicit call request can name a previously confirmed recipient
 
 - Status: Proposed. The owner authorized implementation on 2026-12-03.
 - Amends [ADR-0213](0213-owner-requested-calls-without-confirmation.md) for immediate outbound calls in owner Chat.

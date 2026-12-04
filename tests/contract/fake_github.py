@@ -174,6 +174,8 @@ class FakeGitHubRemote:
             self._faults.remove(fault)
         if self.outage or (fault is not None and fault[2] == "unavailable"):
             return httpx.Response(503, json={"message": "Service Unavailable"})
+        if fault is not None and fault[2] == "forbidden":
+            return httpx.Response(403)
         response = self._route(request, path, body)
         if fault is not None and fault[2] == "lost":
             raise httpx.ReadError("connection reset after the request was applied", request=request)
@@ -297,7 +299,8 @@ class FakeGitHubRemote:
             content = base64.b64encode(self.blobs[sha].encode("utf-8")).decode("ascii")
             return httpx.Response(200, json={"sha": sha, "content": content, "encoding": "base64"})
         if method == "GET" and route == "/commits":
-            head = self.refs.get(f"refs/heads/{request.url.params['sha']}")
+            revision = request.url.params["sha"]
+            head = revision if revision in self.commits else self.refs.get(f"refs/heads/{revision}")
             if head is None:
                 return httpx.Response(404, json={"message": "Not Found"})
             per_page = int(request.url.params.get("per_page", "30"))

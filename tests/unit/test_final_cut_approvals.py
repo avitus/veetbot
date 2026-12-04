@@ -33,6 +33,10 @@ async def test_chat_inspects_multiple_excerpts_before_asking_to_deliver(tmp_path
     grant, clip = "a" * 32, "b" * 32
     requests: list[tuple[str, dict[str, Any]]] = [
         ("inventory", {}),
+        (
+            "analyze_range",
+            {"grant": grant, "task": "video.camera_stability", "clip": clip, "first": 0, "end": 24},
+        ),
         ("excerpt", {"grant": grant, "clip": clip, "first": 0, "end": 24}),
         ("excerpt", {"grant": grant, "clip": clip, "first": 24, "end": 48}),
         ("recommend", {"grant": grant, "evidence": ["c" * 32], "seconds": 2}),
@@ -66,7 +70,12 @@ async def test_chat_inspects_multiple_excerpts_before_asking_to_deliver(tmp_path
             while not (cards := await app.approvals.list_pending(run_id=run_id)):
                 await asyncio.sleep(0.02)
         assert [card.tool_name for card in cards] == ["mcp.final_cut.deliver"]
-        assert sum(client.call_count for client in factory.created) == 4
+        assert sum(client.call_count for client in factory.created) == 5
+        async with app.uow_factory() as uow:
+            history = await uow.invocations.list_for_run(run_id, app.principal)
+        (analysis,) = [row for row in history if row.tool_name == "mcp.final_cut.analyze_range"]
+        assert analysis.effect_sent_at is not None
+        assert analysis.idempotency_class is IdempotencyClass.NON_IDEMPOTENT
 
 
 def test_only_exact_inspection_methods_on_the_paired_adapter_are_reads() -> None:
@@ -77,6 +86,7 @@ def test_only_exact_inspection_methods_on_the_paired_adapter_are_reads() -> None
     )
     for config, configured_socket, name, inspection in [
         (paired, socket, "excerpt", True),
+        (paired, socket, "analyze_range", True),
         (paired, socket, "review_excerpts", True),
         (paired, socket, "job_status", True),
         (other, socket, "review_excerpts", False),
@@ -101,6 +111,11 @@ def test_only_exact_inspection_methods_on_the_paired_adapter_are_reads() -> None
             config, (method,), final_cut_socket=configured_socket
         ).accepted
         assert item.spec.required_scopes == config.required_scopes
+        if name == "analyze_range":
+            assert item.spec.side_effect is SideEffectClass.NETWORK_READ
+            assert item.spec.idempotency is IdempotencyClass.READ_ONLY
+            assert item.spec.recovery_idempotency is IdempotencyClass.NON_IDEMPOTENT
+            continue
         assert (item.spec.side_effect, item.spec.idempotency) == (
             (SideEffectClass.NETWORK_READ, IdempotencyClass.READ_ONLY)
             if inspection

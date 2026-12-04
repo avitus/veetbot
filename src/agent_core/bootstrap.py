@@ -135,6 +135,7 @@ from agent_core.adapters.persistence.cockpit import (
 from agent_core.adapters.persistence.code_drafts import (
     InMemoryCodeDraftRepository,
     PostgresCodeDraftRepository,
+    ProposalSweepGuard,
 )
 from agent_core.adapters.persistence.database import (
     assert_schema_revision,
@@ -154,7 +155,7 @@ from agent_core.adapters.persistence.device_channel import (
 from agent_core.adapters.persistence.dreaming import PostgresDreamingSchedule
 from agent_core.adapters.persistence.email import InMemoryEmailStore, PostgresEmailStore
 from agent_core.adapters.persistence.folder_repositories import PostgresFolderStore
-from agent_core.adapters.persistence.incident_repair import read_repair_review, run_repair_tick
+from agent_core.adapters.persistence.incident_repair import review_repair_case, run_repair_tick
 from agent_core.adapters.persistence.integration_secrets import (
     InMemoryIntegrationSecretStore,
     PostgresIntegrationSecretStore,
@@ -735,7 +736,11 @@ from agent_core.model import NON_ROUTED_MODEL_POLICIES
 from agent_core.model.registry import ProviderRegistry, StaticModelRouter
 from agent_core.model.streaming import collect_turn
 from agent_core.observability.browser import BrowserOperationReport
-from agent_core.observability.incident_repair import RepairResult, prepare_incident_repair
+from agent_core.observability.incident_repair import (
+    RepairInputs,
+    RepairResult,
+    prepare_incident_repair,
+)
 from agent_core.observability.journal import (
     JournalFailure,
     JournalIncident,
@@ -1095,10 +1100,12 @@ class _CockpitMaintenance:
         builder: WidgetBuilder,
         owner_names: tuple[str, ...],
         profiles: CockpitProfiles,
+        publication_guard: ProposalSweepGuard,
         repair_screen: CodeScreen | None = None,
         feed_sources: Sequence[PlatformFeedSource] = (),
     ) -> None:
         self._settings = settings
+        self._publication_guard = publication_guard
         self._repair_screen = repair_screen
         self._feed_sources = tuple(feed_sources)
         self._uow_factory = uow_factory
@@ -1222,13 +1229,16 @@ class _CockpitMaintenance:
                     drafts=drafts,
                     screen=self._repair_screen,
                     owner_names=self._owner_names,
+                    clock=self._clock,
+                    reconcile=publisher.reconcile_repair,
                     push=publisher.push_repair,
                 )
             code_proposals = CodeProposalWorker(
                 uow_factory=self._uow_factory,
                 clock=self._clock,
                 publisher=publisher,
-                publish_repair=repair.publish if repair else None,
+                repair=repair,
+                publication_guard=self._publication_guard.hold,
             )
 
         async def flush_packages() -> int:
@@ -1436,19 +1446,11 @@ DEFAULT_AGENT_INSTRUCTIONS = (
     "mcp.gmail_read.save_attachment through tool.call (each account's read server has one) "
     "with the message id, its zero-based attachment_index and filename from get_thread; it "
     "asks the owner first, and your reply carries the file. "
-    "When a schedule, job or widget fails, find the cause before answering, "
+    "For MCP cleanup errors or a failing schedule, job or widget, find the cause before answering, "
     "never asking the owner for errors you can read: call run.inspect through tool.call, and "
     "cockpit.read's diagnostics for a widget. A tile showing Paused is the device's watchdog, "
     "not a paused schedule. Where enabled, code.read, code.draft, code.test and code.propose "
     "read your source, then change, test and propose it for the owner's review. "
-    "For an owner-requested MCP cleanup diagnosis, inspect incidents. Use the release-matched "
-    "sandbox_case draft and code.read to design a small offline lifecycle experiment. Write the "
-    "pytest with code.draft. Run a control and a one-change regression via code.test. "
-    "Collect the cancellation initiator and first-party cause chain. Distinguish a sandbox trigger "
-    "from its attribution in production. Retain the failing draft and report its check receipt. "
-    "For an owner-requested repair, run tests/unit/test_mcp_http_cleanup_diagnosis.py on the "
-    "unchanged base first. Fix the product code in a draft, then rerun the same regression, "
-    "both controls and the affected lifecycle tests. Report the checked draft and its results. "
     "When the owner asks you to learn from or remember a named "
     "website, proactively retain useful separate observations with memory.learn after reading "
     "it. Use observations with call_id and an exact 8-512 character quote; omit claim and "
@@ -1855,16 +1857,25 @@ def _release_check_sandbox(socket: Path, release: str) -> SandboxManager:
     )
 
 
-async def operator_repair_review(case_id: UUID | None) -> str:
+async def operator_repair_review(
+    case_id: UUID | None,
+    *,
+    close_unconfirmed: bool = False,
+    withdraw: bool = False,
+) -> str:
     """List or inspect this owner's repair outcomes without a model or execution socket."""
+    if close_unconfirmed and withdraw:
+        raise ConflictError("Choose either withdrawal or closure of an unconfirmed publication.")
     settings = load_reliability_settings()
     engine = create_engine(settings.database_url)
     try:
-        return await read_repair_review(
+        return await review_repair_case(
             create_session_factory(engine),
             principal=Principal(tenant_id=settings.tenant_id, principal_id=settings.principal_id),
             tree=FilesystemSourceTree(Path.cwd(), release_id=settings.release_id),
             case_id=case_id,
+            close_at=system_clock().now() if close_unconfirmed or withdraw else None,
+            withdraw=withdraw,
             events_factory=PostgresProcessEventRepository,
             drafts_factory=PostgresCodeDraftRepository,
         )
@@ -1893,7 +1904,9 @@ async def operator_incident_repair() -> str:
     engine = create_engine(settings.database_url)
     try:
 
-        async def prepare(claim: ProcessEvent, incident: JournalIncident) -> RepairResult:
+        async def prepare(
+            claim: ProcessEvent, incident: JournalIncident, inputs: RepairInputs
+        ) -> RepairResult:
             step = 0
 
             async def generate(instruction: str, evidence: str) -> str:
@@ -1952,6 +1965,7 @@ async def operator_incident_repair() -> str:
                 generate=generate,
                 tenant=principal.tenant_id,
                 case_id=UUID(claim.payload["case_id"]),
+                inputs=inputs,
             )
 
         await assert_schema_revision(engine)
@@ -1961,6 +1975,7 @@ async def operator_incident_repair() -> str:
                 principal=principal,
                 release=settings.release_id,
                 prepare=prepare,
+                tree=tree,
                 events_factory=PostgresProcessEventRepository,
                 drafts_factory=PostgresCodeDraftRepository,
                 outbox_factory=lambda session: PostgresNotificationOutbox(session, clock),
@@ -3580,6 +3595,7 @@ async def build_surface_worker(
 async def _compose(
     *,
     project_tables: ProjectTables | None,
+    publication_guard: ProposalSweepGuard,
     storage: Literal["memory", "postgres"],
     recall_schema_sha256: str | None,
     settings: Settings,
@@ -3914,6 +3930,7 @@ async def _compose(
             )
         cockpit_maintenance = _CockpitMaintenance(
             settings,
+            publication_guard=publication_guard,
             uow_factory=uow_factory,
             clock=clock,
             ids=ids,
@@ -4019,6 +4036,7 @@ async def _compose(
             assert cockpit_builder is not None
             cockpit_maintenance = _CockpitMaintenance(
                 settings,
+                publication_guard=publication_guard,
                 uow_factory=uow_factory,
                 clock=clock,
                 ids=ids,
@@ -8220,6 +8238,7 @@ async def build(
                 one_click_transport = HttpOneClickTransport(unsubscribe_proxy.url)
         composition, model_providers = await _compose(
             project_tables=PostgresProjectTables(engine) if engine is not None else None,
+            publication_guard=ProposalSweepGuard(engine),
             storage=storage,
             recall_schema_sha256=recall_schema_sha256,
             settings=effective_settings,

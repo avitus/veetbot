@@ -48,6 +48,8 @@ async def test_normal_mcp_registry_accepts_every_tool_and_discovers_the_skill(
         "inventory",
         "rough_cut",
         "highlight_reel",
+        "list_analyzers",
+        "analyze_range",
         "select_folder",
         "review_excerpts",
         "job_status",

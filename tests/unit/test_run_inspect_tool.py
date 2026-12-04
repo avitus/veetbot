@@ -300,6 +300,7 @@ async def test_only_matching_release_offers_mcp_cleanup_sandbox_case() -> None:
     case = result.structured["sandbox_case"]
     assert case["release"] == release and case["fingerprint"] == "a" * 64
     assert case["draft_slug"].startswith("mcp-cleanup-")
+    assert "tests/unit/test_mcp_http_cleanup_diagnosis.py" in case["instructions"]
     for other, context in (
         (RunInspectTool(factory, code_release="another-release"), ctx),
         (

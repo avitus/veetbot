@@ -3,8 +3,8 @@
 from __future__ import annotations
 
 from collections.abc import Awaitable, Callable
-from datetime import timedelta
-from uuid import UUID
+from datetime import datetime, timedelta
+from uuid import UUID, uuid5
 
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
@@ -17,8 +17,10 @@ from agent_core.domain.code import (
     CodeDraftState,
     CodeProposal,
     draft_digest,
+    repair_object_upload_key,
+    repair_publication_result_key,
 )
-from agent_core.domain.errors import ConflictError
+from agent_core.domain.errors import ConflictError, NotFoundError
 from agent_core.domain.events import ProcessEvent
 from agent_core.domain.notifications import (
     NOTIFICATION_TITLES,
@@ -27,7 +29,11 @@ from agent_core.domain.notifications import (
     NotificationPayload,
     NotificationSeverity,
 )
-from agent_core.observability.incident_repair import RepairResult
+from agent_core.observability.incident_repair import (
+    RepairInputs,
+    RepairResult,
+    inspect_repair_inputs,
+)
 from agent_core.observability.journal import JournalIncident
 from agent_core.ports.code import CodeDraftRepository, SourceTree
 from agent_core.ports.determinism import Clock, IdFactory
@@ -61,7 +67,8 @@ async def run_repair_tick(
     *,
     principal: Principal,
     release: str,
-    prepare: Callable[[ProcessEvent, JournalIncident], Awaitable[RepairResult]],
+    tree: SourceTree,
+    prepare: Callable[[ProcessEvent, JournalIncident, RepairInputs], Awaitable[RepairResult]],
     events_factory: Callable[[AsyncSession], ProcessEventRepository],
     drafts_factory: Callable[[AsyncSession], CodeDraftRepository],
     outbox_factory: Callable[[AsyncSession], NotificationOutbox],
@@ -89,33 +96,36 @@ async def run_repair_tick(
         ).one_or_none()
         if case is None:
             return "idle"
-        if (
-            await session.scalar(
-                _DAILY, {"tenant": tenant, "owner": owner, "since": now - timedelta(days=1)}
-            )
-        ) >= 12:
-            return "daily_limit"
         incident = JournalIncident.model_validate(case.incident)
         attempt = int(case.attempts) + 1
-        claim = ProcessEvent(
-            id=ids.new_id(),
-            created_at=now,
-            actor_type="operator",
-            actor_id=owner,
-            event_type="ops.repair.claimed",
-            derivation_key=f"ops.repair.claim:{case.id}:{attempt}",
-            payload={**scope, "case_id": str(case.id), "attempt": attempt},
-        )
-        await events_factory(session).append(claim)
-    # Each attempt has a finite lease. Infrastructure failures can retry on a
-    # later tick; after three sends the owner receives the unresolved outcome.
-    if incident.release_id != release:
-        result = RepairResult("release_changed")
-    elif attempt > 3:
-        result = RepairResult("unavailable")
+        if incident.release_id != release:
+            inspected: RepairInputs | RepairResult = RepairResult("release_changed")
+        elif attempt > 3:
+            inspected = RepairResult("unavailable")
+        else:
+            inspected = await inspect_repair_inputs(incident, tree)
+        if isinstance(inspected, RepairInputs):
+            if (
+                await session.scalar(
+                    _DAILY, {"tenant": tenant, "owner": owner, "since": now - timedelta(days=1)}
+                )
+            ) >= 12:
+                return "daily_limit"
+            claim = ProcessEvent(
+                id=ids.new_id(),
+                created_at=now,
+                actor_type="operator",
+                actor_id=owner,
+                event_type="ops.repair.claimed",
+                derivation_key=f"ops.repair.claim:{case.id}:{attempt}",
+                payload={**scope, "case_id": str(case.id), "attempt": attempt},
+            )
+            await events_factory(session).append(claim)
+    if isinstance(inspected, RepairResult):
+        result = inspected
     else:
         try:
-            result = await prepare(claim, incident)
+            result = await prepare(claim, incident, inspected)
         except Exception:
             if attempt < 3:
                 raise
@@ -216,22 +226,26 @@ async def run_repair_tick(
     return str(receipt["status"])
 
 
-async def read_repair_review(
+async def review_repair_case(
     sessions: async_sessionmaker[AsyncSession],
     *,
     principal: Principal,
     tree: SourceTree,
     case_id: UUID | None,
+    close_at: datetime | None = None,
+    withdraw: bool = False,
     events_factory: Callable[[AsyncSession], ProcessEventRepository],
     drafts_factory: Callable[[AsyncSession], CodeDraftRepository],
 ) -> str:
-    """Show only the owner's recorded result and the exact tested draft."""
+    """Inspect an owner-scoped case or explicitly close its unconfirmed publication."""
     async with sessions.begin() as session:
         await session.execute(
             text("select set_config('agent_core.tenant_id', :tenant, true)"),
             {"tenant": principal.tenant_id},
         )
         if case_id is None:
+            if close_at is not None:
+                raise ConflictError("Changing a publication requires its case ID.")
             cases = await events_factory(session).list_filtered(
                 tenant_id=principal.tenant_id,
                 principal_id=principal.principal_id,
@@ -254,6 +268,8 @@ async def read_repair_review(
             or event.payload.get("tenant_id") != principal.tenant_id
             or event.payload.get("principal_id") != principal.principal_id
         ):
+            if close_at is not None:
+                raise NotFoundError("Repair case not found.")
             return "Repair case not found."
         receipt = event.payload
         location = receipt.get("location") or "unknown location"
@@ -261,12 +277,119 @@ async def read_repair_review(
             f"{case_id}  {receipt['status']}  {receipt['release_id']}",
             f"{receipt.get('error_class', 'Error')} at {location}",
         ]
+        if close_at is not None and "slug" not in receipt:
+            raise ConflictError("This case has no pending publication.")
         if "slug" in receipt:
-            draft = await drafts_factory(session).get(principal, receipt["slug"])
-            report.append(f"Draft {draft.slug} ({receipt['digest']})")
-            if draft.proposal and draft.proposal.branch == REPAIR_BRANCH:
+            try:
+                draft = await drafts_factory(session).get(principal, receipt["slug"])
+            except NotFoundError:
+                draft = None
+            report.append(f"Draft {receipt['slug']} ({receipt['digest']})")
+            result_key = repair_publication_result_key(receipt["slug"], receipt["digest"])
+            events = events_factory(session)
+            settled = await events.get_by_derivation(result_key)
+            if close_at is not None and settled is None:
+                if (
+                    draft is None
+                    or draft.state != CodeDraftState.PROPOSING
+                    or draft_digest(draft) != receipt["digest"]
+                    or draft.proposal is None
+                    or draft.proposal.branch != REPAIR_BRANCH
+                ):
+                    raise ConflictError("This case has no pending publication.")
+                reserved = draft.proposal.reserved_ref
+                if withdraw:
+                    if (
+                        reserved
+                        and await events.get_by_derivation(
+                            f"ops.repair.ref_rejected:{draft.id}:{reserved[0]}"
+                        )
+                        is None
+                    ):
+                        raise ConflictError(
+                            "A ref request has already been reserved. Review its outcome."
+                        )
+                elif reserved is None or not (draft.proposal.last_error or "").startswith(
+                    "ref_waiting:"
+                ):
+                    raise ConflictError("Only a repair waiting for confirmation can be closed.")
+                # The version check orders closure against an active publisher.
+                # Closing local work cannot cancel a ref request already authorized.
+                await drafts_factory(session).put(
+                    draft.model_copy(
+                        update={
+                            "state": CodeDraftState.DISCARDED,
+                            "version": draft.version + 1,
+                            "updated_at": close_at,
+                        }
+                    ),
+                    expected_version=draft.version,
+                )
+                uploaded = await events.get_by_derivation(repair_object_upload_key(draft))
+                settled = ProcessEvent(
+                    id=uuid5(draft.id, result_key),
+                    event_type="ops.repair.publication.settled",
+                    created_at=close_at,
+                    derivation_key=result_key,
+                    actor_type="operator",
+                    actor_id=principal.principal_id,
+                    payload={
+                        **{
+                            k: receipt[k]
+                            for k in ("tenant_id", "principal_id", "release_id", "slug", "digest")
+                        },
+                        "reason": "owner_withdrew" if withdraw else "owner_closed_unconfirmed",
+                        "prepared_sha": reserved[1] if reserved else None,
+                        "object_upload_authorized": uploaded is not None,
+                        "commit_sha": None,
+                    },
+                )
+                await events.append(settled)
+            if (
+                settled
+                and settled.event_type == "ops.repair.publication.settled"
+                and all(
+                    settled.payload.get(k) == receipt[k]
+                    for k in ("tenant_id", "principal_id", "release_id", "slug", "digest")
+                )
+            ):
+                if settled.payload["reason"] == "owner_withdrew":
+                    report.append("Withdrawn by owner. There is no outstanding GitHub ref request.")
+                    report.append(
+                        "No repair object upload was authorized."
+                        if settled.payload.get("object_upload_authorized") is False
+                        else "GitHub may hold screened repair objects."
+                    )
+                    return "\n".join(report)
+                if settled.payload["reason"] == "owner_closed_unconfirmed":
+                    report.extend(
+                        (
+                            "Closed by owner. An earlier GitHub request could still land.",
+                            f"Prepared GitHub commit {settled.payload['prepared_sha']}",
+                        )
+                    )
+                    return "\n".join(report)
+                if close_at is not None:
+                    raise ConflictError("This repair already has a publication outcome.")
+                if sha := settled.payload.get("commit_sha"):
+                    report.append(f"GitHub {REPAIR_BRANCH} commit {sha}")
+                if settled.payload["reason"] == "branch_changed":
+                    report.append("The tested files changed after publication.")
+                elif not sha:
+                    report.append(f"GitHub publication: {settled.payload['reason']}")
+            elif (
+                draft
+                and draft_digest(draft) == receipt["digest"]
+                and draft.proposal
+                and draft.proposal.branch == REPAIR_BRANCH
+            ):
                 if draft.proposal.commit_sha:
                     report.append(f"GitHub {REPAIR_BRANCH} commit {draft.proposal.commit_sha}")
+                    if draft.proposal.last_error == "branch_changed":
+                        report.append("The tested files changed after publication.")
+                elif reserved := draft.proposal.reserved_ref:
+                    report.append("GitHub publication is unconfirmed.")
+                    report.append(f"Prepared GitHub commit {reserved[1]}")
                 elif draft.proposal.last_error:
                     report.append(f"GitHub publication: {draft.proposal.last_error}")
                 else:
@@ -279,7 +402,11 @@ async def read_repair_review(
                 )
             else:
                 report.append("The regression reproduced the error. The fix could not be verified.")
-            if draft_digest(draft) == receipt["digest"] and tree.release_id == draft.base_release:
+            if (
+                draft
+                and draft_digest(draft) == receipt["digest"]
+                and tree.release_id == draft.base_release
+            ):
                 report.extend(await complete_draft_diff(tree, draft))
             else:
                 report.append("The draft or installed release has changed since verification.")
