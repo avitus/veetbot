@@ -2412,7 +2412,11 @@ retire the case after a conflict, run `agent run review-repair CASE_UUID
 --close-unconfirmed` with the protected owner configuration. This releases the
 draft, stops further reconciliation, and preserves the prepared SHA and owner
 decision in the case history. An earlier request could still land on GitHub.
-Inspect the branch there before making a subsequent change.
+Inspect the branch there before making a subsequent change. To withdraw a queued
+repair before a ref request is outstanding, use `agent run review-repair
+CASE_UUID --withdraw`. The draft-version check also fences workers that had
+already started preparing a Git object. A release filesystem or screening outage
+leaves an unreserved repair queued for retry or withdrawal.
 
 From the release directory with the protected reliability and release settings,
 `agent run review-repair` lists recent cases. Use

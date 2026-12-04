@@ -100,6 +100,9 @@ class RepairBranchPublication:
                 )
                 is None
             )
+        if dispatch is not None and not outstanding:
+            # Clear this conclusively rejected grant before preparing a fresh request.
+            raise RepairRefRejectedError("GitHub rejected the earlier ref request.")
         if outstanding:
             try:
                 landed = await self.reconcile(draft, proof)

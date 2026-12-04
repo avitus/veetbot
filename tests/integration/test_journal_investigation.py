@@ -206,6 +206,7 @@ async def test_unavailable_journal_preserves_queue_alarms_and_reports_incomplete
     ("verified", "edited", "interrupted"),
     [
         (True, False, None),
+        (True, False, "withdraw"),
         (True, True, None),
         (True, True, "recover"),
         (True, True, "close"),
@@ -424,6 +425,38 @@ async def test_first_error_claim_and_review_are_owned_atomic_and_idempotent(
             # private name must block any new write without hiding the landed commit.
             if not edited:
                 monkeypatch.setattr("agent_core.application.code_proposals._MAXIMUM_ATTEMPTS", 1)
+                with monkeypatch.context() as source_outage:
+                    source_outage.setattr(
+                        publication.drafts,
+                        "added_lines",
+                        AsyncMock(side_effect=OSError("release unavailable")),
+                    )
+                    assert await publisher.run_once() == 0
+                async with app.uow_factory() as uow:
+                    queued = await uow.code_drafts.get(PRINCIPAL, receipt["slug"])
+                    assert (
+                        queued.proposal
+                        and queued.proposal.last_error == "github_preflight_unavailable"
+                    )
+                sweep_clock.advance(timedelta(days=1))
+                if interrupted == "withdraw":
+                    from typer.testing import CliRunner
+
+                    from agent_core.cli.main import app as cli
+
+                    command = ["run", "review-repair", receipt["case_id"], "--withdraw"]
+                    wrong_action = await asyncio.to_thread(
+                        CliRunner().invoke, cli, [*command[:-1], "--close-unconfirmed"]
+                    )
+                    assert wrong_action.exit_code == 1
+                    for _ in range(2):
+                        withdrawn = await asyncio.to_thread(CliRunner().invoke, cli, command)
+                        assert withdrawn.exit_code == 0 and "Withdrawn by owner" in withdrawn.output
+                    assert await publisher.run_once() == 0
+                    with pytest.raises(ConflictError):
+                        await publication.publish(queued)
+                    assert not any(r.path.endswith("/git/refs") for r in remote.requests)
+                    return
                 screen.screen.side_effect = CodeScreenUnavailableError("temporarily offline")
                 assert await publisher.run_once() == 0
                 async with app.uow_factory() as uow:
@@ -518,6 +551,13 @@ async def test_first_error_claim_and_review_are_owned_atomic_and_idempotent(
                             receipt["case_id"],
                             "--close-unconfirmed",
                         ]
+                        wrong_action = await asyncio.to_thread(
+                            CliRunner().invoke, cli, [*command[:-1], "--withdraw"]
+                        )
+                        assert (
+                            wrong_action.exit_code == 1
+                            and "already been reserved" in wrong_action.output
+                        )
                         with monkeypatch.context() as foreign:
                             foreign.setenv("DEPLOYMENT_MODE", "production")
                             foreign.setenv("AUTH_MODE", "token")

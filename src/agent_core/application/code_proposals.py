@@ -154,8 +154,12 @@ class CodeProposalWorker:
         except Exception as error:
             category = _failure_category(error)
             reservation = proposal.reserved_ref
-            if reservation and category not in (_REFUSED, "github_preflight_unavailable"):
-                category = "branch_unconfirmed"
+            if proposal.branch == REPAIR_BRANCH and category not in (
+                _REFUSED,
+                "github_preflight_unavailable",
+            ):
+                # Only the durable ref reservation makes an unknown error ambiguous.
+                category = "branch_unconfirmed" if reservation else "github_preflight_unavailable"
             logger.warning(
                 "code_proposal_publish_failed",
                 extra={"draft_id": str(draft.id), "category": category},

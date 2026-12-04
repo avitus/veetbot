@@ -1854,8 +1854,15 @@ def _release_check_sandbox(socket: Path, release: str) -> SandboxManager:
     )
 
 
-async def operator_repair_review(case_id: UUID | None, *, close_unconfirmed: bool = False) -> str:
+async def operator_repair_review(
+    case_id: UUID | None,
+    *,
+    close_unconfirmed: bool = False,
+    withdraw: bool = False,
+) -> str:
     """List or inspect this owner's repair outcomes without a model or execution socket."""
+    if close_unconfirmed and withdraw:
+        raise ConflictError("Choose either withdrawal or closure of an unconfirmed publication.")
     settings = load_reliability_settings()
     engine = create_engine(settings.database_url)
     try:
@@ -1864,7 +1871,8 @@ async def operator_repair_review(case_id: UUID | None, *, close_unconfirmed: boo
             principal=Principal(tenant_id=settings.tenant_id, principal_id=settings.principal_id),
             tree=FilesystemSourceTree(Path.cwd(), release_id=settings.release_id),
             case_id=case_id,
-            close_at=system_clock().now() if close_unconfirmed else None,
+            close_at=system_clock().now() if close_unconfirmed or withdraw else None,
+            withdraw=withdraw,
             events_factory=PostgresProcessEventRepository,
             drafts_factory=PostgresCodeDraftRepository,
         )

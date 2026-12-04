@@ -232,6 +232,7 @@ async def review_repair_case(
     tree: SourceTree,
     case_id: UUID | None,
     close_at: datetime | None = None,
+    withdraw: bool = False,
     events_factory: Callable[[AsyncSession], ProcessEventRepository],
     drafts_factory: Callable[[AsyncSession], CodeDraftRepository],
 ) -> str:
@@ -243,7 +244,7 @@ async def review_repair_case(
         )
         if case_id is None:
             if close_at is not None:
-                raise ConflictError("Closing an unconfirmed publication requires its case ID.")
+                raise ConflictError("Changing a publication requires its case ID.")
             cases = await events_factory(session).list_filtered(
                 tenant_id=principal.tenant_id,
                 principal_id=principal.principal_id,
@@ -293,8 +294,22 @@ async def review_repair_case(
                     or draft_digest(draft) != receipt["digest"]
                     or draft.proposal is None
                     or draft.proposal.branch != REPAIR_BRANCH
-                    or not (draft.proposal.last_error or "").startswith("ref_waiting:")
-                    or (reserved := draft.proposal.reserved_ref) is None
+                ):
+                    raise ConflictError("This case has no pending publication.")
+                reserved = draft.proposal.reserved_ref
+                if withdraw:
+                    if (
+                        reserved
+                        and await events.get_by_derivation(
+                            f"ops.repair.ref_rejected:{draft.id}:{reserved[0]}"
+                        )
+                        is None
+                    ):
+                        raise ConflictError(
+                            "A ref request has already been reserved. Review its outcome."
+                        )
+                elif reserved is None or not (draft.proposal.last_error or "").startswith(
+                    "ref_waiting:"
                 ):
                     raise ConflictError("Only a repair waiting for confirmation can be closed.")
                 # The version check orders closure against an active publisher.
@@ -321,8 +336,8 @@ async def review_repair_case(
                             k: receipt[k]
                             for k in ("tenant_id", "principal_id", "release_id", "slug", "digest")
                         },
-                        "reason": "owner_closed_unconfirmed",
-                        "prepared_sha": reserved[1],
+                        "reason": "owner_withdrew" if withdraw else "owner_closed_unconfirmed",
+                        "prepared_sha": reserved[1] if reserved else None,
                         "commit_sha": None,
                     },
                 )
@@ -335,6 +350,9 @@ async def review_repair_case(
                     for k in ("tenant_id", "principal_id", "release_id", "slug", "digest")
                 )
             ):
+                if settled.payload["reason"] == "owner_withdrew":
+                    report.append("Withdrawn by owner. There is no outstanding GitHub ref request.")
+                    return "\n".join(report)
                 if settled.payload["reason"] == "owner_closed_unconfirmed":
                     report.extend(
                         (
