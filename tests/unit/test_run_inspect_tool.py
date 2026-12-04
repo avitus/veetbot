@@ -233,3 +233,83 @@ async def test_incident_feed_reads_only_scoped_investigations() -> None:
     )
     result = await tool.execute({"operation": "incidents"}, ctx)
     assert result.ok and result.structured == {"incidents": []}
+
+
+async def test_only_matching_release_offers_mcp_cleanup_sandbox_case() -> None:
+    from agent_core.domain.events import ProcessEvent
+
+    _, factory = await memory_uow_factory()
+    scope = {"run.read", "notification.read", "code.read", "code.write"}
+    owner = principal().model_copy(update={"scopes": scope})
+    ctx = replace(_context(), principal=owner)
+    release = "20261203-181055-ca2ee5e"
+    incident = {
+        "release_id": release,
+        "fingerprint": "a" * 64,
+        "event": "mcp_connection_close_failed",
+        "error_class": "MCPTransportError",
+        "location": None,
+        "deepest_location": None,
+        "occurrences": 7,
+        "run_outcomes": {"COMPLETED": 7},
+        "finding": "Cleanup failed.",
+        "causes": ["MCPTransportError", "CancelledError"],
+        "outcome": "completed",
+        "impact": "All linked runs completed.",
+    }
+    async with factory() as uow:
+        await uow.process_events.append(
+            ProcessEvent(
+                id=RUN_ID,
+                event_type="ops.incident.investigated",
+                actor_type="operator",
+                created_at=NOW,
+                derivation_key="case",
+                payload={
+                    "tenant_id": owner.tenant_id,
+                    "principal_id": owner.principal_id,
+                    "incident": incident,
+                },
+            )
+        )
+        await uow.process_events.append(
+            ProcessEvent(
+                id=UUID(int=888),
+                event_type="ops.incident.replayed",
+                actor_type="operator",
+                created_at=NOW,
+                derivation_key=f"ops.incident.replay:{RUN_ID}",
+                payload={
+                    "tenant_id": owner.tenant_id,
+                    "principal_id": owner.principal_id,
+                    "fingerprint": incident["fingerprint"],
+                    "release_id": release,
+                    "verdict": "reproduced",
+                    "test_sha256": "b" * 64,
+                    "output": "private",
+                },
+            )
+        )
+    tool = RunInspectTool(factory, code_release=release)
+    result = await tool.execute({"operation": "incidents"}, ctx)
+    assert result.structured is not None
+    receipt = result.structured["incidents"][0]["sandbox_replay"]
+    assert set(receipt) == {"verdict", "test_sha256", "sandbox_trigger"}
+    assert receipt["verdict"] == "reproduced" and receipt["test_sha256"] == "b" * 64
+    assert "cancel the connection owner before release" in receipt["sandbox_trigger"]
+    case = result.structured["sandbox_case"]
+    assert case["release"] == release and case["fingerprint"] == "a" * 64
+    assert case["draft_slug"].startswith("mcp-cleanup-")
+    assert "tests/unit/test_mcp_http_cleanup_diagnosis.py" in case["instructions"]
+    for other, context in (
+        (RunInspectTool(factory, code_release="another-release"), ctx),
+        (
+            tool,
+            replace(
+                ctx,
+                principal=owner.model_copy(update={"scopes": {"run.read", "notification.read"}}),
+            ),
+        ),
+    ):
+        result = await other.execute({"operation": "incidents"}, context)
+        assert result.structured is not None and "sandbox_case" not in result.structured

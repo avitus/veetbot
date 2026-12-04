@@ -1,0 +1,113 @@
+"""A failed HTTP read is not a second failure to release the connection."""
+
+import json
+import sys
+from functools import partial
+from unittest.mock import Mock
+from uuid import UUID
+
+import anyio
+import httpx2 as http
+import pytest
+
+from agent_core.adapters.mcp.sdk import SDKMCPClient
+from agent_core.domain.errors import MCPTransportError
+from agent_core.domain.failures import failure_fields
+from agent_core.domain.mcp import MCPServerConfig, MCPTransport
+from agent_core.mcp.runtime import MCPRuntime, _Connection
+
+
+@pytest.mark.parametrize("second_read", ["healthy-read", "http-404", "http-read-failure"])
+async def test_ready_http_release(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, second_read: str
+) -> None:
+    tools_reads = 0
+
+    async def exchange(request: http.Request) -> http.Response:
+        nonlocal tools_reads
+        if request.method == "GET":  # The peer does not offer a standalone event stream.
+            return http.Response(405)
+        if request.method == "DELETE":
+            return http.Response(200)
+        assert request.method == "POST"
+        message = json.loads(request.content)
+        method = message["method"]
+        if method == "notifications/initialized":
+            return http.Response(202)
+        reply = {"jsonrpc": "2.0", "id": message["id"]}
+        if method == "server/discover":  # Negotiate the initialize handshake instead.
+            reply["error"] = {"code": -32601, "message": "Method not found"}
+            return http.Response(200, json=reply)
+        if method == "initialize":
+            reply["result"] = {
+                "protocolVersion": message["params"]["protocolVersion"],
+                "capabilities": {"tools": {}},
+                "serverInfo": {"name": "fixture", "version": "1"},
+            }
+        else:
+            assert method == "tools/list"
+            tools_reads += 1
+            if tools_reads == 2:
+                if second_read == "http-404":
+                    return http.Response(404)
+                if second_read == "http-read-failure":
+                    raise http.ReadError("peer closed the response", request=request)
+            reply["result"] = {"tools": []}
+        return http.Response(200, headers={"Mcp-Session-Id": "fixture"}, json=reply)
+
+    transport = http.MockTransport(exchange)
+    mock_http_client = partial(http.AsyncClient, transport=transport, trust_env=False)
+    monkeypatch.setattr(http, "AsyncClient", mock_http_client)
+    config = MCPServerConfig(
+        tenant_id="local",
+        server_id="fixture",
+        owner_managed=True,
+        transport=MCPTransport.HTTP,
+        endpoint="https://fixture.invalid/mcp",
+        timeout_seconds=2,
+    )
+    client = SDKMCPClient(config, None, {})
+    # Release uses the connection metadata and real adapter, not the catalog or database.
+    connection = Mock(spec=_Connection, client=client, config=config, session_id=UUID(int=1))
+    runtime = MCPRuntime(
+        uow_factory=Mock(), registry=Mock(), clients=Mock(), credentials=Mock(),
+        clock=Mock(), ids=Mock(),
+    )
+
+    callers: list[str] = []
+    scope_type = type(anyio.CancelScope())
+    cancel = scope_type.cancel
+
+    def observe_cancel(scope: anyio.CancelScope, *args: object, **kwargs: object) -> None:
+        if len(callers) < 8:
+            frame = sys._getframe(1)
+            callers.append(f"{frame.f_globals['__name__']}.{frame.f_code.co_qualname}:{frame.f_lineno}")
+        cancel(scope, *args, **kwargs)
+
+    await client.__aenter__()
+    try:
+        assert not (await client.discover()).tools
+        assert tools_reads == 1
+        # Observe real requests to cancel during the read, not normal scope exits at release.
+        with monkeypatch.context() as probe:
+            probe.setattr(scope_type, "cancel", observe_cancel)
+            try:
+                assert not (await client.discover()).tools
+            except MCPTransportError:
+                if second_read == "healthy-read":
+                    raise
+        assert tools_reads >= 2
+    finally:
+        await runtime._release_connection(connection)
+
+    errors = [
+        record for record in caplog.records
+        if record.name == "agent_core.mcp.runtime" and record.msg == "mcp_connection_close_failed"
+    ]
+    for record in errors:
+        if record.exc_info and record.exc_info[1] is not None:
+            fields = failure_fields(record.exc_info[1], phase="background")
+            print("background cleanup fingerprint:", fields["error_fingerprint"])
+            print("cleanup classes:", " -> ".join(fields["error_causes"]))
+            print("pre-release cancel callers:", ", ".join(callers) or "none observed")
+    assert not errors, "Ordinary release of an initialized HTTP connection logged a cleanup failure"

@@ -135,6 +135,7 @@ from agent_core.adapters.persistence.cockpit import (
 from agent_core.adapters.persistence.code_drafts import (
     InMemoryCodeDraftRepository,
     PostgresCodeDraftRepository,
+    ProposalSweepGuard,
 )
 from agent_core.adapters.persistence.database import (
     assert_schema_revision,
@@ -154,12 +155,14 @@ from agent_core.adapters.persistence.device_channel import (
 from agent_core.adapters.persistence.dreaming import PostgresDreamingSchedule
 from agent_core.adapters.persistence.email import InMemoryEmailStore, PostgresEmailStore
 from agent_core.adapters.persistence.folder_repositories import PostgresFolderStore
+from agent_core.adapters.persistence.incident_repair import review_repair_case, run_repair_tick
 from agent_core.adapters.persistence.integration_secrets import (
     InMemoryIntegrationSecretStore,
     PostgresIntegrationSecretStore,
 )
 from agent_core.adapters.persistence.jobs import InMemoryJobStore, PostgresJobStore
 from agent_core.adapters.persistence.latency_report import chat_latency_report
+from agent_core.adapters.persistence.mcp_cleanup_replay import replay_pending_cleanup
 from agent_core.adapters.persistence.memory import (
     InMemoryAgentRepository,
     InMemoryApprovalRepository,
@@ -407,6 +410,7 @@ from agent_core.application.public_services import (
 from agent_core.application.recall_questions import PublicRecallQuestionService
 from agent_core.application.reconsolidation import PublicReconsolidationService
 from agent_core.application.records import RecordsService
+from agent_core.application.repair_publication import RepairBranchPublication
 from agent_core.application.run_service import RunService
 from agent_core.application.schedule_script_approvals import (
     ScheduleScriptAuthorizer,
@@ -600,8 +604,11 @@ from agent_core.domain.messages import (
     ScriptedToolCall,
     ScriptedTurn,
     StopReason,
+    SystemMessage,
     TextDeltaEvent,
+    TextPart,
     UsageEvent,
+    UserMessage,
 )
 from agent_core.domain.model_settings import (
     ChatModelOption,
@@ -617,6 +624,7 @@ from agent_core.domain.policies import (
     PolicyCondition,
     PolicyDecisionType,
     PolicyProfileRecord,
+    TrustLevel,
 )
 from agent_core.domain.runs import (
     TERMINAL_RUN_STATUSES,
@@ -725,8 +733,19 @@ from agent_core.memory.semantic_deployment import (
 from agent_core.memory.source_learning import SourceLearningService
 from agent_core.model import NON_ROUTED_MODEL_POLICIES
 from agent_core.model.registry import ProviderRegistry, StaticModelRouter
+from agent_core.model.streaming import collect_turn
 from agent_core.observability.browser import BrowserOperationReport
-from agent_core.observability.journal import JournalFailure, JournalUnavailableError, read_journal
+from agent_core.observability.incident_repair import (
+    RepairInputs,
+    RepairResult,
+    prepare_incident_repair,
+)
+from agent_core.observability.journal import (
+    JournalFailure,
+    JournalIncident,
+    JournalUnavailableError,
+    read_journal,
+)
 from agent_core.observability.latency import ChatLatencyReport
 from agent_core.observability.logging import configure_logging
 from agent_core.observability.memory_health import MemoryHealthReport
@@ -753,6 +772,7 @@ from agent_core.ports.browser_sessions import (
 )
 from agent_core.ports.browser_upload import BrowserImageUploader
 from agent_core.ports.cockpit import WidgetBuilder, WidgetRepository
+from agent_core.ports.code import CodeScreen
 from agent_core.ports.credentials import CredentialResolver
 from agent_core.ports.determinism import Clock, IdFactory
 from agent_core.ports.dispatch import WorkerService
@@ -1077,9 +1097,13 @@ class _CockpitMaintenance:
         builder: WidgetBuilder,
         owner_names: tuple[str, ...],
         profiles: CockpitProfiles,
+        publication_guard: ProposalSweepGuard,
+        repair_screen: CodeScreen | None = None,
         feed_sources: Sequence[PlatformFeedSource] = (),
     ) -> None:
         self._settings = settings
+        self._publication_guard = publication_guard
+        self._repair_screen = repair_screen
         self._feed_sources = tuple(feed_sources)
         self._uow_factory = uow_factory
         self._clock = clock
@@ -1180,17 +1204,39 @@ class _CockpitMaintenance:
                 package_kind="job",
             )
 
-        code_proposals = (
-            CodeProposalWorker(
+        code_proposals = None
+        if settings.code_proposals_enabled:
+            publisher = GitHubCodeProposals(
+                self._client, tokens, repository=settings.cockpit_github_repository
+            )
+            repair = None
+            if self._repair_screen is not None and settings.code_source_root is not None:
+                drafts = CodeDrafts(
+                    tree=FilesystemSourceTree(
+                        settings.code_source_root, release_id=settings.release_id
+                    ),
+                    uow_factory=self._uow_factory,
+                    clock=self._clock,
+                    ids=self._ids,
+                )
+                repair = RepairBranchPublication(
+                    owner=self._principal,
+                    uow_factory=self._uow_factory,
+                    release=settings.release_id,
+                    drafts=drafts,
+                    screen=self._repair_screen,
+                    owner_names=self._owner_names,
+                    clock=self._clock,
+                    reconcile=publisher.reconcile_repair,
+                    push=publisher.push_repair,
+                )
+            code_proposals = CodeProposalWorker(
                 uow_factory=self._uow_factory,
                 clock=self._clock,
-                publisher=GitHubCodeProposals(
-                    self._client, tokens, repository=settings.cockpit_github_repository
-                ),
+                publisher=publisher,
+                repair=repair,
+                publication_guard=self._publication_guard.hold,
             )
-            if settings.code_proposals_enabled
-            else None
-        )
 
         async def flush_packages() -> int:
             """Flush enabled widget, job and code proposal queues through their own adapters."""
@@ -1397,7 +1443,7 @@ DEFAULT_AGENT_INSTRUCTIONS = (
     "mcp.gmail_read.save_attachment through tool.call (each account's read server has one) "
     "with the message id, its zero-based attachment_index and filename from get_thread; it "
     "asks the owner first, and your reply carries the file. "
-    "When a schedule, job or widget fails, find the cause before answering, "
+    "For MCP cleanup errors or a failing schedule, job or widget, find the cause before answering, "
     "never asking the owner for errors you can read: call run.inspect through tool.call, and "
     "cockpit.read's diagnostics for a widget. A tile showing Paused is the device's watchdog, "
     "not a paused schedule. Where enabled, code.read, code.draft, code.test and code.propose "
@@ -1767,6 +1813,7 @@ async def operator_reliability(
                     ids=random_ids(),
                     release_id=settings.release_id,
                     journal=records,
+                    prepare_repairs=os.environ.get("AGENT_INCIDENT_REPAIR_ENABLED") == "1",
                 )
             else:
                 until = clock.now()
@@ -1783,6 +1830,181 @@ async def operator_reliability(
                     "journal_truncated": truncated,
                     "journal_unavailable": unavailable,
                 }
+            )
+    finally:
+        await engine.dispose()
+
+
+def _release_check_sandbox(socket: Path, release: str) -> SandboxManager:
+    client = ExecutionServiceClient(socket)
+    limits = ResourceLimits(
+        cpu_millicores=1000,
+        memory_bytes=512 * 1024**2,
+        pids_max=128,
+        workspace_bytes=1024**3,
+        inodes_max=100_000,
+        wall_clock_seconds=300,
+    )
+    return code_check_sandbox(
+        client,
+        limits=limits,
+        resolve_image_digest=partial(
+            client.resolve_image_digest, f"veetbot-code-sandbox:{release}"
+        ),
+    )
+
+
+async def operator_repair_review(
+    case_id: UUID | None,
+    *,
+    close_unconfirmed: bool = False,
+    withdraw: bool = False,
+) -> str:
+    """List or inspect this owner's repair outcomes without a model or execution socket."""
+    if close_unconfirmed and withdraw:
+        raise ConflictError("Choose either withdrawal or closure of an unconfirmed publication.")
+    settings = load_reliability_settings()
+    engine = create_engine(settings.database_url)
+    try:
+        return await review_repair_case(
+            create_session_factory(engine),
+            principal=Principal(tenant_id=settings.tenant_id, principal_id=settings.principal_id),
+            tree=FilesystemSourceTree(Path.cwd(), release_id=settings.release_id),
+            case_id=case_id,
+            close_at=system_clock().now() if close_unconfirmed or withdraw else None,
+            withdraw=withdraw,
+            events_factory=PostgresProcessEventRepository,
+            drafts_factory=PostgresCodeDraftRepository,
+        )
+    finally:
+        await engine.dispose()
+
+
+async def operator_incident_repair() -> str:
+    """Prepare one detected incident using the release's offline checker."""
+    if os.environ.get("AGENT_INCIDENT_REPAIR_ENABLED") != "1":
+        return "disabled"
+    settings = load_reliability_settings(os.environ)
+    socket = Path(os.environ.get("AGENT_EXECUTION_SERVICE_SOCKET", ""))
+    if (
+        not settings.release_id
+        or not socket.is_absolute()
+        or not settings.notification_dispatch_enabled
+    ):
+        raise ConfigurationError(
+            "Incident repair requires an owner, release, execution socket and notifications"
+        )
+    principal = Principal(tenant_id=settings.tenant_id, principal_id=settings.principal_id)
+    clock, ids = system_clock(), random_ids()
+    tree = FilesystemSourceTree(Path.cwd(), release_id=settings.release_id)
+    checker = SandboxCodeChecker(_release_check_sandbox(socket, settings.release_id), ids)
+    engine = create_engine(settings.database_url)
+    try:
+
+        async def prepare(
+            claim: ProcessEvent, incident: JournalIncident, inputs: RepairInputs
+        ) -> RepairResult:
+            step = 0
+
+            async def generate(instruction: str, evidence: str) -> str:
+                nonlocal step
+                from agent_core.adapters.models.openai_responses import OpenAIResponsesProvider
+
+                key = os.environ.get("VEETBOT_OPENAI_KEY")
+                if not key:
+                    raise ConfigurationError("Incident repair requires its model credential")
+                registry = ProviderRegistry.load(
+                    PACKAGE_ROOT / "models", adapters=ADAPTER_DEFINITIONS
+                )
+                resolved = await StaticModelRouter(registry, clock).resolve(
+                    "astra-6-2", tenant_id=principal.tenant_id
+                )
+                provider = OpenAIResponsesProvider(api_key=key, max_internal_attempts=1)
+                step += 1
+                try:
+                    request = ModelRequest(
+                        model_policy=resolved.policy_name,
+                        tools=[],
+                        conversation=[
+                            SystemMessage(content=[TextPart(text=instruction)]),
+                            UserMessage(
+                                trust=TrustLevel.INTERNAL_TOOL, content=[TextPart(text=evidence)]
+                            ),
+                        ],
+                        timeout_seconds=120,
+                        maximum_provider_attempts=1,
+                        maximum_output_tokens=5000,
+                    )
+                    attempt = ModelAttempt(
+                        attempt_id=ids.new_id(),
+                        run_id=claim.id,
+                        step_number=step,
+                        attempt_number=1,
+                        started_at=clock.now(),
+                    )
+                    async with asyncio.timeout(120):
+                        turn = await collect_turn(provider.stream(request, resolved, attempt))
+                    if turn.stop_reason != StopReason.END_TURN or turn.tool_calls:
+                        return "{}"
+                    return "".join(
+                        part.text
+                        for msg in turn.assistant_messages
+                        for part in msg.content
+                        if isinstance(part, TextPart)
+                    )
+                finally:
+                    await provider.close()
+
+            return await prepare_incident_repair(
+                incident,
+                tree=tree,
+                checker=checker,
+                generate=generate,
+                tenant=principal.tenant_id,
+                case_id=UUID(claim.payload["case_id"]),
+                inputs=inputs,
+            )
+
+        await assert_schema_revision(engine)
+        async with asyncio.timeout(1200):
+            return await run_repair_tick(
+                create_session_factory(engine),
+                principal=principal,
+                release=settings.release_id,
+                prepare=prepare,
+                tree=tree,
+                events_factory=PostgresProcessEventRepository,
+                drafts_factory=PostgresCodeDraftRepository,
+                outbox_factory=lambda session: PostgresNotificationOutbox(session, clock),
+                clock=clock,
+                ids=ids,
+            )
+    finally:
+        await engine.dispose()
+
+
+async def operator_mcp_cleanup_replay() -> str:
+    """Replay one matching investigation using the installed release's offline code image."""
+    settings = load_reliability_settings(os.environ)
+    socket = Path(os.environ.get("AGENT_EXECUTION_SERVICE_SOCKET", ""))
+    if not settings.release_id or not socket.is_absolute():
+        raise ConfigurationError("MCP cleanup replay requires a release and execution socket.")
+    sandbox = _release_check_sandbox(socket, settings.release_id)
+    ids = random_ids()
+    engine = create_engine(settings.database_url)
+    try:
+        async with asyncio.timeout(330):
+            await assert_schema_revision(engine)
+            return await replay_pending_cleanup(
+                create_session_factory(engine),
+                events_factory=PostgresProcessEventRepository,
+                principal=Principal(
+                    tenant_id=settings.tenant_id, principal_id=settings.principal_id
+                ),
+                release=settings.release_id,
+                checker=SandboxCodeChecker(sandbox, ids),
+                clock=system_clock(),
+                ids=ids,
             )
     finally:
         await engine.dispose()
@@ -3369,6 +3591,7 @@ async def build_surface_worker(
 
 async def _compose(
     *,
+    publication_guard: ProposalSweepGuard,
     storage: Literal["memory", "postgres"],
     recall_schema_sha256: str | None,
     settings: Settings,
@@ -3703,6 +3926,7 @@ async def _compose(
             )
         cockpit_maintenance = _CockpitMaintenance(
             settings,
+            publication_guard=publication_guard,
             uow_factory=uow_factory,
             clock=clock,
             ids=ids,
@@ -3710,6 +3934,9 @@ async def _compose(
             builder=cockpit_builder,
             owner_names=owner_names,
             profiles=cockpit_profiles,
+            repair_screen=SandboxCodeScreen(cockpit_sandbox, ids)
+            if cockpit_sandbox is not None
+            else None,
             feed_sources=platform_feed_sources(
                 email_account_ids=(
                     (settings.email_account_ids or ("default",))
@@ -3805,6 +4032,7 @@ async def _compose(
             assert cockpit_builder is not None
             cockpit_maintenance = _CockpitMaintenance(
                 settings,
+                publication_guard=publication_guard,
                 uow_factory=uow_factory,
                 clock=clock,
                 ids=ids,
@@ -3838,7 +4066,11 @@ async def _compose(
         if integration_secrets is not None:
             registry.register(MCPStoredKeyJobRunTool(job_toolset))
     registry.register(RunInspectTool(uow_factory, legacy=True))
-    registry.register(RunInspectTool(uow_factory))
+    registry.register(
+        RunInspectTool(
+            uow_factory, code_release=settings.release_id if settings.code_tools_enabled else None
+        )
+    )
     if settings.code_tools_enabled and settings.code_source_root is not None:
         source_tree = FilesystemSourceTree(
             settings.code_source_root, release_id=settings.release_id
@@ -7977,6 +8209,7 @@ async def build(
                 )
                 one_click_transport = HttpOneClickTransport(unsubscribe_proxy.url)
         composition, model_providers = await _compose(
+            publication_guard=ProposalSweepGuard(engine),
             storage=storage,
             recall_schema_sha256=recall_schema_sha256,
             settings=effective_settings,

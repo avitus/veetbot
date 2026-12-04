@@ -283,8 +283,9 @@ class MCPUnavailableError(AgentCoreError):
 class MCPTransportError(MCPUnavailableError):
     """An established MCP transport disconnected or could not complete a request."""
 
-    def __init__(self) -> None:
+    def __init__(self, *, http_read_error_on_unwind: bool = False) -> None:
         super().__init__("tool.server_unreachable")
+        self.http_read_error_on_unwind = http_read_error_on_unwind
 
 
 class MCPUnauthorizedError(MCPUnavailableError):

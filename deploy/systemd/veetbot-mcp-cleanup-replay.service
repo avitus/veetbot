@@ -1,0 +1,24 @@
+[Unit]
+ConditionPathExists=/opt/veetbot/current/deploy/systemd/veetbot-mcp-cleanup-replay.service
+Description=Replay a recurring MCP cleanup error in the release sandbox
+After=veetbot-execution.service
+Requires=veetbot-execution.service
+
+[Service]
+Type=oneshot
+User=veetbot
+Group=veetbot
+WorkingDirectory=/opt/veetbot/current
+EnvironmentFile=/etc/veetbot/reliability.env
+EnvironmentFile=/opt/veetbot/current/.release.env
+RuntimeDirectory=veetbot-mcp-cleanup-replay
+RuntimeDirectoryMode=0700
+Environment=HOME=/run/veetbot-mcp-cleanup-replay
+ExecStart=/opt/veetbot/current/.venv/bin/agent run replay-mcp-cleanup
+TimeoutStartSec=360s
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectHome=true
+ProtectSystem=strict
+InaccessiblePaths=-/run/docker.sock
+UMask=0077

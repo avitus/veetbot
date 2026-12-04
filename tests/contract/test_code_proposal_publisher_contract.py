@@ -20,9 +20,10 @@ from agent_core.adapters.cockpit.github import GitHubAppTokens
 from agent_core.adapters.code.github import CodeProposalRefusedError, GitHubCodeProposals
 from agent_core.adapters.determinism import FixedClock
 from agent_core.application.code_proposals import CodeProposalWorker
-from agent_core.domain.code import CodeDraft, CodeDraftState, CodeProposal
+from agent_core.domain.code import CodeDraft, CodeDraftState, CodeProposal, RepairProof
 from agent_core.domain.errors import ConflictError
 from agent_core.ports.cockpit import WidgetRepositoryUnavailableError
+from agent_core.ports.code import PublishedRepairChangedError
 from tests.contract.fake_github import (
     APP_ID,
     INSTALLATION_ID,
@@ -53,12 +54,16 @@ class ProposalRemote(FakeGitHubRemote):
     # Runs just before a create, standing in for a concurrent worker that won the race.
     before_create_ref: Callable[[], None] | None = None
     before_create_pull: Callable[[], None] | None = None
+    before_update_ref: Callable[[], None] | None = None
 
     def _route(self, request: httpx.Request, path: str, body: Any) -> httpx.Response:
         if not path.startswith(f"{REPOSITORY_PATH}/") or not self._authorized(request):
             return super()._route(request, path, body)
         route = path.removeprefix(REPOSITORY_PATH)
         method = request.method
+        if method == "PATCH" and route.startswith("/git/refs/") and self.before_update_ref:
+            action, self.before_update_ref = self.before_update_ref, None
+            action()
         if method == "POST" and route == "/git/blobs":
             assert body["encoding"] == "utf-8"
             return httpx.Response(201, json={"sha": self._blob(body["content"])})
@@ -227,6 +232,7 @@ async def test_a_draft_that_changes_nothing_on_the_release_is_refused_without_a_
         "main",
         "dev",
         "refs/heads/dev",
+        "dev-veetbot",
         "feature/x",
         "veetbot/",
         "veetbot/../main",
@@ -539,3 +545,81 @@ async def test_the_worker_survives_a_lost_pull_response_and_opens_exactly_one(
     assert store.draft.proposal.pull_number == remote.pulls[0]["number"]
     assert store.draft.proposal.commit_sha == remote.refs[f"refs/heads/{BRANCH}"]
     assert len(remote.pulls) == 1
+
+
+async def test_repair_commits_to_the_shared_review_branch_and_preserves_other_work(
+    wired: Wired,
+) -> None:
+    target = "refs/heads/dev-veetbot"
+    remote = wired.remote
+    base_files = {**BASE_FILES, "src/agent_core/context/estimator.py": "old\n"}
+    base = remote._commit(
+        remote._tree({p: remote._blob(v) for p, v in base_files.items()}), [wired.base], "release"
+    )
+    test_path = f"tests/unit/test_incident_{DRAFT_ID.hex}.py"
+    files: dict[str, str | None] = {
+        "src/agent_core/context/estimator.py": "fixed\n",
+        test_path: "regression\n",
+    }
+    draft = _draft(base, files=files, branch="dev-veetbot").model_copy(
+        update={"slug": f"repair-{DRAFT_ID.hex}"}
+    )
+    proof = RepairProof(
+        case_id=DRAFT_ID,
+        regression_sha256="a" * 64,
+        controls="tests/unit/test_example.py",
+        controls_passed=3,
+    )
+    remote.refs[target] = base
+    other = remote.commit_as_person(
+        {"notes.txt": "owner edit"}, message="Review notes", branch="dev-veetbot"
+    )
+
+    def owner_update() -> None:
+        remote.commit_as_person(
+            {"notes.txt": "during push"}, message="Concurrent edit", branch="dev-veetbot"
+        )
+
+    remote.before_update_ref = owner_update
+    with pytest.raises(WidgetRepositoryUnavailableError, match="422"):
+        await wired.adapter.push_repair(draft, proof)
+    assert remote.commits[remote.refs[target]].parents == [other]
+    other = remote.refs[target]
+    remote.fail_next("PATCH", f"{REPOSITORY_PATH}/git/refs/heads/dev-veetbot", "lost")
+    with pytest.raises(WidgetRepositoryUnavailableError):
+        await wired.adapter.push_repair(draft, proof)
+    sha = await wired.adapter.push_repair(draft, proof)
+    assert remote.refs[target] == sha and remote.commits[sha].parents == [other]
+    assert remote.files_at(sha) == {**base_files, **files, "notes.txt": "during push"}
+    current = remote.commit_as_person(
+        {"notes.txt": "more"}, message="Next note", branch="dev-veetbot"
+    )
+    assert await wired.adapter.push_repair(draft, proof) == sha
+    assert remote.refs[target] == current
+    assert not remote.pulls and remote.refs["refs/heads/dev"] == wired.base
+
+    second_test = f"tests/unit/test_incident_{OTHER_DRAFT_ID.hex}.py"
+    second = draft.model_copy(
+        update={
+            "slug": f"repair-{OTHER_DRAFT_ID.hex}",
+            "files": {
+                "src/agent_core/context/estimator.py": "different fix",
+                second_test: "second regression",
+            },
+        }
+    )
+    with pytest.raises(CodeProposalRefusedError, match="tested path changed"):
+        await wired.adapter.push_repair(
+            second, proof.model_copy(update={"case_id": OTHER_DRAFT_ID})
+        )
+    assert remote.refs[target] == current
+
+    remote.commit_as_person(
+        {"src/agent_core/context/estimator.py": "later"}, message="Owner edit", branch="dev-veetbot"
+    )
+    with pytest.raises(PublishedRepairChangedError, match="tested path changed") as changed:
+        await wired.adapter.push_repair(draft, proof)
+    assert changed.value.commit_sha == sha
+    del remote.refs[target]
+    first = await wired.adapter.push_repair(draft, proof)
+    assert remote.refs[target] == first and remote.commits[first].parents == [base]

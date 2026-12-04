@@ -584,3 +584,47 @@ and notification commit together under the existing owner lock. The push uses
 fixed wording for completed, failed or unresolved linked runs. Repeated checks
 of that fingerprint on that release deliver once. The CLI can recompute current
 observations and the chat can read the initial findings through `run.inspect`.
+
+## MCP cleanup sandbox replay (ADR-0370)
+
+The separate opt-in replay service selects one pending investigation for the
+configured owner and installed release. The cleanup event must contain the
+MCPTransportError and CancelledError chain and identify an HTTP transport, or
+predate transport recording. The service runs Veetbot's reviewed regression in
+a fresh offline sandbox. A reproduced verdict requires both passing controls,
+the expected failing variant, pre-release AnyIO task-group cancellation and an
+exact fingerprint match. Three passes record `not_reproduced`. Other completed
+checks record `inconclusive`. A sandbox or database failure leaves the case
+pending. Concurrent ticks share an owner-and-release transaction lock. The
+durable receipt contains the verdict, fingerprint, release and fixture digest.
+The journal also records the transport kind and whether a child HTTP read error
+was present on unwind, without recording exception messages or endpoints.
+
+## Automatic repair drafts (ADR-0372)
+
+When enabled, the monitor queues each new owner-correlated fingerprint on the
+installed release at its first observation. The two-observation alarm keeps its
+existing threshold. A second timer claims one case per tick. The worker sends a
+bounded source excerpt and independent control examples to the model and runs
+up to three isolated checks through the release execution socket. Review requires
+one failing regression at the recorded file, line and exception class, one pass
+of the identical test with the source edit, and a passing component suite with
+at least one test and no skips. Code and journal text stay out of push payloads.
+
+The worker checks the released source and control suite before reserving a claim.
+Cases outside the supported components receive a disposition without consuming
+the model and sandbox quota. A claim lasts 25 minutes, with up to three attempts per case and 12 claims per
+owner in a rolling day. Failures to reach a dependency can retry after expiry.
+A newer claim fences out an old result. A release change closes the pending case.
+Draft and terminal verification receipt commit together. Inconclusive outcomes
+also enqueue their notification in that transaction. The receipt identifies
+the case, release, fingerprint, source location, regression SHA-256, suite and
+pass count. A successful receipt includes the draft slug and content digest.
+If the test reproduces the error but the fix fails verification, the private
+draft retains the regression alone. Other inconclusive cases get a disposition. The repair worker has no Git credentials.
+
+Under ADR-0373 a verified draft enters the maintenance publication queue with
+the fixed destination `dev-veetbot`. Maintenance checks the receipt, applies the
+publication privacy screen and appends the repair and its regression. The owner
+receives the GitHub review alert after publication settles. A blocked publication
+produces a distinct alert. The commit includes the tested base and case trailer.

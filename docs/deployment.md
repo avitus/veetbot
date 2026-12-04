@@ -2330,8 +2330,106 @@ recent findings. A journal read failure exits 1 even if the database alarm check
 succeeded. A bounded sample reports `journal_truncated`. The incident scope and
 limits are specified in [operational hardening](plan/operational-hardening.md#automatic-journal-investigations-adr-0366).
 
+The optional MCP replay uses the same owner and database settings from
+`/etc/veetbot/reliability.env` and the installed release's execution socket and
+image tag. Install `deploy/systemd/veetbot-mcp-cleanup-replay.{service,timer}`
+in the system unit directory, reload systemd, and enable and start
+`veetbot-mcp-cleanup-replay.timer` to opt in. Disable and stop the timer to end
+future checks. A tick runs `agent run replay-mcp-cleanup` and prints its verdict,
+`idle` or `busy`. Infrastructure failure exits unsuccessfully and leaves the
+case pending. The owner can inspect the receipt using `run.inspect` with
+the `incidents` operation. The service needs the execution socket and a working
+release-tagged code image. It runs independently of notification delivery.
+
+The optional automatic repair worker prepares tested fixes for GitHub review. On the
+installed release, configure the protected reliability environment with the
+owner, enabled monitor and notifications, a nonzero journal window, and
+`AGENT_INCIDENT_REPAIR_ENABLED=1`. The release must provide its matching code
+image and `AGENT_EXECUTION_SERVICE_SOCKET`. Put only the worker's model
+credential (`VEETBOT_OPENAI_KEY`) in root-owned, mode-0600
+`/etc/veetbot/incident-repair.env`. Install
+`deploy/systemd/veetbot-incident-repair.{service,timer}`, run
+`systemctl daemon-reload` and
+`systemctl enable --now veetbot-incident-repair.timer`. Confirm both monitoring
+and repair timers are active. Check the service journal for the verdict and
+confirm outbox delivery separately. To stop new work, clear the flag and
+disable and stop the timer. An active oneshot can be stopped separately.
+
+Before enabling repair detection, install the maintenance opt-in from the active
+release. Verify `AGENT_COCKPIT_ENABLED=1`, the offline Cockpit builder, and the
+repository GitHub App configuration. As root, run:
+
+```sh
+cd /opt/veetbot/current
+install -m 0600 deploy/ops/incident-repair-publisher-off.env /etc/veetbot/
+install -d -m 0755 /etc/systemd/system/veetbot-maintenance.service.d
+install -m 0644 deploy/ops/incident-repair-publisher.conf \
+  /etc/systemd/system/veetbot-maintenance.service.d/60-incident-repair.conf
+systemctl daemon-reload
+systemctl restart veetbot-maintenance.service
+```
+
+The drop-in starts with publication disabled and reads the active release’s
+publisher settings only when present. Rolling back to an older release
+automatically disables its proposal sweep on restart, preserving queued and
+unconfirmed rows. Returning to a compatible release resumes their processing.
+
+Allow the App to
+create and fast-forward the exact `dev-veetbot` ref. Apply a separate ruleset
+that prohibits force updates and deletion on that ref for every actor, including
+the App and administrators. Confirm the maintenance
+outbox sweep is running. The repair process itself needs no GitHub key.
+Review pushed commits in the repository's `dev-veetbot` branch history. The
+owner can look up the tested commit even if someone later changed its files.
+Notifications distinguish those edits, a confirmed push, a blocked update and an
+unconfirmed remote outcome after retries.
+
+To hold queued repairs, add a later maintenance drop-in that loads
+`EnvironmentFile=/etc/veetbot/incident-repair-publisher-off.env`. Run
+`systemctl daemon-reload` and restart the maintenance unit. Confirm the worker is healthy with its proposal sweep disabled.
+This pauses ordinary proposal publication too. If suspending GitHub access as
+well, remove the App’s grant for the review branch after the worker stops processing
+proposals. To resume, restore the branch grant first, remove the pause drop-in,
+reload systemd and restart maintenance. Queued drafts retain their retry budget during the pause.
+The separate repair timer controls preparation of new drafts. Keep the pause
+in place for the entire rollback to a release without this publisher. Pending
+drafts remain readable there. Its ordinary proposal worker cannot settle a
+repair.
+
+If a worker stopped between reserving and sending a ref update, or lost the
+reply, the owner can recover the prepared commit on GitHub. Get its full SHA
+from the case's `Prepared GitHub commit` line in `agent run review-repair CASE_UUID`.
+Open that commit in the configured GitHub repository and verify its two files
+and test evidence. To accept it, fetch that SHA in a clean checkout and push
+`git push origin <prepared-sha>:refs/heads/dev-veetbot` without force.
+A late original request targets the same commit. If the branch has advanced
+and the push is rejected, review the intervening changes first. For unrelated
+changes, cherry-pick the prepared commit on the current branch, preserving its
+case trailer and exact tested files, and push normally. Maintenance recognizes
+the matching commit and settles the case on its next reconciliation. A conflict
+in a tested file needs a newly tested change. To decline the prepared commit or
+retire the case after a conflict, run `agent run review-repair CASE_UUID
+--close-unconfirmed` with the protected owner configuration. This releases the
+draft, stops further reconciliation, and preserves the prepared SHA and owner
+decision in the case history. An earlier request could still land on GitHub.
+Inspect the branch there before making a subsequent change. To withdraw a queued
+repair before a ref request is outstanding, use `agent run review-repair
+CASE_UUID --withdraw`. The receipt records whether the publisher had already authorized uploading
+the screened tree and commit to GitHub. If withdrawal wins that version check,
+the worker cannot upload repair files. An upload already authorized may finish
+after withdrawal and leave unreferenced objects on GitHub. A second version
+check prevents an unreserved ref update in either case. A release filesystem or screening outage
+leaves an unreserved repair queued for retry or withdrawal.
+
+From the release directory with the protected reliability and release settings,
+`agent run review-repair` lists recent cases. Use
+`agent run review-repair CASE_UUID` for the outcome, control count and tested
+unified diff. If the release or draft has since changed, the command reports it.
+The owner can also inspect the incident in chat and open the named code draft.
+
 `--check` alone is read-only. Adding `--notify` requires enabled notification
-configuration and writes only alarm transitions and outbox records. Concurrent
+configuration and records alarm transitions, investigations and enabled repair
+work. Concurrent
 checks do not duplicate alerts; recovery and a later new episode each produce
 one transition. Quiet traffic does not clear an error-rate alarm. Threshold
 changes apply at the next observation; review them as operational changes.

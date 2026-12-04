@@ -16,6 +16,7 @@ from agent_core.domain.code import (
     CODE_PROPOSE_TOOL_NAME,
     CODE_READ_TOOL_NAME,
     CODE_TEST_TOOL_NAME,
+    REPAIR_BRANCH,
     CodeCheck,
     CodeCheckKind,
     CodeDraft,
@@ -472,7 +473,16 @@ class CodeTestTool:
                 "The sandbox reached no verdict. Nothing is known about this draft yet.",
                 ToolFailureKind.UPSTREAM_ERROR,
             )
+        digest = draft_digest(draft)
         body = {
+            "receipt": {
+                "slug": draft.slug,
+                "release": draft.base_release,
+                "draft_digest": digest,
+                "kind": arguments["kind"],
+                "targets": list(targets),
+                "keyword": arguments.get("keyword"),
+            },
             "passed": result.passed,
             "exit_code": result.exit_code,
             "timed_out": result.timed_out,
@@ -481,7 +491,10 @@ class CodeTestTool:
         verdict = "passed" if result.passed else "did not pass"
         skipped = sorted(set(draft.files) - set(applied))
         note = f" Not applied, outside what checks read: {', '.join(skipped)}." if skipped else ""
-        text = f"{arguments['kind']} {verdict}.{note}\n{result.output[-_PAGE_BYTES:]}"
+        text = (
+            f"{arguments['kind']} {verdict}. Release {draft.base_release}, draft {digest}."
+            f"{note}\n{result.output[-_PAGE_BYTES:]}"
+        )
         return ToolResult(
             ok=True,
             content=[TextPart(text=text)],
@@ -628,6 +641,13 @@ class CodeProposeTool:
             "branch": proposal.branch if proposal else None,
             "pull_number": proposal.pull_number if proposal else None,
         }
+        if proposal and proposal.branch == REPAIR_BRANCH:
+            if proposal.commit_sha:
+                message = f"Review commit {proposal.commit_sha} on {REPAIR_BRANCH}."
+                if proposal.last_error == "branch_changed":
+                    message += " The tested files changed after publication."
+                return _read_result(message, body)
+            return _read_result(f"GitHub repair on {REPAIR_BRANCH}: {draft.state.value}.", body)
         if draft.state is CodeDraftState.PROPOSED:
             text = f"Opened pull request {body['pull_url']} for the owner's review."
         elif draft.state is CodeDraftState.PROPOSING:

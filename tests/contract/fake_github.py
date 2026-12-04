@@ -85,7 +85,8 @@ class FakeGitHubRemote:
     # Object model -------------------------------------------------------------
 
     def _blob(self, text: str) -> str:
-        sha = _sha("blob", text)
+        data = text.encode()
+        sha = hashlib.sha1(f"blob {len(data)}\0".encode() + data, usedforsecurity=False).hexdigest()
         self.blobs[sha] = text
         return sha
 
@@ -173,6 +174,8 @@ class FakeGitHubRemote:
             self._faults.remove(fault)
         if self.outage or (fault is not None and fault[2] == "unavailable"):
             return httpx.Response(503, json={"message": "Service Unavailable"})
+        if fault is not None and fault[2] == "forbidden":
+            return httpx.Response(403)
         response = self._route(request, path, body)
         if fault is not None and fault[2] == "lost":
             raise httpx.ReadError("connection reset after the request was applied", request=request)
@@ -296,12 +299,20 @@ class FakeGitHubRemote:
             content = base64.b64encode(self.blobs[sha].encode("utf-8")).decode("ascii")
             return httpx.Response(200, json={"sha": sha, "content": content, "encoding": "base64"})
         if method == "GET" and route == "/commits":
-            head = self.refs.get(f"refs/heads/{request.url.params['sha']}")
+            revision = request.url.params["sha"]
+            head = revision if revision in self.commits else self.refs.get(f"refs/heads/{revision}")
             if head is None:
                 return httpx.Response(404, json={"message": "Not Found"})
             per_page = int(request.url.params.get("per_page", "30"))
             page = int(request.url.params.get("page", "1"))
-            chain = self._ancestry(head)[(page - 1) * per_page : page * per_page]
+            chain = self._ancestry(head)
+            if selected_path := request.url.params.get("path"):
+                chain = [
+                    sha
+                    for sha in chain
+                    if any(entry["filename"] == selected_path for entry in self._changed(sha))
+                ]
+            chain = chain[(page - 1) * per_page : page * per_page]
             return httpx.Response(200, json=[self._public_commit(sha) for sha in chain])
         if method == "GET" and route.startswith("/commits/"):
             sha = route.removeprefix("/commits/")

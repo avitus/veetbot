@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 from collections import Counter
@@ -153,8 +154,15 @@ class RunInspectTool:
         output_trust=TrustLevel.INTERNAL_TOOL,
     )
 
-    def __init__(self, uow_factory: UnitOfWorkFactory, *, legacy: bool = False) -> None:
+    def __init__(
+        self,
+        uow_factory: UnitOfWorkFactory,
+        *,
+        legacy: bool = False,
+        code_release: str | None = None,
+    ) -> None:
         self._uow_factory = uow_factory
+        self._code_release = code_release
         if not legacy:
             schema = deepcopy(self.spec.input_schema)
             schema["properties"]["operation"]["enum"].append("incidents")
@@ -163,7 +171,7 @@ class RunInspectTool:
                     "version": "1.1.0",
                     "input_schema": schema,
                     "description": self.spec.description
-                    + " incidents: recent automatic investigations of recurring service errors.",
+                    + " incidents: automatic investigations and available repair drafts.",
                 }
             )
 
@@ -185,16 +193,95 @@ class RunInspectTool:
                     event_types=frozenset({"ops.incident.investigated"}),
                     limit=3,
                 )
-            incidents = [
-                {
-                    "observed_at": event.created_at.isoformat(),
-                    **JournalIncident.model_validate(event.payload["incident"]).model_dump(
+                incidents = []
+                for event in reversed(events):
+                    incident = JournalIncident.model_validate(event.payload["incident"]).model_dump(
                         mode="json"
-                    ),
-                }
-                for event in reversed(events)
-            ]
-            body = {"incidents": incidents}
+                    )
+                    incident["observed_at"] = event.created_at.isoformat()
+                    replay = await uow.process_events.get_by_derivation(
+                        f"ops.incident.replay:{event.id}"
+                    )
+                    if replay is not None and (
+                        replay.event_type == "ops.incident.replayed"
+                        and replay.payload.get("tenant_id") == context.principal.tenant_id
+                        and replay.payload.get("principal_id") == context.principal.principal_id
+                        and replay.payload.get("fingerprint") == incident["fingerprint"]
+                        and replay.payload.get("release_id") == incident["release_id"]
+                        and replay.payload.get("verdict")
+                        in ("reproduced", "not_reproduced", "inconclusive")
+                        and re.fullmatch(r"[0-9a-f]{64}", str(replay.payload.get("test_sha256")))
+                    ):
+                        receipt = {key: replay.payload[key] for key in ("verdict", "test_sha256")}
+                        if receipt["verdict"] == "reproduced":
+                            receipt["sandbox_trigger"] = (
+                                "An HTTP response read failed during a second tool discovery. "
+                                "The SDK child failure caused its AnyIO task group to cancel "
+                                "the connection owner before release."
+                            )
+                        incident["sandbox_replay"] = receipt
+                    incidents.append(incident)
+                repairs = await uow.process_events.list_filtered(
+                    tenant_id=context.principal.tenant_id,
+                    principal_id=context.principal.principal_id,
+                    session_id=None,
+                    event_types=frozenset({"ops.repair.finished"}),
+                    limit=8,
+                )
+            body: dict[str, Any] = {"incidents": incidents}
+            if repairs:
+                body["repairs"] = [
+                    {
+                        key: event.payload[key]
+                        for key in (
+                            "release_id",
+                            "fingerprint",
+                            "status",
+                            "slug",
+                            "digest",
+                            "test_sha256",
+                            "controls",
+                            "controls_passed",
+                            "error_class",
+                            "location",
+                            "case_id",
+                        )
+                        if key in event.payload
+                    }
+                    for event in reversed(repairs)
+                ]
+
+            if {"code.read", "code.write"} <= context.principal.scopes:
+                for incident in incidents:
+                    if (
+                        self._code_release is not None
+                        and incident["release_id"] == self._code_release
+                        and (not incident["mcp_transports"] or "http" in incident["mcp_transports"])
+                        and incident["event"] == "mcp_connection_close_failed"
+                        and incident["causes"] == ["MCPTransportError", "CancelledError"]
+                    ):
+                        identity = f"{self._code_release}/{incident['fingerprint']}"
+                        suffix = hashlib.sha256(identity.encode()).hexdigest()[:24]
+                        body["sandbox_case"] = {
+                            "release": self._code_release,
+                            "fingerprint": incident["fingerprint"],
+                            "draft_slug": f"mcp-cleanup-{suffix}",
+                            "observed_transports": incident["mcp_transports"],
+                            "instructions": (
+                                "For an owner-requested diagnosis, use code.read and this draft "
+                                "to design an offline lifecycle experiment. Write a pytest with "
+                                "code.draft. Run a control and a one-change regression with "
+                                "code.test. Record who initiated cancellation and the first-party "
+                                "cause chain. Report the failing draft and check receipt. "
+                                "Distinguish the sandbox trigger from production attribution. "
+                                "For an owner-requested fix, run "
+                                "tests/unit/test_mcp_http_cleanup_diagnosis.py on the unchanged "
+                                "base. Fix the product code, then rerun the same regression, "
+                                "both controls and the affected lifecycle tests. Report the "
+                                "tested draft and results."
+                            ),
+                        }
+                        break
             return ToolResult(
                 ok=True,
                 structured=body,
