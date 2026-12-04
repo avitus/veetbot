@@ -926,9 +926,35 @@ def test_international_access_prefix_requires_an_explicit_plus(recipient: str) -
     assert requested_recipient(f"Call {recipient.replace('0044', '+44')}") is not None
 
 
-@pytest.mark.parametrize("outside_read", [True, False], ids=["explicit", "trusted-number"])
+def _restart_before_tool_result(monkeypatch: pytest.MonkeyPatch) -> None:
+    from agent_core.tools.executor import ToolPipeline
+
+    # Lose the worker after the dispatch settles but before its tool outcome commits.
+    class WorkerStoppedError(Exception):
+        pass
+
+    finish = ToolPipeline._finish
+    execute_once = ToolPipeline._execute_once
+
+    async def interrupt_finish(*args: Any, **kwargs: Any) -> Any:
+        monkeypatch.setattr(ToolPipeline, "_finish", finish)
+        raise WorkerStoppedError
+
+    async def recover_invocation(pipeline: ToolPipeline, **kwargs: Any) -> Any:
+        try:
+            return await execute_once(pipeline, **kwargs)
+        except WorkerStoppedError:
+            return await execute_once(pipeline, **kwargs)
+
+    monkeypatch.setattr(ToolPipeline, "_finish", interrupt_finish)
+    monkeypatch.setattr(ToolPipeline, "_execute_once", recover_invocation)
+
+
+@pytest.mark.parametrize(
+    ("outside_read", "recover"), [(True, False), (False, False), (False, True)]
+)
 async def test_withdrawal_after_call_authorization_prevents_dispatch(
-    monkeypatch: pytest.MonkeyPatch, outside_read: bool
+    monkeypatch: pytest.MonkeyPatch, outside_read: bool, recover: bool
 ) -> None:
     from agent_core.application.calling import CallService
     from agent_core.domain.views import TextContentBlock
@@ -978,10 +1004,20 @@ async def test_withdrawal_after_call_authorization_prevents_dispatch(
 
         # The composition binds the interceptor before this test interposes.
         monkeypatch.setattr(app.mcp, "_call_interceptor", withdraw.__get__(app.services.calls))
+        if recover:
+            _restart_before_tool_result(monkeypatch)
         run = await app.runs.submit(f"Call {RECIPIENT} and ask about lunch.")
         await app.runs.wait_terminal(run)
         assert len(withdrawals) == 1 and withdrawals[0] is not None
         assert placed(factory) == 0
+        if recover:
+            async with app.uow_factory() as uow:
+                [invocation] = await uow.invocations.list_for_run(run, app.principal)
+            assert (
+                invocation.outcome
+                and invocation.outcome.reason_code == "bland.owner_request_superseded"
+            )
+            assert not invocation.outcome.retryable
 
 
 def test_explicit_country_code_is_never_replaced_by_a_national_prefix() -> None:
@@ -998,28 +1034,9 @@ async def test_call_admission_timeout_reports_retryable_unsent_call(
     recover: bool,
 ) -> None:
     from agent_core.application.calling import CallService
-    from agent_core.tools.executor import ToolPipeline
 
     if recover:
-        # Lose the worker after the dispatch settles but before its tool outcome commits.
-        class WorkerStoppedError(Exception):
-            pass
-
-        finish = ToolPipeline._finish
-        execute_once = ToolPipeline._execute_once
-
-        async def interrupt_finish(*args: Any, **kwargs: Any) -> Any:
-            monkeypatch.setattr(ToolPipeline, "_finish", finish)
-            raise WorkerStoppedError
-
-        async def recover_invocation(pipeline: ToolPipeline, **kwargs: Any) -> Any:
-            try:
-                return await execute_once(pipeline, **kwargs)
-            except WorkerStoppedError:
-                return await execute_once(pipeline, **kwargs)
-
-        monkeypatch.setattr(ToolPipeline, "_finish", interrupt_finish)
-        monkeypatch.setattr(ToolPipeline, "_execute_once", recover_invocation)
+        _restart_before_tool_result(monkeypatch)
 
     async def timeout_admission(*args: Any) -> bool:
         raise TimeoutError

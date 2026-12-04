@@ -15,6 +15,7 @@ from agent_core.domain.security import contains_credential
 MAX_CALLBACK_BYTES = 262_144
 OWNER_CALL_AUTHORIZATION_KIND = "owner_call_request"
 CALL_DISPATCH_INTERRUPTED = "bland.dispatch_interrupted"
+CALL_SUPERSEDED = "bland.owner_request_superseded"
 
 
 def owner_dial_number(value: str) -> str | None:
@@ -123,6 +124,17 @@ class CallRecord(BaseModel):
     payload: dict[str, object] = Field(repr=False)
     created_at: datetime
     updated_at: datetime
+
+    @property
+    def undispatched_reason(self) -> str | None:
+        if self.kind != "dispatch" or self.payload.get("status") != "not_dispatched":
+            return None
+        reason = self.payload.get("reason")
+        if reason in ("owner_request_superseded", CALL_SUPERSEDED):
+            return CALL_SUPERSEDED
+        if reason == CALL_DISPATCH_INTERRUPTED:
+            return CALL_DISPATCH_INTERRUPTED
+        return "bland.dispatch_rejected"
 
     @field_validator("payload")
     @classmethod

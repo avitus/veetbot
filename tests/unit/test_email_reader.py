@@ -1604,3 +1604,16 @@ def test_placement_survives_literal_lists_nested_fences_and_inline_images() -> N
         "Intro.\n\n```\nalpha\n```\n\nOnly in plain."
     )
     assert merge_image_body("Intro.", unclosed, unclosed) == unclosed
+
+
+def test_quoted_mime_fence_ends_at_its_quote_boundary() -> None:
+    from agent_core.application.email_reader import _mime_paragraphs, merge_image_body
+
+    plain = "Note.\n\n> ~~~\n> old code\n\nPlain-only detail.\n\nClosing."
+    rich = "Note.\n\nold code\n\nClosing."
+    assert merge_image_body(plain, rich, rich) == (
+        "Note.\n\nold code\n\nPlain-only detail.\n\nClosing."
+    )
+
+    outer = "~~~\n> ~~~\n\nstill code\n~~~"
+    assert list(_mime_paragraphs(outer + "\n\nAfter.")) == [outer, "After."]

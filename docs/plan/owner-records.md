@@ -1038,3 +1038,5 @@ null `with_check`. Reconcile unexpected ownership, grants or policies before
 activating the new roster.
 
 Keep this schema in database backups. Downgrade refuses while it contains tables.
+The [deployment runbook](../deployment.md#preserve-project-catalogs-across-a-rollback)
+covers a rollback that preserves populated catalogs.

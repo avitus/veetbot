@@ -49,6 +49,8 @@ TOOL_MESSAGES: dict[str, str] = {
         "use memory.learn with exact source evidence when available."
     ),
     "tool.output_invalid": "The tool returned data outside its declared contract.",
+    "bland.owner_request_superseded": "A newer owner message stopped the call before dispatch.",
+    "bland.dispatch_rejected": "The call was not placed.",
     "bland.dispatch_interrupted": "The call was interrupted before it reached the provider.",
     "tool.timeout": "The tool did not finish within its allowed time.",
     "tool.internal_error": "The tool could not complete because of an internal error.",

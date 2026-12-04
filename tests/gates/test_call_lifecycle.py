@@ -614,3 +614,42 @@ async def test_retention_failure_does_not_block_new_call_results(
     }
     assert "calling.retention_failed" in [record.getMessage() for record in caplog.records]
     assert CALL_ID not in caplog.text and "permission denied" not in caplog.text
+
+
+async def test_waiting_for_session_admission_leaves_other_chat_free_to_call(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from contextlib import asynccontextmanager
+
+    clock, factory = await memory_uow_factory()
+    service = CallService(factory, clock, principal(), call_configuration())
+    owner_call = replace(tool_context(), owner_call_seed_sequence=1)
+    other_chat = replace(tool_context(), session_id=UUID(int=72), invocation_id=UUID(int=73))
+    entered = asyncio.Event()
+    submitted = []
+
+    async def accepted(args: dict[str, Any]) -> MCPCallResult:
+        submitted.append(args["request_id"])
+        return MCPCallResult(structured={"provider_call_id": CALL_ID, "status": "accepted"})
+
+    async with factory() as uow:
+        admission = uow.sessions.admission
+
+        @asynccontextmanager
+        async def signal_admission(*args: Any) -> Any:
+            entered.set()
+            async with admission(*args) as chat:
+                yield chat
+
+        monkeypatch.setattr(uow.sessions, "admission", signal_admission)
+        async with admission(owner_call.session_id, principal()):
+            waiting = asyncio.create_task(
+                service.invoke(owner_call, "bland_call", "start_call", arguments(), accepted)
+            )
+            await asyncio.wait_for(entered.wait(), 2)
+            other = await service.invoke(
+                other_chat, "bland_call", "start_call", arguments(), accepted
+            )
+    retired = await waiting
+    assert not other.is_error and retired.is_error
+    assert submitted == [str(other_chat.invocation_id)]

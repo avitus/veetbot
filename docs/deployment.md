@@ -1359,6 +1359,47 @@ and a successful result post can re-present an already-sent message the
 next time the app fetches, bounded by the server's five-minute invocation
 expiry.
 
+## Preserve project catalogs across a rollback
+
+For a rollback from `f51e92b047c3` to its immediate predecessor
+`87c6d4a82195`, a nonempty `veetbot_projects` schema can be parked in the
+same database. This preserves imported catalogs and catalogs created in chat,
+including their object identities, contents, grants and row policies. The old
+release cannot serve project-table requests while the schema is parked.
+
+1. Use a maintenance window. Hold the deployment lock, stop application and
+   import writers, and keep them stopped through the schema change and binary
+   switch. Confirm the target expects `87c6d4a82195`, the database is at
+   `f51e92b047c3`, and `veetbot_projects_parked` is unused. Take and verify a
+   current database backup that includes the catalogs. Record the catalog
+   relation OIDs and the worker-role preflight from [Owner records](plan/owner-records.md).
+2. As the schema owner or migration administrator, park the populated schema
+   and provide the migration with an empty one in a single transaction.
+
+   ```sql
+   BEGIN;
+   ALTER SCHEMA veetbot_projects RENAME TO veetbot_projects_parked;
+   CREATE SCHEMA veetbot_projects;
+   COMMIT;
+   ```
+
+3. Using the **outgoing** release and its migration environment, run
+   `alembic downgrade 87c6d4a82195`. Its restricted drop applies to the empty
+   schema. Verify the revision and the catalog OIDs under the parked name.
+   Continue the manual rollback below under the same lock, starting its schema
+   check only after the downgrade. Keep the parked schema in database backups.
+   If the downgrade fails, keep writers stopped, check the actual revision and
+   schema names, and resolve the failure before restarting either binary.
+4. To roll forward from the prior revision, quiesce writers under the deployment
+   lock again. Verify that the original schema name is free and the parked
+   relation OIDs match. Run
+   `ALTER SCHEMA veetbot_projects_parked RENAME TO veetbot_projects`,
+   then run the new release's `alembic upgrade f51e92b047c3`. The migration
+   reuses the restored schema. Repeat the worker-role preflight, compare relation
+   identities and read back known rows through the owner scope before reopening
+   chat writes. If the original name is occupied, inspect both schemas before
+   proceeding.
+
 ## Manual rollback
 
 Schema-head equality is not enough for versioned JSONB discriminators: once any

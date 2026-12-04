@@ -1247,17 +1247,21 @@ class ToolPipeline:
             return persisted
         return decision
 
-    async def _call_interrupted_before_send(
+    async def _undispatched_call_failure(
         self, invocation: ToolInvocation, principal: Principal
-    ) -> bool:
+    ) -> ToolFailure | None:
         if invocation.tool_name != "mcp.bland_call.start_call":
-            return False
+            return None
         async with self._uow_factory() as uow:
             record = await uow.calls.get(principal, "dispatch", str(invocation.id))
-        return (
-            record is not None
-            and record.payload.get("status") == "not_dispatched"
-            and record.payload.get("reason") == CALL_DISPATCH_INTERRUPTED
+        reason = record.undispatched_reason if record is not None else None
+        if reason is None:
+            return None
+        return ToolFailure(
+            kind=ToolFailureKind.UPSTREAM_ERROR,
+            reason_code=reason,
+            detail=message_for(reason),
+            retryable=reason == CALL_DISPATCH_INTERRUPTED,
         )
 
     async def _execute_once(
@@ -1393,22 +1397,13 @@ class ToolPipeline:
         if recovery is ToolRecoveryAction.RETURN_OUTCOME:
             raise ConflictError("terminal tool invocation has no persisted outcome")
         if recovery is ToolRecoveryAction.MARK_UNCERTAIN:
-            if await self._call_interrupted_before_send(invocation, principal):
+            if settled := await self._undispatched_call_failure(invocation, principal):
                 return await self._finish(
                     run,
                     call,
                     tool,
                     invocation,
-                    ToolResult(
-                        ok=False,
-                        content=[],
-                        failure=ToolFailure(
-                            kind=ToolFailureKind.UPSTREAM_ERROR,
-                            reason_code=CALL_DISPATCH_INTERRUPTED,
-                            detail=message_for(CALL_DISPATCH_INTERRUPTED),
-                            retryable=True,
-                        ),
-                    ),
+                    ToolResult(ok=False, content=[], failure=settled),
                     lease,
                 )
             outcome = ToolOutcome(
@@ -1993,11 +1988,12 @@ class ToolPipeline:
                     validate_output(result.structured, tool.spec.output_schema)
             except TimeoutError:
                 media_generation = tool.spec.name in {"image.generate", "video.generate"}
+                settled = await self._undispatched_call_failure(invocation, principal)
                 timeout_uncertain = (
                     invocation.effect_sent_at is not None
                     and invocation.idempotency_class is IdempotencyClass.NON_IDEMPOTENT
                     and not media_generation
-                    and not await self._call_interrupted_before_send(invocation, principal)
+                    and settled is None
                 )
                 browser_uncertain = timeout_uncertain and browser_operation
                 result = ToolResult(
@@ -2022,6 +2018,8 @@ class ToolPipeline:
                         retryable=not (media_generation or timeout_uncertain),
                     ),
                 )
+                if settled is not None and settled.reason_code != CALL_DISPATCH_INTERRUPTED:
+                    result = ToolResult(ok=False, content=[], failure=settled)
             except WorkspaceEscape:
                 result = ToolResult(
                     ok=False,

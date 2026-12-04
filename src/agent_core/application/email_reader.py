@@ -679,10 +679,18 @@ def _mime_paragraphs(text: str) -> Iterator[str]:
     """A blank quoted line separates paragraphs inside a mailer's quoted reply."""
     paragraph: list[str] = []
     fence: tuple[str, int] | None = None
+    fence_depth = 0
     for line in text.splitlines():
-        _, content = _quoted(line)
+        prefix, content = _quoted(line)
+        depth = prefix.count(">")
+        if fence and depth < fence_depth:
+            yield "\n".join(paragraph)
+            paragraph = []
+            fence = None
         inside = fence
-        fence = fence_after(content, fence)
+        if not fence or depth == fence_depth:
+            fence = fence_after(content, fence)
+            fence_depth = depth
         if content.strip() or inside or fence:
             paragraph.append(line)
         elif paragraph:

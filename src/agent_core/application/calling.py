@@ -8,6 +8,7 @@ import hmac
 import json
 import logging
 from collections.abc import Awaitable, Callable
+from contextlib import nullcontext
 from datetime import datetime, timedelta
 from typing import Any, cast
 from uuid import NAMESPACE_URL, UUID, uuid5
@@ -15,6 +16,7 @@ from uuid import NAMESPACE_URL, UUID, uuid5
 from agent_core.domain.agents import Principal
 from agent_core.domain.calls import (
     CALL_DISPATCH_INTERRUPTED,
+    CALL_SUPERSEDED,
     MAX_CALLBACK_BYTES,
     CallConfiguration,
     CallRecord,
@@ -30,7 +32,7 @@ from agent_core.domain.tools import ToolExecutionContext
 from agent_core.ports.calls import CallStore
 from agent_core.ports.determinism import Clock
 from agent_core.ports.dispatch import CancellationToken
-from agent_core.ports.persistence import UnitOfWorkFactory
+from agent_core.ports.persistence import RepositoryUnitOfWork, UnitOfWorkFactory
 
 type CallOperation = Callable[[dict[str, Any]], Awaitable[MCPCallResult]]
 type CallProvider = Callable[[str, str, dict[str, Any]], Awaitable[MCPCallResult]]
@@ -127,73 +129,42 @@ class CallService:
             arguments = owner_call_arguments(arguments, context.owner_call_brief)
         key = str(context.invocation_id)
         fingerprint = hashlib.sha256(json.dumps(arguments, sort_keys=True).encode()).hexdigest()
-        async with self.uow_factory() as uow, uow.calls.lock(self.owner):
-            previous = await uow.calls.get(self.owner, "dispatch", key)
-            if previous is not None:
-                if previous.payload.get("fingerprint") != fingerprint:
-                    return failure("bland.approval_changed")
-                provider_id = previous.payload.get("provider_call_id")
-                if isinstance(provider_id, str):
-                    return result(
-                        {"provider_call_id": provider_id, "status": previous.payload["status"]}
-                    )
-                if previous.payload.get("reason") == "owner_request_superseded":
-                    return failure("bland.owner_request_superseded")
-                if previous.payload.get("status") == "not_dispatched":
-                    return failure(
-                        CALL_DISPATCH_INTERRUPTED
-                        if previous.payload.get("reason") == CALL_DISPATCH_INTERRUPTED
-                        else "bland.dispatch_rejected"
-                    )
-                return failure("bland.outcome_unknown", uncertain=True)
-            if await uow.calls.list(self.owner, "dispatch", limit=1, active=True):
-                return failure("bland.busy")
-            cancellation.raise_if_cancelled()
-            # Commit ambiguity before network I/O. A crashed sender cannot lose its reservation.
-            await self._put(
-                uow.calls,
-                "dispatch",
-                key,
-                {
-                    "active": True,
-                    "status": "uncertain",
-                    "fingerprint": fingerprint,
-                    "account_id": self.configuration.account_id,
-                    "config_revision": self.configuration.revision,
-                    "recipient_hash": hashlib.sha256(
-                        str(arguments.get("phone_number")).encode()
-                    ).hexdigest(),
-                    "run_id": str(context.run_id),
-                    "session_id": str(context.session_id),
-                    # ADR-0325: only a call dispatched with this marker is reported in
-                    # its conversation, so no earlier call is reported after a deploy.
-                    "follow_up": CALL_FOLLOW_UP_WANTED,
-                },
-            )
-        # Keep the executor watermark and reservation durable before network I/O.
+        reservation: dict[str, Any] = {
+            "fingerprint": fingerprint,
+            "account_id": self.configuration.account_id,
+            "config_revision": self.configuration.revision,
+            "recipient_hash": hashlib.sha256(
+                str(arguments.get("phone_number")).encode()
+            ).hexdigest(),
+            "run_id": str(context.run_id),
+            "session_id": str(context.session_id),
+            "follow_up": CALL_FOLLOW_UP_WANTED,
+        }
+        reserved_here = False
         try:
-            cancellation.raise_if_cancelled()
             await context.mark_effect_sent()
-            if context.owner_call_seed_sequence is not None and not await self._admit_owner_call(
-                context, key, context.owner_call_seed_sequence
-            ):
-                return failure("bland.owner_request_superseded")
+            existing = await self._reserve_dispatch(context, key, reservation, cancellation)
+            if existing is not None:
+                return existing
+            reserved_here = True
             cancellation.raise_if_cancelled()
         except BaseException:
             async with self.uow_factory() as uow, uow.calls.lock(self.owner):
                 row = await uow.calls.get(self.owner, "dispatch", key)
-                assert row is not None
-                await self._put(
-                    uow.calls,
-                    "dispatch",
-                    key,
-                    {
-                        **row.payload,
-                        "active": False,
-                        "status": "not_dispatched",
-                        "reason": CALL_DISPATCH_INTERRUPTED,
-                    },
-                )
+                # A concurrent or earlier sender may own this invocation. Only
+                # settle an absent record or the reservation this attempt acquired.
+                if row is None or reserved_here:
+                    await self._put(
+                        uow.calls,
+                        "dispatch",
+                        key,
+                        {
+                            **reservation,
+                            "active": False,
+                            "status": "not_dispatched",
+                            "reason": CALL_DISPATCH_INTERRUPTED,
+                        },
+                    )
             raise
         try:
             response = await operation({**arguments, "request_id": key})
@@ -238,40 +209,70 @@ class CallService:
             await self._enqueue(uow.calls, provider_id)
         return result({"provider_call_id": provider_id, "status": "accepted"})
 
-    async def _admit_owner_call(
-        self, context: ToolExecutionContext, key: str, seed_sequence: int
-    ) -> bool:
-        """Order dispatch against owner follow-ups under the same session admission lock."""
+    async def _reserve_dispatch(
+        self,
+        context: ToolExecutionContext,
+        key: str,
+        reservation: dict[str, Any],
+        cancellation: CancellationToken,
+    ) -> MCPCallResult | None:
+        seed = context.owner_call_seed_sequence
         async with (
             self.uow_factory() as uow,
-            uow.sessions.admission(context.session_id, self.owner),
+            (
+                uow.sessions.admission(context.session_id, self.owner)
+                if seed is not None
+                else nullcontext()
+            ),
             uow.calls.lock(self.owner),
         ):
-            queued = await uow.pending_inputs.list_for_run(context.run_id, self.owner)
-            latest = await uow.events.latest_before(
-                context.session_id, (1 << 63) - 1, "user.message.created", self.owner
-            )
-            if (
-                not queued
-                and latest
-                and latest.run_id == context.run_id
-                and latest.sequence == seed_sequence
-            ):
-                return True
-            row = await uow.calls.get(self.owner, "dispatch", key)
-            assert row is not None
+            previous = await uow.calls.get(self.owner, "dispatch", key)
+            if previous is not None:
+                if previous.payload.get("fingerprint") != reservation["fingerprint"]:
+                    return failure("bland.approval_changed")
+                provider_id = previous.payload.get("provider_call_id")
+                if isinstance(provider_id, str):
+                    return result(
+                        {"provider_call_id": provider_id, "status": previous.payload["status"]}
+                    )
+                if reason := previous.undispatched_reason:
+                    return failure(reason)
+                return failure("bland.outcome_unknown", uncertain=True)
+            if seed is not None and not await self._admit_owner_call(uow, context, seed):
+                await self._put(
+                    uow.calls,
+                    "dispatch",
+                    key,
+                    {
+                        **reservation,
+                        "active": False,
+                        "status": "not_dispatched",
+                        "reason": CALL_SUPERSEDED,
+                    },
+                )
+                return failure(CALL_SUPERSEDED)
+            if await uow.calls.list(self.owner, "dispatch", limit=1, active=True):
+                return failure("bland.busy")
+            cancellation.raise_if_cancelled()
             await self._put(
-                uow.calls,
-                "dispatch",
-                key,
-                {
-                    **row.payload,
-                    "active": False,
-                    "status": "not_dispatched",
-                    "reason": "owner_request_superseded",
-                },
+                uow.calls, "dispatch", key, {**reservation, "active": True, "status": "uncertain"}
             )
-            return False
+        return None
+
+    async def _admit_owner_call(
+        self, uow: RepositoryUnitOfWork, context: ToolExecutionContext, seed_sequence: int
+    ) -> bool:
+        """Check the owner instruction under the session admission lock."""
+        queued = await uow.pending_inputs.list_for_run(context.run_id, self.owner)
+        latest = await uow.events.latest_before(
+            context.session_id, (1 << 63) - 1, "user.message.created", self.owner
+        )
+        return (
+            not queued
+            and latest is not None
+            and latest.run_id == context.run_id
+            and latest.sequence == seed_sequence
+        )
 
     async def receive(self, body: bytes, signature: str, secret: str) -> bool:
         if len(body) > MAX_CALLBACK_BYTES:
