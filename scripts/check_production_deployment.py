@@ -104,7 +104,7 @@ async def _project_catalogs_ready(database_url: str) -> bool:
     engine = create_engine(database_url)
     try:
         async with engine.connect() as connection:
-            return await project_catalogs_ready(connection)
+            return await connection.run_sync(project_catalogs_ready)
     finally:
         await engine.dispose()
 

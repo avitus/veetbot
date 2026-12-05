@@ -823,7 +823,14 @@ def test_release_script_preserves_release_boundaries() -> None:
     deploy = ROOT / "deploy"
     release = (deploy / "app" / "release.sh").read_text(encoding="utf-8")
     assert "flock -w" in release
-    assert '"$STAGE/.venv/bin/alembic" upgrade head' in release
+    upgrade = (
+        '"$STAGE/.venv/bin/alembic" -x '
+        '"verify_project_catalogs=${AGENT_RECORDS_ENABLED:-0}" upgrade head'
+    )
+    assert release.index("check_production_deployment.py --skip-database") < release.index(upgrade)
+    assert release.index(upgrade) < release.index(
+        '"$STAGE/.venv/bin/alembic" current --check-heads'
+    )
     assert "X-Veetbot-Release" not in release
     assert "IGNORECASE" not in release
     assert "VEETBOT_RELEASE_ID" in release

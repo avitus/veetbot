@@ -5,7 +5,7 @@ import json
 import re
 from typing import Any
 
-from sqlalchemy import text
+from sqlalchemy import Connection, text
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine
 
 from agent_core.domain.agents import Principal
@@ -23,10 +23,10 @@ _OWNER_PREDICATE = (
 )
 
 
-async def project_catalogs_ready(conn: AsyncConnection) -> bool:
+def project_catalogs_ready(conn: Connection) -> bool:
     """Check the serving role's schema grants and every preserved catalog before activation."""
     return bool(
-        await conn.scalar(
+        conn.scalar(
             text("""
             SELECT coalesce(has_schema_privilege(to_regnamespace(:schema), 'USAGE')
                         AND has_schema_privilege(to_regnamespace(:schema), 'CREATE'), false)
@@ -52,6 +52,16 @@ async def project_catalogs_ready(conn: AsyncConnection) -> bool:
             {"schema": _SCHEMA, "predicate": _OWNER_PREDICATE},
         )
     )
+
+
+def require_project_catalogs(conn: Connection) -> None:
+    """Refuse activation on the connection and transaction that will use the catalogs."""
+    conn.execute(text("SET LOCAL statement_timeout = '30s'"))
+    if not project_catalogs_ready(conn):
+        raise ProjectTableError(
+            "project catalog preflight failed for the serving database role; "
+            "check schema and table privileges and project_owner row policies"
+        )
 
 
 def _prefix(owner: Principal) -> str:

@@ -79,6 +79,7 @@ printf '%s\n' \
   'AUTH_TOKEN=synthetic-test-token' \
   'AUTH_TENANT_ID=test' \
   'AUTH_PRINCIPAL_ID=test' \
+  'AGENT_RECORDS_ENABLED=1' \
   'AUTH_SCOPES=notification.read' \
   'SANDBOX_MECHANISM=gvisor' \
   "AGENT_ARTIFACT_ROOT=$TEST_ROOT/artifacts" \
@@ -497,7 +498,7 @@ grep -Fxq 'AGENT_EXECUTION_SERVICE_SOCKET=/run/veetbot/execution.sock' \
   "$DEPLOY_ROOT/releases/$release_id/.release.env"
 grep -Fxq 'AGENT_CODE_SANDBOX_IMAGE=veetbot-code-sandbox:production' \
   "$DEPLOY_ROOT/releases/$release_id/.release.env"
-grep -Fq 'alembic upgrade head' "$LOG_FILE"
+grep -Fq 'alembic -x verify_project_catalogs=1 upgrade head' "$LOG_FILE"
 # Services cannot write bytecode under ProtectSystem=strict, so the release
 # compiles it before promotion or every process start recompiles its imports.
 grep -Fxq 'uv sync --frozen --no-dev --compile-bytecode' "$LOG_FILE"
@@ -515,7 +516,7 @@ grep -Fxq \
   "$LOG_FILE"
 [[ "$(grep -Fnx "docker build -f execution/code-sandbox.Dockerfile -t veetbot-code-sandbox:$release_id ." \
   "$LOG_FILE" | cut -d: -f1)" -lt \
-  "$(grep -Fn 'alembic upgrade head' "$LOG_FILE" | head -1 | cut -d: -f1)" ]]
+  "$(grep -Fn 'alembic -x verify_project_catalogs=1 upgrade head' "$LOG_FILE" | head -1 | cut -d: -f1)" ]]
 # The Cockpit builder canary builds a reference widget offline under gVisor,
 # with the sandbox's isolation flags, before anything is migrated or promoted.
 builder_canary="docker run --rm --pull=never --runtime runsc --network none --read-only"
@@ -524,7 +525,7 @@ builder_canary+=" --security-opt no-new-privileges veetbot-cockpit-builder:$rele
 builder_canary+=" node /opt/cockpit/builder/cli.mjs build /opt/cockpit/examples/widgets/weather"
 grep -Fxq "$builder_canary" "$LOG_FILE"
 [[ "$(grep -Fnx "$builder_canary" "$LOG_FILE" | cut -d: -f1)" -lt \
-  "$(grep -Fn 'alembic upgrade head' "$LOG_FILE" | head -1 | cut -d: -f1)" ]]
+  "$(grep -Fn 'alembic -x verify_project_catalogs=1 upgrade head' "$LOG_FILE" | head -1 | cut -d: -f1)" ]]
 grep -Fxq "cockpit builder image veetbot-cockpit-builder:$release_id" "$LOG_FILE"
 grep -Fxq "code sandbox image veetbot-code-sandbox:$release_id" "$LOG_FILE"
 # The board's runtime leaves the builder image for the artifact root, where the
@@ -640,7 +641,7 @@ for pin_failure in early final; do
   assert_log_lacks 'sudo install'
   if [[ "$pin_failure" == early ]]; then
     assert_log_lacks 'systemctl stop'
-    assert_log_lacks 'alembic upgrade'
+    assert_log_lacks 'upgrade head'
   else
     grep -Fxq 'sudo systemctl stop veetbot-worker veetbot-async-worker' "$LOG_FILE"
     grep -Fxq 'sudo systemctl restart veetbot-worker veetbot-async-worker' "$LOG_FILE"
@@ -662,7 +663,7 @@ grep -Fq 'the Cockpit builder could not build its canary offline under runsc' \
   "$TEST_ROOT/canary.out"
 [[ "$(readlink -f "$DEPLOY_ROOT/current")" == "$DEPLOY_ROOT/releases/$release_id" ]]
 [[ ! -e "$DEPLOY_ROOT/releases/$canary_id" ]]
-assert_log_lacks 'alembic upgrade'
+assert_log_lacks 'upgrade head'
 assert_log_lacks 'systemctl stop'
 assert_log_lacks "docker tag veetbot-cockpit-builder:$canary_id"
 assert_log_lacks "docker tag veetbot-code-sandbox:$canary_id"
@@ -1132,9 +1133,8 @@ if [[ -z "$grant_line" || -z "$promotion_line" ]] || (( grant_line > promotion_l
   printf 'calling release did not grant the ingress user its staged release before promotion\n' >&2
   exit 1
 fi
-# The deployment check runs `uv run`, which can reinstall the project's entry
-# points; a grant before it leaves the reinstalled `agent` unreadable.
-deployment_check_line="$(log_line_number 'python scripts/check_production_deployment.py')"
+# Grant access after the candidate's final staged deployment checks.
+deployment_check_line="$(log_line_number 'alembic current --check-heads')"
 if [[ -z "$deployment_check_line" ]] || (( grant_line < deployment_check_line )); then
   printf 'calling release granted the ingress user before its last staged-tree writes\n' >&2
   exit 1

@@ -5,9 +5,10 @@ from logging.config import fileConfig
 from os import environ
 
 from alembic import context
-from sqlalchemy import pool
+from sqlalchemy import Connection, pool, text
 from sqlalchemy.ext.asyncio import async_engine_from_config
 
+from agent_core.adapters.persistence.project_tables import require_project_catalogs
 from agent_core.adapters.persistence.sqlalchemy_models import Base
 
 config = context.config
@@ -32,10 +33,20 @@ def run_migrations_offline() -> None:
         context.run_migrations()
 
 
-def do_run_migrations(connection: object) -> None:
+def do_run_migrations(connection: Connection) -> None:
+    verify = context.get_x_argument(as_dictionary=True).get("verify_project_catalogs", "0")
+    verify_catalogs = verify.strip() == "1"
+    if verify_catalogs:
+        # Older upgrades can contain an autocommit step. Check any imported
+        # catalogs before running those migrations as well.
+        with connection.begin():
+            if connection.scalar(text("SELECT to_regnamespace('veetbot_projects') IS NOT NULL")):
+                require_project_catalogs(connection)
     context.configure(connection=connection, target_metadata=target_metadata)
     with context.begin_transaction():
         context.run_migrations()
+        if verify_catalogs:
+            require_project_catalogs(connection)
 
 
 async def run_async_migrations() -> None:

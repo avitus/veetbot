@@ -166,7 +166,17 @@ async def test_migration_preserves_preexisting_catalogs_and_refuses_loss() -> No
                 await conn.execute(text("CREATE SCHEMA veetbot_projects"))
             store = PostgresProjectTables(engine)
             await store.write(principal(), "clips", [{"key": "one", "fields": {"frames": 100}}])
-            upgraded = migrate("upgrade", "f51e92b047c3")
+            checked_upgrade = ("-x", "verify_project_catalogs=1", "upgrade", "head")
+            async with engine.begin() as conn:
+                await conn.execute(text("CREATE TABLE veetbot_projects.unusable (id integer)"))
+            failed = migrate(*checked_upgrade)
+            assert failed.returncode != 0 and "project catalog preflight" in failed.stderr
+            async with engine.begin() as conn:
+                assert await conn.scalar(text("SELECT version_num FROM alembic_version")) == (
+                    "87c6d4a82195"
+                )
+                await conn.execute(text("DROP TABLE veetbot_projects.unusable"))
+            upgraded = migrate(*checked_upgrade)
             assert upgraded.returncode == 0, upgraded.stderr
             refused = migrate("downgrade", "87c6d4a82195")
             assert refused.returncode != 0 and "other objects depend on it" in refused.stderr
@@ -284,6 +294,13 @@ async def test_release_preflight_refuses_an_unusable_preserved_catalog(
                 text(f'ALTER POLICY project_owner ON veetbot_projects."{table}" USING (true)')
             )
         assert await asyncio.to_thread(check.main) == 1
+        # An operator can enable records on a later process restart.
+        runtime = replace(database_settings(), database_url=catalog_database)
+        async with build(settings=replace(runtime, records_enabled=False), storage="postgres"):
+            pass
+        with pytest.raises(ProjectTableError, match="project catalog preflight"):
+            async with build(settings=replace(runtime, records_enabled=True), storage="postgres"):
+                pass
     finally:
         await engine.dispose()
 
@@ -305,7 +322,7 @@ async def test_catalog_preflight_uses_the_serving_roles_effective_grants(
             await conn.execute(text(f"CREATE ROLE {role}"))
             await conn.execute(text(f"GRANT USAGE, CREATE ON SCHEMA veetbot_projects TO {role}"))
             await conn.execute(text(f"SET LOCAL ROLE {role}"))
-            assert not await project_catalogs_ready(conn)
+            assert not await conn.run_sync(project_catalogs_ready)
             await conn.execute(text("RESET ROLE"))
             await conn.execute(
                 text(
@@ -314,7 +331,7 @@ async def test_catalog_preflight_uses_the_serving_roles_effective_grants(
                 )
             )
             await conn.execute(text(f"SET LOCAL ROLE {role}"))
-            assert await project_catalogs_ready(conn)
+            assert await conn.run_sync(project_catalogs_ready)
             await transaction.rollback()
     finally:
         await engine.dispose()

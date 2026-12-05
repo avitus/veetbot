@@ -500,8 +500,9 @@ export VEETBOT_RELEASE_ID="$RELEASE_ID"
 export AGENT_SANDBOX_IMAGE="$RELEASE_IMAGE"
 export AGENT_COCKPIT_BUILDER_IMAGE="$BUILDER_RELEASE_IMAGE"
 export AGENT_CODE_SANDBOX_IMAGE="$CODE_SANDBOX_RELEASE_IMAGE"
-"$STAGE/.venv/bin/alembic" upgrade head
-"$STAGE/.venv/bin/python" scripts/check_production_deployment.py
+"$STAGE/.venv/bin/python" scripts/check_production_deployment.py --skip-database
+"$STAGE/.venv/bin/alembic" -x "verify_project_catalogs=${AGENT_RECORDS_ENABLED:-0}" upgrade head
+"$STAGE/.venv/bin/alembic" current --check-heads
 if [[ "${AGENT_SCHEDULE_WORKER_ENABLED:-0}" == "1" ]]; then
   if ! (
     set -a

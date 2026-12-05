@@ -1012,10 +1012,15 @@ catalogs also require SELECT, INSERT and UPDATE on each table. When an import
 role owns a catalog, its owner can grant those three privileges on that
 specific relation or transfer ownership to the worker.
 
-The production deployment preflight verifies the serving role after migration
-and before promoting a records-enabled release. It requires both schema
-privileges, all three table grants, forced row security and the generated
-owner policy on each ordinary catalog. A failed check stops activation.
+For a records-enabled deployment, the release checks preserved catalogs before
+migration and checks the resulting schema before committing the migration. A
+catalog refusal leaves the predecessor revision usable on this upgrade.
+Records-enabled processes repeat the check at startup with their configured
+database role, including when records are enabled after deployment. Both
+checks require schema privileges, all three table grants, forced row security
+and the generated owner policy on each ordinary catalog. PostgreSQL superusers
+and roles with BYPASSRLS bypass row policies. The chat adapter derives each
+relation name from the authenticated owner even when the database role is privileged.
 To diagnose a failure, connect as the owner-serving worker and run:
 
 ```sql

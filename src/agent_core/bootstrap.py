@@ -207,7 +207,10 @@ from agent_core.adapters.persistence.people import InMemoryPeopleStore, Postgres
 from agent_core.adapters.persistence.persona_repositories import (
     PostgresPersonaStore,
 )
-from agent_core.adapters.persistence.project_tables import PostgresProjectTables
+from agent_core.adapters.persistence.project_tables import (
+    PostgresProjectTables,
+    require_project_catalogs,
+)
 from agent_core.adapters.persistence.projections import (
     PostgresSessionHistoryRepository,
     PostgresTrajectoryProjectionRepository,
@@ -8076,6 +8079,9 @@ async def build(
             )
             engine = create_engine(effective_settings.database_url)
             await assert_schema_revision(engine)
+            if effective_settings.records_enabled:
+                async with engine.connect() as conn:
+                    await conn.run_sync(require_project_catalogs)
             if effective_settings.memory_semantic_index_enabled or model_metadata_only:
                 from agent_core.adapters.persistence.recall_schema import capture_recall_schema
 
