@@ -1367,8 +1367,18 @@ same database. This preserves imported catalogs and catalogs created in chat,
 including their object identities, contents, grants and row policies. The old
 release cannot serve project-table requests while the schema is parked.
 
-1. Use a maintenance window. Hold the deployment lock, stop application and
-   import writers, and keep them stopped through the schema change and binary
+1. In a dedicated Bash maintenance shell, acquire the deployment lock before
+   stopping application or import writers. Use this same shell for the database
+   steps and the manual rollback block below. Keep descriptor 9 open until
+   the switch and its verification finish.
+
+   ```bash
+   set -euo pipefail
+   exec 9>/opt/veetbot/shared/deploy.lock
+   flock -w 900 9
+   ```
+
+   Stop the writers and keep them stopped through the schema change and binary
    switch. Confirm the target expects `87c6d4a82195`, the database is at
    `f51e92b047c3`, and `veetbot_projects_parked` is unused. Take and verify a
    current database backup that includes the catalogs. Record the catalog
@@ -1398,16 +1408,20 @@ release cannot serve project-table requests while the schema is parked.
    `alembic downgrade 87c6d4a82195`. Its restricted drop applies to the empty
    schema. Verify the revision and the catalog OIDs under the parked name.
    Continue the manual rollback below under the same lock, starting its schema
-   check only after the downgrade. Keep the parked schema in database backups.
+   check only after the downgrade. Its lock acquisition reuses descriptor 9.
+   After verifying the switch, close it with `exec 9>&-` in the maintenance
+   shell. Keep the parked schema in database backups.
    If the downgrade fails, keep writers stopped, check the actual revision and
    schema names, and resolve the failure before restarting either binary.
 4. To roll forward from the prior revision, quiesce writers under the deployment
    lock again. Verify that the original schema name is free and the parked
    relation OIDs match. Run
    `ALTER SCHEMA veetbot_projects_parked RENAME TO veetbot_projects`,
-   then run the new release's `alembic upgrade f51e92b047c3`. The migration
-   reuses the restored schema. Repeat the worker-role preflight, compare relation
-   identities and read back known rows through the owner scope before reopening
+   then confirm the active schema contains the recorded relation OIDs and the
+   database still matches the predecessor. Release the maintenance lock at this
+   compatible revision and run the normal production promotion. It takes the
+   deployment lock and migrates the restored schema. Repeat the worker-role
+   preflight and read back known rows through the owner scope before reopening
    chat writes. If the original name is occupied, inspect both schemas before
    proceeding. The project-table migration and the automated release refuse
    to roll forward while `veetbot_projects_parked` exists.
@@ -1443,7 +1457,10 @@ code sandbox image (ADR-0281) follows the same rule.
 set -euo pipefail
 environment_file="${VEETBOT_ENV_FILE:-/etc/veetbot/veetbot.env}"
 schedule_environment_file="${VEETBOT_SCHEDULE_ENV_FILE:-/etc/veetbot/veetbot-schedule.env}"
-exec 9>/opt/veetbot/shared/deploy.lock
+# A catalog downgrade has already taken this lock in the maintenance shell.
+if ! [[ /dev/fd/9 -ef /opt/veetbot/shared/deploy.lock ]]; then
+  exec 9>/opt/veetbot/shared/deploy.lock
+fi
 if ! flock -w 900 9; then
   echo "Could not acquire /opt/veetbot/shared/deploy.lock" >&2
   exit 1

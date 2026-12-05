@@ -74,7 +74,8 @@ write_stub() {
   chmod +x "$BIN_DIR/$name"
 }
 
-write_stub flock 'exit 0'
+# Exercise real Linux lock ownership, failing immediately on self-contention.
+write_stub flock 'exec /usr/bin/flock -n "${@: -1}"'
 write_stub timeout '
   printf "timeout %s\n" "$*" >>"$VEETBOT_TEST_LOG"
   while (($#)); do
@@ -315,6 +316,23 @@ run_rollback() {
     "$RUNBOOK"
 }
 
+# A catalog rollback hands its open descriptor into the release switch.
+(
+  exec 9>"$DEPLOY_ROOT/shared/deploy.lock"
+  /usr/bin/flock -n 9
+  if VEETBOT_TEST_TARGET_SCHEMA_COMPATIBILITY=incompatible run_rollback \
+    >"$TEST_ROOT/inherited-lock.out" 2>&1; then
+    exit 1
+  fi
+  grep -Fq "not the target's expected revision" "$TEST_ROOT/inherited-lock.out" || {
+    echo "The manual release switch could not reuse the catalog rollback lock" >&2
+    exit 1
+  }
+  if /usr/bin/flock -n "$DEPLOY_ROOT/shared/deploy.lock" true; then
+    echo "The release switch released the outer catalog rollback lock" >&2
+    exit 1
+  fi
+)
 # A target whose expected schema revision is not the database's is refused
 # before any unit stops, and nothing is restored because nothing changed.
 : >"$LOG_FILE"
