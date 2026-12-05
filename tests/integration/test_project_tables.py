@@ -1,6 +1,5 @@
 """Owner chat can save a clip catalog and retrieve it from a fresh conversation."""
 
-import asyncio
 import json
 import subprocess
 import sys
@@ -17,7 +16,8 @@ from agent_core.bootstrap import build
 from agent_core.domain.messages import FakeModelScript, ScriptedTurn
 from agent_core.ports.project_tables import ProjectTableError
 from tests.contract.support import principal
-from tests.integration.disposable_database import clone_recall_database
+from tests.contract.test_project_tables_contract import assert_project_tables_contract
+from tests.integration.disposable_database import clone_recall_database, cloned_migration_database
 from tests.integration.m2_support import database_settings
 from tests.integration.test_records_runtime_postgres_m34 import (
     _calls,
@@ -90,47 +90,8 @@ async def test_owner_saves_clip_metadata_and_reads_it_from_a_new_chat(
 async def test_catalog_isolation_concurrency_atomicity_and_replay(catalog_database: str) -> None:
     engine = create_engine(catalog_database)
     tables = PostgresProjectTables(engine)
-    owner = principal()
-    rows = [{"key": f"clip-{i:03}", "fields": {"frames": i, "notes": None}} for i in range(281)]
     try:
-        await asyncio.gather(
-            tables.write(owner, "clips", rows[:140]), tables.write(owner, "clips", rows[140:])
-        )
-        assert await tables.write(owner, "clips", rows) == {
-            "saved": 281,
-            "table": "clips",
-            "total_rows": 281,
-        }
-        page = await tables.read(owner, "clips", key=None, after=None, limit=16)
-        assert len(page["rows"]) == 16 and page["next"] == "clip-015"
-        more = await tables.read(owner, "clips", key=None, after=page["next"], limit=1)
-        assert more["rows"][0]["key"] == "clip-016"
-        for other in (
-            owner.model_copy(update={"principal_id": "other"}),
-            owner.model_copy(update={"tenant_id": "other"}),
-        ):
-            assert await tables.read(other, None, key=None, after=None, limit=1) == {"tables": []}
-            with pytest.raises(ProjectTableError, match="Unknown project table"):
-                await tables.read(other, "clips", key="clip-000", after=None, limit=1)
-        patch = {"key": "clip-000", "fields": {"notes": "Opening shot"}, "expected_revision": 1}
-        await tables.write(owner, "clips", [patch])
-        await tables.write(owner, "clips", [patch])
-        with pytest.raises(ProjectTableError, match="expected_revision"):
-            await tables.write(owner, "clips", [rows[1] | {"key": "new"}, rows[0]])
-        saved = await tables.read(owner, "clips", key="clip-000", after=None, limit=1)
-        assert saved["rows"] == [
-            {"key": "clip-000", "revision": 2, "fields": {"frames": 0, "notes": "Opening shot"}}
-        ]
-        assert (await tables.read(owner, "clips", key="new", after=None, limit=1))["rows"] == []
-        with pytest.raises(ProjectTableError, match="credential"):
-            await tables.write(
-                owner, "invalid_catalog", [{"key": "a", "fields": {"password": "hidden"}}]
-            )
-        with pytest.raises(ProjectTableError, match="lowercase table name"):
-            await tables.write(owner, "public.sessions", rows[:1])
-        assert (await tables.read(owner, None, key=None, after=None, limit=1))["tables"] == [
-            "clips"
-        ]
+        await assert_project_tables_contract(tables)
         async with engine.connect() as conn:
             assert (
                 await conn.execute(
@@ -184,32 +145,34 @@ async def test_outside_content_needs_owner_consent_before_a_new_table(
             await engine.dispose()
 
 
-async def test_migration_preserves_preexisting_catalogs_and_refuses_loss(
-    catalog_database: str, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    monkeypatch.setenv("DATABASE_URL", catalog_database)
+async def test_migration_preserves_preexisting_catalogs_and_refuses_loss() -> None:
+    async with cloned_migration_database() as (catalog_database, environment):
 
-    def migrate(*args: str) -> subprocess.CompletedProcess[str]:
-        return subprocess.run(
-            [sys.executable, "-m", "alembic", *args], capture_output=True, text=True, check=False
-        )
+        def migrate(*args: str) -> subprocess.CompletedProcess[str]:
+            return subprocess.run(
+                [sys.executable, "-m", "alembic", *args],
+                env=environment,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
 
-    # The authorized initial data import may precede the application release.
-    assert migrate("downgrade", "-1").returncode == 0
-    engine = create_engine(catalog_database)
-    try:
-        async with engine.begin() as conn:
-            await conn.execute(text("CREATE SCHEMA veetbot_projects"))
-        store = PostgresProjectTables(engine)
-        await store.write(principal(), "clips", [{"key": "one", "fields": {"frames": 100}}])
-        upgraded = migrate("upgrade", "head")
-        assert upgraded.returncode == 0, upgraded.stderr
-        refused = migrate("downgrade", "-1")
-        assert refused.returncode != 0 and "other objects depend on it" in refused.stderr
-        row = await store.read(principal(), "clips", key="one", after=None, limit=1)
-        assert row["rows"][0]["fields"] == {"frames": 100}
-    finally:
-        await engine.dispose()
+        # The authorized initial data import may precede the application release.
+        assert migrate("downgrade", "87c6d4a82195").returncode == 0
+        engine = create_engine(catalog_database)
+        try:
+            async with engine.begin() as conn:
+                await conn.execute(text("CREATE SCHEMA veetbot_projects"))
+            store = PostgresProjectTables(engine)
+            await store.write(principal(), "clips", [{"key": "one", "fields": {"frames": 100}}])
+            upgraded = migrate("upgrade", "f51e92b047c3")
+            assert upgraded.returncode == 0, upgraded.stderr
+            refused = migrate("downgrade", "87c6d4a82195")
+            assert refused.returncode != 0 and "other objects depend on it" in refused.stderr
+            row = await store.read(principal(), "clips", key="one", after=None, limit=1)
+            assert row["rows"][0]["fields"] == {"frames": 100}
+        finally:
+            await engine.dispose()
 
 
 @pytest.mark.parametrize("can_write", [True, False], ids=["owner", "read-only"])
