@@ -154,7 +154,7 @@ write_stub mv '
     fi
     /bin/rm -f -- "$target"
     /bin/mv "$source" "$target"
-    if [[ "${VEETBOT_TEST_LATE_BROWSER_REFUSAL:-0}" == 1 && "$target" == "$VEETBOT_TEST_WEBSITE_CURRENT" ]]; then
+    if [[ "${VEETBOT_TEST_LATE_BROWSER_REFUSAL:-0}" == 1 && "$target" == "$VEETBOT_TEST_APP_CURRENT" ]]; then
       cp "$VEETBOT_TEST_BROWSER_MOUNT" "$VEETBOT_TEST_BROWSER_MOUNT.rotated"
       /bin/mv "$VEETBOT_TEST_BROWSER_MOUNT.rotated" "$VEETBOT_TEST_BROWSER_MOUNT"
       touch "$VEETBOT_TEST_BROWSER_MOUNT.late"
@@ -362,6 +362,8 @@ set -Eeuo pipefail
 program="$(cat)"
 if [[ "$program" == *FileCockpitRuntime* ]]; then
   PYTHONPATH="$VEETBOT_TEST_SRC" "$VEETBOT_TEST_RUNTIME_PYTHON" "$@" <<<"$program"
+elif [[ "$program" == *ScriptDirectory* ]]; then
+  [[ "${VEETBOT_TEST_RESTORING_SUPPORTED:-1}" == 1 ]]
 elif [[ "$program" == *EXPECTED_REVISION* ]]; then
   printf '%s\n' "${VEETBOT_TEST_TARGET_SCHEMA_COMPATIBILITY:-compatible}"
 elif [[ "$program" == *DIRECT_MESSAGES* ]]; then
@@ -375,6 +377,10 @@ STUB
 chmod +x "$DEPLOY_ROOT/releases/$TARGET_ID/.venv/bin/python"
 cat >"$DEPLOY_ROOT/releases/$TARGET_ID/.venv/bin/alembic" <<'STUB'
 #!/usr/bin/env bash
+if [[ "$*" == "-x restore_project_catalogs=42 upgrade f51e92b047c3" ]]; then
+  echo "restore catalog revision" >>"$VEETBOT_TEST_LOG"
+  exit 0
+fi
 [[ "$*" == "-x verify_project_catalogs=1 current --check-heads" && "${VEETBOT_TEST_RESTORED_CATALOGS:-0}" == 1 ]]
 STUB
 chmod +x "$DEPLOY_ROOT/releases/$TARGET_ID/.venv/bin/alembic"
@@ -382,7 +388,7 @@ chmod +x "$DEPLOY_ROOT/releases/$TARGET_ID/.venv/bin/alembic"
 cat >"$DEPLOY_ROOT/releases/$PREVIOUS_ID/.venv/bin/python" <<'STUB'
 #!/usr/bin/env bash
 program="$(cat)"
-if [[ "$program" == *PRESERVE_PROJECT_CATALOGS* ]]; then
+if [[ "$program" == *ScriptDirectory* ]]; then
   [[ "${VEETBOT_TEST_PARKING_SUPPORTED:-1}" == 1 ]]
   exit
 fi
@@ -538,6 +544,11 @@ if grep -q '^docker tag ' "$LOG_FILE"; then echo "Retagged images before browser
 if VEETBOT_TEST_LATE_BROWSER_REFUSAL=1 run_rollback; then echo "Restarted services despite late browser drift" >&2; exit 1; fi
 if grep -q '^systemctl restart ' "$LOG_FILE"; then echo "Restarted services with an unverified browser" >&2; exit 1; fi
 [[ -f "$receipt" && -f "$SERVICES_STOPPED" ]]
+for root in "$DOCS_ROOT" "$WEBSITE_ROOT"; do
+  [[ "$(readlink -f "$root/current")" == "$root/releases/$PREVIOUS_ID" ]] || {
+    echo "Published public surfaces while the destination application was stopped" >&2; exit 1;
+  }
+done
 if VEETBOT_TEST_KILL_DURING_READINESS=1 run_rollback >"$TEST_ROOT/catalog-killed-switch.out" 2>&1; then
   echo "The interrupted catalog switch unexpectedly completed" >&2
   exit 1
@@ -550,6 +561,14 @@ for manifest_fault in 1 valid; do
   fi
   [[ -f "$receipt" ]]
 done
+if VEETBOT_TEST_FAIL_DOCS_SWITCH_ONCE=1 run_rollback; then
+  echo "Ignored a public documentation publication failure" >&2; exit 1
+fi
+[[ -f "$receipt" && ! -f "$SERVICES_STOPPED" ]]
+for root in "$DOCS_ROOT" "$WEBSITE_ROOT"; do
+  [[ "$(readlink -f "$root/current")" == "$root/releases/$PREVIOUS_ID" ]]
+done
+rm -f -- "$FAIL_MARKER"
 if ! VEETBOT_TEST_BROWSER_REFUSAL=1 run_rollback; then
   echo "Final cutover recreated the already admitted healthy browser" >&2
   exit 1
@@ -566,10 +585,19 @@ requiesce_source() (
     VEETBOT_TEST_TARGET_SCHEMA_COMPATIBILITY="incompatible 87c6d4a82195 f51e92b047c3" run_rollback
 )
 rm -f -- "$SERVICES_STOPPED"
+if VEETBOT_TEST_RESTORING_SUPPORTED=0 requiesce_source; then echo "Admitted a source without atomic catalog restoration" >&2; exit 1; fi
+[[ ! -f "$SERVICES_STOPPED" ]]
 if VEETBOT_TEST_UNSTOPPED_UNIT=1 requiesce_source; then echo "Accepted a running destination writer" >&2; exit 1; fi
 if VEETBOT_TEST_OTHER_DB_CLIENTS=1 requiesce_source; then echo "Accepted an independent database client" >&2; exit 1; fi
+if VEETBOT_TEST_BROWSER_REFUSAL=1 requiesce_source; then echo "Source restoration accepted an unavailable browser" >&2; exit 1; fi
+grep -Fxq source-probing "$receipt"
+if grep -Fxq "restore catalog revision" "$LOG_FILE"; then exit 1; fi
 requiesce_source || { echo "Could not verify renewed quiescence before restoring PostgreSQL" >&2; exit 1; }
 [[ -f "$SERVICES_STOPPED" && -f "$receipt" ]]
+grep -Eq '^source-ready [0-9a-f]{64}$' "$receipt"
+VEETBOT_RESTORE_CATALOG_OID=42 requiesce_source
+grep -Fxq "restore catalog revision" "$LOG_FILE"
+grep -Eq '^source-restored [0-9a-f]{64}$' "$receipt"
 if run_rollback; then echo "An ordinary rollback reversed the recorded direction" >&2; exit 1; fi
 if VEETBOT_RESTORE_CATALOG_SOURCE=1 VEETBOT_TEST_RESTORED_CATALOGS=0 run_rollback; then
   echo "Resumed a source with unrestored catalogs" >&2

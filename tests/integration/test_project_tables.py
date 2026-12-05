@@ -217,6 +217,7 @@ async def test_migration_preserves_preexisting_catalogs_and_refuses_loss() -> No
             assert row["rows"][0]["fields"] == {"frames": 100}
             async with engine.connect() as conn:
                 schema_oid = await conn.scalar(text("SELECT 'veetbot_projects'::regnamespace::oid"))
+            assert isinstance(schema_oid, int)
             preserve = ("-x", "preserve_project_catalogs=1", "downgrade", "87c6d4a82195")
             async with engine.begin() as conn:
                 await conn.execute(
@@ -255,10 +256,37 @@ async def test_migration_preserves_preexisting_catalogs_and_refuses_loss() -> No
                     await conn.scalar(text("SELECT 'veetbot_projects_parked'::regnamespace::oid"))
                     == schema_oid
                 )
+            restore = ("-x", f"restore_project_catalogs={schema_oid}", "upgrade", "f51e92b047c3")
+            wrong_identity = migrate(
+                "-x", f"restore_project_catalogs={schema_oid + 1}", "upgrade", "f51e92b047c3"
+            )
+            assert (
+                wrong_identity.returncode != 0 and "parked schema identity" in wrong_identity.stderr
+            )
+            async with engine.begin() as conn:
                 await conn.execute(
-                    text("ALTER SCHEMA veetbot_projects_parked RENAME TO veetbot_projects")
+                    text("""
+                    CREATE TRIGGER refuse_revision BEFORE UPDATE ON alembic_version
+                    FOR EACH ROW EXECUTE FUNCTION refuse_revision()
+                """)
                 )
-            assert migrate(*checked_upgrade).returncode == 0
+            interrupted = migrate(*restore)
+            assert (
+                interrupted.returncode != 0 and "synthetic revision refusal" in interrupted.stderr
+            )
+            async with engine.begin() as conn:
+                assert (
+                    await conn.scalar(text("SELECT 'veetbot_projects_parked'::regnamespace::oid"))
+                    == schema_oid
+                )
+                assert await conn.scalar(text("SELECT to_regnamespace('veetbot_projects') IS NULL"))
+                assert (
+                    await conn.scalar(text("SELECT version_num FROM alembic_version"))
+                    == "87c6d4a82195"
+                )
+                await conn.execute(text("DROP TRIGGER refuse_revision ON alembic_version"))
+            restored = migrate(*restore)
+            assert restored.returncode == 0, restored.stderr
             assert await store.read(principal(), "clips", key="one", after=None, limit=1) == row
         finally:
             await engine.dispose()

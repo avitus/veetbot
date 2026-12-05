@@ -1429,7 +1429,7 @@ release cannot serve project-table requests while the schema is parked.
    the lock and retry the original unfinished candidate. For a previously
    healthy source, verify its unchanged revision and pointers before restarting
    the services stopped for backup. Record the catalog
-   relation OIDs and the worker-role preflight from [Owner records](plan/owner-records.md).
+   schema OID (`SELECT 'veetbot_projects'::regnamespace::oid`), its relation OIDs and the worker-role preflight from [Owner records](plan/owner-records.md).
 2. The catalog release's migration role must own the populated schema and
    have CREATE on the database, or be a suitably privileged administrator.
    Confirm the checks pass as that role.
@@ -1485,16 +1485,26 @@ release cannot serve project-table requests while the schema is parked.
    schema in place and rerun `bash ./rollback.sh` with the same target.
    It reconciles the browser before changing image tags or release pointers,
    then checks it again before restarting services. If the late check refused
-   after a pointer moved, the same retry completes that destination.
+   after the application pointer moved, the same retry completes that
+   destination. Documentation and website publication follow the managed-unit,
+   API and served Cockpit checks. A public publication failure leaves the
+   verified application serving and retains the receipt for a same-target retry.
    To return to a previously active source, reacquire the maintenance lock
    and stop independent writers again after any interruption. Set `target_id`
    in a copy of the rollback block to that source ID and run
    `VEETBOT_RESTORE_CATALOG_SOURCE=1 VEETBOT_CATALOG_ROLLBACK_PREFLIGHT=restore-prepare bash ./restore-source.sh`.
    It stops the managed units, checks their state, and refuses active Veetbot
    jobs, timers or other database clients. Keep that shell and lock through the
-   reverse transition. Only after the check succeeds, restore the catalog schema,
-   upgrade with the source interpreter, and verify the pinned revision, catalog
-   OIDs, grants and an owner-scoped row. Then run
+   reverse transition. The command admits the source browser and records its
+   identity. To restore PostgreSQL, repeat that command with
+   `VEETBOT_RESTORE_CATALOG_OID` set to the original catalog schema OID
+   recorded before downgrade. It revalidates the browser and uses the source
+   migration to restore the parked schema and its revision in one transaction.
+   If the browser or upgrade refuses, keep writers stopped, repair the source
+   and repeat preparation. After an interruption, inspect the actual revision
+   and schema OID. At the predecessor revision retry the explicit restoration;
+   at the source revision verify the active OID, grants and an owner-scoped
+   row. Then run
    `VEETBOT_RESTORE_CATALOG_SOURCE=1 bash ./restore-source.sh` under the same
    lock. It verifies the restored catalogs, switches the release pointers and
    clears the receipt after the source is serving. An unselected or unfinished
@@ -1598,6 +1608,8 @@ release_pattern='^[0-9]{8}-[0-9]{6}-[0-9a-f]{7,40}$'
 [[ ( "$restore_source" == 0 && "$catalog_preflight" != restore-prepare ) \
   || ( "$restore_source" == 1 && ( "$catalog_preflight" == 0 || "$catalog_preflight" == restore-prepare ) && -f "$rollback_receipt" ) ]]
 park_catalogs="${VEETBOT_PARK_AND_DOWNGRADE_CATALOGS:-0}"
+restore_oid="${VEETBOT_RESTORE_CATALOG_OID:-}"
+[[ -z "$restore_oid" || ( "$restore_source" == 1 && "$catalog_preflight" == restore-prepare && "$restore_oid" =~ ^[1-9][0-9]{0,9}$ ) ]]
 [[ "${VEETBOT_PARK_PROJECT_CATALOGS:-0}" == 0 ]] || { echo "Use the explicit catalog-preserving downgrade command." >&2; exit 1; }
 [[ "$park_catalogs" == 0 || ( "$park_catalogs" == 1 && "$catalog_preflight" == quiesced && -f "$rollback_receipt" ) ]]
 if test -f "$rollback_receipt"; then
@@ -1606,9 +1618,10 @@ if test -f "$rollback_receipt"; then
   probe_pattern='^probing ([0-9]{8}-[0-9]{6}-[0-9a-f]{7,40} ){2}[0-9]{8}-[0-9]{6}-[0-9a-f]{7,40}$'
   ready_pattern='^ready [0-9a-f]{64}( ([0-9]{8}-[0-9]{6}-[0-9a-f]{7,40} ){2}[0-9]{8}-[0-9]{6}-[0-9a-f]{7,40})?$'
   [[ -z "$browser_state" || "$browser_state" == reconciling || "$browser_state" =~ $ready_pattern \
-    || "$browser_state" =~ ^downgraded\ [0-9a-f]{64}$ || "$browser_state" =~ $probe_pattern ]] || {
+    || "$browser_state" == source-probing || "$browser_state" =~ ^(downgraded|source-ready|source-restored)\ [0-9a-f]{64}$ || "$browser_state" =~ $probe_pattern ]] || {
     echo "Invalid browser admission in the rollback receipt." >&2; exit 1;
   }
+  [[ -z "$restore_oid" || "$browser_state" == source-ready\ * ]] || { echo "Admit the source browser before requesting its database upgrade." >&2; exit 1; }
   [[ "$park_catalogs" == 0 || "$browser_state" == ready\ * ]] || {
     echo "Admit the destination browser before requesting catalog parking." >&2; exit 1;
   }
@@ -1907,18 +1920,6 @@ case "$catalog_preflight:$target_schema_compatibility" in
   '1:incompatible f51e92b047c3 87c6d4a82195' | 'prepare:incompatible f51e92b047c3 87c6d4a82195' | 'quiesced:incompatible f51e92b047c3 87c6d4a82195')
     previous_schema_compatibility="$(schema_compatibility "$schema_source")"
     test "$previous_schema_compatibility" = compatible
-    test -x "$schema_source/.venv/bin/alembic"
-    (
-      cd "$schema_source"
-      "$schema_source/.venv/bin/python" - <<'PY'
-from alembic.config import Config
-from alembic.script import ScriptDirectory
-
-migration = ScriptDirectory.from_config(Config("alembic.ini")).get_revision("f51e92b047c3")
-if migration is None or getattr(migration.module, "PRESERVE_PROJECT_CATALOGS", None) != "preserve_project_catalogs":
-    raise SystemExit("The catalog release does not support a transactional preserving downgrade.")
-PY
-    )
     test -n "$target_builder_image" && test -n "$target_code_sandbox_image" || {
       echo "The catalog rollback target requires its builder and code sandbox images." >&2
       exit 1
@@ -1936,6 +1937,24 @@ PY
     ;;
 esac
 
+if [[ "$catalog_preflight" != 0 ]]; then
+  migration_release="$schema_source"
+  if [[ "$restore_source" == 1 ]]; then migration_release="$target"; fi
+  test -x "$migration_release/.venv/bin/alembic"
+  (
+    cd "$migration_release"
+    "$migration_release/.venv/bin/python" - "$restore_source" <<'PY'
+import sys
+from alembic.config import Config
+from alembic.script import ScriptDirectory
+
+option = "restore_project_catalogs" if sys.argv[1] == "1" else "preserve_project_catalogs"
+migration = ScriptDirectory.from_config(Config("alembic.ini")).get_revision("f51e92b047c3")
+if migration is None or getattr(migration.module, option.upper(), None) != option:
+    raise SystemExit(f"The catalog release does not support the required migration option {option}.")
+PY
+  )
+fi
 if [[ "$restore_source" == 1 && "$catalog_preflight" == 0 ]]; then
   (
     cd "$target"
@@ -2006,13 +2025,15 @@ print(hashlib.sha256(data).hexdigest())
     if [[ -n "$origin" && "$phase" == ready && "$catalog_preflight" == quiesced ]]; then
       [[ "$origin" == "${previous_target##*/} ${previous_docs_target##*/} ${previous_website_target##*/}" ]] || return 1
     fi
-    if [[ "$phase" == ready || "$phase" == downgraded ]] && before="$(browser_inputs)" \
+    if [[ "$phase" == ready || "$phase" == downgraded || "$phase" == source-ready || "$phase" == source-restored ]] && before="$(browser_inputs)" \
       && identity="$(browser_identity "$container" "$before")" && [[ "$admitted" == "$identity" ]]; then
       return 0
     fi
     # Remove stale admission before touching a container. Pre-downgrade
     # failures can hand back the candidate; post-downgrade failures resume the switch.
-    if [[ "$catalog_preflight" == quiesced ]]; then
+    if [[ "$catalog_preflight" == restore-prepare ]]; then
+      record_rollback source-probing
+    elif [[ "$catalog_preflight" == quiesced ]]; then
       record_rollback "probing ${previous_target##*/} ${previous_docs_target##*/} ${previous_website_target##*/}"
     else
       record_rollback reconciling
@@ -2023,7 +2044,9 @@ print(hashlib.sha256(data).hexdigest())
     after="$(browser_inputs)"
     [[ "$before" == "$after" ]] || { echo "Browser inputs changed during startup. Retry with stable mounts." >&2; return 1; }
     identity="$(browser_identity "$container" "$after")" || { echo "The running browser did not verify for $target_id." >&2; return 1; }
-    if [[ "$catalog_preflight" == quiesced ]]; then
+    if [[ "$catalog_preflight" == restore-prepare ]]; then
+      record_rollback "source-ready $identity"
+    elif [[ "$catalog_preflight" == quiesced ]]; then
       record_rollback "ready $identity ${previous_target##*/} ${previous_docs_target##*/} ${previous_website_target##*/}"
     else
       record_rollback "ready $identity"
@@ -2156,6 +2179,23 @@ if [[ "$catalog_preflight" != 0 ]]; then
     AND (backend_type = 'client backend' OR backend_type IS NULL) AND pid <> pg_backend_pid();")"
   [[ "$clients" == 0 ]] || { echo "Disconnect remaining database clients before changing the catalog schema." >&2; exit 1; }
   if [[ "$catalog_preflight" == restore-prepare ]]; then
+    rollback_browser restore
+    read -r phase digest _ < <(sed -n '2p' "$rollback_receipt")
+    [[ "$digest" =~ ^[0-9a-f]{64}$ ]]
+    record_rollback "source-ready $digest"
+    if [[ -n "$restore_oid" ]]; then
+      [[ "$target_schema_compatibility" == "incompatible 87c6d4a82195 f51e92b047c3" ]] || {
+        echo "Inspect the current source revision and catalog OID before completing the switch." >&2; exit 1;
+      }
+      (
+        cd "$target"
+        set -a
+        . "$environment_file"
+        set +a
+        "$target/.venv/bin/alembic" -x "restore_project_catalogs=$restore_oid" upgrade f51e92b047c3
+      )
+      record_rollback "source-restored $digest"
+    fi
     echo "Source restoration writers are stopped. Retain the maintenance lock through the database transition."
     exit 0
   fi
@@ -2252,19 +2292,28 @@ if test -f "$target/.cockpit-runtime/manifest.json"; then
   cp "$target/.cockpit-runtime/manifest.json" "$cockpit_runtime_dir/.manifest.json.next"
   mv -f "$cockpit_runtime_dir/.manifest.json.next" "$cockpit_runtime_dir/manifest.json"
 fi
-mv -Tf "$docs_next" /opt/veetbot/shared/docs/current
-docs_next=""
-mv -Tf "$website_next" /opt/veetbot/shared/website/current
-website_next=""
+publish_public_surfaces() {
+  mv -Tf "$docs_next" /opt/veetbot/shared/docs/current
+  docs_next=""
+  mv -Tf "$website_next" /opt/veetbot/shared/website/current
+  website_next=""
+}
+if [[ -z "$abandoned_id" ]]; then publish_public_surfaces; fi
 if [[ -n "$abandoned_id" ]]; then rollback_browser restore; fi
 sudo systemctl restart "${managed_units[@]}"
 verify_running_release "$target"
-test "$(cat /opt/veetbot/shared/docs/current/release.txt)" = "$target_id"
-test "$(cat /opt/veetbot/shared/website/current/release.txt)" = "$target_id"
+
 if [[ "$verify_cockpit" == 1 ]]; then
   cmp "$target/.cockpit-runtime/manifest.json" "$cockpit_runtime_dir/manifest.json"
   verify_rollback_runtime "$cockpit_runtime_dir"
 fi
+if [[ -n "$abandoned_id" ]]; then
+  # The application is verified. Keep it serving if public publication needs a retry.
+  rollback_pending=0
+  publish_public_surfaces
+fi
+test "$(cat /opt/veetbot/shared/docs/current/release.txt)" = "$target_id"
+test "$(cat /opt/veetbot/shared/website/current/release.txt)" = "$target_id"
 rm -f -- "$health_headers"
 health_headers=""
 rollback_pending=0
