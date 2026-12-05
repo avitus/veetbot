@@ -166,6 +166,7 @@ write_stub docker '
   printf "docker %s\n" "$*" >>"$VEETBOT_TEST_LOG"
   if [[ "${1:-}" == compose && " $* " == *" up "* && "${!#}" == browser-profile-service ]]; then
     printf "profile deployment %s %s\n" "$PWD" "$BROWSER_PROFILE_SERVICE_IMAGE" >>"$VEETBOT_TEST_LOG"
+    if [[ "${VEETBOT_TEST_KILL_AFTER_PROFILE:-0}" == 1 ]]; then kill -KILL "$PPID"; fi
   fi
   image_state() { printf "%s/%s" "$VEETBOT_TEST_DOCKER_IMAGES" "$1"; }
   add_tag() {
@@ -744,6 +745,24 @@ grep -Fq 'sudo systemctl stop veetbot-worker veetbot-async-worker' "$LOG_FILE"
 assert_log_lacks 'sudo systemctl restart veetbot-worker veetbot-async-worker'
 rm -rf -- "$DEPLOY_ROOT/releases/$catalog_refusal_id"
 
+# A killed Compose switch leaves the predecessor selected. An early retry
+# restores its browser dependency before restarting compatible workers.
+make_stage "$catalog_refusal_id"
+if VEETBOT_TEST_KILL_AFTER_PROFILE=1 run_release "$catalog_refusal_id" >"$TEST_ROOT/profile-kill.out" 2>&1; then
+  echo "The interrupted browser switch unexpectedly succeeded" >&2
+  exit 1
+fi
+: >"$LOG_FILE"
+if VEETBOT_TEST_FAIL_UV=1 run_release "$catalog_refusal_id" >"$TEST_ROOT/profile-retry.out" 2>&1; then
+  echo "The early browser recovery failure unexpectedly succeeded" >&2
+  exit 1
+fi
+grep -Fq "profile deployment $DEPLOY_ROOT/releases/$release_id veetbot-browser-profile-service:$release_id" "$LOG_FILE" || {
+  echo "The retry lost the outgoing browser profile switch" >&2
+  exit 1
+}
+[[ ! -e "$DEPLOY_ROOT/releases/$catalog_refusal_id" ]]
+
 # A builder image that cannot build offline under gVisor fails the release
 # before migrations, worker interruption or promotion.
 canary_id="20260810-152235-0000002"
@@ -920,6 +939,23 @@ grep -Fq 'systemctl --no-pager --full status veetbot-execution' "$LOG_FILE"
 
 # Selection preceded the failed readiness check. A same-release retry must
 # finish the admitted activation without rebuilding or migrating live files.
+changed_records_env="$TEST_ROOT/records-disabled.env"
+sed 's/^AGENT_RECORDS_ENABLED=1$/AGENT_RECORDS_ENABLED=0/' "$ENV_FILE" >"$changed_records_env"
+for fault in records_flag selected_schema; do
+  : >"$LOG_FILE"
+  retry_env="$ENV_FILE"
+  refusal=""
+  if [[ "$fault" == records_flag ]]; then retry_env="$changed_records_env"; else refusal=preserved; fi
+  if VEETBOT_TEST_ENV_FILE="$retry_env" VEETBOT_TEST_CATALOG_REFUSAL="$refusal" \
+      run_release "$unhealthy_id" >"$TEST_ROOT/$fault.out" 2>&1; then
+    echo "A selected release resumed with an invalid database admission: $fault" >&2
+    exit 1
+  fi
+  [[ -f "$DEPLOY_ROOT/releases/$unhealthy_id/.activation-pending" ]]
+  grep -Fq 'sudo systemctl stop veetbot-worker veetbot-async-worker' "$LOG_FILE"
+  assert_log_lacks 'sudo systemctl restart'
+  assert_log_lacks 'docker tag'
+done
 : >"$LOG_FILE"
 if ! run_release "$unhealthy_id" >"$TEST_ROOT/resume-activation.out" 2>&1; then
   echo "Could not finish activation of the selected release" >&2

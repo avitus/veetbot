@@ -1201,8 +1201,11 @@ ten release verification statuses pass:
 
 Both deployment jobs use CircleCI's shared production serial group in addition
 to the server lock. The release ID is created with the packaged artifact and
-reused by failed-job reruns. Before selecting a release, the deploy records its
-predecessor and enabled services. A retry finishes pending activation, including
+reused by failed-job reruns. Before switching the browser service, the deploy records its
+predecessor, enabled services and records admission setting. An early failure
+restores the selected predecessor’s browser image. Once the candidate is selected,
+a change in admission settings or an unverifiable database head stops the run
+workers and retains the checkpoint. A successful retry finishes activation, including
 the runtime manifest, image tags, service restarts and local readiness checks.
 Once those checks pass, a retry verifies the public identity without restarting services.
 Rerun the workflow from failed to complete delivery of the documentation, website

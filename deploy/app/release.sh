@@ -131,7 +131,6 @@ PROMOTED=0
 WORKER_MARKER="$STAGE/.workers-stopped"
 MIGRATION_MARKER="$STAGE/.migration-attempt"
 ACTIVATION_MARKER="$STAGE/.activation-pending"
-PROFILE_UPDATE_ATTEMPTED=0
 HEALTH_HEADERS=""
 
 mkdir -p "$RELEASES_DIR" "$SHARED_DIR/uv-cache"
@@ -152,9 +151,51 @@ stop_run_workers() {
   touch "$WORKER_MARKER" && sudo systemctl stop veetbot-worker veetbot-async-worker
 }
 
+refuse_activation() {
+  stop_run_workers || printf 'Could not stop the run workers. Inspect systemd immediately.\n' >&2
+  fail "$1"
+}
+
+profile_overlays() {
+  PROFILE_COMPOSE_OVERLAYS=()
+  if [[ -n "${BROWSER_PROFILE_VERIFICATION_FILE:-}" ]]; then
+    [[ "$BROWSER_PROFILE_VERIFICATION_FILE" = /* ]] || fail \
+      "BROWSER_PROFILE_VERIFICATION_FILE must be an absolute path"
+    [[ -f "$BROWSER_PROFILE_VERIFICATION_FILE" && ! -L "$BROWSER_PROFILE_VERIFICATION_FILE" ]] || fail \
+      "BROWSER_PROFILE_VERIFICATION_FILE must name an existing non-symlink regular file"
+    [[ "$(stat -c '%u:%a' -- "$BROWSER_PROFILE_VERIFICATION_FILE" 2>/dev/null)" == "65532:600" ]] || fail \
+      "BROWSER_PROFILE_VERIFICATION_FILE must be owned by uid 65532 with mode 0600"
+    PROFILE_COMPOSE_OVERLAYS+=(-f deploy/docker-compose.browser-verification.yml)
+  fi
+}
+
+compose_up() {
+  local COMPOSE_PROJECT_NAME="${COMPOSE_PROJECT_NAME:-veetbot}"
+  docker compose --env-file "$ENV_FILE" \
+    --project-name "$COMPOSE_PROJECT_NAME" \
+    -f docker-compose.yml -f deploy/docker-compose.production.yml \
+    ${PROFILE_COMPOSE_OVERLAYS[@]+"${PROFILE_COMPOSE_OVERLAYS[@]}"} \
+    up -d --wait --wait-timeout "$HEALTH_TIMEOUT_SECS" "$@"
+}
+
+restore_outgoing_profile() (
+  cd "$PREVIOUS_RELEASE" || return 1
+  set -a
+  # shellcheck disable=SC1090
+  . "$ENV_FILE" || return 1
+  set +a
+  profile_overlays
+  export BROWSER_PROFILE_SERVICE_IMAGE="$PROFILE_REPOSITORY:${PREVIOUS_RELEASE##*/}"
+  export BROWSER_PROFILE_CONTROL_PLANE_CREDENTIAL_FILE="$BROWSER_CONTROL_CREDENTIAL_FILE"
+  compose_up browser-profile-service
+)
+
 cleanup() {
   local status=$? keep_stage=0
   trap - EXIT
+  if [[ -f "$ACTIVATION_MARKER" && "$(readlink -f "$CURRENT" 2>/dev/null || true)" == "$STAGE" ]]; then
+    PROMOTED=1
+  fi
   if (( status != 0 )) && [[ -n "${HANDOFF_ATTEMPT:-}" ]]; then
     rm -f -- "$HANDOFF_ATTEMPT"
   fi
@@ -170,12 +211,14 @@ cleanup() {
       printf 'Outgoing database revision is incompatible or unverifiable. Candidate retained at %s.\n' "$STAGE" >&2
       printf 'Keep writers quiescent, restore connectivity, and retry deploy-app to roll forward.\n' >&2
     fi
-    if (( PROFILE_UPDATE_ATTEMPTED == 1 )) && [[ -n "$PREVIOUS_RELEASE" ]]; then
-      (
-        cd "$PREVIOUS_RELEASE" &&
-        export BROWSER_PROFILE_SERVICE_IMAGE="$PROFILE_REPOSITORY:${PREVIOUS_RELEASE##*/}" &&
-        compose_up browser-profile-service
-      ) || printf 'Outgoing browser profile service requires recovery.\n' >&2
+    if [[ -f "$ACTIVATION_MARKER" && -n "$PREVIOUS_RELEASE" ]]; then
+      if restore_outgoing_profile; then
+        rm -f -- "$ACTIVATION_MARKER"
+      else
+        keep_stage=1
+        stop_run_workers || printf 'Could not stop the run workers. Inspect systemd immediately.\n' >&2
+        printf 'Outgoing browser profile service requires recovery. Candidate retained at %s.\n' "$STAGE" >&2
+      fi
     fi
   fi
   if (( status != 0 && PROMOTED == 0 && keep_stage == 0 )) && [[ -f "$WORKER_MARKER" ]]; then
@@ -210,7 +253,8 @@ cleanup() {
 # Both the initial switch and its recovery use exactly the admitted service set.
 activation_flags() {
   printf '%s' "${AGENT_SCHEDULE_WORKER_ENABLED:-0}" "${AGENT_NOTIFICATION_DISPATCH_ENABLED:-0}" \
-    "${AGENT_SURFACE_WORKER_ENABLED:-0}" "${AGENT_CALL_ENABLED:-0}" "${AGENT_CALL_INGRESS_ENABLED:-0}"
+    "${AGENT_SURFACE_WORKER_ENABLED:-0}" "${AGENT_CALL_ENABLED:-0}" "${AGENT_CALL_INGRESS_ENABLED:-0}" \
+    "${AGENT_RECORDS_ENABLED:-0}"
 }
 
 select_enabled_units() {
@@ -385,7 +429,7 @@ if [[ "$RELEASE_ID" == "$ACTIVE_RELEASE_ID" ]]; then
   . "$ENV_FILE"
   set +a
   mapfile -t checkpoint <"$ACTIVATION_MARKER"
-  [[ "${#checkpoint[@]}" == 2 && "${checkpoint[1]}" == "$(activation_flags)" ]] || fail \
+  [[ "${#checkpoint[@]}" == 2 && "${checkpoint[1]}" == "$(activation_flags)" ]] || refuse_activation \
     "the selected release's activation settings changed; restore the admitted settings before retrying"
   if [[ -n "${checkpoint[0]}" ]]; then
     [[ "${checkpoint[0]}" =~ $RELEASE_PATTERN ]] || fail "invalid predecessor in activation checkpoint"
@@ -395,7 +439,9 @@ if [[ "$RELEASE_ID" == "$ACTIVE_RELEASE_ID" ]]; then
   HANDOFF_ATTEMPT="$STAGE/.venv/recall-handoff-attempt"
   COCKPIT_RUNTIME_DIR="${AGENT_ARTIFACT_ROOT:-/var/lib/veetbot/artifacts}/cockpit-runtime"
   COCKPIT_RUNTIME_STAGE="$STAGE/.cockpit-runtime"
-  "$STAGE/.venv/bin/alembic" -x "verify_project_catalogs=${AGENT_RECORDS_ENABLED:-0}" current --check-heads
+  timeout --kill-after=5s 30s "$STAGE/.venv/bin/alembic" \
+    -x "verify_project_catalogs=${AGENT_RECORDS_ENABLED:-0}" current --check-heads || refuse_activation \
+    "could not verify the selected database schema; the activation checkpoint is retained"
   finish_activation
   exit 0
 fi
@@ -538,16 +584,7 @@ export BROWSER_PROFILE_CONTROL_PLANE_CREDENTIAL_FILE="$BROWSER_CONTROL_CREDENTIA
   "BROWSER_PROFILE_KEY_DIR must name an existing directory"
 [[ ! -L "$BROWSER_PROFILE_KEY_DIR" ]] || fail \
   "BROWSER_PROFILE_KEY_DIR must not be a symlink"
-PROFILE_COMPOSE_OVERLAYS=()
-if [[ -n "${BROWSER_PROFILE_VERIFICATION_FILE:-}" ]]; then
-  [[ "$BROWSER_PROFILE_VERIFICATION_FILE" = /* ]] || fail \
-    "BROWSER_PROFILE_VERIFICATION_FILE must be an absolute path"
-  [[ -f "$BROWSER_PROFILE_VERIFICATION_FILE" && ! -L "$BROWSER_PROFILE_VERIFICATION_FILE" ]] || fail \
-    "BROWSER_PROFILE_VERIFICATION_FILE must name an existing non-symlink regular file"
-  [[ "$(stat -c '%u:%a' -- "$BROWSER_PROFILE_VERIFICATION_FILE" 2>/dev/null)" == "65532:600" ]] || fail \
-    "BROWSER_PROFILE_VERIFICATION_FILE must be owned by uid 65532 with mode 0600"
-  PROFILE_COMPOSE_OVERLAYS+=(-f deploy/docker-compose.browser-verification.yml)
-fi
+profile_overlays
 [[ "${AGENT_SCHEDULE_API_ENABLED:-0}" =~ ^[01]$ ]] || fail \
   "AGENT_SCHEDULE_API_ENABLED must be 0 or 1"
 [[ "${AGENT_SCHEDULE_WORKER_ENABLED:-0}" =~ ^[01]$ ]] || fail \
@@ -696,7 +733,6 @@ if [[ "${AGENT_CALL_ENABLED:-0}" == "1" ]]; then
     [[ "$(getfacl -cp -- "$calling_path" 2>/dev/null)" == $'user::rw-\ngroup::---\nother::---' ]] || fail "calling role private credential file is missing or invalid"
   done
 fi
-COMPOSE_PROJECT_NAME="${COMPOSE_PROJECT_NAME:-veetbot}"
 if [[ -n "$PREVIOUS_RELEASE" ]]; then
   # Most incompatibilities are parked approvals. Reject before migrations,
   # container replacement or service interruption so the owner can finish them.
@@ -708,13 +744,6 @@ if [[ -n "$PREVIOUS_RELEASE" ]]; then
     -x preserved_only current
 fi
 export BROWSER_PROFILE_SERVICE_IMAGE="$PROFILE_RELEASE_IMAGE"
-compose_up() {
-  docker compose --env-file "$ENV_FILE" \
-    --project-name "$COMPOSE_PROJECT_NAME" \
-    -f docker-compose.yml -f deploy/docker-compose.production.yml \
-    ${PROFILE_COMPOSE_OVERLAYS[@]+"${PROFILE_COMPOSE_OVERLAYS[@]}"} \
-    up -d --wait --wait-timeout "$HEALTH_TIMEOUT_SECS" "$@"
-}
 compose_up postgres
 
 export VEETBOT_RELEASE_ID="$RELEASE_ID"
@@ -849,13 +878,11 @@ if [[ -f "$HANDOFF_ATTEMPT" ]] && ! commit_handoff; then
   printf 'Recall cutover check failed for %s; using sparse retrieval.\n' "$RELEASE_ID" >&2
 fi
 
-# Switch the browser dependency only once all database and application admission checks pass.
-PROFILE_UPDATE_ATTEMPTED=1
-compose_up browser-profile-service
-
-# A selected release remains recoverable until the local activation probes pass.
+# Persist the cutover intent before the first dependency switch. The current
+# symlink distinguishes recovery of the predecessor from finishing activation.
 printf '%s\n' "${PREVIOUS_RELEASE##*/}" "$(activation_flags)" >"$ACTIVATION_MARKER.next"
 mv -f -- "$ACTIVATION_MARKER.next" "$ACTIVATION_MARKER"
+compose_up browser-profile-service
 NEXT_CURRENT="$DEPLOY_ROOT/.current-$RELEASE_ID"
 rm -f -- "$NEXT_CURRENT"
 ln -s "$STAGE" "$NEXT_CURRENT"
