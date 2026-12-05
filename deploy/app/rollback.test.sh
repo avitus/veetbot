@@ -602,6 +602,21 @@ if [[ -f "$SERVICES_STOPPED" ]] || grep -q '^systemctl stop ' "$LOG_FILE"; then
 fi
 [[ -f "$receipt" && -f "$FAIL_MARKER" ]]
 rm -f -- "$FAIL_MARKER"
+mv "$WEBSITE_ROOT/releases/$TARGET_ID" "$WEBSITE_ROOT/releases/$TARGET_ID.missing"
+: >"$LOG_FILE"
+(
+  exec 9>"$DEPLOY_ROOT/shared/deploy.lock"
+  "$real_flock" -n 9
+  VEETBOT_RETRACT_PUBLICATION=1 run_rollback || { echo "Could not retract documentation independently of the missing destination website" >&2; exit 1; }
+  VEETBOT_RETRACT_PUBLICATION=1 run_rollback
+  if "$real_flock" -n "$DEPLOY_ROOT/shared/deploy.lock" true; then exit 1; fi
+)
+[[ ! -f "$SERVICES_STOPPED" && -f "$receipt" ]]
+if grep -Eq '^(systemctl|docker|curl) ' "$LOG_FILE"; then echo "Withdrawal depended on destination admission" >&2; exit 1; fi
+for root in "$DOCS_ROOT" "$WEBSITE_ROOT"; do
+  [[ "$(readlink -f "$root/current")" == "$root/releases/$PREVIOUS_ID" ]]
+done
+mv "$WEBSITE_ROOT/releases/$TARGET_ID.missing" "$WEBSITE_ROOT/releases/$TARGET_ID"
 if VEETBOT_RESTART_PUBLICATION_TARGET=1 VEETBOT_TEST_BROWSER_REFUSAL=1 run_rollback; then exit 1; fi
 for root in "$DOCS_ROOT" "$WEBSITE_ROOT"; do
   [[ "$(readlink -f "$root/current")" == "$root/releases/$PREVIOUS_ID" ]] || {

@@ -1500,7 +1500,15 @@ release cannot serve project-table requests while the schema is parked.
    retraction leaves the application serving and keeps the receipt. Rerun it
    under the deployment lock after repairing the indicated public release.
    If the subsequent restart refuses, the original pages stay selected.
-   Complete or retract the pending publication before changing rollback direction.
+   To withdraw pages independently, keep descriptor 9 locked in the maintenance
+   shell, leave `target_id` set to the release being withdrawn and run
+   `VEETBOT_RETRACT_PUBLICATION=1 bash ./rollback.sh`. It checks the receipt
+   and both original public releases, restores both pointers and records
+   withdrawal. The command can be repeated after interruption. The application
+   keeps serving and the maintenance shell retains the lock. From there, retry
+   the same target's publication after repair, or restore a previously healthy
+   source using the procedure below. The receipt continues to block unrelated
+   promotions until the selected recovery completes.
    To return to a previously active source, reacquire the maintenance lock
    and stop independent writers again after any interruption. Set `target_id`
    in a copy of the rollback block to that source ID and run
@@ -1577,9 +1585,11 @@ set -euo pipefail
 environment_file="${VEETBOT_ENV_FILE:-/etc/veetbot/veetbot.env}"
 schedule_environment_file="${VEETBOT_SCHEDULE_ENV_FILE:-/etc/veetbot/veetbot-schedule.env}"
 catalog_preflight="${VEETBOT_CATALOG_ROLLBACK_PREFLIGHT:-0}"
+withdraw_publication="${VEETBOT_RETRACT_PUBLICATION:-0}"
+[[ "$withdraw_publication" == 0 || ( "$withdraw_publication" == 1 && "$catalog_preflight" == 0 && "${VEETBOT_RESTART_PUBLICATION_TARGET:-0}" == 0 ) ]]
 # A catalog downgrade has already taken this lock in the maintenance shell.
 if ! [[ /dev/fd/9 -ef /opt/veetbot/shared/deploy.lock ]]; then
-  if [[ "$catalog_preflight" == quiesced || "$catalog_preflight" == prepare || "$catalog_preflight" == restore-prepare ]]; then
+  if [[ "$withdraw_publication" == 1 || "$catalog_preflight" == quiesced || "$catalog_preflight" == prepare || "$catalog_preflight" == restore-prepare ]]; then
     echo "Acquire and retain the maintenance shell deployment lock before the quiesced preflight." >&2
     exit 1
   fi
@@ -1594,24 +1604,8 @@ target_id=YYYYMMDD-HHMMSS-abcdef0
 target="/opt/veetbot/releases/$target_id"
 docs_target="/opt/veetbot/shared/docs/releases/$target_id"
 website_target="/opt/veetbot/shared/website/releases/$target_id"
-test -d "$target"
-test -f "$target/.release.env"
-test -x "$target/.venv/bin/python"
-grep -Fqx "VEETBOT_RELEASE_ID=$target_id" "$target/.release.env"
-test -d "$docs_target"
-test -f "$docs_target/release.txt"
-test "$(cat "$docs_target/release.txt")" = "$target_id"
-test -d "$website_target"
-test -f "$website_target/release.txt"
-test "$(cat "$website_target/release.txt")" = "$target_id"
-test -L /opt/veetbot/current
-test -L /opt/veetbot/shared/docs/current
-test -L /opt/veetbot/shared/website/current
-if test -f "$target/.activation-pending" || test -f "$target/.migration-attempt"; then
-  echo "The target has unfinished release recovery. Retry its deployment before using it for rollback." >&2
-  exit 1
-fi
-previous_target="$(readlink -f /opt/veetbot/current)"
+previous_target=""
+if [[ "$withdraw_publication" == 0 ]]; then previous_target="$(readlink -f /opt/veetbot/current)"; fi
 # Preserve the unfinished source identity even if a prior attempt already
 # switched current. The target must verify before its source can be retired.
 rollback_receipt=/opt/veetbot/shared/rollback-pending
@@ -1631,8 +1625,9 @@ restore_oid="${VEETBOT_RESTORE_CATALOG_OID:-}"
 [[ -z "$restore_oid" || ( "$restore_source" == 1 && "$catalog_preflight" == restore-prepare && "$restore_oid" =~ ^[1-9][0-9]{0,9}$ ) ]]
 [[ "${VEETBOT_PARK_PROJECT_CATALOGS:-0}" == 0 ]] || { echo "Use the explicit catalog-preserving downgrade command." >&2; exit 1; }
 [[ "$park_catalogs" == 0 || ( "$park_catalogs" == 1 && "$catalog_preflight" == quiesced && -f "$rollback_receipt" ) ]]
-publication_pattern="^publishing (absent|[0-9a-f]{64}) ($release_id_expression)( ($release_id_expression) ($release_id_expression))?$"
+publication_pattern="^(publishing|withdrawn) (absent|[0-9a-f]{64}) ($release_id_expression)( ($release_id_expression) ($release_id_expression))?$"
 publication_target=""
+publication_phase=""
 publication_docs=""
 publication_website=""
 if test -f "$rollback_receipt"; then
@@ -1646,12 +1641,22 @@ if test -f "$rollback_receipt"; then
     echo "Invalid browser admission in the rollback receipt." >&2; exit 1;
   }
   if [[ "$browser_state" =~ $publication_pattern ]]; then
-    publication_target="${BASH_REMATCH[2]}"
-    publication_docs="${BASH_REMATCH[4]:-}"
-    publication_website="${BASH_REMATCH[5]:-}"
-    [[ "$catalog_preflight" == 0 && "$publication_target" == "$target_id" && "$previous_target" == "$target" ]] || {
-      echo "Complete or retract the pending public release before changing recovery direction." >&2; exit 1;
-    }
+    publication_phase="${BASH_REMATCH[1]}"
+    publication_digest="${BASH_REMATCH[2]}"
+    publication_target="${BASH_REMATCH[3]}"
+    publication_docs="${BASH_REMATCH[5]:-}"
+    publication_website="${BASH_REMATCH[6]:-}"
+    if [[ "$withdraw_publication" == 1 ]]; then
+      [[ "$publication_target" == "$target_id" && -n "$publication_docs" && -n "$publication_website" ]]
+    elif [[ "$publication_phase" == withdrawn && ( "$publication_target" != "$target_id" || "$catalog_preflight" != 0 ) ]]; then
+      publication_target=""
+      publication_docs=""
+      publication_website=""
+    else
+      [[ "$catalog_preflight" == 0 && "$publication_target" == "$target_id" && "$previous_target" == "$target" ]] || {
+        echo "Complete or retract the pending public release before changing recovery direction." >&2; exit 1;
+      }
+    fi
   fi
   [[ "$restart_publication" == 0 || ( -n "$publication_docs" && -n "$publication_website" ) ]] || {
     echo "Restart requires both original public release IDs in the publication receipt." >&2; exit 1;
@@ -1666,8 +1671,9 @@ if test -f "$rollback_receipt"; then
   fi
   [[ "$abandoned_id" =~ $release_pattern && "$intended_id" =~ $release_pattern && "$abandoned_id" != "$intended_id" \
     && -z "$extra" && ( -z "$receipt_kind" || "$receipt_kind" == catalog ) \
-    && ( "$previous_target" == "/opt/veetbot/releases/$abandoned_id" || "$previous_target" == "/opt/veetbot/releases/$intended_id" ) \
-    && ( ( "$restore_source" == 0 && "$intended_id" == "$target_id" ) \
+    && ( "$withdraw_publication" == 1 || "$previous_target" == "/opt/veetbot/releases/$abandoned_id" || "$previous_target" == "/opt/veetbot/releases/$intended_id" ) \
+    && ( ( "$withdraw_publication" == 1 && "$publication_target" == "$target_id" && ( "$intended_id" == "$target_id" || ( "$receipt_kind" == catalog && "$abandoned_id" == "$target_id" ) ) ) \
+      || ( "$restore_source" == 0 && "$intended_id" == "$target_id" ) \
       || ( "$restore_source" == 1 && "$receipt_kind" == catalog && "$abandoned_id" == "$target_id" ) ) ]] || {
     echo "Resume the recorded rollback to its original target before starting another." >&2
     exit 1
@@ -1680,6 +1686,70 @@ elif [[ "$catalog_preflight" == quiesced && -z "$requested_source" ]]; then
   [[ "$abandoned_id" =~ $release_pattern && "$previous_target" == "/opt/veetbot/releases/$abandoned_id" && "$previous_target" != "$target" ]]
   grep -Fxq "VEETBOT_RELEASE_ID=$abandoned_id" "$previous_target/.release.env"
   receipt_kind=catalog
+fi
+docs_restore="/opt/veetbot/shared/docs/.rollback-restore-$$"
+website_restore="/opt/veetbot/shared/website/.rollback-restore-$$"
+record_rollback() {
+  local receipt_next
+  if [[ -n "$abandoned_id" && ( ! -f "$rollback_receipt" || -n "${1:-}" ) ]]; then
+    receipt_next="$(mktemp /opt/veetbot/shared/.rollback-pending.XXXXXXXX)"
+    if [[ -f "$rollback_receipt" ]]; then
+      head -n 1 "$rollback_receipt" >"$receipt_next"
+    else
+      printf '%s %s%s\n' "$abandoned_id" "$target_id" "${receipt_kind:+ $receipt_kind}" >"$receipt_next"
+    fi
+    if [[ -n "${1:-}" ]]; then printf '%s\n' "$1" >>"$receipt_next"; fi
+    mv -f -- "$receipt_next" "$rollback_receipt"
+  fi
+}
+retract_public_pointers() {
+  # Validate both originals and current selections before moving either pointer.
+  check_public_origin() {
+    local root="/opt/veetbot/shared/$1" original="$2" selected release
+    release="$root/releases/$original"
+    selected="$(readlink -f "$root/current")"
+    [[ -d "$release" && "$(readlink -f "$release")" == "$release" && "$(cat "$release/release.txt")" == "$original" \
+      && ( "$selected" == "$release" || "$selected" == "$root/releases/$target_id" ) ]] || {
+      echo "Verify the recorded $1 release and its current pointer before restarting." >&2; exit 1;
+    }
+  }
+  restore_public_origin() {
+    local root="/opt/veetbot/shared/$1" original="$2" next="$3"
+    if [[ "$(readlink -f "$root/current")" != "$root/releases/$original" ]]; then
+      ln -s "$root/releases/$original" "$next"
+      mv -Tf "$next" "$root/current"
+    fi
+    [[ "$(readlink -f "$root/current")" == "$root/releases/$original" ]]
+  }
+  check_public_origin docs "$publication_docs"
+  check_public_origin website "$publication_website"
+  restore_public_origin docs "$publication_docs" "$docs_restore"
+  restore_public_origin website "$publication_website" "$website_restore"
+}
+if [[ "$withdraw_publication" == 1 ]]; then
+  [[ -f "$rollback_receipt" && -n "$publication_target" && -n "$publication_docs" && -n "$publication_website" ]]
+  trap 'rm -f -- "$docs_restore" "$website_restore"' EXIT
+  retract_public_pointers
+  record_rollback "withdrawn $publication_digest $publication_target $publication_docs $publication_website"
+  echo "Restored the original public pages and retained rollback ownership."
+  exit 0
+fi
+test -d "$target"
+test -f "$target/.release.env"
+test -x "$target/.venv/bin/python"
+grep -Fqx "VEETBOT_RELEASE_ID=$target_id" "$target/.release.env"
+test -d "$docs_target"
+test -f "$docs_target/release.txt"
+test "$(cat "$docs_target/release.txt")" = "$target_id"
+test -d "$website_target"
+test -f "$website_target/release.txt"
+test "$(cat "$website_target/release.txt")" = "$target_id"
+test -L /opt/veetbot/current
+test -L /opt/veetbot/shared/docs/current
+test -L /opt/veetbot/shared/website/current
+if test -f "$target/.activation-pending" || test -f "$target/.migration-attempt"; then
+  echo "The target has unfinished release recovery. Retry its deployment before using it for rollback." >&2
+  exit 1
 fi
 schema_source="$previous_target"
 if [[ -n "$requested_source" ]]; then
@@ -1825,8 +1895,6 @@ app_next="/opt/veetbot/.rollback-$target_id-$$"
 docs_next="/opt/veetbot/shared/docs/.rollback-$target_id-$$"
 website_next="/opt/veetbot/shared/website/.rollback-$target_id-$$"
 app_restore="/opt/veetbot/.rollback-restore-$$"
-docs_restore="/opt/veetbot/shared/docs/.rollback-restore-$$"
-website_restore="/opt/veetbot/shared/website/.rollback-restore-$$"
 health_headers="$(mktemp /opt/veetbot/shared/rollback-health.XXXXXX)"
 schedule_environment_backup=""
 schedule_backup_path="$schedule_environment_file.rollback-$$"
@@ -2034,7 +2102,7 @@ rollback_browser() (
         record_rollback absent
       else
         case "$(sed -n '2p' "$rollback_receipt")" in
-          absent | "publishing absent $target_id" | "publishing absent $target_id "*) printf '%s\n' absent ;;
+          absent | "publishing absent $target_id" | "publishing absent $target_id "* | "withdrawn absent $target_id "*) printf '%s\n' absent ;;
           *) return 1 ;;
         esac
       fi
@@ -2072,7 +2140,7 @@ print(hashlib.sha256(data).hexdigest())
     if [[ -n "$origin" && "$phase" == ready && "$catalog_preflight" == quiesced ]]; then
       [[ "$origin" == "${previous_target##*/} ${previous_docs_target##*/} ${previous_website_target##*/}" ]] || return 1
     fi
-    if [[ "$phase" == ready || "$phase" == downgraded || "$phase" == source-ready || "$phase" == source-restored || ( "$phase" == publishing && "${origin%% *}" == "$target_id" ) ]] && before="$(browser_inputs)" \
+    if [[ "$phase" == ready || "$phase" == downgraded || "$phase" == source-ready || "$phase" == source-restored || ( ( "$phase" == publishing || "$phase" == withdrawn ) && "${origin%% *}" == "$target_id" ) ]] && before="$(browser_inputs)" \
       && identity="$(browser_identity "$container" "$before")" && [[ "$admitted" == "$identity" ]]; then
       if [[ "$1" == verify ]]; then printf '%s\n' "$identity"; fi
       return 0
@@ -2198,19 +2266,6 @@ if test "$catalog_preflight" = 1; then
   exit 0
 fi
 
-record_rollback() {
-  local receipt_next
-  if [[ -n "$abandoned_id" && ( ! -f "$rollback_receipt" || -n "${1:-}" ) ]]; then
-    receipt_next="$(mktemp /opt/veetbot/shared/.rollback-pending.XXXXXXXX)"
-    if [[ -f "$rollback_receipt" ]]; then
-      head -n 1 "$rollback_receipt" >"$receipt_next"
-    else
-      printf '%s %s%s\n' "$abandoned_id" "$target_id" "${receipt_kind:+ $receipt_kind}" >"$receipt_next"
-    fi
-    if [[ -n "${1:-}" ]]; then printf '%s\n' "$1" >>"$receipt_next"; fi
-    mv -f -- "$receipt_next" "$rollback_receipt"
-  fi
-}
 switch_application() {
   if test "$catalog_preflight" = 0; then
     if [[ "$restart_publication" == 1 ]]; then record_rollback reconciling; else record_rollback; fi
@@ -2343,30 +2398,7 @@ switch_application() {
   if [[ -n "$abandoned_id" ]]; then rollback_browser restore; fi
   sudo systemctl restart "${managed_units[@]}"
 }
-if [[ "$restart_publication" == 1 ]]; then
-  # Validate both originals and current selections before moving either pointer.
-  check_public_origin() {
-    local root="/opt/veetbot/shared/$1" original="$2" selected release
-    release="$root/releases/$original"
-    selected="$(readlink -f "$root/current")"
-    [[ -d "$release" && "$(readlink -f "$release")" == "$release" && "$(cat "$release/release.txt")" == "$original" \
-      && ( "$selected" == "$release" || "$selected" == "$root/releases/$target_id" ) ]] || {
-      echo "Verify the recorded $1 release and its current pointer before restarting." >&2; exit 1;
-    }
-  }
-  restore_public_origin() {
-    local root="/opt/veetbot/shared/$1" original="$2" next="$3"
-    if [[ "$(readlink -f "$root/current")" != "$root/releases/$original" ]]; then
-      ln -s "$root/releases/$original" "$next"
-      mv -Tf "$next" "$root/current"
-    fi
-    [[ "$(readlink -f "$root/current")" == "$root/releases/$original" ]]
-  }
-  check_public_origin docs "$publication_docs"
-  check_public_origin website "$publication_website"
-  restore_public_origin docs "$publication_docs" "$docs_restore"
-  restore_public_origin website "$publication_website" "$website_restore"
-fi
+if [[ "$restart_publication" == 1 ]]; then retract_public_pointers; fi
 if [[ -n "$publication_target" && "$restart_publication" == 0 ]]; then
   # Publication retries only inspect the selected application and its release tags.
   for image in agent-core-sandbox "${target_builder_image%:*}" "${target_code_sandbox_image%:*}"; do

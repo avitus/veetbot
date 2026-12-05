@@ -18,7 +18,7 @@ from agent_core.adapters.persistence.sqlalchemy_models import (
     ToolInvocationRow,
 )
 from agent_core.domain.agents import Principal
-from agent_core.domain.errors import ConflictError
+from agent_core.domain.errors import CallErasureSessionChangedError, ConflictError
 from agent_core.domain.memory import TRACE_BELIEF_ID_FIELDS
 from agent_core.domain.runs import TERMINAL_RUN_STATUSES
 from agent_core.ports.repositories import PreparedCallErasure
@@ -86,7 +86,7 @@ async def _erase_locked_call(
         """),
         owner,
     ):
-        raise ConflictError("the owner session set changed during call erasure")
+        raise CallErasureSessionChangedError("the owner session set changed during call erasure")
     await _find_call_reads(session, call_id)
     if not await session.scalar(text("SELECT EXISTS (SELECT FROM pg_temp.call_sources)")):
         return counts

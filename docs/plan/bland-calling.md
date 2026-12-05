@@ -190,7 +190,9 @@ A busy slot leaves the invocation unsent. Its journal returns the same busy
 result on replay. A later call needs a new invocation and its applicable
 authorization. Dispatch and PostgreSQL source erasure acquire session locks
 before the owner call lock, so an erasure waiting on a chat leaves the slot
-available to dispatch.
+available to dispatch. If another owner session opens during preparation,
+erasure makes up to three attempts in fresh transactions. Continued contention
+returns a conflict to the caller.
 
 "Call Riv at +1 (650) 555-0123 at 6:15" is one `schedule.create` with
 `place_call=true`, which the same authorizer allows when every number in its

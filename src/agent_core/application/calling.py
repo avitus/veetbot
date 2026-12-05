@@ -28,7 +28,7 @@ from agent_core.domain.calls import (
     call_identifier_from,
     owner_call_arguments,
 )
-from agent_core.domain.errors import ConflictError, NotFoundError
+from agent_core.domain.errors import CallErasureSessionChangedError, ConflictError, NotFoundError
 from agent_core.domain.mcp import MCPCallResult
 from agent_core.domain.notifications import NewNotification, NotificationKind, NotificationPayload
 from agent_core.domain.tools import ToolExecutionContext
@@ -528,6 +528,17 @@ class CallService:
     async def delete(self, principal: Principal, call_id: str) -> dict[str, Any]:
         self._owner(principal)
         key = call_identifier(call_id)
+        retries_left = 2
+        while True:
+            try:
+                await self._erase_call(principal, key)
+                return {"call_id": key, "erased": True, "provider_deleted": False}
+            except CallErasureSessionChangedError:
+                if retries_left == 0:
+                    raise
+                retries_left -= 1
+
+    async def _erase_call(self, principal: Principal, key: str) -> None:
         async with self.uow_factory() as uow:
             await self._require_erasable_call(uow.calls, principal, key)
             erase = await uow.session_deletions.prepare_call_source_erasure(
@@ -549,7 +560,6 @@ class CallService:
                     },
                 )
                 await self._put(uow.calls, "receipt", key, {"active": False, "status": "erased"})
-        return {"call_id": key, "erased": True, "provider_deleted": False}
 
     @staticmethod
     async def _require_erasable_call(store: CallStore, principal: Principal, key: str) -> None:
