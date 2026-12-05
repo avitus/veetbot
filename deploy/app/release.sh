@@ -706,14 +706,25 @@ if [[ "${VEETBOT_RETRY_CATALOG_CANDIDATE:-0}" == 1 ]]; then
   [[ -f "$receipt" && ! -L "$STAGE" && -f "$MIGRATION_MARKER" ]] || fail "no pending candidate browser handoff"
   {
     read -r source_id destination_id kind
-    read -r phase selected docs_id website_id extra
+    IFS= read -r browser_state
   } <"$receipt" || fail "missing catalog browser handoff"
+  read -r phase rest <<<"$browser_state"
+  case "$phase" in
+    probing) prefix=probing ;;
+    ready)
+      read -r fingerprint rest <<<"$rest"
+      [[ "$fingerprint" =~ ^[0-9a-f]{64}$ ]] || fail "invalid browser admission fingerprint"
+      prefix="ready $fingerprint"
+      ;;
+    *) fail "the rollback is no longer eligible for candidate handoff" ;;
+  esac
+  read -r selected docs_id website_id extra <<<"$rest"
   [[ "$source_id" == "$RELEASE_ID" && "$destination_id" =~ $RELEASE_PATTERN && "$destination_id" != "$source_id" \
-    && -z "$kind" && "$phase" == probing && -z "$extra" && "$selected" == "$ACTIVE_RELEASE_ID" \
+    && -z "$kind" && -z "$extra" && "$selected" == "$ACTIVE_RELEASE_ID" \
     && ( "$selected" == "$source_id" || "$selected" == "$destination_id" ) \
     && "$ACTIVE_RELEASE" == "$RELEASES_DIR/$selected" && "$docs_id" =~ $RELEASE_PATTERN && "$website_id" =~ $RELEASE_PATTERN ]] \
     || fail "only the recorded unfinished candidate can take over an uncommitted browser probe"
-  cmp -s "$receipt" <(printf '%s %s\nprobing %s %s %s\n' "$source_id" "$destination_id" "$selected" "$docs_id" "$website_id") \
+  cmp -s "$receipt" <(printf '%s %s\n%s %s %s %s\n' "$source_id" "$destination_id" "$prefix" "$selected" "$docs_id" "$website_id") \
     || fail "unexpected catalog browser handoff data"
   [[ "$(readlink -f "$SHARED_DIR/docs/current")" == "$SHARED_DIR/docs/releases/$docs_id" \
     && "$(readlink -f "$SHARED_DIR/website/current")" == "$SHARED_DIR/website/releases/$website_id" ]] || fail "public rollback pointers changed"

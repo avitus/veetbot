@@ -16,7 +16,6 @@ from agent_core.adapters.persistence.project_tables import PostgresProjectTables
 from agent_core.bootstrap import build
 from agent_core.domain.messages import FakeModelScript, ScriptedTurn
 from agent_core.ports.project_tables import ProjectTableError
-from scripts.park_project_catalogs import park_project_catalogs
 from tests.contract.support import principal
 from tests.contract.test_project_tables_contract import assert_project_tables_contract
 from tests.integration.disposable_database import clone_recall_database, cloned_migration_database
@@ -218,10 +217,39 @@ async def test_migration_preserves_preexisting_catalogs_and_refuses_loss() -> No
             assert row["rows"][0]["fields"] == {"frames": 100}
             async with engine.connect() as conn:
                 schema_oid = await conn.scalar(text("SELECT 'veetbot_projects'::regnamespace::oid"))
-            await park_project_catalogs(engine)
-            assert migrate("downgrade", "87c6d4a82195").returncode == 0
-            with pytest.raises(RuntimeError, match="project-table database revision"):
-                await park_project_catalogs(engine)
+            preserve = ("-x", "preserve_project_catalogs=1", "downgrade", "87c6d4a82195")
+            async with engine.begin() as conn:
+                await conn.execute(
+                    text("""
+                    CREATE FUNCTION refuse_revision() RETURNS trigger LANGUAGE plpgsql AS $$
+                    BEGIN RAISE EXCEPTION 'synthetic revision refusal'; END $$;
+                """)
+                )
+                await conn.execute(
+                    text("""
+                    CREATE TRIGGER refuse_revision BEFORE UPDATE ON alembic_version
+                    FOR EACH ROW EXECUTE FUNCTION refuse_revision()
+                """)
+                )
+            interrupted = migrate(*preserve)
+            assert (
+                interrupted.returncode != 0 and "synthetic revision refusal" in interrupted.stderr
+            )
+            async with engine.begin() as conn:
+                assert (
+                    await conn.scalar(text("SELECT 'veetbot_projects'::regnamespace::oid"))
+                    == schema_oid
+                )
+                assert await conn.scalar(
+                    text("SELECT to_regnamespace('veetbot_projects_parked') IS NULL")
+                )
+                assert (
+                    await conn.scalar(text("SELECT version_num FROM alembic_version"))
+                    == "f51e92b047c3"
+                )
+                await conn.execute(text("DROP TRIGGER refuse_revision ON alembic_version"))
+            downgraded = migrate(*preserve)
+            assert downgraded.returncode == 0, downgraded.stderr
             async with engine.begin() as conn:
                 assert (
                     await conn.scalar(text("SELECT 'veetbot_projects_parked'::regnamespace::oid"))

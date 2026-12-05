@@ -762,6 +762,9 @@ if VEETBOT_RETRY_CATALOG_CANDIDATE=1 run_release "$catalog_refusal_id"; then exi
 printf '%s %s\nprobing %s %s %s\n' "$catalog_refusal_id" "$release_id" "$release_id" "$release_id" "$release_id" >"$receipt"
 if VEETBOT_RETRY_CATALOG_CANDIDATE=1 VEETBOT_TEST_CATALOG_REFUSAL=preserved run_release "$catalog_refusal_id"; then exit 1; fi
 [[ -f "$receipt" ]]
+printf '%s %s\nready %064d %s %s %s\n' "$catalog_refusal_id" "$release_id" 0 "$release_id" "$release_id" "$release_id" >"$receipt"
+if VEETBOT_RETRY_CATALOG_CANDIDATE=1 VEETBOT_TEST_CATALOG_REFUSAL=preserved run_release "$catalog_refusal_id"; then exit 1; fi
+[[ -f "$receipt" ]]
 if VEETBOT_RETRY_CATALOG_CANDIDATE=1 VEETBOT_TEST_CANARY_FAILS=1 VEETBOT_TEST_OUTGOING_REVISION_MISMATCH=1 \
     run_release "$catalog_refusal_id" >"$TEST_ROOT/browser-handoff.out" 2>&1; then exit 1; fi
 if [[ -f "$receipt" || ! -f "$DEPLOY_ROOT/releases/$catalog_refusal_id/.migration-attempt" ]]; then

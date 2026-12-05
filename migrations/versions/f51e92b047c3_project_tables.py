@@ -1,11 +1,12 @@
 """Reserve the private schema for owner-created project tables (ADR-0374)."""
 
-from alembic import op
+from alembic import context, op
 
 revision = "f51e92b047c3"
 down_revision = "87c6d4a82195"
 branch_labels = None
 depends_on = None
+PRESERVE_PROJECT_CATALOGS = "preserve_project_catalogs"
 
 
 def upgrade() -> None:
@@ -21,5 +22,9 @@ def upgrade() -> None:
 
 
 def downgrade() -> None:
+    if context.get_x_argument(as_dictionary=True).get(PRESERVE_PROJECT_CATALOGS) == "1":
+        # PostgreSQL commits the rename and Alembic's version update together.
+        op.execute("ALTER SCHEMA veetbot_projects RENAME TO veetbot_projects_parked")
+        return
     # RESTRICT refuses to discard a catalog, including one populated before release.
     op.execute("DROP SCHEMA veetbot_projects RESTRICT")

@@ -1430,11 +1430,9 @@ release cannot serve project-table requests while the schema is parked.
    healthy source, verify its unchanged revision and pointers before restarting
    the services stopped for backup. Record the catalog
    relation OIDs and the worker-role preflight from [Owner records](plan/owner-records.md).
-2. Use the same effective database role for parking and for the outgoing
-   release's Alembic downgrade. It must own the populated schema and have
-   CREATE on the database, or be a suitably privileged administrator. Confirm
-   the following checks pass as that role. It will own the empty replacement
-   schema it creates, which allows the downgrade to drop it.
+2. The catalog release's migration role must own the populated schema and
+   have CREATE on the database, or be a suitably privileged administrator.
+   Confirm the checks pass as that role.
 
    ```sql
    SELECT pg_has_role(current_user, nspowner, 'USAGE') AS can_act_as_owner,
@@ -1442,43 +1440,38 @@ release cannot serve project-table requests while the schema is parked.
    FROM pg_namespace WHERE nspname = 'veetbot_projects';
    ```
 
-   Once the backup, OIDs, privileges and recovery artifacts verify, commit to
-   the rollback under the same lock with
-   `VEETBOT_CATALOG_ROLLBACK_PREFLIGHT=quiesced bash ./rollback.sh`. It repeats
-   the compatibility checks, records both releases and waits for the destination
-   browser to serve its expected image. Only after it succeeds,
-   park the populated schema and create the empty replacement in one transaction.
-   If the browser probe fails before parking, its receipt keeps ownership
-   under the deployment lock. Retry the quiesced step after repairing the
-   destination. To return to an unfinished candidate instead, use that
-   candidate's release directory in the locked shell and run
-   `VEETBOT_RETRY_CATALOG_CANDIDATE=1 bash deploy/app/release.sh "$candidate_id"`,
-   with `candidate_id` set to its exact ID. This verifies the original
-   selection, public pointers, migration checkpoint, unparked catalogs and
-   committed database revision before resuming deployment.
-
-   Run the following command from the same locked shell when ready to park.
-   It revalidates the admitted browser immediately before renaming the catalog
-   schema and creating the empty replacement in one PostgreSQL transaction,
-   using the catalog release's database environment. If pre-parking admission
-   fails, leave the database intact and retry the quiesced check or use the
-   documented candidate handoff while the receipt records a probe.
+   After verifying the backup, OIDs, privileges and recovery artifacts, run
+   `VEETBOT_CATALOG_ROLLBACK_PREFLIGHT=quiesced bash ./rollback.sh` under the
+   same lock. The runbook confirms that the catalog release supports a
+   preserving downgrade, verifies writer quiescence, and admits the destination
+   browser. If the browser refuses, repair the destination and retry.
+   To return to the unfinished candidate while the original schema and revision
+   remain intact, run the following from that candidate's directory in the
+   locked shell with `candidate_id` set to its exact release ID.
 
    ```bash
-   VEETBOT_PARK_PROJECT_CATALOGS=1 VEETBOT_CATALOG_ROLLBACK_PREFLIGHT=quiesced bash ./rollback.sh
+   VEETBOT_RETRY_CATALOG_CANDIDATE=1 bash deploy/app/release.sh "$candidate_id"
    ```
 
-   If interrupted during parking, inspect the actual revision and both schema
-   OIDs. With the original catalog OID parked and its empty replacement at the
-   original name, continue to the downgrade. With the original catalog still
-   active and no parked schema, rerun admission and parking.
+   The retry checks the original application and public pointers, the migration
+   checkpoint, live catalogs and actual database head. This works after browser
+   admission and after a rolled-back database transaction.
 
-3. Using the release whose interpreter verified the **committed project-table
-   revision** and its migration environment, run
-   `alembic downgrade 87c6d4a82195`. Its restricted drop applies to the empty
-   schema. For an unselected candidate, use that candidate's
-   `.venv/bin/alembic` from its release directory with the production database
-   environment. Verify the revision and the catalog OIDs under the parked name.
+3. Explicitly request the preserving downgrade when ready. This command
+   revalidates the admitted browser, then runs the catalog release's Alembic
+   downgrade to `87c6d4a82195`. PostgreSQL parks the original schema and
+   changes the revision in the same transaction. A browser refusal leaves
+   the database unchanged. A migration failure rolls back both changes.
+
+   ```bash
+   VEETBOT_PARK_AND_DOWNGRADE_CATALOGS=1 VEETBOT_CATALOG_ROLLBACK_PREFLIGHT=quiesced bash ./rollback.sh
+   ```
+
+   After an interruption, check the actual revision, schema names and recorded
+   OIDs before proceeding. At `f51e92b047c3` with the original catalog active
+   and no parked schema, rerun admission and the preserving downgrade, or hand
+   control back to the original candidate. At `87c6d4a82195` with the original
+   OIDs parked, continue with the destination switch.
    Run `bash ./rollback.sh` from the same shell to switch to the verified
    artifacts. Its lock acquisition reuses descriptor 9 and its normal schema
    check requires the committed target revision. If the switch refuses or is
@@ -1597,13 +1590,16 @@ abandoned_id=""
 release_pattern='^[0-9]{8}-[0-9]{6}-[0-9a-f]{7,40}$'
 [[ ( "$restore_source" == 0 && "$catalog_preflight" != restore-prepare ) \
   || ( "$restore_source" == 1 && ( "$catalog_preflight" == 0 || "$catalog_preflight" == restore-prepare ) && -f "$rollback_receipt" ) ]]
-park_catalogs="${VEETBOT_PARK_PROJECT_CATALOGS:-0}"
+park_catalogs="${VEETBOT_PARK_AND_DOWNGRADE_CATALOGS:-0}"
+[[ "${VEETBOT_PARK_PROJECT_CATALOGS:-0}" == 0 ]] || { echo "Use the explicit catalog-preserving downgrade command." >&2; exit 1; }
 [[ "$park_catalogs" == 0 || ( "$park_catalogs" == 1 && "$catalog_preflight" == quiesced && -f "$rollback_receipt" ) ]]
 if test -f "$rollback_receipt"; then
   read -r abandoned_id intended_id receipt_kind extra <"$rollback_receipt"
   browser_state="$(sed -n '2,$p' "$rollback_receipt")"
   probe_pattern='^probing ([0-9]{8}-[0-9]{6}-[0-9a-f]{7,40} ){2}[0-9]{8}-[0-9]{6}-[0-9a-f]{7,40}$'
-  [[ -z "$browser_state" || "$browser_state" == reconciling || "$browser_state" =~ ^ready\ [0-9a-f]{64}$ || "$browser_state" =~ $probe_pattern ]] || {
+  ready_pattern='^ready [0-9a-f]{64}( ([0-9]{8}-[0-9]{6}-[0-9a-f]{7,40} ){2}[0-9]{8}-[0-9]{6}-[0-9a-f]{7,40})?$'
+  [[ -z "$browser_state" || "$browser_state" == reconciling || "$browser_state" =~ $ready_pattern \
+    || "$browser_state" =~ ^downgraded\ [0-9a-f]{64}$ || "$browser_state" =~ $probe_pattern ]] || {
     echo "Invalid browser admission in the rollback receipt." >&2; exit 1;
   }
   [[ "$park_catalogs" == 0 || "$browser_state" == ready\ * ]] || {
@@ -1904,6 +1900,18 @@ case "$catalog_preflight:$target_schema_compatibility" in
   '1:incompatible f51e92b047c3 87c6d4a82195' | 'prepare:incompatible f51e92b047c3 87c6d4a82195' | 'quiesced:incompatible f51e92b047c3 87c6d4a82195')
     previous_schema_compatibility="$(schema_compatibility "$schema_source")"
     test "$previous_schema_compatibility" = compatible
+    test -x "$schema_source/.venv/bin/alembic"
+    (
+      cd "$schema_source"
+      "$schema_source/.venv/bin/python" - <<'PY'
+from alembic.config import Config
+from alembic.script import ScriptDirectory
+
+migration = ScriptDirectory.from_config(Config("alembic.ini")).get_revision("f51e92b047c3")
+if migration is None or getattr(migration.module, "PRESERVE_PROJECT_CATALOGS", None) != "preserve_project_catalogs":
+    raise SystemExit("The catalog release does not support a transactional preserving downgrade.")
+PY
+    )
     test -n "$target_builder_image" && test -n "$target_code_sandbox_image" || {
       echo "The catalog rollback target requires its builder and code sandbox images." >&2
       exit 1
@@ -1985,8 +1993,12 @@ print(hashlib.sha256(data).hexdigest())
   }
   if [[ "$1" == restore ]]; then
     container="$("${compose[@]}" ps -q browser-profile-service)"
-    if [[ "$browser_state" == ready\ * ]] && before="$(browser_inputs)" \
-      && identity="$(browser_identity "$container" "$before")" && [[ "$browser_state" == "ready $identity" ]]; then
+    read -r phase admitted origin <<<"$browser_state"
+    if [[ -n "$origin" && "$phase" == ready && "$catalog_preflight" == quiesced ]]; then
+      [[ "$origin" == "${previous_target##*/} ${previous_docs_target##*/} ${previous_website_target##*/}" ]] || return 1
+    fi
+    if [[ "$phase" == ready || "$phase" == downgraded ]] && before="$(browser_inputs)" \
+      && identity="$(browser_identity "$container" "$before")" && [[ "$admitted" == "$identity" ]]; then
       return 0
     fi
     # Remove stale admission before touching a container. Pre-downgrade
@@ -2002,7 +2014,11 @@ print(hashlib.sha256(data).hexdigest())
     after="$(browser_inputs)"
     [[ "$before" == "$after" ]] || { echo "Browser inputs changed during startup. Retry with stable mounts." >&2; return 1; }
     identity="$(browser_identity "$container" "$after")" || { echo "The running browser did not verify for $target_id." >&2; return 1; }
-    record_rollback "ready $identity"
+    if [[ "$catalog_preflight" == quiesced ]]; then
+      record_rollback "ready $identity ${previous_target##*/} ${previous_docs_target##*/} ${previous_website_target##*/}"
+    else
+      record_rollback "ready $identity"
+    fi
   fi
 )
 if [[ "$catalog_preflight" != 0 || -n "$abandoned_id" ]]; then
@@ -2180,26 +2196,12 @@ if test "$catalog_preflight" = quiesced; then
       set -a
       . "$environment_file"
       set +a
-      "$schema_source/.venv/bin/python" - <<'PY'
-import asyncio
-import os
-
-from agent_core.adapters.persistence.database import create_engine
-from scripts.park_project_catalogs import park_project_catalogs
-
-
-async def main() -> None:
-    engine = create_engine(os.environ["DATABASE_URL"])
-    try:
-        await park_project_catalogs(engine)
-    finally:
-        await engine.dispose()
-
-
-asyncio.run(main())
-PY
+      "$schema_source/.venv/bin/alembic" -x preserve_project_catalogs=1 downgrade 87c6d4a82195
     )
-    echo "Catalogs parked. Verify their OIDs before downgrade."
+    read -r phase digest _ < <(sed -n '2p' "$rollback_receipt")
+    [[ "$phase" == ready && "$digest" =~ ^[0-9a-f]{64}$ ]]
+    record_rollback "downgraded $digest"
+    echo "Catalogs parked at the predecessor revision. Verify their OIDs before switching."
     exit 0
   fi
   echo "Stored state verified for $target_id. Keep all writers stopped through the downgrade and switch."
