@@ -251,10 +251,17 @@ cleanup() {
   exit "$status"
 }
 # Both the initial switch and its recovery use exactly the admitted service set.
-activation_flags() {
-  printf '%s' "${AGENT_SCHEDULE_WORKER_ENABLED:-0}" "${AGENT_NOTIFICATION_DISPATCH_ENABLED:-0}" \
-    "${AGENT_SURFACE_WORKER_ENABLED:-0}" "${AGENT_CALL_ENABLED:-0}" "${AGENT_CALL_INGRESS_ENABLED:-0}" \
-    "${AGENT_RECORDS_ENABLED:-0}"
+activation_identity() {
+  {
+    printf '%s\0' "${AGENT_SCHEDULE_WORKER_ENABLED:-0}" "${AGENT_NOTIFICATION_DISPATCH_ENABLED:-0}" \
+      "${AGENT_SURFACE_WORKER_ENABLED:-0}" "${AGENT_SURFACE_WHATSAPP_ENABLED:-0}" "${AGENT_CALL_ENABLED:-0}" \
+      "${AGENT_CALL_INGRESS_ENABLED:-0}" "${AGENT_RECORDS_ENABLED:-0}" "$ENV_FILE"
+    if [[ "${AGENT_SCHEDULE_WORKER_ENABLED:-0}" == 1 ]]; then printf '%s\0' "$SCHEDULE_ENV_FILE"; fi
+    if [[ "${AGENT_NOTIFICATION_DISPATCH_ENABLED:-0}" == 1 ]]; then printf '%s\0' "$NOTIFY_ENV_FILE"; fi
+    if [[ "${AGENT_SURFACE_WORKER_ENABLED:-0}" == 1 ]]; then printf '%s\0' "$SURFACE_ENV_FILE"; fi
+    if [[ "${AGENT_CALL_ENABLED:-0}" == 1 ]]; then printf '%s\0' "$CALL_ENV_FILE"; fi
+    if [[ "${AGENT_CALL_INGRESS_ENABLED:-0}" == 1 ]]; then printf '%s\0' "$CALL_INGRESS_ENV_FILE"; fi
+  } | sha256sum | cut -d' ' -f1
 }
 
 select_enabled_units() {
@@ -264,6 +271,224 @@ select_enabled_units() {
   if [[ "${AGENT_CALL_ENABLED:-0}" == 1 ]]; then
     CALL_UNITS=(veetbot-call)
     if [[ "${AGENT_CALL_INGRESS_ENABLED:-0}" == 1 ]]; then CALL_UNITS+=(veetbot-call-ingress); fi
+  fi
+}
+
+# These inputs are reread by systemd. Use the same checks when resuming
+# activation, before restarting any unit with current host configuration.
+validate_live_environment() {
+  # shellcheck disable=SC1090
+  . "$STAGE/.owner-scopes.env"
+  export AUTH_SCOPES
+  export AGENT_EXECUTION_SERVICE_SOCKET="$EXECUTION_SERVICE_SOCKET"
+  export BROWSER_PROFILE_CONTROL_PLANE_CREDENTIAL_FILE="$BROWSER_CONTROL_CREDENTIAL_FILE"
+  [[ -n "${AUTH_TOKEN:-}" ]] || fail "AUTH_TOKEN is required for the API contract probe"
+  [[ "${BROWSER_PROFILE_SERVICE_AUTH_FILE:-}" = /* ]] || fail \
+    "BROWSER_PROFILE_SERVICE_AUTH_FILE must be an absolute path"
+  [[ -f "$BROWSER_PROFILE_SERVICE_AUTH_FILE" ]] || fail \
+    "BROWSER_PROFILE_SERVICE_AUTH_FILE must name an existing regular file"
+  [[ ! -L "$BROWSER_PROFILE_SERVICE_AUTH_FILE" ]] || fail \
+    "BROWSER_PROFILE_SERVICE_AUTH_FILE must not be a symlink"
+  [[ "${BROWSER_PROFILE_SESSION_SECRET_FILE:-}" = /* ]] || fail \
+    "BROWSER_PROFILE_SESSION_SECRET_FILE must be an absolute path"
+  [[ -f "$BROWSER_PROFILE_SESSION_SECRET_FILE" ]] || fail \
+    "BROWSER_PROFILE_SESSION_SECRET_FILE must name an existing regular file"
+  [[ ! -L "$BROWSER_PROFILE_SESSION_SECRET_FILE" ]] || fail \
+    "BROWSER_PROFILE_SESSION_SECRET_FILE must not be a symlink"
+  [[ "$BROWSER_CONTROL_CREDENTIAL_FILE" = /* ]] || fail \
+    "VEETBOT_BROWSER_CONTROL_PLANE_CREDENTIAL_FILE must be an absolute path: $BROWSER_CONTROL_CREDENTIAL_FILE"
+  [[ -f "$BROWSER_CONTROL_CREDENTIAL_FILE" ]] || fail \
+    "VEETBOT_BROWSER_CONTROL_PLANE_CREDENTIAL_FILE must name an existing regular file: $BROWSER_CONTROL_CREDENTIAL_FILE"
+  [[ ! -L "$BROWSER_CONTROL_CREDENTIAL_FILE" ]] || fail \
+    "VEETBOT_BROWSER_CONTROL_PLANE_CREDENTIAL_FILE must not be a symlink: $BROWSER_CONTROL_CREDENTIAL_FILE"
+  [[ "${BROWSER_PROFILE_CEREMONY_BASE_URL:-}" =~ ^https://[^/?#[:space:]]+/?$ ]] || fail \
+    "BROWSER_PROFILE_CEREMONY_BASE_URL must be one HTTPS origin"
+  [[ "${BROWSER_PROFILE_DEVICE_SIGN_IN_ENABLED:-true}" =~ ^(true|false)$ ]] || fail \
+    "BROWSER_PROFILE_DEVICE_SIGN_IN_ENABLED must be true or false"
+  [[ "${BROWSER_PROFILE_KEY_DIR:-}" = /* ]] || fail \
+    "BROWSER_PROFILE_KEY_DIR must be an absolute path"
+  [[ -d "$BROWSER_PROFILE_KEY_DIR" ]] || fail \
+    "BROWSER_PROFILE_KEY_DIR must name an existing directory"
+  [[ ! -L "$BROWSER_PROFILE_KEY_DIR" ]] || fail \
+    "BROWSER_PROFILE_KEY_DIR must not be a symlink"
+  profile_overlays
+  [[ "${AGENT_SCHEDULE_API_ENABLED:-0}" =~ ^[01]$ ]] || fail \
+    "AGENT_SCHEDULE_API_ENABLED must be 0 or 1"
+  [[ "${AGENT_SCHEDULE_WORKER_ENABLED:-0}" =~ ^[01]$ ]] || fail \
+    "AGENT_SCHEDULE_WORKER_ENABLED must be 0 or 1"
+  [[ "${AGENT_SCHEDULE_API_ENABLED:-0}" == "${AGENT_SCHEDULE_WORKER_ENABLED:-0}" ]] || fail \
+    "schedule API and worker flags must be enabled or disabled together"
+  if [[ "${AGENT_SCHEDULE_WORKER_ENABLED:-0}" == "1" ]]; then
+    [[ "$SCHEDULE_ENV_FILE" =~ ^/[^[:space:]]+$ ]] || fail \
+      "VEETBOT_SCHEDULE_ENV_FILE must be an absolute path without whitespace"
+    [[ -f "$SCHEDULE_ENV_FILE" ]] || fail \
+      "schedule worker environment does not exist: $SCHEDULE_ENV_FILE"
+    [[ ! -L "$SCHEDULE_ENV_FILE" ]] || fail \
+      "schedule worker environment must not be a symlink"
+  fi
+  [[ "${AGENT_NOTIFICATION_API_ENABLED:-0}" =~ ^[01]$ ]] || fail \
+    "AGENT_NOTIFICATION_API_ENABLED must be 0 or 1"
+  [[ "${AGENT_NOTIFICATION_DISPATCH_ENABLED:-0}" =~ ^[01]$ ]] || fail \
+    "AGENT_NOTIFICATION_DISPATCH_ENABLED must be 0 or 1"
+  [[ "${AGENT_NOTIFICATION_API_ENABLED:-0}" == \
+    "${AGENT_NOTIFICATION_DISPATCH_ENABLED:-0}" ]] || fail \
+    "notification API and dispatch flags must be enabled or disabled together"
+  if [[ "${AGENT_SCHEDULE_WORKER_ENABLED:-0}" == "1" ]]; then
+    SCHEDULE_NOTIFICATION_API_FLAG="$(
+      environment_flag "$SCHEDULE_ENV_FILE" AGENT_NOTIFICATION_API_ENABLED
+    )"
+    SCHEDULE_NOTIFICATION_DISPATCH_FLAG="$(
+      environment_flag "$SCHEDULE_ENV_FILE" AGENT_NOTIFICATION_DISPATCH_ENABLED
+    )"
+    [[ "$SCHEDULE_NOTIFICATION_API_FLAG" =~ ^[01]$ ]] || fail \
+      "schedule worker AGENT_NOTIFICATION_API_ENABLED must be 0 or 1"
+    [[ "$SCHEDULE_NOTIFICATION_DISPATCH_FLAG" =~ ^[01]$ ]] || fail \
+      "schedule worker AGENT_NOTIFICATION_DISPATCH_ENABLED must be 0 or 1"
+    [[ "$SCHEDULE_NOTIFICATION_API_FLAG" == \
+      "$SCHEDULE_NOTIFICATION_DISPATCH_FLAG" ]] || fail \
+      "schedule worker notification API and dispatch flags must change together"
+    [[ "$SCHEDULE_NOTIFICATION_API_FLAG" == \
+      "${AGENT_NOTIFICATION_API_ENABLED:-0}" ]] || fail \
+      "schedule worker notification flags must match the application notification flags"
+    # The scheduler vouches for a feed schedule's Cockpit scopes only under the
+    # application's Cockpit flag (docs/plan/scheduling.md).
+    [[ "$(environment_flag "$SCHEDULE_ENV_FILE" AGENT_COCKPIT_ENABLED)" == \
+      "${AGENT_COCKPIT_ENABLED:-0}" ]] || fail \
+      "schedule worker AGENT_COCKPIT_ENABLED must match the application environment"
+    # Likewise a schedule that names Scale VP keeps its scope only under this flag.
+    [[ "$(environment_flag "$SCHEDULE_ENV_FILE" AGENT_SVP_ENABLED)" == \
+      "${AGENT_SVP_ENABLED:-0}" ]] || fail \
+      "schedule worker AGENT_SVP_ENABLED must match the application environment"
+    [[ "$(environment_flag "$SCHEDULE_ENV_FILE" AGENT_CALENDAR_ENABLED)" == \
+      "${AGENT_CALENDAR_ENABLED:-0}" ]] || fail \
+      "schedule worker AGENT_CALENDAR_ENABLED must match the application environment"
+  fi
+  if [[ "${AGENT_NOTIFICATION_DISPATCH_ENABLED:-0}" == "1" ]]; then
+    [[ "$NOTIFY_ENV_FILE" =~ ^/[^[:space:]]+$ ]] || fail \
+      "VEETBOT_NOTIFY_ENV_FILE must be an absolute path without whitespace"
+    [[ -f "$NOTIFY_ENV_FILE" ]] || fail \
+      "notification worker environment does not exist: $NOTIFY_ENV_FILE"
+    [[ ! -L "$NOTIFY_ENV_FILE" ]] || fail \
+      "notification worker environment must not be a symlink"
+  fi
+  [[ "${AGENT_SURFACE_API_ENABLED:-0}" =~ ^[01]$ ]] || fail \
+    "AGENT_SURFACE_API_ENABLED must be 0 or 1"
+  [[ "${AGENT_SURFACE_WORKER_ENABLED:-0}" =~ ^[01]$ ]] || fail \
+    "AGENT_SURFACE_WORKER_ENABLED must be 0 or 1"
+  [[ "${AGENT_SURFACE_WHATSAPP_ENABLED:-0}" =~ ^[01]$ ]] || fail \
+    "AGENT_SURFACE_WHATSAPP_ENABLED must be 0 or 1"
+  [[ "${AGENT_SURFACE_API_ENABLED:-0}" == "${AGENT_SURFACE_WORKER_ENABLED:-0}" ]] || fail \
+    "surface API and worker flags must be enabled or disabled together"
+  if [[ "${AGENT_SURFACE_WHATSAPP_ENABLED:-0}" == "1" \
+    && "${AGENT_SURFACE_WORKER_ENABLED:-0}" != "1" ]]; then
+    fail "WhatsApp requires the surface API and worker"
+  fi
+  if [[ "${AGENT_SURFACE_WORKER_ENABLED:-0}" == "1" ]]; then
+    [[ "$SURFACE_ENV_FILE" =~ ^/[^[:space:]]+$ ]] || fail \
+      "VEETBOT_SURFACE_ENV_FILE must be an absolute path without whitespace"
+    [[ -f "$SURFACE_ENV_FILE" ]] || fail \
+      "surface worker environment does not exist: $SURFACE_ENV_FILE"
+    [[ ! -L "$SURFACE_ENV_FILE" ]] || fail \
+      "surface worker environment must not be a symlink"
+    for flag in AGENT_SURFACE_API_ENABLED AGENT_SURFACE_WORKER_ENABLED \
+      AGENT_SURFACE_WHATSAPP_ENABLED; do
+      surface_flag="$(environment_flag "$SURFACE_ENV_FILE" "$flag")"
+      [[ "$surface_flag" == "$(environment_flag "$ENV_FILE" "$flag")" ]] || fail \
+        "surface worker $flag must match the application environment"
+    done
+    for credential_variable in AGENT_SURFACE_TELEGRAM_TOKEN_FILE; do
+      credential_file="$(environment_flag "$SURFACE_ENV_FILE" "$credential_variable")"
+      [[ "$credential_file" =~ ^/[^[:space:]]+$ ]] || fail \
+        "surface worker $credential_variable must be an absolute path"
+      [[ -f "$credential_file" && ! -L "$credential_file" ]] || fail \
+        "surface worker $credential_variable must name a non-symlink regular file"
+    done
+    if [[ "${AGENT_SURFACE_WHATSAPP_ENABLED:-0}" == "1" ]]; then
+      for credential_variable in AGENT_SURFACE_WHATSAPP_TOKEN_FILE \
+        AGENT_SURFACE_WHATSAPP_APP_SECRET_FILE \
+        AGENT_SURFACE_WHATSAPP_VERIFY_TOKEN_FILE; do
+        credential_file="$(environment_flag "$SURFACE_ENV_FILE" "$credential_variable")"
+        [[ "$credential_file" =~ ^/[^[:space:]]+$ ]] || fail \
+          "surface worker $credential_variable must be an absolute path"
+        [[ -f "$credential_file" && ! -L "$credential_file" ]] || fail \
+          "surface worker $credential_variable must name a non-symlink regular file"
+      done
+      for setting in AGENT_SURFACE_WHATSAPP_PHONE_NUMBER_ID \
+        AGENT_SURFACE_WHATSAPP_GRAPH_API_VERSION; do
+        [[ -n "$(environment_flag "$SURFACE_ENV_FILE" "$setting")" ]] || fail \
+          "surface worker $setting must be configured"
+      done
+    fi
+  fi
+  for flag in AGENT_CALL_ENABLED AGENT_CALL_INGRESS_ENABLED AGENT_CALL_NOTIFICATIONS_ENABLED; do
+    [[ "${!flag:-0}" =~ ^[01]$ ]] || fail "$flag must be 0 or 1"
+  done
+  if [[ "${AGENT_CALL_ENABLED:-0}" == "0" && ( "${AGENT_CALL_INGRESS_ENABLED:-0}" == "1" || "${AGENT_CALL_NOTIFICATIONS_ENABLED:-0}" == "1" ) ]]; then
+    fail "calling ingress and notifications require calling to be enabled"
+  fi
+  if [[ "${AGENT_CALL_ENABLED:-0}" == "1" ]]; then
+    for calling_unit in "${CALL_UNITS[@]}"; do
+      calling_env="$CALL_ENV_FILE"
+      if [[ "$calling_unit" == "veetbot-call-ingress" ]]; then calling_env="$CALL_INGRESS_ENV_FILE"; fi
+      [[ -f "$calling_env" ]] || fail "calling role environment is missing"
+      # The deploy user reads role environments and inspects credentials without
+      # sudo; docs/bland-setup.md prescribes the permissions this relies on.
+      [[ -r "$calling_env" ]] || fail \
+        "calling role environment is not readable by the deploy user: $calling_env"
+      for binding in AGENT_CALL_ENABLED AGENT_CALL_INGRESS_ENABLED AGENT_CALL_NOTIFICATIONS_ENABLED \
+        AUTH_TENANT_ID AUTH_PRINCIPAL_ID BLAND_CONFIGURATION_FILE; do
+        [[ "$(environment_flag "$calling_env" "$binding")" == "$(environment_flag "$ENV_FILE" "$binding")" ]] || fail "calling role $binding must match the application environment"
+      done
+      [[ "$(environment_flag "$calling_env" AUTH_TOKEN)" == "0" ]] || fail "calling roles must not contain an owner bearer"
+      calling_path_setting=BLAND_API_KEY_FILE
+      calling_credential_owner=veetbot
+      if [[ "$calling_unit" == "veetbot-call-ingress" ]]; then
+        calling_path_setting=BLAND_WEBHOOK_SECRET_FILE
+        calling_credential_owner=veetbot-call-ingress
+        [[ "$(environment_flag "$calling_env" BLAND_API_KEY_FILE)" == "0" ]] || fail "calling ingress must not contain the provider credential path"
+      fi
+      calling_path="$(environment_flag "$calling_env" "$calling_path_setting")"
+      calling_directory="$(dirname -- "$calling_path")"
+      if [[ "$calling_path" == /* && -d "$calling_directory" && ! -x "$calling_directory" ]]; then
+        fail "calling role credential directory is not traversable by the deploy user: $calling_directory"
+      fi
+      [[ "$calling_path" == /* && -f "$calling_path" && ! -L "$calling_path" ]] || fail "calling role private credential file is missing or invalid"
+      [[ "$(stat -c '%U:%a' -- "$calling_path" 2>/dev/null)" == "$calling_credential_owner:600" ]] || fail "calling role private credential file is missing or invalid"
+      [[ "$(getfacl -cp -- "$calling_path" 2>/dev/null)" == $'user::rw-\ngroup::---\nother::---' ]] || fail "calling role private credential file is missing or invalid"
+    done
+  fi
+}
+
+validate_deployment() {
+  export VEETBOT_RELEASE_ID="$RELEASE_ID"
+  export AGENT_SANDBOX_IMAGE="$RELEASE_IMAGE"
+  export AGENT_COCKPIT_BUILDER_IMAGE="$BUILDER_RELEASE_IMAGE"
+  export AGENT_CODE_SANDBOX_IMAGE="$CODE_SANDBOX_RELEASE_IMAGE"
+  "$STAGE/.venv/bin/python" scripts/check_production_deployment.py --skip-database
+}
+
+validate_database_roles() {
+  if [[ "${AGENT_SCHEDULE_WORKER_ENABLED:-0}" == "1" ]]; then
+    if ! (
+      set -a
+      # shellcheck disable=SC1090
+      . "$SCHEDULE_ENV_FILE"
+      set +a
+      "$STAGE/.venv/bin/python" -m scripts.check_schedule_database_permissions
+    ); then
+      fail "schedule database role does not satisfy the materialization contract"
+    fi
+  fi
+  if [[ "${AGENT_SURFACE_WORKER_ENABLED:-0}" == "1" ]]; then
+    if ! (
+      set -a
+      # shellcheck disable=SC1090
+      . "$SURFACE_ENV_FILE"
+      set +a
+      "$STAGE/.venv/bin/python" -m scripts.check_surface_database_permissions
+    ); then
+      fail "surface database role does not satisfy its least-privilege allowlist"
+    fi
   fi
 }
 
@@ -429,19 +654,25 @@ if [[ "$RELEASE_ID" == "$ACTIVE_RELEASE_ID" ]]; then
   . "$ENV_FILE"
   set +a
   mapfile -t checkpoint <"$ACTIVATION_MARKER"
-  [[ "${#checkpoint[@]}" == 2 && "${checkpoint[1]}" == "$(activation_flags)" ]] || refuse_activation \
+  [[ "${#checkpoint[@]}" == 2 && "${checkpoint[1]}" == "$(activation_identity)" ]] || refuse_activation \
     "the selected release's activation settings changed; restore the admitted settings before retrying"
   if [[ -n "${checkpoint[0]}" ]]; then
     [[ "${checkpoint[0]}" =~ $RELEASE_PATTERN ]] || fail "invalid predecessor in activation checkpoint"
     PREVIOUS_RELEASE="$RELEASES_DIR/${checkpoint[0]}"
   fi
   select_enabled_units
+  validate_live_environment
+  validate_deployment
   HANDOFF_ATTEMPT="$STAGE/.venv/recall-handoff-attempt"
   COCKPIT_RUNTIME_DIR="${AGENT_ARTIFACT_ROOT:-/var/lib/veetbot/artifacts}/cockpit-runtime"
   COCKPIT_RUNTIME_STAGE="$STAGE/.cockpit-runtime"
   timeout --kill-after=5s 30s "$STAGE/.venv/bin/alembic" \
     -x "verify_project_catalogs=${AGENT_RECORDS_ENABLED:-0}" current --check-heads || refuse_activation \
     "could not verify the selected database schema; the activation checkpoint is retained"
+  stop_run_workers
+  validate_database_roles
+  "$STAGE/.venv/bin/python" scripts/check_provider_pins.py || fail \
+    "the selected provider registry cannot resume active runs"
   finish_activation
   exit 0
 fi
@@ -550,189 +781,10 @@ done
 # Generate before preflight, but activate only with this release's current
 # symlink. Restricted role environments never load this owner-only file.
 bash deploy/app/owner-scopes.sh deploy/veetbot.env.example >"$STAGE/.owner-scopes.env"
-# shellcheck disable=SC1090
-. "$STAGE/.owner-scopes.env"
-export AUTH_SCOPES
-export AGENT_EXECUTION_SERVICE_SOCKET="$EXECUTION_SERVICE_SOCKET"
-export BROWSER_PROFILE_CONTROL_PLANE_CREDENTIAL_FILE="$BROWSER_CONTROL_CREDENTIAL_FILE"
-[[ -n "${AUTH_TOKEN:-}" ]] || fail "AUTH_TOKEN is required for the API contract probe"
-[[ "${BROWSER_PROFILE_SERVICE_AUTH_FILE:-}" = /* ]] || fail \
-  "BROWSER_PROFILE_SERVICE_AUTH_FILE must be an absolute path"
-[[ -f "$BROWSER_PROFILE_SERVICE_AUTH_FILE" ]] || fail \
-  "BROWSER_PROFILE_SERVICE_AUTH_FILE must name an existing regular file"
-[[ ! -L "$BROWSER_PROFILE_SERVICE_AUTH_FILE" ]] || fail \
-  "BROWSER_PROFILE_SERVICE_AUTH_FILE must not be a symlink"
-[[ "${BROWSER_PROFILE_SESSION_SECRET_FILE:-}" = /* ]] || fail \
-  "BROWSER_PROFILE_SESSION_SECRET_FILE must be an absolute path"
-[[ -f "$BROWSER_PROFILE_SESSION_SECRET_FILE" ]] || fail \
-  "BROWSER_PROFILE_SESSION_SECRET_FILE must name an existing regular file"
-[[ ! -L "$BROWSER_PROFILE_SESSION_SECRET_FILE" ]] || fail \
-  "BROWSER_PROFILE_SESSION_SECRET_FILE must not be a symlink"
-[[ "$BROWSER_CONTROL_CREDENTIAL_FILE" = /* ]] || fail \
-  "VEETBOT_BROWSER_CONTROL_PLANE_CREDENTIAL_FILE must be an absolute path: $BROWSER_CONTROL_CREDENTIAL_FILE"
-[[ -f "$BROWSER_CONTROL_CREDENTIAL_FILE" ]] || fail \
-  "VEETBOT_BROWSER_CONTROL_PLANE_CREDENTIAL_FILE must name an existing regular file: $BROWSER_CONTROL_CREDENTIAL_FILE"
-[[ ! -L "$BROWSER_CONTROL_CREDENTIAL_FILE" ]] || fail \
-  "VEETBOT_BROWSER_CONTROL_PLANE_CREDENTIAL_FILE must not be a symlink: $BROWSER_CONTROL_CREDENTIAL_FILE"
-[[ "${BROWSER_PROFILE_CEREMONY_BASE_URL:-}" =~ ^https://[^/?#[:space:]]+/?$ ]] || fail \
-  "BROWSER_PROFILE_CEREMONY_BASE_URL must be one HTTPS origin"
-[[ "${BROWSER_PROFILE_DEVICE_SIGN_IN_ENABLED:-true}" =~ ^(true|false)$ ]] || fail \
-  "BROWSER_PROFILE_DEVICE_SIGN_IN_ENABLED must be true or false"
-[[ "${BROWSER_PROFILE_KEY_DIR:-}" = /* ]] || fail \
-  "BROWSER_PROFILE_KEY_DIR must be an absolute path"
-[[ -d "$BROWSER_PROFILE_KEY_DIR" ]] || fail \
-  "BROWSER_PROFILE_KEY_DIR must name an existing directory"
-[[ ! -L "$BROWSER_PROFILE_KEY_DIR" ]] || fail \
-  "BROWSER_PROFILE_KEY_DIR must not be a symlink"
-profile_overlays
-[[ "${AGENT_SCHEDULE_API_ENABLED:-0}" =~ ^[01]$ ]] || fail \
-  "AGENT_SCHEDULE_API_ENABLED must be 0 or 1"
-[[ "${AGENT_SCHEDULE_WORKER_ENABLED:-0}" =~ ^[01]$ ]] || fail \
-  "AGENT_SCHEDULE_WORKER_ENABLED must be 0 or 1"
-[[ "${AGENT_SCHEDULE_API_ENABLED:-0}" == "${AGENT_SCHEDULE_WORKER_ENABLED:-0}" ]] || fail \
-  "schedule API and worker flags must be enabled or disabled together"
-if [[ "${AGENT_SCHEDULE_WORKER_ENABLED:-0}" == "1" ]]; then
-  [[ "$SCHEDULE_ENV_FILE" =~ ^/[^[:space:]]+$ ]] || fail \
-    "VEETBOT_SCHEDULE_ENV_FILE must be an absolute path without whitespace"
-  [[ -f "$SCHEDULE_ENV_FILE" ]] || fail \
-    "schedule worker environment does not exist: $SCHEDULE_ENV_FILE"
-  [[ ! -L "$SCHEDULE_ENV_FILE" ]] || fail \
-    "schedule worker environment must not be a symlink"
-fi
-[[ "${AGENT_NOTIFICATION_API_ENABLED:-0}" =~ ^[01]$ ]] || fail \
-  "AGENT_NOTIFICATION_API_ENABLED must be 0 or 1"
-[[ "${AGENT_NOTIFICATION_DISPATCH_ENABLED:-0}" =~ ^[01]$ ]] || fail \
-  "AGENT_NOTIFICATION_DISPATCH_ENABLED must be 0 or 1"
-[[ "${AGENT_NOTIFICATION_API_ENABLED:-0}" == \
-  "${AGENT_NOTIFICATION_DISPATCH_ENABLED:-0}" ]] || fail \
-  "notification API and dispatch flags must be enabled or disabled together"
-if [[ "${AGENT_SCHEDULE_WORKER_ENABLED:-0}" == "1" ]]; then
-  SCHEDULE_NOTIFICATION_API_FLAG="$(
-    environment_flag "$SCHEDULE_ENV_FILE" AGENT_NOTIFICATION_API_ENABLED
-  )"
-  SCHEDULE_NOTIFICATION_DISPATCH_FLAG="$(
-    environment_flag "$SCHEDULE_ENV_FILE" AGENT_NOTIFICATION_DISPATCH_ENABLED
-  )"
-  [[ "$SCHEDULE_NOTIFICATION_API_FLAG" =~ ^[01]$ ]] || fail \
-    "schedule worker AGENT_NOTIFICATION_API_ENABLED must be 0 or 1"
-  [[ "$SCHEDULE_NOTIFICATION_DISPATCH_FLAG" =~ ^[01]$ ]] || fail \
-    "schedule worker AGENT_NOTIFICATION_DISPATCH_ENABLED must be 0 or 1"
-  [[ "$SCHEDULE_NOTIFICATION_API_FLAG" == \
-    "$SCHEDULE_NOTIFICATION_DISPATCH_FLAG" ]] || fail \
-    "schedule worker notification API and dispatch flags must change together"
-  [[ "$SCHEDULE_NOTIFICATION_API_FLAG" == \
-    "${AGENT_NOTIFICATION_API_ENABLED:-0}" ]] || fail \
-    "schedule worker notification flags must match the application notification flags"
-  # The scheduler vouches for a feed schedule's Cockpit scopes only under the
-  # application's Cockpit flag (docs/plan/scheduling.md).
-  [[ "$(environment_flag "$SCHEDULE_ENV_FILE" AGENT_COCKPIT_ENABLED)" == \
-    "${AGENT_COCKPIT_ENABLED:-0}" ]] || fail \
-    "schedule worker AGENT_COCKPIT_ENABLED must match the application environment"
-  # Likewise a schedule that names Scale VP keeps its scope only under this flag.
-  [[ "$(environment_flag "$SCHEDULE_ENV_FILE" AGENT_SVP_ENABLED)" == \
-    "${AGENT_SVP_ENABLED:-0}" ]] || fail \
-    "schedule worker AGENT_SVP_ENABLED must match the application environment"
-  [[ "$(environment_flag "$SCHEDULE_ENV_FILE" AGENT_CALENDAR_ENABLED)" == \
-    "${AGENT_CALENDAR_ENABLED:-0}" ]] || fail \
-    "schedule worker AGENT_CALENDAR_ENABLED must match the application environment"
-fi
-if [[ "${AGENT_NOTIFICATION_DISPATCH_ENABLED:-0}" == "1" ]]; then
-  [[ "$NOTIFY_ENV_FILE" =~ ^/[^[:space:]]+$ ]] || fail \
-    "VEETBOT_NOTIFY_ENV_FILE must be an absolute path without whitespace"
-  [[ -f "$NOTIFY_ENV_FILE" ]] || fail \
-    "notification worker environment does not exist: $NOTIFY_ENV_FILE"
-  [[ ! -L "$NOTIFY_ENV_FILE" ]] || fail \
-    "notification worker environment must not be a symlink"
-fi
-[[ "${AGENT_SURFACE_API_ENABLED:-0}" =~ ^[01]$ ]] || fail \
-  "AGENT_SURFACE_API_ENABLED must be 0 or 1"
-[[ "${AGENT_SURFACE_WORKER_ENABLED:-0}" =~ ^[01]$ ]] || fail \
-  "AGENT_SURFACE_WORKER_ENABLED must be 0 or 1"
-[[ "${AGENT_SURFACE_WHATSAPP_ENABLED:-0}" =~ ^[01]$ ]] || fail \
-  "AGENT_SURFACE_WHATSAPP_ENABLED must be 0 or 1"
+validate_live_environment
 printf 'AGENT_SURFACE_WHATSAPP_ENABLED=%s\n' \
   "${AGENT_SURFACE_WHATSAPP_ENABLED:-0}" >>"$STAGE/.release.env"
-[[ "${AGENT_SURFACE_API_ENABLED:-0}" == "${AGENT_SURFACE_WORKER_ENABLED:-0}" ]] || fail \
-  "surface API and worker flags must be enabled or disabled together"
-if [[ "${AGENT_SURFACE_WHATSAPP_ENABLED:-0}" == "1" \
-  && "${AGENT_SURFACE_WORKER_ENABLED:-0}" != "1" ]]; then
-  fail "WhatsApp requires the surface API and worker"
-fi
-if [[ "${AGENT_SURFACE_WORKER_ENABLED:-0}" == "1" ]]; then
-  [[ "$SURFACE_ENV_FILE" =~ ^/[^[:space:]]+$ ]] || fail \
-    "VEETBOT_SURFACE_ENV_FILE must be an absolute path without whitespace"
-  [[ -f "$SURFACE_ENV_FILE" ]] || fail \
-    "surface worker environment does not exist: $SURFACE_ENV_FILE"
-  [[ ! -L "$SURFACE_ENV_FILE" ]] || fail \
-    "surface worker environment must not be a symlink"
-  for flag in AGENT_SURFACE_API_ENABLED AGENT_SURFACE_WORKER_ENABLED \
-    AGENT_SURFACE_WHATSAPP_ENABLED; do
-    surface_flag="$(environment_flag "$SURFACE_ENV_FILE" "$flag")"
-    [[ "$surface_flag" == "$(environment_flag "$ENV_FILE" "$flag")" ]] || fail \
-      "surface worker $flag must match the application environment"
-  done
-  for credential_variable in AGENT_SURFACE_TELEGRAM_TOKEN_FILE; do
-    credential_file="$(environment_flag "$SURFACE_ENV_FILE" "$credential_variable")"
-    [[ "$credential_file" =~ ^/[^[:space:]]+$ ]] || fail \
-      "surface worker $credential_variable must be an absolute path"
-    [[ -f "$credential_file" && ! -L "$credential_file" ]] || fail \
-      "surface worker $credential_variable must name a non-symlink regular file"
-  done
-  if [[ "${AGENT_SURFACE_WHATSAPP_ENABLED:-0}" == "1" ]]; then
-    for credential_variable in AGENT_SURFACE_WHATSAPP_TOKEN_FILE \
-      AGENT_SURFACE_WHATSAPP_APP_SECRET_FILE \
-      AGENT_SURFACE_WHATSAPP_VERIFY_TOKEN_FILE; do
-      credential_file="$(environment_flag "$SURFACE_ENV_FILE" "$credential_variable")"
-      [[ "$credential_file" =~ ^/[^[:space:]]+$ ]] || fail \
-        "surface worker $credential_variable must be an absolute path"
-      [[ -f "$credential_file" && ! -L "$credential_file" ]] || fail \
-        "surface worker $credential_variable must name a non-symlink regular file"
-    done
-    for setting in AGENT_SURFACE_WHATSAPP_PHONE_NUMBER_ID \
-      AGENT_SURFACE_WHATSAPP_GRAPH_API_VERSION; do
-      [[ -n "$(environment_flag "$SURFACE_ENV_FILE" "$setting")" ]] || fail \
-        "surface worker $setting must be configured"
-    done
-  fi
-fi
-for flag in AGENT_CALL_ENABLED AGENT_CALL_INGRESS_ENABLED AGENT_CALL_NOTIFICATIONS_ENABLED; do
-  [[ "${!flag:-0}" =~ ^[01]$ ]] || fail "$flag must be 0 or 1"
-done
-if [[ "${AGENT_CALL_ENABLED:-0}" == "0" && ( "${AGENT_CALL_INGRESS_ENABLED:-0}" == "1" || "${AGENT_CALL_NOTIFICATIONS_ENABLED:-0}" == "1" ) ]]; then
-  fail "calling ingress and notifications require calling to be enabled"
-fi
 printf 'AGENT_CALL_INGRESS_ENABLED=%s\n' "${AGENT_CALL_INGRESS_ENABLED:-0}" >>"$STAGE/.release.env"
-if [[ "${AGENT_CALL_ENABLED:-0}" == "1" ]]; then
-  for calling_unit in "${CALL_UNITS[@]}"; do
-    calling_env="$CALL_ENV_FILE"
-    if [[ "$calling_unit" == "veetbot-call-ingress" ]]; then calling_env="$CALL_INGRESS_ENV_FILE"; fi
-    [[ -f "$calling_env" ]] || fail "calling role environment is missing"
-    # The deploy user reads role environments and inspects credentials without
-    # sudo; docs/bland-setup.md prescribes the permissions this relies on.
-    [[ -r "$calling_env" ]] || fail \
-      "calling role environment is not readable by the deploy user: $calling_env"
-    for binding in AGENT_CALL_ENABLED AGENT_CALL_INGRESS_ENABLED AGENT_CALL_NOTIFICATIONS_ENABLED \
-      AUTH_TENANT_ID AUTH_PRINCIPAL_ID BLAND_CONFIGURATION_FILE; do
-      [[ "$(environment_flag "$calling_env" "$binding")" == "$(environment_flag "$ENV_FILE" "$binding")" ]] || fail "calling role $binding must match the application environment"
-    done
-    [[ "$(environment_flag "$calling_env" AUTH_TOKEN)" == "0" ]] || fail "calling roles must not contain an owner bearer"
-    calling_path_setting=BLAND_API_KEY_FILE
-    calling_credential_owner=veetbot
-    if [[ "$calling_unit" == "veetbot-call-ingress" ]]; then
-      calling_path_setting=BLAND_WEBHOOK_SECRET_FILE
-      calling_credential_owner=veetbot-call-ingress
-      [[ "$(environment_flag "$calling_env" BLAND_API_KEY_FILE)" == "0" ]] || fail "calling ingress must not contain the provider credential path"
-    fi
-    calling_path="$(environment_flag "$calling_env" "$calling_path_setting")"
-    calling_directory="$(dirname -- "$calling_path")"
-    if [[ "$calling_path" == /* && -d "$calling_directory" && ! -x "$calling_directory" ]]; then
-      fail "calling role credential directory is not traversable by the deploy user: $calling_directory"
-    fi
-    [[ "$calling_path" == /* && -f "$calling_path" && ! -L "$calling_path" ]] || fail "calling role private credential file is missing or invalid"
-    [[ "$(stat -c '%U:%a' -- "$calling_path" 2>/dev/null)" == "$calling_credential_owner:600" ]] || fail "calling role private credential file is missing or invalid"
-    [[ "$(getfacl -cp -- "$calling_path" 2>/dev/null)" == $'user::rw-\ngroup::---\nother::---' ]] || fail "calling role private credential file is missing or invalid"
-  done
-fi
 if [[ -n "$PREVIOUS_RELEASE" ]]; then
   # Most incompatibilities are parked approvals. Reject before migrations,
   # container replacement or service interruption so the owner can finish them.
@@ -746,35 +798,10 @@ fi
 export BROWSER_PROFILE_SERVICE_IMAGE="$PROFILE_RELEASE_IMAGE"
 compose_up postgres
 
-export VEETBOT_RELEASE_ID="$RELEASE_ID"
-export AGENT_SANDBOX_IMAGE="$RELEASE_IMAGE"
-export AGENT_COCKPIT_BUILDER_IMAGE="$BUILDER_RELEASE_IMAGE"
-export AGENT_CODE_SANDBOX_IMAGE="$CODE_SANDBOX_RELEASE_IMAGE"
-"$STAGE/.venv/bin/python" scripts/check_production_deployment.py --skip-database
+validate_deployment
 touch "$MIGRATION_MARKER"
 "$STAGE/.venv/bin/alembic" -x "verify_project_catalogs=${AGENT_RECORDS_ENABLED:-0}" upgrade head
-if [[ "${AGENT_SCHEDULE_WORKER_ENABLED:-0}" == "1" ]]; then
-  if ! (
-    set -a
-    # shellcheck disable=SC1090
-    . "$SCHEDULE_ENV_FILE"
-    set +a
-    "$STAGE/.venv/bin/python" -m scripts.check_schedule_database_permissions
-  ); then
-    fail "schedule database role does not satisfy the materialization contract"
-  fi
-fi
-if [[ "${AGENT_SURFACE_WORKER_ENABLED:-0}" == "1" ]]; then
-  if ! (
-    set -a
-    # shellcheck disable=SC1090
-    . "$SURFACE_ENV_FILE"
-    set +a
-    "$STAGE/.venv/bin/python" -m scripts.check_surface_database_permissions
-  ); then
-    fail "surface database role does not satisfy its least-privilege allowlist"
-  fi
-fi
+validate_database_roles
 
 # The verifier and its interpreter are installed separately by the operator.
 # Never execute privileged Python from the candidate release or pass it paths.
@@ -880,7 +907,7 @@ fi
 
 # Persist the cutover intent before the first dependency switch. The current
 # symlink distinguishes recovery of the predecessor from finishing activation.
-printf '%s\n' "${PREVIOUS_RELEASE##*/}" "$(activation_flags)" >"$ACTIVATION_MARKER.next"
+printf '%s\n' "${PREVIOUS_RELEASE##*/}" "$(activation_identity)" >"$ACTIVATION_MARKER.next"
 mv -f -- "$ACTIVATION_MARKER.next" "$ACTIVATION_MARKER"
 compose_up browser-profile-service
 NEXT_CURRENT="$DEPLOY_ROOT/.current-$RELEASE_ID"

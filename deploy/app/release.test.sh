@@ -939,14 +939,15 @@ grep -Fq 'systemctl --no-pager --full status veetbot-execution' "$LOG_FILE"
 
 # Selection preceded the failed readiness check. A same-release retry must
 # finish the admitted activation without rebuilding or migrating live files.
-changed_records_env="$TEST_ROOT/records-disabled.env"
-sed 's/^AGENT_RECORDS_ENABLED=1$/AGENT_RECORDS_ENABLED=0/' "$ENV_FILE" >"$changed_records_env"
+cp "$ENV_FILE" "$TEST_ROOT/admitted-records.env"
 for fault in records_flag selected_schema; do
   : >"$LOG_FILE"
-  retry_env="$ENV_FILE"
-  refusal=""
-  if [[ "$fault" == records_flag ]]; then retry_env="$changed_records_env"; else refusal=preserved; fi
-  if VEETBOT_TEST_ENV_FILE="$retry_env" VEETBOT_TEST_CATALOG_REFUSAL="$refusal" \
+  refusal=preserved
+  if [[ "$fault" == records_flag ]]; then
+    sed 's/^AGENT_RECORDS_ENABLED=1$/AGENT_RECORDS_ENABLED=0/' "$TEST_ROOT/admitted-records.env" >"$ENV_FILE"
+    refusal=""
+  fi
+  if VEETBOT_TEST_CATALOG_REFUSAL="$refusal" \
       run_release "$unhealthy_id" >"$TEST_ROOT/$fault.out" 2>&1; then
     echo "A selected release resumed with an invalid database admission: $fault" >&2
     exit 1
@@ -955,6 +956,7 @@ for fault in records_flag selected_schema; do
   grep -Fq 'sudo systemctl stop veetbot-worker veetbot-async-worker' "$LOG_FILE"
   assert_log_lacks 'sudo systemctl restart'
   assert_log_lacks 'docker tag'
+  cp "$TEST_ROOT/admitted-records.env" "$ENV_FILE"
 done
 : >"$LOG_FILE"
 if ! run_release "$unhealthy_id" >"$TEST_ROOT/resume-activation.out" 2>&1; then
@@ -1349,6 +1351,40 @@ for unit_fault in inactive:veetbot-call-ingress restarted:veetbot-call; do
   grep -Fxq "systemctl --no-pager --full status $faulty_unit" "$LOG_FILE"
   unset VEETBOT_TEST_INACTIVE_UNIT VEETBOT_TEST_RESTARTED_UNIT
 done
+
+# A failed calling release remains selected. The units reread these role
+# environments on restart, so changed credentials must pass admission again.
+cp "$TEST_ROOT/call-worker.env" "$TEST_ROOT/admitted-call-worker.env"
+for drift in bearer credential redirected_role; do
+  retry_call_env="$TEST_ROOT/call-worker.env"
+  case "$drift" in
+    bearer)
+      printf 'AUTH_TOKEN=fixture-owner-token\n' >>"$TEST_ROOT/call-worker.env"
+      expected="calling roles must not contain an owner bearer"
+      ;;
+    credential)
+      chmod 0644 "$TEST_ROOT/bland-signing"
+      expected="calling role private credential file is missing or invalid"
+      ;;
+    redirected_role)
+      retry_call_env="$TEST_ROOT/admitted-call-worker.env"
+      expected="the selected release's activation settings changed"
+      ;;
+  esac
+  : >"$LOG_FILE"
+  if VEETBOT_TEST_ENV_FILE="$call_env" VEETBOT_TEST_CALL_ENV_FILE="$retry_call_env" run_release "$unit_fault_id" \
+      >"$TEST_ROOT/resume-calling-$drift.out" 2>&1; then
+    echo "A selected release restarted calling with invalid credentials: $drift" >&2
+    exit 1
+  fi
+  grep -Fq "$expected" "$TEST_ROOT/resume-calling-$drift.out"
+  [[ -f "$DEPLOY_ROOT/releases/$unit_fault_id/.activation-pending" ]]
+  assert_log_lacks 'systemctl restart'
+  cp "$TEST_ROOT/admitted-call-worker.env" "$TEST_ROOT/call-worker.env"
+  chmod 0600 "$TEST_ROOT/bland-signing"
+done
+VEETBOT_TEST_ENV_FILE="$call_env" run_release "$unit_fault_id" >"$TEST_ROOT/resume-calling.out" 2>&1
+grep -Fqx 'sudo systemctl restart veetbot-call-ingress' "$LOG_FILE"
 
 call_id="20260810-152300-0000027"
 make_stage "$call_id"

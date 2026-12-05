@@ -1205,7 +1205,9 @@ reused by failed-job reruns. Before switching the browser service, the deploy re
 predecessor, enabled services and records admission setting. An early failure
 restores the selected predecessor’s browser image. Once the candidate is selected,
 a change in admission settings or an unverifiable database head stops the run
-workers and retains the checkpoint. A successful retry finishes activation, including
+workers and retains the checkpoint. Before restarting services, a retry rechecks
+the admitted role environment paths, current credentials and database grants.
+A successful retry finishes activation, including
 the runtime manifest, image tags, service restarts and local readiness checks.
 Once those checks pass, a retry verifies the public identity without restarting services.
 Rerun the workflow from failed to complete delivery of the documentation, website
