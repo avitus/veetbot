@@ -749,6 +749,7 @@ assert_log_lacks 'sudo systemctl restart veetbot-worker veetbot-async-worker'
 assert_log_lacks 'profile deployment '
 grep -Fq 'roll forward' "$TEST_ROOT/recover-migration.out"
 [[ -d "$DEPLOY_ROOT/releases/$catalog_refusal_id" ]]
+grep -Fxq "$release_id" "$DEPLOY_ROOT/releases/$catalog_refusal_id/.migration-attempt"
 assert_other_release_refused "$catalog_refusal_id"
 : >"$LOG_FILE"
 if VEETBOT_TEST_OUTGOING_REVISION_MISMATCH=1 VEETBOT_TEST_CATALOG_REFUSAL=preserved \

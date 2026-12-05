@@ -168,6 +168,8 @@ write_stub docker '
     else
       exit 1
     fi
+  elif [[ "${1:-}" == image && "${2:-}" == inspect && "${3:-}" == "veetbot-browser-profile-service:$VEETBOT_TEST_TARGET_ID" ]]; then
+    exit 0
   elif [[ "${1:-}" == image && "${2:-}" == inspect ]]; then
     shift 2
     if [[ "${1:-}" == --format ]]; then
@@ -187,6 +189,11 @@ write_stub docker '
       exit 1
     fi
   elif [[ "${1:-}" == compose ]]; then
+    if [[ "${*: -1}" == browser-profile-service ]]; then
+      [[ "$BROWSER_PROFILE_SERVICE_IMAGE" == "veetbot-browser-profile-service:$VEETBOT_TEST_TARGET_ID" ]]
+      [[ -f "$VEETBOT_TEST_SERVICES_STOPPED" && "${VEETBOT_TEST_BROWSER_REFUSAL:-0}" == 0 ]]
+      exit
+    fi
     if [[ "${VEETBOT_TEST_REQUIRE_QUIESCED_QUERY:-0}" == 1 ]]; then
       [[ -f "$VEETBOT_TEST_SERVICES_STOPPED" ]]
     fi
@@ -709,5 +716,44 @@ run_rollback >"$TEST_ROOT/resumed-rollback.out" 2>&1
 [[ ! -f "$DEPLOY_ROOT/releases/$PREVIOUS_ID/.activation-pending" ]]
 [[ ! -f "$DEPLOY_ROOT/releases/$PREVIOUS_ID/.migration-attempt" ]]
 [[ ! -e "$DEPLOY_ROOT/shared/rollback-pending" ]]
+
+# The database advanced while current stayed on the predecessor.
+candidate_id=20260810-152300-2222222
+candidate="$DEPLOY_ROOT/releases/$candidate_id"
+mkdir -p "$candidate/.venv/bin"
+cp "$DEPLOY_ROOT/releases/$PREVIOUS_ID/.venv/bin/python" "$candidate/.venv/bin/"
+ln -s python "$candidate/.venv/bin/alembic"
+touch "$candidate/.activation-pending"
+printf 'VEETBOT_RELEASE_ID=%s\n' "$candidate_id" >"$candidate/.release.env"
+printf '%s\n' "$TARGET_ID" >"$candidate/.migration-attempt"
+export VEETBOT_ABANDON_RELEASE_ID="$candidate_id"
+catalog_preflight >"$TEST_ROOT/unselected-preflight.out" 2>&1 || {
+  echo "Could not verify an unselected candidate against its serving predecessor and database" >&2
+  exit 1
+}
+[[ ! -e "$DEPLOY_ROOT/shared/rollback-pending" ]]
+printf '%s\n' "$PREVIOUS_ID" >"$candidate/.migration-attempt"
+if catalog_preflight; then echo "Accepted the wrong predecessor" >&2; exit 1; fi
+printf '%s\n' "$TARGET_ID" >"$candidate/.migration-attempt"
+if VEETBOT_TEST_PREVIOUS_SCHEMA_COMPATIBILITY=incompatible catalog_preflight; then
+  echo "Accepted a candidate incompatible with the committed database" >&2
+  exit 1
+fi
+if run_rollback; then echo "Retired an unverified candidate" >&2; exit 1; fi
+if VEETBOT_TEST_INCOMPATIBLE_SCHEDULE_REVISIONS=1 catalog_preflight quiesced; then
+  echo "Accepted an unreadable schedule before abandoning a candidate" >&2
+  exit 1
+fi
+[[ ! -e "$DEPLOY_ROOT/shared/rollback-pending" ]]
+if VEETBOT_TEST_BROWSER_REFUSAL=1 catalog_preflight quiesced; then
+  echo "Abandoned the candidate without restoring the predecessor browser" >&2
+  exit 1
+fi
+[[ ! -e "$DEPLOY_ROOT/shared/rollback-pending" ]]
+catalog_preflight quiesced
+[[ "$(cat "$DEPLOY_ROOT/shared/rollback-pending")" == "$candidate_id $TARGET_ID" ]]
+unset VEETBOT_ABANDON_RELEASE_ID
+run_rollback
+[[ ! -e "$candidate/.migration-attempt" && ! -e "$DEPLOY_ROOT/shared/rollback-pending" ]]
 
 printf 'manual rollback tests passed\n'

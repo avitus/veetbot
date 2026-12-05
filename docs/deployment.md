@@ -1404,7 +1404,11 @@ release cannot serve project-table requests while the schema is parked.
    ```
 
    Save the complete Manual rollback Bash block below as `rollback.sh` in a
-   private directory and set its `target_id` once. From this locked shell run
+   private directory and set its `target_id` once. If migration committed
+   before the candidate became current, set `target_id` to the still-selected
+   predecessor and export `VEETBOT_ABANDON_RELEASE_ID` with the failed
+   candidate's exact release ID. Its migration checkpoint must name the
+   selected predecessor. From this locked shell run
    `VEETBOT_CATALOG_ROLLBACK_PREFLIGHT=1 bash ./rollback.sh` before stopping
    writers or changing the database. Continue only after it verifies the target
    release, website and documentation identities, target images and interpreter,
@@ -1441,9 +1445,12 @@ release cannot serve project-table requests while the schema is parked.
    COMMIT;
    ```
 
-3. Using the **outgoing** release and its migration environment, run
+3. Using the release whose interpreter verified the **committed project-table
+   revision** and its migration environment, run
    `alembic downgrade 87c6d4a82195`. Its restricted drop applies to the empty
-   schema. Verify the revision and the catalog OIDs under the parked name.
+   schema. For an unselected candidate, use that candidate's
+   `.venv/bin/alembic` from its release directory with the production database
+   environment. Verify the revision and the catalog OIDs under the parked name.
    Run `bash ./rollback.sh` from the same shell to switch to the verified
    artifacts. Its lock acquisition reuses descriptor 9 and its normal schema
    check requires the committed target revision. If the switch refuses or is
@@ -1544,6 +1551,8 @@ previous_target="$(readlink -f /opt/veetbot/current)"
 # Preserve the unfinished source identity even if a prior attempt already
 # switched current. The target must verify before its source can be retired.
 rollback_receipt=/opt/veetbot/shared/rollback-pending
+catalog_preflight="${VEETBOT_CATALOG_ROLLBACK_PREFLIGHT:-0}"
+requested_source="${VEETBOT_ABANDON_RELEASE_ID:-}"
 abandoned_id=""
 if test -f "$rollback_receipt"; then
   read -r abandoned_id intended_id extra <"$rollback_receipt"
@@ -1557,6 +1566,32 @@ elif test -f "$previous_target/.activation-pending" || test -f "$previous_target
   abandoned_id="${previous_target##*/}"
   [[ "$abandoned_id" =~ ^[0-9]{8}-[0-9]{6}-[0-9a-f]{7,40}$ && "$previous_target" == "/opt/veetbot/releases/$abandoned_id" ]]
 fi
+schema_source="$previous_target"
+if [[ -n "$requested_source" ]]; then
+  [[ "$requested_source" =~ ^[0-9]{8}-[0-9]{6}-[0-9a-f]{7,40}$ && "$requested_source" != "$target_id" \
+    && "$previous_target" == "$target" && ( -z "$abandoned_id" || "$requested_source" == "$abandoned_id" ) \
+    && ( "$catalog_preflight" != 0 || -f "$rollback_receipt" ) ]] || {
+    echo "Verify the unselected candidate from its selected predecessor before abandoning it." >&2
+    exit 1
+  }
+  abandoned_id="$requested_source"
+fi
+if [[ -n "$abandoned_id" && "$previous_target" == "$target" && "$catalog_preflight" != 0 ]]; then
+  schema_source="/opt/veetbot/releases/$abandoned_id"
+  [[ -d "$schema_source" && ! -L "$schema_source" && -x "$schema_source/.venv/bin/python" \
+    && -x "$schema_source/.venv/bin/alembic" ]]
+  grep -Fxq "VEETBOT_RELEASE_ID=$abandoned_id" "$schema_source/.release.env"
+  cmp -s "$schema_source/.migration-attempt" <(printf '%s\n' "$target_id") || {
+    echo "The candidate migration checkpoint does not identify the selected predecessor." >&2
+    exit 1
+  }
+fi
+for marker in /opt/veetbot/releases/*/.migration-attempt /opt/veetbot/releases/*/.activation-pending; do
+  [[ ! -f "$marker" || "${marker%/*}" == "/opt/veetbot/releases/$abandoned_id" ]] || {
+    echo "Identify the unfinished release at ${marker%/*} before rollback." >&2
+    exit 1
+  }
+done
 previous_docs_target="$(readlink -f /opt/veetbot/shared/docs/current)"
 previous_website_target="$(readlink -f /opt/veetbot/shared/website/current)"
 test -d "$previous_website_target"
@@ -1772,11 +1807,10 @@ trap rollback_on_exit EXIT
 # A target that expects an older schema revision cannot read the database
 # (its startup check refuses it), so refuse here, before any unit stops.
 target_schema_compatibility="$(schema_compatibility "$target")"
-catalog_preflight="${VEETBOT_CATALOG_ROLLBACK_PREFLIGHT:-0}"
 case "$catalog_preflight:$target_schema_compatibility" in
   0:compatible) ;;
   '1:incompatible f51e92b047c3 87c6d4a82195' | 'quiesced:incompatible f51e92b047c3 87c6d4a82195')
-    previous_schema_compatibility="$(schema_compatibility "$previous_target")"
+    previous_schema_compatibility="$(schema_compatibility "$schema_source")"
     test "$previous_schema_compatibility" = compatible
     test -n "$target_builder_image" && test -n "$target_code_sandbox_image" || {
       echo "The catalog rollback target requires its builder and code sandbox images." >&2
@@ -1794,6 +1828,26 @@ case "$catalog_preflight:$target_schema_compatibility" in
     exit 1
     ;;
 esac
+
+# A candidate can replace the browser container immediately before switching current.
+restore_preselection_browser() (
+  set -a
+  . "$environment_file"
+  set +a
+  cd "$target"
+  export BROWSER_PROFILE_SERVICE_IMAGE="veetbot-browser-profile-service:$target_id"
+  export BROWSER_PROFILE_CONTROL_PLANE_CREDENTIAL_FILE="${VEETBOT_BROWSER_CONTROL_PLANE_CREDENTIAL_FILE:-/etc/veetbot/secrets/browser-control-plane-credential}"
+  compose=(docker compose --env-file "$environment_file" --project-name "${COMPOSE_PROJECT_NAME:-veetbot}"
+    -f docker-compose.yml -f deploy/docker-compose.production.yml)
+  if [[ -n "${BROWSER_PROFILE_VERIFICATION_FILE:-}" ]]; then
+    compose+=(-f deploy/docker-compose.browser-verification.yml)
+  fi
+  docker image inspect "$BROWSER_PROFILE_SERVICE_IMAGE" >/dev/null
+  "${compose[@]}" "$@"
+)
+if [[ "$schema_source" != "$previous_target" && -f "$schema_source/.activation-pending" ]]; then
+  restore_preselection_browser config --quiet
+fi
 
 rollback_query() (
   set -a
@@ -1887,12 +1941,15 @@ if test "$catalog_preflight" = 1; then
   exit 0
 fi
 
-if test "$catalog_preflight" = 0; then
+record_rollback() {
   if test -n "$abandoned_id" && ! test -f "$rollback_receipt"; then
     receipt_next="$(mktemp /opt/veetbot/shared/.rollback-pending.XXXXXXXX)"
     printf '%s %s\n' "$abandoned_id" "$target_id" >"$receipt_next"
     mv -f -- "$receipt_next" "$rollback_receipt"
   fi
+}
+if test "$catalog_preflight" = 0; then
+  record_rollback
   rollback_pending=1
 fi
 sudo systemctl stop "${managed_units[@]}"
@@ -1930,6 +1987,10 @@ if test -n "$unreadable_schedule_revision"; then
   fi
 fi
 if test "$catalog_preflight" = quiesced; then
+  if [[ "$schema_source" != "$previous_target" && -f "$schema_source/.activation-pending" ]]; then
+    restore_preselection_browser up -d --no-build --no-deps --force-recreate --wait --wait-timeout 60 browser-profile-service
+  fi
+  record_rollback
   echo "Stored state verified for $target_id. Keep all writers stopped through the downgrade and switch."
   exit 0
 fi

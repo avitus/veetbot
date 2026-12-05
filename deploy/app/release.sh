@@ -742,6 +742,9 @@ fi
 if [[ -L "$CURRENT" ]]; then
   PREVIOUS_RELEASE="$ACTIVE_RELEASE"
 fi
+if [[ -f "$MIGRATION_MARKER" ]] && ! cmp -s "$MIGRATION_MARKER" <(printf '%s\n' "${PREVIOUS_RELEASE##*/}"); then
+  fail "the selected predecessor changed since this candidate attempted migration"
+fi
 trap cleanup EXIT
 if [[ "$ACTIVE_RELEASE_ID" =~ $RELEASE_PATTERN \
   && "$RELEASE_TIMESTAMP" < "$ACTIVE_RELEASE_TIMESTAMP" ]]; then
@@ -865,7 +868,10 @@ export BROWSER_PROFILE_SERVICE_IMAGE="$PROFILE_RELEASE_IMAGE"
 compose_up postgres
 
 validate_deployment
-touch "$MIGRATION_MARKER"
+if [[ ! -f "$MIGRATION_MARKER" ]]; then
+  printf '%s\n' "${PREVIOUS_RELEASE##*/}" >"$MIGRATION_MARKER.next"
+  mv -f -- "$MIGRATION_MARKER.next" "$MIGRATION_MARKER"
+fi
 "$STAGE/.venv/bin/alembic" -x "verify_project_catalogs=${AGENT_RECORDS_ENABLED:-0}" upgrade head
 validate_database_roles
 

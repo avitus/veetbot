@@ -593,9 +593,19 @@ jobs:
             stage="/opt/veetbot/releases/$1"
             exec 9>/opt/veetbot/shared/deploy.lock
             flock -w 900 9
+            if [[ -f /opt/veetbot/shared/rollback-pending ]]; then
+              echo "Finish the recorded manual rollback before deploying." >&2
+              exit 1
+            fi
             if [[ "$(readlink -f /opt/veetbot/current || true)" == "$stage" ]]; then
               grep -Fxq "VEETBOT_RELEASE_ID=$1" "$stage/.release.env"
               if [[ ! -f "$stage/.activation-pending" ]]; then
+                for pending in /opt/veetbot/releases/*/.migration-attempt /opt/veetbot/releases/*/.activation-pending; do
+                  if [[ -f "$pending" ]]; then
+                    echo "Finish release recovery at ${pending%/*} before verifying $1." >&2
+                    exit 1
+                  fi
+                done
                 echo "$1 is already active; verifying it without restaging."
                 exit 0
               fi
