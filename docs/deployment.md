@@ -1488,12 +1488,19 @@ release cannot serve project-table requests while the schema is parked.
    after the application pointer moved, the same retry completes that
    destination. Documentation and website publication follow the managed-unit,
    API and served Cockpit checks. A public publication failure leaves the
-   verified application serving and records its target and browser identity.
+   verified application serving and records its target, browser identity and
+   both original public release IDs.
    A same-target retry checks the running units, API, Cockpit, image tags and
    browser admission before publishing the pages. It leaves serving processes
    alone on failure. Repair the public artifacts and retry. If the application
    or browser itself needs restarting, repeat the same command with
    `VEETBOT_RESTART_PUBLICATION_TARGET=1` to explicitly repeat the cutover.
+   Before stopping any unit, that command verifies both recorded public releases
+   and retracts any pointer moved by the incomplete publication. A failed
+   retraction leaves the application serving and keeps the receipt. Rerun it
+   under the deployment lock after repairing the indicated public release.
+   If the subsequent restart refuses, the original pages stay selected.
+   Complete or retract the pending publication before changing rollback direction.
    To return to a previously active source, reacquire the maintenance lock
    and stop independent writers again after any interruption. Set `target_id`
    in a copy of the rollback block to that source ID and run
@@ -1613,7 +1620,8 @@ restore_source="${VEETBOT_RESTORE_CATALOG_SOURCE:-0}"
 receipt_kind=""
 browser_state=""
 abandoned_id=""
-release_pattern='^[0-9]{8}-[0-9]{6}-[0-9a-f]{7,40}$'
+release_id_expression='[0-9]{8}-[0-9]{6}-[0-9a-f]{7,40}'
+release_pattern="^${release_id_expression}$"
 [[ ( "$restore_source" == 0 && "$catalog_preflight" != restore-prepare ) \
   || ( "$restore_source" == 1 && ( "$catalog_preflight" == 0 || "$catalog_preflight" == restore-prepare ) && -f "$rollback_receipt" ) ]]
 restart_publication="${VEETBOT_RESTART_PUBLICATION_TARGET:-0}"
@@ -1623,7 +1631,10 @@ restore_oid="${VEETBOT_RESTORE_CATALOG_OID:-}"
 [[ -z "$restore_oid" || ( "$restore_source" == 1 && "$catalog_preflight" == restore-prepare && "$restore_oid" =~ ^[1-9][0-9]{0,9}$ ) ]]
 [[ "${VEETBOT_PARK_PROJECT_CATALOGS:-0}" == 0 ]] || { echo "Use the explicit catalog-preserving downgrade command." >&2; exit 1; }
 [[ "$park_catalogs" == 0 || ( "$park_catalogs" == 1 && "$catalog_preflight" == quiesced && -f "$rollback_receipt" ) ]]
-publication_pattern='^publishing (absent|[0-9a-f]{64}) ([0-9]{8}-[0-9]{6}-[0-9a-f]{7,40})$'
+publication_pattern="^publishing (absent|[0-9a-f]{64}) ($release_id_expression)( ($release_id_expression) ($release_id_expression))?$"
+publication_target=""
+publication_docs=""
+publication_website=""
 if test -f "$rollback_receipt"; then
   read -r abandoned_id intended_id receipt_kind extra <"$rollback_receipt"
   browser_state="$(sed -n '2,$p' "$rollback_receipt")"
@@ -1634,9 +1645,17 @@ if test -f "$rollback_receipt"; then
     || "$browser_state" == source-probing || "$browser_state" =~ ^(downgraded|source-ready|source-restored)\ [0-9a-f]{64}$ || "$browser_state" =~ $probe_pattern ]] || {
     echo "Invalid browser admission in the rollback receipt." >&2; exit 1;
   }
-  if [[ "$restart_publication" == 1 ]]; then
-    [[ "$browser_state" =~ $publication_pattern && "${BASH_REMATCH[2]}" == "$target_id" ]]
+  if [[ "$browser_state" =~ $publication_pattern ]]; then
+    publication_target="${BASH_REMATCH[2]}"
+    publication_docs="${BASH_REMATCH[4]:-}"
+    publication_website="${BASH_REMATCH[5]:-}"
+    [[ "$catalog_preflight" == 0 && "$publication_target" == "$target_id" && "$previous_target" == "$target" ]] || {
+      echo "Complete or retract the pending public release before changing recovery direction." >&2; exit 1;
+    }
   fi
+  [[ "$restart_publication" == 0 || ( -n "$publication_docs" && -n "$publication_website" ) ]] || {
+    echo "Restart requires both original public release IDs in the publication receipt." >&2; exit 1;
+  }
   [[ -z "$restore_oid" || "$browser_state" == source-ready\ * ]] || { echo "Admit the source browser before requesting its database upgrade." >&2; exit 1; }
   [[ "$park_catalogs" == 0 || "$browser_state" == ready\ * ]] || {
     echo "Admit the destination browser before requesting catalog parking." >&2; exit 1;
@@ -2015,7 +2034,7 @@ rollback_browser() (
         record_rollback absent
       else
         case "$(sed -n '2p' "$rollback_receipt")" in
-          absent | "publishing absent $target_id") printf '%s\n' absent ;;
+          absent | "publishing absent $target_id" | "publishing absent $target_id "*) printf '%s\n' absent ;;
           *) return 1 ;;
         esac
       fi
@@ -2053,7 +2072,7 @@ print(hashlib.sha256(data).hexdigest())
     if [[ -n "$origin" && "$phase" == ready && "$catalog_preflight" == quiesced ]]; then
       [[ "$origin" == "${previous_target##*/} ${previous_docs_target##*/} ${previous_website_target##*/}" ]] || return 1
     fi
-    if [[ "$phase" == ready || "$phase" == downgraded || "$phase" == source-ready || "$phase" == source-restored || ( "$phase" == publishing && "$origin" == "$target_id" ) ]] && before="$(browser_inputs)" \
+    if [[ "$phase" == ready || "$phase" == downgraded || "$phase" == source-ready || "$phase" == source-restored || ( "$phase" == publishing && "${origin%% *}" == "$target_id" ) ]] && before="$(browser_inputs)" \
       && identity="$(browser_identity "$container" "$before")" && [[ "$admitted" == "$identity" ]]; then
       if [[ "$1" == verify ]]; then printf '%s\n' "$identity"; fi
       return 0
@@ -2324,8 +2343,31 @@ switch_application() {
   if [[ -n "$abandoned_id" ]]; then rollback_browser restore; fi
   sudo systemctl restart "${managed_units[@]}"
 }
-if [[ "$catalog_preflight" == 0 && "$restart_publication" == 0 && "$browser_state" =~ $publication_pattern && "${BASH_REMATCH[2]}" == "$target_id" ]]; then
-  [[ "$previous_target" == "$target" ]]
+if [[ "$restart_publication" == 1 ]]; then
+  # Validate both originals and current selections before moving either pointer.
+  check_public_origin() {
+    local root="/opt/veetbot/shared/$1" original="$2" selected release
+    release="$root/releases/$original"
+    selected="$(readlink -f "$root/current")"
+    [[ -d "$release" && "$(readlink -f "$release")" == "$release" && "$(cat "$release/release.txt")" == "$original" \
+      && ( "$selected" == "$release" || "$selected" == "$root/releases/$target_id" ) ]] || {
+      echo "Verify the recorded $1 release and its current pointer before restarting." >&2; exit 1;
+    }
+  }
+  restore_public_origin() {
+    local root="/opt/veetbot/shared/$1" original="$2" next="$3"
+    if [[ "$(readlink -f "$root/current")" != "$root/releases/$original" ]]; then
+      ln -s "$root/releases/$original" "$next"
+      mv -Tf "$next" "$root/current"
+    fi
+    [[ "$(readlink -f "$root/current")" == "$root/releases/$original" ]]
+  }
+  check_public_origin docs "$publication_docs"
+  check_public_origin website "$publication_website"
+  restore_public_origin docs "$publication_docs" "$docs_restore"
+  restore_public_origin website "$publication_website" "$website_restore"
+fi
+if [[ -n "$publication_target" && "$restart_publication" == 0 ]]; then
   # Publication retries only inspect the selected application and its release tags.
   for image in agent-core-sandbox "${target_builder_image%:*}" "${target_code_sandbox_image%:*}"; do
     [[ -n "$image" ]] || continue
@@ -2344,7 +2386,12 @@ if [[ "$verify_cockpit" == 1 ]]; then
 fi
 if [[ -n "$abandoned_id" ]]; then
   identity="$(rollback_browser verify)"
-  record_rollback "publishing $identity $target_id"
+  if [[ -z "$publication_target" ]]; then
+    publication_docs="${previous_docs_target##*/}"
+    publication_website="${previous_website_target##*/}"
+    [[ "$publication_docs" =~ $release_pattern && "$publication_website" =~ $release_pattern ]]
+  fi
+  record_rollback "publishing $identity $target_id${publication_docs:+ $publication_docs $publication_website}"
   rollback_pending=0
 fi
 ln -s "$docs_target" "$docs_next"

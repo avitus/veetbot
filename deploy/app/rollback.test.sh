@@ -127,6 +127,7 @@ write_stub timeout '
 write_stub readlink '
   if [[ "${1:-}" == -f ]]; then
     shift
+    if [[ -d "$1" && ! -L "$1" ]]; then cd -- "$1" && pwd -P; exit; fi
     target="$(/usr/bin/readlink "$1")" || exit 1
     if [[ "$target" = /* ]]; then printf "%s\n" "$target"; else
       printf "%s/%s\n" "$(cd "$(dirname "$1")" && pwd)" "$target"
@@ -588,6 +589,28 @@ if ! VEETBOT_RESTART_PUBLICATION_TARGET=1 VEETBOT_TEST_FAIL_WEBSITE_SWITCH_ONCE=
 else
   echo "Ignored a failed website publication" >&2; exit 1
 fi
+rm -f -- "$WEBSITE_FAIL_MARKER"
+if VEETBOT_TEST_FAIL_WEBSITE_SWITCH_ONCE=1 run_rollback; then exit 1; fi
+[[ -f "$WEBSITE_FAIL_MARKER" && ! -f "$SERVICES_STOPPED" ]]
+rm -f -- "$WEBSITE_FAIL_MARKER"
+[[ "$(readlink -f "$DOCS_ROOT/current")" == "$DOCS_ROOT/releases/$TARGET_ID" ]]
+[[ "$(readlink -f "$WEBSITE_ROOT/current")" == "$WEBSITE_ROOT/releases/$PREVIOUS_ID" ]]
+: >"$LOG_FILE"
+if VEETBOT_RESTART_PUBLICATION_TARGET=1 VEETBOT_TEST_FAIL_DOCS_SWITCH_ONCE=1 VEETBOT_TEST_BROWSER_REFUSAL=1 run_rollback; then exit 1; fi
+if [[ -f "$SERVICES_STOPPED" ]] || grep -q '^systemctl stop ' "$LOG_FILE"; then
+  echo "Stopped the application before partial publication could be retracted" >&2; exit 1
+fi
+[[ -f "$receipt" && -f "$FAIL_MARKER" ]]
+rm -f -- "$FAIL_MARKER"
+if VEETBOT_RESTART_PUBLICATION_TARGET=1 VEETBOT_TEST_BROWSER_REFUSAL=1 run_rollback; then exit 1; fi
+for root in "$DOCS_ROOT" "$WEBSITE_ROOT"; do
+  [[ "$(readlink -f "$root/current")" == "$root/releases/$PREVIOUS_ID" ]] || {
+    echo "A refused restart exposed the partially published release" >&2; exit 1;
+  }
+done
+[[ -f "$receipt" && -f "$SERVICES_STOPPED" ]]
+if VEETBOT_TEST_FAIL_WEBSITE_SWITCH_ONCE=1 run_rollback; then exit 1; fi
+[[ -f "$WEBSITE_FAIL_MARKER" && ! -f "$SERVICES_STOPPED" ]]
 rm -f -- "$WEBSITE_FAIL_MARKER"
 : >"$LOG_FILE"
 if ! VEETBOT_TEST_BROWSER_REFUSAL=1 run_rollback; then
