@@ -16,6 +16,7 @@ from agent_core.adapters.persistence.project_tables import PostgresProjectTables
 from agent_core.bootstrap import build
 from agent_core.domain.messages import FakeModelScript, ScriptedTurn
 from agent_core.ports.project_tables import ProjectTableError
+from scripts.park_project_catalogs import park_project_catalogs
 from tests.contract.support import principal
 from tests.contract.test_project_tables_contract import assert_project_tables_contract
 from tests.integration.disposable_database import clone_recall_database, cloned_migration_database
@@ -215,6 +216,22 @@ async def test_migration_preserves_preexisting_catalogs_and_refuses_loss() -> No
             assert refused.returncode != 0 and "other objects depend on it" in refused.stderr
             row = await store.read(principal(), "clips", key="one", after=None, limit=1)
             assert row["rows"][0]["fields"] == {"frames": 100}
+            async with engine.connect() as conn:
+                schema_oid = await conn.scalar(text("SELECT 'veetbot_projects'::regnamespace::oid"))
+            await park_project_catalogs(engine)
+            assert migrate("downgrade", "87c6d4a82195").returncode == 0
+            with pytest.raises(RuntimeError, match="project-table database revision"):
+                await park_project_catalogs(engine)
+            async with engine.begin() as conn:
+                assert (
+                    await conn.scalar(text("SELECT 'veetbot_projects_parked'::regnamespace::oid"))
+                    == schema_oid
+                )
+                await conn.execute(
+                    text("ALTER SCHEMA veetbot_projects_parked RENAME TO veetbot_projects")
+                )
+            assert migrate(*checked_upgrade).returncode == 0
+            assert await store.read(principal(), "clips", key="one", after=None, limit=1) == row
         finally:
             await engine.dispose()
 

@@ -229,6 +229,11 @@ write_stub docker '
       printf "%s\n" postgres browser-profile-service
       exit 0
     fi
+    if [[ "${*: -4}" == "config --format json browser-profile-service" ]]; then
+      printf "{\"services\":{\"browser-profile-service\":{\"image\":\"%s\",\"volumes\":[{\"type\":\"bind\",\"source\":\"%s\"}]}}}\n" \
+        "$BROWSER_PROFILE_SERVICE_IMAGE" "$VEETBOT_TEST_BROWSER_MOUNT"
+      exit 0
+    fi
     if [[ "${*: -2}" == "config browser-profile-service" ]]; then
       printf "%s\n" "$BROWSER_PROFILE_SERVICE_IMAGE"
       exit 0
@@ -240,6 +245,10 @@ write_stub docker '
     if [[ "${*: -1}" == browser-profile-service ]]; then
       [[ "$BROWSER_PROFILE_SERVICE_IMAGE" == "veetbot-browser-profile-service:$VEETBOT_TEST_TARGET_ID" ]]
       [[ -f "$VEETBOT_TEST_SERVICES_STOPPED" && "${VEETBOT_TEST_BROWSER_REFUSAL:-0}" == 0 ]]
+      if [[ "${VEETBOT_TEST_ROTATE_DURING_START:-0}" == 1 ]]; then
+        cp "$VEETBOT_TEST_BROWSER_MOUNT" "$VEETBOT_TEST_BROWSER_MOUNT.rotated"
+        mv "$VEETBOT_TEST_BROWSER_MOUNT.rotated" "$VEETBOT_TEST_BROWSER_MOUNT"
+      fi
       exit
     fi
     if [[ "${VEETBOT_TEST_REQUIRE_QUIESCED_QUERY:-0}" == 1 ]]; then
@@ -366,7 +375,11 @@ chmod +x "$DEPLOY_ROOT/releases/$TARGET_ID/.venv/bin/alembic"
 
 cat >"$DEPLOY_ROOT/releases/$PREVIOUS_ID/.venv/bin/python" <<'STUB'
 #!/usr/bin/env bash
-cat >/dev/null
+program="$(cat)"
+if [[ "$program" == *park_project_catalogs* ]]; then
+  echo "park catalogs" >>"$VEETBOT_TEST_LOG"
+  exit 0
+fi
 printf '%s\n' "${VEETBOT_TEST_PREVIOUS_SCHEMA_COMPATIBILITY:-compatible}"
 STUB
 chmod +x "$DEPLOY_ROOT/releases/$PREVIOUS_ID/.venv/bin/python"
@@ -903,8 +916,23 @@ if VEETBOT_TEST_BROWSER_REFUSAL=1 catalog_preflight quiesced; then
   exit 1
 fi
 grep -Fxq "probing $TARGET_ID $TARGET_ID $TARGET_ID" "$DEPLOY_ROOT/shared/rollback-pending"
+if VEETBOT_TEST_ROTATE_DURING_START=1 catalog_preflight quiesced; then
+  echo "Recorded a ready browser after its bind source changed during startup" >&2
+  exit 1
+fi
+grep -Fxq "probing $TARGET_ID $TARGET_ID $TARGET_ID" "$DEPLOY_ROOT/shared/rollback-pending"
 catalog_preflight quiesced
 grep -Eq '^ready [0-9a-f]{64}$' "$DEPLOY_ROOT/shared/rollback-pending"
+cp "$ENV_FILE" "$ENV_FILE.rotated" && mv "$ENV_FILE.rotated" "$ENV_FILE"
+if VEETBOT_PARK_PROJECT_CATALOGS=1 VEETBOT_TEST_BROWSER_REFUSAL=1 catalog_preflight quiesced; then
+  echo "Parked catalogs despite a browser refusal" >&2
+  exit 1
+fi
+! grep -Fxq "park catalogs" "$LOG_FILE"
+grep -Fxq "probing $TARGET_ID $TARGET_ID $TARGET_ID" "$DEPLOY_ROOT/shared/rollback-pending"
+catalog_preflight quiesced
+VEETBOT_PARK_PROJECT_CATALOGS=1 catalog_preflight quiesced
+grep -Fxq "park catalogs" "$LOG_FILE"
 cp "$ENV_FILE" "$ENV_FILE.rotated" && mv "$ENV_FILE.rotated" "$ENV_FILE"
 if VEETBOT_TEST_BROWSER_REFUSAL=1 run_rollback; then
   echo "Reused the browser after its bound credential changed" >&2

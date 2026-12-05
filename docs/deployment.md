@@ -1455,15 +1455,23 @@ release cannot serve project-table requests while the schema is parked.
    `VEETBOT_RETRY_CATALOG_CANDIDATE=1 bash deploy/app/release.sh "$candidate_id"`,
    with `candidate_id` set to its exact ID. This verifies the original
    selection, public pointers, migration checkpoint, unparked catalogs and
-   committed database revision before resuming deployment. A completed
-   browser admission closes this handoff.
+   committed database revision before resuming deployment.
 
-   ```sql
-   BEGIN;
-   ALTER SCHEMA veetbot_projects RENAME TO veetbot_projects_parked;
-   CREATE SCHEMA veetbot_projects;
-   COMMIT;
+   Run the following command from the same locked shell when ready to park.
+   It revalidates the admitted browser immediately before renaming the catalog
+   schema and creating the empty replacement in one PostgreSQL transaction,
+   using the catalog release's database environment. If pre-parking admission
+   fails, leave the database intact and retry the quiesced check or use the
+   documented candidate handoff while the receipt records a probe.
+
+   ```bash
+   VEETBOT_PARK_PROJECT_CATALOGS=1 VEETBOT_CATALOG_ROLLBACK_PREFLIGHT=quiesced bash ./rollback.sh
    ```
+
+   If interrupted during parking, inspect the actual revision and both schema
+   OIDs. With the original catalog OID parked and its empty replacement at the
+   original name, continue to the downgrade. With the original catalog still
+   active and no parked schema, rerun admission and parking.
 
 3. Using the release whose interpreter verified the **committed project-table
    revision** and its migration environment, run
@@ -1589,12 +1597,17 @@ abandoned_id=""
 release_pattern='^[0-9]{8}-[0-9]{6}-[0-9a-f]{7,40}$'
 [[ ( "$restore_source" == 0 && "$catalog_preflight" != restore-prepare ) \
   || ( "$restore_source" == 1 && ( "$catalog_preflight" == 0 || "$catalog_preflight" == restore-prepare ) && -f "$rollback_receipt" ) ]]
+park_catalogs="${VEETBOT_PARK_PROJECT_CATALOGS:-0}"
+[[ "$park_catalogs" == 0 || ( "$park_catalogs" == 1 && "$catalog_preflight" == quiesced && -f "$rollback_receipt" ) ]]
 if test -f "$rollback_receipt"; then
   read -r abandoned_id intended_id receipt_kind extra <"$rollback_receipt"
   browser_state="$(sed -n '2,$p' "$rollback_receipt")"
   probe_pattern='^probing ([0-9]{8}-[0-9]{6}-[0-9a-f]{7,40} ){2}[0-9]{8}-[0-9]{6}-[0-9a-f]{7,40}$'
-  [[ -z "$browser_state" || "$browser_state" =~ ^ready\ [0-9a-f]{64}$ || "$browser_state" =~ $probe_pattern ]] || {
+  [[ -z "$browser_state" || "$browser_state" == reconciling || "$browser_state" =~ ^ready\ [0-9a-f]{64}$ || "$browser_state" =~ $probe_pattern ]] || {
     echo "Invalid browser admission in the rollback receipt." >&2; exit 1;
+  }
+  [[ "$park_catalogs" == 0 || "$browser_state" == ready\ * ]] || {
+    echo "Admit the destination browser before requesting catalog parking." >&2; exit 1;
   }
   if [[ "$browser_state" == probing\ * && "$catalog_preflight" == 0 && "$restore_source" == 0 ]]; then
     echo "Finish browser admission before the catalog downgrade and release switch." >&2
@@ -1949,30 +1962,46 @@ rollback_browser() (
   fi
   expected="$(docker image inspect --format '{{.Id}}' "$BROWSER_PROFILE_SERVICE_IMAGE")"
   [[ -n "$expected" ]]
+  browser_inputs() {
+    "${compose[@]}" config --format json browser-profile-service | python3 -c '
+import hashlib, json, os, sys
+service = json.load(sys.stdin)["services"]["browser-profile-service"]
+mounts = []
+for volume in service.get("volumes", []):
+    if volume["type"] == "bind":
+        source = volume["source"]
+        stat = os.stat(source)
+        mounts.append((source, stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns))
+data = json.dumps([service, mounts], sort_keys=True).encode()
+print(hashlib.sha256(data).hexdigest())
+'
+  }
   browser_identity() {
-    local id="$1" state config binds file
+    local id="$1" inputs="$2" state
     [[ -n "$id" ]] || return 1
     state="$(docker inspect --format '{{.State.Running}} {{.State.Health.Status}} {{.Image}}' "$id")" || return 1
     [[ "$state" == "true healthy $expected" ]] || return 1
-    config="$("${compose[@]}" config browser-profile-service | sha256sum)" || return 1
-    binds="$(docker inspect --format '{{range .Mounts}}{{if eq .Type "bind"}}{{println .Source}}{{end}}{{end}}' "$id")" || return 1
-    {
-      printf '%s\0' "$target_id" "$id" "$state" "$config"
-      while IFS= read -r file; do
-        [[ -n "$file" ]] || continue
-        printf '%s\0' "$file"
-        stat -L -c '%d:%i:%s:%y:%z' -- "$file" || return 1
-      done <<<"$binds"
-    } | sha256sum | cut -d' ' -f1
+    printf '%s\0' "$target_id" "$id" "$state" "$inputs" | sha256sum | cut -d' ' -f1
   }
   if [[ "$1" == restore ]]; then
     container="$("${compose[@]}" ps -q browser-profile-service)"
-    if [[ "$browser_state" == ready\ * ]] && identity="$(browser_identity "$container")" && [[ "$browser_state" == "ready $identity" ]]; then
+    if [[ "$browser_state" == ready\ * ]] && before="$(browser_inputs)" \
+      && identity="$(browser_identity "$container" "$before")" && [[ "$browser_state" == "ready $identity" ]]; then
       return 0
     fi
+    # Remove stale admission before touching a container. Pre-downgrade
+    # failures can hand back the candidate; post-downgrade failures resume the switch.
+    if [[ "$catalog_preflight" == quiesced ]]; then
+      record_rollback "probing ${previous_target##*/} ${previous_docs_target##*/} ${previous_website_target##*/}"
+    else
+      record_rollback reconciling
+    fi
+    before="$(browser_inputs)"
     "${compose[@]}" up -d --no-deps --no-build --force-recreate --wait --wait-timeout 60 browser-profile-service
     container="$("${compose[@]}" ps -q browser-profile-service)"
-    identity="$(browser_identity "$container")" || { echo "The running browser did not verify for $target_id." >&2; return 1; }
+    after="$(browser_inputs)"
+    [[ "$before" == "$after" ]] || { echo "Browser inputs changed during startup. Retry with stable mounts." >&2; return 1; }
+    identity="$(browser_identity "$container" "$after")" || { echo "The running browser did not verify for $target_id." >&2; return 1; }
     record_rollback "ready $identity"
   fi
 )
@@ -2144,10 +2173,35 @@ if test "$catalog_preflight" = prepare; then
   exit 0
 fi
 if test "$catalog_preflight" = quiesced; then
-  if [[ -z "$browser_state" ]]; then
-    record_rollback "probing ${previous_target##*/} ${previous_docs_target##*/} ${previous_website_target##*/}"
-  fi
   rollback_browser restore
+  if [[ "$park_catalogs" == 1 ]]; then
+    (
+      cd "$schema_source"
+      set -a
+      . "$environment_file"
+      set +a
+      "$schema_source/.venv/bin/python" - <<'PY'
+import asyncio
+import os
+
+from agent_core.adapters.persistence.database import create_engine
+from scripts.park_project_catalogs import park_project_catalogs
+
+
+async def main() -> None:
+    engine = create_engine(os.environ["DATABASE_URL"])
+    try:
+        await park_project_catalogs(engine)
+    finally:
+        await engine.dispose()
+
+
+asyncio.run(main())
+PY
+    )
+    echo "Catalogs parked. Verify their OIDs before downgrade."
+    exit 0
+  fi
   echo "Stored state verified for $target_id. Keep all writers stopped through the downgrade and switch."
   exit 0
 fi
