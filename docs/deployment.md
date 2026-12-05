@@ -1503,8 +1503,11 @@ release cannot serve project-table requests while the schema is parked.
    To withdraw pages independently, keep descriptor 9 locked in the maintenance
    shell, leave `target_id` set to the release being withdrawn and run
    `VEETBOT_RETRACT_PUBLICATION=1 bash ./rollback.sh`. It checks the receipt
-   and both original public releases, restores both pointers and records
-   withdrawal. On success the application keeps serving and the maintenance
+   and records the withdrawal before moving either pointer. Each public
+   surface returns to its own verified original even if the other needs repair.
+   The receipt keeps the withdrawal pending until both pointers verify. Resume
+   the withdrawal before restarting the application or publishing pages again.
+   On success the application keeps serving and the maintenance
    shell retains the lock. If withdrawal fails, the shell’s `set -e` can exit
    and close descriptor 9. In a new maintenance shell, run
    `exec 9>/opt/veetbot/shared/deploy.lock` and `flock -w 900 9` before
@@ -1629,7 +1632,7 @@ restore_oid="${VEETBOT_RESTORE_CATALOG_OID:-}"
 [[ -z "$restore_oid" || ( "$restore_source" == 1 && "$catalog_preflight" == restore-prepare && "$restore_oid" =~ ^[1-9][0-9]{0,9}$ ) ]]
 [[ "${VEETBOT_PARK_PROJECT_CATALOGS:-0}" == 0 ]] || { echo "Use the explicit catalog-preserving downgrade command." >&2; exit 1; }
 [[ "$park_catalogs" == 0 || ( "$park_catalogs" == 1 && "$catalog_preflight" == quiesced && -f "$rollback_receipt" ) ]]
-publication_pattern="^(publishing|withdrawn) (absent|[0-9a-f]{64}) ($release_id_expression)( ($release_id_expression) ($release_id_expression))?$"
+publication_pattern="^(publishing|withdrawing|withdrawn) (absent|[0-9a-f]{64}) ($release_id_expression)( ($release_id_expression) ($release_id_expression))?$"
 publication_target=""
 publication_phase=""
 publication_docs=""
@@ -1650,6 +1653,9 @@ if test -f "$rollback_receipt"; then
     publication_target="${BASH_REMATCH[3]}"
     publication_docs="${BASH_REMATCH[5]:-}"
     publication_website="${BASH_REMATCH[6]:-}"
+    if [[ "$publication_phase" == withdrawing && "$withdraw_publication" == 0 && "$restart_publication" == 0 ]]; then
+      echo "Finish the recorded public withdrawal under the maintenance lock." >&2; exit 1
+    fi
     if [[ "$withdraw_publication" == 1 ]]; then
       [[ "$publication_target" == "$target_id" && -n "$publication_docs" && -n "$publication_website" ]]
     elif [[ "$publication_phase" == withdrawn && ( "$publication_target" != "$target_id" || "$catalog_preflight" != 0 ) ]]; then
@@ -1706,29 +1712,29 @@ record_rollback() {
     mv -f -- "$receipt_next" "$rollback_receipt"
   fi
 }
+restore_public_origin() {
+  local root="/opt/veetbot/shared/$1" original="$2" next="$3" release selected
+  release="$root/releases/$original"
+  selected="$(readlink -f "$root/current")" || return 1
+  [[ -d "$release" && "$(readlink -f "$release")" == "$release" && -f "$release/release.txt" \
+    && "$(cat "$release/release.txt")" == "$original" ]] || return 1
+  if [[ "$selected" != "$release" ]]; then
+    [[ "$selected" == "$root/releases/$target_id" ]] || return 1
+    ln -s "$release" "$next" || return 1
+    mv -Tf "$next" "$root/current" || return 1
+  fi
+  [[ "$(readlink -f "$root/current")" == "$release" ]]
+}
 retract_public_pointers() {
-  # Validate both originals and current selections before moving either pointer.
-  check_public_origin() {
-    local root="/opt/veetbot/shared/$1" original="$2" selected release
-    release="$root/releases/$original"
-    selected="$(readlink -f "$root/current")"
-    [[ -d "$release" && "$(readlink -f "$release")" == "$release" && "$(cat "$release/release.txt")" == "$original" \
-      && ( "$selected" == "$release" || "$selected" == "$root/releases/$target_id" ) ]] || {
-      echo "Verify the recorded $1 release and its current pointer before restarting." >&2; exit 1;
-    }
+  local failed=0
+  record_rollback "withdrawing $publication_digest $publication_target $publication_docs $publication_website"
+  restore_public_origin docs "$publication_docs" "$docs_restore" || {
+    echo "Repair the recorded documentation release or pointer and retry withdrawal." >&2; failed=1;
   }
-  restore_public_origin() {
-    local root="/opt/veetbot/shared/$1" original="$2" next="$3"
-    if [[ "$(readlink -f "$root/current")" != "$root/releases/$original" ]]; then
-      ln -s "$root/releases/$original" "$next"
-      mv -Tf "$next" "$root/current"
-    fi
-    [[ "$(readlink -f "$root/current")" == "$root/releases/$original" ]]
+  restore_public_origin website "$publication_website" "$website_restore" || {
+    echo "Repair the recorded website release or pointer and retry withdrawal." >&2; failed=1;
   }
-  check_public_origin docs "$publication_docs"
-  check_public_origin website "$publication_website"
-  restore_public_origin docs "$publication_docs" "$docs_restore"
-  restore_public_origin website "$publication_website" "$website_restore"
+  [[ "$failed" == 0 ]]
 }
 if [[ "$withdraw_publication" == 1 ]]; then
   [[ -f "$rollback_receipt" && -n "$publication_target" && -n "$publication_docs" && -n "$publication_website" ]]

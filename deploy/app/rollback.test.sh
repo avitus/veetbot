@@ -607,6 +607,20 @@ mv "$WEBSITE_ROOT/releases/$TARGET_ID" "$WEBSITE_ROOT/releases/$TARGET_ID.missin
 (
   exec 9>"$DEPLOY_ROOT/shared/deploy.lock"
   "$real_flock" -n 9
+  mv "$WEBSITE_ROOT/releases/$PREVIOUS_ID/release.txt" "$WEBSITE_ROOT/original-marker"
+  if VEETBOT_RETRACT_PUBLICATION=1 run_rollback; then echo "Accounted for an unverified website" >&2; exit 1; fi
+  [[ "$(readlink -f "$DOCS_ROOT/current")" == "$DOCS_ROOT/releases/$PREVIOUS_ID" ]] || {
+    echo "An unavailable original website blocked withdrawal of verified documentation" >&2; exit 1;
+  }
+  grep -q '^withdrawing ' "$receipt"
+  mv "$WEBSITE_ROOT/original-marker" "$WEBSITE_ROOT/releases/$PREVIOUS_ID/release.txt"
+  # A crash after both public moves can leave the website needing withdrawal too.
+  ln -sfn "$WEBSITE_ROOT/releases/$TARGET_ID" "$WEBSITE_ROOT/current"
+  mv "$DOCS_ROOT/releases/$PREVIOUS_ID/release.txt" "$DOCS_ROOT/original-marker"
+  if VEETBOT_RETRACT_PUBLICATION=1 run_rollback; then echo "Accounted for unverified documentation" >&2; exit 1; fi
+  [[ "$(readlink -f "$WEBSITE_ROOT/current")" == "$WEBSITE_ROOT/releases/$PREVIOUS_ID" ]]
+  grep -q '^withdrawing ' "$receipt"
+  mv "$DOCS_ROOT/original-marker" "$DOCS_ROOT/releases/$PREVIOUS_ID/release.txt"
   VEETBOT_RETRACT_PUBLICATION=1 run_rollback || { echo "Could not retract documentation independently of the missing destination website" >&2; exit 1; }
   VEETBOT_RETRACT_PUBLICATION=1 run_rollback
   if "$real_flock" -n "$DEPLOY_ROOT/shared/deploy.lock" true; then exit 1; fi

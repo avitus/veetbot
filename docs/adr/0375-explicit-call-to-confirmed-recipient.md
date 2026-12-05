@@ -22,8 +22,9 @@ directory or permanent grant. Erasing the historical call removes its evidence
 from future authorizations. A separate owner instruction already authorized
 from that evidence retains its single invocation and consent deadline. The
 usual cancellation and supersession rules still apply. In PostgreSQL, a
-deletion attempted while the owner’s call run awaits its slot returns an
-active-run conflict. The owner can delete the record after the run settles.
+deletion requires every run in every session belonging to that owner to have
+reached a terminal state. A call awaiting its slot or another chat waiting for
+approval returns an active-run conflict until those runs settle.
 
 For this authorization the calling service supplies the current owner message
 as the complete brief, with empty disclosed facts, a maximum of five minutes,
