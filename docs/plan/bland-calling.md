@@ -179,11 +179,18 @@ Under [ADR-0375](../adr/0375-explicit-call-to-confirmed-recipient.md), a fresh,
 explicit Chat instruction can supply the entire brief even after a call report or
 other external read. The recipient must be a number addressed in that instruction
 or a named recipient whose number the owner previously confirmed on a retained
-call. At dispatch, the current instruction must still be within 30 minutes and
-the named recipient’s supporting approval and call within 30 days. One
+call. When the service claims the active call slot, the current instruction
+must still be within 30 minutes and the named recipient’s supporting approval
+and call within 30 days. The committed claim authorizes provider submission
+even if the deadline passes between the claim and submission. One
 instruction covers one invocation. The provider receives the owner’s
 current words, empty disclosed facts and hangup on voicemail. An ambiguous
 destination, sensitive instruction or requested voicemail keeps the card.
+A busy slot leaves the invocation unsent. Its journal returns the same busy
+result on replay. A later call needs a new invocation and its applicable
+authorization. Dispatch and PostgreSQL source erasure acquire session locks
+before the owner call lock, so an erasure waiting on a chat leaves the slot
+available to dispatch.
 
 "Call Riv at +1 (650) 555-0123 at 6:15" is one `schedule.create` with
 `place_call=true`, which the same authorizer allows when every number in its

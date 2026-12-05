@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Awaitable, Callable, Sequence
 from contextlib import AbstractAsyncContextManager
 from datetime import datetime
 from decimal import Decimal
@@ -512,6 +512,9 @@ class MaintenanceRepository(Protocol):
     async def release_memory_session(self, principal: Principal, session_id: UUID) -> None: ...
 
 
+type PreparedCallErasure = Callable[[], Awaitable[dict[str, int]]]
+
+
 class SessionDeletionRepository(Protocol):
     async def deleted_at(self, principal: Principal, session_id: UUID) -> datetime | None: ...
 
@@ -524,6 +527,12 @@ class SessionDeletionRepository(Protocol):
         run_ids: Sequence[UUID] = (),
         purge_generated: bool = True,
     ) -> PeopleCopyCleanup: ...
+
+    async def prepare_call_source_erasure(
+        self, principal: Principal, call_id: str, erased_at: datetime
+    ) -> PreparedCallErasure:
+        """Fence owner session admission before acquiring the call lock in this transaction."""
+        ...
 
     async def erase_call_source(
         self, principal: Principal, call_id: str, erased_at: datetime

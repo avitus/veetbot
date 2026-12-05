@@ -38,6 +38,11 @@ confirmation has expired, a new named request requires an approval card. A later
 instruction admitted before the active reservation commits retires the call,
 including during worker recovery. An instruction admitted after that commit
 can arrive before the provider receives the call and does not cancel it.
+The locked slot claim is the consent deadline boundary. A submission for a
+committed claim may reach the provider after the deadline. A busy slot records
+an unsent result for that invocation. Replaying it returns the same result.
+Trying again after the slot frees requires a new invocation and its applicable
+authorization.
 For every outbound call, including one approved on a card, the executor
 records an inactive dispatch alongside its effect watermark. Recovery can
 retire it until the calling service has claimed the active reservation. If admission

@@ -347,3 +347,68 @@ async def _measure_worker() -> None:
 
 if __name__ == "__main__":
     asyncio.run(_measure_worker())
+
+
+async def test_call_erasure_waits_for_session_without_holding_dispatch_lock(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from agent_core.adapters.persistence import postgres_call_erasure
+    from tests.contract.support import session
+
+    owner, chat = principal(), session()
+    clock = FixedClock(NOW)
+    async with build(
+        settings=database_settings(), storage="postgres", principal=owner, clock=clock
+    ) as app:
+        service = CallService(app.uow_factory, clock, owner, call_configuration())
+        async with app.uow_factory() as uow:
+            await uow.sessions.create(chat)
+            await uow.calls.put(
+                CallRecord(
+                    tenant_id=owner.tenant_id,
+                    principal_id=owner.principal_id,
+                    kind="call",
+                    key=CALL_ID,
+                    revision=1,
+                    created_at=NOW,
+                    updated_at=NOW,
+                    payload={"status": "completed"},
+                ),
+                expected_revision=0,
+            )
+        locking = asyncio.Event()
+        original = postgres_call_erasure._lock_sessions
+
+        async def observed(*args: Any) -> None:
+            locking.set()
+            await original(*args)
+
+        monkeypatch.setattr(postgres_call_erasure, "_lock_sessions", observed)
+        async with (
+            asyncio.TaskGroup() as tasks,
+            app.uow_factory() as uow,
+            uow.sessions.admission(chat.id, owner),
+        ):
+            erased = tasks.create_task(service.delete(owner, CALL_ID))
+            await asyncio.wait_for(locking.wait(), 5)
+            async with asyncio.timeout(3), uow.calls.lock(owner):
+                assert not erased.done()
+        assert erased.result()["erased"]
+
+
+async def test_call_erasure_retries_if_owner_opened_another_session() -> None:
+    from agent_core.domain.errors import ConflictError
+    from tests.contract.support import session
+
+    owner = principal()
+    async with build(settings=database_settings(), storage="postgres", principal=owner) as app:
+        with pytest.raises(ConflictError, match="session"):
+            async with app.uow_factory() as uow:
+                erase = await uow.session_deletions.prepare_call_source_erasure(owner, CALL_ID, NOW)
+                async with app.uow_factory() as concurrent:
+                    await concurrent.sessions.create(session())
+                async with uow.calls.lock(owner):
+                    await erase()
+        async with app.uow_factory() as uow:
+            counts = await uow.session_deletions.erase_call_source(owner, CALL_ID, NOW)
+            assert counts["events"] == 0

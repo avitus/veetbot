@@ -528,27 +528,36 @@ class CallService:
     async def delete(self, principal: Principal, call_id: str) -> dict[str, Any]:
         self._owner(principal)
         key = call_identifier(call_id)
-        async with self.uow_factory() as uow, uow.calls.lock(self.owner):
-            row = await uow.calls.get(principal, "call", key)
-            if row is None:
-                raise NotFoundError("call not found")
-            if row.payload.get("status") == "active":
-                raise ConflictError("the call must finish before its content can be erased")
-            counts = await uow.session_deletions.erase_call_source(principal, key, self.clock.now())
-            await self._put(
-                uow.calls,
-                "call",
-                key,
-                {
-                    "erased": True,
-                    "call_id": key,
-                    "status": "erased",
-                    "provider_deleted": False,
-                    "cleanup": counts,
-                },
+        async with self.uow_factory() as uow:
+            await self._require_erasable_call(uow.calls, principal, key)
+            erase = await uow.session_deletions.prepare_call_source_erasure(
+                principal, key, self.clock.now()
             )
-            await self._put(uow.calls, "receipt", key, {"active": False, "status": "erased"})
+            async with uow.calls.lock(self.owner):
+                await self._require_erasable_call(uow.calls, principal, key)
+                counts = await erase()
+                await self._put(
+                    uow.calls,
+                    "call",
+                    key,
+                    {
+                        "erased": True,
+                        "call_id": key,
+                        "status": "erased",
+                        "provider_deleted": False,
+                        "cleanup": counts,
+                    },
+                )
+                await self._put(uow.calls, "receipt", key, {"active": False, "status": "erased"})
         return {"call_id": key, "erased": True, "provider_deleted": False}
+
+    @staticmethod
+    async def _require_erasable_call(store: CallStore, principal: Principal, key: str) -> None:
+        row = await store.get(principal, "call", key)
+        if row is None:
+            raise NotFoundError("call not found")
+        if row.payload.get("status") == "active":
+            raise ConflictError("the call must finish before its content can be erased")
 
     async def expire(self) -> int:
         async with self.uow_factory() as uow:

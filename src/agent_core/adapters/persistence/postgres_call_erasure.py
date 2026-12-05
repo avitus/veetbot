@@ -2,6 +2,7 @@
 
 from collections.abc import AsyncIterator, Sequence
 from datetime import datetime
+from functools import partial
 from typing import Any, cast
 
 from sqlalchemy import literal_column, select, text
@@ -20,6 +21,7 @@ from agent_core.domain.agents import Principal
 from agent_core.domain.errors import ConflictError
 from agent_core.domain.memory import TRACE_BELIEF_ID_FIELDS
 from agent_core.domain.runs import TERMINAL_RUN_STATUSES
+from agent_core.ports.repositories import PreparedCallErasure
 
 _BATCH = 64
 
@@ -58,15 +60,33 @@ async def _rows(
             yield row
 
 
-async def erase_postgres_call(
+async def prepare_postgres_call_erasure(
     session: AsyncSession, principal: Principal, call_id: str, erased_at: datetime
-) -> dict[str, int]:
+) -> PreparedCallErasure:
     owner = {"tenant": principal.tenant_id, "owner": principal.principal_id}
+    await _prepare_work_tables(session)
+    await _lock_sessions(session, owner)
+    return partial(_erase_locked_call, session, owner, call_id, erased_at)
+
+
+async def _erase_locked_call(
+    session: AsyncSession, owner: dict[str, str], call_id: str, erased_at: datetime
+) -> dict[str, int]:
     counts = dict.fromkeys(
         ("events", "invocations", "checkpoints", "episodes", "pending_artifacts"), 0
     )
-    await _prepare_work_tables(session)
-    await _lock_sessions(session, owner)
+    # A session admitted while the caller waited for the call lock was outside
+    # the locked snapshot. Retry the whole transaction before redacting anything.
+    if await session.scalar(
+        text("""
+            SELECT EXISTS (
+                SELECT FROM sessions s WHERE s.tenant_id=:tenant AND s.principal_id=:owner
+                AND NOT EXISTS (SELECT FROM pg_temp.call_owned o WHERE o.id=s.id)
+            )
+        """),
+        owner,
+    ):
+        raise ConflictError("the owner session set changed during call erasure")
     await _find_call_reads(session, call_id)
     if not await session.scalar(text("SELECT EXISTS (SELECT FROM pg_temp.call_sources)")):
         return counts
