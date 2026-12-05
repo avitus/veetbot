@@ -49,17 +49,23 @@ runtime="$TEST_ROOT/artifacts/cockpit-runtime"
 staged_runtime="$DEPLOY_ROOT/releases/$TARGET_ID/.cockpit-runtime"
 mkdir -p "$runtime" "$staged_runtime"
 printf 'AGENT_ARTIFACT_ROOT=%s\n' "$TEST_ROOT/artifacts" >>"$ENV_FILE"
-runtime_asset="$(python3 - "$runtime" "$staged_runtime" <<'PYTHON'
-import hashlib, json, sys
+export VEETBOT_TEST_OUTGOING_MANIFEST="$TEST_ROOT/outgoing-manifest.json"
+runtime_asset="$(python3 - "$runtime" "$staged_runtime/manifest.json" "$VEETBOT_TEST_OUTGOING_MANIFEST" <<'PYTHON'
+import hashlib
+import json
+import sys
 from pathlib import Path
-content = b"<html>Target Cockpit</html>"
-digest = hashlib.sha256(content).hexdigest()
-name = digest + ".html"
-(Path(sys.argv[1]) / name).write_bytes(content)
-(Path(sys.argv[2]) / "manifest.json").write_text(json.dumps({
-    "kit_api": 1, "entry": name, "assets": {"host.html": {"name": name, "sha256": digest}}
-}))
-print(name)
+
+for label, manifest in zip(("Target", "Outgoing"), sys.argv[2:], strict=True):
+    content = f"<html>{label} Cockpit</html>".encode()
+    digest = hashlib.sha256(content).hexdigest()
+    name = f"{digest}.html"
+    (Path(sys.argv[1]) / name).write_bytes(content)
+    Path(manifest).write_text(json.dumps({
+        "kit_api": 1, "entry": name, "assets": {"host.html": {"name": name, "sha256": digest}}
+    }))
+    if label == "Target":
+        print(name)
 PYTHON
 )"
 export VEETBOT_TEST_RUNTIME_MANIFEST="$runtime/manifest.json"
@@ -231,7 +237,9 @@ write_stub docker '
     if [[ "${VEETBOT_TEST_REQUIRE_QUIESCED_QUERY:-0}" == 1 ]]; then
       [[ -f "$VEETBOT_TEST_SERVICES_STOPPED" ]]
     fi
-    if [[ "${*: -1}" == *"FROM mcp_servers"* ]]; then
+    if [[ "${*: -1}" == *pg_stat_activity* ]]; then
+      printf "%s\n" "${VEETBOT_TEST_OTHER_DB_CLIENTS:-0}"
+    elif [[ "${*: -1}" == *"FROM mcp_servers"* ]]; then
       [[ -f "$VEETBOT_TEST_SERVICES_STOPPED" ]]
       python3 "$VEETBOT_TEST_OWNER_QUERY" "${*: -1}"
     else
@@ -273,6 +281,14 @@ write_stub systemctl '
       "$(grep -c "^AGENT_SVP_ENABLED=1" "$VEETBOT_SCHEDULE_ENV_FILE" || true)" \
       >>"$VEETBOT_TEST_LOG"
   elif [[ "${1:-}" == show ]]; then
+    if [[ "$*" == *ActiveState* ]]; then
+      if [[ -f "$VEETBOT_TEST_SERVICES_STOPPED" && "${VEETBOT_TEST_UNSTOPPED_UNIT:-0}" == 0 ]]; then
+        echo inactive
+      else
+        echo active
+      fi
+      exit 0
+    fi
     if [[ "${*: -1}" == veetbot-execution ]]; then
       printf "4243\n"  # DynamicUser prevents the deploy identity from reading this cwd.
     else
@@ -305,6 +321,8 @@ write_stub curl '
     "$release" >"$headers"
   if [[ "${VEETBOT_TEST_STALE_MANIFEST:-0}" == 1 ]]; then
     printf "{}\n" >"$VEETBOT_TEST_RUNTIME_MANIFEST"
+  elif [[ "${VEETBOT_TEST_STALE_MANIFEST:-0}" == valid ]]; then
+    cp "$VEETBOT_TEST_OUTGOING_MANIFEST" "$VEETBOT_TEST_RUNTIME_MANIFEST"
   fi
   if [[ "${VEETBOT_TEST_KILL_DURING_READINESS:-0}" == 1 ]]; then
     [[ ! -e "$VEETBOT_TEST_SERVICES_STOPPED" ]]
@@ -434,6 +452,10 @@ if grep -Eq '^systemctl (stop|restart)' "$LOG_FILE"; then
   echo "The catalog target preflight affected running services" >&2
   exit 1
 fi
+if VEETBOT_TEST_BROWSER_REFUSAL=1 catalog_preflight quiesced >"$TEST_ROOT/unhealthy-destination.out" 2>&1; then
+  echo "The selected release admitted a downgrade before its destination browser could start" >&2
+  exit 1
+fi
 # The final check before downgrade must query stored owner and schedule rows
 # after stopping writers, and must leave both schema and release selection intact.
 for fault in connector schedule compatible; do
@@ -470,17 +492,30 @@ if VEETBOT_TEST_KILL_DURING_READINESS=1 run_rollback >"$TEST_ROOT/catalog-killed
   exit 1
 fi
 [[ -f "$receipt" && "$(readlink -f "$DEPLOY_ROOT/current")" == "$DEPLOY_ROOT/releases/$TARGET_ID" ]]
-if VEETBOT_TEST_STALE_MANIFEST=1 run_rollback; then
-  echo "Cleared rollback recovery while serving an outgoing Cockpit manifest" >&2
-  exit 1
-fi
-[[ -f "$receipt" ]]
+for manifest_fault in 1 valid; do
+  if VEETBOT_TEST_STALE_MANIFEST="$manifest_fault" run_rollback; then
+    echo "Cleared rollback recovery while serving an outgoing Cockpit manifest" >&2
+    exit 1
+  fi
+  [[ -f "$receipt" ]]
+done
 run_rollback
 cmp "$staged_runtime/manifest.json" "$runtime/manifest.json"
 [[ ! -f "$receipt" ]]
 # Exercise the explicit restoration of a previously healthy source. The stub
 # target now represents the source after its catalog schema has been restored.
 printf '%s %s catalog\n' "$TARGET_ID" "$PREVIOUS_ID" >"$receipt"
+requiesce_source() (
+  exec 9>"$DEPLOY_ROOT/shared/deploy.lock"
+  "$real_flock" -n 9
+  VEETBOT_CATALOG_ROLLBACK_PREFLIGHT=restore-prepare VEETBOT_RESTORE_CATALOG_SOURCE=1 \
+    VEETBOT_TEST_TARGET_SCHEMA_COMPATIBILITY="incompatible 87c6d4a82195 f51e92b047c3" run_rollback
+)
+rm -f -- "$SERVICES_STOPPED"
+if VEETBOT_TEST_UNSTOPPED_UNIT=1 requiesce_source; then echo "Accepted a running destination writer" >&2; exit 1; fi
+if VEETBOT_TEST_OTHER_DB_CLIENTS=1 requiesce_source; then echo "Accepted an independent database client" >&2; exit 1; fi
+requiesce_source || { echo "Could not verify renewed quiescence before restoring PostgreSQL" >&2; exit 1; }
+[[ -f "$SERVICES_STOPPED" && -f "$receipt" ]]
 if run_rollback; then echo "An ordinary rollback reversed the recorded direction" >&2; exit 1; fi
 if VEETBOT_RESTORE_CATALOG_SOURCE=1 VEETBOT_TEST_RESTORED_CATALOGS=0 run_rollback; then
   echo "Resumed a source with unrestored catalogs" >&2
@@ -855,7 +890,7 @@ if VEETBOT_TEST_BROWSER_REFUSAL=1 catalog_preflight quiesced; then
   echo "Abandoned the candidate without restoring the predecessor browser" >&2
   exit 1
 fi
-[[ ! -e "$DEPLOY_ROOT/shared/rollback-pending" ]]
+[[ "$(cat "$DEPLOY_ROOT/shared/rollback-pending")" == "$candidate_id $TARGET_ID" ]]
 catalog_preflight quiesced
 [[ "$(cat "$DEPLOY_ROOT/shared/rollback-pending")" == "$candidate_id $TARGET_ID" ]]
 unset VEETBOT_ABANDON_RELEASE_ID

@@ -1414,8 +1414,9 @@ release cannot serve project-table requests while the schema is parked.
    release, website and documentation identities, target images, Cockpit runtime and interpreter,
    and the expected source and target revisions. Keep the verified artifacts
    and script in place throughout the operation. Stop independent writers,
-   including import jobs and any surface or calling services outside the rollback
-   block's managed unit list. In the same locked shell run
+   including import jobs, surface and calling services, and timers that can
+   launch maintenance jobs. Record which ones to restart after verification.
+   In the same locked shell run
    `VEETBOT_CATALOG_ROLLBACK_PREFLIGHT=prepare bash ./rollback.sh`.
    It stops the managed services and checks stored connector access and schedule
    revisions against the target's capabilities. Continue only on success. A
@@ -1444,7 +1445,8 @@ release cannot serve project-table requests while the schema is parked.
    Once the backup, OIDs, privileges and recovery artifacts verify, commit to
    the rollback under the same lock with
    `VEETBOT_CATALOG_ROLLBACK_PREFLIGHT=quiesced bash ./rollback.sh`. It repeats
-   the compatibility checks and records both releases. Only after it succeeds,
+   the compatibility checks, records both releases and waits for the destination
+   browser to serve its expected image. Only after it succeeds,
    park the populated schema and create the empty replacement in one transaction.
 
    ```sql
@@ -1467,10 +1469,15 @@ release cannot serve project-table requests while the schema is parked.
    `current` still points to the outgoing release. Check the database revision,
    both schema names and the three release pointers. At `87c6d4a82195` with
    the catalogs parked, repair the target artifacts and retry the same switch.
-   To return to a previously active source, restore the catalog schema under
-   the lock, upgrade with the source interpreter, and verify its pinned
-   revision, catalog OIDs, grants and an owner-scoped row. Set `target_id`
+   To return to a previously active source, reacquire the maintenance lock
+   and stop independent writers again after any interruption. Set `target_id`
    in a copy of the rollback block to that source ID and run
+   `VEETBOT_RESTORE_CATALOG_SOURCE=1 VEETBOT_CATALOG_ROLLBACK_PREFLIGHT=restore-prepare bash ./restore-source.sh`.
+   It stops the managed units, checks their state, and refuses active Veetbot
+   jobs, timers or other database clients. Keep that shell and lock through the
+   reverse transition. Only after the check succeeds, restore the catalog schema,
+   upgrade with the source interpreter, and verify the pinned revision, catalog
+   OIDs, grants and an owner-scoped row. Then run
    `VEETBOT_RESTORE_CATALOG_SOURCE=1 bash ./restore-source.sh` under the same
    lock. It verifies the restored catalogs, switches the release pointers and
    clears the receipt after the source is serving. An unselected or unfinished
@@ -1526,9 +1533,10 @@ code sandbox image (ADR-0281) follows the same rule.
 set -euo pipefail
 environment_file="${VEETBOT_ENV_FILE:-/etc/veetbot/veetbot.env}"
 schedule_environment_file="${VEETBOT_SCHEDULE_ENV_FILE:-/etc/veetbot/veetbot-schedule.env}"
+catalog_preflight="${VEETBOT_CATALOG_ROLLBACK_PREFLIGHT:-0}"
 # A catalog downgrade has already taken this lock in the maintenance shell.
 if ! [[ /dev/fd/9 -ef /opt/veetbot/shared/deploy.lock ]]; then
-  if [[ "${VEETBOT_CATALOG_ROLLBACK_PREFLIGHT:-0}" == quiesced || "${VEETBOT_CATALOG_ROLLBACK_PREFLIGHT:-0}" == prepare ]]; then
+  if [[ "$catalog_preflight" == quiesced || "$catalog_preflight" == prepare || "$catalog_preflight" == restore-prepare ]]; then
     echo "Acquire and retain the maintenance shell deployment lock before the quiesced preflight." >&2
     exit 1
   fi
@@ -1564,13 +1572,13 @@ previous_target="$(readlink -f /opt/veetbot/current)"
 # Preserve the unfinished source identity even if a prior attempt already
 # switched current. The target must verify before its source can be retired.
 rollback_receipt=/opt/veetbot/shared/rollback-pending
-catalog_preflight="${VEETBOT_CATALOG_ROLLBACK_PREFLIGHT:-0}"
 requested_source="${VEETBOT_ABANDON_RELEASE_ID:-}"
 restore_source="${VEETBOT_RESTORE_CATALOG_SOURCE:-0}"
 receipt_kind=""
 abandoned_id=""
 release_pattern='^[0-9]{8}-[0-9]{6}-[0-9a-f]{7,40}$'
-[[ "$restore_source" == 0 || ( "$restore_source" == 1 && "$catalog_preflight" == 0 && -f "$rollback_receipt" ) ]]
+[[ ( "$restore_source" == 0 && "$catalog_preflight" != restore-prepare ) \
+  || ( "$restore_source" == 1 && ( "$catalog_preflight" == 0 || "$catalog_preflight" == restore-prepare ) && -f "$rollback_receipt" ) ]]
 if test -f "$rollback_receipt"; then
   read -r abandoned_id intended_id receipt_kind extra <"$rollback_receipt"
   [[ "$abandoned_id" =~ $release_pattern && "$intended_id" =~ $release_pattern && "$abandoned_id" != "$intended_id" \
@@ -1600,7 +1608,7 @@ if [[ -n "$requested_source" ]]; then
   }
   abandoned_id="$requested_source"
 fi
-if [[ -n "$abandoned_id" && "$previous_target" == "$target" && "$catalog_preflight" != 0 ]]; then
+if [[ -n "$abandoned_id" && "$previous_target" == "$target" && "$catalog_preflight" != 0 && "$restore_source" == 0 ]]; then
   schema_source="/opt/veetbot/releases/$abandoned_id"
   [[ -d "$schema_source" && ! -L "$schema_source" && -x "$schema_source/.venv/bin/python" \
     && -x "$schema_source/.venv/bin/alembic" ]]
@@ -1860,7 +1868,7 @@ trap rollback_on_exit EXIT
 # (its startup check refuses it), so refuse here, before any unit stops.
 target_schema_compatibility="$(schema_compatibility "$target")"
 case "$catalog_preflight:$target_schema_compatibility" in
-  0:compatible) ;;
+  0:compatible | restore-prepare:compatible | 'restore-prepare:incompatible 87c6d4a82195 f51e92b047c3') ;;
   '1:incompatible f51e92b047c3 87c6d4a82195' | 'prepare:incompatible f51e92b047c3 87c6d4a82195' | 'quiesced:incompatible f51e92b047c3 87c6d4a82195')
     previous_schema_compatibility="$(schema_compatibility "$schema_source")"
     test "$previous_schema_compatibility" = compatible
@@ -1881,7 +1889,7 @@ case "$catalog_preflight:$target_schema_compatibility" in
     ;;
 esac
 
-if [[ "$restore_source" == 1 ]]; then
+if [[ "$restore_source" == 1 && "$catalog_preflight" == 0 ]]; then
   (
     cd "$target"
     set -a
@@ -2038,6 +2046,22 @@ if test "$catalog_preflight" = 0; then
   rollback_pending=1
 fi
 sudo systemctl stop "${managed_units[@]}"
+if [[ "$catalog_preflight" != 0 ]]; then
+  for unit in "${managed_units[@]}"; do
+    state="$(sudo systemctl show --property ActiveState --value "$unit")"
+    [[ "$state" == inactive ]] || { echo "$unit is still $state." >&2; exit 1; }
+  done
+  remaining="$(sudo systemctl list-units --plain --no-legend --state=active,activating,reloading,deactivating \
+    'veetbot-*.service' 'veetbot-*.socket' 'veetbot-*.timer')"
+  [[ -z "$remaining" ]] || { echo "Stop the remaining Veetbot services or timers: $remaining" >&2; exit 1; }
+  clients="$(rollback_query "SELECT count(*) FROM pg_stat_activity WHERE datname = current_database()
+    AND (backend_type = 'client backend' OR backend_type IS NULL) AND pid <> pg_backend_pid();")"
+  [[ "$clients" == 0 ]] || { echo "Disconnect remaining database clients before changing the catalog schema." >&2; exit 1; }
+  if [[ "$catalog_preflight" == restore-prepare ]]; then
+    echo "Source restoration writers are stopped. Retain the maintenance lock through the database transition."
+    exit 0
+  fi
+fi
 if test "$delivery_compatibility" = incompatible; then
   # Discovery can change on reconnect. An old mapper cannot safely admit even
   # a Read-only connection whose last recorded catalog showed no send method.
@@ -2076,10 +2100,8 @@ if test "$catalog_preflight" = prepare; then
   exit 0
 fi
 if test "$catalog_preflight" = quiesced; then
-  if [[ "$schema_source" != "$previous_target" && -f "$schema_source/.activation-pending" ]]; then
-    rollback_browser restore
-  fi
   record_rollback
+  rollback_browser restore
   echo "Stored state verified for $target_id. Keep all writers stopped through the downgrade and switch."
   exit 0
 fi
