@@ -580,34 +580,52 @@ jobs:
           name: Stage and release application
           command: |
             [[ "$CIRCLE_WORKFLOW_ID" =~ ^[0-9a-f-]{36}$ ]]
-            stage="/opt/veetbot/releases/$VEETBOT_RELEASE_ID"
-            set +e
-            ssh -p "${DEPLOY_PORT:-22}" "$DEPLOY_USER@$DEPLOY_HOST" \
-              "if grep -Fqx 'VEETBOT_RELEASE_ID=$VEETBOT_RELEASE_ID' \
-                 /opt/veetbot/current/.release.env 2>/dev/null; then \
-                 exit 42; \
-               fi; \
-               mkdir -p '$stage'"
-            stage_status=$?
-            set -e
-            if [[ "$stage_status" == 42 ]]; then
-              echo "$VEETBOT_RELEASE_ID is already active; verifying it without restaging."
-            elif [[ "$stage_status" != 0 ]]; then
-              exit "$stage_status"
-            else
-              scp -P "${DEPLOY_PORT:-22}" \
-                /tmp/veetbot-release/veetbot-server.tar.gz \
-                /tmp/veetbot-release/veetbot-server.tar.gz.sha256 \
-                "$DEPLOY_USER@$DEPLOY_HOST:$stage/"
-              ssh -p "${DEPLOY_PORT:-22}" "$DEPLOY_USER@$DEPLOY_HOST" \
-                "cd '$stage' || exit 1; \
-                 if ! sha256sum --check veetbot-server.tar.gz.sha256 || \
-                    ! tar -xzf veetbot-server.tar.gz; then \
-                   cd / && rm -rf -- '$stage'; exit 1; \
-                 fi; \
-                 rm -f veetbot-server.tar.gz veetbot-server.tar.gz.sha256; \
-                 VEETBOT_DELIVERY_WORKFLOW_ID='$CIRCLE_WORKFLOW_ID' bash deploy/app/release.sh '$VEETBOT_RELEASE_ID'"
+            remote=(ssh -p "${DEPLOY_PORT:-22}" "$DEPLOY_USER@$DEPLOY_HOST")
+            upload="$("${remote[@]}" 'mktemp -d /opt/veetbot/releases/.upload.XXXXXXXXXX')"
+            [[ "$upload" =~ ^/opt/veetbot/releases/\.upload\.[[:alnum:]]{10}$ ]]
+            trap '"${remote[@]}" "rm -rf -- $upload"' EXIT
+            scp -P "${DEPLOY_PORT:-22}" \
+              /tmp/veetbot-release/veetbot-server.tar.gz \
+              /tmp/veetbot-release/veetbot-server.tar.gz.sha256 \
+              "$DEPLOY_USER@$DEPLOY_HOST:$upload/"
+            "${remote[@]}" "bash -s -- '$VEETBOT_RELEASE_ID' '$CIRCLE_WORKFLOW_ID' '$upload'" \<<'STAGE'
+            set -euo pipefail
+            stage="/opt/veetbot/releases/$1"
+            exec 9>/opt/veetbot/shared/deploy.lock
+            flock -w 900 9
+            if [[ -f /opt/veetbot/shared/rollback-pending ]]; then
+              echo "Finish the recorded manual rollback before deploying." >&2
+              exit 1
             fi
+            if [[ "$(readlink -f /opt/veetbot/current || true)" == "$stage" ]]; then
+              grep -Fxq "VEETBOT_RELEASE_ID=$1" "$stage/.release.env"
+              if [[ ! -f "$stage/.activation-pending" ]]; then
+                for pending in /opt/veetbot/releases/*/.migration-attempt /opt/veetbot/releases/*/.activation-pending; do
+                  if [[ -f "$pending" ]]; then
+                    echo "Finish release recovery at ${pending%/*} before verifying $1." >&2
+                    exit 1
+                  fi
+                done
+                echo "$1 is already active; verifying it without restaging."
+                exit 0
+              fi
+            fi
+            cd "$3"
+            sha256sum --check veetbot-server.tar.gz.sha256
+            if [[ -e "$stage" ]]; then
+              cmp veetbot-server.tar.gz.sha256 "$stage/.server.sha256" || {
+                echo "Cannot verify the existing candidate at $stage. Inspect it before retrying." >&2
+                exit 1
+              }
+            else
+              mkdir source
+              tar -xzf veetbot-server.tar.gz -C source
+              cp veetbot-server.tar.gz.sha256 source/.server.sha256
+              mv -T -- source "$stage"
+            fi
+            cd "$stage"
+            VEETBOT_DELIVERY_WORKFLOW_ID="$2" bash deploy/app/release.sh "$1"
+            STAGE
       - run:
           name: Verify public release identity
           command: |

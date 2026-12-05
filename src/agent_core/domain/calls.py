@@ -2,8 +2,9 @@
 
 import hashlib
 import json
-from datetime import UTC, datetime
-from typing import Literal
+import re
+from datetime import UTC, datetime, timedelta
+from typing import Any, Literal
 from urllib.parse import urlsplit
 from uuid import UUID
 
@@ -12,6 +13,42 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator, model_valida
 from agent_core.domain.security import contains_credential
 
 MAX_CALLBACK_BYTES = 262_144
+OWNER_CALL_AUTHORIZATION_KIND = "owner_call_request"
+CALL_DISPATCH_INTERRUPTED = "bland.dispatch_interrupted"
+CALL_AWAITING_ADMISSION = "awaiting_admission"
+CALL_SUPERSEDED = "bland.owner_request_superseded"
+CALL_CONSENT_EXPIRED = "bland.owner_request_expired"
+EXPLICIT_CALL_CONSENT_WINDOW = timedelta(minutes=30)
+
+
+def owner_dial_number(value: str) -> str | None:
+    """Normalize an explicit international number or the deployment's national form."""
+    compact = re.sub(r"[\s().-]", "", value)
+    if re.fullmatch(r"\+[1-9][0-9]{7,14}", compact):
+        return compact
+    if re.fullmatch(r"[2-9][0-9]{9}", compact):
+        return f"+1{compact}"
+    if re.fullmatch(r"1[2-9][0-9]{9}", compact):
+        return f"+{compact}"
+    return None
+
+
+def same_phone_number(dialed: str, given: str) -> bool:
+    number = owner_dial_number(dialed)
+    return number is not None and number == owner_dial_number(given)
+
+
+def owner_call_arguments(arguments: dict[str, Any], instruction: str) -> dict[str, Any]:
+    """Only the owner's current words may reach the recipient on this authorization."""
+    return {
+        "phone_number": arguments["phone_number"],
+        "from_number": arguments["from_number"],
+        "config_revision": arguments["config_revision"],
+        "record": False,
+        "max_duration_minutes": min(arguments.get("max_duration_minutes", 5), 5),
+        "brief": instruction,
+        "disclosed_facts": "",
+    }
 
 
 class CallConfiguration(BaseModel):
@@ -90,6 +127,19 @@ class CallRecord(BaseModel):
     payload: dict[str, object] = Field(repr=False)
     created_at: datetime
     updated_at: datetime
+
+    @property
+    def undispatched_reason(self) -> str | None:
+        if self.kind != "dispatch" or self.payload.get("status") != "not_dispatched":
+            return None
+        reason = self.payload.get("reason")
+        if reason in ("owner_request_superseded", CALL_SUPERSEDED):
+            return CALL_SUPERSEDED
+        if reason == CALL_CONSENT_EXPIRED:
+            return CALL_CONSENT_EXPIRED
+        if reason == CALL_DISPATCH_INTERRUPTED:
+            return CALL_DISPATCH_INTERRUPTED
+        return "bland.busy" if reason == "bland.busy" else "bland.dispatch_rejected"
 
     @field_validator("payload")
     @classmethod

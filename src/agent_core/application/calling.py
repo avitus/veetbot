@@ -7,28 +7,35 @@ import hashlib
 import hmac
 import json
 import logging
+import secrets
 from collections.abc import Awaitable, Callable
+from contextlib import nullcontext
 from datetime import datetime, timedelta
 from typing import Any, cast
 from uuid import NAMESPACE_URL, UUID, uuid5
 
 from agent_core.domain.agents import Principal
 from agent_core.domain.calls import (
+    CALL_AWAITING_ADMISSION,
+    CALL_CONSENT_EXPIRED,
+    CALL_DISPATCH_INTERRUPTED,
+    CALL_SUPERSEDED,
     MAX_CALLBACK_BYTES,
     CallConfiguration,
     CallRecord,
     ProviderCall,
     call_identifier,
     call_identifier_from,
+    owner_call_arguments,
 )
-from agent_core.domain.errors import ConflictError, NotFoundError
+from agent_core.domain.errors import CallErasureSessionChangedError, ConflictError, NotFoundError
 from agent_core.domain.mcp import MCPCallResult
 from agent_core.domain.notifications import NewNotification, NotificationKind, NotificationPayload
 from agent_core.domain.tools import ToolExecutionContext
 from agent_core.ports.calls import CallStore
 from agent_core.ports.determinism import Clock
 from agent_core.ports.dispatch import CancellationToken
-from agent_core.ports.persistence import UnitOfWorkFactory
+from agent_core.ports.persistence import RepositoryUnitOfWork, UnitOfWorkFactory
 
 type CallOperation = Callable[[dict[str, Any]], Awaitable[MCPCallResult]]
 type CallProvider = Callable[[str, str, dict[str, Any]], Awaitable[MCPCallResult]]
@@ -121,58 +128,54 @@ class CallService:
             <= self.configuration.max_duration_minutes
         ):
             return failure("bland.configuration_changed")
+        if context.owner_call_brief is not None:
+            arguments = owner_call_arguments(arguments, context.owner_call_brief)
         key = str(context.invocation_id)
         fingerprint = hashlib.sha256(json.dumps(arguments, sort_keys=True).encode()).hexdigest()
-        async with self.uow_factory() as uow, uow.calls.lock(self.owner):
-            previous = await uow.calls.get(self.owner, "dispatch", key)
-            if previous is not None:
-                if previous.payload.get("fingerprint") != fingerprint:
-                    return failure("bland.approval_changed")
-                provider_id = previous.payload.get("provider_call_id")
-                if isinstance(provider_id, str):
-                    return result(
-                        {"provider_call_id": provider_id, "status": previous.payload["status"]}
-                    )
-                return failure("bland.outcome_unknown", uncertain=True)
-            if await uow.calls.list(self.owner, "dispatch", limit=1, active=True):
-                return failure("bland.busy")
-            cancellation.raise_if_cancelled()
-            # Commit ambiguity before network I/O. A crashed sender cannot lose its reservation.
-            await self._put(
-                uow.calls,
-                "dispatch",
-                key,
-                {
-                    "active": True,
-                    "status": "uncertain",
-                    "fingerprint": fingerprint,
-                    "account_id": self.configuration.account_id,
-                    "config_revision": self.configuration.revision,
-                    "recipient_hash": hashlib.sha256(
-                        str(arguments.get("phone_number")).encode()
-                    ).hexdigest(),
-                    "run_id": str(context.run_id),
-                    "session_id": str(context.session_id),
-                    # ADR-0325: only a call dispatched with this marker is reported in
-                    # its conversation, so no earlier call is reported after a deploy.
-                    "follow_up": CALL_FOLLOW_UP_WANTED,
-                },
-            )
-        # Keep the executor watermark and reservation durable before network I/O.
+        # A private attempt token fences cleanup across commit and connection teardown.
+        attempt_token = secrets.token_hex(16)
+        reservation: dict[str, Any] = {
+            "attempt_token": attempt_token,
+            "fingerprint": fingerprint,
+            "account_id": self.configuration.account_id,
+            "config_revision": self.configuration.revision,
+            "recipient_hash": hashlib.sha256(
+                str(arguments.get("phone_number")).encode()
+            ).hexdigest(),
+            "run_id": str(context.run_id),
+            "session_id": str(context.session_id),
+            "follow_up": CALL_FOLLOW_UP_WANTED,
+        }
         try:
-            cancellation.raise_if_cancelled()
             await context.mark_effect_sent()
+            existing = await self._reserve_dispatch(context, key, reservation, cancellation)
+            if existing is not None:
+                return existing
             cancellation.raise_if_cancelled()
         except BaseException:
             async with self.uow_factory() as uow, uow.calls.lock(self.owner):
                 row = await uow.calls.get(self.owner, "dispatch", key)
-                assert row is not None
-                await self._put(
-                    uow.calls,
-                    "dispatch",
-                    key,
-                    {**row.payload, "active": False, "status": "not_dispatched"},
-                )
+                # A concurrent or earlier sender may own this invocation. Only
+                # settle an absent record or the reservation this attempt acquired.
+                if (
+                    row is None
+                    or row.payload.get("status") == CALL_AWAITING_ADMISSION
+                    or (
+                        row.payload.get("status") == "uncertain"
+                        and row.payload.get("attempt_token") == attempt_token
+                    )
+                ):
+                    await self._put(
+                        uow.calls,
+                        "dispatch",
+                        key,
+                        {
+                            **reservation,
+                            "active": False,
+                            "status": "not_dispatched",
+                            "reason": CALL_DISPATCH_INTERRUPTED,
+                        },
+                    )
             raise
         try:
             response = await operation({**arguments, "request_id": key})
@@ -216,6 +219,101 @@ class CallService:
             )
             await self._enqueue(uow.calls, provider_id)
         return result({"provider_call_id": provider_id, "status": "accepted"})
+
+    async def _reserve_dispatch(
+        self,
+        context: ToolExecutionContext,
+        key: str,
+        reservation: dict[str, Any],
+        cancellation: CancellationToken,
+    ) -> MCPCallResult | None:
+        seed = context.owner_call_seed_sequence
+        async with (
+            self.uow_factory() as uow,
+            (
+                uow.sessions.admission(context.session_id, self.owner)
+                if seed is not None
+                else nullcontext()
+            ),
+            uow.calls.lock(self.owner),
+        ):
+            previous = await uow.calls.get(self.owner, "dispatch", key)
+            if previous is not None and previous.payload.get("status") == CALL_AWAITING_ADMISSION:
+                if previous.payload.get("run_id") != str(context.run_id) or previous.payload.get(
+                    "session_id"
+                ) != str(context.session_id):
+                    return failure("bland.approval_changed")
+            elif previous is not None:
+                if (
+                    previous.undispatched_reason == CALL_DISPATCH_INTERRUPTED
+                    and "fingerprint" not in previous.payload
+                ):
+                    return failure(CALL_DISPATCH_INTERRUPTED)
+                if previous.payload.get("fingerprint") != reservation["fingerprint"]:
+                    return failure("bland.approval_changed")
+                provider_id = previous.payload.get("provider_call_id")
+                if isinstance(provider_id, str):
+                    return result(
+                        {"provider_call_id": provider_id, "status": previous.payload["status"]}
+                    )
+                if reason := previous.undispatched_reason:
+                    return failure(reason)
+                return failure("bland.outcome_unknown", uncertain=True)
+            active = await uow.calls.list(self.owner, "dispatch", limit=1, active=True)
+            if seed is not None and (refusal := await self._owner_call_refusal(uow, context, seed)):
+                await self._put(
+                    uow.calls,
+                    "dispatch",
+                    key,
+                    {
+                        **reservation,
+                        "active": False,
+                        "status": "not_dispatched",
+                        "reason": refusal,
+                    },
+                )
+                return failure(refusal)
+            if active:
+                if previous is not None:
+                    await self._put(
+                        uow.calls,
+                        "dispatch",
+                        key,
+                        {
+                            **reservation,
+                            "active": False,
+                            "status": "not_dispatched",
+                            "reason": "bland.busy",
+                        },
+                    )
+                return failure("bland.busy")
+            cancellation.raise_if_cancelled()
+            await self._put(
+                uow.calls, "dispatch", key, {**reservation, "active": True, "status": "uncertain"}
+            )
+        return None
+
+    async def _owner_call_refusal(
+        self, uow: RepositoryUnitOfWork, context: ToolExecutionContext, seed_sequence: int
+    ) -> str | None:
+        """Check the owner instruction and any consent expiry under session admission."""
+        queued = await uow.pending_inputs.list_for_run(context.run_id, self.owner)
+        latest = await uow.events.latest_before(
+            context.session_id, (1 << 63) - 1, "user.message.created", self.owner
+        )
+        if (
+            queued
+            or latest is None
+            or latest.run_id != context.run_id
+            or latest.sequence != seed_sequence
+        ):
+            return CALL_SUPERSEDED
+        if context.owner_call_brief is not None and (
+            context.owner_call_expires_at is None
+            or self.clock.now() >= context.owner_call_expires_at
+        ):
+            return CALL_CONSENT_EXPIRED
+        return None
 
     async def receive(self, body: bytes, signature: str, secret: str) -> bool:
         if len(body) > MAX_CALLBACK_BYTES:
@@ -430,27 +528,46 @@ class CallService:
     async def delete(self, principal: Principal, call_id: str) -> dict[str, Any]:
         self._owner(principal)
         key = call_identifier(call_id)
-        async with self.uow_factory() as uow, uow.calls.lock(self.owner):
-            row = await uow.calls.get(principal, "call", key)
-            if row is None:
-                raise NotFoundError("call not found")
-            if row.payload.get("status") == "active":
-                raise ConflictError("the call must finish before its content can be erased")
-            counts = await uow.session_deletions.erase_call_source(principal, key, self.clock.now())
-            await self._put(
-                uow.calls,
-                "call",
-                key,
-                {
-                    "erased": True,
-                    "call_id": key,
-                    "status": "erased",
-                    "provider_deleted": False,
-                    "cleanup": counts,
-                },
+        retries_left = 2
+        while True:
+            try:
+                await self._erase_call(principal, key)
+                return {"call_id": key, "erased": True, "provider_deleted": False}
+            except CallErasureSessionChangedError:
+                if retries_left == 0:
+                    raise
+                retries_left -= 1
+
+    async def _erase_call(self, principal: Principal, key: str) -> None:
+        async with self.uow_factory() as uow:
+            await self._require_erasable_call(uow.calls, principal, key)
+            erase = await uow.session_deletions.prepare_call_source_erasure(
+                principal, key, self.clock.now()
             )
-            await self._put(uow.calls, "receipt", key, {"active": False, "status": "erased"})
-        return {"call_id": key, "erased": True, "provider_deleted": False}
+            async with uow.calls.lock(self.owner):
+                await self._require_erasable_call(uow.calls, principal, key)
+                counts = await erase()
+                await self._put(
+                    uow.calls,
+                    "call",
+                    key,
+                    {
+                        "erased": True,
+                        "call_id": key,
+                        "status": "erased",
+                        "provider_deleted": False,
+                        "cleanup": counts,
+                    },
+                )
+                await self._put(uow.calls, "receipt", key, {"active": False, "status": "erased"})
+
+    @staticmethod
+    async def _require_erasable_call(store: CallStore, principal: Principal, key: str) -> None:
+        row = await store.get(principal, "call", key)
+        if row is None:
+            raise NotFoundError("call not found")
+        if row.payload.get("status") == "active":
+            raise ConflictError("the call must finish before its content can be erased")
 
     async def expire(self) -> int:
         async with self.uow_factory() as uow:

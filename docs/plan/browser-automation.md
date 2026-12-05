@@ -1971,6 +1971,25 @@ requested rows precede optional controls, regions and ordinary prose, with exact
 revision, coverage, untrusted framing and durable artifact/replay preserved.
 Fresh reference bytes never count as progress.
 
+[ADR-0369](../adr/0369-bounded-browser-collection-labels.md) improves the existing
+informational `source_name`: prefer declared `aria-labelledby`, then declared
+`aria-label`, then a single direct caption on a native table. Never substitute
+row contents or an arbitrary collection-text prefix. Retain only a whole,
+whitespace-normalized label of at most 256 UTF-16 units; empty, unavailable,
+private or clipped evidence yields an empty name. An unusable declared ARIA
+attribute cannot fall back to another naming source. Resolve at most eight
+references from 1,024 ID characters in the collection's own root (document only
+for pinned document-scope reads). Every reference must resolve and contribute
+complete eligible text, with collection/label ancestor checks and summaries sharing
+256 node visits. Composed hidden/editable ancestors remain excluded even for
+document-only reads, without widening their text scope. A native caption search
+must finish within 256 direct child nodes and find exactly one caption;
+its summary retains the same privacy and text bounds. Article names stay empty.
+This is a bounded display label, not the full accessible-name algorithm or proof
+of stable identity. The wire shape, versions, visible-index selection, row checks
+and action authority are unchanged. Retained results and older providers may
+still carry the previous summary; no workflow may treat the name as identity.
+
 Under ADR-0311, `browser.observe` 1.9.0 automatically includes main-document open
 shadow roots for table/list/form extraction. Its trusted request names
 `main_document_and_open_shadow`; no model-authored scope is accepted. Result
@@ -1991,6 +2010,18 @@ ancestor checks sharing the cell budget. This remains DOM-subtree extraction:
 assigned light nodes outside a shadow collection's subtree are not adopted as
 rows. Frames, closed roots and nested collections are excluded. Wider indexes
 still describe the currently visible collection, not stable identity.
+
+[ADR-0371](../adr/0371-extraction-privacy-across-pinned-scopes.md) applies the
+same composed-ancestor privacy checks to pinned document-only extraction and
+articles, without widening their content traversal or ID-resolution scope.
+Collection, row, cell, summary, form-label and timestamp-link walks charge those
+checks to their existing budgets. Hidden, transparent and editable slot
+ancestors cannot supply evidence, including positional cells or article links.
+Every form reader prunes editor descendants; legacy metadata row kinds remain
+unchanged. Exhausted scans retain explicit limits/truncation or missing links.
+Previously misclassified private slotted content no longer consumes a visible
+collection or cell index. Schemas, versions, references and approvals remain
+unchanged; retained observations and older providers are not rewritten.
 
 ### Bounded readable snapshots (ADR-0162)
 

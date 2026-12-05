@@ -55,7 +55,8 @@ PAGE_TEXT_HELPERS = (
         return {skip: false, visits, limited: false};
     };
     const summary = (root, limit = 512, excludeCollections = false, budget = null,
-                     excludeArticles = false, openShadow = false) => {
+                     excludeArticles = false, openShadow = false,
+                     composedPrivacy = false) => {
         let node = root, scanned = 0, text = '', clipped = false;
         const nodeLimit = budget ? Math.min(256, budget.remaining) : 256;
         while (node && scanned < nodeLimit && text.length < limit) {
@@ -64,7 +65,7 @@ PAGE_TEXT_HELPERS = (
                 && node.nodeType === 1 && node.matches(collectionSelector))
                 || (excludeArticles && node !== root && node.nodeType === 1
                     && node.matches('article,[role="article"]'));
-            if (openShadow && !skip) {
+            if ((openShadow || composedPrivacy) && !skip) {
                 const ancestors = ancestorExclusion(node, root, nodeLimit - scanned);
                 scanned += ancestors.visits;
                 skip = ancestors.skip;

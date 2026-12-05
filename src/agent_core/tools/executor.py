@@ -43,6 +43,12 @@ from agent_core.domain.browser_task_grants import (
     BrowserTaskGrantOffer,
     TaskGrantNotCovered,
 )
+from agent_core.domain.calls import (
+    CALL_AWAITING_ADMISSION,
+    CALL_DISPATCH_INTERRUPTED,
+    OWNER_CALL_AUTHORIZATION_KIND,
+    CallRecord,
+)
 from agent_core.domain.captures import (
     CAPTURE_METADATA_KEY,
     CAPTURE_READER_TOOL_NAME,
@@ -1246,6 +1252,39 @@ class ToolPipeline:
             return persisted
         return decision
 
+    async def _undispatched_call_failure(
+        self, invocation: ToolInvocation, principal: Principal
+    ) -> ToolFailure | None:
+        if invocation.tool_name != "mcp.bland_call.start_call":
+            return None
+        async with self._uow_factory() as uow, uow.calls.lock(principal):
+            record = await uow.calls.get(principal, "dispatch", str(invocation.id))
+            if record is not None and record.payload.get("status") == CALL_AWAITING_ADMISSION:
+                # Retire atomically so a delayed sender cannot claim it after recovery.
+                record = await uow.calls.put(
+                    record.model_copy(
+                        update={
+                            "revision": record.revision + 1,
+                            "updated_at": self._clock.now(),
+                            "payload": {
+                                **record.payload,
+                                "status": "not_dispatched",
+                                "reason": CALL_DISPATCH_INTERRUPTED,
+                            },
+                        }
+                    ),
+                    expected_revision=record.revision,
+                )
+        reason = record.undispatched_reason if record is not None else None
+        if reason is None:
+            return None
+        return ToolFailure(
+            kind=ToolFailureKind.UPSTREAM_ERROR,
+            reason_code=reason,
+            detail=message_for(reason),
+            retryable=reason == CALL_DISPATCH_INTERRUPTED,
+        )
+
     async def _execute_once(
         self,
         *,
@@ -1379,6 +1418,15 @@ class ToolPipeline:
         if recovery is ToolRecoveryAction.RETURN_OUTCOME:
             raise ConflictError("terminal tool invocation has no persisted outcome")
         if recovery is ToolRecoveryAction.MARK_UNCERTAIN:
+            if settled := await self._undispatched_call_failure(invocation, principal):
+                return await self._finish(
+                    run,
+                    call,
+                    tool,
+                    invocation,
+                    ToolResult(ok=False, content=[], failure=settled),
+                    lease,
+                )
             outcome = ToolOutcome(
                 status=ToolOutcomeStatus.UNCERTAIN,
                 action=call.name,
@@ -1658,6 +1706,14 @@ class ToolPipeline:
         effect_guard = asyncio.Lock()
         effect_authorized = False
 
+        owner_call_seed = (
+            run.seed_event_sequence
+            if tool.spec.name == "mcp.bland_call.start_call"
+            and standing_authorization is not None
+            and standing_authorization.authorization_kind == OWNER_CALL_AUTHORIZATION_KIND
+            else None
+        )
+
         async def mark_effect_sent() -> None:
             nonlocal invocation, effect_authorized
             async with effect_guard:
@@ -1673,6 +1729,29 @@ class ToolPipeline:
                     deep=True,
                 )
                 async with self._uow_factory() as uow:
+                    if pending.tool_name == "mcp.bland_call.start_call":
+                        # The same commit as the watermark proves this call is still unsent.
+                        async with uow.calls.lock(principal):
+                            dispatch_key = str(pending.id)
+                            if await uow.calls.get(principal, "dispatch", dispatch_key) is None:
+                                await uow.calls.put(
+                                    CallRecord(
+                                        tenant_id=principal.tenant_id,
+                                        principal_id=principal.principal_id,
+                                        kind="dispatch",
+                                        key=dispatch_key,
+                                        revision=1,
+                                        payload={
+                                            "active": False,
+                                            "status": CALL_AWAITING_ADMISSION,
+                                            "run_id": str(run.id),
+                                            "session_id": str(run.session_id),
+                                        },
+                                        created_at=marked_at,
+                                        updated_at=marked_at,
+                                    ),
+                                    expected_revision=0,
+                                )
                     invocation = await uow.invocations.transition(
                         pending.id,
                         ToolInvocationStatus.RUNNING,
@@ -1807,6 +1886,13 @@ class ToolPipeline:
                 else None
             ),
             request_approval_id=_job_request_approval_id(standing_authorization),
+            owner_call_seed_sequence=owner_call_seed,
+            owner_call_expires_at=(
+                standing_authorization.owner_call_expires_at if standing_authorization else None
+            ),
+            owner_call_brief=(
+                standing_authorization.owner_call_brief if standing_authorization else None
+            ),
             timeout_seconds=effective_timeout,
             monotonic_deadline=monotonic_deadline,
             maximum_output_bytes=tool.spec.maximum_output_bytes,
@@ -1952,10 +2038,12 @@ class ToolPipeline:
                     validate_output(result.structured, tool.spec.output_schema)
             except TimeoutError:
                 media_generation = tool.spec.name in {"image.generate", "video.generate"}
+                settled = await self._undispatched_call_failure(invocation, principal)
                 timeout_uncertain = (
                     invocation.effect_sent_at is not None
                     and invocation.idempotency_class is IdempotencyClass.NON_IDEMPOTENT
                     and not media_generation
+                    and settled is None
                 )
                 browser_uncertain = timeout_uncertain and browser_operation
                 result = ToolResult(
@@ -1980,6 +2068,8 @@ class ToolPipeline:
                         retryable=not (media_generation or timeout_uncertain),
                     ),
                 )
+                if settled is not None and settled.reason_code != CALL_DISPATCH_INTERRUPTED:
+                    result = ToolResult(ok=False, content=[], failure=settled)
             except WorkspaceEscape:
                 result = ToolResult(
                     ok=False,
@@ -2028,6 +2118,19 @@ class ToolPipeline:
                         retryable=False,
                     ),
                 )
+        if (
+            result.failure is not None
+            and invocation.tool_name == "mcp.bland_call.start_call"
+            and result.failure.kind is not ToolFailureKind.TIMEOUT
+        ):
+            # A tool can fail before its interceptor is reached. Close its unsent
+            # entry as well; preserve specific transport and validation errors.
+            settled = await self._undispatched_call_failure(invocation, principal)
+            if settled is not None and (
+                result.failure.kind is ToolFailureKind.OUTCOME_UNKNOWN
+                or result.failure.external_text == settled.reason_code
+            ):
+                result = ToolResult(ok=False, content=[], failure=settled)
         prepared_update = _PreparedContextUpdate()
         if result.ok:
             try:

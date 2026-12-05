@@ -74,6 +74,8 @@ UNINDEXED_DEFERRED_TOOLS = frozenset(
         *CODE_TOOL_NAMES,
         "artifact.build",
         "artifact.read_guide",
+        "records.read_table",
+        "records.write_table",
     }
 )
 

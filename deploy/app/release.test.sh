@@ -3,7 +3,7 @@ set -Eeuo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 RELEASE_SCRIPT="$SCRIPT_DIR/release.sh"
-TEST_ROOT="$(mktemp -d)"
+TEST_ROOT="$(cd "$(mktemp -d)" && pwd -P)"
 # Permission fixtures below close directories, so reopen them before removal.
 trap 'chmod -R u+rwX "$TEST_ROOT" 2>/dev/null || true; rm -rf -- "$TEST_ROOT"' EXIT
 
@@ -79,6 +79,7 @@ printf '%s\n' \
   'AUTH_TOKEN=synthetic-test-token' \
   'AUTH_TENANT_ID=test' \
   'AUTH_PRINCIPAL_ID=test' \
+  'AGENT_RECORDS_ENABLED=1' \
   'AUTH_SCOPES=notification.read' \
   'SANDBOX_MECHANISM=gvisor' \
   "AGENT_ARTIFACT_ROOT=$TEST_ROOT/artifacts" \
@@ -108,8 +109,24 @@ write_stub uv '
   printf "uv %s\n" "$*" >>"$VEETBOT_TEST_LOG"
   [[ "${VEETBOT_TEST_FAIL_UV:-0}" != 1 ]]
 '
+if [[ "$(uname -s)" == Darwin ]]; then
+  # The Linux release reads a fresh handoff nonce from procfs on each attempt.
+  write_stub cat '
+    if [[ "$#" == 1 && "$1" == /proc/sys/kernel/random/uuid ]]; then
+      /usr/bin/uuidgen | tr A-F a-f
+    else
+      exec /bin/cat "$@"
+    fi
+  '
+  for tool in sha256sum timeout; do
+    if ! command -v "$tool" >/dev/null; then ln -s "$(command -v "g$tool")" "$BIN_DIR/$tool"; fi
+  done
+fi
 write_stub flock 'exit 0'
+VEETBOT_TEST_GNU_STAT="$(command -v gstat || command -v stat)"
+export VEETBOT_TEST_GNU_STAT
 write_stub stat '
+  if [[ "$1" == -L ]]; then exec "$VEETBOT_TEST_GNU_STAT" "$@"; fi
   file="${!#}"
   owner=veetbot
   if [[ "$file" == *browser-profile-verification.json ]]; then owner=65532; fi
@@ -143,6 +160,9 @@ write_stub mv '
     target="$2"
     /bin/rm -f -- "$target"
     /bin/mv "$source" "$target"
+    if [[ "${VEETBOT_TEST_KILL_AFTER_SELECTION:-0}" == 1 && "$target" == "$VEETBOT_ROOT/current" ]]; then
+      kill -KILL "$PPID"
+    fi
   else
     /bin/mv "$@"
   fi
@@ -160,6 +180,10 @@ write_stub readlink '
 '
 write_stub docker '
   printf "docker %s\n" "$*" >>"$VEETBOT_TEST_LOG"
+  if [[ "${1:-}" == compose && " $* " == *" up "* && "${!#}" == browser-profile-service ]]; then
+    printf "profile deployment %s %s\n" "$PWD" "$BROWSER_PROFILE_SERVICE_IMAGE" >>"$VEETBOT_TEST_LOG"
+    if [[ "${VEETBOT_TEST_KILL_AFTER_PROFILE:-0}" == 1 ]]; then kill -KILL "$PPID"; fi
+  fi
   image_state() { printf "%s/%s" "$VEETBOT_TEST_DOCKER_IMAGES" "$1"; }
   add_tag() {
     local reference="$1" state
@@ -173,6 +197,7 @@ write_stub docker '
   elif [[ "${1:-}" == run && " $* " == *" --entrypoint /bin/rm "* ]]; then
     target="${!#}"
     [[ "$target" == /releases/* ]]
+    [[ "${VEETBOT_TEST_CONTAINER_PRUNE_FAILS:-0}" != 1 ]] || exit 1
     /bin/rm -rf -- "$VEETBOT_ROOT/releases/${target##*/}"
   elif [[ "${1:-}" == build ]]; then
     while (($#)); do
@@ -204,7 +229,9 @@ write_stub docker '
     mkdir -p "$3"
     printf "<host>" >"$3/$(printf a%.0s {1..64}).html"
     printf "(()=>{})();" >"$3/$(printf b%.0s {1..64}).js"
-    printf "{\"kit_api\": 1, \"release\": \"%s\"}\n" "$VEETBOT_TEST_RELEASE" >"$3/manifest.json"
+    html="$(printf a%.0s {1..64})"; js="$(printf b%.0s {1..64})"
+    printf "{\"kit_api\":1,\"entry\":\"%s.html\",\"assets\":{\"host.html\":{\"name\":\"%s.html\",\"sha256\":\"%s\"},\"host.js\":{\"name\":\"%s.js\",\"sha256\":\"%s\"}},\"release\":\"%s\"}\n" \
+      "$html" "$html" "$html" "$js" "$js" "$VEETBOT_TEST_RELEASE" >"$3/manifest.json"
   elif [[ "${1:-}" == rm && "${2:-}" == cockpit-runtime-container ]]; then
     exit 0
   elif [[ "${1:-}" == ps ]]; then
@@ -310,7 +337,7 @@ make_stage() {
     "$stage/execution" \
     "$stage/scripts" \
     "$stage/.venv/bin"
-  cp "$SCRIPT_DIR/owner-scopes.sh" "$stage/deploy/app/owner-scopes.sh"
+  cp "$SCRIPT_DIR/owner-scopes.sh" "$SCRIPT_DIR/verify_runtime_assets.py" "$stage/deploy/app/"
   cp "$SCRIPT_DIR/../veetbot.env.example" "$stage/deploy/veetbot.env.example"
   touch \
     "$stage/pyproject.toml" \
@@ -367,6 +394,21 @@ make_stage() {
     >"$stage/.venv/bin/alembic"
   printf '#!/usr/bin/env bash\nprintf "python %%s\\n" "$*" >>"$VEETBOT_TEST_LOG"\nprintf "execution socket %%s\\n" "${AGENT_EXECUTION_SERVICE_SOCKET:-missing}" >>"$VEETBOT_TEST_LOG"\nprintf "cockpit builder image %%s\\n" "${AGENT_COCKPIT_BUILDER_IMAGE:-missing}" >>"$VEETBOT_TEST_LOG"\nprintf "code sandbox image %%s\\n" "${AGENT_CODE_SANDBOX_IMAGE:-missing}" >>"$VEETBOT_TEST_LOG"\nif [[ "${VEETBOT_TEST_FAIL_SCHEDULE_PERMISSION:-0}" == 1 && "$*" == "-m scripts.check_schedule_database_permissions" ]]; then exit 1; fi\n' \
     >"$stage/.venv/bin/python"
+  cat >>"$stage/.venv/bin/alembic" <<'ALEMBIC_STUB'
+if [[ "${VEETBOT_TEST_KILL_AT_MIGRATION:-0}" == 1 && "$*" == *'upgrade head' ]]; then
+  kill -KILL "$PPID"
+  exit 1
+fi
+if [[ "${VEETBOT_TEST_CATALOG_REFUSAL:-}" == preserved && "$*" == *project_catalogs* ]]; then
+  echo "Unusable preserved catalog" >&2
+  exit 1
+fi
+if [[ "${VEETBOT_TEST_CATALOG_REFUSAL:-}" == late && "$*" == *"upgrade head" ]]; then
+  exit 1
+fi
+if [[ "${VEETBOT_TEST_OUTGOING_REVISION_MISMATCH:-0}" == 1 && "$*" == "current --check-heads" \
+  && "$0" != "$VEETBOT_ROOT/releases/$VEETBOT_TEST_RELEASE/.venv/bin/alembic" ]]; then exit 1; fi
+ALEMBIC_STUB
   chmod +x "$stage/.venv/bin/alembic" "$stage/.venv/bin/python"
   cat >>"$stage/.venv/bin/python" <<'PYTHON_STUB'
 if [[ "$*" == "-m scripts.check_surface_database_permissions" ]]; then
@@ -497,7 +539,7 @@ grep -Fxq 'AGENT_EXECUTION_SERVICE_SOCKET=/run/veetbot/execution.sock' \
   "$DEPLOY_ROOT/releases/$release_id/.release.env"
 grep -Fxq 'AGENT_CODE_SANDBOX_IMAGE=veetbot-code-sandbox:production' \
   "$DEPLOY_ROOT/releases/$release_id/.release.env"
-grep -Fq 'alembic upgrade head' "$LOG_FILE"
+grep -Fq 'alembic -x verify_project_catalogs=1 upgrade head' "$LOG_FILE"
 # Services cannot write bytecode under ProtectSystem=strict, so the release
 # compiles it before promotion or every process start recompiles its imports.
 grep -Fxq 'uv sync --frozen --no-dev --compile-bytecode' "$LOG_FILE"
@@ -515,7 +557,7 @@ grep -Fxq \
   "$LOG_FILE"
 [[ "$(grep -Fnx "docker build -f execution/code-sandbox.Dockerfile -t veetbot-code-sandbox:$release_id ." \
   "$LOG_FILE" | cut -d: -f1)" -lt \
-  "$(grep -Fn 'alembic upgrade head' "$LOG_FILE" | head -1 | cut -d: -f1)" ]]
+  "$(grep -Fn 'alembic -x verify_project_catalogs=1 upgrade head' "$LOG_FILE" | head -1 | cut -d: -f1)" ]]
 # The Cockpit builder canary builds a reference widget offline under gVisor,
 # with the sandbox's isolation flags, before anything is migrated or promoted.
 builder_canary="docker run --rm --pull=never --runtime runsc --network none --read-only"
@@ -524,7 +566,7 @@ builder_canary+=" --security-opt no-new-privileges veetbot-cockpit-builder:$rele
 builder_canary+=" node /opt/cockpit/builder/cli.mjs build /opt/cockpit/examples/widgets/weather"
 grep -Fxq "$builder_canary" "$LOG_FILE"
 [[ "$(grep -Fnx "$builder_canary" "$LOG_FILE" | cut -d: -f1)" -lt \
-  "$(grep -Fn 'alembic upgrade head' "$LOG_FILE" | head -1 | cut -d: -f1)" ]]
+  "$(grep -Fn 'alembic -x verify_project_catalogs=1 upgrade head' "$LOG_FILE" | head -1 | cut -d: -f1)" ]]
 grep -Fxq "cockpit builder image veetbot-cockpit-builder:$release_id" "$LOG_FILE"
 grep -Fxq "code sandbox image veetbot-code-sandbox:$release_id" "$LOG_FILE"
 # The board's runtime leaves the builder image for the artifact root, where the
@@ -533,7 +575,7 @@ grep -Fxq "code sandbox image veetbot-code-sandbox:$release_id" "$LOG_FILE"
 runtime_dir="$TEST_ROOT/artifacts/cockpit-runtime"
 grep -Fxq "docker create veetbot-cockpit-builder:$release_id" "$LOG_FILE"
 grep -Fxq "docker rm cockpit-runtime-container" "$LOG_FILE"
-grep -Fxq "{\"kit_api\": 1, \"release\": \"$release_id\"}" "$runtime_dir/manifest.json"
+grep -Fq "\"release\":\"$release_id\"" "$runtime_dir/manifest.json"
 [[ "$(cat "$runtime_dir/$(printf b%.0s {1..64}).js")" == "(()=>{})();" ]]
 [[ "$(cat "$runtime_dir/$(printf a%.0s {1..64}).html")" == "<kept>" ]] || {
   printf 'an existing content-addressed runtime asset was rewritten\n' >&2
@@ -640,7 +682,7 @@ for pin_failure in early final; do
   assert_log_lacks 'sudo install'
   if [[ "$pin_failure" == early ]]; then
     assert_log_lacks 'systemctl stop'
-    assert_log_lacks 'alembic upgrade'
+    assert_log_lacks 'upgrade head'
   else
     grep -Fxq 'sudo systemctl stop veetbot-worker veetbot-async-worker' "$LOG_FILE"
     grep -Fxq 'sudo systemctl restart veetbot-worker veetbot-async-worker' "$LOG_FILE"
@@ -648,6 +690,165 @@ for pin_failure in early final; do
 done
 rm -f -- "$PROCESS_ROOT/4242/cwd"
 ln -s "$DEPLOY_ROOT/releases/$release_id" "$PROCESS_ROOT/4242/cwd"
+
+# A bad preserved catalog must leave the outgoing browser profile service running.
+catalog_refusal_id="20260810-152235-00000ca"
+make_stage "$catalog_refusal_id"
+: >"$LOG_FILE"
+if VEETBOT_TEST_CATALOG_REFUSAL=preserved run_release "$catalog_refusal_id" \
+  >"$TEST_ROOT/catalog-refusal.out" 2>&1; then
+  echo "Release accepted an unusable preserved catalog" >&2
+  exit 1
+fi
+grep -Fq 'Unusable preserved catalog' "$TEST_ROOT/catalog-refusal.out"
+if grep -E '^docker compose .* up .*browser-profile-service' "$LOG_FILE"; then
+  echo "A catalog refusal replaced the outgoing browser service" >&2
+  exit 1
+fi
+[[ "$(readlink -f "$DEPLOY_ROOT/current")" == "$DEPLOY_ROOT/releases/$release_id" ]]
+
+make_stage "$catalog_refusal_id"
+: >"$LOG_FILE"
+if VEETBOT_TEST_CATALOG_REFUSAL=late run_release "$catalog_refusal_id" \
+  >"$TEST_ROOT/late-catalog.out" 2>&1; then
+  echo "Release continued after a failed migration" >&2
+  exit 1
+fi
+if grep -Fq "profile deployment " "$LOG_FILE"; then
+  echo "A late catalog refusal interrupted the outgoing browser profile service" >&2
+  exit 1
+fi
+[[ "$(readlink -f "$DEPLOY_ROOT/current")" == "$DEPLOY_ROOT/releases/$release_id" ]]
+
+assert_other_release_refused() {
+  local pending_id="$1" other_id="20260810-152300-0badcab"
+  make_stage "$other_id"
+  : >"$LOG_FILE"
+  if VEETBOT_TEST_PIN_FAILURE=final run_release "$other_id" >"$TEST_ROOT/other-release.out" 2>&1; then
+    echo "A new release superseded an unfinished release" >&2
+    exit 1
+  fi
+  grep -Fq "retry unfinished release $pending_id" "$TEST_ROOT/other-release.out" || {
+    echo "A different release proceeded before recovering $pending_id" >&2
+    exit 1
+  }
+  assert_log_lacks 'uv sync'
+  assert_log_lacks 'systemctl restart'
+  rm -rf -- "$DEPLOY_ROOT/releases/$other_id"
+}
+
+# A post-commit failure cannot restart workers pinned to the previous schema.
+make_stage "$catalog_refusal_id"
+: >"$LOG_FILE"
+if VEETBOT_TEST_OUTGOING_REVISION_MISMATCH=1 VEETBOT_TEST_PIN_FAILURE=final \
+    run_release "$catalog_refusal_id" >"$TEST_ROOT/recover-migration.out" 2>&1; then
+  echo "The post-migration failure unexpectedly succeeded" >&2
+  exit 1
+fi
+assert_log_lacks 'sudo systemctl restart veetbot-worker veetbot-async-worker'
+assert_log_lacks 'profile deployment '
+grep -Fq 'roll forward' "$TEST_ROOT/recover-migration.out"
+[[ -d "$DEPLOY_ROOT/releases/$catalog_refusal_id" ]]
+grep -Fxq "$release_id" "$DEPLOY_ROOT/releases/$catalog_refusal_id/.migration-attempt"
+# Only a failed browser probe can hand control back to this exact candidate.
+for surface in docs website; do
+  mkdir -p "$DEPLOY_ROOT/shared/$surface/releases/$release_id"
+  ln -s "$DEPLOY_ROOT/shared/$surface/releases/$release_id" "$DEPLOY_ROOT/shared/$surface/current"
+done
+receipt="$DEPLOY_ROOT/shared/rollback-pending"
+printf '%s %s\nready %064d\n' "$catalog_refusal_id" "$release_id" 0 >"$receipt"
+if VEETBOT_RETRY_CATALOG_CANDIDATE=1 run_release "$catalog_refusal_id"; then exit 1; fi
+[[ -f "$receipt" ]]
+printf '%s %s\nprobing %s %s %s\n' "$catalog_refusal_id" "$release_id" "$release_id" "$release_id" "$release_id" >"$receipt"
+if VEETBOT_RETRY_CATALOG_CANDIDATE=1 VEETBOT_TEST_CATALOG_REFUSAL=preserved run_release "$catalog_refusal_id"; then exit 1; fi
+[[ -f "$receipt" ]]
+printf '%s %s\nready %064d %s %s %s\n' "$catalog_refusal_id" "$release_id" 0 "$release_id" "$release_id" "$release_id" >"$receipt"
+if VEETBOT_RETRY_CATALOG_CANDIDATE=1 VEETBOT_TEST_CATALOG_REFUSAL=preserved run_release "$catalog_refusal_id"; then exit 1; fi
+[[ -f "$receipt" ]]
+if VEETBOT_RETRY_CATALOG_CANDIDATE=1 VEETBOT_TEST_CANARY_FAILS=1 VEETBOT_TEST_OUTGOING_REVISION_MISMATCH=1 \
+    run_release "$catalog_refusal_id" >"$TEST_ROOT/browser-handoff.out" 2>&1; then exit 1; fi
+if [[ -f "$receipt" || ! -f "$DEPLOY_ROOT/releases/$catalog_refusal_id/.migration-attempt" ]]; then
+  echo "Failed browser preparation could not return ownership to the verified candidate" >&2
+  exit 1
+fi
+assert_other_release_refused "$catalog_refusal_id"
+: >"$LOG_FILE"
+if VEETBOT_TEST_OUTGOING_REVISION_MISMATCH=1 VEETBOT_TEST_CATALOG_REFUSAL=preserved \
+    run_release "$catalog_refusal_id" >"$TEST_ROOT/recovery-retry.out" 2>&1; then
+  echo "The early retry refusal unexpectedly succeeded" >&2
+  exit 1
+fi
+[[ -d "$DEPLOY_ROOT/releases/$catalog_refusal_id" ]] || {
+  echo "A retry discarded the only staged migration recovery candidate" >&2
+  exit 1
+}
+assert_log_lacks 'sudo systemctl restart veetbot-worker veetbot-async-worker'
+rm -rf -- "$DEPLOY_ROOT/releases/$catalog_refusal_id"
+
+# Losing the deploy process bypasses its EXIT trap. The next attempt still
+# consults the outgoing revision, including before a failing build canary.
+make_stage "$catalog_refusal_id"
+if VEETBOT_TEST_KILL_AT_MIGRATION=1 run_release "$catalog_refusal_id" \
+    >"$TEST_ROOT/interrupted.out" 2>&1; then
+  echo "The interrupted release unexpectedly succeeded" >&2
+  exit 1
+fi
+: >"$LOG_FILE"
+if VEETBOT_TEST_OUTGOING_REVISION_MISMATCH=1 VEETBOT_TEST_CANARY_FAILS=1 \
+    run_release "$catalog_refusal_id" >"$TEST_ROOT/interrupted-retry.out" 2>&1; then
+  echo "The interrupted release unexpectedly passed the canary" >&2
+  exit 1
+fi
+[[ -d "$DEPLOY_ROOT/releases/$catalog_refusal_id" ]]
+grep -Fq 'sudo systemctl stop veetbot-worker veetbot-async-worker' "$LOG_FILE"
+assert_log_lacks 'sudo systemctl restart veetbot-worker veetbot-async-worker'
+rm -rf -- "$DEPLOY_ROOT/releases/$catalog_refusal_id"
+
+# A killed Compose switch leaves the predecessor selected. An early retry
+# restores its browser dependency before restarting compatible workers.
+make_stage "$catalog_refusal_id"
+if VEETBOT_TEST_KILL_AFTER_PROFILE=1 run_release "$catalog_refusal_id" >"$TEST_ROOT/profile-kill.out" 2>&1; then
+  echo "The interrupted browser switch unexpectedly succeeded" >&2
+  exit 1
+fi
+[[ ! -e "$DEPLOY_ROOT/releases/$catalog_refusal_id/.browser-mounts" ]]
+cp "$PROFILE_AUTH_FILE" "$PROFILE_AUTH_FILE.rotated"
+mv "$PROFILE_AUTH_FILE.rotated" "$PROFILE_AUTH_FILE"
+: >"$LOG_FILE"
+if VEETBOT_TEST_KILL_AFTER_PROFILE=1 run_release "$catalog_refusal_id" >"$TEST_ROOT/profile-rotated.out" 2>&1; then
+  echo "The interrupted browser reconciliation unexpectedly succeeded" >&2
+  exit 1
+fi
+grep -Fq -- '--no-build --force-recreate browser-profile-service' "$LOG_FILE"
+[[ ! -e "$DEPLOY_ROOT/releases/$catalog_refusal_id/.browser-mounts" ]]
+: >"$LOG_FILE"
+if VEETBOT_TEST_FAIL_UV=1 run_release "$catalog_refusal_id" >"$TEST_ROOT/profile-retry.out" 2>&1; then
+  echo "The early browser recovery failure unexpectedly succeeded" >&2
+  exit 1
+fi
+grep -Fq "profile deployment $DEPLOY_ROOT/releases/$release_id veetbot-browser-profile-service:$release_id" "$LOG_FILE" || {
+  echo "The retry lost the outgoing browser profile switch" >&2
+  exit 1
+}
+[[ ! -e "$DEPLOY_ROOT/releases/$catalog_refusal_id" ]]
+
+# Reject an unusable shared artifact while the outgoing release still serves.
+asset_defect_id="20260810-152235-00000cb"
+make_stage "$asset_defect_id"
+shared_host="$(printf a%.0s {1..64}).html"
+mv "$runtime_dir/$shared_host" "$TEST_ROOT/original-host"
+ln -s "$TEST_ROOT/original-host" "$runtime_dir/$shared_host"
+: >"$LOG_FILE"
+if run_release "$asset_defect_id" >"$TEST_ROOT/asset-defect.out" 2>&1; then
+  echo "Release accepted an invalid shared Cockpit asset" >&2
+  exit 1
+fi
+grep -Fq 'Cockpit runtime asset' "$TEST_ROOT/asset-defect.out"
+assert_log_lacks 'upgrade head'
+assert_log_lacks 'profile deployment'
+[[ "$(readlink -f "$DEPLOY_ROOT/current")" == "$DEPLOY_ROOT/releases/$release_id" ]]
+rm "$runtime_dir/$shared_host"
+mv "$TEST_ROOT/original-host" "$runtime_dir/$shared_host"
 
 # A builder image that cannot build offline under gVisor fails the release
 # before migrations, worker interruption or promotion.
@@ -662,7 +863,7 @@ grep -Fq 'the Cockpit builder could not build its canary offline under runsc' \
   "$TEST_ROOT/canary.out"
 [[ "$(readlink -f "$DEPLOY_ROOT/current")" == "$DEPLOY_ROOT/releases/$release_id" ]]
 [[ ! -e "$DEPLOY_ROOT/releases/$canary_id" ]]
-assert_log_lacks 'alembic upgrade'
+assert_log_lacks 'upgrade head'
 assert_log_lacks 'systemctl stop'
 assert_log_lacks "docker tag veetbot-cockpit-builder:$canary_id"
 assert_log_lacks "docker tag veetbot-code-sandbox:$canary_id"
@@ -777,11 +978,33 @@ fi
 [[ "$(readlink -f "$DEPLOY_ROOT/current")" == "$DEPLOY_ROOT/releases/$unsupported_id" ]]
 grep -Fq 'promoted API does not expose the authoritative session index' \
   "$TEST_ROOT/unsupported.out"
+assert_other_release_refused "$unsupported_id"
+mkdir -p "$DEPLOY_ROOT/releases/$legacy_unprunable_id"
+if ! VEETBOT_TEST_UNPRUNABLE_RELEASE="$legacy_unprunable_id" VEETBOT_TEST_CONTAINER_PRUNE_FAILS=1 \
+    run_release "$unsupported_id" >"$TEST_ROOT/prune-refused.out" 2>&1; then
+  echo "A failed retention operation blocked a verified activation" >&2
+  exit 1
+fi
+grep -Fq 'retrying with the trusted deployment container' "$TEST_ROOT/prune-refused.out"
+grep -Fxq "$legacy_unprunable_id" "$DEPLOY_ROOT/shared/release-prune-pending"
+[[ ! -e "$DEPLOY_ROOT/releases/$unsupported_id/.activation-pending" ]]
+[[ -d "$DEPLOY_ROOT/releases/$legacy_unprunable_id" ]]
+: >"$LOG_FILE"
+if run_release "$unsupported_id" >"$TEST_ROOT/retention-rerun.out" 2>&1; then exit 1; fi
+grep -Fq 'refusing to modify the active release in place' "$TEST_ROOT/retention-rerun.out"
+assert_log_lacks 'systemctl restart'
 
 redirect_id="20260810-152241-bcdef02"
 make_stage "$redirect_id"
 rm -f -- "$PROCESS_ROOT/4242/cwd"
 ln -s "$DEPLOY_ROOT/releases/$redirect_id" "$PROCESS_ROOT/4242/cwd"
+: >"$LOG_FILE"
+if VEETBOT_TEST_KILL_AFTER_SELECTION=1 run_release "$redirect_id" >"$TEST_ROOT/switch.out" 2>&1; then
+  echo "The interrupted switch unexpectedly succeeded" >&2
+  exit 1
+fi
+[[ "$(readlink -f "$DEPLOY_ROOT/current")" == "$DEPLOY_ROOT/releases/$redirect_id" ]]
+assert_log_lacks "docker tag agent-core-sandbox:$redirect_id"
 if VEETBOT_TEST_SESSION_STATUS=302 run_release "$redirect_id" \
   >"$TEST_ROOT/redirect.out" 2>&1; then
   printf 'release with a redirecting session index unexpectedly succeeded\n' >&2
@@ -791,6 +1014,12 @@ fi
 [[ "$(readlink -f "$DEPLOY_ROOT/current")" == "$DEPLOY_ROOT/releases/$redirect_id" ]]
 grep -Fq 'promoted API session index returned HTTP 302' "$TEST_ROOT/redirect.out"
 
+: >"$LOG_FILE"
+run_release "$redirect_id" >"$TEST_ROOT/redirect-recovered.out" 2>&1
+grep -Fq -- '--no-build browser-profile-service' "$LOG_FILE"
+assert_log_lacks '--force-recreate'
+[[ ! -e "$DEPLOY_ROOT/releases/$legacy_unprunable_id" ]]
+[[ ! -e "$DEPLOY_ROOT/shared/release-prune-pending" ]]
 failed_id="20260810-152244-bcdef01"
 make_stage "$failed_id"
 if VEETBOT_TEST_FAIL_UV=1 run_release "$failed_id" >/dev/null 2>&1; then
@@ -815,6 +1044,54 @@ fi
 grep -Fq "manual rollback target: $DEPLOY_ROOT/releases/$redirect_id" \
   "$TEST_ROOT/unhealthy.out"
 grep -Fq 'systemctl --no-pager --full status veetbot-execution' "$LOG_FILE"
+
+# Selection preceded the failed readiness check. A same-release retry must
+# finish the admitted activation without rebuilding or migrating live files.
+cp "$ENV_FILE" "$TEST_ROOT/admitted-records.env"
+runtime_js="$(basename "$runtime_dir/"*.js)"
+for fault in records_flag selected_schema artifact_root missing_credential missing_asset; do
+  : >"$LOG_FILE"
+  refusal=""
+  case "$fault" in
+    records_flag)
+      sed 's/^AGENT_RECORDS_ENABLED=1$/AGENT_RECORDS_ENABLED=0/' "$TEST_ROOT/admitted-records.env" >"$ENV_FILE"
+      expected="activation settings changed"
+      ;;
+    selected_schema) refusal=preserved; expected="could not verify the selected database schema" ;;
+    artifact_root) echo "AGENT_ARTIFACT_ROOT=$TEST_ROOT/other-root" >>"$ENV_FILE"; expected="activation settings changed" ;;
+    missing_credential) mv "$PROFILE_AUTH_FILE" "$PROFILE_AUTH_FILE.saved"; expected="must name an existing regular file" ;;
+    missing_asset) mv "$runtime_dir/$runtime_js" "$TEST_ROOT/asset.saved"; expected="Cockpit runtime asset" ;;
+  esac
+  if VEETBOT_TEST_CATALOG_REFUSAL="$refusal" \
+      run_release "$unhealthy_id" >"$TEST_ROOT/$fault.out" 2>&1; then
+    echo "A selected release resumed with an invalid database admission: $fault" >&2
+    exit 1
+  fi
+  grep -Fq "$expected" "$TEST_ROOT/$fault.out"
+  if [[ "$fault" == selected_schema ]]; then
+    grep -Fxq 'alembic -x verify_project_catalogs=1 current --check-heads' "$LOG_FILE"
+  fi
+  if [[ "$fault" == missing_credential ]]; then mv "$PROFILE_AUTH_FILE.saved" "$PROFILE_AUTH_FILE"; fi
+  if [[ "$fault" == missing_asset ]]; then mv "$TEST_ROOT/asset.saved" "$runtime_dir/$runtime_js"; fi
+  [[ -f "$DEPLOY_ROOT/releases/$unhealthy_id/.activation-pending" ]]
+  grep -Fq 'sudo systemctl stop veetbot-worker veetbot-async-worker' "$LOG_FILE"
+  assert_log_lacks 'sudo systemctl restart'
+  assert_log_lacks 'docker tag'
+  cp "$TEST_ROOT/admitted-records.env" "$ENV_FILE"
+done
+: >"$LOG_FILE"
+# Rotate a bind-mounted file through an atomic replacement at the same path.
+cp "$PROFILE_AUTH_FILE" "$PROFILE_AUTH_FILE.new"
+mv "$PROFILE_AUTH_FILE.new" "$PROFILE_AUTH_FILE"
+if ! run_release "$unhealthy_id" >"$TEST_ROOT/resume-activation.out" 2>&1; then
+  echo "Could not finish activation of the selected release" >&2
+  exit 1
+fi
+grep -Fq -- '--no-build --force-recreate browser-profile-service' "$LOG_FILE"
+grep -Fq "docker tag agent-core-sandbox:$unhealthy_id agent-core-sandbox:production" "$LOG_FILE"
+grep -Fq 'sudo systemctl restart' "$LOG_FILE"
+assert_log_lacks 'uv sync'
+assert_log_lacks 'upgrade head'
 
 equal_timestamp_id="20260810-152255-0000000"
 make_stage "$equal_timestamp_id"
@@ -1066,6 +1343,7 @@ fi
 grep -Fq "local readiness probe did not report $case_mismatch_id" \
   "$TEST_ROOT/case-mismatch.out"
 
+run_release "$case_mismatch_id" >"$TEST_ROOT/case-recovered.out" 2>&1
 call_env="$TEST_ROOT/call-enabled.env"
 cp "$ENV_FILE" "$call_env"
 printf '%s\n' 'AGENT_CALL_ENABLED=1' 'AGENT_CALL_INGRESS_ENABLED=1' 'AGENT_CALL_NOTIFICATIONS_ENABLED=0' \
@@ -1132,9 +1410,8 @@ if [[ -z "$grant_line" || -z "$promotion_line" ]] || (( grant_line > promotion_l
   printf 'calling release did not grant the ingress user its staged release before promotion\n' >&2
   exit 1
 fi
-# The deployment check runs `uv run`, which can reinstall the project's entry
-# points; a grant before it leaves the reinstalled `agent` unreadable.
-deployment_check_line="$(log_line_number 'python scripts/check_production_deployment.py')"
+# Grant access after the candidate's final staged deployment checks.
+deployment_check_line="$(log_line_number 'alembic -x verify_project_catalogs=1 upgrade head')"
 if [[ -z "$deployment_check_line" ]] || (( grant_line < deployment_check_line )); then
   printf 'calling release granted the ingress user before its last staged-tree writes\n' >&2
   exit 1
@@ -1199,7 +1476,44 @@ for unit_fault in inactive:veetbot-call-ingress restarted:veetbot-call; do
   grep -Fq "$expected_failure" "$TEST_ROOT/call-unit.out"
   grep -Fxq "systemctl --no-pager --full status $faulty_unit" "$LOG_FILE"
   unset VEETBOT_TEST_INACTIVE_UNIT VEETBOT_TEST_RESTARTED_UNIT
+  if [[ "$unit_fault_index" == 1 ]]; then
+    VEETBOT_TEST_ENV_FILE="$call_env" run_release "$unit_fault_id" >"$TEST_ROOT/inactive-recovered.out" 2>&1
+  fi
 done
+
+# A failed calling release remains selected. The units reread these role
+# environments on restart, so changed credentials must pass admission again.
+cp "$TEST_ROOT/call-worker.env" "$TEST_ROOT/admitted-call-worker.env"
+for drift in bearer credential redirected_role; do
+  retry_call_env="$TEST_ROOT/call-worker.env"
+  case "$drift" in
+    bearer)
+      printf 'AUTH_TOKEN=fixture-owner-token\n' >>"$TEST_ROOT/call-worker.env"
+      expected="calling roles must not contain an owner bearer"
+      ;;
+    credential)
+      chmod 0644 "$TEST_ROOT/bland-signing"
+      expected="calling role private credential file is missing or invalid"
+      ;;
+    redirected_role)
+      retry_call_env="$TEST_ROOT/admitted-call-worker.env"
+      expected="the selected release's activation settings changed"
+      ;;
+  esac
+  : >"$LOG_FILE"
+  if VEETBOT_TEST_ENV_FILE="$call_env" VEETBOT_TEST_CALL_ENV_FILE="$retry_call_env" run_release "$unit_fault_id" \
+      >"$TEST_ROOT/resume-calling-$drift.out" 2>&1; then
+    echo "A selected release restarted calling with invalid credentials: $drift" >&2
+    exit 1
+  fi
+  grep -Fq "$expected" "$TEST_ROOT/resume-calling-$drift.out"
+  [[ -f "$DEPLOY_ROOT/releases/$unit_fault_id/.activation-pending" ]]
+  assert_log_lacks 'systemctl restart'
+  cp "$TEST_ROOT/admitted-call-worker.env" "$TEST_ROOT/call-worker.env"
+  chmod 0600 "$TEST_ROOT/bland-signing"
+done
+VEETBOT_TEST_ENV_FILE="$call_env" run_release "$unit_fault_id" >"$TEST_ROOT/resume-calling.out" 2>&1
+grep -Fqx 'sudo systemctl restart veetbot-call-ingress' "$LOG_FILE"
 
 call_id="20260810-152300-0000027"
 make_stage "$call_id"
@@ -1456,6 +1770,7 @@ if VEETBOT_TEST_SETTINGS_STATUS=403 run_release "$settings_failure_id" \
   exit 1
 fi
 grep -Fq 'model settings returned HTTP 403' "$TEST_ROOT/settings-failure.out"
+run_release "$settings_failure_id" >"$TEST_ROOT/settings-recovered.out" 2>&1
 
 # Readiness can pass before the API's first database request answers in time. A
 # slow or unavailable answer gets a short retry; a release that stays that way,
@@ -1510,26 +1825,32 @@ fi
 VEETBOT_TEST_FAIL_SESSION_INDEX=1 expect_refused timed-out-index \
   20260813-152236-abcdef5 'promoted API does not expose the authoritative session index'
 [[ "$(route_attempts session-index)" == 5 ]]
+run_release 20260813-152236-abcdef5 >"$TEST_ROOT/route-recovered.out" 2>&1
 
 VEETBOT_TEST_SESSION_TIMEOUTS=5 expect_refused always-slow-index \
   20260813-152237-abcdef6 'promoted API does not expose the authoritative session index'
 [[ "$(route_attempts session-index)" == 5 ]]
+run_release 20260813-152237-abcdef6 >"$TEST_ROOT/route-recovered.out" 2>&1
 
 VEETBOT_TEST_SESSION_STATUS=503 expect_refused unavailable-index-stays \
   20260813-152238-abcdef7 'promoted API session index returned HTTP 503'
 [[ "$(route_attempts session-index)" == 5 ]]
+run_release 20260813-152238-abcdef7 >"$TEST_ROOT/route-recovered.out" 2>&1
 
 VEETBOT_TEST_SETTINGS_TIMEOUTS=5 expect_refused always-slow-settings \
   20260813-152239-abcdef8 'promoted API does not expose model settings'
 [[ "$(route_attempts model-settings)" == 5 ]]
+run_release 20260813-152239-abcdef8 >"$TEST_ROOT/route-recovered.out" 2>&1
 
 # An answer that will not change is not retried.
 VEETBOT_TEST_SESSION_STATUS=401 expect_refused unauthorized-index \
   20260813-152240-abcdef9 'promoted API session index returned HTTP 401'
 [[ "$(route_attempts session-index)" == 1 ]]
+run_release 20260813-152240-abcdef9 >"$TEST_ROOT/route-recovered.out" 2>&1
 
 VEETBOT_TEST_SETTINGS_STATUS=403 expect_refused forbidden-settings \
   20260813-152241-abcdefa 'model settings returned HTTP 403'
 [[ "$(route_attempts model-settings)" == 1 ]]
+run_release 20260813-152241-abcdefa >"$TEST_ROOT/route-recovered.out" 2>&1
 
 printf 'release script tests passed\n'

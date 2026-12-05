@@ -508,7 +508,11 @@ nav:
       - "ADR-0366 — Investigate recurring service errors": adr/0366-recurring-error-investigations.md
       - "ADR-0367 — Report an outbound call in the chat that requested it": adr/0367-call-summaries-in-browser-bound-chats.md
       - "ADR-0368 — Repository task library": adr/0368-repository-task-library.md
+      - "ADR-0369 — Bounded browser collection labels": adr/0369-bounded-browser-collection-labels.md
       - "ADR-0370 — Reproduce MCP cleanup failures in the release sandbox": adr/0370-mcp-cleanup-sandbox-replay.md
+      - "ADR-0371 — Extraction privacy across pinned scopes": adr/0371-extraction-privacy-across-pinned-scopes.md
       - "ADR-0372 — Prepare tested incident repairs for owner review": adr/0372-unattended-incident-repair.md
       - "ADR-0373 — Review verified repairs on dev-veetbot": adr/0373-github-repair-review.md
+      - "ADR-0374 — Store working project catalogs in PostgreSQL": adr/0374-project-tables.md
+      - "ADR-0375 — An explicit call request can name a previously confirmed recipient": adr/0375-explicit-call-to-confirmed-recipient.md
   - Changelog: changelog.md

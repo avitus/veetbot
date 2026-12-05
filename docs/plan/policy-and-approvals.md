@@ -1785,3 +1785,7 @@ route and message, and assess the content for disclosure or commitment.
 The same check covers an explicitly referenced, visible plain-text draft. A deployment requiring a distinct resolver retains that
 requirement. The approval floor for other methods on the same server still
 applies. Each automatic decision records its authority on the invocation.
+
+[ADR-0375](../adr/0375-explicit-call-to-confirmed-recipient.md) also accepts one
+explicit immediate call in owner Chat with an independently bound destination
+and the current owner message as the entire outbound brief.

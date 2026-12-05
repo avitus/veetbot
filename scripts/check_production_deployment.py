@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import asyncio
 import json
 import os
 import shutil
@@ -11,6 +12,7 @@ import sys
 from collections.abc import Mapping
 from pathlib import Path
 
+from agent_core.adapters.persistence.project_tables import serving_project_catalogs_ready
 from agent_core.config import PRODUCTION_MODEL_POLICY, Settings, load_config_document, load_settings
 
 
@@ -149,6 +151,15 @@ def main() -> int:
         migration = _run("uv", "run", "alembic", "current", "--check-heads")
         if migration.returncode != 0:
             failures.append("database is unavailable or not at the expected migration head")
+        elif (
+            settings is not None
+            and settings.records_enabled
+            and not asyncio.run(serving_project_catalogs_ready(settings.database_url))
+        ):
+            failures.append(
+                "project catalog preflight failed for the serving database role; "
+                "check grants, the keyed table layout and project_owner row policies"
+            )
 
     if failures:
         for failure in failures:

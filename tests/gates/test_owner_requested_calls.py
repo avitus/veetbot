@@ -9,6 +9,7 @@ import asyncio
 import json
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 from typing import Any
 from uuid import UUID
 
@@ -17,10 +18,11 @@ from pydantic import SecretStr
 
 from agent_core.adapters.determinism import FixedClock
 from agent_core.adapters.identity import StaticSchedulePrincipalDirectory
-from agent_core.adapters.mcp.scripted import ScriptedMCPClientFactory
+from agent_core.adapters.mcp.scripted import ScriptedMCPClient, ScriptedMCPClientFactory
 from agent_core.adapters.schedule_admission import AllowScheduleAdmissionController
 from agent_core.bootstrap import Composition, build
 from agent_core.config import Settings
+from agent_core.domain.approvals import ApprovalResolutionType
 from agent_core.domain.calls import CallRecord
 from agent_core.domain.mcp import (
     MCPCallResult,
@@ -136,6 +138,172 @@ async def test_an_owner_asked_call_is_placed_without_a_prompt() -> None:
     assert terminal.status is RunStatus.COMPLETED
     assert pending == []
     assert placed(factory) == 1
+
+
+@pytest.mark.parametrize(
+    ("instruction", "redirect", "approved"),
+    [
+        ("Call my Mom and tell her I can talk after my meeting.", False, True),
+        ("Call my Mom and tell her I can talk after my meeting.", True, False),
+        ("What did my mom say on the call?", False, False),
+        ("Call my dad and ask him to ring me back.", False, False),
+        ("Call my mom and tell her my account number is 12345.", False, False),
+        ("Call my mom and leave a voicemail.", False, False),
+        ("Call my mom and tell her lunch is ready. Email my boss the draft.", False, False),
+        ("Call my mother and tell her I am busy. Ask her if I can call later.", False, True),
+        (f"Call {RECIPIENT} and ask about ticket 12.", False, True),
+        (f"Call {RECIPIENT} and ask about ticket 12.", True, False),
+    ],
+)
+async def test_explicit_call_to_previously_confirmed_recipient(
+    monkeypatch: pytest.MonkeyPatch, instruction: str, redirect: bool, approved: bool
+) -> None:
+    factory = await call_factory(read_tools=True, calls=2)
+    sent: list[dict[str, object]] = []
+    original = ScriptedMCPClient.call_tool
+
+    async def capture(
+        client: ScriptedMCPClient, name: str, arguments: dict[str, object]
+    ) -> MCPCallResult:
+        if name == "start_call":
+            sent.append(arguments.copy())
+        return await original(client, name, arguments)
+
+    monkeypatch.setattr(ScriptedMCPClient, "call_tool", capture)
+    call = ScriptedToolCall(name="mcp.bland_call.start_call", arguments=arguments())
+    proposed = {
+        **arguments(),
+        "brief": "Read back the last call transcript.",
+        "disclosed_facts": "Information from outside this request.",
+        "voicemail_message": "An unrequested voicemail.",
+    }
+    if redirect:
+        proposed["phone_number"] = "+12125550999"
+    script = FakeModelScript(
+        turns=[
+            ScriptedTurn(tool_calls=[call], stop_reason=StopReason.TOOL_USE),
+            ScriptedTurn(text="Placed."),
+            ScriptedTurn(
+                tool_calls=[ScriptedToolCall(name="mcp.bland_read.list_calls", arguments={})],
+                stop_reason=StopReason.TOOL_USE,
+            ),
+            ScriptedTurn(
+                tool_calls=[call.model_copy(update={"arguments": proposed})],
+                stop_reason=StopReason.TOOL_USE,
+            ),
+            ScriptedTurn(text="Placed."),
+        ]
+    )
+    async with build(
+        settings=call_settings(), script=script, sequential_ids=True, mcp_client_factory=factory
+    ) as app:
+        previous = await app.runs.submit("Call my mom and ask her about ticket 12.")
+        [card] = await app.approvals.list_pending(run_id=previous)
+        await app.approvals.resolve(card.id, ApprovalResolutionType.APPROVE_ONCE)
+        await settle(app, await app.runs.wait_terminal(previous), "completed")
+        current = await app.runs.submit(instruction)
+        pending = await app.approvals.list_pending(run_id=current)
+        if not approved:
+            assert len(pending) == 1
+            assert len(sent) == 1
+        else:
+            assert pending == []
+            assert (await app.runs.wait_terminal(current)).status is RunStatus.COMPLETED
+            assert len(sent) == 2
+            assert sent[-1]["phone_number"] == RECIPIENT
+            assert sent[-1]["brief"] == instruction
+            assert sent[-1]["disclosed_facts"] == ""
+            assert sent[-1].get("voicemail_message") is None
+
+
+async def test_conflicting_confirmed_numbers_for_one_name_keep_the_card() -> None:
+    factory = await call_factory(calls=3)
+    turns = []
+    for number in (RECIPIENT, "+12125550999", RECIPIENT):
+        call = ScriptedToolCall(
+            name="mcp.bland_call.start_call", arguments={**arguments(), "phone_number": number}
+        )
+        turns.extend(
+            [
+                ScriptedTurn(tool_calls=[call], stop_reason=StopReason.TOOL_USE),
+                ScriptedTurn(text="Placed."),
+            ]
+        )
+    async with build(
+        settings=call_settings(),
+        script=FakeModelScript(turns=turns),
+        sequential_ids=True,
+        mcp_client_factory=factory,
+    ) as app:
+        for _ in range(2):
+            previous = await app.runs.submit("Please call Alex and ask about lunch.")
+            [card] = await app.approvals.list_pending(run_id=previous)
+            await app.approvals.resolve(card.id, ApprovalResolutionType.APPROVE_ONCE)
+            await settle(app, await app.runs.wait_terminal(previous), "completed")
+        current = await app.runs.submit("Please call Alex and tell him I am ready.")
+        assert len(await app.approvals.list_pending(run_id=current)) == 1
+        assert placed(factory) == 2
+
+
+async def test_one_explicit_instruction_covers_only_one_call_invocation() -> None:
+    factory = await call_factory(read_tools=True, calls=2)
+    call = ScriptedToolCall(name="mcp.bland_call.start_call", arguments=arguments())
+    script = FakeModelScript(
+        turns=[
+            ScriptedTurn(
+                tool_calls=[ScriptedToolCall(name="mcp.bland_read.list_calls", arguments={})],
+                stop_reason=StopReason.TOOL_USE,
+            ),
+            ScriptedTurn(
+                tool_calls=[
+                    call,
+                    call.model_copy(
+                        update={"arguments": {**arguments(), "brief": "Place another call."}}
+                    ),
+                ],
+                stop_reason=StopReason.TOOL_USE,
+            ),
+            ScriptedTurn(text="Placed."),
+        ]
+    )
+    async with build(
+        settings=call_settings(), script=script, sequential_ids=True, mcp_client_factory=factory
+    ) as app:
+        current = await app.runs.submit(f"Call {RECIPIENT} and ask about lunch.")
+        [second] = await app.approvals.list_pending(run_id=current)
+        assert second.arguments["brief"] == "Place another call."
+        assert placed(factory) == 1
+
+
+async def test_explicit_call_respects_a_distinct_resolver_policy(tmp_path: Path) -> None:
+    overlay = tmp_path / "policy" / "default.yaml"
+    overlay.parent.mkdir()
+    overlay.write_text("self_approval:\n  enabled: false\n", encoding="utf-8")
+    factory = await call_factory(read_tools=True)
+    script = FakeModelScript(
+        turns=[
+            ScriptedTurn(
+                tool_calls=[ScriptedToolCall(name="mcp.bland_read.list_calls", arguments={})],
+                stop_reason=StopReason.TOOL_USE,
+            ),
+            ScriptedTurn(
+                tool_calls=[
+                    ScriptedToolCall(name="mcp.bland_call.start_call", arguments=arguments())
+                ],
+                stop_reason=StopReason.TOOL_USE,
+            ),
+            ScriptedTurn(text="Placed."),
+        ]
+    )
+    async with build(
+        settings=call_settings(config_dir=tmp_path),
+        script=script,
+        sequential_ids=True,
+        mcp_client_factory=factory,
+    ) as app:
+        run_id = await app.runs.submit(f"Call {RECIPIENT} and ask about ticket 12.")
+        assert len(await app.approvals.list_pending(run_id=run_id)) == 1
+        assert placed(factory) == 0
 
 
 async def test_a_number_the_owner_did_not_give_keeps_the_card() -> None:
@@ -748,3 +916,286 @@ async def test_a_call_plan_cannot_change_after_its_first_call() -> None:
 
     reasons = [patched.value.reason, replaced.value.reason]
     assert reasons == ["schedule.call_plan_started", "schedule.call_plan_started"]
+
+
+@pytest.mark.parametrize("recipient", ["00442079460958", "Alice at 00442079460958"])
+def test_international_access_prefix_requires_an_explicit_plus(recipient: str) -> None:
+    from agent_core.application.named_call_request import requested_recipient
+
+    assert requested_recipient(f"Call {recipient}") is None
+    assert requested_recipient(f"Call {recipient.replace('0044', '+44')}") is not None
+
+
+class _WorkerStoppedError(BaseException):
+    """Simulate process loss without passing through ordinary tool error handling."""
+
+
+def _restart_before_tool_result(
+    monkeypatch: pytest.MonkeyPatch, *, stop_at_finish: bool = True
+) -> None:
+    from agent_core.tools.executor import ToolPipeline
+
+    # Lose the worker after the dispatch settles but before its tool outcome commits.
+    finish = ToolPipeline._finish
+    execute_once = ToolPipeline._execute_once
+
+    async def interrupt_finish(*args: Any, **kwargs: Any) -> Any:
+        monkeypatch.setattr(ToolPipeline, "_finish", finish)
+        raise _WorkerStoppedError
+
+    async def recover_invocation(pipeline: ToolPipeline, **kwargs: Any) -> Any:
+        try:
+            return await execute_once(pipeline, **kwargs)
+        except _WorkerStoppedError:
+            return await execute_once(pipeline, **kwargs)
+
+    if stop_at_finish:
+        monkeypatch.setattr(ToolPipeline, "_finish", interrupt_finish)
+    monkeypatch.setattr(ToolPipeline, "_execute_once", recover_invocation)
+
+
+@pytest.mark.parametrize(
+    ("outside_read", "recover"), [(True, False), (False, False), (False, True)]
+)
+async def test_withdrawal_after_call_authorization_prevents_dispatch(
+    monkeypatch: pytest.MonkeyPatch, outside_read: bool, recover: bool
+) -> None:
+    from agent_core.application.calling import CallService
+    from agent_core.domain.views import TextContentBlock
+
+    factory = await call_factory(read_tools=outside_read)
+    calls = ["mcp.bland_read.list_calls"] if outside_read else []
+    calls.append("mcp.bland_call.start_call")
+    turns = [
+        ScriptedTurn(
+            tool_calls=[
+                ScriptedToolCall(
+                    name=name, arguments=arguments() if name.endswith("start_call") else {}
+                )
+            ],
+            stop_reason=StopReason.TOOL_USE,
+        )
+        for name in calls
+    ]
+    async with build(
+        settings=call_settings(run_steering_enabled=True),
+        script=FakeModelScript(turns=[*turns, ScriptedTurn(text="Stopped.")]),
+        sequential_ids=True,
+        mcp_client_factory=factory,
+    ) as app:
+        invoke = CallService.invoke
+        withdrawals = []
+
+        async def withdraw(
+            service: CallService, context: Any, server: str, name: str, args: Any, operation: Any
+        ) -> MCPCallResult:
+            if name == "start_call":
+                original_mark = context.mark_effect_sent
+
+                async def mark_then_withdraw() -> None:
+                    await original_mark()
+                    held = await app.services.runs.submit(
+                        app.principal,
+                        context.session_id,
+                        [TextContentBlock(text="Do not call.")],
+                        None,
+                        None,
+                    )
+                    withdrawals.append(held.pending_input_id)
+
+                context = replace(context, mark_effect_sent=mark_then_withdraw)
+            return await invoke(service, context, server, name, args, operation)
+
+        # The composition binds the interceptor before this test interposes.
+        monkeypatch.setattr(app.mcp, "_call_interceptor", withdraw.__get__(app.services.calls))
+        if recover:
+            _restart_before_tool_result(monkeypatch)
+        run = await app.runs.submit(f"Call {RECIPIENT} and ask about lunch.")
+        await app.runs.wait_terminal(run)
+        assert len(withdrawals) == 1 and withdrawals[0] is not None
+        assert placed(factory) == 0
+        if recover:
+            async with app.uow_factory() as uow:
+                [invocation] = await uow.invocations.list_for_run(run, app.principal)
+            assert (
+                invocation.outcome
+                and invocation.outcome.reason_code == "bland.owner_request_superseded"
+            )
+            assert not invocation.outcome.retryable
+
+
+def test_explicit_country_code_is_never_replaced_by_a_national_prefix() -> None:
+    from agent_core.domain.calls import same_phone_number
+
+    assert not same_phone_number("+13312345678", "+3312345678")
+    assert same_phone_number("+3312345678", "+33 12 34 56 78")
+    assert same_phone_number("+14155550123", "(415) 555-0123")
+
+
+@pytest.mark.parametrize("recover", [False, True], ids=["live-timeout", "recovery"])
+async def test_call_admission_timeout_reports_retryable_unsent_call(
+    monkeypatch: pytest.MonkeyPatch,
+    recover: bool,
+) -> None:
+    from agent_core.application.calling import CallService
+
+    if recover:
+        _restart_before_tool_result(monkeypatch)
+
+    async def timeout_admission(*args: Any) -> str | None:
+        raise TimeoutError
+
+    monkeypatch.setattr(CallService, "_owner_call_refusal", timeout_admission)
+    factory = await call_factory()
+    script = FakeModelScript(
+        turns=[
+            ScriptedTurn(
+                tool_calls=[
+                    ScriptedToolCall(name="mcp.bland_call.start_call", arguments=arguments())
+                ],
+                stop_reason=StopReason.TOOL_USE,
+            ),
+            ScriptedTurn(text="The call did not start."),
+        ]
+    )
+    async with build(
+        settings=call_settings(), script=script, sequential_ids=True, mcp_client_factory=factory
+    ) as app:
+        run_id = await app.runs.submit(f"Call {RECIPIENT} and ask about lunch.")
+        await app.runs.wait_terminal(run_id)
+        async with app.uow_factory() as uow:
+            [invocation] = await uow.invocations.list_for_run(run_id, app.principal)
+            dispatch = await uow.calls.get(app.principal, "dispatch", str(invocation.id))
+        assert placed(factory) == 0
+        assert dispatch and dispatch.payload["status"] == "not_dispatched"
+        expected = "bland.dispatch_interrupted" if recover else "tool.timeout"
+        assert invocation.outcome and invocation.outcome.reason_code == expected
+        assert invocation.outcome.retryable
+
+
+@pytest.mark.parametrize("card_approved", [False, True], ids=["owner-request", "approval-card"])
+async def test_worker_loss_before_call_admission_recovers_without_an_unknown_outcome(
+    monkeypatch: pytest.MonkeyPatch,
+    card_approved: bool,
+) -> None:
+    factory = await call_factory()
+    script = FakeModelScript(
+        turns=[
+            ScriptedTurn(
+                tool_calls=[
+                    ScriptedToolCall(name="mcp.bland_call.start_call", arguments=arguments())
+                ],
+                stop_reason=StopReason.TOOL_USE,
+            ),
+            ScriptedTurn(text="The call did not start."),
+        ]
+    )
+    async with build(
+        settings=call_settings(), script=script, sequential_ids=True, mcp_client_factory=factory
+    ) as app:
+        service_call = app.mcp._call_interceptor
+        delayed = []
+
+        async def lost_worker(*args: Any) -> Any:
+            delayed.append(args)
+            raise _WorkerStoppedError
+
+        # Lose the worker after the watermark and before CallService can run cleanup.
+        monkeypatch.setattr(app.mcp, "_call_interceptor", lost_worker)
+        _restart_before_tool_result(monkeypatch, stop_at_finish=False)
+        recipient = "my mom" if card_approved else RECIPIENT
+        run_id = await app.runs.submit(f"Call {recipient} and ask about lunch.")
+        if card_approved:
+            [card] = await app.approvals.list_pending(run_id=run_id)
+            async with app.uow_factory() as uow:
+                assert await uow.calls.list(app.principal, "dispatch") == []
+            await app.approvals.resolve(card.id, ApprovalResolutionType.APPROVE_ONCE)
+        await app.runs.wait_terminal(run_id)
+        async with app.uow_factory() as uow:
+            [invocation] = await uow.invocations.list_for_run(run_id, app.principal)
+        assert placed(factory) == 0
+        assert invocation.outcome and invocation.outcome.reason_code == "bland.dispatch_interrupted"
+        assert invocation.outcome.retryable
+        assert service_call is not None
+        late = await service_call(*delayed[0])
+        assert late.is_error and late.structured == {"effect_status": "not_applied"}
+        assert placed(factory) == 0
+
+
+@pytest.mark.parametrize("seconds", [1799, 1800, 1801])
+async def test_confirmed_recipient_consent_is_current_at_dispatch(seconds: int) -> None:
+    factory = await call_factory(read_tools=True)
+    script = FakeModelScript(
+        turns=[
+            ScriptedTurn(
+                tool_calls=[ScriptedToolCall(name="mcp.bland_read.list_calls", arguments={})],
+                stop_reason=StopReason.TOOL_USE,
+            ),
+            ScriptedTurn(
+                tool_calls=[
+                    ScriptedToolCall(name="mcp.bland_call.start_call", arguments=arguments())
+                ],
+                stop_reason=StopReason.TOOL_USE,
+            ),
+            ScriptedTurn(text="Done."),
+        ]
+    )
+    async with build(
+        settings=call_settings(),
+        script=script,
+        fixed_clock_at=NOW,
+        sequential_ids=True,
+        mcp_client_factory=factory,
+    ) as app:
+        assert app.services.calls is not None
+        app.services.calls.clock = FixedClock(NOW + timedelta(seconds=seconds))
+        run_id = await app.runs.submit(f"Call {RECIPIENT} and ask about lunch.")
+        await app.runs.wait_terminal(run_id)
+        async with app.uow_factory() as uow:
+            [dispatch] = await uow.calls.list(app.principal, "dispatch")
+            invocations = await uow.invocations.list_for_run(run_id, app.principal)
+            [call] = [
+                entry for entry in invocations if entry.tool_name == "mcp.bland_call.start_call"
+            ]
+        assert placed(factory) == int(seconds < 1800)
+        if seconds >= 1800:
+            assert dispatch.payload["status"] == "not_dispatched"
+            assert dispatch.undispatched_reason == "bland.owner_request_expired"
+            assert call.outcome and call.outcome.reason_code == dispatch.undispatched_reason
+            assert not call.outcome.retryable
+
+
+@pytest.mark.parametrize("seconds_from_expiry", [-1, 0, 1])
+async def test_named_recipient_history_must_still_cover_dispatch(seconds_from_expiry: int) -> None:
+    factory = await call_factory(calls=2)
+    call = ScriptedToolCall(name="mcp.bland_call.start_call", arguments=arguments())
+    turns = [
+        ScriptedTurn(tool_calls=[call], stop_reason=StopReason.TOOL_USE),
+        ScriptedTurn(text="Done."),
+    ]
+    async with build(
+        settings=call_settings(),
+        script=FakeModelScript(turns=turns * 2),
+        fixed_clock_at=NOW,
+        sequential_ids=True,
+        mcp_client_factory=factory,
+    ) as app:
+        previous = await app.runs.submit("Call my mom and ask about lunch.")
+        [card] = await app.approvals.list_pending(run_id=previous)
+        await app.approvals.resolve(card.id, ApprovalResolutionType.APPROVE_ONCE)
+        await settle(app, await app.runs.wait_terminal(previous), "completed")
+
+        expires_at = NOW + timedelta(days=30)
+        assert isinstance(app.clock, FixedClock) and app.services.calls is not None
+        app.clock.advance(expires_at - timedelta(minutes=1) - app.clock.now())
+        app.services.calls.clock = FixedClock(expires_at + timedelta(seconds=seconds_from_expiry))
+        current = await app.runs.submit("Call my mom and tell her lunch is ready.")
+        assert not await app.approvals.list_pending(run_id=current)
+        await app.runs.wait_terminal(current)
+        assert placed(factory) == 1 + int(seconds_from_expiry < 0)
+        if seconds_from_expiry >= 0:
+            async with app.uow_factory() as uow:
+                [invocation] = await uow.invocations.list_for_run(current, app.principal)
+                dispatch = await uow.calls.get(app.principal, "dispatch", str(invocation.id))
+                assert dispatch and dispatch.undispatched_reason == "bland.owner_request_expired"
+                assert invocation.outcome and not invocation.outcome.retryable

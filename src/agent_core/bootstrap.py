@@ -207,6 +207,10 @@ from agent_core.adapters.persistence.people import InMemoryPeopleStore, Postgres
 from agent_core.adapters.persistence.persona_repositories import (
     PostgresPersonaStore,
 )
+from agent_core.adapters.persistence.project_tables import (
+    PostgresProjectTables,
+    serving_project_catalogs_ready,
+)
 from agent_core.adapters.persistence.projections import (
     PostgresSessionHistoryRepository,
     PostgresTrajectoryProjectionRepository,
@@ -793,6 +797,7 @@ from agent_core.ports.persistence import (
     UnitOfWorkFactory,
 )
 from agent_core.ports.policies import PolicyEngine, StandingAuthorizer
+from agent_core.ports.project_tables import ProjectTables
 from agent_core.ports.skills import SkillPackageStore, SkillRepository
 from agent_core.ports.tools import DeviceChannel
 from agent_core.ports.unsubscribe import OneClickTransport
@@ -907,6 +912,7 @@ from agent_core.tools.people import (
     PeopleHistoryTool,
     PeopleSearchTool,
 )
+from agent_core.tools.project_tables import ProjectTableTool
 from agent_core.tools.records import (
     RecordsAppendTool,
     RecordsCreateSeriesTool,
@@ -3591,6 +3597,7 @@ async def build_surface_worker(
 
 async def _compose(
     *,
+    project_tables: ProjectTables | None,
     publication_guard: ProposalSweepGuard,
     storage: Literal["memory", "postgres"],
     recall_schema_sha256: str | None,
@@ -5213,6 +5220,11 @@ async def _compose(
         registry.register(RecordsAppendTool(records_service, records_zone))
         registry.register(RecordsQueryTool(records_service, records_zone))
         registry.register(RecordsDeleteTool(records_service, records_zone))
+        if project_tables is not None:
+            for write in (False, True):
+                registry.register(
+                    ProjectTableTool(project_tables, uow_factory, principal, write=write)
+                )
         registry.register(RecordsImportTool(records_service, records_zone))
     if cockpit_toolset is not None:
         registry.register(PreviousCockpitReadTool(cockpit_toolset))
@@ -5634,7 +5646,13 @@ async def _compose(
                 )
             )
         if settings.call_enabled and settings.call_owner_requests_enabled:
-            standing_authorizers.append(OwnerCallAuthorizer(uow_factory=uow_factory, now=clock.now))
+            standing_authorizers.append(
+                OwnerCallAuthorizer(
+                    uow_factory=uow_factory,
+                    now=clock.now,
+                    explicit_call_owner=principal if ruleset.self_approval_enabled else None,
+                )
+            )
         if settings.code_mode_enabled:
             # ADR-0342 decision 11: one approval for the scripts of a request.
             standing_authorizers.append(
@@ -7778,6 +7796,14 @@ async def build(
     media_enabled = (
         media_provider_override is not None or "tensorscale" in effective_settings.credentials
     )
+    project_table_tools = ("records.write_table", "records.read_table")
+    catalogs_available = False
+    if storage == "postgres" and effective_settings.records_enabled:
+        catalogs_available = await serving_project_catalogs_ready(
+            effective_settings.database_url, effective_principal
+        )
+        if not catalogs_available:
+            logger.warning("project_table_tools_unavailable")
     default_enabled_tools = [
         "math.calculate",
         "conversation.ask_user",
@@ -7864,6 +7890,7 @@ async def build(
         ),
         *(
             [
+                *(project_table_tools if catalogs_available else ()),
                 RecordsListTool.spec.name,
                 RecordsQueryTool.spec.name,
                 RecordsAppendTool.spec.name,
@@ -7907,6 +7934,7 @@ async def build(
             SCHEDULE_CANCEL_TOOL_NAME,
             SUBSCRIPTIONS_TOOL_NAME,
             UNSUBSCRIBE_TOOL_NAME,
+            *project_table_tools,
             # Declaring or deleting a series and the reviewed import are rare and
             # ask the owner first, so they wait in the index; listing, querying and
             # appending stay direct. A refused append names records.import.
@@ -7928,6 +7956,8 @@ async def build(
         if name in default_enabled_tools
     ]
     agent_tools = enabled_tools if enabled_tools is not None else default_enabled_tools
+    if enabled_tools is not None and not catalogs_available:
+        agent_tools = [name for name in enabled_tools if name not in project_table_tools]
     agent = AgentSpec(
         id=DEFAULT_AGENT_ID if storage == "postgres" else effective_ids.new_id(),
         version=(
@@ -7937,6 +7967,16 @@ async def build(
         ),
         name="Milestone 9 Agent",
         instructions=DEFAULT_AGENT_INSTRUCTIONS
+        + (
+            " Keep reusable keyed collections such as clip metadata in private PostgreSQL project "
+            "tables. Choose a table when the project will need later lookups or corrections. "
+            "For a new catalog, call records.write_table through tool.call with table and rows, "
+            "each with key and fields. Submit the write so the tool can collect any required "
+            "approval. Use records.read_table to find existing catalogs or read back saved rows. "
+            "Verify the write before reporting counts. Keep missing source fields unknown."
+            if {"records.read_table", "records.write_table"}.issubset(agent_tools)
+            else ""
+        )
         + (CODE_MODE_AGENT_INSTRUCTIONS if SANDBOX_RUN_CODE_TOOL_NAME in agent_tools else "")
         + (
             " When asked to create a skill, draft it for the owner to review in chat. Show a "
@@ -8209,6 +8249,9 @@ async def build(
                 )
                 one_click_transport = HttpOneClickTransport(unsubscribe_proxy.url)
         composition, model_providers = await _compose(
+            project_tables=PostgresProjectTables(engine)
+            if catalogs_available and engine is not None
+            else None,
             publication_guard=ProposalSweepGuard(engine),
             storage=storage,
             recall_schema_sha256=recall_schema_sha256,

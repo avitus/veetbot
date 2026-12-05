@@ -19,9 +19,10 @@ EXTRACTION_SCRIPT = (
     + PAGE_TEXT_HELPERS
     + """
     const openShadow = request.scope === 'main_document_and_open_shadow';
+    // A pinned text scope never disables composed-ancestor privacy checks.
     const cellSummary = (node, limit = 256, excludeCollections = true, budget = null,
                          excludeArticles = false) =>
-        summary(node, limit, excludeCollections, budget, excludeArticles, openShadow);
+        summary(node, limit, excludeCollections, budget, excludeArticles, openShadow, true);
     const cellSelector = 'td,th,[role="cell"],[role="gridcell"]'
         + ',[role="columnheader"],[role="rowheader"]';
     const kindOf = node => {
@@ -39,7 +40,7 @@ EXTRACTION_SCRIPT = (
     while (node && sourceNodes < 8192) {
         sourceNodes++;
         let skip = blocked(node);
-        if (openShadow && !skip) {
+        if (!skip) {
             const ancestors = ancestorExclusion(node, document.body, 8192 - sourceNodes);
             sourceNodes += ancestors.visits;
             skip = ancestors.skip;
@@ -56,7 +57,62 @@ EXTRACTION_SCRIPT = (
         row_nodes: 0, row_scan_limit_reached: false, omitted_rows: 0
     };
     if (!source) return result;
-    result.source_name = request.kind === 'articles' ? '' : cellSummary(source).text;
+    const collectionLabel = () => {
+        if (request.kind === 'articles') return '';
+        const budget = {remaining: 256};
+        const eligible = element => {
+            let ancestor = element;
+            while (ancestor) {
+                if (budget.remaining <= 0 || blocked(ancestor)) return false;
+                budget.remaining--;
+                ancestor = composedParent(ancestor);
+            }
+            return true;
+        };
+        if (!eligible(source)) return '';
+        const readLabel = element => {
+            if (!eligible(element)) return null;
+            // Privacy follows slots/hosts even when this pinned read cannot
+            // traverse their shadow contents.
+            const item = summary(element, 256, true, budget, false, openShadow, true);
+            return item.text && !item.text_truncated ? item.text : null;
+        };
+        // A declared but unusable name never falls back to weaker evidence.
+        if (source.hasAttribute('aria-labelledby')) {
+            const rawIds = source.getAttribute('aria-labelledby');
+            if (rawIds.length > 1024) return '';
+            const ids = rawIds.trim().split(/\\s+/).filter(Boolean);
+            if (!ids.length || ids.length > 8) return '';
+            const scope = openShadow ? source.getRootNode() : source.ownerDocument;
+            let text = '';
+            for (const id of ids) {
+                const element = scope.getElementById(id);
+                if (!element) return '';
+                const part = readLabel(element);
+                if (part === null) return '';
+                text += (text ? ' ' : '') + part;
+                if (text.length > 256) return '';
+            }
+            return text;
+        }
+        if (source.hasAttribute('aria-label')) {
+            const value = source.getAttribute('aria-label');
+            return value.length <= 256 ? value.replace(/\\s+/g, ' ').trim() : '';
+        }
+        if (source.tagName !== 'TABLE') return '';
+        let child = source.firstChild, caption = null, scanned = 0;
+        while (child && scanned < 256) {
+            scanned++;
+            if (child.nodeType === 1 && child.tagName === 'CAPTION') {
+                if (caption) return '';
+                caption = child;
+            }
+            child = child.nextSibling;
+        }
+        if (child || !caption) return '';
+        return readLabel(caption) || '';
+    };
+    result.source_name = collectionLabel();
     const spanning = node => {
         if (!node.matches(cellSelector))
             return false;
@@ -74,7 +130,7 @@ EXTRACTION_SCRIPT = (
             scanned++;
             let skip = blocked(child)
                 || child.nodeType === 1 && child.matches(collectionSelector);
-            if (openShadow && !skip) {
+            if (!skip) {
                 const ancestors = ancestorExclusion(child, row, 256 - scanned);
                 scanned += ancestors.visits;
                 skip = ancestors.skip;
@@ -108,12 +164,12 @@ EXTRACTION_SCRIPT = (
         for (const element of labels) {
             // Referenced labels can sit outside the visible form. Their ancestors
             // share the cell's traversal budget and must not hide secret text.
-            let ancestor = openShadow ? composedParent(element) : element.parentElement;
+            let ancestor = composedParent(element);
             let hidden = false;
             while (ancestor && budget.remaining > 0) {
                 budget.remaining--;
                 if (blocked(ancestor)) { hidden = true; break; }
-                ancestor = openShadow ? composedParent(ancestor) : ancestor.parentElement;
+                ancestor = composedParent(ancestor);
             }
             if (hidden) continue;
             if (ancestor) { truncated = true; break; }
@@ -131,8 +187,14 @@ EXTRACTION_SCRIPT = (
         const links = new Set();
         while (child && scanned < 256) {
             scanned++;
-            const skip = blocked(child) || child.nodeType === 1
+            let skip = blocked(child) || child.nodeType === 1
                 && child.matches('article,[role="article"],' + collectionSelector);
+            if (!skip) {
+                const ancestors = ancestorExclusion(child, article, 256 - scanned);
+                scanned += ancestors.visits;
+                skip = ancestors.skip;
+                if (ancestors.limited) break;
+            }
             if (!skip && child.nodeType === 1 && child.tagName === 'TIME' && visible(child)) {
                 const anchor = child.closest('a[href]');
                 // The link and timestamp must belong to this visible article.
@@ -175,7 +237,7 @@ EXTRACTION_SCRIPT = (
         let skip = blocked(node, request.kind === 'form')
             || request.kind !== 'articles' && node.nodeType === 1
                 && node.matches(collectionSelector);
-        if (openShadow && !skip) {
+        if (!skip) {
             const ancestors = ancestorExclusion(node, source, 4096 - result.row_nodes);
             result.row_nodes += ancestors.visits;
             skip = ancestors.skip;
@@ -221,7 +283,7 @@ EXTRACTION_SCRIPT = (
         }
         // An editor's descendants are values, never additional form rows.
         const editable = node.nodeType === 1 && (node.matches('input,select,textarea')
-            || openShadow && node.matches('[role="textbox"],[role="searchbox"],'
+            || node.matches('[role="textbox"],[role="searchbox"],'
                 + '[role="combobox"],[role="spinbutton"]'));
         node = advance(node, source, !skip && !editable && !article, openShadow);
     }

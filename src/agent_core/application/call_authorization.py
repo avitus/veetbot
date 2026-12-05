@@ -4,9 +4,23 @@ import re
 from collections.abc import Callable
 from datetime import datetime
 
-from agent_core.domain.agents import Principal
+from agent_core.application.named_call_request import (
+    confirmed_recipient_expiry,
+    ordinary_call,
+    owner_instruction,
+    requested_recipient,
+)
+from agent_core.application.owner_request_authorization import reserve_owner_request_receipt
+from agent_core.domain.agents import Principal, owned_by
 from agent_core.domain.argument_views import approval_argument_view
+from agent_core.domain.calls import (
+    EXPLICIT_CALL_CONSENT_WINDOW,
+    OWNER_CALL_AUTHORIZATION_KIND,
+    owner_call_arguments,
+    same_phone_number,
+)
 from agent_core.domain.errors import NotFoundError
+from agent_core.domain.job_request_grants import session_is_owner_chat
 from agent_core.domain.policies import (
     ActionKind,
     AuthorizationTurn,
@@ -21,7 +35,6 @@ from agent_core.domain.runs import Run, RunKind
 from agent_core.domain.sessions import SESSION_SCHEDULE_ID_METADATA_KEY
 from agent_core.ports.persistence import UnitOfWorkFactory
 
-OWNER_CALL_AUTHORIZATION_KIND = "owner_call_request"
 START_CALL_TOOL_NAME = "mcp.bland_call.start_call"
 CALL_SCOPE = "mcp.bland_call.use"
 SCHEDULE_CREATE_TOOL_NAME = "schedule.create"
@@ -38,7 +51,6 @@ _OWNER_ORIGINS = frozenset(
 )
 
 
-NORTH_AMERICAN_COUNTRY_CODE = "1"
 # A dialable number as people write it: "+1 (650) 555-0123", "650.555.0123".
 _PHONE_NUMBER = re.compile(r"\+?\d[\d\s().-]{6,}\d")
 
@@ -46,9 +58,16 @@ _PHONE_NUMBER = re.compile(r"\+?\d[\d\s().-]{6,}\d")
 class OwnerCallAuthorizer:
     """Composed only with calling enabled; a refusal uses ordinary approval."""
 
-    def __init__(self, *, uow_factory: UnitOfWorkFactory, now: Callable[[], datetime]) -> None:
+    def __init__(
+        self,
+        *,
+        uow_factory: UnitOfWorkFactory,
+        now: Callable[[], datetime],
+        explicit_call_owner: Principal | None = None,
+    ) -> None:
         self._uow_factory = uow_factory
         self._now = now
+        self._explicit_call_owner = explicit_call_owner
 
     async def authorize(
         self,
@@ -74,42 +93,102 @@ class OwnerCallAuthorizer:
             and run.agent_version == agent_version
             and turn is not None
             and turn.newest_user_trust is TrustLevel.USER
-            and not turn.conversation_untrusted
-            and action.origin_trust in _OWNER_ORIGINS
-            and _owner_gave_every_number(action, turn.owner_texts)
             and self._now() < action_deadline
         ):
             return refused
+        number_from_owner = (
+            not turn.conversation_untrusted
+            and action.origin_trust in _OWNER_ORIGINS
+            and _owner_gave_every_number(action, turn.owner_texts)
+        )
         try:
-            async with self._uow_factory() as uow:
-                session = await uow.sessions.get(run.session_id, principal)
+            async with (
+                self._uow_factory() as uow,
+                uow.sessions.admission(run.session_id, principal) as session,
+            ):
                 seed = await uow.events.latest_before(
                     session.id, run.seed_event_sequence + 1, "user.message.created", principal
                 )
+                if not (
+                    session.principal_id == principal.principal_id
+                    and seed is not None
+                    and seed.run_id == run.id
+                    and seed.sequence == run.seed_event_sequence
+                    and seed.actor_id == principal.principal_id
+                    and (
+                        seed.actor_type == "principal"
+                        or (
+                            seed.actor_type == "scheduler"
+                            and SESSION_SCHEDULE_ID_METADATA_KEY in session.metadata
+                        )
+                    )
+                ):
+                    return refused
+                if number_from_owner:
+                    return StandingAuthorization(
+                        allowed=True,
+                        reason_code="call.owner_request.authorized",
+                        authorization_kind=OWNER_CALL_AUTHORIZATION_KIND,
+                        authorization_ref=f"{run.id}:{seed.sequence}",
+                        authorization_view=approval_argument_view(action.arguments),
+                    )
+                if not (
+                    action.name == START_CALL_TOOL_NAME
+                    and decision.reason_code == "policy.matrix.external_message"
+                    and self._explicit_call_owner is not None
+                    and owned_by(self._explicit_call_owner, principal)
+                    and "approval.resolve" in principal.scopes
+                    and session_is_owner_chat(session.metadata)
+                    and seed.created_at + EXPLICIT_CALL_CONSENT_WINDOW > self._now()
+                ):
+                    return refused
+                instruction = owner_instruction(seed, principal)
+                recipient = requested_recipient(instruction)
+                number = action.arguments.get("phone_number")
+                if (
+                    recipient is None
+                    or not isinstance(number, str)
+                    or not ordinary_call(instruction)
+                ):
+                    return refused
+                latest = await uow.events.latest_before(
+                    session.id, (1 << 63) - 1, "user.message.created", principal
+                )
+                if latest != seed:
+                    return refused
+                expires_at = seed.created_at + EXPLICIT_CALL_CONSENT_WINDOW
+                if recipient.number is not None:
+                    if not same_phone_number(number, recipient.number):
+                        return refused
+                elif recipient.name is not None:
+                    history_expiry = await confirmed_recipient_expiry(
+                        uow, principal, recipient.name, number, seed.created_at
+                    )
+                    if history_expiry is None:
+                        return refused
+                    expires_at = min(expires_at, history_expiry)
+                else:
+                    return refused
+                if self._now() >= expires_at:
+                    return refused
+                receipt = await reserve_owner_request_receipt(
+                    uow, principal, action, "call", seed.sequence
+                )
+                if receipt is None:
+                    return refused
+                return StandingAuthorization(
+                    allowed=True,
+                    reason_code="call.owner_request.confirmed_recipient",
+                    authorization_kind=OWNER_CALL_AUTHORIZATION_KIND,
+                    authorization_ref=str(receipt.id),
+                    owner_call_brief=instruction,
+                    owner_call_expires_at=expires_at,
+                    authorization_view=approval_argument_view(
+                        owner_call_arguments(action.arguments, instruction)
+                    ),
+                )
         except NotFoundError:
             return refused
-        if not (
-            session.principal_id == principal.principal_id
-            and seed is not None
-            and seed.run_id == run.id
-            and seed.sequence == run.seed_event_sequence
-            and seed.actor_id == principal.principal_id
-            and (
-                seed.actor_type == "principal"
-                or (
-                    seed.actor_type == "scheduler"
-                    and SESSION_SCHEDULE_ID_METADATA_KEY in session.metadata
-                )
-            )
-        ):
-            return refused
-        return StandingAuthorization(
-            allowed=True,
-            reason_code="call.owner_request.authorized",
-            authorization_kind=OWNER_CALL_AUTHORIZATION_KIND,
-            authorization_ref=f"{run.id}:{seed.sequence}",
-            authorization_view=approval_argument_view(action.arguments),
-        )
 
 
 def _is_call(action: ProposedAction) -> bool:
@@ -128,10 +207,6 @@ def _is_call(action: ProposedAction) -> bool:
     )
 
 
-def _digits(text: str) -> str:
-    return "".join(character for character in text if character.isdigit())
-
-
 def _owner_gave_every_number(action: ProposedAction, owner_texts: tuple[str, ...]) -> bool:
     """Who is dialed comes from the owner's own words, never from content or the model.
 
@@ -144,24 +219,7 @@ def _owner_gave_every_number(action: ProposedAction, owner_texts: tuple[str, ...
     else:
         instruction = action.arguments.get("instruction")
         numbers = _PHONE_NUMBER.findall(instruction) if isinstance(instruction, str) else []
-    given = {
-        _digits(candidate) for text in owner_texts for candidate in _PHONE_NUMBER.findall(text)
-    }
-    wanted = [_digits(number) for number in numbers]
-    return bool(wanted) and all(
-        any(_same_number(number, candidate) for candidate in given) for number in wanted
+    given = {candidate for text in owner_texts for candidate in _PHONE_NUMBER.findall(text)}
+    return bool(numbers) and all(
+        any(same_phone_number(number, candidate) for candidate in given) for number in numbers
     )
-
-
-def _same_number(dialed: str, given: str) -> bool:
-    """The same complete number, never a shared suffix.
-
-    The deployment's calling number is North American, so a ten-digit
-    national number the owner typed is the same phone as its +1 form. Any
-    other country code is a different phone and keeps the card.
-    """
-    return _international(dialed) == _international(given) and len(dialed) >= 7
-
-
-def _international(digits: str) -> str:
-    return f"{NORTH_AMERICAN_COUNTRY_CODE}{digits}" if len(digits) == 10 else digits

@@ -995,7 +995,10 @@ View in People and Message details kept beside the sender. A forwarded copy belo
 that sender's note folds behind **Show earlier replies**, including the reader's
 `Forwarded from` attribution and dashed `Forwarded message` headers. Its nested
 replies and disclaimers remain available in that expansion. A forward
-without a note stays visible. The reading text leaves a sender's signature out
+without a note stays visible. When plain text and HTML carry the same earlier
+reply, a blank quoted line separates its paragraphs. Details present only in
+plain text stay with that reply, so its other paragraphs appear once.
+The reading text leaves a sender's signature out
 at every quote level; Show original still shows it, and People takes the
 sender's title and phone number from it (ADR-0336). Two or more messages
 follow as a conversation (ADR-0301; MagicPath peaceful-flood-7871): the owner's

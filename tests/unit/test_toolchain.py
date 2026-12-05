@@ -799,8 +799,8 @@ def test_manual_rollback_keeps_documentation_and_application_releases_aligned() 
     restart_position = manual.rindex("sudo systemctl restart")
     validation_position = manual.index('verify_running_release "$target"')
     assert manual.index(app_switch) < restart_position < validation_position
-    assert manual.index(docs_switch) < restart_position < validation_position
-    assert manual.index(website_switch) < restart_position < validation_position
+    assert validation_position < manual.index(docs_switch)
+    assert validation_position < manual.index(website_switch)
     assert validation_position < manual.rindex("rollback_pending=0")
 
 
@@ -819,11 +819,49 @@ def test_manual_rollback_has_failure_injection_coverage() -> None:
     assert "deploy/app/rollback.test.sh" in makefile
 
 
+def test_selected_release_retry_observes_rollback_under_lock(tmp_path: Path) -> None:
+    config = (ROOT / ".circleci" / "config.yml").read_text()
+    stage = config.split("<<'STAGE'", 1)[1].split("\n            STAGE", 1)[0]
+    assert stage.index("flock -w 900 9") < stage.index("/shared/rollback-pending")
+    stage = stage.replace("/opt/veetbot", str(tmp_path))
+    release_id = "20260810-152233-abcdef0"
+    release = tmp_path / "releases" / release_id
+    release.mkdir(parents=True)
+    (release / ".release.env").write_text(f"VEETBOT_RELEASE_ID={release_id}\n")
+    (tmp_path / "current").symlink_to(release)
+    shared = tmp_path / "shared"
+    shared.mkdir()
+    receipt = shared / "rollback-pending"
+    receipt.touch()
+    # The staging shell normally receives an exclusive host lock from flock.
+    command = ["bash", "-c", "flock() { return 0; }\n" + stage, "stage", release_id]
+    blocked = subprocess.run(command, capture_output=True, text=True, check=False)
+    assert blocked.returncode != 0 and "rollback" in blocked.stderr
+    receipt.unlink()
+    competing = release.parent / "20260810-152244-abcdef1"
+    competing.mkdir()
+    marker = competing / ".migration-attempt"
+    marker.touch()
+    blocked = subprocess.run(command, capture_output=True, text=True, check=False)
+    assert blocked.returncode != 0 and "recovery" in blocked.stderr
+    marker.unlink()
+    ready = subprocess.run(command, capture_output=True, text=True, check=True)
+    assert "already active" in ready.stdout
+
+
 def test_release_script_preserves_release_boundaries() -> None:
     deploy = ROOT / "deploy"
     release = (deploy / "app" / "release.sh").read_text(encoding="utf-8")
     assert "flock -w" in release
-    assert '"$STAGE/.venv/bin/alembic" upgrade head' in release
+    upgrade = (
+        '"$STAGE/.venv/bin/alembic" -x '
+        '"verify_project_catalogs=${AGENT_RECORDS_ENABLED:-0}" upgrade head'
+    )
+    assert release.index("check_production_deployment.py --skip-database") < release.index(upgrade)
+    checkpoint = 'mv -f -- "$ACTIVATION_MARKER.next" "$ACTIVATION_MARKER"'
+    profile_switch = release.index("reconcile_browser_profile", release.index(checkpoint))
+    assert release.index(upgrade) < release.index(checkpoint) < profile_switch
+    assert profile_switch < release.index('mv -Tf "$NEXT_CURRENT"')
     assert "X-Veetbot-Release" not in release
     assert "IGNORECASE" not in release
     assert "VEETBOT_RELEASE_ID" in release

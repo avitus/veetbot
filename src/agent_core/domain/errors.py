@@ -44,6 +44,10 @@ class ConflictError(AgentCoreError):
         self.details = details or {}
 
 
+class CallErasureSessionChangedError(ConflictError):
+    """A fresh call erasure transaction must include a newly admitted session."""
+
+
 class PersonaContentError(AgentCoreError):
     """Persona text was refused before persistence: secrets, injection
     patterns, oversize entries, or provenance the caller may not mint."""
