@@ -158,7 +158,7 @@ def main() -> int:
         ):
             failures.append(
                 "project catalog preflight failed for the serving database role; "
-                "check schema and table privileges and project_owner row policies"
+                "check grants, the keyed table layout and project_owner row policies"
             )
 
     if failures:

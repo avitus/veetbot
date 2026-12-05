@@ -1594,52 +1594,14 @@ verify_running_release() {
   done
 }
 
-rollback_pending=0
-rollback_on_exit() {
-  status=$?
-  trap - EXIT
-  if test "$status" -ne 0 && test "$rollback_pending" -eq 1; then
-    set +e
-    rm -f -- "$app_restore" "$docs_restore" "$website_restore"
-    ln -s "$previous_target" "$app_restore"
-    ln -s "$previous_docs_target" "$docs_restore"
-    ln -s "$previous_website_target" "$website_restore"
-    mv -Tf "$app_restore" /opt/veetbot/current
-    mv -Tf "$docs_restore" /opt/veetbot/shared/docs/current
-    mv -Tf "$website_restore" /opt/veetbot/shared/website/current
-    docker tag "$previous_production_image" agent-core-sandbox:production
-    if test -n "$previous_builder_image"; then
-      docker tag "$previous_builder_image" veetbot-cockpit-builder:production
-    fi
-    if test -n "$previous_code_sandbox_image"; then
-      docker tag "$previous_code_sandbox_image" veetbot-code-sandbox:production
-    fi
-    if test -n "$schedule_environment_backup"; then
-      sudo mv -f "$schedule_environment_backup" "$schedule_environment_file"
-    fi
-    if ! sudo systemctl restart "${managed_units[@]}" || ! verify_running_release "$previous_target"; then
-      echo "Failed to restore release ${previous_target##*/}. Inspect the managed units and API readiness." >&2
-      status=2
-    fi
-  fi
-  if test -n "$health_headers"; then
-    rm -f -- "$health_headers"
-  fi
-  rm -f -- "$app_next" "$docs_next" "$website_next" \
-    "$app_restore" "$docs_restore" "$website_restore"
-  exit "$status"
-}
-trap rollback_on_exit EXIT
-
-# A target that expects an older schema revision cannot read the database
-# (its startup check refuses it), so refuse here, before any unit stops.
-target_schema_compatibility="$({
+schema_compatibility() (
+  local release_path="$1"
   set -a
   # shellcheck disable=SC1090
   . "$environment_file"
   set +a
-  cd "$target"
-  "$target/.venv/bin/python" - <<'PY'
+  cd "$release_path" || return 1
+  timeout --kill-after=5s 30s "$release_path/.venv/bin/python" - <<'PY'
 import asyncio
 import os
 
@@ -1659,7 +1621,57 @@ async def main() -> None:
 
 asyncio.run(main())
 PY
-})"
+)
+
+rollback_pending=0
+rollback_on_exit() {
+  status=$?
+  trap - EXIT
+  if test "$status" -ne 0 && test "$rollback_pending" -eq 1; then
+    set +e
+    if ! sudo systemctl stop "${managed_units[@]}"; then
+      echo "Could not quiesce the managed services. Inspect their state before recovery." >&2
+      exit 2
+    fi
+    rm -f -- "$app_restore" "$docs_restore" "$website_restore"
+    ln -s "$previous_target" "$app_restore"
+    ln -s "$previous_docs_target" "$docs_restore"
+    ln -s "$previous_website_target" "$website_restore"
+    mv -Tf "$app_restore" /opt/veetbot/current
+    mv -Tf "$docs_restore" /opt/veetbot/shared/docs/current
+    mv -Tf "$website_restore" /opt/veetbot/shared/website/current
+    docker tag "$previous_production_image" agent-core-sandbox:production
+    if test -n "$previous_builder_image"; then
+      docker tag "$previous_builder_image" veetbot-cockpit-builder:production
+    fi
+    if test -n "$previous_code_sandbox_image"; then
+      docker tag "$previous_code_sandbox_image" veetbot-code-sandbox:production
+    fi
+    if test -n "$schedule_environment_backup"; then
+      sudo mv -f "$schedule_environment_backup" "$schedule_environment_file"
+    fi
+    if ! previous_schema_compatibility="$(schema_compatibility "$previous_target")" \
+      || test "$previous_schema_compatibility" != compatible; then
+      echo "Keep services stopped. Verify the database revision and select a compatible release." >&2
+      echo "For parked catalogs, follow the catalog-preserving roll-forward procedure." >&2
+      status=2
+    elif ! sudo systemctl restart "${managed_units[@]}" || ! verify_running_release "$previous_target"; then
+      echo "Failed to restore release ${previous_target##*/}. Inspect the managed units and API readiness." >&2
+      status=2
+    fi
+  fi
+  if test -n "$health_headers"; then
+    rm -f -- "$health_headers"
+  fi
+  rm -f -- "$app_next" "$docs_next" "$website_next" \
+    "$app_restore" "$docs_restore" "$website_restore"
+  exit "$status"
+}
+trap rollback_on_exit EXIT
+
+# A target that expects an older schema revision cannot read the database
+# (its startup check refuses it), so refuse here, before any unit stops.
+target_schema_compatibility="$(schema_compatibility "$target")"
 case "$target_schema_compatibility" in
   compatible) ;;
   incompatible*)
@@ -1850,7 +1862,9 @@ releases are preconditions, so a missing or mismatched `release.txt` fails befor
 any symlink changes. Image validation and tagging also precede all three pointer
 switches. If either public-surface switch, service restart, or readiness check
 fails, the exit trap restores all three previous pointers and the previous production image tag,
-then restarts the previous release and verifies its API identity and running units.
+then checks the previous release's pinned database revision. A compatible release
+restarts and must verify its API identity and running units. A mismatched or
+unverified revision leaves the managed units stopped for operator recovery.
 A failed restart or health check reports the restoration failure separately and exits
 with status 2. `deploy/app/rollback.test.sh` failure-injects
 the second switch to verify that recovery. Image retention keeps the active

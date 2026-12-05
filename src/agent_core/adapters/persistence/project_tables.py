@@ -31,6 +31,13 @@ def project_catalogs_ready(conn: Connection, owner: Principal | None = None) -> 
     return bool(
         conn.scalar(
             text("""
+            WITH expected(name, type_oid, default_expr) AS (VALUES
+                ('key', 'text'::regtype, NULL::text),
+                ('fields', 'jsonb'::regtype, NULL),
+                ('revision', 'bigint'::regtype, NULL),
+                ('tenant_id', 'text'::regtype, :tenant_default),
+                ('principal_id', 'text'::regtype, :principal_default)
+            )
             SELECT to_regnamespace('veetbot_projects_parked') IS NULL
                AND coalesce(has_schema_privilege(to_regnamespace(:schema), 'USAGE')
                         AND has_schema_privilege(to_regnamespace(:schema), 'CREATE'), false)
@@ -43,6 +50,33 @@ def project_catalogs_ready(conn: Connection, owner: Principal | None = None) -> 
                          AND has_table_privilege(c.oid, 'SELECT')
                          AND has_table_privilege(c.oid, 'INSERT')
                          AND has_table_privilege(c.oid, 'UPDATE')
+                         AND c.relpersistence = 'p' AND NOT c.relispartition
+                         AND (SELECT count(*) = 5 AND bool_and(
+                                    e.name IS NOT NULL AND a.atttypid = e.type_oid
+                                    AND a.attnotnull AND a.attgenerated = '' AND a.attidentity = ''
+                                    AND (a.attname != 'key' OR
+                                         a.attcollation = 'pg_catalog."C"'::regcollation)
+                                    AND pg_get_expr(d.adbin, d.adrelid)
+                                            IS NOT DISTINCT FROM e.default_expr)
+                              FROM pg_attribute a
+                              LEFT JOIN expected e ON e.name = a.attname
+                              LEFT JOIN pg_attrdef d
+                                ON d.adrelid = a.attrelid AND d.adnum = a.attnum
+                              WHERE a.attrelid = c.oid AND a.attnum > 0 AND NOT a.attisdropped)
+                         AND (SELECT count(*) = 1 AND bool_and(
+                                    i.indisprimary AND i.indisvalid AND i.indisready
+                                    AND i.indimmediate AND i.indnkeyatts = 1
+                                    AND a.attname IS NOT DISTINCT FROM 'key')
+                              FROM pg_index i LEFT JOIN pg_attribute a
+                                ON a.attrelid = c.oid AND a.attnum = i.indkey[0]
+                              WHERE i.indrelid = c.oid AND i.indisunique)
+                         AND NOT EXISTS (SELECT FROM pg_constraint k WHERE k.conrelid = c.oid
+                                         AND k.contype NOT IN ('p', 'n'))
+                         AND NOT EXISTS (SELECT FROM pg_trigger t WHERE t.tgrelid = c.oid
+                                         AND NOT t.tgisinternal AND t.tgenabled != 'D')
+                         AND NOT EXISTS (SELECT FROM pg_rewrite r WHERE r.ev_class = c.oid)
+                         AND NOT EXISTS (SELECT FROM pg_inherits h
+                                         WHERE h.inhrelid = c.oid OR h.inhparent = c.oid)
                          AND (SELECT count(*) = 1 AND bool_and(
                                     p.polname = 'project_owner' AND p.polcmd = '*'
                                     AND p.polpermissive AND p.polroles = ARRAY[0::oid]
@@ -56,6 +90,8 @@ def project_catalogs_ready(conn: Connection, owner: Principal | None = None) -> 
         """),
             {
                 "schema": _SCHEMA,
+                "tenant_default": "current_setting('agent_core.tenant_id'::text)",
+                "principal_default": "current_setting('agent_core.principal_id'::text)",
                 "predicate": _OWNER_PREDICATE,
                 "prefix": _prefix(owner) if owner else "",
             },
@@ -81,7 +117,7 @@ def require_project_catalogs(conn: Connection) -> None:
     if not project_catalogs_ready(conn):
         raise ProjectTableError(
             "project catalog preflight failed for the serving database role; "
-            "check schema and table privileges and project_owner row policies"
+            "check grants, the keyed table layout and project_owner row policies"
         )
 
 

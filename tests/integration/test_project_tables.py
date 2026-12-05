@@ -347,6 +347,51 @@ async def test_release_preflight_refuses_an_unusable_preserved_catalog(
         await engine.dispose()
 
 
+@pytest.mark.parametrize("fault", ["key", "fields", "revision", "owner_default"])
+async def test_catalog_preflight_refuses_an_incompatible_import_layout(
+    catalog_database: str, fault: str
+) -> None:
+    from agent_core.adapters.persistence.project_tables import project_catalogs_ready
+
+    engine = create_engine(catalog_database)
+    columns = [
+        'key text COLLATE "C" PRIMARY KEY',
+        "fields jsonb NOT NULL",
+        "revision bigint NOT NULL",
+        "tenant_id text NOT NULL DEFAULT current_setting('agent_core.tenant_id')",
+        "principal_id text NOT NULL DEFAULT current_setting('agent_core.principal_id')",
+    ]
+    if fault == "key":
+        columns[0] = 'key text COLLATE "C" NOT NULL'
+    elif fault == "fields":
+        columns[1] = "fields text NOT NULL"
+    elif fault == "revision":
+        columns[2] = "revision integer NOT NULL"
+    else:
+        columns[4] = "principal_id text NOT NULL"
+    try:
+        async with engine.begin() as conn:
+            await conn.execute(
+                text(f"CREATE TABLE veetbot_projects.imported ({', '.join(columns)})")
+            )
+            await conn.execute(
+                text("ALTER TABLE veetbot_projects.imported ENABLE ROW LEVEL SECURITY")
+            )
+            await conn.execute(
+                text("ALTER TABLE veetbot_projects.imported FORCE ROW LEVEL SECURITY")
+            )
+            await conn.execute(
+                text(
+                    "CREATE POLICY project_owner ON veetbot_projects.imported USING "
+                    "(tenant_id=current_setting('agent_core.tenant_id', true) AND "
+                    "principal_id=current_setting('agent_core.principal_id', true))"
+                )
+            )
+            assert not await conn.run_sync(project_catalogs_ready)
+    finally:
+        await engine.dispose()
+
+
 async def test_catalog_preflight_uses_the_serving_roles_effective_grants(
     catalog_database: str,
 ) -> None:

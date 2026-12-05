@@ -28,7 +28,7 @@ TARGET_ID=20260810-152233-abcdef0
 
 mkdir -p \
   "$BIN_DIR" \
-  "$DEPLOY_ROOT/releases/$PREVIOUS_ID" \
+  "$DEPLOY_ROOT/releases/$PREVIOUS_ID/.venv/bin" \
   "$DEPLOY_ROOT/releases/$TARGET_ID/.venv/bin" \
   "$DEPLOY_ROOT/releases/$TARGET_ID" \
   "$DEPLOY_ROOT/shared" \
@@ -272,6 +272,13 @@ fi
 STUB
 chmod +x "$DEPLOY_ROOT/releases/$TARGET_ID/.venv/bin/python"
 
+cat >"$DEPLOY_ROOT/releases/$PREVIOUS_ID/.venv/bin/python" <<'STUB'
+#!/usr/bin/env bash
+cat >/dev/null
+printf '%s\n' "${VEETBOT_TEST_PREVIOUS_SCHEMA_COMPATIBILITY:-compatible}"
+STUB
+chmod +x "$DEPLOY_ROOT/releases/$PREVIOUS_ID/.venv/bin/python"
+
 awk '
   /^## Manual rollback$/ { in_section = 1; next }
   in_section && /^```bash$/ { in_block = 1; next }
@@ -353,6 +360,23 @@ else
 fi
 grep -Fq 'Direct messages' "$TEST_ROOT/failed-restore.out"
 grep -Fq "Failed to restore release $PREVIOUS_ID" "$TEST_ROOT/failed-restore.out"
+: >"$LOG_FILE"
+
+# After a catalog-preserving downgrade the outgoing release can no longer serve.
+if VEETBOT_TEST_PREVIOUS_SCHEMA_COMPATIBILITY=incompatible VEETBOT_TEST_FAIL_DOCS_SWITCH_ONCE=1 \
+  run_rollback >"$TEST_ROOT/downgraded-fallback.out" 2>&1; then
+  echo "Rollback unexpectedly restarted a schema-incompatible fallback" >&2
+  exit 1
+else
+  [[ "$?" == 2 ]]
+fi
+grep -Fq 'Keep services stopped' "$TEST_ROOT/downgraded-fallback.out"
+[[ -f "$SERVICES_STOPPED" ]]
+if grep -q '^systemctl restart ' "$LOG_FILE"; then
+  echo "The schema-incompatible outgoing release restarted" >&2
+  exit 1
+fi
+rm -f -- "$FAIL_MARKER"
 : >"$LOG_FILE"
 
 # A legacy mapper treats delivery as a read even after the owner withdrew it.

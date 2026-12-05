@@ -1020,7 +1020,11 @@ database role, including when records are enabled after deployment. If that
 check fails, chat and numeric records remain available. The process omits the
 two project-table tools until a restart after repair. Both checks require
 schema privileges, all three table grants, forced row security and the
-generated owner policy on each catalog they inspect. PostgreSQL superusers
+generated owner policy on each catalog they inspect. An imported relation must
+match the generated table's five non-null columns, binary-collated text primary
+key, JSONB fields, bigint revision and transaction-derived owner defaults. The
+check also refuses custom write constraints, enabled user triggers, rewrite
+rules and inheritance. PostgreSQL superusers
 and roles with BYPASSRLS bypass row policies. The chat adapter derives each
 relation name from the authenticated owner even when the database role is privileged.
 To diagnose a failure, connect as the owner-serving worker and run:
