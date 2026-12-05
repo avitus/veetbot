@@ -154,6 +154,11 @@ write_stub mv '
     fi
     /bin/rm -f -- "$target"
     /bin/mv "$source" "$target"
+    if [[ "${VEETBOT_TEST_LATE_BROWSER_REFUSAL:-0}" == 1 && "$target" == "$VEETBOT_TEST_WEBSITE_CURRENT" ]]; then
+      cp "$VEETBOT_TEST_BROWSER_MOUNT" "$VEETBOT_TEST_BROWSER_MOUNT.rotated"
+      /bin/mv "$VEETBOT_TEST_BROWSER_MOUNT.rotated" "$VEETBOT_TEST_BROWSER_MOUNT"
+      touch "$VEETBOT_TEST_BROWSER_MOUNT.late"
+    fi
     if [[ "${VEETBOT_TEST_KILL_AFTER_SWITCH:-0}" == 1 && "$target" == "$VEETBOT_TEST_APP_CURRENT" ]]; then
       kill -KILL "$PPID"
     fi
@@ -245,6 +250,7 @@ write_stub docker '
     if [[ "${*: -1}" == browser-profile-service ]]; then
       [[ "$BROWSER_PROFILE_SERVICE_IMAGE" == "veetbot-browser-profile-service:$VEETBOT_TEST_TARGET_ID" ]]
       [[ -f "$VEETBOT_TEST_SERVICES_STOPPED" && "${VEETBOT_TEST_BROWSER_REFUSAL:-0}" == 0 ]]
+      [[ "${VEETBOT_TEST_LATE_BROWSER_REFUSAL:-0}" == 0 || ! -f "$VEETBOT_TEST_BROWSER_MOUNT.late" ]]
       if [[ "${VEETBOT_TEST_ROTATE_DURING_START:-0}" == 1 ]]; then
         cp "$VEETBOT_TEST_BROWSER_MOUNT" "$VEETBOT_TEST_BROWSER_MOUNT.rotated"
         mv "$VEETBOT_TEST_BROWSER_MOUNT.rotated" "$VEETBOT_TEST_BROWSER_MOUNT"
@@ -518,6 +524,20 @@ if [[ ! -f "$receipt" || "$(head -n 1 "$receipt")" != "$PREVIOUS_ID $TARGET_ID c
   echo "The verified catalog downgrade from a healthy source has no durable rollback record" >&2
   exit 1
 fi
+cp "$ENV_FILE" "$ENV_FILE.rotated" && mv "$ENV_FILE.rotated" "$ENV_FILE"
+: >"$LOG_FILE"
+if VEETBOT_TEST_BROWSER_REFUSAL=1 run_rollback; then echo "Accepted a failing cutover browser" >&2; exit 1; fi
+for root in "$DEPLOY_ROOT" "$DOCS_ROOT" "$WEBSITE_ROOT"; do
+  [[ "$(readlink -f "$root/current")" == "$root/releases/$PREVIOUS_ID" ]] || {
+    echo "Published a release pointer before the destination browser verified" >&2; exit 1;
+  }
+done
+if grep -q '^docker tag ' "$LOG_FILE"; then echo "Retagged images before browser verification" >&2; exit 1; fi
+[[ -f "$receipt" && -f "$SERVICES_STOPPED" ]]
+: >"$LOG_FILE"
+if VEETBOT_TEST_LATE_BROWSER_REFUSAL=1 run_rollback; then echo "Restarted services despite late browser drift" >&2; exit 1; fi
+if grep -q '^systemctl restart ' "$LOG_FILE"; then echo "Restarted services with an unverified browser" >&2; exit 1; fi
+[[ -f "$receipt" && -f "$SERVICES_STOPPED" ]]
 if VEETBOT_TEST_KILL_DURING_READINESS=1 run_rollback >"$TEST_ROOT/catalog-killed-switch.out" 2>&1; then
   echo "The interrupted catalog switch unexpectedly completed" >&2
   exit 1

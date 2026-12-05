@@ -1478,7 +1478,14 @@ release cannot serve project-table requests while the schema is parked.
    interrupted after the downgrade, keep all writers stopped, even when
    `current` still points to the outgoing release. Check the database revision,
    both schema names and the three release pointers. At `87c6d4a82195` with
-   the catalogs parked, repair the target artifacts and retry the same switch.
+   the catalogs parked, a browser refusal keeps the receipt and managed units
+   stopped. Inspect the destination's `browser-profile-service` health and
+   logs, confirm its release-tagged image is available, and repair the
+   credential or Compose inputs reported by the probe. Keep the parked
+   schema in place and rerun `bash ./rollback.sh` with the same target.
+   It reconciles the browser before changing image tags or release pointers,
+   then checks it again before restarting services. If the late check refused
+   after a pointer moved, the same retry completes that destination.
    To return to a previously active source, reacquire the maintenance lock
    and stop independent writers again after any interruption. Set `target_id`
    in a copy of the rollback block to that source ID and run
@@ -1992,6 +1999,8 @@ print(hashlib.sha256(data).hexdigest())
     printf '%s\0' "$target_id" "$id" "$state" "$inputs" | sha256sum | cut -d' ' -f1
   }
   if [[ "$1" == restore ]]; then
+    # A preceding check in this switch may have refreshed the admission.
+    if [[ -f "$rollback_receipt" ]]; then browser_state="$(sed -n '2p' "$rollback_receipt")"; fi
     container="$("${compose[@]}" ps -q browser-profile-service)"
     read -r phase admitted origin <<<"$browser_state"
     if [[ -n "$origin" && "$phase" == ready && "$catalog_preflight" == quiesced ]]; then
@@ -2207,6 +2216,7 @@ if test "$catalog_preflight" = quiesced; then
   echo "Stored state verified for $target_id. Keep all writers stopped through the downgrade and switch."
   exit 0
 fi
+if [[ -n "$abandoned_id" ]]; then rollback_browser restore; fi
 # A release from before ADR-0291 refuses this flag without the credential.
 if [[ "$restore_source" == 1 && -n "$schedule_environment_backup" ]]; then
   sudo cp -p "$schedule_environment_backup" "$schedule_environment_file.restore-next"
