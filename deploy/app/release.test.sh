@@ -197,6 +197,7 @@ write_stub docker '
   elif [[ "${1:-}" == run && " $* " == *" --entrypoint /bin/rm "* ]]; then
     target="${!#}"
     [[ "$target" == /releases/* ]]
+    [[ "${VEETBOT_TEST_CONTAINER_PRUNE_FAILS:-0}" != 1 ]] || exit 1
     /bin/rm -rf -- "$VEETBOT_ROOT/releases/${target##*/}"
   elif [[ "${1:-}" == build ]]; then
     while (($#)); do
@@ -956,6 +957,17 @@ fi
 grep -Fq 'promoted API does not expose the authoritative session index' \
   "$TEST_ROOT/unsupported.out"
 assert_other_release_refused "$unsupported_id"
+mkdir -p "$DEPLOY_ROOT/releases/$legacy_unprunable_id"
+if VEETBOT_TEST_UNPRUNABLE_RELEASE="$legacy_unprunable_id" VEETBOT_TEST_CONTAINER_PRUNE_FAILS=1 \
+    run_release "$unsupported_id" >"$TEST_ROOT/prune-refused.out" 2>&1; then
+  echo "Release ignored failure of both pruning methods" >&2
+  exit 1
+fi
+grep -Fq 'retrying with the trusted deployment container' "$TEST_ROOT/prune-refused.out"
+[[ -f "$DEPLOY_ROOT/releases/$unsupported_id/.activation-pending" ]] || {
+  echo "The release lost its retry checkpoint after pruning failed" >&2
+  exit 1
+}
 run_release "$unsupported_id" >"$TEST_ROOT/unsupported-recovered.out" 2>&1
 
 redirect_id="20260810-152241-bcdef02"

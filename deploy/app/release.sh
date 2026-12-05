@@ -634,7 +634,6 @@ finish_activation() {
     rm -f -- "$PREVIOUS_RELEASE/.venv/recall-handoff-attempt"
   fi
 
-  rm -f -- "$MIGRATION_MARKER" "$WORKER_MARKER" "$ACTIVATION_MARKER"
   kept=0
   while IFS= read -r candidate; do
     [[ "$candidate" =~ $RELEASE_PATTERN ]] || continue
@@ -660,6 +659,7 @@ finish_activation() {
   reclaim_image_storage || \
     printf 'warning: image retention did not complete; the release is unaffected.\n' >&2
 
+  rm -f -- "$MIGRATION_MARKER" "$WORKER_MARKER" "$ACTIVATION_MARKER"
   trap - EXIT
   printf 'Released %s successfully.\n' "$RELEASE_ID"
   if [[ -n "$PREVIOUS_RELEASE" && "$PREVIOUS_RELEASE" != "$STAGE" ]]; then

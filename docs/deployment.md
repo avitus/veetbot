@@ -1406,9 +1406,15 @@ release cannot serve project-table requests while the schema is parked.
    writers or changing the database. Continue only after it verifies the target
    release, website and documentation identities, target images and interpreter,
    and the expected source and target revisions. Keep the verified artifacts
-   and script in place throughout the operation. Stop application and import
-   writers and keep them stopped through the schema change and switch. Confirm the target expects `87c6d4a82195`, the database is at
-   `f51e92b047c3`, and `veetbot_projects_parked` is unused. Take and verify a
+   and script in place throughout the operation. Stop independent writers,
+   including import jobs and any surface or calling services outside the rollback
+   block's managed unit list. In the same locked shell run
+   `VEETBOT_CATALOG_ROLLBACK_PREFLIGHT=quiesced bash ./rollback.sh`.
+   It stops the managed services and checks stored connector access and schedule
+   revisions against the target's capabilities. Continue only on success. A
+   refusal leaves the database unchanged and managed services stopped. Keep all
+   writers stopped through parking, downgrade and the verified switch. Confirm
+   `veetbot_projects_parked` is unused. Take and verify a
    current database backup that includes the catalogs. Record the catalog
    relation OIDs and the worker-role preflight from [Owner records](plan/owner-records.md).
 2. Use the same effective database role for parking and for the outgoing
@@ -1499,6 +1505,10 @@ environment_file="${VEETBOT_ENV_FILE:-/etc/veetbot/veetbot.env}"
 schedule_environment_file="${VEETBOT_SCHEDULE_ENV_FILE:-/etc/veetbot/veetbot-schedule.env}"
 # A catalog downgrade has already taken this lock in the maintenance shell.
 if ! [[ /dev/fd/9 -ef /opt/veetbot/shared/deploy.lock ]]; then
+  if [[ "${VEETBOT_CATALOG_ROLLBACK_PREFLIGHT:-0}" == quiesced ]]; then
+    echo "Acquire and retain the maintenance shell deployment lock before the quiesced preflight." >&2
+    exit 1
+  fi
   exec 9>/opt/veetbot/shared/deploy.lock
 fi
 if ! flock -w 900 9; then
@@ -1762,7 +1772,7 @@ target_schema_compatibility="$(schema_compatibility "$target")"
 catalog_preflight="${VEETBOT_CATALOG_ROLLBACK_PREFLIGHT:-0}"
 case "$catalog_preflight:$target_schema_compatibility" in
   0:compatible) ;;
-  '1:incompatible f51e92b047c3 87c6d4a82195')
+  '1:incompatible f51e92b047c3 87c6d4a82195' | 'quiesced:incompatible f51e92b047c3 87c6d4a82195')
     previous_schema_compatibility="$(schema_compatibility "$previous_target")"
     test "$previous_schema_compatibility" = compatible
     test -n "$target_builder_image" && test -n "$target_code_sandbox_image" || {
@@ -1770,7 +1780,7 @@ case "$catalog_preflight:$target_schema_compatibility" in
       exit 1
     }
     ;;
-  1:*) echo "Catalog preflight requires the project-table release and its immediate predecessor." >&2; exit 1 ;;
+  1:* | quiesced:*) echo "Catalog preflight requires the project-table release and its immediate predecessor." >&2; exit 1 ;;
   0:incompatible*)
     echo "The database schema is not the target's expected revision ($target_schema_compatibility);" >&2
     echo "a code-only rollback cannot read it. Roll forward, or restore a snapshot first." >&2
@@ -1868,17 +1878,20 @@ case "$delivery_compatibility" in
   *) echo "Could not verify Direct messages compatibility." >&2; exit 1 ;;
 esac
 
+# Read-only target probes end here.
 if test "$catalog_preflight" = 1; then
   echo "Catalog rollback target verified: $target_id"
   exit 0
 fi
 
-if test -n "$abandoned_id" && ! test -f "$rollback_receipt"; then
-  receipt_next="$(mktemp /opt/veetbot/shared/.rollback-pending.XXXXXXXX)"
-  printf '%s %s\n' "$abandoned_id" "$target_id" >"$receipt_next"
-  mv -f -- "$receipt_next" "$rollback_receipt"
+if test "$catalog_preflight" = 0; then
+  if test -n "$abandoned_id" && ! test -f "$rollback_receipt"; then
+    receipt_next="$(mktemp /opt/veetbot/shared/.rollback-pending.XXXXXXXX)"
+    printf '%s %s\n' "$abandoned_id" "$target_id" >"$receipt_next"
+    mv -f -- "$receipt_next" "$rollback_receipt"
+  fi
+  rollback_pending=1
 fi
-rollback_pending=1
 sudo systemctl stop "${managed_units[@]}"
 if test "$delivery_compatibility" = incompatible; then
   # Discovery can change on reconnect. An old mapper cannot safely admit even
@@ -1912,6 +1925,10 @@ if test -n "$unreadable_schedule_revision"; then
     echo "Refusing this target: schedule revisions it cannot read exist" >&2
     exit 1
   fi
+fi
+if test "$catalog_preflight" = quiesced; then
+  echo "Stored state verified for $target_id. Keep all writers stopped through the downgrade and switch."
+  exit 0
 fi
 # A release from before ADR-0291 refuses this flag without the credential.
 if test "$target_mcp_compatibility" = incompatible \
@@ -2088,8 +2105,8 @@ after stopping the writers. It refuses an incompatible target while either
 access level is enabled.
 
 For a compatibility preflight while production is serving traffic, use a
-dedicated shell. Run the manual rollback block only up to the line immediately
-before `rollback_pending=1` and inspect `$delivery_compatibility`. If it is
+dedicated shell. Run the manual rollback block through the comment
+`# Read-only target probes end here.` and inspect `$delivery_compatibility`. If it is
 `incompatible`, run just the `unsafe_connections="$(rollback_query ...)"`
 assignment from the block and inspect `$unsafe_connections`. The query uses
 the deployment database role with `row_security=off`. Exit the shell to release

@@ -344,10 +344,12 @@ run_rollback() {
   fi
 )
 # Before any schema change, inspect the same target the switch will use.
-catalog_preflight() {
-  VEETBOT_CATALOG_ROLLBACK_PREFLIGHT=1 \
+catalog_preflight() (
+  exec 9>"$DEPLOY_ROOT/shared/deploy.lock"
+  "$real_flock" -n 9
+  VEETBOT_CATALOG_ROLLBACK_PREFLIGHT="${1:-1}" \
     VEETBOT_TEST_TARGET_SCHEMA_COMPATIBILITY="incompatible f51e92b047c3 87c6d4a82195" run_rollback
-}
+)
 : >"$LOG_FILE"
 catalog_preflight >"$TEST_ROOT/catalog-preflight.out" 2>&1 || {
   echo "The operator could not validate the target before the database downgrade" >&2
@@ -364,6 +366,33 @@ if grep -Eq '^systemctl (stop|restart)' "$LOG_FILE"; then
   echo "The catalog target preflight affected running services" >&2
   exit 1
 fi
+# The final check before downgrade must query stored owner and schedule rows
+# after stopping writers, and must leave both schema and release selection intact.
+for fault in connector schedule compatible; do
+  : >"$LOG_FILE"
+  rm -f -- "$SERVICES_STOPPED"
+  delivery=compatible; schedules=0
+  case "$fault" in
+    connector) delivery=incompatible; expected="owner connections are enabled" ;;
+    schedule) schedules=1; expected="schedule revisions it cannot read exist" ;;
+    compatible) expected="Stored state verified" ;;
+  esac
+  if VEETBOT_TEST_REQUIRE_QUIESCED_QUERY=1 VEETBOT_TEST_DELIVERY_COMPATIBILITY="$delivery" \
+      VEETBOT_TEST_INCOMPATIBLE_SCHEDULE_REVISIONS="$schedules" catalog_preflight quiesced \
+      >"$TEST_ROOT/quiesced-$fault.out" 2>&1; then
+    [[ "$fault" == compatible ]]
+  else
+    [[ "$fault" != compatible ]]
+  fi
+  grep -Fq "$expected" "$TEST_ROOT/quiesced-$fault.out" || {
+    echo "Catalog preflight did not verify stored $fault state before the downgrade" >&2
+    exit 1
+  }
+  [[ -f "$SERVICES_STOPPED" ]]
+  [[ "$(basename "$(readlink -f "$DEPLOY_ROOT/current")")" == "$PREVIOUS_ID" ]]
+  if grep -q '^systemctl restart ' "$LOG_FILE"; then exit 1; fi
+done
+rm -f -- "$SERVICES_STOPPED"
 # A target whose expected schema revision is not the database's is refused
 # before any unit stops, and nothing is restored because nothing changed.
 : >"$LOG_FILE"
