@@ -22,7 +22,8 @@ Homebrew tools:
 brew install coreutils gnu-tar findutils util-linux
 ```
 
-The harness maps `gmv`, `gsha256sum`, `gtar`, `gfind`, and the Homebrew
+The harness maps GNU tools including `gmv`, `gsha256sum`, `gstat`, `gtimeout`,
+`gtar`, `gfind`, and the Homebrew
 util-linux `flock` into the production command names during both fixture
 creation and deployment. Privileged Nginx and systemd operations remain stubbed.
 
@@ -134,7 +135,9 @@ probe refuses promotion; the report names only run IDs. Finish or explicitly
 cancel the listed runs on the current release, then retry deployment. Terminal
 runs and queued runs that have not selected a provider do not block a release.
 The second check runs with both pin-writing workers stopped, closing the race
-with the first check. A failure before promotion restarts the previous workers.
+with the first check. After a migration attempt, the previous workers restart
+only if their own database-head check passes and any browser recovery succeeds.
+Otherwise keep the workers stopped and retry the retained release as described below.
 Install the updated `deploy/sudoers/veetbot-deploy` contract before the first
 release using this guard; its two additional exact commands stop and restart
 `veetbot-worker veetbot-async-worker`.
@@ -1481,7 +1484,10 @@ fails. After a successful rollback, add the line back before the next release,
 whose parity check otherwise refuses it. Such a target also cannot read a saved
 job that declares `mcp.read`, and the runbook does not check for one, so that job
 fails until you roll forward. Run the complete block in one
-shell so file descriptor 9 holds the same deployment lock from before writer
+shell. When rolling back an unfinished selection, rerun the block with the same
+target after an interruption. The host records both IDs, keeps an unfinished
+fallback stopped, and retires the source checkpoint after the destination verifies.
+File descriptor 9 holds the same deployment lock from before writer
 quiescence through readiness verification. The block retags the target's
 Cockpit builder image as `production` when the target has one; a target from
 before Milestone 35 has none, and the newer builder tag stays, unused by it. The
@@ -1522,6 +1528,22 @@ if test -f "$target/.activation-pending" || test -f "$target/.migration-attempt"
   exit 1
 fi
 previous_target="$(readlink -f /opt/veetbot/current)"
+# Preserve the unfinished source identity even if a prior attempt already
+# switched current. The target must verify before its source can be retired.
+rollback_receipt=/opt/veetbot/shared/rollback-pending
+abandoned_id=""
+if test -f "$rollback_receipt"; then
+  read -r abandoned_id intended_id extra <"$rollback_receipt"
+  [[ "$abandoned_id" =~ ^[0-9]{8}-[0-9]{6}-[0-9a-f]{7,40}$ && -z "$extra" \
+    && "$intended_id" == "$target_id" && "$abandoned_id" != "$target_id" \
+    && ( "$previous_target" == "/opt/veetbot/releases/$abandoned_id" || "$previous_target" == "$target" ) ]] || {
+    echo "Resume the recorded rollback to its original target before starting another." >&2
+    exit 1
+  }
+elif test -f "$previous_target/.activation-pending" || test -f "$previous_target/.migration-attempt"; then
+  abandoned_id="${previous_target##*/}"
+  [[ "$abandoned_id" =~ ^[0-9]{8}-[0-9]{6}-[0-9a-f]{7,40}$ && "$previous_target" == "/opt/veetbot/releases/$abandoned_id" ]]
+fi
 previous_docs_target="$(readlink -f /opt/veetbot/shared/docs/current)"
 previous_website_target="$(readlink -f /opt/veetbot/shared/website/current)"
 test -d "$previous_website_target"
@@ -1612,6 +1634,11 @@ docs_restore="/opt/veetbot/shared/docs/.rollback-restore-$$"
 website_restore="/opt/veetbot/shared/website/.rollback-restore-$$"
 health_headers="$(mktemp /opt/veetbot/shared/rollback-health.XXXXXX)"
 schedule_environment_backup=""
+schedule_backup_path="$schedule_environment_file.rollback-$$"
+if test -n "$abandoned_id"; then
+  schedule_backup_path="$schedule_environment_file.rollback-$abandoned_id-$target_id"
+  if test -f "$schedule_backup_path"; then schedule_environment_backup="$schedule_backup_path"; fi
+fi
 
 verify_running_release() {
   local release_path="$1" attempt ready=0 unit pid process_cwd
@@ -1688,31 +1715,36 @@ rollback_on_exit() {
       echo "Could not quiesce the managed services. Inspect their state before recovery." >&2
       exit 2
     fi
-    rm -f -- "$app_restore" "$docs_restore" "$website_restore"
-    ln -s "$previous_target" "$app_restore"
-    ln -s "$previous_docs_target" "$docs_restore"
-    ln -s "$previous_website_target" "$website_restore"
-    mv -Tf "$app_restore" /opt/veetbot/current
-    mv -Tf "$docs_restore" /opt/veetbot/shared/docs/current
-    mv -Tf "$website_restore" /opt/veetbot/shared/website/current
-    docker tag "$previous_production_image" agent-core-sandbox:production
-    if test -n "$previous_builder_image"; then
-      docker tag "$previous_builder_image" veetbot-cockpit-builder:production
-    fi
-    if test -n "$previous_code_sandbox_image"; then
-      docker tag "$previous_code_sandbox_image" veetbot-code-sandbox:production
-    fi
-    if test -n "$schedule_environment_backup"; then
-      sudo mv -f "$schedule_environment_backup" "$schedule_environment_file"
-    fi
-    if ! previous_schema_compatibility="$(schema_compatibility "$previous_target")" \
-      || test "$previous_schema_compatibility" != compatible; then
-      echo "Keep services stopped. Verify the database revision and select a compatible release." >&2
-      echo "For parked catalogs, follow the catalog-preserving roll-forward procedure." >&2
+    if test -n "$abandoned_id"; then
+      echo "Keep services stopped. Resume the recorded rollback to $target_id; its source was unfinished." >&2
       status=2
-    elif ! sudo systemctl restart "${managed_units[@]}" || ! verify_running_release "$previous_target"; then
-      echo "Failed to restore release ${previous_target##*/}. Inspect the managed units and API readiness." >&2
-      status=2
+    else
+      rm -f -- "$app_restore" "$docs_restore" "$website_restore"
+      ln -s "$previous_target" "$app_restore"
+      ln -s "$previous_docs_target" "$docs_restore"
+      ln -s "$previous_website_target" "$website_restore"
+      mv -Tf "$app_restore" /opt/veetbot/current
+      mv -Tf "$docs_restore" /opt/veetbot/shared/docs/current
+      mv -Tf "$website_restore" /opt/veetbot/shared/website/current
+      docker tag "$previous_production_image" agent-core-sandbox:production
+      if test -n "$previous_builder_image"; then
+        docker tag "$previous_builder_image" veetbot-cockpit-builder:production
+      fi
+      if test -n "$previous_code_sandbox_image"; then
+        docker tag "$previous_code_sandbox_image" veetbot-code-sandbox:production
+      fi
+      if test -n "$schedule_environment_backup"; then
+        sudo mv -f "$schedule_environment_backup" "$schedule_environment_file"
+      fi
+      if ! previous_schema_compatibility="$(schema_compatibility "$previous_target")" \
+        || test "$previous_schema_compatibility" != compatible; then
+        echo "Keep services stopped. Verify the database revision and select a compatible release." >&2
+        echo "For parked catalogs, follow the catalog-preserving roll-forward procedure." >&2
+        status=2
+      elif ! sudo systemctl restart "${managed_units[@]}" || ! verify_running_release "$previous_target"; then
+        echo "Failed to restore release ${previous_target##*/}. Inspect the managed units and API readiness." >&2
+        status=2
+      fi
     fi
   fi
   if test -n "$health_headers"; then
@@ -1841,6 +1873,11 @@ if test "$catalog_preflight" = 1; then
   exit 0
 fi
 
+if test -n "$abandoned_id" && ! test -f "$rollback_receipt"; then
+  receipt_next="$(mktemp /opt/veetbot/shared/.rollback-pending.XXXXXXXX)"
+  printf '%s %s\n' "$abandoned_id" "$target_id" >"$receipt_next"
+  mv -f -- "$receipt_next" "$rollback_receipt"
+fi
 rollback_pending=1
 sudo systemctl stop "${managed_units[@]}"
 if test "$delivery_compatibility" = incompatible; then
@@ -1881,8 +1918,11 @@ if test "$target_mcp_compatibility" = incompatible \
   && test -f "$schedule_environment_file" \
   && test "$(awk -F= '$1 == "AGENT_SVP_ENABLED" { value = $2 } END { print value }' \
     "$schedule_environment_file")" = 1; then
-  sudo cp -p "$schedule_environment_file" "$schedule_environment_file.rollback-$$"
-  schedule_environment_backup="$schedule_environment_file.rollback-$$"
+  if ! test -f "$schedule_backup_path"; then
+    sudo cp -p "$schedule_environment_file" "$schedule_backup_path.next"
+    sudo mv -f "$schedule_backup_path.next" "$schedule_backup_path"
+  fi
+  schedule_environment_backup="$schedule_backup_path"
   awk -F= '$1 != "AGENT_SVP_ENABLED"' "$schedule_environment_backup" \
     | sudo tee "$schedule_environment_file" >/dev/null
 fi
@@ -1917,13 +1957,15 @@ health_headers=""
 rollback_pending=0
 trap - EXIT
 # Completing rollback retires the failed selection only after the running target verifies.
-if test "$previous_target" != "$target" && test -f "$previous_target/.activation-pending"; then
-  rm -f -- "$previous_target/.activation-pending" "$previous_target/.migration-attempt" "$previous_target/.workers-stopped"
+if test -n "$abandoned_id"; then
+  abandoned="/opt/veetbot/releases/$abandoned_id"
+  rm -f -- "$abandoned/.activation-pending" "$abandoned/.migration-attempt" "$abandoned/.workers-stopped"
 fi
 if test -n "$schedule_environment_backup"; then
   sudo rm -f -- "$schedule_environment_backup"
   echo "Add AGENT_SVP_ENABLED=1 back to $schedule_environment_file before the next release" >&2
 fi
+if test -n "$abandoned_id"; then rm -f -- "$rollback_receipt"; fi
 ```
 
 The returned `X-Veetbot-Release` and both public surfaces' `release.txt` files

@@ -3,7 +3,7 @@ set -Eeuo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 RELEASE_SCRIPT="$SCRIPT_DIR/release.sh"
-TEST_ROOT="$(mktemp -d)"
+TEST_ROOT="$(cd "$(mktemp -d)" && pwd -P)"
 # Permission fixtures below close directories, so reopen them before removal.
 trap 'chmod -R u+rwX "$TEST_ROOT" 2>/dev/null || true; rm -rf -- "$TEST_ROOT"' EXIT
 
@@ -109,9 +109,24 @@ write_stub uv '
   printf "uv %s\n" "$*" >>"$VEETBOT_TEST_LOG"
   [[ "${VEETBOT_TEST_FAIL_UV:-0}" != 1 ]]
 '
+if [[ "$(uname -s)" == Darwin ]]; then
+  # The Linux release reads a fresh handoff nonce from procfs on each attempt.
+  write_stub cat '
+    if [[ "$#" == 1 && "$1" == /proc/sys/kernel/random/uuid ]]; then
+      /usr/bin/uuidgen | tr A-F a-f
+    else
+      exec /bin/cat "$@"
+    fi
+  '
+  for tool in sha256sum timeout; do
+    if ! command -v "$tool" >/dev/null; then ln -s "$(command -v "g$tool")" "$BIN_DIR/$tool"; fi
+  done
+fi
 write_stub flock 'exit 0'
+VEETBOT_TEST_GNU_STAT="$(command -v gstat || command -v stat)"
+export VEETBOT_TEST_GNU_STAT
 write_stub stat '
-  if [[ "$1" == -L ]]; then exec /usr/bin/stat "$@"; fi
+  if [[ "$1" == -L ]]; then exec "$VEETBOT_TEST_GNU_STAT" "$@"; fi
   file="${!#}"
   owner=veetbot
   if [[ "$file" == *browser-profile-verification.json ]]; then owner=65532; fi
@@ -773,6 +788,16 @@ if VEETBOT_TEST_KILL_AFTER_PROFILE=1 run_release "$catalog_refusal_id" >"$TEST_R
   echo "The interrupted browser switch unexpectedly succeeded" >&2
   exit 1
 fi
+[[ ! -e "$DEPLOY_ROOT/releases/$catalog_refusal_id/.browser-mounts" ]]
+cp "$PROFILE_AUTH_FILE" "$PROFILE_AUTH_FILE.rotated"
+mv "$PROFILE_AUTH_FILE.rotated" "$PROFILE_AUTH_FILE"
+: >"$LOG_FILE"
+if VEETBOT_TEST_KILL_AFTER_PROFILE=1 run_release "$catalog_refusal_id" >"$TEST_ROOT/profile-rotated.out" 2>&1; then
+  echo "The interrupted browser reconciliation unexpectedly succeeded" >&2
+  exit 1
+fi
+grep -Fq -- '--no-build --force-recreate browser-profile-service' "$LOG_FILE"
+[[ ! -e "$DEPLOY_ROOT/releases/$catalog_refusal_id/.browser-mounts" ]]
 : >"$LOG_FILE"
 if VEETBOT_TEST_FAIL_UV=1 run_release "$catalog_refusal_id" >"$TEST_ROOT/profile-retry.out" 2>&1; then
   echo "The early browser recovery failure unexpectedly succeeded" >&2
@@ -783,6 +808,24 @@ grep -Fq "profile deployment $DEPLOY_ROOT/releases/$release_id veetbot-browser-p
   exit 1
 }
 [[ ! -e "$DEPLOY_ROOT/releases/$catalog_refusal_id" ]]
+
+# Reject an unusable shared artifact while the outgoing release still serves.
+asset_defect_id="20260810-152235-00000cb"
+make_stage "$asset_defect_id"
+shared_host="$(printf a%.0s {1..64}).html"
+mv "$runtime_dir/$shared_host" "$TEST_ROOT/original-host"
+ln -s "$TEST_ROOT/original-host" "$runtime_dir/$shared_host"
+: >"$LOG_FILE"
+if run_release "$asset_defect_id" >"$TEST_ROOT/asset-defect.out" 2>&1; then
+  echo "Release accepted an invalid shared Cockpit asset" >&2
+  exit 1
+fi
+grep -Fq 'Cockpit runtime asset' "$TEST_ROOT/asset-defect.out"
+assert_log_lacks 'upgrade head'
+assert_log_lacks 'profile deployment'
+[[ "$(readlink -f "$DEPLOY_ROOT/current")" == "$DEPLOY_ROOT/releases/$release_id" ]]
+rm "$runtime_dir/$shared_host"
+mv "$TEST_ROOT/original-host" "$runtime_dir/$shared_host"
 
 # A builder image that cannot build offline under gVisor fails the release
 # before migrations, worker interruption or promotion.

@@ -124,6 +124,9 @@ write_stub mv '
     fi
     /bin/rm -f -- "$target"
     /bin/mv "$source" "$target"
+    if [[ "${VEETBOT_TEST_KILL_AFTER_SWITCH:-0}" == 1 && "$target" == "$VEETBOT_TEST_APP_CURRENT" ]]; then
+      kill -KILL "$PPID"
+    fi
   else
     /bin/mv "$@"
   fi
@@ -650,5 +653,32 @@ fi
 grep -Fxq 'schedule flag at restart: 0' "$LOG_FILE"
 grep -Fq 'Add AGENT_SVP_ENABLED=1 back' "$TEST_ROOT/schedule-flag-removed.out"
 [[ -z "$(find "$TEST_ROOT" -maxdepth 1 -name 'veetbot-schedule.env.rollback-*')" ]]
+
+# A failed selection is never a restartable fallback, even at the same database head.
+for pointer in "$DEPLOY_ROOT/current" "$DOCS_ROOT/current" "$WEBSITE_ROOT/current"; do
+  /bin/rm -f -- "$pointer"
+  ln -s "$(dirname "$pointer")/releases/$PREVIOUS_ID" "$pointer"
+done
+touch "$DEPLOY_ROOT/releases/$PREVIOUS_ID/.activation-pending" "$DEPLOY_ROOT/releases/$PREVIOUS_ID/.migration-attempt"
+: >"$LOG_FILE"
+if VEETBOT_TEST_DELIVERY_COMPATIBILITY=incompatible run_rollback >"$TEST_ROOT/pending-fallback.out" 2>&1; then
+  echo "Rollback accepted an incompatible destination" >&2
+  exit 1
+fi
+if grep -q '^systemctl restart ' "$LOG_FILE"; then
+  echo "Rollback restarted its incompletely activated fallback" >&2
+  exit 1
+fi
+[[ -f "$SERVICES_STOPPED" ]]
+if VEETBOT_TEST_KILL_AFTER_SWITCH=1 run_rollback >"$TEST_ROOT/killed-rollback.out" 2>&1; then
+  echo "Interrupted rollback unexpectedly succeeded" >&2
+  exit 1
+fi
+[[ "$(basename "$(readlink -f "$DEPLOY_ROOT/current")")" == "$TARGET_ID" ]]
+[[ -f "$DEPLOY_ROOT/releases/$PREVIOUS_ID/.activation-pending" ]]
+run_rollback >"$TEST_ROOT/resumed-rollback.out" 2>&1
+[[ ! -f "$DEPLOY_ROOT/releases/$PREVIOUS_ID/.activation-pending" ]]
+[[ ! -f "$DEPLOY_ROOT/releases/$PREVIOUS_ID/.migration-attempt" ]]
+[[ ! -e "$DEPLOY_ROOT/shared/rollback-pending" ]]
 
 printf 'manual rollback tests passed\n'

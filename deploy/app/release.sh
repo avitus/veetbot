@@ -186,7 +186,7 @@ restore_outgoing_profile() (
   profile_overlays
   export BROWSER_PROFILE_SERVICE_IMAGE="$PROFILE_REPOSITORY:${PREVIOUS_RELEASE##*/}"
   export BROWSER_PROFILE_CONTROL_PLANE_CREDENTIAL_FILE="$BROWSER_CONTROL_CREDENTIAL_FILE"
-  compose_up browser-profile-service
+  compose_up --no-build --force-recreate browser-profile-service
 )
 
 cleanup() {
@@ -278,6 +278,20 @@ browser_mount_identity() (
   printf '%s\0' "$BROWSER_PROFILE_KEY_DIR"
   stat -L -c '%d:%i' -- "$BROWSER_PROFILE_KEY_DIR"
 )
+
+reconcile_browser_profile() {
+  export BROWSER_PROFILE_SERVICE_IMAGE="$PROFILE_RELEASE_IMAGE"
+  local browser_digest
+  local -a profile_options
+  browser_digest="$(browser_mount_identity | sha256sum | cut -d' ' -f1)"
+  profile_options=(--no-build)
+  if [[ ! -f "$STAGE/.browser-mounts" || "$(<"$STAGE/.browser-mounts")" != "$browser_digest" ]]; then
+    profile_options+=(--force-recreate)
+  fi
+  compose_up "${profile_options[@]}" browser-profile-service
+  printf '%s\n' "$browser_digest" >"$STAGE/.browser-mounts.next"
+  mv -f -- "$STAGE/.browser-mounts.next" "$STAGE/.browser-mounts"
+}
 
 select_enabled_units() {
   if [[ "${AGENT_SCHEDULE_WORKER_ENABLED:-0}" == 1 ]]; then UNITS=(veetbot-schedule "${UNITS[@]}"); fi
@@ -507,9 +521,13 @@ validate_database_roles() {
   fi
 }
 
-finish_activation() {
-  python3 "$STAGE/deploy/app/verify_runtime_assets.py" "$COCKPIT_RUNTIME_STAGE/manifest.json" "$COCKPIT_RUNTIME_DIR" || \
+verify_runtime_assets() {
+  python3 "$STAGE/deploy/app/verify_runtime_assets.py" "$COCKPIT_RUNTIME_STAGE/manifest.json" "$1" || \
     fail "the Cockpit runtime asset set is incomplete"
+}
+
+finish_activation() {
+  verify_runtime_assets "$COCKPIT_RUNTIME_DIR"
   cp "$COCKPIT_RUNTIME_STAGE/manifest.json" "$COCKPIT_RUNTIME_DIR/.manifest.json.next"
   mv -f "$COCKPIT_RUNTIME_DIR/.manifest.json.next" "$COCKPIT_RUNTIME_DIR/manifest.json"
   docker tag "$RELEASE_IMAGE" "$PRODUCTION_IMAGE"
@@ -663,6 +681,9 @@ RELEASE_TIMESTAMP="${RELEASE_ID:0:15}"
 ACTIVE_RELEASE_TIMESTAMP="${ACTIVE_RELEASE_ID:0:15}"
 # Only the release that crossed the migration boundary can finish its recovery.
 # Decide under the lock, before another candidate can stop workers or touch images.
+if [[ -f "$SHARED_DIR/rollback-pending" ]]; then
+  fail "finish the manual rollback recorded in $SHARED_DIR/rollback-pending before deploying"
+fi
 for pending in "$RELEASES_DIR"/*/.migration-attempt "$RELEASES_DIR"/*/.activation-pending; do
   [[ -f "$pending" ]] || continue
   pending_stage="${pending%/*}"
@@ -680,12 +701,13 @@ if [[ "$RELEASE_ID" == "$ACTIVE_RELEASE_ID" ]]; then
   # shellcheck disable=SC1090
   . "$ENV_FILE"
   set +a
-  mapfile -t checkpoint <"$ACTIVATION_MARKER"
-  [[ "${#checkpoint[@]}" == 2 && "${checkpoint[1]}" == "$(activation_identity)" ]] || refuse_activation \
+  { IFS= read -r prior_release && IFS= read -r admitted_identity && ! IFS= read -r extra; } \
+    <"$ACTIVATION_MARKER" || refuse_activation "invalid activation checkpoint"
+  [[ "$admitted_identity" == "$(activation_identity)" ]] || refuse_activation \
     "the selected release's activation settings changed; restore the admitted settings before retrying"
-  if [[ -n "${checkpoint[0]}" ]]; then
-    [[ "${checkpoint[0]}" =~ $RELEASE_PATTERN ]] || fail "invalid predecessor in activation checkpoint"
-    PREVIOUS_RELEASE="$RELEASES_DIR/${checkpoint[0]}"
+  if [[ -n "$prior_release" ]]; then
+    [[ "$prior_release" =~ $RELEASE_PATTERN ]] || fail "invalid predecessor in activation checkpoint"
+    PREVIOUS_RELEASE="$RELEASES_DIR/$prior_release"
   fi
   select_enabled_units
   validate_live_environment
@@ -699,14 +721,7 @@ if [[ "$RELEASE_ID" == "$ACTIVE_RELEASE_ID" ]]; then
   validate_database_roles
   "$STAGE/.venv/bin/python" scripts/check_provider_pins.py || fail \
     "the selected provider registry cannot resume active runs"
-  export BROWSER_PROFILE_SERVICE_IMAGE="$PROFILE_RELEASE_IMAGE"
-  browser_digest="$(browser_mount_identity | sha256sum | cut -d' ' -f1)"
-  profile_options=(--no-build)
-  if [[ ! -f "$STAGE/.browser-mounts" || "$(<"$STAGE/.browser-mounts")" != "$browser_digest" ]]; then
-    profile_options+=(--force-recreate)
-  fi
-  compose_up "${profile_options[@]}" browser-profile-service
-  printf '%s\n' "$browser_digest" >"$STAGE/.browser-mounts"
+  reconcile_browser_profile
   finish_activation
   exit 0
 fi
@@ -808,12 +823,14 @@ docker cp "$runtime_container:/opt/cockpit/dist/runtime/." "$COCKPIT_RUNTIME_STA
 docker rm "$runtime_container" >/dev/null || true
 [[ -f "$COCKPIT_RUNTIME_STAGE/manifest.json" ]] || fail \
   "the Cockpit builder image holds no runtime manifest"
+verify_runtime_assets "$COCKPIT_RUNTIME_STAGE"
 install -d -m 0700 "$COCKPIT_RUNTIME_DIR"
 for runtime_asset in "$COCKPIT_RUNTIME_STAGE"/*; do
   runtime_name="${runtime_asset##*/}"
   [[ "$runtime_name" != manifest.json ]] || continue
   [[ -e "$COCKPIT_RUNTIME_DIR/$runtime_name" ]] || cp "$runtime_asset" "$COCKPIT_RUNTIME_DIR/$runtime_name"
 done
+verify_runtime_assets "$COCKPIT_RUNTIME_DIR"
 # Generate before preflight, but activate only with this release's current
 # symlink. Restricted role environments never load this owner-only file.
 bash deploy/app/owner-scopes.sh deploy/veetbot.env.example >"$STAGE/.owner-scopes.env"
@@ -945,8 +962,7 @@ fi
 # symlink distinguishes recovery of the predecessor from finishing activation.
 printf '%s\n' "${PREVIOUS_RELEASE##*/}" "$(activation_identity)" >"$ACTIVATION_MARKER.next"
 mv -f -- "$ACTIVATION_MARKER.next" "$ACTIVATION_MARKER"
-browser_mount_identity | sha256sum | cut -d' ' -f1 >"$STAGE/.browser-mounts"
-compose_up browser-profile-service
+reconcile_browser_profile
 NEXT_CURRENT="$DEPLOY_ROOT/.current-$RELEASE_ID"
 rm -f -- "$NEXT_CURRENT"
 ln -s "$STAGE" "$NEXT_CURRENT"

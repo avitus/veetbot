@@ -829,7 +829,7 @@ def test_release_script_preserves_release_boundaries() -> None:
     )
     assert release.index("check_production_deployment.py --skip-database") < release.index(upgrade)
     checkpoint = 'mv -f -- "$ACTIVATION_MARKER.next" "$ACTIVATION_MARKER"'
-    profile_switch = release.index("compose_up browser-profile-service", release.index(checkpoint))
+    profile_switch = release.index("reconcile_browser_profile", release.index(checkpoint))
     assert release.index(upgrade) < release.index(checkpoint) < profile_switch
     assert profile_switch < release.index('mv -Tf "$NEXT_CURRENT"')
     assert "X-Veetbot-Release" not in release
