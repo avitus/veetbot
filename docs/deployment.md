@@ -76,10 +76,10 @@ static + contract + integration + sandbox
         SSH stage + checksum verify
                     |
                     v
- lock -> uv sync -> image -> PostgreSQL -> migrate -> preflight
+ lock -> uv sync -> images -> PostgreSQL -> preflight -> migrate
                     |
                     v
-      current symlink + systemd restart
+ role and provider checks -> browser service -> current symlink + systemd restart
                     |
                     v
  release.sh: local release header + API contract probe
@@ -105,16 +105,14 @@ Each release is named `YYYYMMDD-HHMMSS-<7-character-commit>`. The server:
    board's content-addressed runtime out of the builder image into
    `$AGENT_ARTIFACT_ROOT/cockpit-runtime`, never rewriting an asset already
    there;
-5. checks active provider pins against the staged registry on an existing
-   installation, then brings the local PostgreSQL service up and recreates the
-   browser-profile service from this release's image, waiting for both to be
-   healthy;
-6. reconciles owner permissions into the staged `.owner-scopes.env`, applies
-   `alembic upgrade head`, and runs the production preflight;
-7. stops both run workers, rechecks active provider pins, then switches
-   `/opt/veetbot/current`, switches the board's runtime manifest to this
-   release's, tags the sandbox, builder and code sandbox images as `production`, and
-   restarts the credential-free execution service and all application units;
+5. generates the staged owner scopes, validates service environments and checks
+   active provider pins and preserved project catalogs on an existing installation;
+6. starts PostgreSQL, runs production preflight, migrates to the pinned revision
+   and verifies enabled database roles;
+7. stops the run workers, rechecks provider pins and records the cutover checkpoint.
+   It then reconciles the browser-profile service with the candidate image, switches
+   `/opt/veetbot/current`, publishes the board's runtime manifest, tags the sandbox,
+   builder and code sandbox images as `production`, and restarts the enabled units;
 8. requires the local readiness probe to return
    `X-Veetbot-Release: <release-id>` within 180 one-second attempts
    (`VEETBOT_HEALTH_TIMEOUT_SECS`; every unit restarts at once, and the API has
@@ -1205,8 +1203,12 @@ reused by failed-job reruns. Before switching the browser service, the deploy re
 predecessor, enabled services and records admission setting. An early failure
 restores the selected predecessor’s browser image. Once the candidate is selected,
 a change in admission settings or an unverifiable database head stops the run
-workers and retains the checkpoint. Before restarting services, a retry rechecks
-the admitted role environment paths, current credentials and database grants.
+workers and retains the checkpoint. Another release ID must wait for the named
+interrupted release to finish. Before restarting services, a retry rechecks
+the admitted artifact root, role environment paths, current credentials and database grants.
+It reconciles the selected browser container without rebuilding. A changed
+credential mount triggers recreation, including an inode replacement at the same path.
+The manifest can switch only when all referenced assets exist in the admitted root.
 A successful retry finishes activation, including
 the runtime manifest, image tags, service restarts and local readiness checks.
 Once those checks pass, a retry verifies the public identity without restarting services.
@@ -1515,6 +1517,10 @@ test "$(cat "$website_target/release.txt")" = "$target_id"
 test -L /opt/veetbot/current
 test -L /opt/veetbot/shared/docs/current
 test -L /opt/veetbot/shared/website/current
+if test -f "$target/.activation-pending" || test -f "$target/.migration-attempt"; then
+  echo "The target has unfinished release recovery. Retry its deployment before using it for rollback." >&2
+  exit 1
+fi
 previous_target="$(readlink -f /opt/veetbot/current)"
 previous_docs_target="$(readlink -f /opt/veetbot/shared/docs/current)"
 previous_website_target="$(readlink -f /opt/veetbot/shared/website/current)"
@@ -1910,6 +1916,10 @@ rm -f -- "$health_headers"
 health_headers=""
 rollback_pending=0
 trap - EXIT
+# Completing rollback retires the failed selection only after the running target verifies.
+if test "$previous_target" != "$target" && test -f "$previous_target/.activation-pending"; then
+  rm -f -- "$previous_target/.activation-pending" "$previous_target/.migration-attempt" "$previous_target/.workers-stopped"
+fi
 if test -n "$schedule_environment_backup"; then
   sudo rm -f -- "$schedule_environment_backup"
   echo "Add AGENT_SVP_ENABLED=1 back to $schedule_environment_file before the next release" >&2

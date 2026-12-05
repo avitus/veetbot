@@ -135,7 +135,6 @@ HEALTH_HEADERS=""
 
 mkdir -p "$RELEASES_DIR" "$SHARED_DIR/uv-cache"
 [[ -d "$STAGE" ]] || fail "staged release does not exist: $STAGE"
-[[ -f "$ENV_FILE" ]] || fail "production environment does not exist: $ENV_FILE"
 
 outgoing_schema_ready() (
   [[ -n "$PREVIOUS_RELEASE" && -d "$PREVIOUS_RELEASE" ]] || return 1
@@ -255,7 +254,8 @@ activation_identity() {
   {
     printf '%s\0' "${AGENT_SCHEDULE_WORKER_ENABLED:-0}" "${AGENT_NOTIFICATION_DISPATCH_ENABLED:-0}" \
       "${AGENT_SURFACE_WORKER_ENABLED:-0}" "${AGENT_SURFACE_WHATSAPP_ENABLED:-0}" "${AGENT_CALL_ENABLED:-0}" \
-      "${AGENT_CALL_INGRESS_ENABLED:-0}" "${AGENT_RECORDS_ENABLED:-0}" "$ENV_FILE"
+      "${AGENT_CALL_INGRESS_ENABLED:-0}" "${AGENT_RECORDS_ENABLED:-0}" "$ENV_FILE" \
+      "${AGENT_ARTIFACT_ROOT:-/var/lib/veetbot/artifacts}" "${COMPOSE_PROJECT_NAME:-veetbot}"
     if [[ "${AGENT_SCHEDULE_WORKER_ENABLED:-0}" == 1 ]]; then printf '%s\0' "$SCHEDULE_ENV_FILE"; fi
     if [[ "${AGENT_NOTIFICATION_DISPATCH_ENABLED:-0}" == 1 ]]; then printf '%s\0' "$NOTIFY_ENV_FILE"; fi
     if [[ "${AGENT_SURFACE_WORKER_ENABLED:-0}" == 1 ]]; then printf '%s\0' "$SURFACE_ENV_FILE"; fi
@@ -263,6 +263,21 @@ activation_identity() {
     if [[ "${AGENT_CALL_INGRESS_ENABLED:-0}" == 1 ]]; then printf '%s\0' "$CALL_INGRESS_ENV_FILE"; fi
   } | sha256sum | cut -d' ' -f1
 }
+
+# Bind mounts can keep the old inode after an atomic credential rotation.
+# Record only file metadata, never credential contents. Compose itself compares
+# the service configuration when the mount identities are unchanged.
+browser_mount_identity() (
+  local file
+  for file in "$BROWSER_PROFILE_SERVICE_AUTH_FILE" "$BROWSER_PROFILE_SESSION_SECRET_FILE" \
+      "$BROWSER_CONTROL_CREDENTIAL_FILE" "${BROWSER_PROFILE_VERIFICATION_FILE:-}"; do
+    [[ -n "$file" ]] || continue
+    printf '%s\0' "$file"
+    stat -L -c '%d:%i:%s:%y:%z' -- "$file" || exit 1
+  done
+  printf '%s\0' "$BROWSER_PROFILE_KEY_DIR"
+  stat -L -c '%d:%i' -- "$BROWSER_PROFILE_KEY_DIR"
+)
 
 select_enabled_units() {
   if [[ "${AGENT_SCHEDULE_WORKER_ENABLED:-0}" == 1 ]]; then UNITS=(veetbot-schedule "${UNITS[@]}"); fi
@@ -493,6 +508,8 @@ validate_database_roles() {
 }
 
 finish_activation() {
+  python3 "$STAGE/deploy/app/verify_runtime_assets.py" "$COCKPIT_RUNTIME_STAGE/manifest.json" "$COCKPIT_RUNTIME_DIR" || \
+    fail "the Cockpit runtime asset set is incomplete"
   cp "$COCKPIT_RUNTIME_STAGE/manifest.json" "$COCKPIT_RUNTIME_DIR/.manifest.json.next"
   mv -f "$COCKPIT_RUNTIME_DIR/.manifest.json.next" "$COCKPIT_RUNTIME_DIR/manifest.json"
   docker tag "$RELEASE_IMAGE" "$PRODUCTION_IMAGE"
@@ -644,10 +661,20 @@ ACTIVE_RELEASE="$(readlink -f "$CURRENT" 2>/dev/null || true)"
 ACTIVE_RELEASE_ID="$(basename "$ACTIVE_RELEASE" 2>/dev/null || true)"
 RELEASE_TIMESTAMP="${RELEASE_ID:0:15}"
 ACTIVE_RELEASE_TIMESTAMP="${ACTIVE_RELEASE_ID:0:15}"
+# Only the release that crossed the migration boundary can finish its recovery.
+# Decide under the lock, before another candidate can stop workers or touch images.
+for pending in "$RELEASES_DIR"/*/.migration-attempt "$RELEASES_DIR"/*/.activation-pending; do
+  [[ -f "$pending" ]] || continue
+  pending_stage="${pending%/*}"
+  if [[ "${pending_stage##*/}" =~ $RELEASE_PATTERN && "$pending_stage" != "$STAGE" ]]; then
+    fail "retry unfinished release ${pending_stage##*/} before deploying $RELEASE_ID"
+  fi
+done
 if [[ "$RELEASE_ID" == "$ACTIVE_RELEASE_ID" ]]; then
   [[ -f "$ACTIVATION_MARKER" ]] || fail "refusing to modify the active release in place: $RELEASE_ID"
   PROMOTED=1
   trap cleanup EXIT
+  stop_run_workers
   cd "$STAGE"
   set -a
   # shellcheck disable=SC1090
@@ -669,13 +696,21 @@ if [[ "$RELEASE_ID" == "$ACTIVE_RELEASE_ID" ]]; then
   timeout --kill-after=5s 30s "$STAGE/.venv/bin/alembic" \
     -x "verify_project_catalogs=${AGENT_RECORDS_ENABLED:-0}" current --check-heads || refuse_activation \
     "could not verify the selected database schema; the activation checkpoint is retained"
-  stop_run_workers
   validate_database_roles
   "$STAGE/.venv/bin/python" scripts/check_provider_pins.py || fail \
     "the selected provider registry cannot resume active runs"
+  export BROWSER_PROFILE_SERVICE_IMAGE="$PROFILE_RELEASE_IMAGE"
+  browser_digest="$(browser_mount_identity | sha256sum | cut -d' ' -f1)"
+  profile_options=(--no-build)
+  if [[ ! -f "$STAGE/.browser-mounts" || "$(<"$STAGE/.browser-mounts")" != "$browser_digest" ]]; then
+    profile_options+=(--force-recreate)
+  fi
+  compose_up "${profile_options[@]}" browser-profile-service
+  printf '%s\n' "$browser_digest" >"$STAGE/.browser-mounts"
   finish_activation
   exit 0
 fi
+[[ -f "$ENV_FILE" ]] || fail "production environment does not exist: $ENV_FILE"
 if [[ -L "$CURRENT" ]]; then
   PREVIOUS_RELEASE="$ACTIVE_RELEASE"
 fi
@@ -697,6 +732,7 @@ for required in \
   deploy/docker-compose.browser-verification.yml \
   deploy/veetbot.env.example \
   deploy/app/owner-scopes.sh \
+  deploy/app/verify_runtime_assets.py \
   deploy/browser-profile-service.Dockerfile \
   deploy/postgres.Dockerfile \
   deploy/veetbot-schedule.env.example \
@@ -909,6 +945,7 @@ fi
 # symlink distinguishes recovery of the predecessor from finishing activation.
 printf '%s\n' "${PREVIOUS_RELEASE##*/}" "$(activation_identity)" >"$ACTIVATION_MARKER.next"
 mv -f -- "$ACTIVATION_MARKER.next" "$ACTIVATION_MARKER"
+browser_mount_identity | sha256sum | cut -d' ' -f1 >"$STAGE/.browser-mounts"
 compose_up browser-profile-service
 NEXT_CURRENT="$DEPLOY_ROOT/.current-$RELEASE_ID"
 rm -f -- "$NEXT_CURRENT"

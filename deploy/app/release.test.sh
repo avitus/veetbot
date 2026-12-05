@@ -111,6 +111,7 @@ write_stub uv '
 '
 write_stub flock 'exit 0'
 write_stub stat '
+  if [[ "$1" == -L ]]; then exec /usr/bin/stat "$@"; fi
   file="${!#}"
   owner=veetbot
   if [[ "$file" == *browser-profile-verification.json ]]; then owner=65532; fi
@@ -212,7 +213,9 @@ write_stub docker '
     mkdir -p "$3"
     printf "<host>" >"$3/$(printf a%.0s {1..64}).html"
     printf "(()=>{})();" >"$3/$(printf b%.0s {1..64}).js"
-    printf "{\"kit_api\": 1, \"release\": \"%s\"}\n" "$VEETBOT_TEST_RELEASE" >"$3/manifest.json"
+    html="$(printf a%.0s {1..64})"; js="$(printf b%.0s {1..64})"
+    printf "{\"kit_api\":1,\"entry\":\"%s.html\",\"assets\":{\"host.html\":{\"name\":\"%s.html\",\"sha256\":\"%s\"},\"host.js\":{\"name\":\"%s.js\",\"sha256\":\"%s\"}},\"release\":\"%s\"}\n" \
+      "$html" "$html" "$html" "$js" "$js" "$VEETBOT_TEST_RELEASE" >"$3/manifest.json"
   elif [[ "${1:-}" == rm && "${2:-}" == cockpit-runtime-container ]]; then
     exit 0
   elif [[ "${1:-}" == ps ]]; then
@@ -318,7 +321,7 @@ make_stage() {
     "$stage/execution" \
     "$stage/scripts" \
     "$stage/.venv/bin"
-  cp "$SCRIPT_DIR/owner-scopes.sh" "$stage/deploy/app/owner-scopes.sh"
+  cp "$SCRIPT_DIR/owner-scopes.sh" "$SCRIPT_DIR/verify_runtime_assets.py" "$stage/deploy/app/"
   cp "$SCRIPT_DIR/../veetbot.env.example" "$stage/deploy/veetbot.env.example"
   touch \
     "$stage/pyproject.toml" \
@@ -556,7 +559,7 @@ grep -Fxq "code sandbox image veetbot-code-sandbox:$release_id" "$LOG_FILE"
 runtime_dir="$TEST_ROOT/artifacts/cockpit-runtime"
 grep -Fxq "docker create veetbot-cockpit-builder:$release_id" "$LOG_FILE"
 grep -Fxq "docker rm cockpit-runtime-container" "$LOG_FILE"
-grep -Fxq "{\"kit_api\": 1, \"release\": \"$release_id\"}" "$runtime_dir/manifest.json"
+grep -Fq "\"release\":\"$release_id\"" "$runtime_dir/manifest.json"
 [[ "$(cat "$runtime_dir/$(printf b%.0s {1..64}).js")" == "(()=>{})();" ]]
 [[ "$(cat "$runtime_dir/$(printf a%.0s {1..64}).html")" == "<kept>" ]] || {
   printf 'an existing content-addressed runtime asset was rewritten\n' >&2
@@ -701,6 +704,23 @@ if grep -Fq "profile deployment " "$LOG_FILE"; then
 fi
 [[ "$(readlink -f "$DEPLOY_ROOT/current")" == "$DEPLOY_ROOT/releases/$release_id" ]]
 
+assert_other_release_refused() {
+  local pending_id="$1" other_id="20260810-152300-0badcab"
+  make_stage "$other_id"
+  : >"$LOG_FILE"
+  if VEETBOT_TEST_PIN_FAILURE=final run_release "$other_id" >"$TEST_ROOT/other-release.out" 2>&1; then
+    echo "A new release superseded an unfinished release" >&2
+    exit 1
+  fi
+  grep -Fq "retry unfinished release $pending_id" "$TEST_ROOT/other-release.out" || {
+    echo "A different release proceeded before recovering $pending_id" >&2
+    exit 1
+  }
+  assert_log_lacks 'uv sync'
+  assert_log_lacks 'systemctl restart'
+  rm -rf -- "$DEPLOY_ROOT/releases/$other_id"
+}
+
 # A post-commit failure cannot restart workers pinned to the previous schema.
 make_stage "$catalog_refusal_id"
 : >"$LOG_FILE"
@@ -713,6 +733,7 @@ assert_log_lacks 'sudo systemctl restart veetbot-worker veetbot-async-worker'
 assert_log_lacks 'profile deployment '
 grep -Fq 'roll forward' "$TEST_ROOT/recover-migration.out"
 [[ -d "$DEPLOY_ROOT/releases/$catalog_refusal_id" ]]
+assert_other_release_refused "$catalog_refusal_id"
 : >"$LOG_FILE"
 if VEETBOT_TEST_OUTGOING_REVISION_MISMATCH=1 VEETBOT_TEST_CATALOG_REFUSAL=preserved \
     run_release "$catalog_refusal_id" >"$TEST_ROOT/recovery-retry.out" 2>&1; then
@@ -891,6 +912,8 @@ fi
 [[ "$(readlink -f "$DEPLOY_ROOT/current")" == "$DEPLOY_ROOT/releases/$unsupported_id" ]]
 grep -Fq 'promoted API does not expose the authoritative session index' \
   "$TEST_ROOT/unsupported.out"
+assert_other_release_refused "$unsupported_id"
+run_release "$unsupported_id" >"$TEST_ROOT/unsupported-recovered.out" 2>&1
 
 redirect_id="20260810-152241-bcdef02"
 make_stage "$redirect_id"
@@ -912,6 +935,10 @@ fi
 [[ "$(readlink -f "$DEPLOY_ROOT/current")" == "$DEPLOY_ROOT/releases/$redirect_id" ]]
 grep -Fq 'promoted API session index returned HTTP 302' "$TEST_ROOT/redirect.out"
 
+: >"$LOG_FILE"
+run_release "$redirect_id" >"$TEST_ROOT/redirect-recovered.out" 2>&1
+grep -Fq -- '--no-build browser-profile-service' "$LOG_FILE"
+assert_log_lacks '--force-recreate'
 failed_id="20260810-152244-bcdef01"
 make_stage "$failed_id"
 if VEETBOT_TEST_FAIL_UV=1 run_release "$failed_id" >/dev/null 2>&1; then
@@ -940,18 +967,31 @@ grep -Fq 'systemctl --no-pager --full status veetbot-execution' "$LOG_FILE"
 # Selection preceded the failed readiness check. A same-release retry must
 # finish the admitted activation without rebuilding or migrating live files.
 cp "$ENV_FILE" "$TEST_ROOT/admitted-records.env"
-for fault in records_flag selected_schema; do
+runtime_js="$(basename "$runtime_dir/"*.js)"
+for fault in records_flag selected_schema artifact_root missing_credential missing_asset; do
   : >"$LOG_FILE"
-  refusal=preserved
-  if [[ "$fault" == records_flag ]]; then
-    sed 's/^AGENT_RECORDS_ENABLED=1$/AGENT_RECORDS_ENABLED=0/' "$TEST_ROOT/admitted-records.env" >"$ENV_FILE"
-    refusal=""
-  fi
+  refusal=""
+  case "$fault" in
+    records_flag)
+      sed 's/^AGENT_RECORDS_ENABLED=1$/AGENT_RECORDS_ENABLED=0/' "$TEST_ROOT/admitted-records.env" >"$ENV_FILE"
+      expected="activation settings changed"
+      ;;
+    selected_schema) refusal=preserved; expected="could not verify the selected database schema" ;;
+    artifact_root) echo "AGENT_ARTIFACT_ROOT=$TEST_ROOT/other-root" >>"$ENV_FILE"; expected="activation settings changed" ;;
+    missing_credential) mv "$PROFILE_AUTH_FILE" "$PROFILE_AUTH_FILE.saved"; expected="must name an existing regular file" ;;
+    missing_asset) mv "$runtime_dir/$runtime_js" "$TEST_ROOT/asset.saved"; expected="Cockpit runtime asset" ;;
+  esac
   if VEETBOT_TEST_CATALOG_REFUSAL="$refusal" \
       run_release "$unhealthy_id" >"$TEST_ROOT/$fault.out" 2>&1; then
     echo "A selected release resumed with an invalid database admission: $fault" >&2
     exit 1
   fi
+  grep -Fq "$expected" "$TEST_ROOT/$fault.out"
+  if [[ "$fault" == selected_schema ]]; then
+    grep -Fxq 'alembic -x verify_project_catalogs=1 current --check-heads' "$LOG_FILE"
+  fi
+  if [[ "$fault" == missing_credential ]]; then mv "$PROFILE_AUTH_FILE.saved" "$PROFILE_AUTH_FILE"; fi
+  if [[ "$fault" == missing_asset ]]; then mv "$TEST_ROOT/asset.saved" "$runtime_dir/$runtime_js"; fi
   [[ -f "$DEPLOY_ROOT/releases/$unhealthy_id/.activation-pending" ]]
   grep -Fq 'sudo systemctl stop veetbot-worker veetbot-async-worker' "$LOG_FILE"
   assert_log_lacks 'sudo systemctl restart'
@@ -959,10 +999,14 @@ for fault in records_flag selected_schema; do
   cp "$TEST_ROOT/admitted-records.env" "$ENV_FILE"
 done
 : >"$LOG_FILE"
+# Rotate a bind-mounted file through an atomic replacement at the same path.
+cp "$PROFILE_AUTH_FILE" "$PROFILE_AUTH_FILE.new"
+mv "$PROFILE_AUTH_FILE.new" "$PROFILE_AUTH_FILE"
 if ! run_release "$unhealthy_id" >"$TEST_ROOT/resume-activation.out" 2>&1; then
   echo "Could not finish activation of the selected release" >&2
   exit 1
 fi
+grep -Fq -- '--no-build --force-recreate browser-profile-service' "$LOG_FILE"
 grep -Fq "docker tag agent-core-sandbox:$unhealthy_id agent-core-sandbox:production" "$LOG_FILE"
 grep -Fq 'sudo systemctl restart' "$LOG_FILE"
 assert_log_lacks 'uv sync'
@@ -1218,6 +1262,7 @@ fi
 grep -Fq "local readiness probe did not report $case_mismatch_id" \
   "$TEST_ROOT/case-mismatch.out"
 
+run_release "$case_mismatch_id" >"$TEST_ROOT/case-recovered.out" 2>&1
 call_env="$TEST_ROOT/call-enabled.env"
 cp "$ENV_FILE" "$call_env"
 printf '%s\n' 'AGENT_CALL_ENABLED=1' 'AGENT_CALL_INGRESS_ENABLED=1' 'AGENT_CALL_NOTIFICATIONS_ENABLED=0' \
@@ -1350,6 +1395,9 @@ for unit_fault in inactive:veetbot-call-ingress restarted:veetbot-call; do
   grep -Fq "$expected_failure" "$TEST_ROOT/call-unit.out"
   grep -Fxq "systemctl --no-pager --full status $faulty_unit" "$LOG_FILE"
   unset VEETBOT_TEST_INACTIVE_UNIT VEETBOT_TEST_RESTARTED_UNIT
+  if [[ "$unit_fault_index" == 1 ]]; then
+    VEETBOT_TEST_ENV_FILE="$call_env" run_release "$unit_fault_id" >"$TEST_ROOT/inactive-recovered.out" 2>&1
+  fi
 done
 
 # A failed calling release remains selected. The units reread these role
@@ -1641,6 +1689,7 @@ if VEETBOT_TEST_SETTINGS_STATUS=403 run_release "$settings_failure_id" \
   exit 1
 fi
 grep -Fq 'model settings returned HTTP 403' "$TEST_ROOT/settings-failure.out"
+run_release "$settings_failure_id" >"$TEST_ROOT/settings-recovered.out" 2>&1
 
 # Readiness can pass before the API's first database request answers in time. A
 # slow or unavailable answer gets a short retry; a release that stays that way,
@@ -1695,26 +1744,32 @@ fi
 VEETBOT_TEST_FAIL_SESSION_INDEX=1 expect_refused timed-out-index \
   20260813-152236-abcdef5 'promoted API does not expose the authoritative session index'
 [[ "$(route_attempts session-index)" == 5 ]]
+run_release 20260813-152236-abcdef5 >"$TEST_ROOT/route-recovered.out" 2>&1
 
 VEETBOT_TEST_SESSION_TIMEOUTS=5 expect_refused always-slow-index \
   20260813-152237-abcdef6 'promoted API does not expose the authoritative session index'
 [[ "$(route_attempts session-index)" == 5 ]]
+run_release 20260813-152237-abcdef6 >"$TEST_ROOT/route-recovered.out" 2>&1
 
 VEETBOT_TEST_SESSION_STATUS=503 expect_refused unavailable-index-stays \
   20260813-152238-abcdef7 'promoted API session index returned HTTP 503'
 [[ "$(route_attempts session-index)" == 5 ]]
+run_release 20260813-152238-abcdef7 >"$TEST_ROOT/route-recovered.out" 2>&1
 
 VEETBOT_TEST_SETTINGS_TIMEOUTS=5 expect_refused always-slow-settings \
   20260813-152239-abcdef8 'promoted API does not expose model settings'
 [[ "$(route_attempts model-settings)" == 5 ]]
+run_release 20260813-152239-abcdef8 >"$TEST_ROOT/route-recovered.out" 2>&1
 
 # An answer that will not change is not retried.
 VEETBOT_TEST_SESSION_STATUS=401 expect_refused unauthorized-index \
   20260813-152240-abcdef9 'promoted API session index returned HTTP 401'
 [[ "$(route_attempts session-index)" == 1 ]]
+run_release 20260813-152240-abcdef9 >"$TEST_ROOT/route-recovered.out" 2>&1
 
 VEETBOT_TEST_SETTINGS_STATUS=403 expect_refused forbidden-settings \
   20260813-152241-abcdefa 'model settings returned HTTP 403'
 [[ "$(route_attempts model-settings)" == 1 ]]
+run_release 20260813-152241-abcdefa >"$TEST_ROOT/route-recovered.out" 2>&1
 
 printf 'release script tests passed\n'
