@@ -694,9 +694,6 @@ RELEASE_TIMESTAMP="${RELEASE_ID:0:15}"
 ACTIVE_RELEASE_TIMESTAMP="${ACTIVE_RELEASE_ID:0:15}"
 # Only the release that crossed the migration boundary can finish its recovery.
 # Decide under the lock, before another candidate can stop workers or touch images.
-if [[ -f "$SHARED_DIR/rollback-pending" ]]; then
-  fail "finish the manual rollback recorded in $SHARED_DIR/rollback-pending before deploying"
-fi
 for pending in "$RELEASES_DIR"/*/.migration-attempt "$RELEASES_DIR"/*/.activation-pending; do
   [[ -f "$pending" ]] || continue
   pending_stage="${pending%/*}"
@@ -704,6 +701,43 @@ for pending in "$RELEASES_DIR"/*/.migration-attempt "$RELEASES_DIR"/*/.activatio
     fail "retry unfinished release ${pending_stage##*/} before deploying $RELEASE_ID"
   fi
 done
+receipt="$SHARED_DIR/rollback-pending"
+if [[ "${VEETBOT_RETRY_CATALOG_CANDIDATE:-0}" == 1 ]]; then
+  [[ -f "$receipt" && ! -L "$STAGE" && -f "$MIGRATION_MARKER" ]] || fail "no pending candidate browser handoff"
+  {
+    read -r source_id destination_id kind
+    read -r phase selected docs_id website_id extra
+  } <"$receipt" || fail "missing catalog browser handoff"
+  [[ "$source_id" == "$RELEASE_ID" && "$destination_id" =~ $RELEASE_PATTERN && "$destination_id" != "$source_id" \
+    && -z "$kind" && "$phase" == probing && -z "$extra" && "$selected" == "$ACTIVE_RELEASE_ID" \
+    && ( "$selected" == "$source_id" || "$selected" == "$destination_id" ) \
+    && "$ACTIVE_RELEASE" == "$RELEASES_DIR/$selected" && "$docs_id" =~ $RELEASE_PATTERN && "$website_id" =~ $RELEASE_PATTERN ]] \
+    || fail "only the recorded unfinished candidate can take over an uncommitted browser probe"
+  cmp -s "$receipt" <(printf '%s %s\nprobing %s %s %s\n' "$source_id" "$destination_id" "$selected" "$docs_id" "$website_id") \
+    || fail "unexpected catalog browser handoff data"
+  [[ "$(readlink -f "$SHARED_DIR/docs/current")" == "$SHARED_DIR/docs/releases/$docs_id" \
+    && "$(readlink -f "$SHARED_DIR/website/current")" == "$SHARED_DIR/website/releases/$website_id" ]] || fail "public rollback pointers changed"
+  grep -Fxq "VEETBOT_RELEASE_ID=$RELEASE_ID" "$STAGE/.release.env" || fail "candidate identity changed"
+  predecessor="$(cat "$MIGRATION_MARKER")"
+  [[ "$predecessor" =~ $RELEASE_PATTERN ]] || fail "invalid migration predecessor"
+  if [[ "$selected" == "$source_id" ]]; then
+    [[ -f "$ACTIVATION_MARKER" && "$(head -n 1 "$ACTIVATION_MARKER")" == "$predecessor" ]] || fail "selected activation checkpoint changed"
+  else
+    [[ "$selected" == "$predecessor" ]] || fail "unselected migration predecessor changed"
+  fi
+  (
+    cd "$STAGE"
+    set -a
+    . "$ENV_FILE"
+    set +a
+    timeout --kill-after=5s 30s "$STAGE/.venv/bin/alembic" -x verify_project_catalogs=1 current --check-heads
+  )
+  stop_run_workers || fail "could not quiesce the candidate before retry"
+  rm -f -- "$STAGE/.browser-mounts"
+  rm -- "$receipt"
+elif [[ -f "$receipt" ]]; then
+  fail "finish the manual rollback recorded in $receipt before deploying"
+fi
 if [[ "$RELEASE_ID" == "$ACTIVE_RELEASE_ID" ]]; then
   [[ -f "$ACTIVATION_MARKER" ]] || fail "refusing to modify the active release in place: $RELEASE_ID"
   PROMOTED=1

@@ -201,7 +201,11 @@ write_stub docker '
   elif [[ "${1:-}" == image && "${2:-}" == inspect && "${*: -1}" == "veetbot-browser-profile-service:$VEETBOT_TEST_TARGET_ID" ]]; then
     printf "%s\n" browser-target-image
   elif [[ "${1:-}" == inspect && "${*: -1}" == rollback-browser ]]; then
-    printf "%s\n" "${VEETBOT_TEST_RUNNING_BROWSER_IMAGE:-browser-target-image}"
+    case "$*" in
+      *State.Health.Status*) printf "true healthy %s\n" "${VEETBOT_TEST_RUNNING_BROWSER_IMAGE:-browser-target-image}" ;;
+      *.Mounts*) printf "%s\n" "$VEETBOT_TEST_BROWSER_MOUNT" ;;
+      *) printf "%s\n" "${VEETBOT_TEST_RUNNING_BROWSER_IMAGE:-browser-target-image}" ;;
+    esac
   elif [[ "${1:-}" == image && "${2:-}" == inspect ]]; then
     shift 2
     if [[ "${1:-}" == --format ]]; then
@@ -223,6 +227,10 @@ write_stub docker '
   elif [[ "${1:-}" == compose ]]; then
     if [[ "${*: -2}" == "config --services" ]]; then
       printf "%s\n" postgres browser-profile-service
+      exit 0
+    fi
+    if [[ "${*: -2}" == "config browser-profile-service" ]]; then
+      printf "%s\n" "$BROWSER_PROFILE_SERVICE_IMAGE"
       exit 0
     fi
     if [[ "${*: -3}" == "ps -q browser-profile-service" ]]; then
@@ -384,6 +392,7 @@ run_rollback() {
   VEETBOT_TEST_BUILDER_STATE="$BUILDER_STATE" \
   VEETBOT_TEST_CODE_SANDBOX_STATE="$CODE_SANDBOX_STATE" \
   VEETBOT_TEST_SERVICES_STOPPED="$SERVICES_STOPPED" \
+  VEETBOT_TEST_BROWSER_MOUNT="$ENV_FILE" \
   VEETBOT_TEST_OWNER_QUERY="$TEST_ROOT/owner-query.py" \
   VEETBOT_TEST_TARGET_ID="$TARGET_ID" \
   VEETBOT_TEST_PREVIOUS_ID="$PREVIOUS_ID" \
@@ -483,7 +492,7 @@ for fault in connector schedule compatible; do
   if grep -q '^systemctl restart ' "$LOG_FILE"; then exit 1; fi
 done
 receipt="$DEPLOY_ROOT/shared/rollback-pending"
-if [[ ! -f "$receipt" || "$(cat "$receipt")" != "$PREVIOUS_ID $TARGET_ID catalog" ]]; then
+if [[ ! -f "$receipt" || "$(head -n 1 "$receipt")" != "$PREVIOUS_ID $TARGET_ID catalog" ]]; then
   echo "The verified catalog downgrade from a healthy source has no durable rollback record" >&2
   exit 1
 fi
@@ -499,7 +508,10 @@ for manifest_fault in 1 valid; do
   fi
   [[ -f "$receipt" ]]
 done
-run_rollback
+if ! VEETBOT_TEST_BROWSER_REFUSAL=1 run_rollback; then
+  echo "Final cutover recreated the already admitted healthy browser" >&2
+  exit 1
+fi
 cmp "$staged_runtime/manifest.json" "$runtime/manifest.json"
 [[ ! -f "$receipt" ]]
 # Exercise the explicit restoration of a previously healthy source. The stub
@@ -890,9 +902,14 @@ if VEETBOT_TEST_BROWSER_REFUSAL=1 catalog_preflight quiesced; then
   echo "Abandoned the candidate without restoring the predecessor browser" >&2
   exit 1
 fi
-[[ "$(cat "$DEPLOY_ROOT/shared/rollback-pending")" == "$candidate_id $TARGET_ID" ]]
+grep -Fxq "probing $TARGET_ID $TARGET_ID $TARGET_ID" "$DEPLOY_ROOT/shared/rollback-pending"
 catalog_preflight quiesced
-[[ "$(cat "$DEPLOY_ROOT/shared/rollback-pending")" == "$candidate_id $TARGET_ID" ]]
+grep -Eq '^ready [0-9a-f]{64}$' "$DEPLOY_ROOT/shared/rollback-pending"
+cp "$ENV_FILE" "$ENV_FILE.rotated" && mv "$ENV_FILE.rotated" "$ENV_FILE"
+if VEETBOT_TEST_BROWSER_REFUSAL=1 run_rollback; then
+  echo "Reused the browser after its bound credential changed" >&2
+  exit 1
+fi
 unset VEETBOT_ABANDON_RELEASE_ID
 run_rollback
 [[ ! -e "$candidate/.migration-attempt" && ! -e "$DEPLOY_ROOT/shared/rollback-pending" ]]

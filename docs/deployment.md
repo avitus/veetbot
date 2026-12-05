@@ -1448,6 +1448,15 @@ release cannot serve project-table requests while the schema is parked.
    the compatibility checks, records both releases and waits for the destination
    browser to serve its expected image. Only after it succeeds,
    park the populated schema and create the empty replacement in one transaction.
+   If the browser probe fails before parking, its receipt keeps ownership
+   under the deployment lock. Retry the quiesced step after repairing the
+   destination. To return to an unfinished candidate instead, use that
+   candidate's release directory in the locked shell and run
+   `VEETBOT_RETRY_CATALOG_CANDIDATE=1 bash deploy/app/release.sh "$candidate_id"`,
+   with `candidate_id` set to its exact ID. This verifies the original
+   selection, public pointers, migration checkpoint, unparked catalogs and
+   committed database revision before resuming deployment. A completed
+   browser admission closes this handoff.
 
    ```sql
    BEGIN;
@@ -1575,12 +1584,22 @@ rollback_receipt=/opt/veetbot/shared/rollback-pending
 requested_source="${VEETBOT_ABANDON_RELEASE_ID:-}"
 restore_source="${VEETBOT_RESTORE_CATALOG_SOURCE:-0}"
 receipt_kind=""
+browser_state=""
 abandoned_id=""
 release_pattern='^[0-9]{8}-[0-9]{6}-[0-9a-f]{7,40}$'
 [[ ( "$restore_source" == 0 && "$catalog_preflight" != restore-prepare ) \
   || ( "$restore_source" == 1 && ( "$catalog_preflight" == 0 || "$catalog_preflight" == restore-prepare ) && -f "$rollback_receipt" ) ]]
 if test -f "$rollback_receipt"; then
   read -r abandoned_id intended_id receipt_kind extra <"$rollback_receipt"
+  browser_state="$(sed -n '2,$p' "$rollback_receipt")"
+  probe_pattern='^probing ([0-9]{8}-[0-9]{6}-[0-9a-f]{7,40} ){2}[0-9]{8}-[0-9]{6}-[0-9a-f]{7,40}$'
+  [[ -z "$browser_state" || "$browser_state" =~ ^ready\ [0-9a-f]{64}$ || "$browser_state" =~ $probe_pattern ]] || {
+    echo "Invalid browser admission in the rollback receipt." >&2; exit 1;
+  }
+  if [[ "$browser_state" == probing\ * && "$catalog_preflight" == 0 && "$restore_source" == 0 ]]; then
+    echo "Finish browser admission before the catalog downgrade and release switch." >&2
+    exit 1
+  fi
   [[ "$abandoned_id" =~ $release_pattern && "$intended_id" =~ $release_pattern && "$abandoned_id" != "$intended_id" \
     && -z "$extra" && ( -z "$receipt_kind" || "$receipt_kind" == catalog ) \
     && ( "$previous_target" == "/opt/veetbot/releases/$abandoned_id" || "$previous_target" == "/opt/veetbot/releases/$intended_id" ) \
@@ -1930,12 +1949,31 @@ rollback_browser() (
   fi
   expected="$(docker image inspect --format '{{.Id}}' "$BROWSER_PROFILE_SERVICE_IMAGE")"
   [[ -n "$expected" ]]
+  browser_identity() {
+    local id="$1" state config binds file
+    [[ -n "$id" ]] || return 1
+    state="$(docker inspect --format '{{.State.Running}} {{.State.Health.Status}} {{.Image}}' "$id")" || return 1
+    [[ "$state" == "true healthy $expected" ]] || return 1
+    config="$("${compose[@]}" config browser-profile-service | sha256sum)" || return 1
+    binds="$(docker inspect --format '{{range .Mounts}}{{if eq .Type "bind"}}{{println .Source}}{{end}}{{end}}' "$id")" || return 1
+    {
+      printf '%s\0' "$target_id" "$id" "$state" "$config"
+      while IFS= read -r file; do
+        [[ -n "$file" ]] || continue
+        printf '%s\0' "$file"
+        stat -L -c '%d:%i:%s:%y:%z' -- "$file" || return 1
+      done <<<"$binds"
+    } | sha256sum | cut -d' ' -f1
+  }
   if [[ "$1" == restore ]]; then
+    container="$("${compose[@]}" ps -q browser-profile-service)"
+    if [[ "$browser_state" == ready\ * ]] && identity="$(browser_identity "$container")" && [[ "$browser_state" == "ready $identity" ]]; then
+      return 0
+    fi
     "${compose[@]}" up -d --no-deps --no-build --force-recreate --wait --wait-timeout 60 browser-profile-service
     container="$("${compose[@]}" ps -q browser-profile-service)"
-    [[ -n "$container" ]]
-    running="$(docker inspect --format '{{.Image}}' "$container")"
-    [[ "$running" == "$expected" ]] || { echo "The running browser image does not match $target_id." >&2; return 1; }
+    identity="$(browser_identity "$container")" || { echo "The running browser did not verify for $target_id." >&2; return 1; }
+    record_rollback "ready $identity"
   fi
 )
 if [[ "$catalog_preflight" != 0 || -n "$abandoned_id" ]]; then
@@ -2035,9 +2073,15 @@ if test "$catalog_preflight" = 1; then
 fi
 
 record_rollback() {
-  if test -n "$abandoned_id" && ! test -f "$rollback_receipt"; then
+  local receipt_next
+  if [[ -n "$abandoned_id" && ( ! -f "$rollback_receipt" || -n "${1:-}" ) ]]; then
     receipt_next="$(mktemp /opt/veetbot/shared/.rollback-pending.XXXXXXXX)"
-    printf '%s %s%s\n' "$abandoned_id" "$target_id" "${receipt_kind:+ $receipt_kind}" >"$receipt_next"
+    if [[ -f "$rollback_receipt" ]]; then
+      head -n 1 "$rollback_receipt" >"$receipt_next"
+    else
+      printf '%s %s%s\n' "$abandoned_id" "$target_id" "${receipt_kind:+ $receipt_kind}" >"$receipt_next"
+    fi
+    if [[ -n "${1:-}" ]]; then printf '%s\n' "$1" >>"$receipt_next"; fi
     mv -f -- "$receipt_next" "$rollback_receipt"
   fi
 }
@@ -2100,7 +2144,9 @@ if test "$catalog_preflight" = prepare; then
   exit 0
 fi
 if test "$catalog_preflight" = quiesced; then
-  record_rollback
+  if [[ -z "$browser_state" ]]; then
+    record_rollback "probing ${previous_target##*/} ${previous_docs_target##*/} ${previous_website_target##*/}"
+  fi
   rollback_browser restore
   echo "Stored state verified for $target_id. Keep all writers stopped through the downgrade and switch."
   exit 0

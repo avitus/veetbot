@@ -750,6 +750,24 @@ assert_log_lacks 'profile deployment '
 grep -Fq 'roll forward' "$TEST_ROOT/recover-migration.out"
 [[ -d "$DEPLOY_ROOT/releases/$catalog_refusal_id" ]]
 grep -Fxq "$release_id" "$DEPLOY_ROOT/releases/$catalog_refusal_id/.migration-attempt"
+# Only a failed browser probe can hand control back to this exact candidate.
+for surface in docs website; do
+  mkdir -p "$DEPLOY_ROOT/shared/$surface/releases/$release_id"
+  ln -s "$DEPLOY_ROOT/shared/$surface/releases/$release_id" "$DEPLOY_ROOT/shared/$surface/current"
+done
+receipt="$DEPLOY_ROOT/shared/rollback-pending"
+printf '%s %s\nready %064d\n' "$catalog_refusal_id" "$release_id" 0 >"$receipt"
+if VEETBOT_RETRY_CATALOG_CANDIDATE=1 run_release "$catalog_refusal_id"; then exit 1; fi
+[[ -f "$receipt" ]]
+printf '%s %s\nprobing %s %s %s\n' "$catalog_refusal_id" "$release_id" "$release_id" "$release_id" "$release_id" >"$receipt"
+if VEETBOT_RETRY_CATALOG_CANDIDATE=1 VEETBOT_TEST_CATALOG_REFUSAL=preserved run_release "$catalog_refusal_id"; then exit 1; fi
+[[ -f "$receipt" ]]
+if VEETBOT_RETRY_CATALOG_CANDIDATE=1 VEETBOT_TEST_CANARY_FAILS=1 VEETBOT_TEST_OUTGOING_REVISION_MISMATCH=1 \
+    run_release "$catalog_refusal_id" >"$TEST_ROOT/browser-handoff.out" 2>&1; then exit 1; fi
+if [[ -f "$receipt" || ! -f "$DEPLOY_ROOT/releases/$catalog_refusal_id/.migration-attempt" ]]; then
+  echo "Failed browser preparation could not return ownership to the verified candidate" >&2
+  exit 1
+fi
 assert_other_release_refused "$catalog_refusal_id"
 : >"$LOG_FILE"
 if VEETBOT_TEST_OUTGOING_REVISION_MISMATCH=1 VEETBOT_TEST_CATALOG_REFUSAL=preserved \
