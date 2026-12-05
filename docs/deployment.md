@@ -1504,8 +1504,12 @@ release cannot serve project-table requests while the schema is parked.
    shell, leave `target_id` set to the release being withdrawn and run
    `VEETBOT_RETRACT_PUBLICATION=1 bash ./rollback.sh`. It checks the receipt
    and both original public releases, restores both pointers and records
-   withdrawal. The command can be repeated after interruption. The application
-   keeps serving and the maintenance shell retains the lock. From there, retry
+   withdrawal. On success the application keeps serving and the maintenance
+   shell retains the lock. If withdrawal fails, the shell’s `set -e` can exit
+   and close descriptor 9. In a new maintenance shell, run
+   `exec 9>/opt/veetbot/shared/deploy.lock` and `flock -w 900 9` before
+   repairing an original public release or retrying withdrawal. After both
+   original pointers verify, retry
    the same target's publication after repair, or restore a previously healthy
    source using the procedure below. The receipt continues to block unrelated
    promotions until the selected recovery completes.

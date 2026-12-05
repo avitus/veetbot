@@ -18,7 +18,12 @@ to an owner-approved call within the 30-day retention period. For a name, use
 the original owner message, its single call invocation, the number on the
 resolved card and the retained dispatch and call records. Conflicting numbers
 or insufficient evidence require an approval card. This creates no contact
-directory or permanent grant.
+directory or permanent grant. Erasing the historical call removes its evidence
+from future authorizations. A separate owner instruction already authorized
+from that evidence retains its single invocation and consent deadline. The
+usual cancellation and supersession rules still apply. In PostgreSQL, a
+deletion attempted while the owner’s call run awaits its slot returns an
+active-run conflict. The owner can delete the record after the run settles.
 
 For this authorization the calling service supplies the current owner message
 as the complete brief, with empty disclosed facts, a maximum of five minutes,
