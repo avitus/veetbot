@@ -1416,13 +1416,18 @@ release cannot serve project-table requests while the schema is parked.
    and script in place throughout the operation. Stop independent writers,
    including import jobs and any surface or calling services outside the rollback
    block's managed unit list. In the same locked shell run
-   `VEETBOT_CATALOG_ROLLBACK_PREFLIGHT=quiesced bash ./rollback.sh`.
+   `VEETBOT_CATALOG_ROLLBACK_PREFLIGHT=prepare bash ./rollback.sh`.
    It stops the managed services and checks stored connector access and schedule
    revisions against the target's capabilities. Continue only on success. A
    refusal leaves the database unchanged and managed services stopped. Keep all
    writers stopped through parking, downgrade and the verified switch. Confirm
    `veetbot_projects_parked` is unused. Take and verify a
-   current database backup that includes the catalogs. Record the catalog
+   current database backup that includes the catalogs. Preparation leaves the
+   release pointers, browser container and deployment checkpoints in place.
+   If the backup fails, keep writers stopped and repair the backup, or release
+   the lock and retry the original unfinished candidate. For a previously
+   healthy source, verify its unchanged revision and pointers before restarting
+   the services stopped for backup. Record the catalog
    relation OIDs and the worker-role preflight from [Owner records](plan/owner-records.md).
 2. Use the same effective database role for parking and for the outgoing
    release's Alembic downgrade. It must own the populated schema and have
@@ -1436,7 +1441,11 @@ release cannot serve project-table requests while the schema is parked.
    FROM pg_namespace WHERE nspname = 'veetbot_projects';
    ```
 
-   Park the populated schema and create the empty replacement in one transaction.
+   Once the backup, OIDs, privileges and recovery artifacts verify, commit to
+   the rollback under the same lock with
+   `VEETBOT_CATALOG_ROLLBACK_PREFLIGHT=quiesced bash ./rollback.sh`. It repeats
+   the compatibility checks and records both releases. Only after it succeeds,
+   park the populated schema and create the empty replacement in one transaction.
 
    ```sql
    BEGIN;
@@ -1519,7 +1528,7 @@ environment_file="${VEETBOT_ENV_FILE:-/etc/veetbot/veetbot.env}"
 schedule_environment_file="${VEETBOT_SCHEDULE_ENV_FILE:-/etc/veetbot/veetbot-schedule.env}"
 # A catalog downgrade has already taken this lock in the maintenance shell.
 if ! [[ /dev/fd/9 -ef /opt/veetbot/shared/deploy.lock ]]; then
-  if [[ "${VEETBOT_CATALOG_ROLLBACK_PREFLIGHT:-0}" == quiesced ]]; then
+  if [[ "${VEETBOT_CATALOG_ROLLBACK_PREFLIGHT:-0}" == quiesced || "${VEETBOT_CATALOG_ROLLBACK_PREFLIGHT:-0}" == prepare ]]; then
     echo "Acquire and retain the maintenance shell deployment lock before the quiesced preflight." >&2
     exit 1
   fi
@@ -1824,7 +1833,7 @@ trap rollback_on_exit EXIT
 target_schema_compatibility="$(schema_compatibility "$target")"
 case "$catalog_preflight:$target_schema_compatibility" in
   0:compatible) ;;
-  '1:incompatible f51e92b047c3 87c6d4a82195' | 'quiesced:incompatible f51e92b047c3 87c6d4a82195')
+  '1:incompatible f51e92b047c3 87c6d4a82195' | 'prepare:incompatible f51e92b047c3 87c6d4a82195' | 'quiesced:incompatible f51e92b047c3 87c6d4a82195')
     previous_schema_compatibility="$(schema_compatibility "$schema_source")"
     test "$previous_schema_compatibility" = compatible
     test -n "$target_builder_image" && test -n "$target_code_sandbox_image" || {
@@ -1832,7 +1841,7 @@ case "$catalog_preflight:$target_schema_compatibility" in
       exit 1
     }
     ;;
-  1:* | quiesced:*) echo "Catalog preflight requires the project-table release and its immediate predecessor." >&2; exit 1 ;;
+  1:* | prepare:* | quiesced:*) echo "Catalog preflight requires the project-table release and its immediate predecessor." >&2; exit 1 ;;
   0:incompatible*)
     echo "The database schema is not the target's expected revision ($target_schema_compatibility);" >&2
     echo "a code-only rollback cannot read it. Roll forward, or restore a snapshot first." >&2
@@ -1854,8 +1863,8 @@ if [[ "$restore_source" == 1 ]]; then
   )
 fi
 
-# A candidate can replace the browser container immediately before switching current.
-restore_preselection_browser() (
+# The browser container is managed by Compose, independently of the current pointer.
+rollback_browser() (
   set -a
   . "$environment_file"
   set +a
@@ -1867,11 +1876,34 @@ restore_preselection_browser() (
   if [[ -n "${BROWSER_PROFILE_VERIFICATION_FILE:-}" ]]; then
     compose+=(-f deploy/docker-compose.browser-verification.yml)
   fi
-  docker image inspect "$BROWSER_PROFILE_SERVICE_IMAGE" >/dev/null
-  "${compose[@]}" "$@"
+  services="$("${compose[@]}" config --services)"
+  if ! grep -Fxq browser-profile-service <<<"$services"; then
+    # A historical code-only target can predate the browser service.
+    [[ "$catalog_preflight" == 0 && -z "$receipt_kind" ]] || return 1
+    if [[ "$1" == restore ]]; then
+      filters=(--filter "label=com.docker.compose.project=${COMPOSE_PROJECT_NAME:-veetbot}"
+        --filter label=com.docker.compose.service=browser-profile-service)
+      running="$(docker ps -q "${filters[@]}")"
+      if [[ -n "$running" ]]; then
+        while IFS= read -r id; do docker stop "$id"; done <<<"$running"
+      fi
+      running="$(docker ps -q "${filters[@]}")"
+      [[ -z "$running" ]]
+    fi
+    return
+  fi
+  expected="$(docker image inspect --format '{{.Id}}' "$BROWSER_PROFILE_SERVICE_IMAGE")"
+  [[ -n "$expected" ]]
+  if [[ "$1" == restore ]]; then
+    "${compose[@]}" up -d --no-deps --no-build --force-recreate --wait --wait-timeout 60 browser-profile-service
+    container="$("${compose[@]}" ps -q browser-profile-service)"
+    [[ -n "$container" ]]
+    running="$(docker inspect --format '{{.Image}}' "$container")"
+    [[ "$running" == "$expected" ]] || { echo "The running browser image does not match $target_id." >&2; return 1; }
+  fi
 )
-if [[ "$schema_source" != "$previous_target" && -f "$schema_source/.activation-pending" ]]; then
-  restore_preselection_browser config --quiet
+if [[ "$catalog_preflight" != 0 || -n "$abandoned_id" ]]; then
+  rollback_browser check
 fi
 
 rollback_query() (
@@ -2011,9 +2043,13 @@ if test -n "$unreadable_schedule_revision"; then
     exit 1
   fi
 fi
+if test "$catalog_preflight" = prepare; then
+  echo "Writers are stopped for backup. Verify the backup before committing to rollback."
+  exit 0
+fi
 if test "$catalog_preflight" = quiesced; then
   if [[ "$schema_source" != "$previous_target" && -f "$schema_source/.activation-pending" ]]; then
-    restore_preselection_browser up -d --no-build --no-deps --force-recreate --wait --wait-timeout 60 browser-profile-service
+    rollback_browser restore
   fi
   record_rollback
   echo "Stored state verified for $target_id. Keep all writers stopped through the downgrade and switch."
@@ -2058,6 +2094,7 @@ mv -Tf "$docs_next" /opt/veetbot/shared/docs/current
 docs_next=""
 mv -Tf "$website_next" /opt/veetbot/shared/website/current
 website_next=""
+if [[ -n "$abandoned_id" ]]; then rollback_browser restore; fi
 sudo systemctl restart "${managed_units[@]}"
 verify_running_release "$target"
 test "$(cat /opt/veetbot/shared/docs/current/release.txt)" = "$target_id"

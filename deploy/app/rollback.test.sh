@@ -168,8 +168,10 @@ write_stub docker '
     else
       exit 1
     fi
-  elif [[ "${1:-}" == image && "${2:-}" == inspect && "${3:-}" == "veetbot-browser-profile-service:$VEETBOT_TEST_TARGET_ID" ]]; then
-    exit 0
+  elif [[ "${1:-}" == image && "${2:-}" == inspect && "${*: -1}" == "veetbot-browser-profile-service:$VEETBOT_TEST_TARGET_ID" ]]; then
+    printf "%s\n" browser-target-image
+  elif [[ "${1:-}" == inspect && "${*: -1}" == rollback-browser ]]; then
+    printf "%s\n" "${VEETBOT_TEST_RUNNING_BROWSER_IMAGE:-browser-target-image}"
   elif [[ "${1:-}" == image && "${2:-}" == inspect ]]; then
     shift 2
     if [[ "${1:-}" == --format ]]; then
@@ -189,6 +191,14 @@ write_stub docker '
       exit 1
     fi
   elif [[ "${1:-}" == compose ]]; then
+    if [[ "${*: -2}" == "config --services" ]]; then
+      printf "%s\n" postgres browser-profile-service
+      exit 0
+    fi
+    if [[ "${*: -3}" == "ps -q browser-profile-service" ]]; then
+      printf "%s\n" rollback-browser
+      exit 0
+    fi
     if [[ "${*: -1}" == browser-profile-service ]]; then
       [[ "$BROWSER_PROFILE_SERVICE_IMAGE" == "veetbot-browser-profile-service:$VEETBOT_TEST_TARGET_ID" ]]
       [[ -f "$VEETBOT_TEST_SERVICES_STOPPED" && "${VEETBOT_TEST_BROWSER_REFUSAL:-0}" == 0 ]]
@@ -745,6 +755,11 @@ if grep -q '^systemctl restart ' "$LOG_FILE"; then
   exit 1
 fi
 [[ -f "$SERVICES_STOPPED" ]]
+if VEETBOT_TEST_RUNNING_BROWSER_IMAGE=abandoned-image run_rollback >"$TEST_ROOT/wrong-browser.out" 2>&1; then
+  echo "Rollback retired the selected candidate while its browser image was still serving" >&2
+  exit 1
+fi
+[[ -f "$DEPLOY_ROOT/shared/rollback-pending" && -f "$DEPLOY_ROOT/releases/$PREVIOUS_ID/.activation-pending" ]]
 if VEETBOT_TEST_KILL_AFTER_SWITCH=1 run_rollback >"$TEST_ROOT/killed-rollback.out" 2>&1; then
   echo "Interrupted rollback unexpectedly succeeded" >&2
   exit 1
@@ -784,6 +799,10 @@ if VEETBOT_TEST_INCOMPATIBLE_SCHEDULE_REVISIONS=1 catalog_preflight quiesced; th
   exit 1
 fi
 [[ ! -e "$DEPLOY_ROOT/shared/rollback-pending" ]]
+# A failed backup at this point must leave the original candidate retryable.
+catalog_preflight prepare || { echo "Could not quiesce for backup before committing rollback" >&2; exit 1; }
+[[ ! -f "$DEPLOY_ROOT/shared/rollback-pending" && -f "$candidate/.migration-attempt" ]]
+[[ -f "$SERVICES_STOPPED" && "$(readlink -f "$DEPLOY_ROOT/current")" == "$DEPLOY_ROOT/releases/$TARGET_ID" ]]
 if VEETBOT_TEST_BROWSER_REFUSAL=1 catalog_preflight quiesced; then
   echo "Abandoned the candidate without restoring the predecessor browser" >&2
   exit 1
