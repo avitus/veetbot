@@ -958,17 +958,19 @@ grep -Fq 'promoted API does not expose the authoritative session index' \
   "$TEST_ROOT/unsupported.out"
 assert_other_release_refused "$unsupported_id"
 mkdir -p "$DEPLOY_ROOT/releases/$legacy_unprunable_id"
-if VEETBOT_TEST_UNPRUNABLE_RELEASE="$legacy_unprunable_id" VEETBOT_TEST_CONTAINER_PRUNE_FAILS=1 \
+if ! VEETBOT_TEST_UNPRUNABLE_RELEASE="$legacy_unprunable_id" VEETBOT_TEST_CONTAINER_PRUNE_FAILS=1 \
     run_release "$unsupported_id" >"$TEST_ROOT/prune-refused.out" 2>&1; then
-  echo "Release ignored failure of both pruning methods" >&2
+  echo "A failed retention operation blocked a verified activation" >&2
   exit 1
 fi
 grep -Fq 'retrying with the trusted deployment container' "$TEST_ROOT/prune-refused.out"
-[[ -f "$DEPLOY_ROOT/releases/$unsupported_id/.activation-pending" ]] || {
-  echo "The release lost its retry checkpoint after pruning failed" >&2
-  exit 1
-}
-run_release "$unsupported_id" >"$TEST_ROOT/unsupported-recovered.out" 2>&1
+grep -Fxq "$legacy_unprunable_id" "$DEPLOY_ROOT/shared/release-prune-pending"
+[[ ! -e "$DEPLOY_ROOT/releases/$unsupported_id/.activation-pending" ]]
+[[ -d "$DEPLOY_ROOT/releases/$legacy_unprunable_id" ]]
+: >"$LOG_FILE"
+if run_release "$unsupported_id" >"$TEST_ROOT/retention-rerun.out" 2>&1; then exit 1; fi
+grep -Fq 'refusing to modify the active release in place' "$TEST_ROOT/retention-rerun.out"
+assert_log_lacks 'systemctl restart'
 
 redirect_id="20260810-152241-bcdef02"
 make_stage "$redirect_id"
@@ -994,6 +996,8 @@ grep -Fq 'promoted API session index returned HTTP 302' "$TEST_ROOT/redirect.out
 run_release "$redirect_id" >"$TEST_ROOT/redirect-recovered.out" 2>&1
 grep -Fq -- '--no-build browser-profile-service' "$LOG_FILE"
 assert_log_lacks '--force-recreate'
+[[ ! -e "$DEPLOY_ROOT/releases/$legacy_unprunable_id" ]]
+[[ ! -e "$DEPLOY_ROOT/shared/release-prune-pending" ]]
 failed_id="20260810-152244-bcdef01"
 make_stage "$failed_id"
 if VEETBOT_TEST_FAIL_UV=1 run_release "$failed_id" >/dev/null 2>&1; then

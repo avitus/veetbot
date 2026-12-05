@@ -165,7 +165,10 @@ network-disabled container. The container has a read-only root filesystem, only
 the releases directory is mounted writable, and its fixed entrypoint removes
 only the validated release name selected by the retention loop. This fallback
 uses the deployment identity's existing Docker trust boundary; application
-identities still receive no Docker access.
+identities still receive no Docker access. Activation completes before retention.
+If both removal methods fail, the deploy logs the directory and records its
+release ID in `/opt/veetbot/shared/release-prune-pending`. Subsequent deployments
+retry eligible directories and clear the list when retention succeeds.
 
 Image retention runs only after every verification above has passed. For each
 of the four repositories it sorts the `YYYYMMDD-HHMMSS-<revision>` tags newest

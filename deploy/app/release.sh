@@ -73,6 +73,40 @@ prune_release_images() {
   done < <(docker image ls --format '{{.Tag}}' "$repository" 2>/dev/null | sort -r || true)
 }
 
+prune_old_releases() {
+  local kept=0 candidate candidate_path inventory pending="" receipt
+  inventory="$(find "$RELEASES_DIR" -mindepth 1 -maxdepth 1 -type d -exec basename {} \; | sort -r)" || return 1
+  while IFS= read -r candidate; do
+    [[ "$candidate" =~ $RELEASE_PATTERN ]] || continue
+    candidate_path="$RELEASES_DIR/$candidate"
+    [[ -d "$candidate_path" ]] || continue
+    kept=$((kept + 1))
+    if (( kept > KEEP_RELEASES )) && [[ "$candidate_path" != "$STAGE" ]]; then
+      if ! rm -rf -- "$candidate_path"; then
+        printf 'Direct pruning of %s failed; retrying with the trusted deployment container.\n' \
+          "$candidate" >&2
+        if ! docker run --rm --pull=never --network none --read-only --user 0:0 \
+          --volume "$RELEASES_DIR:/releases" \
+          --entrypoint /bin/rm "$RELEASE_IMAGE" \
+          -rf -- "/releases/$candidate" || [[ -e "$candidate_path" || -L "$candidate_path" ]]; then
+          printf 'warning: retained stale release %s. The next deployment will retry pruning.\n' "$candidate" >&2
+          pending+="$candidate"$'\n'
+        fi
+      fi
+    fi
+  done <<<"$inventory"
+
+  if [[ -z "$pending" ]]; then
+    rm -f -- "$SHARED_DIR/release-prune-pending"
+    return
+  fi
+  receipt="$(mktemp "$SHARED_DIR/.release-prune-pending.XXXXXXXX")" || return 1
+  if ! printf '%s' "$pending" >"$receipt" || ! mv -f -- "$receipt" "$SHARED_DIR/release-prune-pending"; then
+    rm -f -- "$receipt"
+    return 1
+  fi
+}
+
 reclaim_image_storage() {
   local running
   printf 'Docker storage before image retention:\n'
@@ -634,32 +668,11 @@ finish_activation() {
     rm -f -- "$PREVIOUS_RELEASE/.venv/recall-handoff-attempt"
   fi
 
-  kept=0
-  while IFS= read -r candidate; do
-    [[ "$candidate" =~ $RELEASE_PATTERN ]] || continue
-    candidate_path="$RELEASES_DIR/$candidate"
-    [[ -d "$candidate_path" ]] || continue
-    kept=$((kept + 1))
-    if (( kept > KEEP_RELEASES )) && [[ "$candidate_path" != "$STAGE" ]]; then
-      if ! rm -rf -- "$candidate_path"; then
-        printf 'Direct pruning of %s failed; retrying with the trusted deployment container.\n' \
-          "$candidate" >&2
-        docker run --rm --pull=never --network none --read-only --user 0:0 \
-          --volume "$RELEASES_DIR:/releases" \
-          --entrypoint /bin/rm "$RELEASE_IMAGE" \
-          -rf -- "/releases/$candidate"
-        [[ ! -e "$candidate_path" && ! -L "$candidate_path" ]] || fail \
-          "the trusted deployment container could not prune $candidate_path"
-      fi
-    fi
-  done < <(
-    find "$RELEASES_DIR" -mindepth 1 -maxdepth 1 -type d -exec basename {} \; | sort -r
-  )
-
+  rm -f -- "$MIGRATION_MARKER" "$WORKER_MARKER" "$ACTIVATION_MARKER"
+  prune_old_releases || printf 'warning: could not record release retention status. Inspect the release directories.\n' >&2
   reclaim_image_storage || \
     printf 'warning: image retention did not complete; the release is unaffected.\n' >&2
 
-  rm -f -- "$MIGRATION_MARKER" "$WORKER_MARKER" "$ACTIVATION_MARKER"
   trap - EXIT
   printf 'Released %s successfully.\n' "$RELEASE_ID"
   if [[ -n "$PREVIOUS_RELEASE" && "$PREVIOUS_RELEASE" != "$STAGE" ]]; then
