@@ -20,7 +20,6 @@ from agent_core.domain.calls import (
     CALL_CONSENT_EXPIRED,
     CALL_DISPATCH_INTERRUPTED,
     CALL_SUPERSEDED,
-    EXPLICIT_CALL_CONSENT_WINDOW,
     MAX_CALLBACK_BYTES,
     CallConfiguration,
     CallRecord,
@@ -260,6 +259,7 @@ class CallService:
                 if reason := previous.undispatched_reason:
                     return failure(reason)
                 return failure("bland.outcome_unknown", uncertain=True)
+            active = await uow.calls.list(self.owner, "dispatch", limit=1, active=True)
             if seed is not None and (refusal := await self._owner_call_refusal(uow, context, seed)):
                 await self._put(
                     uow.calls,
@@ -273,7 +273,7 @@ class CallService:
                     },
                 )
                 return failure(refusal)
-            if await uow.calls.list(self.owner, "dispatch", limit=1, active=True):
+            if active:
                 if previous is not None:
                     await self._put(
                         uow.calls,
@@ -308,9 +308,9 @@ class CallService:
             or latest.sequence != seed_sequence
         ):
             return CALL_SUPERSEDED
-        if (
-            context.owner_call_brief is not None
-            and self.clock.now() >= latest.created_at + EXPLICIT_CALL_CONSENT_WINDOW
+        if context.owner_call_brief is not None and (
+            context.owner_call_expires_at is None
+            or self.clock.now() >= context.owner_call_expires_at
         ):
             return CALL_CONSENT_EXPIRED
         return None

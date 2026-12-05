@@ -1887,6 +1887,9 @@ class ToolPipeline:
             ),
             request_approval_id=_job_request_approval_id(standing_authorization),
             owner_call_seed_sequence=owner_call_seed,
+            owner_call_expires_at=(
+                standing_authorization.owner_call_expires_at if standing_authorization else None
+            ),
             owner_call_brief=(
                 standing_authorization.owner_call_brief if standing_authorization else None
             ),

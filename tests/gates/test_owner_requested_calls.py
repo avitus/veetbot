@@ -1163,3 +1163,39 @@ async def test_confirmed_recipient_consent_is_current_at_dispatch(seconds: int) 
             assert dispatch.undispatched_reason == "bland.owner_request_expired"
             assert call.outcome and call.outcome.reason_code == dispatch.undispatched_reason
             assert not call.outcome.retryable
+
+
+@pytest.mark.parametrize("seconds_from_expiry", [-1, 0, 1])
+async def test_named_recipient_history_must_still_cover_dispatch(seconds_from_expiry: int) -> None:
+    factory = await call_factory(calls=2)
+    call = ScriptedToolCall(name="mcp.bland_call.start_call", arguments=arguments())
+    turns = [
+        ScriptedTurn(tool_calls=[call], stop_reason=StopReason.TOOL_USE),
+        ScriptedTurn(text="Done."),
+    ]
+    async with build(
+        settings=call_settings(),
+        script=FakeModelScript(turns=turns * 2),
+        fixed_clock_at=NOW,
+        sequential_ids=True,
+        mcp_client_factory=factory,
+    ) as app:
+        previous = await app.runs.submit("Call my mom and ask about lunch.")
+        [card] = await app.approvals.list_pending(run_id=previous)
+        await app.approvals.resolve(card.id, ApprovalResolutionType.APPROVE_ONCE)
+        await settle(app, await app.runs.wait_terminal(previous), "completed")
+
+        expires_at = NOW + timedelta(days=30)
+        assert isinstance(app.clock, FixedClock) and app.services.calls is not None
+        app.clock.advance(expires_at - timedelta(minutes=1) - app.clock.now())
+        app.services.calls.clock = FixedClock(expires_at + timedelta(seconds=seconds_from_expiry))
+        current = await app.runs.submit("Call my mom and tell her lunch is ready.")
+        assert not await app.approvals.list_pending(run_id=current)
+        await app.runs.wait_terminal(current)
+        assert placed(factory) == 1 + int(seconds_from_expiry < 0)
+        if seconds_from_expiry >= 0:
+            async with app.uow_factory() as uow:
+                [invocation] = await uow.invocations.list_for_run(current, app.principal)
+                dispatch = await uow.calls.get(app.principal, "dispatch", str(invocation.id))
+                assert dispatch and dispatch.undispatched_reason == "bland.owner_request_expired"
+                assert invocation.outcome and not invocation.outcome.retryable

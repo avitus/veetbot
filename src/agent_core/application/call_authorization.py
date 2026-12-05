@@ -5,7 +5,7 @@ from collections.abc import Callable
 from datetime import datetime
 
 from agent_core.application.named_call_request import (
-    confirmed_recipient,
+    confirmed_recipient_expiry,
     ordinary_call,
     owner_instruction,
     requested_recipient,
@@ -156,12 +156,20 @@ class OwnerCallAuthorizer:
                 )
                 if latest != seed:
                     return refused
+                expires_at = seed.created_at + EXPLICIT_CALL_CONSENT_WINDOW
                 if recipient.number is not None:
                     if not same_phone_number(number, recipient.number):
                         return refused
-                elif recipient.name is None or not await confirmed_recipient(
-                    uow, principal, recipient.name, number, seed.created_at
-                ):
+                elif recipient.name is not None:
+                    history_expiry = await confirmed_recipient_expiry(
+                        uow, principal, recipient.name, number, seed.created_at
+                    )
+                    if history_expiry is None:
+                        return refused
+                    expires_at = min(expires_at, history_expiry)
+                else:
+                    return refused
+                if self._now() >= expires_at:
                     return refused
                 receipt = await reserve_owner_request_receipt(
                     uow, principal, action, "call", seed.sequence
@@ -174,6 +182,7 @@ class OwnerCallAuthorizer:
                     authorization_kind=OWNER_CALL_AUTHORIZATION_KIND,
                     authorization_ref=str(receipt.id),
                     owner_call_brief=instruction,
+                    owner_call_expires_at=expires_at,
                     authorization_view=approval_argument_view(
                         owner_call_arguments(action.arguments, instruction)
                     ),

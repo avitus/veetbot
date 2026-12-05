@@ -179,7 +179,9 @@ Under [ADR-0375](../adr/0375-explicit-call-to-confirmed-recipient.md), a fresh,
 explicit Chat instruction can supply the entire brief even after a call report or
 other external read. The recipient must be a number addressed in that instruction
 or a named recipient whose number the owner previously confirmed on a retained
-call. One instruction covers one invocation. The provider receives the owner’s
+call. At dispatch, the current instruction must still be within 30 minutes and
+the named recipient’s supporting approval and call within 30 days. One
+instruction covers one invocation. The provider receives the owner’s
 current words, empty disclosed facts and hangup on voicemail. An ambiguous
 destination, sensitive instruction or requested voicemail keeps the card.
 
