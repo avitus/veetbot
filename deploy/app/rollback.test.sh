@@ -75,7 +75,14 @@ write_stub() {
 }
 
 # Exercise real Linux lock ownership, failing immediately on self-contention.
-write_stub flock 'exec /usr/bin/flock -n "${@: -1}"'
+real_flock="${VEETBOT_TEST_GNU_FLOCK:-$(command -v flock || true)}"
+if [[ -z "$real_flock" ]]; then
+  brew_prefix="${HOMEBREW_PREFIX:-$(brew --prefix 2>/dev/null || true)}"
+  real_flock="$brew_prefix/opt/util-linux/bin/flock"
+fi
+[[ -x "$real_flock" ]] || { echo "Install util-linux flock to run the rollback tests." >&2; exit 1; }
+export VEETBOT_TEST_GNU_FLOCK="$real_flock"
+write_stub flock 'exec "$VEETBOT_TEST_GNU_FLOCK" -n "${@: -1}"'
 write_stub timeout '
   printf "timeout %s\n" "$*" >>"$VEETBOT_TEST_LOG"
   while (($#)); do
@@ -319,7 +326,7 @@ run_rollback() {
 # A catalog rollback hands its open descriptor into the release switch.
 (
   exec 9>"$DEPLOY_ROOT/shared/deploy.lock"
-  /usr/bin/flock -n 9
+  "$real_flock" -n 9
   if VEETBOT_TEST_TARGET_SCHEMA_COMPATIBILITY=incompatible run_rollback \
     >"$TEST_ROOT/inherited-lock.out" 2>&1; then
     exit 1
@@ -328,7 +335,7 @@ run_rollback() {
     echo "The manual release switch could not reuse the catalog rollback lock" >&2
     exit 1
   }
-  if /usr/bin/flock -n "$DEPLOY_ROOT/shared/deploy.lock" true; then
+  if "$real_flock" -n "$DEPLOY_ROOT/shared/deploy.lock" true; then
     echo "The release switch released the outer catalog rollback lock" >&2
     exit 1
   fi

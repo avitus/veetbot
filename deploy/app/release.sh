@@ -488,20 +488,37 @@ if [[ -n "$PREVIOUS_RELEASE" ]]; then
   # container replacement or service interruption so the owner can finish them.
   "$STAGE/.venv/bin/python" scripts/check_provider_pins.py || fail \
     "the staged provider registry cannot resume active runs"
+  # The outgoing database is already serving. A first install can have no
+  # project schema yet, so this early check inspects only preserved catalogs.
+  "$STAGE/.venv/bin/alembic" -x "verify_project_catalogs=${AGENT_RECORDS_ENABLED:-0}" \
+    -x preserved_only current
 fi
 export BROWSER_PROFILE_SERVICE_IMAGE="$PROFILE_RELEASE_IMAGE"
-docker compose --env-file "$ENV_FILE" \
-  --project-name "$COMPOSE_PROJECT_NAME" \
-  -f docker-compose.yml -f deploy/docker-compose.production.yml \
-  ${PROFILE_COMPOSE_OVERLAYS[@]+"${PROFILE_COMPOSE_OVERLAYS[@]}"} \
-  up -d --wait --wait-timeout "$HEALTH_TIMEOUT_SECS" postgres browser-profile-service
+compose_up() {
+  docker compose --env-file "$ENV_FILE" \
+    --project-name "$COMPOSE_PROJECT_NAME" \
+    -f docker-compose.yml -f deploy/docker-compose.production.yml \
+    ${PROFILE_COMPOSE_OVERLAYS[@]+"${PROFILE_COMPOSE_OVERLAYS[@]}"} \
+    up -d --wait --wait-timeout "$HEALTH_TIMEOUT_SECS" "$@"
+}
+compose_up postgres browser-profile-service
 
 export VEETBOT_RELEASE_ID="$RELEASE_ID"
 export AGENT_SANDBOX_IMAGE="$RELEASE_IMAGE"
 export AGENT_COCKPIT_BUILDER_IMAGE="$BUILDER_RELEASE_IMAGE"
 export AGENT_CODE_SANDBOX_IMAGE="$CODE_SANDBOX_RELEASE_IMAGE"
 "$STAGE/.venv/bin/python" scripts/check_production_deployment.py --skip-database
-"$STAGE/.venv/bin/alembic" -x "verify_project_catalogs=${AGENT_RECORDS_ENABLED:-0}" upgrade head
+if ! "$STAGE/.venv/bin/alembic" -x "verify_project_catalogs=${AGENT_RECORDS_ENABLED:-0}" upgrade head; then
+  if [[ -n "$PREVIOUS_RELEASE" ]]; then
+    # A late database refusal must put the outgoing browser dependency back.
+    (
+      cd "$PREVIOUS_RELEASE"
+      export BROWSER_PROFILE_SERVICE_IMAGE="$PROFILE_REPOSITORY:${PREVIOUS_RELEASE##*/}"
+      compose_up browser-profile-service
+    ) || fail "migration failed and the outgoing browser profile service requires recovery"
+  fi
+  fail "migration refused; check the database revision before retrying"
+fi
 "$STAGE/.venv/bin/alembic" current --check-heads
 if [[ "${AGENT_SCHEDULE_WORKER_ENABLED:-0}" == "1" ]]; then
   if ! (

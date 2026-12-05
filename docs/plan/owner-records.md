@@ -1013,7 +1013,9 @@ role owns a catalog, its owner can grant those three privileges on that
 specific relation or transfer ownership to the worker.
 
 For a records-enabled deployment, the release checks preserved catalogs before
-migration and checks the resulting schema before committing the migration. A
+it replaces the running browser profile service. It checks the resulting
+schema again before committing the migration. If the migration refuses after
+the browser update, the release brings the outgoing browser service back. A
 catalog refusal leaves the predecessor revision usable on this upgrade.
 At startup the process checks the configured owner's catalogs with its serving
 database role, including when records are enabled after deployment. If that

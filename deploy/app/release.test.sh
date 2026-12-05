@@ -161,6 +161,9 @@ write_stub readlink '
 '
 write_stub docker '
   printf "docker %s\n" "$*" >>"$VEETBOT_TEST_LOG"
+  if [[ "${1:-}" == compose && " $* " == *" up "* && "${!#}" == browser-profile-service ]]; then
+    printf "profile deployment %s %s\n" "$PWD" "$BROWSER_PROFILE_SERVICE_IMAGE" >>"$VEETBOT_TEST_LOG"
+  fi
   image_state() { printf "%s/%s" "$VEETBOT_TEST_DOCKER_IMAGES" "$1"; }
   add_tag() {
     local reference="$1" state
@@ -368,6 +371,15 @@ make_stage() {
     >"$stage/.venv/bin/alembic"
   printf '#!/usr/bin/env bash\nprintf "python %%s\\n" "$*" >>"$VEETBOT_TEST_LOG"\nprintf "execution socket %%s\\n" "${AGENT_EXECUTION_SERVICE_SOCKET:-missing}" >>"$VEETBOT_TEST_LOG"\nprintf "cockpit builder image %%s\\n" "${AGENT_COCKPIT_BUILDER_IMAGE:-missing}" >>"$VEETBOT_TEST_LOG"\nprintf "code sandbox image %%s\\n" "${AGENT_CODE_SANDBOX_IMAGE:-missing}" >>"$VEETBOT_TEST_LOG"\nif [[ "${VEETBOT_TEST_FAIL_SCHEDULE_PERMISSION:-0}" == 1 && "$*" == "-m scripts.check_schedule_database_permissions" ]]; then exit 1; fi\n' \
     >"$stage/.venv/bin/python"
+  cat >>"$stage/.venv/bin/alembic" <<'ALEMBIC_STUB'
+if [[ "${VEETBOT_TEST_CATALOG_REFUSAL:-}" == preserved && "$*" == *project_catalogs* ]]; then
+  echo "Unusable preserved catalog" >&2
+  exit 1
+fi
+if [[ "${VEETBOT_TEST_CATALOG_REFUSAL:-}" == late && "$*" == *"upgrade head" ]]; then
+  exit 1
+fi
+ALEMBIC_STUB
   chmod +x "$stage/.venv/bin/alembic" "$stage/.venv/bin/python"
   cat >>"$stage/.venv/bin/python" <<'PYTHON_STUB'
 if [[ "$*" == "-m scripts.check_surface_database_permissions" ]]; then
@@ -649,6 +661,32 @@ for pin_failure in early final; do
 done
 rm -f -- "$PROCESS_ROOT/4242/cwd"
 ln -s "$DEPLOY_ROOT/releases/$release_id" "$PROCESS_ROOT/4242/cwd"
+
+# A bad preserved catalog must leave the outgoing browser profile service running.
+catalog_refusal_id="20260810-152235-00000ca"
+make_stage "$catalog_refusal_id"
+: >"$LOG_FILE"
+if VEETBOT_TEST_CATALOG_REFUSAL=preserved run_release "$catalog_refusal_id" \
+  >"$TEST_ROOT/catalog-refusal.out" 2>&1; then
+  echo "Release accepted an unusable preserved catalog" >&2
+  exit 1
+fi
+grep -Fq 'Unusable preserved catalog' "$TEST_ROOT/catalog-refusal.out"
+if grep -E '^docker compose .* up .*browser-profile-service' "$LOG_FILE"; then
+  echo "A catalog refusal replaced the outgoing browser service" >&2
+  exit 1
+fi
+[[ "$(readlink -f "$DEPLOY_ROOT/current")" == "$DEPLOY_ROOT/releases/$release_id" ]]
+
+make_stage "$catalog_refusal_id"
+: >"$LOG_FILE"
+if VEETBOT_TEST_CATALOG_REFUSAL=late run_release "$catalog_refusal_id" \
+  >"$TEST_ROOT/late-catalog.out" 2>&1; then
+  echo "Release continued after a failed migration" >&2
+  exit 1
+fi
+grep -Fxq "profile deployment $DEPLOY_ROOT/releases/$release_id veetbot-browser-profile-service:$release_id" "$LOG_FILE"
+[[ "$(readlink -f "$DEPLOY_ROOT/current")" == "$DEPLOY_ROOT/releases/$release_id" ]]
 
 # A builder image that cannot build offline under gVisor fails the release
 # before migrations, worker interruption or promotion.

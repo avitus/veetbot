@@ -160,6 +160,8 @@ async def test_migration_preserves_preexisting_catalogs_and_refuses_loss() -> No
 
         # The authorized initial data import may precede the application release.
         assert migrate("downgrade", "87c6d4a82195").returncode == 0
+        preserved_check = ("-x", "verify_project_catalogs=1", "-x", "preserved_only", "current")
+        assert migrate(*preserved_check).returncode == 0  # First install, no project schema yet.
         engine = create_engine(catalog_database)
         try:
             async with engine.begin() as conn:
@@ -176,6 +178,7 @@ async def test_migration_preserves_preexisting_catalogs_and_refuses_loss() -> No
                 await conn.execute(
                     text(f'ALTER TABLE veetbot_projects."{table}" DISABLE ROW LEVEL SECURITY')
                 )
+            assert migrate(*preserved_check).returncode != 0
             failed = migrate(*checked_upgrade)
             assert failed.returncode != 0 and "project catalog preflight" in failed.stderr
             async with engine.begin() as conn:

@@ -35,8 +35,9 @@ def run_migrations_offline() -> None:
 
 def do_run_migrations(connection: Connection) -> None:
     arguments = context.get_x_argument(as_dictionary=True)
-    verify_catalogs = arguments.get("verify_project_catalogs", "0").strip() == "1"
-    if "verify_project_catalogs" in arguments:
+    release_check = arguments.get("verify_project_catalogs")
+    verify_catalogs = release_check is not None and release_check.strip() == "1"
+    if release_check is not None:
         # Older upgrades can contain an autocommit step. Check any imported
         # catalogs before running those migrations as well.
         with connection.begin():
@@ -51,7 +52,7 @@ def do_run_migrations(connection: Connection) -> None:
     context.configure(connection=connection, target_metadata=target_metadata)
     with context.begin_transaction():
         context.run_migrations()
-        if verify_catalogs:
+        if verify_catalogs and "preserved_only" not in arguments:
             require_project_catalogs(connection)
 
 
