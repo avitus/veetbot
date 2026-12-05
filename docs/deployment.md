@@ -1201,12 +1201,12 @@ ten release verification statuses pass:
 
 Both deployment jobs use CircleCI's shared production serial group in addition
 to the server lock. The release ID is created with the packaged artifact and
-reused by failed-job reruns. A rerun of an already active release verifies it
-without extracting over the live source directory. So when `deploy-app` fails
-after promotion but `https://api.veetbot.com/health/ready` already returns the
-new `X-Veetbot-Release`, rerun the workflow from failed: `deploy-app` verifies
-without restarting anything, and `deploy-nginx` then ships the documentation,
-website, and proxy configuration that the failure skipped.
+reused by failed-job reruns. Before selecting a release, the deploy records its
+predecessor and enabled services. A retry finishes pending activation, including
+the runtime manifest, image tags, service restarts and local readiness checks.
+Once those checks pass, a retry verifies the public identity without restarting services.
+Rerun the workflow from failed to complete delivery of the documentation, website
+and proxy configuration.
 
 If a failure occurs before the application switch after migration has been
 attempted, the release checks the outgoing interpreter's database head. The

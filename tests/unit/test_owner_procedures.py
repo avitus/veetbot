@@ -447,11 +447,11 @@ def test_the_kill_switch_matches_the_release_compose_invocation() -> None:
     assert 'PROFILE_RELEASE_IMAGE="$PROFILE_REPOSITORY:$RELEASE_ID"' in release
     assert 'export BROWSER_PROFILE_SERVICE_IMAGE="$PROFILE_RELEASE_IMAGE"' in release
     assert 'COMPOSE_PROJECT_NAME="${COMPOSE_PROJECT_NAME:-veetbot}"' in release
+    invocation = re.sub(r"\\\n[ \t]*", "", release)
     assert (
-        'docker compose --env-file "$ENV_FILE" \\\n'
-        '  --project-name "$COMPOSE_PROJECT_NAME" \\\n'
-        "  -f docker-compose.yml -f deploy/docker-compose.production.yml \\\n"
-    ) in release
+        'docker compose --env-file "$ENV_FILE" --project-name "$COMPOSE_PROJECT_NAME" '
+        "-f docker-compose.yml -f deploy/docker-compose.production.yml "
+    ) in invocation
     assert "printf 'VEETBOT_RELEASE_ID=%s" in release
     assert service["image"].startswith("${BROWSER_PROFILE_SERVICE_IMAGE:-")
     assert service["environment"][SWITCH] == "${BROWSER_PROFILE_DEVICE_SIGN_IN_ENABLED:-true}"

@@ -144,6 +144,9 @@ write_stub mv '
     target="$2"
     /bin/rm -f -- "$target"
     /bin/mv "$source" "$target"
+    if [[ "${VEETBOT_TEST_KILL_AFTER_SELECTION:-0}" == 1 && "$target" == "$VEETBOT_ROOT/current" ]]; then
+      kill -KILL "$PPID"
+    fi
   else
     /bin/mv "$@"
   fi
@@ -874,6 +877,13 @@ redirect_id="20260810-152241-bcdef02"
 make_stage "$redirect_id"
 rm -f -- "$PROCESS_ROOT/4242/cwd"
 ln -s "$DEPLOY_ROOT/releases/$redirect_id" "$PROCESS_ROOT/4242/cwd"
+: >"$LOG_FILE"
+if VEETBOT_TEST_KILL_AFTER_SELECTION=1 run_release "$redirect_id" >"$TEST_ROOT/switch.out" 2>&1; then
+  echo "The interrupted switch unexpectedly succeeded" >&2
+  exit 1
+fi
+[[ "$(readlink -f "$DEPLOY_ROOT/current")" == "$DEPLOY_ROOT/releases/$redirect_id" ]]
+assert_log_lacks "docker tag agent-core-sandbox:$redirect_id"
 if VEETBOT_TEST_SESSION_STATUS=302 run_release "$redirect_id" \
   >"$TEST_ROOT/redirect.out" 2>&1; then
   printf 'release with a redirecting session index unexpectedly succeeded\n' >&2
@@ -907,6 +917,18 @@ fi
 grep -Fq "manual rollback target: $DEPLOY_ROOT/releases/$redirect_id" \
   "$TEST_ROOT/unhealthy.out"
 grep -Fq 'systemctl --no-pager --full status veetbot-execution' "$LOG_FILE"
+
+# Selection preceded the failed readiness check. A same-release retry must
+# finish the admitted activation without rebuilding or migrating live files.
+: >"$LOG_FILE"
+if ! run_release "$unhealthy_id" >"$TEST_ROOT/resume-activation.out" 2>&1; then
+  echo "Could not finish activation of the selected release" >&2
+  exit 1
+fi
+grep -Fq "docker tag agent-core-sandbox:$unhealthy_id agent-core-sandbox:production" "$LOG_FILE"
+grep -Fq 'sudo systemctl restart' "$LOG_FILE"
+assert_log_lacks 'uv sync'
+assert_log_lacks 'upgrade head'
 
 equal_timestamp_id="20260810-152255-0000000"
 make_stage "$equal_timestamp_id"

@@ -595,8 +595,10 @@ jobs:
             flock -w 900 9
             if [[ "$(readlink -f /opt/veetbot/current || true)" == "$stage" ]]; then
               grep -Fxq "VEETBOT_RELEASE_ID=$1" "$stage/.release.env"
-              echo "$1 is already active; verifying it without restaging."
-              exit 0
+              if [[ ! -f "$stage/.activation-pending" ]]; then
+                echo "$1 is already active; verifying it without restaging."
+                exit 0
+              fi
             fi
             cd "$3"
             sha256sum --check veetbot-server.tar.gz.sha256

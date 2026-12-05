@@ -130,6 +130,7 @@ PREVIOUS_RELEASE=""
 PROMOTED=0
 WORKER_MARKER="$STAGE/.workers-stopped"
 MIGRATION_MARKER="$STAGE/.migration-attempt"
+ACTIVATION_MARKER="$STAGE/.activation-pending"
 PROFILE_UPDATE_ATTEMPTED=0
 HEALTH_HEADERS=""
 
@@ -206,6 +207,163 @@ cleanup() {
   fi
   exit "$status"
 }
+# Both the initial switch and its recovery use exactly the admitted service set.
+activation_flags() {
+  printf '%s' "${AGENT_SCHEDULE_WORKER_ENABLED:-0}" "${AGENT_NOTIFICATION_DISPATCH_ENABLED:-0}" \
+    "${AGENT_SURFACE_WORKER_ENABLED:-0}" "${AGENT_CALL_ENABLED:-0}" "${AGENT_CALL_INGRESS_ENABLED:-0}"
+}
+
+select_enabled_units() {
+  if [[ "${AGENT_SCHEDULE_WORKER_ENABLED:-0}" == 1 ]]; then UNITS=(veetbot-schedule "${UNITS[@]}"); fi
+  if [[ "${AGENT_NOTIFICATION_DISPATCH_ENABLED:-0}" == 1 ]]; then UNITS=(veetbot-notify "${UNITS[@]}"); fi
+  if [[ "${AGENT_SURFACE_WORKER_ENABLED:-0}" == 1 ]]; then UNITS=(veetbot-surface "${UNITS[@]}"); fi
+  if [[ "${AGENT_CALL_ENABLED:-0}" == 1 ]]; then
+    CALL_UNITS=(veetbot-call)
+    if [[ "${AGENT_CALL_INGRESS_ENABLED:-0}" == 1 ]]; then CALL_UNITS+=(veetbot-call-ingress); fi
+  fi
+}
+
+finish_activation() {
+  cp "$COCKPIT_RUNTIME_STAGE/manifest.json" "$COCKPIT_RUNTIME_DIR/.manifest.json.next"
+  mv -f "$COCKPIT_RUNTIME_DIR/.manifest.json.next" "$COCKPIT_RUNTIME_DIR/manifest.json"
+  docker tag "$RELEASE_IMAGE" "$PRODUCTION_IMAGE"
+  docker tag "$BUILDER_RELEASE_IMAGE" "$BUILDER_PRODUCTION_IMAGE"
+  docker tag "$CODE_SANDBOX_RELEASE_IMAGE" "$CODE_SANDBOX_PRODUCTION_IMAGE"
+  sudo systemctl enable --now "${UNITS[@]}"
+  sudo systemctl restart "${UNITS[@]}"
+  for calling_unit in ${CALL_UNITS[@]+"${CALL_UNITS[@]}"}; do
+    sudo systemctl enable --now "$calling_unit"
+    sudo systemctl restart "$calling_unit"
+  done
+  CALLING_STARTED_AT=$SECONDS
+
+  HEALTH_HEADERS="$(mktemp "$SHARED_DIR/health.XXXXXX")"
+  healthy=0
+  for ((attempt = 1; attempt <= HEALTH_TIMEOUT_SECS; attempt++)); do
+    : >"$HEALTH_HEADERS"
+    if curl --fail --silent --show-error \
+      --connect-timeout 2 --max-time 5 \
+      --dump-header "$HEALTH_HEADERS" --output /dev/null \
+      "$HEALTH_URL"; then
+      if awk -F ': *' -v expected="$RELEASE_ID" '
+        tolower($1) == "x-veetbot-release" {
+          sub(/\r$/, "", $2)
+          if ($2 == expected) found = 1
+        }
+        END { exit found ? 0 : 1 }
+      ' "$HEALTH_HEADERS"; then
+        healthy=1
+        break
+      fi
+    fi
+    sleep 1
+  done
+  rm -f -- "$HEALTH_HEADERS"
+  HEALTH_HEADERS=""
+  (( healthy == 1 )) || fail "the local readiness probe did not report $RELEASE_ID"
+
+  # Readiness can pass before the API's first database request answers in time.
+  # A slow or unavailable answer gets a short retry; any other answer is final.
+  route_status=""
+  check_route() {
+    local attempt
+    for ((attempt = 1; attempt <= ROUTE_CHECK_ATTEMPTS; attempt++)); do
+      (( attempt == 1 )) || sleep "$ROUTE_CHECK_PAUSE_SECS"
+      if route_status="$(
+        printf 'Authorization: %s %s\n' Bearer "$AUTH_TOKEN" \
+          | curl --silent --show-error \
+            --connect-timeout 2 --max-time 5 --header @- --output /dev/null \
+            --write-out '%{http_code}' "$API_BASE_URL$1"
+      )"; then
+        [[ "$route_status" == 5?? ]] || return 0
+      else
+        route_status=""
+      fi
+    done
+    [[ -n "$route_status" ]]
+  }
+
+  check_route "/v1/sessions?limit=1" || fail \
+    "the promoted API does not expose the authoritative session index"
+  [[ "$route_status" =~ ^2[0-9][0-9]$ ]] || fail \
+    "the promoted API session index returned HTTP $route_status"
+
+  check_route "/v1/settings/models" || fail \
+    "the promoted API does not expose model settings"
+  [[ "$route_status" == 200 ]] || fail \
+    "the promoted API model settings returned HTTP $route_status"
+
+  for unit in "${UNITS[@]}"; do
+    sudo systemctl is-active --quiet "$unit" || fail "$unit is not active"
+    pid="$(sudo systemctl show --property MainPID --value "$unit")"
+    [[ "$pid" =~ ^[1-9][0-9]*$ ]] || fail "$unit has no main process"
+    if [[ "$unit" == veetbot-execution ]]; then
+      # DynamicUser deliberately prevents the deploy identity from dereferencing
+      # this process's /proc cwd. The checked-in ExecStart uses current, and the
+      # successful restart plus active MainPID proves that systemd re-executed it.
+      continue
+    fi
+    process_cwd="$(readlink -f "$PROCESS_ROOT/$pid/cwd" 2>/dev/null || true)"
+    [[ "$process_cwd" == "$STAGE" ]] || fail "$unit is not running from $STAGE"
+  done
+
+  # Calling units have no readiness probe. Give one that fails at startup time
+  # to exit, then require it to be running without an automatic restart.
+  if (( ${#CALL_UNITS[@]} > 0 )); then
+    settle_remaining=$((CALL_SETTLE_SECS - (SECONDS - CALLING_STARTED_AT)))
+    if (( settle_remaining > 0 )); then sleep "$settle_remaining"; fi
+  fi
+  for unit in ${CALL_UNITS[@]+"${CALL_UNITS[@]}"}; do
+    sudo systemctl is-active --quiet "$unit" || fail "$unit is not active"
+    restarts="$(sudo systemctl show --property NRestarts --value "$unit")"
+    [[ "$restarts" == 0 ]] || fail \
+      "$unit restarted after promotion ($restarts automatic restarts)"
+    pid="$(sudo systemctl show --property MainPID --value "$unit")"
+    [[ "$pid" =~ ^[1-9][0-9]*$ ]] || fail "$unit has no main process"
+  done
+
+  if [[ -f "$HANDOFF_ATTEMPT" ]] && ! sudo -n /usr/local/sbin/veetbot-recall-handoff "$RELEASE_ID" --verify; then
+    rm -f -- "$HANDOFF_ATTEMPT"
+    printf 'Semantic trial readback failed; retiring attempt %s.\n' "$RELEASE_ID" >&2
+  fi
+  if [[ -n "$PREVIOUS_RELEASE" ]]; then
+    rm -f -- "$PREVIOUS_RELEASE/.venv/recall-handoff-attempt"
+  fi
+
+  rm -f -- "$MIGRATION_MARKER" "$WORKER_MARKER" "$ACTIVATION_MARKER"
+  kept=0
+  while IFS= read -r candidate; do
+    [[ "$candidate" =~ $RELEASE_PATTERN ]] || continue
+    candidate_path="$RELEASES_DIR/$candidate"
+    [[ -d "$candidate_path" ]] || continue
+    kept=$((kept + 1))
+    if (( kept > KEEP_RELEASES )) && [[ "$candidate_path" != "$STAGE" ]]; then
+      if ! rm -rf -- "$candidate_path"; then
+        printf 'Direct pruning of %s failed; retrying with the trusted deployment container.\n' \
+          "$candidate" >&2
+        docker run --rm --pull=never --network none --read-only --user 0:0 \
+          --volume "$RELEASES_DIR:/releases" \
+          --entrypoint /bin/rm "$RELEASE_IMAGE" \
+          -rf -- "/releases/$candidate"
+        [[ ! -e "$candidate_path" && ! -L "$candidate_path" ]] || fail \
+          "the trusted deployment container could not prune $candidate_path"
+      fi
+    fi
+  done < <(
+    find "$RELEASES_DIR" -mindepth 1 -maxdepth 1 -type d -exec basename {} \; | sort -r
+  )
+
+  reclaim_image_storage || \
+    printf 'warning: image retention did not complete; the release is unaffected.\n' >&2
+
+  trap - EXIT
+  printf 'Released %s successfully.\n' "$RELEASE_ID"
+  if [[ -n "$PREVIOUS_RELEASE" && "$PREVIOUS_RELEASE" != "$STAGE" ]]; then
+    printf 'Manual rollback target: %s\n' "$PREVIOUS_RELEASE"
+    printf 'Rollback requires repointing current, retagging the target release images, and restarting all enabled units.\n'
+  fi
+}
+
 # CI holds this same lock across staging and activation. Direct invocations acquire it here.
 if [[ ! /dev/fd/9 -ef "$SHARED_DIR/deploy.lock" ]]; then
   exec 9>"$SHARED_DIR/deploy.lock"
@@ -218,7 +376,28 @@ ACTIVE_RELEASE_ID="$(basename "$ACTIVE_RELEASE" 2>/dev/null || true)"
 RELEASE_TIMESTAMP="${RELEASE_ID:0:15}"
 ACTIVE_RELEASE_TIMESTAMP="${ACTIVE_RELEASE_ID:0:15}"
 if [[ "$RELEASE_ID" == "$ACTIVE_RELEASE_ID" ]]; then
-  fail "refusing to modify the active release in place: $RELEASE_ID"
+  [[ -f "$ACTIVATION_MARKER" ]] || fail "refusing to modify the active release in place: $RELEASE_ID"
+  PROMOTED=1
+  trap cleanup EXIT
+  cd "$STAGE"
+  set -a
+  # shellcheck disable=SC1090
+  . "$ENV_FILE"
+  set +a
+  mapfile -t checkpoint <"$ACTIVATION_MARKER"
+  [[ "${#checkpoint[@]}" == 2 && "${checkpoint[1]}" == "$(activation_flags)" ]] || fail \
+    "the selected release's activation settings changed; restore the admitted settings before retrying"
+  if [[ -n "${checkpoint[0]}" ]]; then
+    [[ "${checkpoint[0]}" =~ $RELEASE_PATTERN ]] || fail "invalid predecessor in activation checkpoint"
+    PREVIOUS_RELEASE="$RELEASES_DIR/${checkpoint[0]}"
+  fi
+  select_enabled_units
+  HANDOFF_ATTEMPT="$STAGE/.venv/recall-handoff-attempt"
+  COCKPIT_RUNTIME_DIR="${AGENT_ARTIFACT_ROOT:-/var/lib/veetbot/artifacts}/cockpit-runtime"
+  COCKPIT_RUNTIME_STAGE="$STAGE/.cockpit-runtime"
+  "$STAGE/.venv/bin/alembic" -x "verify_project_catalogs=${AGENT_RECORDS_ENABLED:-0}" current --check-heads
+  finish_activation
+  exit 0
 fi
 if [[ -L "$CURRENT" ]]; then
   PREVIOUS_RELEASE="$ACTIVE_RELEASE"
@@ -301,6 +480,7 @@ set -a
 # shellcheck disable=SC1090
 . "$ENV_FILE"
 set +a
+select_enabled_units
 # The board's runtime (docs/plan/cockpit.md, the runtime): the host page, the
 # realm, React and the kit, built inside the builder image and copied out to
 # the artifact root the API serves them from by hash. Assets are content
@@ -381,7 +561,6 @@ if [[ "${AGENT_SCHEDULE_WORKER_ENABLED:-0}" == "1" ]]; then
     "schedule worker environment does not exist: $SCHEDULE_ENV_FILE"
   [[ ! -L "$SCHEDULE_ENV_FILE" ]] || fail \
     "schedule worker environment must not be a symlink"
-  UNITS=(veetbot-schedule "${UNITS[@]}")
 fi
 [[ "${AGENT_NOTIFICATION_API_ENABLED:-0}" =~ ^[01]$ ]] || fail \
   "AGENT_NOTIFICATION_API_ENABLED must be 0 or 1"
@@ -427,7 +606,6 @@ if [[ "${AGENT_NOTIFICATION_DISPATCH_ENABLED:-0}" == "1" ]]; then
     "notification worker environment does not exist: $NOTIFY_ENV_FILE"
   [[ ! -L "$NOTIFY_ENV_FILE" ]] || fail \
     "notification worker environment must not be a symlink"
-  UNITS=(veetbot-notify "${UNITS[@]}")
 fi
 [[ "${AGENT_SURFACE_API_ENABLED:-0}" =~ ^[01]$ ]] || fail \
   "AGENT_SURFACE_API_ENABLED must be 0 or 1"
@@ -479,7 +657,6 @@ if [[ "${AGENT_SURFACE_WORKER_ENABLED:-0}" == "1" ]]; then
         "surface worker $setting must be configured"
     done
   fi
-  UNITS=(veetbot-surface "${UNITS[@]}")
 fi
 for flag in AGENT_CALL_ENABLED AGENT_CALL_INGRESS_ENABLED AGENT_CALL_NOTIFICATIONS_ENABLED; do
   [[ "${!flag:-0}" =~ ^[01]$ ]] || fail "$flag must be 0 or 1"
@@ -489,8 +666,6 @@ if [[ "${AGENT_CALL_ENABLED:-0}" == "0" && ( "${AGENT_CALL_INGRESS_ENABLED:-0}" 
 fi
 printf 'AGENT_CALL_INGRESS_ENABLED=%s\n' "${AGENT_CALL_INGRESS_ENABLED:-0}" >>"$STAGE/.release.env"
 if [[ "${AGENT_CALL_ENABLED:-0}" == "1" ]]; then
-  CALL_UNITS=(veetbot-call)
-  if [[ "${AGENT_CALL_INGRESS_ENABLED:-0}" == "1" ]]; then CALL_UNITS+=(veetbot-call-ingress); fi
   for calling_unit in "${CALL_UNITS[@]}"; do
     calling_env="$CALL_ENV_FILE"
     if [[ "$calling_unit" == "veetbot-call-ingress" ]]; then calling_env="$CALL_INGRESS_ENV_FILE"; fi
@@ -678,146 +853,12 @@ fi
 PROFILE_UPDATE_ATTEMPTED=1
 compose_up browser-profile-service
 
+# A selected release remains recoverable until the local activation probes pass.
+printf '%s\n' "${PREVIOUS_RELEASE##*/}" "$(activation_flags)" >"$ACTIVATION_MARKER.next"
+mv -f -- "$ACTIVATION_MARKER.next" "$ACTIVATION_MARKER"
 NEXT_CURRENT="$DEPLOY_ROOT/.current-$RELEASE_ID"
 rm -f -- "$NEXT_CURRENT"
 ln -s "$STAGE" "$NEXT_CURRENT"
 mv -Tf "$NEXT_CURRENT" "$CURRENT"
 PROMOTED=1
-cp "$COCKPIT_RUNTIME_STAGE/manifest.json" "$COCKPIT_RUNTIME_DIR/.manifest.json.next"
-mv -f "$COCKPIT_RUNTIME_DIR/.manifest.json.next" "$COCKPIT_RUNTIME_DIR/manifest.json"
-docker tag "$RELEASE_IMAGE" "$PRODUCTION_IMAGE"
-docker tag "$BUILDER_RELEASE_IMAGE" "$BUILDER_PRODUCTION_IMAGE"
-docker tag "$CODE_SANDBOX_RELEASE_IMAGE" "$CODE_SANDBOX_PRODUCTION_IMAGE"
-sudo systemctl enable --now "${UNITS[@]}"
-sudo systemctl restart "${UNITS[@]}"
-for calling_unit in ${CALL_UNITS[@]+"${CALL_UNITS[@]}"}; do
-  sudo systemctl enable --now "$calling_unit"
-  sudo systemctl restart "$calling_unit"
-done
-CALLING_STARTED_AT=$SECONDS
-
-HEALTH_HEADERS="$(mktemp "$SHARED_DIR/health.XXXXXX")"
-healthy=0
-for ((attempt = 1; attempt <= HEALTH_TIMEOUT_SECS; attempt++)); do
-  : >"$HEALTH_HEADERS"
-  if curl --fail --silent --show-error \
-    --connect-timeout 2 --max-time 5 \
-    --dump-header "$HEALTH_HEADERS" --output /dev/null \
-    "$HEALTH_URL"; then
-    if awk -F ': *' -v expected="$RELEASE_ID" '
-      tolower($1) == "x-veetbot-release" {
-        sub(/\r$/, "", $2)
-        if ($2 == expected) found = 1
-      }
-      END { exit found ? 0 : 1 }
-    ' "$HEALTH_HEADERS"; then
-      healthy=1
-      break
-    fi
-  fi
-  sleep 1
-done
-rm -f -- "$HEALTH_HEADERS"
-HEALTH_HEADERS=""
-(( healthy == 1 )) || fail "the local readiness probe did not report $RELEASE_ID"
-
-# Readiness can pass before the API's first database request answers in time.
-# A slow or unavailable answer gets a short retry; any other answer is final.
-route_status=""
-check_route() {
-  local attempt
-  for ((attempt = 1; attempt <= ROUTE_CHECK_ATTEMPTS; attempt++)); do
-    (( attempt == 1 )) || sleep "$ROUTE_CHECK_PAUSE_SECS"
-    if route_status="$(
-      printf 'Authorization: %s %s\n' Bearer "$AUTH_TOKEN" \
-        | curl --silent --show-error \
-          --connect-timeout 2 --max-time 5 --header @- --output /dev/null \
-          --write-out '%{http_code}' "$API_BASE_URL$1"
-    )"; then
-      [[ "$route_status" == 5?? ]] || return 0
-    else
-      route_status=""
-    fi
-  done
-  [[ -n "$route_status" ]]
-}
-
-check_route "/v1/sessions?limit=1" || fail \
-  "the promoted API does not expose the authoritative session index"
-[[ "$route_status" =~ ^2[0-9][0-9]$ ]] || fail \
-  "the promoted API session index returned HTTP $route_status"
-
-check_route "/v1/settings/models" || fail \
-  "the promoted API does not expose model settings"
-[[ "$route_status" == 200 ]] || fail \
-  "the promoted API model settings returned HTTP $route_status"
-
-for unit in "${UNITS[@]}"; do
-  sudo systemctl is-active --quiet "$unit" || fail "$unit is not active"
-  pid="$(sudo systemctl show --property MainPID --value "$unit")"
-  [[ "$pid" =~ ^[1-9][0-9]*$ ]] || fail "$unit has no main process"
-  if [[ "$unit" == veetbot-execution ]]; then
-    # DynamicUser deliberately prevents the deploy identity from dereferencing
-    # this process's /proc cwd. The checked-in ExecStart uses current, and the
-    # successful restart plus active MainPID proves that systemd re-executed it.
-    continue
-  fi
-  process_cwd="$(readlink -f "$PROCESS_ROOT/$pid/cwd" 2>/dev/null || true)"
-  [[ "$process_cwd" == "$STAGE" ]] || fail "$unit is not running from $STAGE"
-done
-
-# Calling units have no readiness probe. Give one that fails at startup time
-# to exit, then require it to be running without an automatic restart.
-if (( ${#CALL_UNITS[@]} > 0 )); then
-  settle_remaining=$((CALL_SETTLE_SECS - (SECONDS - CALLING_STARTED_AT)))
-  if (( settle_remaining > 0 )); then sleep "$settle_remaining"; fi
-fi
-for unit in ${CALL_UNITS[@]+"${CALL_UNITS[@]}"}; do
-  sudo systemctl is-active --quiet "$unit" || fail "$unit is not active"
-  restarts="$(sudo systemctl show --property NRestarts --value "$unit")"
-  [[ "$restarts" == 0 ]] || fail \
-    "$unit restarted after promotion ($restarts automatic restarts)"
-  pid="$(sudo systemctl show --property MainPID --value "$unit")"
-  [[ "$pid" =~ ^[1-9][0-9]*$ ]] || fail "$unit has no main process"
-done
-
-if [[ -f "$HANDOFF_ATTEMPT" ]] && ! sudo -n /usr/local/sbin/veetbot-recall-handoff "$RELEASE_ID" --verify; then
-  rm -f -- "$HANDOFF_ATTEMPT"
-  printf 'Semantic trial readback failed; retiring attempt %s.\n' "$RELEASE_ID" >&2
-fi
-if [[ -n "$PREVIOUS_RELEASE" ]]; then
-  rm -f -- "$PREVIOUS_RELEASE/.venv/recall-handoff-attempt"
-fi
-
-rm -f -- "$MIGRATION_MARKER" "$WORKER_MARKER"
-kept=0
-while IFS= read -r candidate; do
-  [[ "$candidate" =~ $RELEASE_PATTERN ]] || continue
-  candidate_path="$RELEASES_DIR/$candidate"
-  [[ -d "$candidate_path" ]] || continue
-  kept=$((kept + 1))
-  if (( kept > KEEP_RELEASES )) && [[ "$candidate_path" != "$STAGE" ]]; then
-    if ! rm -rf -- "$candidate_path"; then
-      printf 'Direct pruning of %s failed; retrying with the trusted deployment container.\n' \
-        "$candidate" >&2
-      docker run --rm --pull=never --network none --read-only --user 0:0 \
-        --volume "$RELEASES_DIR:/releases" \
-        --entrypoint /bin/rm "$RELEASE_IMAGE" \
-        -rf -- "/releases/$candidate"
-      [[ ! -e "$candidate_path" && ! -L "$candidate_path" ]] || fail \
-        "the trusted deployment container could not prune $candidate_path"
-    fi
-  fi
-done < <(
-  find "$RELEASES_DIR" -mindepth 1 -maxdepth 1 -type d -exec basename {} \; | sort -r
-)
-
-reclaim_image_storage || \
-  printf 'warning: image retention did not complete; the release is unaffected.\n' >&2
-
-trap - EXIT
-printf 'Released %s successfully.\n' "$RELEASE_ID"
-if [[ -n "$PREVIOUS_RELEASE" && "$PREVIOUS_RELEASE" != "$STAGE" ]]; then
-  printf 'Manual rollback target: %s\n' "$PREVIOUS_RELEASE"
-  printf 'Rollback requires repointing current, retagging the target release images, and restarting all enabled units.\n'
-fi
+finish_activation
