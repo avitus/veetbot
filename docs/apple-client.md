@@ -656,6 +656,15 @@ A pause that names no saved login offers Open Website Access instead, and a
 pause that no longer waits for a verified sign-in adds I've signed in; Stop
 task ends the run.
 
+On the Mac, Chat’s Activity panel shows the objective, completed step count and
+individual step statuses when the run publishes a task plan. Select a local
+editing progress link in a reply to open the job in Activity, including when
+the panel is closed. The panel also finds jobs in completed editing tool
+results. It shows the latest job by default and lets you select earlier jobs
+in the conversation. The selected job reports its stage independently of the
+chat run. A review with a known range count shows a progress bar, and a
+completed render offers playback of the verified preview.
+
 While a browser call runs, its activity line names the current phase (Open
 page, Wait for page, Read page, Send action and the like) with the elapsed
 seconds, from transient `tool.call.progress` frames (ADR-0306). A script

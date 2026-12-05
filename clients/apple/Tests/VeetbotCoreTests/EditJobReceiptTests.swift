@@ -21,5 +21,40 @@ struct EditJobReceiptTests {
         #expect(EditJobReceipt.find(in: link + "?redirect=1").isEmpty)
         #expect(EditJobReceipt.find(in: link.replacingOccurrences(of: "127.0.0.1", with: "example.com")).isEmpty)
     }
+    @MainActor
+    @Test func activityCollectsEachJobOnceFromLiveToolsAndSavedReplies() throws {
+        let grant = String(repeating: "1", count: 32)
+        let root = "http://127.0.0.1:59381/\(grant)"
+        let link = "\(root)/\(grant)/progress.json"
+        let next = "\(root)/\(String(repeating: "2", count: 32))/progress.json"
+        let reducer = RunStateReducer()
+        reducer.reduce(SSEFrame(id: 2, event: "tool.call.completed", data: [
+            "call_id": .string("edit"), "name": .string("mcp.final_cut.highlight_reel"),
+            "result_item": .object(["content": .array([]), "is_error": .bool(false),
+                                    "trust": .string("external_untrusted")]),
+            "structured_result": .object(["progress_url": .string(link)]),
+        ]))
+        let request = TimelineItem(id: "request", role: .user, content: [.text("Make a reel")])
+        let repeated = TimelineItem(id: "replay", role: .assistant, content: [.text("[Progress](\(link))")])
+        let nextRequest = TimelineItem(id: "next", role: .user, content: [.text("Revise the opening")])
+        let answer = TimelineItem(id: "answer", role: .assistant, content: [.text("Track it at \(next).")])
+        let timeline = [.message(request)] + reducer.activityTimeline + [.message(repeated), .message(nextRequest), .message(answer)]
+        let jobs = ConversationEditJob.collect(from: timeline)
+        #expect(ConversationEditJob.collect(from: reducer.activityTimeline).map(\.id.absoluteString) == [link])
+        #expect(jobs.map(\.id.absoluteString) == [link, next])
+        #expect(jobs.map(\.title) == ["Make a reel", "Revise the opening"])
+        #expect(ConversationEditJob.collect(from: [.message(TimelineItem(id: "user", role: .user, content: [.text(link)]))]).isEmpty)
+    }
+
+    @Test func reviewCountsBelongOnlyToTheReviewStage() {
+        func snapshot(_ stage: String, _ status: String, done: Int = 2, total: Int = 3) -> EditJobProgress {
+            EditJobProgress(stage: stage, status: status, done: done, total: total, gap_count: 0, version: nil)
+        }
+        #expect(snapshot("Reviewing excerpts", "running", done: 0, total: 1).showsRangeCounts)
+        #expect(!snapshot("Rendering preview", "running").showsRangeCounts)
+        #expect(!snapshot("Reviewing excerpts", "running", total: 0).showsRangeCounts)
+        #expect(snapshot("Review finished with gaps", "gaps").terminal)
+        #expect(snapshot("Check the folder", "failed").terminal)
+    }
 }
 #endif

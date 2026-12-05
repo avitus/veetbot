@@ -12,6 +12,15 @@ enum ConversationNavigationUITestFixture {
     static let revisedPageID = "00000000-0000-0000-0000-000000000A02"
     static let revisedPage = "<!doctype html><p>Revised critical line diagram</p>"
     static let artifactSVG = #"<svg xmlns="http://www.w3.org/2000/svg" width="100" height="100"><rect width="100" height="100" fill="green"/></svg>"#
+    static let editProgressPath = "/11111111111111111111111111111111/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/progress.json"
+    static var isEditProgress: Bool { ProcessInfo.processInfo.arguments.contains("--ui-testing-edit-progress") }
+
+    static func configureEditingSessionIfRequested(_ configuration: URLSessionConfiguration) {
+        if isEditProgress && ProcessInfo.processInfo.arguments.contains(launchArgument) {
+            configuration.protocolClasses = [ConversationNavigationUITestURLProtocol.self]
+        }
+    }
+
     static var isMarkdownArtifact: Bool { ProcessInfo.processInfo.arguments.contains("--ui-testing-markdown-artifact") }
     static var isHTMLArtifact: Bool { ProcessInfo.processInfo.arguments.contains("--ui-testing-html-artifact") }
     static var artifactName: String {
@@ -271,6 +280,8 @@ enum ConversationNavigationUITestFixture {
 private final class ConversationNavigationUITestURLProtocol: URLProtocol {
     private var pendingResponse: DispatchWorkItem?
     private var stagedDeliveries: [DispatchWorkItem] = []
+    private static let editLock = NSLock()
+    private static var editProgressReads = 0
     private static let emailLock = NSLock()
     private static var emailBody = "Thanks, Alex. I'll review the agenda."
     private static var emailHasDraft = true
@@ -503,6 +514,15 @@ private final class ConversationNavigationUITestURLProtocol: URLProtocol {
         var stagedFrames: [String] = []
         var stagedInterval = 0.01
         switch (request.httpMethod, url.path) {
+        case ("GET", ConversationNavigationUITestFixture.editProgressPath) where ConversationNavigationUITestFixture.isEditProgress:
+            let reads = Self.editLock.withLock {
+                Self.editProgressReads += 1
+                return Self.editProgressReads
+            }
+            statusCode = 200
+            body = reads <= 2
+                ? #"{"status":"running","stage":"Reviewing excerpts","done":2,"total":5,"gap_count":0}"#
+                : #"{"status":"complete","stage":"Preview ready","done":5,"total":5,"gap_count":0,"version":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}"#
         case ("GET", "/v1/calls/\(ConversationNavigationUITestFixture.callResultID)"):
             statusCode = 200
             body = Self.callResultJSON
@@ -1029,10 +1049,13 @@ private final class ConversationNavigationUITestURLProtocol: URLProtocol {
             let filePart = ProcessInfo.processInfo.arguments.contains("--ui-testing-artifact")
                 ? ",{\"type\":\"file\",\"artifact_id\":\"\(ConversationNavigationUITestFixture.artifactID)\",\"media_type\":\"\(ConversationNavigationUITestFixture.artifactMediaType)\",\"filename\":\"\(ConversationNavigationUITestFixture.artifactName)\"}"
                 : ""
+            let answer = ConversationNavigationUITestFixture.isEditProgress
+                ? "[Track the reel](http://127.0.0.1:59381\(ConversationNavigationUITestFixture.editProgressPath))"
+                : "Historical answer loaded"
             body = """
                 {"items":[
                   {"sequence":1,"role":"user","content":[{"type":"text","text":"Historical question"}]},
-                  {"sequence":2,"role":"assistant","content":[{"type":"text","text":"Historical answer loaded"}\(filePart)]}
+                  {"sequence":2,"role":"assistant","content":[{"type":"text","text":"\(answer)"}\(filePart)]}
                 ],"next_cursor":null}
                 """
         case (
@@ -1059,6 +1082,15 @@ private final class ConversationNavigationUITestURLProtocol: URLProtocol {
                 data: {"run_id":"\(Self.runID)"}
 
                 """
+        case ("GET", "/v1/runs/\(Self.runID)/events")
+        where ProcessInfo.processInfo.arguments.contains("--ui-testing-task-plan"):
+            statusCode = 200
+            body = """
+                id: 100
+                event: context.working_state.updated
+                data: {"working_state":{"objective":"Prepare the briefing","constraints":[],"tasks":[{"task_id":"collect","description":"Gather the notes","status":"completed","source_event_ids":[1],"trust_level":"platform","updated_at":"2026-12-05T12:00:00Z"},{"task_id":"write","description":"Write the briefing","status":"in_progress","source_event_ids":[1],"trust_level":"platform","updated_at":"2026-12-05T12:00:00Z"}],"established_facts":[],"open_questions":[],"next_action":null}}
+                """ + "\n\n"
+            holdOpen = true
         case ("GET", "/v1/runs/\(Self.runID)/events")
         where ProcessInfo.processInfo.arguments.contains("--ui-testing-streamed-answer"):
             statusCode = 200

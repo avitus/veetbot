@@ -110,6 +110,7 @@
 		10000000000000000000E001 /* InspectorModel.swift in Sources */ = {isa = PBXBuildFile; fileRef = 20000000000000000000E001 /* InspectorModel.swift */; };
 		10000000000000000000E002 /* InspectorPanel.swift in Sources */ = {isa = PBXBuildFile; fileRef = 20000000000000000000E002 /* InspectorPanel.swift */; };
 		10000000000000000000E003 /* ChatInspectorPanel.swift in Sources */ = {isa = PBXBuildFile; fileRef = 20000000000000000000E003 /* ChatInspectorPanel.swift */; };
+		10000000000000000000E903 /* EditJobProgressView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 20000000000000000000E903 /* EditJobProgressView.swift */; };
 		10000000000000000000E004 /* EmailInspectorPanel.swift in Sources */ = {isa = PBXBuildFile; fileRef = 20000000000000000000E004 /* EmailInspectorPanel.swift */; };
 		10000000000000000000E302 /* EmailConversationViews.swift in Sources */ = {isa = PBXBuildFile; fileRef = 20000000000000000000E302 /* EmailConversationViews.swift */; };
 		10000000000000000000E303 /* EmailImageView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 20000000000000000000E303 /* EmailImageView.swift */; };
@@ -245,6 +246,7 @@
 		20000000000000000000E001 /* InspectorModel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = InspectorModel.swift; sourceTree = "<group>"; };
 		20000000000000000000E002 /* InspectorPanel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = InspectorPanel.swift; sourceTree = "<group>"; };
 		20000000000000000000E003 /* ChatInspectorPanel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ChatInspectorPanel.swift; sourceTree = "<group>"; };
+		20000000000000000000E903 /* EditJobProgressView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = EditJobProgressView.swift; sourceTree = "<group>"; };
 		20000000000000000000E004 /* EmailInspectorPanel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = EmailInspectorPanel.swift; sourceTree = "<group>"; };
 		20000000000000000000E302 /* EmailConversationViews.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = EmailConversationViews.swift; sourceTree = "<group>"; };
 		20000000000000000000E303 /* EmailImageView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = EmailImageView.swift; sourceTree = "<group>"; };
@@ -451,6 +453,7 @@
 				2000000000000000000000B3 /* CallResultSheet.swift */,
 				20000000000000000000E002 /* InspectorPanel.swift */,
 				20000000000000000000E003 /* ChatInspectorPanel.swift */,
+				20000000000000000000E903 /* EditJobProgressView.swift */,
 				20000000000000000000E004 /* EmailInspectorPanel.swift */,
 				20000000000000000000E302 /* EmailConversationViews.swift */,
 				20000000000000000000E303 /* EmailImageView.swift */,
@@ -597,6 +600,7 @@
 				10000000000000000000E001 /* InspectorModel.swift in Sources */,
 				10000000000000000000E002 /* InspectorPanel.swift in Sources */,
 				10000000000000000000E003 /* ChatInspectorPanel.swift in Sources */,
+				10000000000000000000E903 /* EditJobProgressView.swift in Sources */,
 				10000000000000000000E004 /* EmailInspectorPanel.swift in Sources */,
 				10000000000000000000E302 /* EmailConversationViews.swift in Sources */,
 				10000000000000000000E303 /* EmailImageView.swift in Sources */,

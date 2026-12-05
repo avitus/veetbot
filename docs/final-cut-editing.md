@@ -8,8 +8,9 @@ Approve the highlight reel once in Chat. For a new selection, choose the source
 directory in the **Veetbot footage folder** window on the editing Mac and
 click **Use this folder**. For an existing selection, Chat can reuse its grant.
 The Mac scans the footage, reviews the nominated excerpts, chooses shots and
-renders the rough cut. The progress card in the same chat gains a **Play
-verified preview** link when the render is ready. You can leave the chat
+renders the rough cut. Select the progress link in the reply to open **Activity**
+in Chat’s right panel. The card shows the current stage and offers **Play
+verified preview** when the render is ready. You can leave the chat
 while it works. Neither folder confirmation nor completed review needs a
 follow-up message.
 
@@ -146,10 +147,13 @@ and show progress here.” Chat queues up to 128 ranges at once. Rough cuts
 and revisions use the same local queue after their usual approval. The Mac
 runs one queued job at a time. You can use another chat while it works.
 
-The assistant replies with a local progress link. In Mac chat the link displays
-the number of ranges processed, any gaps, or the render and verification
-stage. The completed render has a **Play verified preview** link. On returning
-to the conversation the card reads the current state again. For a standalone excerpt review, say “Use the completed review to choose the shots.” Chat can retrieve
+On the editing Mac, the progress link opens the job in Chat’s Activity panel.
+When a conversation has several editing jobs, use the task menu to switch between
+them. The card shows the number of ranges processed during excerpt review,
+any reported gaps, and the current stage during rendering and verification.
+The completed render has a **Play verified preview** link. Reopening the panel
+reads the current state again. For a standalone excerpt review, say “Use the
+completed review to choose the shots.” Chat can retrieve
 the evidence IDs and exact failed intervals. The queue keeps the most recent
 256 completed job receipts. Saved media has its usual version lifetime.
 
@@ -183,7 +187,7 @@ check its status and the selected source before submitting it again. Up to
 16 jobs can wait or run at once, up to 2,048 ranges across full batches.
 Foreground media operations can report that the editor is busy. Status requests
 and new queue submissions remain available during an inventory scan.
-Inline progress uses the default local
+The Activity panel uses the default local
 playback port 59381. With another port use the progress link or ask for status.
 
 Open the preview link in the Mac chat. Ask, “Hold the opening shot two
