@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import asyncio
 import json
 import os
 import shutil
@@ -11,6 +12,10 @@ import sys
 from collections.abc import Mapping
 from pathlib import Path
 
+from sqlalchemy.exc import SQLAlchemyError
+
+from agent_core.adapters.persistence.database import create_engine
+from agent_core.adapters.persistence.project_tables import project_catalogs_ready
 from agent_core.config import PRODUCTION_MODEL_POLICY, Settings, load_config_document, load_settings
 
 
@@ -95,6 +100,15 @@ def _image_failures(settings: Settings) -> list[str]:
     return failures
 
 
+async def _project_catalogs_ready(database_url: str) -> bool:
+    engine = create_engine(database_url)
+    try:
+        async with engine.connect() as connection:
+            return await project_catalogs_ready(connection)
+    finally:
+        await engine.dispose()
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--skip-database", action="store_true")
@@ -149,6 +163,18 @@ def main() -> int:
         migration = _run("uv", "run", "alembic", "current", "--check-heads")
         if migration.returncode != 0:
             failures.append("database is unavailable or not at the expected migration head")
+        elif settings is not None and settings.records_enabled:
+            try:
+                ready = asyncio.run(
+                    asyncio.wait_for(_project_catalogs_ready(settings.database_url), 30)
+                )
+            except (OSError, SQLAlchemyError):
+                ready = False
+            if not ready:
+                failures.append(
+                    "project catalog preflight failed for the serving database role; "
+                    "check schema and table privileges and project_owner row policies"
+                )
 
     if failures:
         for failure in failures:

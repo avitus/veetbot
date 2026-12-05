@@ -16,6 +16,43 @@ _SCHEMA = "veetbot_projects"
 _MAX_FIELDS_BYTES = 8192
 _FIELD = re.compile(r"[a-z][a-z0-9_]{0,47}")
 
+# PostgreSQL's canonical expression for the policy generated below.
+_OWNER_PREDICATE = (
+    "((tenant_id = current_setting('agent_core.tenant_id'::text, true)) AND "
+    "(principal_id = current_setting('agent_core.principal_id'::text, true)))"
+)
+
+
+async def project_catalogs_ready(conn: AsyncConnection) -> bool:
+    """Check the serving role's schema grants and every preserved catalog before activation."""
+    return bool(
+        await conn.scalar(
+            text("""
+            SELECT coalesce(has_schema_privilege(to_regnamespace(:schema), 'USAGE')
+                        AND has_schema_privilege(to_regnamespace(:schema), 'CREATE'), false)
+               AND NOT EXISTS (
+                   SELECT FROM pg_catalog.pg_class c
+                   WHERE c.relnamespace = to_regnamespace(:schema) AND c.relkind IN ('r', 'p')
+                     AND NOT (
+                         c.relkind = 'r' AND c.relrowsecurity AND c.relforcerowsecurity
+                         AND has_table_privilege(c.oid, 'SELECT')
+                         AND has_table_privilege(c.oid, 'INSERT')
+                         AND has_table_privilege(c.oid, 'UPDATE')
+                         AND (SELECT count(*) = 1 AND bool_and(
+                                    p.polname = 'project_owner' AND p.polcmd = '*'
+                                    AND p.polpermissive AND p.polroles = ARRAY[0::oid]
+                                    AND pg_get_expr(p.polqual, c.oid)
+                                            IS NOT DISTINCT FROM :predicate
+                                    AND (p.polwithcheck IS NULL OR
+                                         pg_get_expr(p.polwithcheck, c.oid) = :predicate))
+                              FROM pg_catalog.pg_policy p WHERE p.polrelid = c.oid)
+                     )
+               )
+        """),
+            {"schema": _SCHEMA, "predicate": _OWNER_PREDICATE},
+        )
+    )
+
 
 def _prefix(owner: Principal) -> str:
     identity = json.dumps([owner.tenant_id, owner.principal_id]).encode()
@@ -99,10 +136,7 @@ async def write_project_rows(
         await conn.execute(text(f"ALTER TABLE {relation} ENABLE ROW LEVEL SECURITY"))
         await conn.execute(text(f"ALTER TABLE {relation} FORCE ROW LEVEL SECURITY"))
         await conn.execute(
-            text(f"""
-            CREATE POLICY project_owner ON {relation}
-            USING (tenant_id = current_setting('agent_core.tenant_id', true)
-               AND principal_id = current_setting('agent_core.principal_id', true))""")
+            text(f"CREATE POLICY project_owner ON {relation} USING {_OWNER_PREDICATE}")
         )
     current = {
         r.key: r

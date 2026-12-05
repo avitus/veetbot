@@ -1012,7 +1012,11 @@ catalogs also require SELECT, INSERT and UPDATE on each table. When an import
 role owns a catalog, its owner can grant those three privileges on that
 specific relation or transfer ownership to the worker.
 
-Before enabling the tools, connect as the owner-serving worker and run:
+The production deployment preflight verifies the serving role after migration
+and before promoting a records-enabled release. It requires both schema
+privileges, all three table grants, forced row security and the generated
+owner policy on each ordinary catalog. A failed check stops activation.
+To diagnose a failure, connect as the owner-serving worker and run:
 
 ```sql
 SELECT has_schema_privilege('veetbot_projects', 'USAGE') AS can_discover,

@@ -5,6 +5,7 @@ import subprocess
 import sys
 from collections.abc import AsyncIterator
 from dataclasses import replace
+from pathlib import Path
 from uuid import UUID
 
 import pytest
@@ -233,5 +234,87 @@ async def test_jsonb_numeric_replay_and_boolean_changes(catalog_database: str) -
         result = await store.read(principal(), "amounts", key="one", after=None, limit=1)
         assert result["rows"][0]["revision"] == 2
         assert type(result["rows"][0]["fields"]["flag"]) is int
+    finally:
+        await engine.dispose()
+
+
+async def test_release_preflight_refuses_an_unusable_preserved_catalog(
+    catalog_database: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import asyncio
+    import shutil
+
+    from agent_core.config import AuthMode, DeploymentMode, SandboxMechanism
+    from scripts import check_production_deployment as check
+
+    settings = replace(
+        database_settings(),
+        database_url=catalog_database,
+        records_enabled=True,
+        deployment_mode=DeploymentMode.PRODUCTION,
+        auth_mode=AuthMode.TOKEN,
+        sandbox=SandboxMechanism.GVISOR,
+        artifact_root=tmp_path,
+        release_id="fixture",
+    )
+    monkeypatch.setattr(check, "load_settings", lambda _: settings)
+    monkeypatch.setattr(check, "_model_policy_failures", lambda _: [])
+    monkeypatch.setattr(check, "_browser_credential_failures", lambda _: [])
+    monkeypatch.setattr(shutil, "which", lambda name: name)
+    monkeypatch.setattr(
+        check, "_run", lambda *cmd: subprocess.CompletedProcess(cmd, 0, '{"runsc":{}}', "")
+    )
+    monkeypatch.setattr(sys, "argv", ["check_production_deployment.py"])
+
+    engine = create_engine(catalog_database)
+    try:
+        await PostgresProjectTables(engine).write(
+            principal(), "clips", [{"key": "one", "fields": {"frames": 10}}]
+        )
+        assert await asyncio.to_thread(check.main) == 0
+        async with engine.begin() as conn:
+            table = (
+                await conn.execute(
+                    text("SELECT tablename FROM pg_tables WHERE schemaname='veetbot_projects'")
+                )
+            ).scalar_one()
+            await conn.execute(
+                text(f'ALTER POLICY project_owner ON veetbot_projects."{table}" USING (true)')
+            )
+        assert await asyncio.to_thread(check.main) == 1
+    finally:
+        await engine.dispose()
+
+
+async def test_catalog_preflight_uses_the_serving_roles_effective_grants(
+    catalog_database: str,
+) -> None:
+    from uuid import uuid4
+
+    from agent_core.adapters.persistence.project_tables import project_catalogs_ready
+
+    engine = create_engine(catalog_database)
+    role = "catalog_probe_" + uuid4().hex
+    try:
+        await PostgresProjectTables(engine).write(
+            principal(), "clips", [{"key": "one", "fields": {"frames": 10}}]
+        )
+        async with engine.connect() as conn, conn.begin() as transaction:
+            await conn.execute(text(f"CREATE ROLE {role}"))
+            await conn.execute(text(f"GRANT USAGE, CREATE ON SCHEMA veetbot_projects TO {role}"))
+            await conn.execute(text(f"SET LOCAL ROLE {role}"))
+            assert not await project_catalogs_ready(conn)
+            await conn.execute(text("RESET ROLE"))
+            await conn.execute(
+                text(
+                    "GRANT SELECT, INSERT, UPDATE ON ALL TABLES "
+                    f"IN SCHEMA veetbot_projects TO {role}"
+                )
+            )
+            await conn.execute(text(f"SET LOCAL ROLE {role}"))
+            assert await project_catalogs_ready(conn)
+            await transaction.rollback()
     finally:
         await engine.dispose()
