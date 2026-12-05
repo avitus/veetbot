@@ -269,6 +269,10 @@ write_stub curl '
   fi
   printf "HTTP/1.1 200 OK\r\nX-Veetbot-Release: %s\r\n\r\n" \
     "$release" >"$headers"
+  if [[ "${VEETBOT_TEST_KILL_DURING_READINESS:-0}" == 1 ]]; then
+    [[ ! -e "$VEETBOT_TEST_SERVICES_STOPPED" ]]
+    kill -KILL "$PPID"
+  fi
 '
 # The target's interpreter answers the runbook's preflight programs: the schema
 # revision check (it reads EXPECTED_REVISION), the schedule MCP server check and
@@ -289,6 +293,11 @@ else
 fi
 STUB
 chmod +x "$DEPLOY_ROOT/releases/$TARGET_ID/.venv/bin/python"
+cat >"$DEPLOY_ROOT/releases/$TARGET_ID/.venv/bin/alembic" <<'STUB'
+#!/usr/bin/env bash
+[[ "$*" == "-x verify_project_catalogs=1 current --check-heads" && "${VEETBOT_TEST_RESTORED_CATALOGS:-0}" == 1 ]]
+STUB
+chmod +x "$DEPLOY_ROOT/releases/$TARGET_ID/.venv/bin/alembic"
 
 cat >"$DEPLOY_ROOT/releases/$PREVIOUS_ID/.venv/bin/python" <<'STUB'
 #!/usr/bin/env bash
@@ -399,6 +408,36 @@ for fault in connector schedule compatible; do
   [[ "$(basename "$(readlink -f "$DEPLOY_ROOT/current")")" == "$PREVIOUS_ID" ]]
   if grep -q '^systemctl restart ' "$LOG_FILE"; then exit 1; fi
 done
+receipt="$DEPLOY_ROOT/shared/rollback-pending"
+if [[ ! -f "$receipt" || "$(cat "$receipt")" != "$PREVIOUS_ID $TARGET_ID catalog" ]]; then
+  echo "The verified catalog downgrade from a healthy source has no durable rollback record" >&2
+  exit 1
+fi
+if VEETBOT_TEST_KILL_DURING_READINESS=1 run_rollback >"$TEST_ROOT/catalog-killed-switch.out" 2>&1; then
+  echo "The interrupted catalog switch unexpectedly completed" >&2
+  exit 1
+fi
+[[ -f "$receipt" && "$(readlink -f "$DEPLOY_ROOT/current")" == "$DEPLOY_ROOT/releases/$TARGET_ID" ]]
+run_rollback
+[[ ! -f "$receipt" ]]
+# Exercise the explicit restoration of a previously healthy source. The stub
+# target now represents the source after its catalog schema has been restored.
+printf '%s %s catalog\n' "$TARGET_ID" "$PREVIOUS_ID" >"$receipt"
+if run_rollback; then echo "An ordinary rollback reversed the recorded direction" >&2; exit 1; fi
+if VEETBOT_RESTORE_CATALOG_SOURCE=1 VEETBOT_TEST_RESTORED_CATALOGS=0 run_rollback; then
+  echo "Resumed a source with unrestored catalogs" >&2
+  exit 1
+fi
+[[ -f "$receipt" ]]
+VEETBOT_RESTORE_CATALOG_SOURCE=1 VEETBOT_TEST_RESTORED_CATALOGS=1 run_rollback
+[[ ! -f "$receipt" ]]
+for pointer in "$DEPLOY_ROOT/current" "$DOCS_ROOT/current" "$WEBSITE_ROOT/current"; do
+  /bin/rm -f -- "$pointer"
+  ln -s "$(dirname "$pointer")/releases/$PREVIOUS_ID" "$pointer"
+done
+printf '%s\n' previous-image-id >"$DOCKER_STATE"
+printf '%s\n' previous-builder-id >"$BUILDER_STATE"
+printf '%s\n' previous-code-sandbox-id >"$CODE_SANDBOX_STATE"
 rm -f -- "$SERVICES_STOPPED"
 # A target whose expected schema revision is not the database's is refused
 # before any unit stops, and nothing is restored because nothing changed.

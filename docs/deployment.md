@@ -1458,10 +1458,14 @@ release cannot serve project-table requests while the schema is parked.
    `current` still points to the outgoing release. Check the database revision,
    both schema names and the three release pointers. At `87c6d4a82195` with
    the catalogs parked, repair the target artifacts and retry the same switch.
-   To return to the outgoing release instead, restore the catalog schema under
-   the lock, upgrade with the outgoing release's interpreter, and verify its
-   pinned revision, catalog OIDs, grants and an owner-scoped row before
-   restoring its release pointers and starting its services.
+   To return to a previously active source, restore the catalog schema under
+   the lock, upgrade with the source interpreter, and verify its pinned
+   revision, catalog OIDs, grants and an owner-scoped row. Set `target_id`
+   in a copy of the rollback block to that source ID and run
+   `VEETBOT_RESTORE_CATALOG_SOURCE=1 bash ./restore-source.sh` under the same
+   lock. It verifies the restored catalogs, switches the release pointers and
+   clears the receipt after the source is serving. An unselected or unfinished
+   candidate must finish recovery through its recorded destination.
    After verifying the switch, close it with `exec 9>&-` in the maintenance
    shell. Keep the parked schema in database backups.
    If the downgrade fails, keep writers stopped, check the actual revision and
@@ -1553,22 +1557,33 @@ previous_target="$(readlink -f /opt/veetbot/current)"
 rollback_receipt=/opt/veetbot/shared/rollback-pending
 catalog_preflight="${VEETBOT_CATALOG_ROLLBACK_PREFLIGHT:-0}"
 requested_source="${VEETBOT_ABANDON_RELEASE_ID:-}"
+restore_source="${VEETBOT_RESTORE_CATALOG_SOURCE:-0}"
+receipt_kind=""
 abandoned_id=""
+release_pattern='^[0-9]{8}-[0-9]{6}-[0-9a-f]{7,40}$'
+[[ "$restore_source" == 0 || ( "$restore_source" == 1 && "$catalog_preflight" == 0 && -f "$rollback_receipt" ) ]]
 if test -f "$rollback_receipt"; then
-  read -r abandoned_id intended_id extra <"$rollback_receipt"
-  [[ "$abandoned_id" =~ ^[0-9]{8}-[0-9]{6}-[0-9a-f]{7,40}$ && -z "$extra" \
-    && "$intended_id" == "$target_id" && "$abandoned_id" != "$target_id" \
-    && ( "$previous_target" == "/opt/veetbot/releases/$abandoned_id" || "$previous_target" == "$target" ) ]] || {
+  read -r abandoned_id intended_id receipt_kind extra <"$rollback_receipt"
+  [[ "$abandoned_id" =~ $release_pattern && "$intended_id" =~ $release_pattern && "$abandoned_id" != "$intended_id" \
+    && -z "$extra" && ( -z "$receipt_kind" || "$receipt_kind" == catalog ) \
+    && ( "$previous_target" == "/opt/veetbot/releases/$abandoned_id" || "$previous_target" == "/opt/veetbot/releases/$intended_id" ) \
+    && ( ( "$restore_source" == 0 && "$intended_id" == "$target_id" ) \
+      || ( "$restore_source" == 1 && "$receipt_kind" == catalog && "$abandoned_id" == "$target_id" ) ) ]] || {
     echo "Resume the recorded rollback to its original target before starting another." >&2
     exit 1
   }
 elif test -f "$previous_target/.activation-pending" || test -f "$previous_target/.migration-attempt"; then
   abandoned_id="${previous_target##*/}"
-  [[ "$abandoned_id" =~ ^[0-9]{8}-[0-9]{6}-[0-9a-f]{7,40}$ && "$previous_target" == "/opt/veetbot/releases/$abandoned_id" ]]
+  [[ "$abandoned_id" =~ $release_pattern && "$previous_target" == "/opt/veetbot/releases/$abandoned_id" ]]
+elif [[ "$catalog_preflight" == quiesced && -z "$requested_source" ]]; then
+  abandoned_id="${previous_target##*/}"
+  [[ "$abandoned_id" =~ $release_pattern && "$previous_target" == "/opt/veetbot/releases/$abandoned_id" && "$previous_target" != "$target" ]]
+  grep -Fxq "VEETBOT_RELEASE_ID=$abandoned_id" "$previous_target/.release.env"
+  receipt_kind=catalog
 fi
 schema_source="$previous_target"
 if [[ -n "$requested_source" ]]; then
-  [[ "$requested_source" =~ ^[0-9]{8}-[0-9]{6}-[0-9a-f]{7,40}$ && "$requested_source" != "$target_id" \
+  [[ -z "$receipt_kind" && "$requested_source" =~ $release_pattern && "$requested_source" != "$target_id" \
     && "$previous_target" == "$target" && ( -z "$abandoned_id" || "$requested_source" == "$abandoned_id" ) \
     && ( "$catalog_preflight" != 0 || -f "$rollback_receipt" ) ]] || {
     echo "Verify the unselected candidate from its selected predecessor before abandoning it." >&2
@@ -1684,7 +1699,7 @@ health_headers="$(mktemp /opt/veetbot/shared/rollback-health.XXXXXX)"
 schedule_environment_backup=""
 schedule_backup_path="$schedule_environment_file.rollback-$$"
 if test -n "$abandoned_id"; then
-  schedule_backup_path="$schedule_environment_file.rollback-$abandoned_id-$target_id"
+  schedule_backup_path="$schedule_environment_file.rollback-$abandoned_id-${intended_id:-$target_id}"
   if test -f "$schedule_backup_path"; then schedule_environment_backup="$schedule_backup_path"; fi
 fi
 
@@ -1764,7 +1779,7 @@ rollback_on_exit() {
       exit 2
     fi
     if test -n "$abandoned_id"; then
-      echo "Keep services stopped. Resume the recorded rollback to $target_id; its source was unfinished." >&2
+      echo "Keep services stopped. Resume the recorded rollback and verify $target_id." >&2
       status=2
     else
       rm -f -- "$app_restore" "$docs_restore" "$website_restore"
@@ -1828,6 +1843,16 @@ case "$catalog_preflight:$target_schema_compatibility" in
     exit 1
     ;;
 esac
+
+if [[ "$restore_source" == 1 ]]; then
+  (
+    cd "$target"
+    set -a
+    . "$environment_file"
+    set +a
+    timeout --kill-after=5s 30s "$target/.venv/bin/alembic" -x verify_project_catalogs=1 current --check-heads
+  )
+fi
 
 # A candidate can replace the browser container immediately before switching current.
 restore_preselection_browser() (
@@ -1944,7 +1969,7 @@ fi
 record_rollback() {
   if test -n "$abandoned_id" && ! test -f "$rollback_receipt"; then
     receipt_next="$(mktemp /opt/veetbot/shared/.rollback-pending.XXXXXXXX)"
-    printf '%s %s\n' "$abandoned_id" "$target_id" >"$receipt_next"
+    printf '%s %s%s\n' "$abandoned_id" "$target_id" "${receipt_kind:+ $receipt_kind}" >"$receipt_next"
     mv -f -- "$receipt_next" "$rollback_receipt"
   fi
 }
@@ -1995,6 +2020,10 @@ if test "$catalog_preflight" = quiesced; then
   exit 0
 fi
 # A release from before ADR-0291 refuses this flag without the credential.
+if [[ "$restore_source" == 1 && -n "$schedule_environment_backup" ]]; then
+  sudo cp -p "$schedule_environment_backup" "$schedule_environment_file.restore-next"
+  sudo mv -f "$schedule_environment_file.restore-next" "$schedule_environment_file"
+fi
 if test "$target_mcp_compatibility" = incompatible \
   && test -f "$schedule_environment_file" \
   && test "$(awk -F= '$1 == "AGENT_SVP_ENABLED" { value = $2 } END { print value }' \
@@ -2038,13 +2067,15 @@ health_headers=""
 rollback_pending=0
 trap - EXIT
 # Completing rollback retires the failed selection only after the running target verifies.
-if test -n "$abandoned_id"; then
+if [[ -n "$abandoned_id" && -z "$receipt_kind" ]]; then
   abandoned="/opt/veetbot/releases/$abandoned_id"
   rm -f -- "$abandoned/.activation-pending" "$abandoned/.migration-attempt" "$abandoned/.workers-stopped"
 fi
 if test -n "$schedule_environment_backup"; then
   sudo rm -f -- "$schedule_environment_backup"
-  echo "Add AGENT_SVP_ENABLED=1 back to $schedule_environment_file before the next release" >&2
+  if [[ "$restore_source" == 0 ]]; then
+    echo "Add AGENT_SVP_ENABLED=1 back to $schedule_environment_file before the next release" >&2
+  fi
 fi
 if test -n "$abandoned_id"; then rm -f -- "$rollback_receipt"; fi
 ```
