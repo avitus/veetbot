@@ -162,6 +162,8 @@ async def test_migration_preserves_preexisting_catalogs_and_refuses_loss() -> No
         assert migrate("downgrade", "87c6d4a82195").returncode == 0
         preserved_check = ("-x", "verify_project_catalogs=1", "-x", "preserved_only", "current")
         assert migrate(*preserved_check).returncode == 0  # First install, no project schema yet.
+        wrong_target = migrate("-x", "verify_project_catalogs=0", "upgrade", "87c6d4a82195")
+        assert wrong_target.returncode != 0 and "pinned database revision" in wrong_target.stderr
         engine = create_engine(catalog_database)
         try:
             async with engine.begin() as conn:
@@ -477,6 +479,18 @@ async def test_catalog_preflight_refuses_an_incompatible_import_layout(
             assert not await conn.run_sync(project_catalogs_ready)
     finally:
         await engine.dispose()
+
+
+async def test_serving_catalog_deadline_withholds_only_the_tools(
+    catalog_database: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import asyncio
+
+    from agent_core.adapters.persistence.project_tables import serving_project_catalogs_ready
+
+    timeout = asyncio.timeout
+    monkeypatch.setattr(asyncio, "timeout", lambda _: timeout(0))
+    assert not await serving_project_catalogs_ready(catalog_database, principal())
 
 
 async def test_catalog_preflight_uses_the_serving_roles_effective_grants(

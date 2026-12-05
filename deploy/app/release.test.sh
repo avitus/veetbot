@@ -379,6 +379,8 @@ fi
 if [[ "${VEETBOT_TEST_CATALOG_REFUSAL:-}" == late && "$*" == *"upgrade head" ]]; then
   exit 1
 fi
+if [[ "${VEETBOT_TEST_OUTGOING_REVISION_MISMATCH:-0}" == 1 && "$*" == "current --check-heads" \
+  && "$0" != "$VEETBOT_ROOT/releases/$VEETBOT_TEST_RELEASE/.venv/bin/alembic" ]]; then exit 1; fi
 ALEMBIC_STUB
   chmod +x "$stage/.venv/bin/alembic" "$stage/.venv/bin/python"
   cat >>"$stage/.venv/bin/python" <<'PYTHON_STUB'
@@ -685,8 +687,25 @@ if VEETBOT_TEST_CATALOG_REFUSAL=late run_release "$catalog_refusal_id" \
   echo "Release continued after a failed migration" >&2
   exit 1
 fi
-grep -Fxq "profile deployment $DEPLOY_ROOT/releases/$release_id veetbot-browser-profile-service:$release_id" "$LOG_FILE"
+if grep -Fq "profile deployment " "$LOG_FILE"; then
+  echo "A late catalog refusal interrupted the outgoing browser profile service" >&2
+  exit 1
+fi
 [[ "$(readlink -f "$DEPLOY_ROOT/current")" == "$DEPLOY_ROOT/releases/$release_id" ]]
+
+# A post-commit failure cannot restart workers pinned to the previous schema.
+make_stage "$catalog_refusal_id"
+: >"$LOG_FILE"
+if VEETBOT_TEST_OUTGOING_REVISION_MISMATCH=1 VEETBOT_TEST_PIN_FAILURE=final \
+    run_release "$catalog_refusal_id" >"$TEST_ROOT/recover-migration.out" 2>&1; then
+  echo "The post-migration failure unexpectedly succeeded" >&2
+  exit 1
+fi
+assert_log_lacks 'sudo systemctl restart veetbot-worker veetbot-async-worker'
+assert_log_lacks 'profile deployment '
+grep -Fq 'roll forward' "$TEST_ROOT/recover-migration.out"
+[[ -d "$DEPLOY_ROOT/releases/$catalog_refusal_id" ]]
+rm -rf -- "$DEPLOY_ROOT/releases/$catalog_refusal_id"
 
 # A builder image that cannot build offline under gVisor fails the release
 # before migrations, worker interruption or promotion.
@@ -1172,7 +1191,7 @@ if [[ -z "$grant_line" || -z "$promotion_line" ]] || (( grant_line > promotion_l
   exit 1
 fi
 # Grant access after the candidate's final staged deployment checks.
-deployment_check_line="$(log_line_number 'alembic current --check-heads')"
+deployment_check_line="$(log_line_number 'alembic -x verify_project_catalogs=1 upgrade head')"
 if [[ -z "$deployment_check_line" ]] || (( grant_line < deployment_check_line )); then
   printf 'calling release granted the ingress user before its last staged-tree writes\n' >&2
   exit 1

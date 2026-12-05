@@ -9,6 +9,7 @@ from sqlalchemy import Connection, pool, text
 from sqlalchemy.ext.asyncio import async_engine_from_config
 
 from agent_core.adapters.persistence.project_tables import require_project_catalogs
+from agent_core.adapters.persistence.revision import EXPECTED_REVISION
 from agent_core.adapters.persistence.sqlalchemy_models import Base
 
 config = context.config
@@ -52,8 +53,13 @@ def do_run_migrations(connection: Connection) -> None:
     context.configure(connection=connection, target_metadata=target_metadata)
     with context.begin_transaction():
         context.run_migrations()
-        if verify_catalogs and "preserved_only" not in arguments:
-            require_project_catalogs(connection)
+        if release_check is not None and "preserved_only" not in arguments:
+            if context.get_context().get_current_heads() != (EXPECTED_REVISION,):
+                raise RuntimeError(
+                    "Migration did not reach the application's pinned database revision"
+                )
+            if verify_catalogs:
+                require_project_catalogs(connection)
 
 
 async def run_async_migrations() -> None:

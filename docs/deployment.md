@@ -1208,6 +1208,14 @@ new `X-Veetbot-Release`, rerun the workflow from failed: `deploy-app` verifies
 without restarting anything, and `deploy-nginx` then ships the documentation,
 website, and proxy configuration that the failure skipped.
 
+If a failure occurs before the application switch after migration has been
+attempted, the release checks the outgoing interpreter's database head. When
+that check fails, the run workers stay stopped and the staged candidate is
+retained. Keep other writers quiescent, restore database connectivity, inspect
+the actual revision and rerun `deploy-app` for the same release to roll forward.
+Restart the outgoing release only after its own `alembic current --check-heads`
+succeeds against the serving database.
+
 The Nginx installer stores the prior Veetbot configuration under
 `/etc/nginx/veetbot-backups` on every run. It installs the candidate, runs
 `nginx -t`, and reloads Nginx only when the rendered site file differs from the

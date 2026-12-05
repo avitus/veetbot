@@ -3,6 +3,7 @@
 import asyncio
 import hashlib
 import json
+import logging
 import re
 from typing import Any
 
@@ -105,6 +106,9 @@ async def serving_project_catalogs_ready(database_url: str, owner: Principal | N
     try:
         async with asyncio.timeout(30), engine.connect() as conn:
             return await conn.run_sync(project_catalogs_ready, owner)
+    except TimeoutError:
+        logging.getLogger(__name__).warning("project_catalog_probe_timed_out")
+        return False
     except (OSError, SQLAlchemyError):
         return False
     finally:

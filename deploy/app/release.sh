@@ -129,6 +129,8 @@ PROFILE_RELEASE_IMAGE="$PROFILE_REPOSITORY:$RELEASE_ID"
 PREVIOUS_RELEASE=""
 PROMOTED=0
 WORKERS_STOPPED=0
+MIGRATION_ATTEMPTED=0
+PROFILE_UPDATE_ATTEMPTED=0
 HEALTH_HEADERS=""
 
 mkdir -p "$RELEASES_DIR" "$SHARED_DIR/uv-cache"
@@ -136,7 +138,7 @@ mkdir -p "$RELEASES_DIR" "$SHARED_DIR/uv-cache"
 [[ -f "$ENV_FILE" ]] || fail "production environment does not exist: $ENV_FILE"
 
 cleanup() {
-  local status=$?
+  local status=$? keep_stage=0
   trap - EXIT
   if (( status != 0 )) && [[ -n "${HANDOFF_ATTEMPT:-}" ]]; then
     rm -f -- "$HANDOFF_ATTEMPT"
@@ -144,11 +146,31 @@ cleanup() {
   if [[ -n "$HEALTH_HEADERS" ]]; then
     rm -f -- "$HEALTH_HEADERS"
   fi
+  if (( status != 0 && PROMOTED == 0 && MIGRATION_ATTEMPTED == 1 )) && [[ -n "$PREVIOUS_RELEASE" ]]; then
+    if ! (
+      cd "$PREVIOUS_RELEASE" &&
+      timeout --kill-after=5s 30s "$PREVIOUS_RELEASE/.venv/bin/alembic" current --check-heads
+    ); then
+      keep_stage=1
+      WORKERS_STOPPED=0
+      sudo systemctl stop veetbot-worker veetbot-async-worker || \
+        printf 'Could not stop the run workers; inspect systemd immediately.\n' >&2
+      printf 'Outgoing database revision is incompatible or unverifiable. Candidate retained at %s.\n' "$STAGE" >&2
+      printf 'Keep writers quiescent, restore connectivity, and retry deploy-app to roll forward.\n' >&2
+    fi
+    if (( PROFILE_UPDATE_ATTEMPTED == 1 )); then
+      (
+        cd "$PREVIOUS_RELEASE" &&
+        export BROWSER_PROFILE_SERVICE_IMAGE="$PROFILE_REPOSITORY:${PREVIOUS_RELEASE##*/}" &&
+        compose_up browser-profile-service
+      ) || printf 'Outgoing browser profile service requires recovery.\n' >&2
+    fi
+  fi
   if (( status != 0 && PROMOTED == 0 && WORKERS_STOPPED == 1 )); then
     sudo systemctl restart veetbot-worker veetbot-async-worker || \
       printf 'warning: could not restart the previous run workers\n' >&2
   fi
-  if (( status != 0 && PROMOTED == 0 )) && [[ -d "$STAGE" ]]; then
+  if (( status != 0 && PROMOTED == 0 && keep_stage == 0 )) && [[ -d "$STAGE" ]]; then
     local active=""
     active="$(readlink -f "$CURRENT" 2>/dev/null || true)"
     if [[ "$active" != "$STAGE" && "$(basename "$STAGE")" =~ $RELEASE_PATTERN ]]; then
@@ -501,25 +523,15 @@ compose_up() {
     ${PROFILE_COMPOSE_OVERLAYS[@]+"${PROFILE_COMPOSE_OVERLAYS[@]}"} \
     up -d --wait --wait-timeout "$HEALTH_TIMEOUT_SECS" "$@"
 }
-compose_up postgres browser-profile-service
+compose_up postgres
 
 export VEETBOT_RELEASE_ID="$RELEASE_ID"
 export AGENT_SANDBOX_IMAGE="$RELEASE_IMAGE"
 export AGENT_COCKPIT_BUILDER_IMAGE="$BUILDER_RELEASE_IMAGE"
 export AGENT_CODE_SANDBOX_IMAGE="$CODE_SANDBOX_RELEASE_IMAGE"
 "$STAGE/.venv/bin/python" scripts/check_production_deployment.py --skip-database
-if ! "$STAGE/.venv/bin/alembic" -x "verify_project_catalogs=${AGENT_RECORDS_ENABLED:-0}" upgrade head; then
-  if [[ -n "$PREVIOUS_RELEASE" ]]; then
-    # A late database refusal must put the outgoing browser dependency back.
-    (
-      cd "$PREVIOUS_RELEASE"
-      export BROWSER_PROFILE_SERVICE_IMAGE="$PROFILE_REPOSITORY:${PREVIOUS_RELEASE##*/}"
-      compose_up browser-profile-service
-    ) || fail "migration failed and the outgoing browser profile service requires recovery"
-  fi
-  fail "migration refused; check the database revision before retrying"
-fi
-"$STAGE/.venv/bin/alembic" current --check-heads
+MIGRATION_ATTEMPTED=1
+"$STAGE/.venv/bin/alembic" -x "verify_project_catalogs=${AGENT_RECORDS_ENABLED:-0}" upgrade head
 if [[ "${AGENT_SCHEDULE_WORKER_ENABLED:-0}" == "1" ]]; then
   if ! (
     set -a
@@ -645,6 +657,10 @@ if [[ -f "$HANDOFF_ATTEMPT" ]] && ! commit_handoff; then
   rm -f -- "$HANDOFF_ATTEMPT"
   printf 'Recall cutover check failed for %s; using sparse retrieval.\n' "$RELEASE_ID" >&2
 fi
+
+# Switch the browser dependency only once all database and application admission checks pass.
+PROFILE_UPDATE_ATTEMPTED=1
+compose_up browser-profile-service
 
 NEXT_CURRENT="$DEPLOY_ROOT/.current-$RELEASE_ID"
 rm -f -- "$NEXT_CURRENT"

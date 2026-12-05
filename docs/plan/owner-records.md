@@ -1013,9 +1013,12 @@ role owns a catalog, its owner can grant those three privileges on that
 specific relation or transfer ownership to the worker.
 
 For a records-enabled deployment, the release checks preserved catalogs before
-it replaces the running browser profile service. It checks the resulting
-schema again before committing the migration. If the migration refuses after
-the browser update, the release brings the outgoing browser service back. A
+it replaces the running browser profile service. The pinned revision and catalog layout
+must both pass inside the migration transaction. The browser service switches
+only after all database admission checks succeed. If a later step fails before
+the application switch, the outgoing release must verify its own database head
+before restarting run workers. An incompatible or unreachable database leaves
+the workers stopped and the staged release available to retry production delivery. A
 catalog refusal leaves the predecessor revision usable on this upgrade.
 At startup the process checks the configured owner's catalogs with its serving
 database role, including when records are enabled after deployment. If that
