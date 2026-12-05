@@ -6,6 +6,7 @@ from datetime import datetime, timedelta
 from typing import Any
 from uuid import UUID
 
+from agent_core.application.highlight_reel_request import requested_highlight_reel
 from agent_core.application.job_request_grants import run_allows_job_request_grant
 from agent_core.application.magicpath_request_grants import magicpath_login, magicpath_read
 from agent_core.domain.agents import Principal, owned_by
@@ -87,7 +88,8 @@ async def reserve_owner_request_receipt(
 ) -> EventEnvelope | None:
     """Charge once under session admission, or recover the same undispatched invocation."""
     key = f"owner.request:{action.run_id}:{source_sequence}:{operation}"
-    if operation not in {"send", "call"}:
+    single_use = operation in {"send", "call", "highlight_reel"}
+    if not single_use:
         key += f":{action.target.server_id}:{action.normalized_arguments_hash}"
     existing = await uow.events.get_by_derivation(key, principal)
     if existing is not None:
@@ -117,7 +119,7 @@ async def reserve_owner_request_receipt(
 
     event_type = f"owner.request.{operation}.consumed"
     total = len(action.arguments["thread_ids"]) if operation == "organize" else 1
-    if operation not in {"send", "call"}:
+    if not single_use:
         previous = await uow.events.latest_before(
             action.session_id, (1 << 63) - 1, event_type, principal, run_id=action.run_id
         )
@@ -158,6 +160,7 @@ class OwnerRequestAuthorizer:
             [UUID, str, str, str | None, dict[str, Any]], DirectMessage | None
         ]
         | None = None,
+        paired_reel: Callable[[UUID, str | None], bool] | None = None,
         native_sms_confirmation: bool = False,
     ) -> None:
         self._owner = owner
@@ -165,6 +168,7 @@ class OwnerRequestAuthorizer:
         self._native_sms_confirmation = native_sms_confirmation
         self._uow_factory = uow_factory
         self._now = now
+        self._paired_reel = paired_reel
         self._catalog = magicpath_catalog
         self._policy_version = policy_version
         self._rules = standard_effects
@@ -279,6 +283,15 @@ class OwnerRequestAuthorizer:
             and action.side_effect is SideEffectClass.EXTERNAL_WRITE
         ):
             operation = "private_table"
+        elif (
+            action.name == "mcp.final_cut.highlight_reel"
+            and action.target.kind == "mcp"
+            and server == "final_cut"
+            and action.side_effect is SideEffectClass.EXTERNAL_WRITE
+            and self._paired_reel is not None
+            and self._paired_reel(run.session_id, action.version)
+        ):
+            operation = "highlight_reel"
         elif native_sms:
             recipient, body = action.arguments.get("recipient"), action.arguments.get("body")
             if (
@@ -320,19 +333,33 @@ class OwnerRequestAuthorizer:
                 or newest.actor_id != principal.principal_id
             ):
                 return refused
+            instruction = owner_message_instruction(newest.payload.get("content"))
+            if operation == "highlight_reel" and not requested_highlight_reel(
+                instruction, seconds=action.arguments["seconds"]
+            ):
+                return refused
             if operation == "canvas_read" and await magicpath_login(uow, principal) is None:
                 return refused
-            if operation == "private_table" and (
-                turn.conversation_untrusted or action.origin_trust is not TrustLevel.USER
-            ):
-                instruction = owner_message_instruction(newest.payload.get("content")).strip()
-                if not _PROJECT_IMPORT.fullmatch(instruction) or any(
+            if operation == "private_table":
+                reel_request = requested_highlight_reel(instruction)
+                if reel_request and action.arguments["table"] not in {
+                    "highlight_reels",
+                    "highlight_shots",
+                }:
+                    return refused
+                needs_import_consent = (
+                    turn.conversation_untrusted or action.origin_trust is not TrustLevel.USER
+                )
+                if needs_import_consent and not (
+                    reel_request or _PROJECT_IMPORT.fullmatch(instruction.strip())
+                ):
+                    return refused
+                if (reel_request or needs_import_consent) and any(
                     row.get("expected_revision", 0) != 0 for row in action.arguments["rows"]
                 ):
                     return refused
             if operation == "private_series":
                 name = action.arguments.get("series")
-                instruction = owner_message_instruction(newest.payload.get("content"))
                 if (
                     not isinstance(name, str)
                     or not name.strip()
@@ -342,7 +369,6 @@ class OwnerRequestAuthorizer:
             if operation == "send":
                 if self._now() >= newest.created_at + timedelta(minutes=30):
                     return refused
-                instruction = owner_message_instruction(newest.payload.get("content"))
                 assert message is not None
                 source = message.requested_source(instruction)
                 if source is None:
@@ -379,7 +405,7 @@ class OwnerRequestAuthorizer:
                     ):
                         return refused
             reference = str(newest.id)
-            if operation in {"organize", "draft", "send"}:
+            if operation in {"organize", "draft", "send", "highlight_reel"}:
                 receipt = await reserve_owner_request_receipt(
                     uow, principal, action, operation, newest.sequence
                 )

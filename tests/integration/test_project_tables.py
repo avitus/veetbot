@@ -88,6 +88,88 @@ async def test_owner_saves_clip_metadata_and_reads_it_from_a_new_chat(
                     ]
 
 
+async def test_highlight_reel_saves_draft_and_dispatches_private_preview(
+    catalog_database: str, tmp_path: Path
+) -> None:
+    from agent_core.adapters.mcp.scripted import ScriptedMCPClientFactory
+    from agent_core.domain.mcp import (
+        MCPDiscovery,
+        MCPRemoteTool,
+        ScriptedMCPResponse,
+        ScriptedMCPServer,
+    )
+    from final_cut.server import create_server
+
+    socket = tmp_path / "editor.sock"
+    methods = await create_server(socket).list_tools()
+    peer = ScriptedMCPServer(
+        name="final_cut",
+        discovery=MCPDiscovery(
+            tools=tuple(
+                MCPRemoteTool(
+                    name=t.name, description=t.description or "", input_schema=t.input_schema
+                )
+                for t in methods
+            )
+        ),
+        responses=(ScriptedMCPResponse(name="highlight_reel"),),
+    )
+    factory = ScriptedMCPClientFactory({"final_cut": peer})
+    draft = {
+        "highlight_shots": {
+            "key": "draft-1-cut-1",
+            "fields": {"sequence": 1, "source_clip_id": "clip-a"},
+        },
+        "highlight_reels": {"key": "draft-1", "fields": {"duration_seconds": 64}},
+    }
+    script = FakeModelScript(
+        turns=[
+            _calls(_deferred("records.read_table", {}, "catalog")),
+            *[
+                _calls(_deferred("records.write_table", {"table": table, "rows": [row]}, table))
+                for table, row in draft.items()
+            ],
+            _calls(_deferred("mcp.final_cut.highlight_reel", {"seconds": 64}, "preview")),
+            ScriptedTurn(text="Saved and queued."),
+        ]
+    )
+    settings = replace(
+        database_settings(),
+        database_url=catalog_database,
+        records_enabled=True,
+        final_cut_socket=str(socket),
+    )
+    async with (
+        build(
+            settings=settings, storage="postgres", script=script, mcp_client_factory=factory
+        ) as app,
+        _client(app) as client,
+    ):
+        opened = await client.post("/v1/sessions", json={"agent_id": "general", "metadata": {}})
+        run = await _send(
+            client,
+            UUID(opened.json()["id"]),
+            "Create a 60\u201390 second highlight reel of our Japan vacation. "
+            "Start by reading the existing clip catalog, cuts, and reel from Postgres.\n\n"
+            "Save a new draft alongside the existing reel. "
+            "If you can access the footage, render a preview.",
+            "reel",
+        )
+        await _run_worker(app, "private-reel")
+        events = await app.runs.events(run)
+        assert [e for e in events if e.event_type == "approval.requested"] == []
+        assert sum(peer.call_count for peer in factory.created) == 1
+        engine = create_engine(catalog_database)
+        try:
+            for table, row in draft.items():
+                result = await PostgresProjectTables(engine).read(
+                    app.principal, table, key=None, after=None, limit=2
+                )
+                assert result["rows"] == [{**row, "revision": 1}]
+        finally:
+            await engine.dispose()
+
+
 async def test_catalog_isolation_concurrency_atomicity_and_replay(catalog_database: str) -> None:
     engine = create_engine(catalog_database)
     tables = PostgresProjectTables(engine)
@@ -107,8 +189,19 @@ async def test_catalog_isolation_concurrency_atomicity_and_replay(catalog_databa
         await engine.dispose()
 
 
+@pytest.mark.parametrize(
+    "instruction,table,revision",
+    [
+        ("List my project tables.", "unrequested", 0),
+        ("Create a highlight reel.", "unrelated", 0),
+        ("Create a highlight reel.", "highlight_reels", 1),
+    ],
+)
 async def test_outside_content_needs_owner_consent_before_a_new_table(
     catalog_database: str,
+    instruction: str,
+    table: str,
+    revision: int,
 ) -> None:
     from tests.integration.test_records_runtime_postgres_m34 import _resolve_pending
 
@@ -118,7 +211,16 @@ async def test_outside_content_needs_owner_consent_before_a_new_table(
             _calls(
                 _deferred(
                     "records.write_table",
-                    {"table": "unrequested", "rows": [{"key": "unused", "fields": {"frames": 1}}]},
+                    {
+                        "table": table,
+                        "rows": [
+                            {
+                                "key": "unused",
+                                "expected_revision": revision,
+                                "fields": {"frames": 1},
+                            }
+                        ],
+                    },
                     "proposed-write",
                 )
             ),
@@ -131,7 +233,7 @@ async def test_outside_content_needs_owner_consent_before_a_new_table(
         _client(app) as client,
     ):
         opened = await client.post("/v1/sessions", json={"agent_id": "general", "metadata": {}})
-        run = await _send(client, UUID(opened.json()["id"]), "List my project tables.", "read-only")
+        run = await _send(client, UUID(opened.json()["id"]), instruction, "read-only")
         await _run_worker(app, "list")
         await _resolve_pending(client, run, "records.write_table", "deny")
         await _run_worker(app, "resume")

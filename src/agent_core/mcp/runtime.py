@@ -410,6 +410,16 @@ class MCPRuntime:
             return DirectMessage(recipient, body, "connector", connector=server)
         return None
 
+    def paired_reel(self, session_id: UUID, version: str | None) -> bool:
+        """Only the operator's pinned editing adapter can render a private preview."""
+        connection = self._sessions.get(session_id, {}).get("final_cut")
+        return (
+            connection is not None
+            and is_paired_final_cut(connection.config, self._final_cut_socket)
+            and connection.report.catalog_hash == version
+            and any(item.remote_name == "highlight_reel" for item in connection.report.accepted)
+        )
+
     def magicpath_catalog(self, session_id: UUID, tool_name: str) -> str | None:
         """Verify the exact remote method and endpoint pinned for this chat."""
         connection = self._sessions.get(session_id, {}).get("magicpath")

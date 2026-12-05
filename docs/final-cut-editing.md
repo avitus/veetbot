@@ -4,7 +4,8 @@ Open a new Veetbot chat on the Mac running Final Cut and send this request.
 
 > Select my footage folder on this Mac and make a 60-second highlight reel. Open with the best moment, keep the natural sound, skip repeated takes, and show me the rough cut.
 
-Approve the highlight reel once in Chat. For a new selection, choose the source
+Your explicit request covers saving a new private draft and queuing one preview.
+For a new selection, choose the source
 directory in the **Veetbot footage folder** window on the editing Mac and
 click **Use this folder**. For an existing selection, Chat can reuse its grant.
 The Mac scans the footage, reviews the nominated excerpts, chooses shots and
@@ -13,6 +14,10 @@ in Chat’s right panel. The card shows the current stage and offers **Play
 verified preview** when the render is ready. You can leave the chat
 while it works. Neither folder confirmation nor completed review needs a
 follow-up message.
+
+To try the workflow quickly, select a folder containing just two short clips and ask,
+**“Make a 2-second highlight reel from these clips. Save a new draft and render a private preview.”**
+The Mac scans the selected folder, so the size of the source folder matters even for a short reel.
 
 Before choosing automatic highlights, the Mac screens the actual moving image.
 On Final Cut Pro 13, a local helper can enable Stabilization in a private

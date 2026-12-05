@@ -3047,7 +3047,8 @@ method names `inventory`, `excerpt`, `review_excerpts`, `job_status` and `recomm
 approved MCP resource. The Mac enforces the selected folder and its separate
 notes-sharing choice. The write-classified `highlight_reel` method queues folder
 selection (when requested), coverage, excerpt review, ranking and private
-preview rendering under one approval. Delivery remains a separate call.
+preview rendering. An explicit owner request can authorize one dispatch under
+[ADR-0376](../adr/0376-private-highlight-reel-request.md). Delivery remains a separate call.
 Other methods inherit the server's external-write class. Refer to
 [the decision](../adr/0359-mac-final-cut-editing.md) and
 [Mac setup and use](../final-cut-editing.md).

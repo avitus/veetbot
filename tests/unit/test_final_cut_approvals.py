@@ -160,7 +160,22 @@ def test_excerpt_uses_only_the_current_picker_consent(
         editor.excerpt(grant, shot, analyze=True)
 
 
-async def test_one_card_dispatches_one_reel_and_holds_final_cut_delivery(tmp_path: Path) -> None:
+@pytest.mark.parametrize(
+    "instruction,automatic,next_tool",
+    [
+        ("Choose footage and make a 60-second highlight reel.", True, "deliver"),
+        ("Can you create a highlight reel of our Japan trip?", True, "highlight_reel"),
+        ("Make a 60-second Japan vacation highlight reel. Don't share it.", True, "deliver"),
+        ("Inspect the footage folder.", False, "deliver"),
+        ("Explain how to make a highlight reel.", False, "deliver"),
+        ("Make a highlight reel but ask before rendering.", False, "deliver"),
+        ("Make a highlight reel of Japan, but no preview yet.", False, "deliver"),
+        ("Make a 2-second highlight reel.", False, "deliver"),
+    ],
+)
+async def test_requested_private_reel_dispatches_once_and_delivery_still_asks(
+    tmp_path: Path, instruction: str, automatic: bool, next_tool: str
+) -> None:
     from agent_core.domain.approvals import ApprovalResolutionType
     from tests.gates.test_deferred_tools_adr0123 import _tool_call
 
@@ -183,7 +198,12 @@ async def test_one_card_dispatches_one_reel_and_holds_final_cut_delivery(tmp_pat
             ScriptedTurn(tool_calls=[_tool_call("mcp.final_cut.highlight_reel", {"seconds": 60})]),
             ScriptedTurn(
                 tool_calls=[
-                    _tool_call("mcp.final_cut.deliver", {"grant": "a" * 32, "version": "b" * 32})
+                    _tool_call(
+                        f"mcp.final_cut.{next_tool}",
+                        {"grant": "a" * 32, "version": "b" * 32}
+                        if next_tool == "deliver"
+                        else {"seconds": 30},
+                    )
                 ]
             ),
         ],
@@ -191,14 +211,15 @@ async def test_one_card_dispatches_one_reel_and_holds_final_cut_delivery(tmp_pat
         extra_scripts={"final_cut": worker},
     )
     async with context as app:
-        run = await app.runs.submit("Choose footage and make a 60-second highlight reel.")
+        run = await app.runs.submit(instruction)
         async with asyncio.timeout(30):
             while not (cards := await app.approvals.list_pending(run_id=run)):
                 await asyncio.sleep(0.02)
-            assert [card.tool_name for card in cards] == ["mcp.final_cut.highlight_reel"]
-            assert sum(client.call_count for client in factory.created) == 0
-            await app.approvals.resolve(cards[0].id, ApprovalResolutionType.APPROVE_ONCE)
-            while not (cards := await app.approvals.list_pending(run_id=run)):
-                await asyncio.sleep(0.02)
-            assert [card.tool_name for card in cards] == ["mcp.final_cut.deliver"]
+            if not automatic:
+                assert [card.tool_name for card in cards] == ["mcp.final_cut.highlight_reel"]
+                assert sum(client.call_count for client in factory.created) == 0
+                await app.approvals.resolve(cards[0].id, ApprovalResolutionType.APPROVE_ONCE)
+                while not (cards := await app.approvals.list_pending(run_id=run)):
+                    await asyncio.sleep(0.02)
+            assert [card.tool_name for card in cards] == [f"mcp.final_cut.{next_tool}"]
             assert sum(client.call_count for client in factory.created) == 1
