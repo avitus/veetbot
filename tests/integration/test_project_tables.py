@@ -347,6 +347,90 @@ async def test_release_preflight_refuses_an_unusable_preserved_catalog(
         await engine.dispose()
 
 
+async def test_insert_only_batch_cannot_patch_a_zero_revision_import(catalog_database: str) -> None:
+    engine = create_engine(catalog_database)
+    owner = principal()
+    tables = PostgresProjectTables(engine)
+    try:
+        await tables.write(owner, "clips", [{"key": "old", "fields": {"frames": 10}}])
+        async with engine.begin() as conn:
+            name = (
+                await conn.execute(
+                    text("SELECT tablename FROM pg_tables WHERE schemaname='veetbot_projects'")
+                )
+            ).scalar_one()
+            await conn.execute(text(f'UPDATE veetbot_projects."{name}" SET revision=0'))
+        with pytest.raises(ProjectTableError):
+            await tables.write(
+                owner,
+                "clips",
+                [
+                    {"key": "new", "fields": {"frames": 5}},
+                    {"key": "old", "fields": {"frames": 100}, "expected_revision": 0},
+                ],
+            )
+        page = await tables.read(owner, "clips", key=None, after=None, limit=16)
+        assert page["rows"] == [{"key": "old", "fields": {"frames": 10}, "revision": 0}]
+    finally:
+        await engine.dispose()
+
+
+async def test_insert_only_batch_cannot_replace_a_concurrent_import(catalog_database: str) -> None:
+    import asyncio
+
+    from sqlalchemy import event
+
+    engine = create_engine(catalog_database)
+    owner = principal()
+    tables = PostgresProjectTables(engine)
+    reached_insert = asyncio.Event()
+
+    def observe_insert(statement: str, **_: object) -> None:
+        if statement.startswith("INSERT INTO veetbot_projects."):
+            reached_insert.set()
+
+    try:
+        await tables.write(owner, "clips", [{"key": "seed", "fields": {"frames": 1}}])
+        async with engine.connect() as conn, conn.begin() as external_import:
+            name = (
+                await conn.execute(
+                    text("SELECT tablename FROM pg_tables WHERE schemaname='veetbot_projects'")
+                )
+            ).scalar_one()
+            await conn.execute(
+                text(
+                    f'INSERT INTO veetbot_projects."{name}" '
+                    "(key, fields, revision, tenant_id, principal_id) "
+                    "VALUES ('racing', '{}', 1, :tenant, :owner)"
+                ),
+                {"tenant": owner.tenant_id, "owner": owner.principal_id},
+            )
+            event.listen(engine.sync_engine, "before_cursor_execute", observe_insert, named=True)
+            async with asyncio.TaskGroup() as group:
+
+                async def conflicting_batch() -> None:
+                    with pytest.raises(ProjectTableError):
+                        await tables.write(
+                            owner,
+                            "clips",
+                            [
+                                {"key": "new", "fields": {"frames": 5}},
+                                {"key": "racing", "fields": {"frames": 100}},
+                            ],
+                        )
+
+                group.create_task(conflicting_batch())
+                await asyncio.wait_for(reached_insert.wait(), 10)
+                await external_import.commit()
+        page = await tables.read(owner, "clips", key=None, after=None, limit=16)
+        assert [(row["key"], row["fields"]) for row in page["rows"]] == [
+            ("racing", {}),
+            ("seed", {"frames": 1}),
+        ]
+    finally:
+        await engine.dispose()
+
+
 @pytest.mark.parametrize("fault", ["key", "fields", "revision", "owner_default"])
 async def test_catalog_preflight_refuses_an_incompatible_import_layout(
     catalog_database: str, fault: str

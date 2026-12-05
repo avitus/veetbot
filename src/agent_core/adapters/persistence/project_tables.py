@@ -211,7 +211,7 @@ async def write_project_rows(
             text(
                 "SELECT r.key, r.fields, r.revision, r.fields @> patch.value AS unchanged "
                 f"FROM {relation} AS r JOIN jsonb_each(CAST(:patches AS jsonb)) AS patch "
-                "ON patch.key = r.key"
+                "ON patch.key = r.key FOR UPDATE OF r"
             ),
             {"patches": json.dumps({row["key"]: row["fields"] for row in rows})},
         )
@@ -229,21 +229,29 @@ async def write_project_rows(
         revision = previous.revision if previous else 0
         if row.get("expected_revision", 0) != revision:
             raise ProjectTableError(f"Read row {key!r} and send its current expected_revision.")
-        changes.append({"key": key, "fields": json.dumps(fields), "revision": revision + 1})
+        if previous is not None and revision < 1:
+            raise ProjectTableError(f"Repair the imported revision of row {key!r} before editing.")
+        changes.append({"key": key, "fields": fields, "revision": revision + 1})
     count = int(await conn.scalar(text(f"SELECT count(*) FROM {relation}")) or 0)
     count += len(rows) - len(current)
     if count > 50000:
         raise ProjectTableError("A project table can keep up to 50,000 rows.")
     if changes:
-        await conn.execute(
+        # Revision one is insert-only, even if an independent importer claimed
+        # a previously absent key after discovery. Refuse the whole batch on conflict.
+        saved = await conn.scalars(
             text(
                 f"INSERT INTO {relation} AS stored (key, fields, revision) "
-                "VALUES (:key, CAST(:fields AS jsonb), :revision) "
+                "SELECT key, fields, revision FROM jsonb_to_recordset(CAST(:batch AS jsonb)) "
+                "AS incoming(key text, fields jsonb, revision bigint) "
                 "ON CONFLICT (key) DO UPDATE SET fields = stored.fields || excluded.fields, "
-                "revision = excluded.revision"
+                "revision = excluded.revision WHERE excluded.revision > 1 "
+                "AND stored.revision = excluded.revision - 1 RETURNING stored.key"
             ),
-            changes,
+            {"batch": json.dumps(changes)},
         )
+        if len(saved.all()) != len(changes):
+            raise ProjectTableError("A row changed during the import. Read its current revision.")
     return {"table": table, "saved": len(rows), "total_rows": count}
 
 

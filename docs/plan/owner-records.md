@@ -1052,6 +1052,10 @@ settings. The generated policy inherits that predicate for writes through a
 null `with_check`. Reconcile unexpected ownership, grants or policies before
 activating the new roster.
 
+Revision zero requests an insert. An identical replay is harmless. A changed
+existing row requires a positive observed revision, including for imported
+data. A concurrent insert conflict rolls back the batch.
+
 Keep this schema in database backups. Downgrade refuses while it contains tables.
 The [deployment runbook](../deployment.md#preserve-project-catalogs-across-a-rollback)
 covers a rollback that preserves populated catalogs.

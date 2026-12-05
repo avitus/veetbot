@@ -1378,8 +1378,14 @@ release cannot serve project-table requests while the schema is parked.
    flock -w 900 9
    ```
 
-   Stop the writers and keep them stopped through the schema change and binary
-   switch. Confirm the target expects `87c6d4a82195`, the database is at
+   Save the complete Manual rollback Bash block below as `rollback.sh` in a
+   private directory and set its `target_id` once. From this locked shell run
+   `VEETBOT_CATALOG_ROLLBACK_PREFLIGHT=1 bash ./rollback.sh` before stopping
+   writers or changing the database. Continue only after it verifies the target
+   release, website and documentation identities, target images and interpreter,
+   and the expected source and target revisions. Keep the verified artifacts
+   and script in place throughout the operation. Stop application and import
+   writers and keep them stopped through the schema change and switch. Confirm the target expects `87c6d4a82195`, the database is at
    `f51e92b047c3`, and `veetbot_projects_parked` is unused. Take and verify a
    current database backup that includes the catalogs. Record the catalog
    relation OIDs and the worker-role preflight from [Owner records](plan/owner-records.md).
@@ -1407,8 +1413,17 @@ release cannot serve project-table requests while the schema is parked.
 3. Using the **outgoing** release and its migration environment, run
    `alembic downgrade 87c6d4a82195`. Its restricted drop applies to the empty
    schema. Verify the revision and the catalog OIDs under the parked name.
-   Continue the manual rollback below under the same lock, starting its schema
-   check only after the downgrade. Its lock acquisition reuses descriptor 9.
+   Run `bash ./rollback.sh` from the same shell to switch to the verified
+   artifacts. Its lock acquisition reuses descriptor 9 and its normal schema
+   check requires the committed target revision. If the switch refuses or is
+   interrupted after the downgrade, keep all writers stopped, even when
+   `current` still points to the outgoing release. Check the database revision,
+   both schema names and the three release pointers. At `87c6d4a82195` with
+   the catalogs parked, repair the target artifacts and retry the same switch.
+   To return to the outgoing release instead, restore the catalog schema under
+   the lock, upgrade with the outgoing release's interpreter, and verify its
+   pinned revision, catalog OIDs, grants and an owner-scoped row before
+   restoring its release pointers and starting its services.
    After verifying the switch, close it with `exec 9>&-` in the maintenance
    shell. Keep the parked schema in database backups.
    If the downgrade fails, keep writers stopped, check the actual revision and
@@ -1689,9 +1704,19 @@ trap rollback_on_exit EXIT
 # A target that expects an older schema revision cannot read the database
 # (its startup check refuses it), so refuse here, before any unit stops.
 target_schema_compatibility="$(schema_compatibility "$target")"
-case "$target_schema_compatibility" in
-  compatible) ;;
-  incompatible*)
+catalog_preflight="${VEETBOT_CATALOG_ROLLBACK_PREFLIGHT:-0}"
+case "$catalog_preflight:$target_schema_compatibility" in
+  0:compatible) ;;
+  '1:incompatible f51e92b047c3 87c6d4a82195')
+    previous_schema_compatibility="$(schema_compatibility "$previous_target")"
+    test "$previous_schema_compatibility" = compatible
+    test -n "$target_builder_image" && test -n "$target_code_sandbox_image" || {
+      echo "The catalog rollback target requires its builder and code sandbox images." >&2
+      exit 1
+    }
+    ;;
+  1:*) echo "Catalog preflight requires the project-table release and its immediate predecessor." >&2; exit 1 ;;
+  0:incompatible*)
     echo "The database schema is not the target's expected revision ($target_schema_compatibility);" >&2
     echo "a code-only rollback cannot read it. Roll forward, or restore a snapshot first." >&2
     exit 1
@@ -1787,6 +1812,11 @@ case "$delivery_compatibility" in
   compatible | incompatible) ;;
   *) echo "Could not verify Direct messages compatibility." >&2; exit 1 ;;
 esac
+
+if test "$catalog_preflight" = 1; then
+  echo "Catalog rollback target verified: $target_id"
+  exit 0
+fi
 
 rollback_pending=1
 sudo systemctl stop "${managed_units[@]}"

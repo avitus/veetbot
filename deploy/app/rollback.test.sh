@@ -333,6 +333,27 @@ run_rollback() {
     exit 1
   fi
 )
+# Before any schema change, inspect the same target the switch will use.
+catalog_preflight() {
+  VEETBOT_CATALOG_ROLLBACK_PREFLIGHT=1 \
+    VEETBOT_TEST_TARGET_SCHEMA_COMPATIBILITY="incompatible f51e92b047c3 87c6d4a82195" run_rollback
+}
+: >"$LOG_FILE"
+catalog_preflight >"$TEST_ROOT/catalog-preflight.out" 2>&1 || {
+  echo "The operator could not validate the target before the database downgrade" >&2
+  exit 1
+}
+grep -Fq "Catalog rollback target verified" "$TEST_ROOT/catalog-preflight.out"
+printf '%s\n' wrong >"$WEBSITE_ROOT/releases/$TARGET_ID/release.txt"
+if catalog_preflight >"$TEST_ROOT/missing-target.out" 2>&1; then
+  echo "Catalog rollback preflight accepted a mismatched target website" >&2
+  exit 1
+fi
+printf '%s\n' "$TARGET_ID" >"$WEBSITE_ROOT/releases/$TARGET_ID/release.txt"
+if grep -Eq '^systemctl (stop|restart)' "$LOG_FILE"; then
+  echo "The catalog target preflight affected running services" >&2
+  exit 1
+fi
 # A target whose expected schema revision is not the database's is refused
 # before any unit stops, and nothing is restored because nothing changed.
 : >"$LOG_FILE"
