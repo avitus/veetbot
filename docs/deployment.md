@@ -1488,7 +1488,12 @@ release cannot serve project-table requests while the schema is parked.
    after the application pointer moved, the same retry completes that
    destination. Documentation and website publication follow the managed-unit,
    API and served Cockpit checks. A public publication failure leaves the
-   verified application serving and retains the receipt for a same-target retry.
+   verified application serving and records its target and browser identity.
+   A same-target retry checks the running units, API, Cockpit, image tags and
+   browser admission before publishing the pages. It leaves serving processes
+   alone on failure. Repair the public artifacts and retry. If the application
+   or browser itself needs restarting, repeat the same command with
+   `VEETBOT_RESTART_PUBLICATION_TARGET=1` to explicitly repeat the cutover.
    To return to a previously active source, reacquire the maintenance lock
    and stop independent writers again after any interruption. Set `target_id`
    in a copy of the rollback block to that source ID and run
@@ -1500,8 +1505,12 @@ release cannot serve project-table requests while the schema is parked.
    `VEETBOT_RESTORE_CATALOG_OID` set to the original catalog schema OID
    recorded before downgrade. It revalidates the browser and uses the source
    migration to restore the parked schema and its revision in one transaction.
-   If the browser or upgrade refuses, keep writers stopped, repair the source
-   and repeat preparation. After an interruption, inspect the actual revision
+   Restore applies the target release's runtime catalog validator inside that
+   transaction so the restored rows must satisfy the same contract as activation.
+   If a command refuses, the maintenance shell's `set -e` can close
+   descriptor 9. In a new maintenance shell run
+   `exec 9>/opt/veetbot/shared/deploy.lock` and `flock -w 900 9`, stop
+   independent writers again, repair the source and repeat preparation. After an interruption, inspect the actual revision
    and schema OID. At the predecessor revision retry the explicit restoration;
    at the source revision verify the active OID, grants and an owner-scoped
    row. Then run
@@ -1607,20 +1616,27 @@ abandoned_id=""
 release_pattern='^[0-9]{8}-[0-9]{6}-[0-9a-f]{7,40}$'
 [[ ( "$restore_source" == 0 && "$catalog_preflight" != restore-prepare ) \
   || ( "$restore_source" == 1 && ( "$catalog_preflight" == 0 || "$catalog_preflight" == restore-prepare ) && -f "$rollback_receipt" ) ]]
+restart_publication="${VEETBOT_RESTART_PUBLICATION_TARGET:-0}"
+[[ "$restart_publication" == 0 || ( "$restart_publication" == 1 && "$catalog_preflight" == 0 && -f "$rollback_receipt" ) ]]
 park_catalogs="${VEETBOT_PARK_AND_DOWNGRADE_CATALOGS:-0}"
 restore_oid="${VEETBOT_RESTORE_CATALOG_OID:-}"
 [[ -z "$restore_oid" || ( "$restore_source" == 1 && "$catalog_preflight" == restore-prepare && "$restore_oid" =~ ^[1-9][0-9]{0,9}$ ) ]]
 [[ "${VEETBOT_PARK_PROJECT_CATALOGS:-0}" == 0 ]] || { echo "Use the explicit catalog-preserving downgrade command." >&2; exit 1; }
 [[ "$park_catalogs" == 0 || ( "$park_catalogs" == 1 && "$catalog_preflight" == quiesced && -f "$rollback_receipt" ) ]]
+publication_pattern='^publishing (absent|[0-9a-f]{64}) ([0-9]{8}-[0-9]{6}-[0-9a-f]{7,40})$'
 if test -f "$rollback_receipt"; then
   read -r abandoned_id intended_id receipt_kind extra <"$rollback_receipt"
   browser_state="$(sed -n '2,$p' "$rollback_receipt")"
   probe_pattern='^probing ([0-9]{8}-[0-9]{6}-[0-9a-f]{7,40} ){2}[0-9]{8}-[0-9]{6}-[0-9a-f]{7,40}$'
   ready_pattern='^ready [0-9a-f]{64}( ([0-9]{8}-[0-9]{6}-[0-9a-f]{7,40} ){2}[0-9]{8}-[0-9]{6}-[0-9a-f]{7,40})?$'
   [[ -z "$browser_state" || "$browser_state" == reconciling || "$browser_state" =~ $ready_pattern \
+    || "$browser_state" == absent || "$browser_state" =~ $publication_pattern \
     || "$browser_state" == source-probing || "$browser_state" =~ ^(downgraded|source-ready|source-restored)\ [0-9a-f]{64}$ || "$browser_state" =~ $probe_pattern ]] || {
     echo "Invalid browser admission in the rollback receipt." >&2; exit 1;
   }
+  if [[ "$restart_publication" == 1 ]]; then
+    [[ "$browser_state" =~ $publication_pattern && "${BASH_REMATCH[2]}" == "$target_id" ]]
+  fi
   [[ -z "$restore_oid" || "$browser_state" == source-ready\ * ]] || { echo "Admit the source browser before requesting its database upgrade." >&2; exit 1; }
   [[ "$park_catalogs" == 0 || "$browser_state" == ready\ * ]] || {
     echo "Admit the destination browser before requesting catalog parking." >&2; exit 1;
@@ -1698,6 +1714,10 @@ fi
 previous_code_sandbox_image="$(
   docker image inspect --format '{{.Id}}' veetbot-code-sandbox:production 2>/dev/null || true
 )"
+if [[ "$receipt_kind" == catalog && ( -z "$target_builder_image" || -z "$target_code_sandbox_image" ) ]]; then
+  echo "Catalog recovery requires its builder and code sandbox release images." >&2
+  exit 1
+fi
 # The board's runtime lives under the artifact root the release exported it to.
 cockpit_runtime_dir="$({
   set -a
@@ -1730,7 +1750,7 @@ PY
 )
 verify_cockpit=0
 if [[ "$catalog_preflight" != 0 || "$receipt_kind" == catalog \
-  || ( -n "$abandoned_id" && ( -n "$target_builder_image" || -d "$target/cockpit" ) ) ]]; then
+  || -n "$target_builder_image" || -d "$target/cockpit" ]]; then
   verify_cockpit=1
   verify_rollback_runtime "$target/.cockpit-runtime"
 fi
@@ -1978,19 +1998,27 @@ rollback_browser() (
   if [[ -n "${BROWSER_PROFILE_VERIFICATION_FILE:-}" ]]; then
     compose+=(-f deploy/docker-compose.browser-verification.yml)
   fi
-  services="$("${compose[@]}" config --services)"
+  services="$("${compose[@]}" config --services)" || return 1
   if ! grep -Fxq browser-profile-service <<<"$services"; then
     # A historical code-only target can predate the browser service.
     [[ "$catalog_preflight" == 0 && -z "$receipt_kind" ]] || return 1
-    if [[ "$1" == restore ]]; then
+    if [[ "$1" != check ]]; then
       filters=(--filter "label=com.docker.compose.project=${COMPOSE_PROJECT_NAME:-veetbot}"
         --filter label=com.docker.compose.service=browser-profile-service)
-      running="$(docker ps -q "${filters[@]}")"
-      if [[ -n "$running" ]]; then
+      running="$(docker ps -q "${filters[@]}")" || return 1
+      if [[ "$1" == restore && -n "$running" ]]; then
         while IFS= read -r id; do docker stop "$id"; done <<<"$running"
       fi
-      running="$(docker ps -q "${filters[@]}")"
-      [[ -z "$running" ]]
+      running="$(docker ps -q "${filters[@]}")" || return 1
+      [[ -z "$running" ]] || return 1
+      if [[ "$1" == restore ]]; then
+        record_rollback absent
+      else
+        case "$(sed -n '2p' "$rollback_receipt")" in
+          absent | "publishing absent $target_id") printf '%s\n' absent ;;
+          *) return 1 ;;
+        esac
+      fi
     fi
     return
   fi
@@ -2017,7 +2045,7 @@ print(hashlib.sha256(data).hexdigest())
     [[ "$state" == "true healthy $expected" ]] || return 1
     printf '%s\0' "$target_id" "$id" "$state" "$inputs" | sha256sum | cut -d' ' -f1
   }
-  if [[ "$1" == restore ]]; then
+  if [[ "$1" != check ]]; then
     # A preceding check in this switch may have refreshed the admission.
     if [[ -f "$rollback_receipt" ]]; then browser_state="$(sed -n '2p' "$rollback_receipt")"; fi
     container="$("${compose[@]}" ps -q browser-profile-service)"
@@ -2025,10 +2053,12 @@ print(hashlib.sha256(data).hexdigest())
     if [[ -n "$origin" && "$phase" == ready && "$catalog_preflight" == quiesced ]]; then
       [[ "$origin" == "${previous_target##*/} ${previous_docs_target##*/} ${previous_website_target##*/}" ]] || return 1
     fi
-    if [[ "$phase" == ready || "$phase" == downgraded || "$phase" == source-ready || "$phase" == source-restored ]] && before="$(browser_inputs)" \
+    if [[ "$phase" == ready || "$phase" == downgraded || "$phase" == source-ready || "$phase" == source-restored || ( "$phase" == publishing && "$origin" == "$target_id" ) ]] && before="$(browser_inputs)" \
       && identity="$(browser_identity "$container" "$before")" && [[ "$admitted" == "$identity" ]]; then
+      if [[ "$1" == verify ]]; then printf '%s\n' "$identity"; fi
       return 0
     fi
+    [[ "$1" == restore ]] || { echo "The live browser no longer matches its recorded admission." >&2; return 1; }
     # Remove stale admission before touching a container. Pre-downgrade
     # failures can hand back the candidate; post-downgrade failures resume the switch.
     if [[ "$catalog_preflight" == restore-prepare ]]; then
@@ -2162,145 +2192,150 @@ record_rollback() {
     mv -f -- "$receipt_next" "$rollback_receipt"
   fi
 }
-if test "$catalog_preflight" = 0; then
-  record_rollback
-  rollback_pending=1
-fi
-sudo systemctl stop "${managed_units[@]}"
-if [[ "$catalog_preflight" != 0 ]]; then
-  for unit in "${managed_units[@]}"; do
-    state="$(sudo systemctl show --property ActiveState --value "$unit")"
-    [[ "$state" == inactive ]] || { echo "$unit is still $state." >&2; exit 1; }
-  done
-  remaining="$(sudo systemctl list-units --plain --no-legend --state=active,activating,reloading,deactivating \
-    'veetbot-*.service' 'veetbot-*.socket' 'veetbot-*.timer')"
-  [[ -z "$remaining" ]] || { echo "Stop the remaining Veetbot services or timers: $remaining" >&2; exit 1; }
-  clients="$(rollback_query "SELECT count(*) FROM pg_stat_activity WHERE datname = current_database()
-    AND (backend_type = 'client backend' OR backend_type IS NULL) AND pid <> pg_backend_pid();")"
-  [[ "$clients" == 0 ]] || { echo "Disconnect remaining database clients before changing the catalog schema." >&2; exit 1; }
-  if [[ "$catalog_preflight" == restore-prepare ]]; then
+switch_application() {
+  if test "$catalog_preflight" = 0; then
+    if [[ "$restart_publication" == 1 ]]; then record_rollback reconciling; else record_rollback; fi
+    rollback_pending=1
+  fi
+  sudo systemctl stop "${managed_units[@]}"
+  if [[ "$catalog_preflight" != 0 ]]; then
+    for unit in "${managed_units[@]}"; do
+      state="$(sudo systemctl show --property ActiveState --value "$unit")"
+      [[ "$state" == inactive ]] || { echo "$unit is still $state." >&2; exit 1; }
+    done
+    remaining="$(sudo systemctl list-units --plain --no-legend --state=active,activating,reloading,deactivating \
+      'veetbot-*.service' 'veetbot-*.socket' 'veetbot-*.timer')"
+    [[ -z "$remaining" ]] || { echo "Stop the remaining Veetbot services or timers: $remaining" >&2; exit 1; }
+    clients="$(rollback_query "SELECT count(*) FROM pg_stat_activity WHERE datname = current_database()
+      AND (backend_type = 'client backend' OR backend_type IS NULL) AND pid <> pg_backend_pid();")"
+    [[ "$clients" == 0 ]] || { echo "Disconnect remaining database clients before changing the catalog schema." >&2; exit 1; }
+    if [[ "$catalog_preflight" == restore-prepare ]]; then
+      rollback_browser restore
+      read -r phase digest _ < <(sed -n '2p' "$rollback_receipt")
+      [[ "$digest" =~ ^[0-9a-f]{64}$ ]]
+      record_rollback "source-ready $digest"
+      if [[ -n "$restore_oid" ]]; then
+        [[ "$target_schema_compatibility" == "incompatible 87c6d4a82195 f51e92b047c3" ]] || {
+          echo "Inspect the current source revision and catalog OID before completing the switch." >&2; exit 1;
+        }
+        (
+          cd "$target"
+          set -a
+          . "$environment_file"
+          set +a
+          "$target/.venv/bin/alembic" -x "restore_project_catalogs=$restore_oid" upgrade f51e92b047c3
+        )
+        record_rollback "source-restored $digest"
+      fi
+      echo "Source restoration writers are stopped. Retain the maintenance lock through the database transition."
+      exit 0
+    fi
+  fi
+  if test "$delivery_compatibility" = incompatible; then
+    # Discovery can change on reconnect. An old mapper cannot safely admit even
+    # a Read-only connection whose last recorded catalog showed no send method.
+    unsafe_connections="$(rollback_query "SELECT count(*) FROM mcp_servers
+      WHERE enabled AND owner_managed AND (side_effect = 'external_message'
+        OR (side_effect IN ('none', 'network_read') AND idempotency = 'read_only'));")"
+    case "$unsafe_connections" in
+      0) ;;
+      '' | *[!0-9]*) echo "Could not validate stored connector access." >&2; exit 1 ;;
+      *) echo "Refusing this target while Read-only or Direct messages owner connections are enabled." >&2; exit 1 ;;
+    esac
+  fi
+  unreadable_schedule_revision=""
+  if test "$target_calendar_compatibility" = incompatible; then
+    unreadable_schedule_revision="definition #>> '{cadence,kind}' IN ('MONTHLY','YEARLY')"
+  fi
+  if test "$target_mcp_compatibility" = incompatible; then
+    unreadable_schedule_revision="${unreadable_schedule_revision:+$unreadable_schedule_revision OR }definition -> 'mcp_servers' IS NOT NULL"
+  fi
+  if test -n "$unreadable_schedule_revision"; then
+    incompatible_schedule_revisions="$(rollback_query \
+      "SELECT count(*) FROM schedule_revisions WHERE $unreadable_schedule_revision;")"
+    case "$incompatible_schedule_revisions" in
+      '' | *[!0-9]*)
+        echo "Could not validate stored schedule revisions" >&2
+        exit 1
+        ;;
+    esac
+    if test "$incompatible_schedule_revisions" -ne 0; then
+      echo "Refusing this target: schedule revisions it cannot read exist" >&2
+      exit 1
+    fi
+  fi
+  if test "$catalog_preflight" = prepare; then
+    echo "Writers are stopped for backup. Verify the backup before committing to rollback."
+    exit 0
+  fi
+  if test "$catalog_preflight" = quiesced; then
     rollback_browser restore
-    read -r phase digest _ < <(sed -n '2p' "$rollback_receipt")
-    [[ "$digest" =~ ^[0-9a-f]{64}$ ]]
-    record_rollback "source-ready $digest"
-    if [[ -n "$restore_oid" ]]; then
-      [[ "$target_schema_compatibility" == "incompatible 87c6d4a82195 f51e92b047c3" ]] || {
-        echo "Inspect the current source revision and catalog OID before completing the switch." >&2; exit 1;
-      }
+    if [[ "$park_catalogs" == 1 ]]; then
       (
-        cd "$target"
+        cd "$schema_source"
         set -a
         . "$environment_file"
         set +a
-        "$target/.venv/bin/alembic" -x "restore_project_catalogs=$restore_oid" upgrade f51e92b047c3
+        "$schema_source/.venv/bin/alembic" -x preserve_project_catalogs=1 downgrade 87c6d4a82195
       )
-      record_rollback "source-restored $digest"
+      read -r phase digest _ < <(sed -n '2p' "$rollback_receipt")
+      [[ "$phase" == ready && "$digest" =~ ^[0-9a-f]{64}$ ]]
+      record_rollback "downgraded $digest"
+      echo "Catalogs parked at the predecessor revision. Verify their OIDs before switching."
+      exit 0
     fi
-    echo "Source restoration writers are stopped. Retain the maintenance lock through the database transition."
+    echo "Stored state verified for $target_id. Keep all writers stopped through the downgrade and switch."
     exit 0
   fi
-fi
-if test "$delivery_compatibility" = incompatible; then
-  # Discovery can change on reconnect. An old mapper cannot safely admit even
-  # a Read-only connection whose last recorded catalog showed no send method.
-  unsafe_connections="$(rollback_query "SELECT count(*) FROM mcp_servers
-    WHERE enabled AND owner_managed AND (side_effect = 'external_message'
-      OR (side_effect IN ('none', 'network_read') AND idempotency = 'read_only'));")"
-  case "$unsafe_connections" in
-    0) ;;
-    '' | *[!0-9]*) echo "Could not validate stored connector access." >&2; exit 1 ;;
-    *) echo "Refusing this target while Read-only or Direct messages owner connections are enabled." >&2; exit 1 ;;
-  esac
-fi
-unreadable_schedule_revision=""
-if test "$target_calendar_compatibility" = incompatible; then
-  unreadable_schedule_revision="definition #>> '{cadence,kind}' IN ('MONTHLY','YEARLY')"
-fi
-if test "$target_mcp_compatibility" = incompatible; then
-  unreadable_schedule_revision="${unreadable_schedule_revision:+$unreadable_schedule_revision OR }definition -> 'mcp_servers' IS NOT NULL"
-fi
-if test -n "$unreadable_schedule_revision"; then
-  incompatible_schedule_revisions="$(rollback_query \
-    "SELECT count(*) FROM schedule_revisions WHERE $unreadable_schedule_revision;")"
-  case "$incompatible_schedule_revisions" in
-    '' | *[!0-9]*)
-      echo "Could not validate stored schedule revisions" >&2
-      exit 1
-      ;;
-  esac
-  if test "$incompatible_schedule_revisions" -ne 0; then
-    echo "Refusing this target: schedule revisions it cannot read exist" >&2
-    exit 1
+  if [[ -n "$abandoned_id" ]]; then rollback_browser restore; fi
+  # A release from before ADR-0291 refuses this flag without the credential.
+  if [[ "$restore_source" == 1 && -n "$schedule_environment_backup" ]]; then
+    sudo cp -p "$schedule_environment_backup" "$schedule_environment_file.restore-next"
+    sudo mv -f "$schedule_environment_file.restore-next" "$schedule_environment_file"
   fi
-fi
-if test "$catalog_preflight" = prepare; then
-  echo "Writers are stopped for backup. Verify the backup before committing to rollback."
-  exit 0
-fi
-if test "$catalog_preflight" = quiesced; then
-  rollback_browser restore
-  if [[ "$park_catalogs" == 1 ]]; then
-    (
-      cd "$schema_source"
-      set -a
-      . "$environment_file"
-      set +a
-      "$schema_source/.venv/bin/alembic" -x preserve_project_catalogs=1 downgrade 87c6d4a82195
-    )
-    read -r phase digest _ < <(sed -n '2p' "$rollback_receipt")
-    [[ "$phase" == ready && "$digest" =~ ^[0-9a-f]{64}$ ]]
-    record_rollback "downgraded $digest"
-    echo "Catalogs parked at the predecessor revision. Verify their OIDs before switching."
-    exit 0
+  if test "$target_mcp_compatibility" = incompatible \
+    && test -f "$schedule_environment_file" \
+    && test "$(awk -F= '$1 == "AGENT_SVP_ENABLED" { value = $2 } END { print value }' \
+      "$schedule_environment_file")" = 1; then
+    if ! test -f "$schedule_backup_path"; then
+      sudo cp -p "$schedule_environment_file" "$schedule_backup_path.next"
+      sudo mv -f "$schedule_backup_path.next" "$schedule_backup_path"
+    fi
+    schedule_environment_backup="$schedule_backup_path"
+    awk -F= '$1 != "AGENT_SVP_ENABLED"' "$schedule_environment_backup" \
+      | sudo tee "$schedule_environment_file" >/dev/null
   fi
-  echo "Stored state verified for $target_id. Keep all writers stopped through the downgrade and switch."
-  exit 0
-fi
-if [[ -n "$abandoned_id" ]]; then rollback_browser restore; fi
-# A release from before ADR-0291 refuses this flag without the credential.
-if [[ "$restore_source" == 1 && -n "$schedule_environment_backup" ]]; then
-  sudo cp -p "$schedule_environment_backup" "$schedule_environment_file.restore-next"
-  sudo mv -f "$schedule_environment_file.restore-next" "$schedule_environment_file"
-fi
-if test "$target_mcp_compatibility" = incompatible \
-  && test -f "$schedule_environment_file" \
-  && test "$(awk -F= '$1 == "AGENT_SVP_ENABLED" { value = $2 } END { print value }' \
-    "$schedule_environment_file")" = 1; then
-  if ! test -f "$schedule_backup_path"; then
-    sudo cp -p "$schedule_environment_file" "$schedule_backup_path.next"
-    sudo mv -f "$schedule_backup_path.next" "$schedule_backup_path"
+  ln -s "$target" "$app_next"
+  docker tag "agent-core-sandbox:$target_id" agent-core-sandbox:production
+  if test -n "$target_builder_image"; then
+    docker tag "$target_builder_image" veetbot-cockpit-builder:production
   fi
-  schedule_environment_backup="$schedule_backup_path"
-  awk -F= '$1 != "AGENT_SVP_ENABLED"' "$schedule_environment_backup" \
-    | sudo tee "$schedule_environment_file" >/dev/null
-fi
-ln -s "$target" "$app_next"
-ln -s "$docs_target" "$docs_next"
-ln -s "$website_target" "$website_next"
-docker tag "agent-core-sandbox:$target_id" agent-core-sandbox:production
-if test -n "$target_builder_image"; then
-  docker tag "$target_builder_image" veetbot-cockpit-builder:production
-fi
-if test -n "$target_code_sandbox_image"; then
-  docker tag "$target_code_sandbox_image" veetbot-code-sandbox:production
-fi
-mv -Tf "$app_next" /opt/veetbot/current
-app_next=""
-# The board's runtime manifest follows the application back; its
-# content-addressed assets are never removed, so the target's are still there.
-if test -f "$target/.cockpit-runtime/manifest.json"; then
-  cp "$target/.cockpit-runtime/manifest.json" "$cockpit_runtime_dir/.manifest.json.next"
-  mv -f "$cockpit_runtime_dir/.manifest.json.next" "$cockpit_runtime_dir/manifest.json"
-fi
-publish_public_surfaces() {
-  mv -Tf "$docs_next" /opt/veetbot/shared/docs/current
-  docs_next=""
-  mv -Tf "$website_next" /opt/veetbot/shared/website/current
-  website_next=""
+  if test -n "$target_code_sandbox_image"; then
+    docker tag "$target_code_sandbox_image" veetbot-code-sandbox:production
+  fi
+  mv -Tf "$app_next" /opt/veetbot/current
+  app_next=""
+  # The board's runtime manifest follows the application back; its
+  # content-addressed assets are never removed, so the target's are still there.
+  if test -f "$target/.cockpit-runtime/manifest.json"; then
+    cp "$target/.cockpit-runtime/manifest.json" "$cockpit_runtime_dir/.manifest.json.next"
+    mv -f "$cockpit_runtime_dir/.manifest.json.next" "$cockpit_runtime_dir/manifest.json"
+  fi
+  if [[ -n "$abandoned_id" ]]; then rollback_browser restore; fi
+  sudo systemctl restart "${managed_units[@]}"
 }
-if [[ -z "$abandoned_id" ]]; then publish_public_surfaces; fi
-if [[ -n "$abandoned_id" ]]; then rollback_browser restore; fi
-sudo systemctl restart "${managed_units[@]}"
+if [[ "$catalog_preflight" == 0 && "$restart_publication" == 0 && "$browser_state" =~ $publication_pattern && "${BASH_REMATCH[2]}" == "$target_id" ]]; then
+  [[ "$previous_target" == "$target" ]]
+  # Publication retries only inspect the selected application and its release tags.
+  for image in agent-core-sandbox "${target_builder_image%:*}" "${target_code_sandbox_image%:*}"; do
+    [[ -n "$image" ]] || continue
+    expected_image="$(docker image inspect --format '{{.Id}}' "$image:$target_id")"
+    live_image="$(docker image inspect --format '{{.Id}}' "$image:production")"
+    [[ -n "$expected_image" && "$live_image" == "$expected_image" ]] || { echo "Restore the runtime image for $image." >&2; exit 1; }
+  done
+else
+  switch_application
+fi
 verify_running_release "$target"
 
 if [[ "$verify_cockpit" == 1 ]]; then
@@ -2308,10 +2343,16 @@ if [[ "$verify_cockpit" == 1 ]]; then
   verify_rollback_runtime "$cockpit_runtime_dir"
 fi
 if [[ -n "$abandoned_id" ]]; then
-  # The application is verified. Keep it serving if public publication needs a retry.
+  identity="$(rollback_browser verify)"
+  record_rollback "publishing $identity $target_id"
   rollback_pending=0
-  publish_public_surfaces
 fi
+ln -s "$docs_target" "$docs_next"
+ln -s "$website_target" "$website_next"
+mv -Tf "$docs_next" /opt/veetbot/shared/docs/current
+docs_next=""
+mv -Tf "$website_next" /opt/veetbot/shared/website/current
+website_next=""
 test "$(cat /opt/veetbot/shared/docs/current/release.txt)" = "$target_id"
 test "$(cat /opt/veetbot/shared/website/current/release.txt)" = "$target_id"
 rm -f -- "$health_headers"
@@ -2340,8 +2381,8 @@ up to 180 one-second attempts, the same budget as `release.sh`, because the API
 refuses connections until it has started. The matching documentation
 releases are preconditions, so a missing or mismatched `release.txt` fails before
 any symlink changes. Image validation and tagging also precede all three pointer
-switches. If either public-surface switch, service restart, or readiness check
-fails, the exit trap restores all three previous pointers and the previous production image tag,
+switches. For an ordinary code-only rollback, if either public-surface switch,
+service restart, or readiness check fails, the exit trap restores all three previous pointers and the previous production image tag,
 then checks the previous release's pinned database revision. A compatible release
 restarts and must verify its API identity and running units. A mismatched or
 unverified revision leaves the managed units stopped for operator recovery.

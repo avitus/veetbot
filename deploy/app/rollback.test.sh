@@ -140,6 +140,11 @@ write_stub mv '
     shift
     source="$1"
     target="$2"
+    if [[ "${VEETBOT_TEST_ENFORCE_PUBLICATION_ORDER:-0}" == 1 && "$target" == "$VEETBOT_TEST_DOCS_CURRENT" ]]; then
+      if [[ -f "$VEETBOT_TEST_SERVICES_STOPPED" ]] || ! grep -Fq "systemctl is-active --quiet veetbot-api" "$VEETBOT_TEST_LOG"; then
+        echo "Publishing before the target API was verified" >&2; exit 1
+      fi
+    fi
     if [[ "${VEETBOT_TEST_FAIL_DOCS_SWITCH_ONCE:-0}" == 1 \
       && "$target" == "$VEETBOT_TEST_DOCS_CURRENT" \
       && ! -e "$VEETBOT_TEST_FAIL_MARKER" ]]; then
@@ -172,6 +177,7 @@ write_stub docker '
   if [[ "${1:-}" == image && "${2:-}" == inspect && " $* " == *" $builder:"* ]]; then
     # A release from before Milestone 35 has no builder image to roll back to.
     if [[ "${3:-}" == --format ]]; then
+      if [[ "${5:-}" == "$builder:$VEETBOT_TEST_TARGET_ID" ]]; then echo target-builder-id; exit 0; fi
       [[ "${5:-}" == "$builder:production" && -f "$VEETBOT_TEST_BUILDER_STATE" ]]
       cat "$VEETBOT_TEST_BUILDER_STATE"
     else
@@ -189,6 +195,7 @@ write_stub docker '
   elif [[ "${1:-}" == image && "${2:-}" == inspect && " $* " == *" veetbot-code-sandbox:"* ]]; then
     # A release from before ADR-0281 has no code sandbox image to roll back to.
     if [[ "${3:-}" == --format ]]; then
+      if [[ "${5:-}" == "veetbot-code-sandbox:$VEETBOT_TEST_TARGET_ID" ]]; then echo target-code-sandbox-id; exit 0; fi
       [[ "${5:-}" == veetbot-code-sandbox:production && -f "$VEETBOT_TEST_CODE_SANDBOX_STATE" ]]
       cat "$VEETBOT_TEST_CODE_SANDBOX_STATE"
     else
@@ -214,6 +221,7 @@ write_stub docker '
   elif [[ "${1:-}" == image && "${2:-}" == inspect ]]; then
     shift 2
     if [[ "${1:-}" == --format ]]; then
+      if [[ "${3:-}" == "agent-core-sandbox:$VEETBOT_TEST_TARGET_ID" ]]; then echo target-image-id; exit 0; fi
       [[ "${3:-}" == agent-core-sandbox:production ]]
       cat "$VEETBOT_TEST_DOCKER_STATE"
     else
@@ -297,6 +305,7 @@ write_stub systemctl '
     : >"$VEETBOT_TEST_SERVICES_STOPPED"
   elif [[ "${1:-}" == restart ]]; then
     current="$(/usr/bin/readlink "$VEETBOT_TEST_APP_CURRENT")"
+    printf "restarted release %s\n" "${current##*/}" >>"$VEETBOT_TEST_LOG"
     [[ "${VEETBOT_TEST_FAIL_RESTART:-0}" != 1 ]] || exit 1
     ln -sfn "$current" "$VEETBOT_TEST_PROCESS_CWD"
     rm -f -- "$VEETBOT_TEST_SERVICES_STOPPED"
@@ -569,10 +578,23 @@ for root in "$DOCS_ROOT" "$WEBSITE_ROOT"; do
   [[ "$(readlink -f "$root/current")" == "$root/releases/$PREVIOUS_ID" ]]
 done
 rm -f -- "$FAIL_MARKER"
+cp "$ENV_FILE" "$ENV_FILE.rotated" && mv "$ENV_FILE.rotated" "$ENV_FILE"
+: >"$LOG_FILE"
+if VEETBOT_TEST_BROWSER_REFUSAL=1 run_rollback; then echo "Published despite changed browser inputs" >&2; exit 1; fi
+[[ ! -f "$SERVICES_STOPPED" && -f "$receipt" ]] || { echo "Publication retry stopped the serving application" >&2; exit 1; }
+if grep -Eq '^systemctl (stop|restart) ' "$LOG_FILE"; then echo "Disturbed serving units on a publication-only retry" >&2; exit 1; fi
+if ! VEETBOT_RESTART_PUBLICATION_TARGET=1 VEETBOT_TEST_FAIL_WEBSITE_SWITCH_ONCE=1 run_rollback; then
+  [[ -f "$WEBSITE_FAIL_MARKER" && ! -f "$SERVICES_STOPPED" && -f "$receipt" ]]
+else
+  echo "Ignored a failed website publication" >&2; exit 1
+fi
+rm -f -- "$WEBSITE_FAIL_MARKER"
+: >"$LOG_FILE"
 if ! VEETBOT_TEST_BROWSER_REFUSAL=1 run_rollback; then
   echo "Final cutover recreated the already admitted healthy browser" >&2
   exit 1
 fi
+if grep -Eq '^systemctl (stop|restart) ' "$LOG_FILE"; then echo "Restarted a verified release to publish the website" >&2; exit 1; fi
 cmp "$staged_runtime/manifest.json" "$runtime/manifest.json"
 [[ ! -f "$receipt" ]]
 # Exercise the explicit restoration of a previously healthy source. The stub
@@ -585,6 +607,13 @@ requiesce_source() (
     VEETBOT_TEST_TARGET_SCHEMA_COMPATIBILITY="incompatible 87c6d4a82195 f51e92b047c3" run_rollback
 )
 rm -f -- "$SERVICES_STOPPED"
+for missing in VEETBOT_TEST_TARGET_HAS_BUILDER VEETBOT_TEST_TARGET_HAS_CODE_SANDBOX; do
+  if (export "$missing=0"; requiesce_source); then echo "Prepared a source with missing runtime images" >&2; exit 1; fi
+  if (export "$missing=0"; VEETBOT_RESTORE_CATALOG_SOURCE=1 VEETBOT_TEST_RESTORED_CATALOGS=1 run_rollback); then
+    echo "Restored a source with missing runtime images" >&2; exit 1
+  fi
+  [[ ! -f "$SERVICES_STOPPED" && -f "$receipt" ]]
+done
 if VEETBOT_TEST_RESTORING_SUPPORTED=0 requiesce_source; then echo "Admitted a source without atomic catalog restoration" >&2; exit 1; fi
 [[ ! -f "$SERVICES_STOPPED" ]]
 if VEETBOT_TEST_UNSTOPPED_UNIT=1 requiesce_source; then echo "Accepted a running destination writer" >&2; exit 1; fi
@@ -671,7 +700,7 @@ else
 fi
 grep -Fq 'Keep services stopped' "$TEST_ROOT/downgraded-fallback.out"
 [[ -f "$SERVICES_STOPPED" ]]
-if grep -q '^systemctl restart ' "$LOG_FILE"; then
+if grep -Fxq "restarted release $PREVIOUS_ID" "$LOG_FILE"; then
   echo "The schema-incompatible outgoing release restarted" >&2
   exit 1
 fi
@@ -729,7 +758,7 @@ if VEETBOT_TEST_TARGET_MCP_COMPATIBILITY=incompatible \
 fi
 grep -Fq 'tee '"$SCHEDULE_ENV_FILE" "$LOG_FILE"
 grep -Fxq 'AGENT_SVP_ENABLED=1' "$SCHEDULE_ENV_FILE"
-if grep -Fxq 'schedule flag at restart: 0' "$LOG_FILE"; then
+if [[ "$(grep '^schedule flag at restart:' "$LOG_FILE" | tail -n 1)" != "schedule flag at restart: 1" ]]; then
   printf 'the current release restarted without its schedule flag\n' >&2
   exit 1
 fi
@@ -833,7 +862,7 @@ fi
 # more than a minute to bind. The runbook waits for it instead of reverting on
 # the first refused connection.
 : >"$LOG_FILE"
-if ! VEETBOT_TEST_HEALTH_REFUSALS=120 run_rollback >"$TEST_ROOT/slow-start.out" 2>&1; then
+if ! VEETBOT_TEST_ENFORCE_PUBLICATION_ORDER=1 VEETBOT_TEST_HEALTH_REFUSALS=120 run_rollback >"$TEST_ROOT/slow-start.out" 2>&1; then
   tail -n 5 "$TEST_ROOT/slow-start.out" >&2
   printf 'rollback reverted while the restarted API was still starting\n' >&2
   exit 1

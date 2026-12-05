@@ -799,8 +799,8 @@ def test_manual_rollback_keeps_documentation_and_application_releases_aligned() 
     restart_position = manual.rindex("sudo systemctl restart")
     validation_position = manual.index('verify_running_release "$target"')
     assert manual.index(app_switch) < restart_position < validation_position
-    assert manual.index(docs_switch) < restart_position < validation_position
-    assert manual.index(website_switch) < restart_position < validation_position
+    assert validation_position < manual.index(docs_switch)
+    assert validation_position < manual.index(website_switch)
     assert validation_position < manual.rindex("rollback_pending=0")
 
 
