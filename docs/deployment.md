@@ -1209,7 +1209,11 @@ without restarting anything, and `deploy-nginx` then ships the documentation,
 website, and proxy configuration that the failure skipped.
 
 If a failure occurs before the application switch after migration has been
-attempted, the release checks the outgoing interpreter's database head. When
+attempted, the release checks the outgoing interpreter's database head. The
+candidate records migration and worker-stop intent on disk before each operation.
+A retry holds the server lock across staging and activation, reuses the
+original checksum-identified candidate, and checks the outgoing database head
+again before recovery, even if the previous deploy process was interrupted. When
 that check fails, the run workers stay stopped and the staged candidate is
 retained. Keep other writers quiescent, restore database connectivity, inspect
 the actual revision and rerun `deploy-app` for the same release to roll forward.

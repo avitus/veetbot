@@ -128,14 +128,28 @@ CODE_SANDBOX_PRODUCTION_IMAGE="$CODE_SANDBOX_REPOSITORY:production"
 PROFILE_RELEASE_IMAGE="$PROFILE_REPOSITORY:$RELEASE_ID"
 PREVIOUS_RELEASE=""
 PROMOTED=0
-WORKERS_STOPPED=0
-MIGRATION_ATTEMPTED=0
+WORKER_MARKER="$STAGE/.workers-stopped"
+MIGRATION_MARKER="$STAGE/.migration-attempt"
 PROFILE_UPDATE_ATTEMPTED=0
 HEALTH_HEADERS=""
 
 mkdir -p "$RELEASES_DIR" "$SHARED_DIR/uv-cache"
 [[ -d "$STAGE" ]] || fail "staged release does not exist: $STAGE"
 [[ -f "$ENV_FILE" ]] || fail "production environment does not exist: $ENV_FILE"
+
+outgoing_schema_ready() (
+  [[ -n "$PREVIOUS_RELEASE" && -d "$PREVIOUS_RELEASE" ]] || return 1
+  cd "$PREVIOUS_RELEASE" || return 1
+  set -a
+  # shellcheck disable=SC1090
+  . "$ENV_FILE" || return 1
+  set +a
+  timeout --kill-after=5s 30s "$PREVIOUS_RELEASE/.venv/bin/alembic" current --check-heads
+)
+
+stop_run_workers() {
+  touch "$WORKER_MARKER" && sudo systemctl stop veetbot-worker veetbot-async-worker
+}
 
 cleanup() {
   local status=$? keep_stage=0
@@ -146,19 +160,16 @@ cleanup() {
   if [[ -n "$HEALTH_HEADERS" ]]; then
     rm -f -- "$HEALTH_HEADERS"
   fi
-  if (( status != 0 && PROMOTED == 0 && MIGRATION_ATTEMPTED == 1 )) && [[ -n "$PREVIOUS_RELEASE" ]]; then
-    if ! (
-      cd "$PREVIOUS_RELEASE" &&
-      timeout --kill-after=5s 30s "$PREVIOUS_RELEASE/.venv/bin/alembic" current --check-heads
-    ); then
+  if (( status != 0 && PROMOTED == 0 )) && [[ -f "$MIGRATION_MARKER" ]]; then
+    if ! outgoing_schema_ready; then
       keep_stage=1
-      WORKERS_STOPPED=0
-      sudo systemctl stop veetbot-worker veetbot-async-worker || \
-        printf 'Could not stop the run workers; inspect systemd immediately.\n' >&2
+      if [[ -n "$PREVIOUS_RELEASE" ]]; then
+        stop_run_workers || printf 'Could not stop the run workers. Inspect systemd immediately.\n' >&2
+      fi
       printf 'Outgoing database revision is incompatible or unverifiable. Candidate retained at %s.\n' "$STAGE" >&2
       printf 'Keep writers quiescent, restore connectivity, and retry deploy-app to roll forward.\n' >&2
     fi
-    if (( PROFILE_UPDATE_ATTEMPTED == 1 )); then
+    if (( PROFILE_UPDATE_ATTEMPTED == 1 )) && [[ -n "$PREVIOUS_RELEASE" ]]; then
       (
         cd "$PREVIOUS_RELEASE" &&
         export BROWSER_PROFILE_SERVICE_IMAGE="$PROFILE_REPOSITORY:${PREVIOUS_RELEASE##*/}" &&
@@ -166,9 +177,11 @@ cleanup() {
       ) || printf 'Outgoing browser profile service requires recovery.\n' >&2
     fi
   fi
-  if (( status != 0 && PROMOTED == 0 && WORKERS_STOPPED == 1 )); then
-    sudo systemctl restart veetbot-worker veetbot-async-worker || \
-      printf 'warning: could not restart the previous run workers\n' >&2
+  if (( status != 0 && PROMOTED == 0 && keep_stage == 0 )) && [[ -f "$WORKER_MARKER" ]]; then
+    if ! sudo systemctl restart veetbot-worker veetbot-async-worker; then
+      keep_stage=1
+      printf 'Could not restart the previous run workers. Candidate retained at %s.\n' "$STAGE" >&2
+    fi
   fi
   if (( status != 0 && PROMOTED == 0 && keep_stage == 0 )) && [[ -d "$STAGE" ]]; then
     local active=""
@@ -193,9 +206,10 @@ cleanup() {
   fi
   exit "$status"
 }
-trap cleanup EXIT
-
-exec 9>"$SHARED_DIR/deploy.lock"
+# CI holds this same lock across staging and activation. Direct invocations acquire it here.
+if [[ ! /dev/fd/9 -ef "$SHARED_DIR/deploy.lock" ]]; then
+  exec 9>"$SHARED_DIR/deploy.lock"
+fi
 printf 'Waiting up to %ss for the Veetbot deployment lock...\n' "$LOCK_WAIT_SECS"
 flock -w "$LOCK_WAIT_SECS" 9 || fail "timed out waiting for the deployment lock"
 
@@ -203,12 +217,19 @@ ACTIVE_RELEASE="$(readlink -f "$CURRENT" 2>/dev/null || true)"
 ACTIVE_RELEASE_ID="$(basename "$ACTIVE_RELEASE" 2>/dev/null || true)"
 RELEASE_TIMESTAMP="${RELEASE_ID:0:15}"
 ACTIVE_RELEASE_TIMESTAMP="${ACTIVE_RELEASE_ID:0:15}"
+if [[ "$RELEASE_ID" == "$ACTIVE_RELEASE_ID" ]]; then
+  fail "refusing to modify the active release in place: $RELEASE_ID"
+fi
+if [[ -L "$CURRENT" ]]; then
+  PREVIOUS_RELEASE="$ACTIVE_RELEASE"
+fi
+trap cleanup EXIT
 if [[ "$ACTIVE_RELEASE_ID" =~ $RELEASE_PATTERN \
   && "$RELEASE_TIMESTAMP" < "$ACTIVE_RELEASE_TIMESTAMP" ]]; then
   fail "refusing stale release $RELEASE_ID because $ACTIVE_RELEASE_ID is already active"
 fi
-if [[ "$RELEASE_ID" == "$ACTIVE_RELEASE_ID" ]]; then
-  fail "refusing to modify the active release in place: $RELEASE_ID"
+if [[ -f "$MIGRATION_MARKER" && -n "$PREVIOUS_RELEASE" ]] && ! outgoing_schema_ready; then
+  stop_run_workers || fail "could not quiesce the incompatible outgoing workers"
 fi
 
 for required in \
@@ -247,10 +268,6 @@ for required in \
   scripts/check_production_deployment.py; do
   [[ -f "$STAGE/$required" ]] || fail "staged release is missing $required"
 done
-
-if [[ -L "$CURRENT" ]]; then
-  PREVIOUS_RELEASE="$ACTIVE_RELEASE"
-fi
 
 umask 027
 printf 'VEETBOT_RELEASE_ID=%s\nAGENT_EXECUTION_SERVICE_SOCKET=%s\n' \
@@ -530,7 +547,7 @@ export AGENT_SANDBOX_IMAGE="$RELEASE_IMAGE"
 export AGENT_COCKPIT_BUILDER_IMAGE="$BUILDER_RELEASE_IMAGE"
 export AGENT_CODE_SANDBOX_IMAGE="$CODE_SANDBOX_RELEASE_IMAGE"
 "$STAGE/.venv/bin/python" scripts/check_production_deployment.py --skip-database
-MIGRATION_ATTEMPTED=1
+touch "$MIGRATION_MARKER"
 "$STAGE/.venv/bin/alembic" -x "verify_project_catalogs=${AGENT_RECORDS_ENABLED:-0}" upgrade head
 if [[ "${AGENT_SCHEDULE_WORKER_ENABLED:-0}" == "1" ]]; then
   if ! (
@@ -571,8 +588,7 @@ fi
 if [[ -n "$PREVIOUS_RELEASE" ]]; then
   # Only these workers create provider pins. Stop both before checking again:
   # a run may have pinned the old registry since the live preflight above.
-  WORKERS_STOPPED=1
-  sudo systemctl stop veetbot-worker veetbot-async-worker
+  stop_run_workers
 fi
 "$STAGE/.venv/bin/python" scripts/check_provider_pins.py || fail \
   "the staged provider registry cannot resume active runs"
@@ -773,6 +789,7 @@ if [[ -n "$PREVIOUS_RELEASE" ]]; then
   rm -f -- "$PREVIOUS_RELEASE/.venv/recall-handoff-attempt"
 fi
 
+rm -f -- "$MIGRATION_MARKER" "$WORKER_MARKER"
 kept=0
 while IFS= read -r candidate; do
   [[ "$candidate" =~ $RELEASE_PATTERN ]] || continue

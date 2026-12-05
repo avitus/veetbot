@@ -372,6 +372,10 @@ make_stage() {
   printf '#!/usr/bin/env bash\nprintf "python %%s\\n" "$*" >>"$VEETBOT_TEST_LOG"\nprintf "execution socket %%s\\n" "${AGENT_EXECUTION_SERVICE_SOCKET:-missing}" >>"$VEETBOT_TEST_LOG"\nprintf "cockpit builder image %%s\\n" "${AGENT_COCKPIT_BUILDER_IMAGE:-missing}" >>"$VEETBOT_TEST_LOG"\nprintf "code sandbox image %%s\\n" "${AGENT_CODE_SANDBOX_IMAGE:-missing}" >>"$VEETBOT_TEST_LOG"\nif [[ "${VEETBOT_TEST_FAIL_SCHEDULE_PERMISSION:-0}" == 1 && "$*" == "-m scripts.check_schedule_database_permissions" ]]; then exit 1; fi\n' \
     >"$stage/.venv/bin/python"
   cat >>"$stage/.venv/bin/alembic" <<'ALEMBIC_STUB'
+if [[ "${VEETBOT_TEST_KILL_AT_MIGRATION:-0}" == 1 && "$*" == *'upgrade head' ]]; then
+  kill -KILL "$PPID"
+  exit 1
+fi
 if [[ "${VEETBOT_TEST_CATALOG_REFUSAL:-}" == preserved && "$*" == *project_catalogs* ]]; then
   echo "Unusable preserved catalog" >&2
   exit 1
@@ -705,6 +709,36 @@ assert_log_lacks 'sudo systemctl restart veetbot-worker veetbot-async-worker'
 assert_log_lacks 'profile deployment '
 grep -Fq 'roll forward' "$TEST_ROOT/recover-migration.out"
 [[ -d "$DEPLOY_ROOT/releases/$catalog_refusal_id" ]]
+: >"$LOG_FILE"
+if VEETBOT_TEST_OUTGOING_REVISION_MISMATCH=1 VEETBOT_TEST_CATALOG_REFUSAL=preserved \
+    run_release "$catalog_refusal_id" >"$TEST_ROOT/recovery-retry.out" 2>&1; then
+  echo "The early retry refusal unexpectedly succeeded" >&2
+  exit 1
+fi
+[[ -d "$DEPLOY_ROOT/releases/$catalog_refusal_id" ]] || {
+  echo "A retry discarded the only staged migration recovery candidate" >&2
+  exit 1
+}
+assert_log_lacks 'sudo systemctl restart veetbot-worker veetbot-async-worker'
+rm -rf -- "$DEPLOY_ROOT/releases/$catalog_refusal_id"
+
+# Losing the deploy process bypasses its EXIT trap. The next attempt still
+# consults the outgoing revision, including before a failing build canary.
+make_stage "$catalog_refusal_id"
+if VEETBOT_TEST_KILL_AT_MIGRATION=1 run_release "$catalog_refusal_id" \
+    >"$TEST_ROOT/interrupted.out" 2>&1; then
+  echo "The interrupted release unexpectedly succeeded" >&2
+  exit 1
+fi
+: >"$LOG_FILE"
+if VEETBOT_TEST_OUTGOING_REVISION_MISMATCH=1 VEETBOT_TEST_CANARY_FAILS=1 \
+    run_release "$catalog_refusal_id" >"$TEST_ROOT/interrupted-retry.out" 2>&1; then
+  echo "The interrupted release unexpectedly passed the canary" >&2
+  exit 1
+fi
+[[ -d "$DEPLOY_ROOT/releases/$catalog_refusal_id" ]]
+grep -Fq 'sudo systemctl stop veetbot-worker veetbot-async-worker' "$LOG_FILE"
+assert_log_lacks 'sudo systemctl restart veetbot-worker veetbot-async-worker'
 rm -rf -- "$DEPLOY_ROOT/releases/$catalog_refusal_id"
 
 # A builder image that cannot build offline under gVisor fails the release
