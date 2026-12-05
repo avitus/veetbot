@@ -34,13 +34,19 @@ def run_migrations_offline() -> None:
 
 
 def do_run_migrations(connection: Connection) -> None:
-    verify = context.get_x_argument(as_dictionary=True).get("verify_project_catalogs", "0")
-    verify_catalogs = verify.strip() == "1"
-    if verify_catalogs:
+    arguments = context.get_x_argument(as_dictionary=True)
+    verify_catalogs = arguments.get("verify_project_catalogs", "0").strip() == "1"
+    if "verify_project_catalogs" in arguments:
         # Older upgrades can contain an autocommit step. Check any imported
         # catalogs before running those migrations as well.
         with connection.begin():
-            if connection.scalar(text("SELECT to_regnamespace('veetbot_projects') IS NOT NULL")):
+            if connection.scalar(
+                text("SELECT to_regnamespace('veetbot_projects_parked') IS NOT NULL")
+            ):
+                raise RuntimeError("Restore veetbot_projects_parked before promoting a release")
+            if verify_catalogs and connection.scalar(
+                text("SELECT to_regnamespace('veetbot_projects') IS NOT NULL")
+            ):
                 require_project_catalogs(connection)
     context.configure(connection=connection, target_metadata=target_metadata)
     with context.begin_transaction():

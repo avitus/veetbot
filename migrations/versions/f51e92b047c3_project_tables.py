@@ -9,6 +9,13 @@ depends_on = None
 
 
 def upgrade() -> None:
+    op.execute("""
+        DO $$ BEGIN
+            IF to_regnamespace('veetbot_projects_parked') IS NOT NULL THEN
+                RAISE EXCEPTION 'Restore veetbot_projects_parked before upgrading';
+            END IF;
+        END $$
+    """)
     op.execute("CREATE SCHEMA IF NOT EXISTS veetbot_projects")
     op.execute("REVOKE ALL ON SCHEMA veetbot_projects FROM PUBLIC")
 

@@ -209,7 +209,7 @@ from agent_core.adapters.persistence.persona_repositories import (
 )
 from agent_core.adapters.persistence.project_tables import (
     PostgresProjectTables,
-    require_project_catalogs,
+    serving_project_catalogs_ready,
 )
 from agent_core.adapters.persistence.projections import (
     PostgresSessionHistoryRepository,
@@ -7796,6 +7796,14 @@ async def build(
     media_enabled = (
         media_provider_override is not None or "tensorscale" in effective_settings.credentials
     )
+    project_table_tools = ("records.write_table", "records.read_table")
+    catalogs_available = False
+    if storage == "postgres" and effective_settings.records_enabled:
+        catalogs_available = await serving_project_catalogs_ready(
+            effective_settings.database_url, effective_principal
+        )
+        if not catalogs_available:
+            logger.warning("project_table_tools_unavailable")
     default_enabled_tools = [
         "math.calculate",
         "conversation.ask_user",
@@ -7882,7 +7890,7 @@ async def build(
         ),
         *(
             [
-                *(["records.write_table", "records.read_table"] if storage == "postgres" else []),
+                *(project_table_tools if catalogs_available else ()),
                 RecordsListTool.spec.name,
                 RecordsQueryTool.spec.name,
                 RecordsAppendTool.spec.name,
@@ -7926,8 +7934,7 @@ async def build(
             SCHEDULE_CANCEL_TOOL_NAME,
             SUBSCRIPTIONS_TOOL_NAME,
             UNSUBSCRIBE_TOOL_NAME,
-            "records.write_table",
-            "records.read_table",
+            *project_table_tools,
             # Declaring or deleting a series and the reviewed import are rare and
             # ask the owner first, so they wait in the index; listing, querying and
             # appending stay direct. A refused append names records.import.
@@ -7949,6 +7956,8 @@ async def build(
         if name in default_enabled_tools
     ]
     agent_tools = enabled_tools if enabled_tools is not None else default_enabled_tools
+    if enabled_tools is not None and not catalogs_available:
+        agent_tools = [name for name in enabled_tools if name not in project_table_tools]
     agent = AgentSpec(
         id=DEFAULT_AGENT_ID if storage == "postgres" else effective_ids.new_id(),
         version=(
@@ -8079,9 +8088,6 @@ async def build(
             )
             engine = create_engine(effective_settings.database_url)
             await assert_schema_revision(engine)
-            if effective_settings.records_enabled:
-                async with engine.connect() as conn:
-                    await conn.run_sync(require_project_catalogs)
             if effective_settings.memory_semantic_index_enabled or model_metadata_only:
                 from agent_core.adapters.persistence.recall_schema import capture_recall_schema
 
@@ -8243,7 +8249,9 @@ async def build(
                 )
                 one_click_transport = HttpOneClickTransport(unsubscribe_proxy.url)
         composition, model_providers = await _compose(
-            project_tables=PostgresProjectTables(engine) if engine is not None else None,
+            project_tables=PostgresProjectTables(engine)
+            if catalogs_available and engine is not None
+            else None,
             publication_guard=ProposalSweepGuard(engine),
             storage=storage,
             recall_schema_sha256=recall_schema_sha256,

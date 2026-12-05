@@ -168,14 +168,42 @@ async def test_migration_preserves_preexisting_catalogs_and_refuses_loss() -> No
             await store.write(principal(), "clips", [{"key": "one", "fields": {"frames": 100}}])
             checked_upgrade = ("-x", "verify_project_catalogs=1", "upgrade", "head")
             async with engine.begin() as conn:
-                await conn.execute(text("CREATE TABLE veetbot_projects.unusable (id integer)"))
+                table = (
+                    await conn.execute(
+                        text("SELECT tablename FROM pg_tables WHERE schemaname='veetbot_projects'")
+                    )
+                ).scalar_one()
+                await conn.execute(
+                    text(f'ALTER TABLE veetbot_projects."{table}" DISABLE ROW LEVEL SECURITY')
+                )
             failed = migrate(*checked_upgrade)
             assert failed.returncode != 0 and "project catalog preflight" in failed.stderr
             async with engine.begin() as conn:
                 assert await conn.scalar(text("SELECT version_num FROM alembic_version")) == (
                     "87c6d4a82195"
                 )
-                await conn.execute(text("DROP TABLE veetbot_projects.unusable"))
+                await conn.execute(
+                    text(f'ALTER TABLE veetbot_projects."{table}" ENABLE ROW LEVEL SECURITY')
+                )
+                await conn.execute(
+                    text("ALTER SCHEMA veetbot_projects RENAME TO veetbot_projects_parked")
+                )
+            for args in (
+                ("upgrade", "head"),
+                ("-x", "verify_project_catalogs=0", "upgrade", "head"),
+                checked_upgrade,
+            ):
+                parked = migrate(*args)
+                assert parked.returncode != 0 and "veetbot_projects_parked" in parked.stderr
+            async with engine.begin() as conn:
+                assert (
+                    await conn.scalar(text("SELECT version_num FROM alembic_version"))
+                    == "87c6d4a82195"
+                )
+                assert await conn.scalar(text("SELECT to_regnamespace('veetbot_projects') IS NULL"))
+                await conn.execute(
+                    text("ALTER SCHEMA veetbot_projects_parked RENAME TO veetbot_projects")
+                )
             upgraded = migrate(*checked_upgrade)
             assert upgraded.returncode == 0, upgraded.stderr
             refused = migrate("downgrade", "87c6d4a82195")
@@ -257,6 +285,7 @@ async def test_release_preflight_refuses_an_unusable_preserved_catalog(
     import shutil
 
     from agent_core.config import AuthMode, DeploymentMode, SandboxMechanism
+    from agent_core.policy.scopes import PLATFORM_SCOPES
     from scripts import check_production_deployment as check
 
     settings = replace(
@@ -298,9 +327,22 @@ async def test_release_preflight_refuses_an_unusable_preserved_catalog(
         runtime = replace(database_settings(), database_url=catalog_database)
         async with build(settings=replace(runtime, records_enabled=False), storage="postgres"):
             pass
-        with pytest.raises(ProjectTableError, match="project catalog preflight"):
-            async with build(settings=replace(runtime, records_enabled=True), storage="postgres"):
-                pass
+        async with (
+            build(
+                settings=replace(runtime, records_enabled=True),
+                storage="postgres",
+                principal=principal().model_copy(update={"scopes": set(PLATFORM_SCOPES)}),
+            ) as app,
+            _client(app) as client,
+        ):
+            opened = await client.post("/v1/sessions", json={"agent_id": "general", "metadata": {}})
+            assert opened.status_code == 201
+            async with app.uow_factory() as uow:
+                session = await uow.sessions.get(UUID(opened.json()["id"]), app.principal)
+                agent = await uow.agents.get_version(session.agent_id, session.agent_version)
+                assert "records.list" in agent.enabled_tools
+                assert {"records.read_table", "records.write_table"}.isdisjoint(agent.enabled_tools)
+                assert "records.write_table" not in agent.instructions
     finally:
         await engine.dispose()
 

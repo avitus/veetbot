@@ -1,13 +1,16 @@
 """Owner-namespaced physical PostgreSQL relations containing keyed metadata."""
 
+import asyncio
 import hashlib
 import json
 import re
 from typing import Any
 
 from sqlalchemy import Connection, text
+from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine
 
+from agent_core.adapters.persistence.database import create_engine
 from agent_core.domain.agents import Principal
 from agent_core.domain.hazards import contains_secret_material
 from agent_core.ports.project_tables import MAX_BATCH, MAX_PAGE, TABLE_PATTERN, ProjectTableError
@@ -23,16 +26,18 @@ _OWNER_PREDICATE = (
 )
 
 
-def project_catalogs_ready(conn: Connection) -> bool:
+def project_catalogs_ready(conn: Connection, owner: Principal | None = None) -> bool:
     """Check the serving role's schema grants and every preserved catalog before activation."""
     return bool(
         conn.scalar(
             text("""
-            SELECT coalesce(has_schema_privilege(to_regnamespace(:schema), 'USAGE')
+            SELECT to_regnamespace('veetbot_projects_parked') IS NULL
+               AND coalesce(has_schema_privilege(to_regnamespace(:schema), 'USAGE')
                         AND has_schema_privilege(to_regnamespace(:schema), 'CREATE'), false)
                AND NOT EXISTS (
                    SELECT FROM pg_catalog.pg_class c
                    WHERE c.relnamespace = to_regnamespace(:schema) AND c.relkind IN ('r', 'p')
+                     AND starts_with(c.relname::text, :prefix)
                      AND NOT (
                          c.relkind = 'r' AND c.relrowsecurity AND c.relforcerowsecurity
                          AND has_table_privilege(c.oid, 'SELECT')
@@ -49,9 +54,25 @@ def project_catalogs_ready(conn: Connection) -> bool:
                      )
                )
         """),
-            {"schema": _SCHEMA, "predicate": _OWNER_PREDICATE},
+            {
+                "schema": _SCHEMA,
+                "predicate": _OWNER_PREDICATE,
+                "prefix": _prefix(owner) if owner else "",
+            },
         )
     )
+
+
+async def serving_project_catalogs_ready(database_url: str, owner: Principal | None = None) -> bool:
+    """Probe with the configured login before constructing the tool roster."""
+    engine = create_engine(database_url)
+    try:
+        async with asyncio.timeout(30), engine.connect() as conn:
+            return await conn.run_sync(project_catalogs_ready, owner)
+    except (OSError, SQLAlchemyError):
+        return False
+    finally:
+        await engine.dispose()
 
 
 def require_project_catalogs(conn: Connection) -> None:

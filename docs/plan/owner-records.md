@@ -1015,10 +1015,12 @@ specific relation or transfer ownership to the worker.
 For a records-enabled deployment, the release checks preserved catalogs before
 migration and checks the resulting schema before committing the migration. A
 catalog refusal leaves the predecessor revision usable on this upgrade.
-Records-enabled processes repeat the check at startup with their configured
-database role, including when records are enabled after deployment. Both
-checks require schema privileges, all three table grants, forced row security
-and the generated owner policy on each ordinary catalog. PostgreSQL superusers
+At startup the process checks the configured owner's catalogs with its serving
+database role, including when records are enabled after deployment. If that
+check fails, chat and numeric records remain available. The process omits the
+two project-table tools until a restart after repair. Both checks require
+schema privileges, all three table grants, forced row security and the
+generated owner policy on each catalog they inspect. PostgreSQL superusers
 and roles with BYPASSRLS bypass row policies. The chat adapter derives each
 relation name from the authenticated owner even when the database role is privileged.
 To diagnose a failure, connect as the owner-serving worker and run:

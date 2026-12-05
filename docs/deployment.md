@@ -1409,7 +1409,8 @@ release cannot serve project-table requests while the schema is parked.
    reuses the restored schema. Repeat the worker-role preflight, compare relation
    identities and read back known rows through the owner scope before reopening
    chat writes. If the original name is occupied, inspect both schemas before
-   proceeding.
+   proceeding. The project-table migration and the automated release refuse
+   to roll forward while `veetbot_projects_parked` exists.
 
 ## Manual rollback
 
