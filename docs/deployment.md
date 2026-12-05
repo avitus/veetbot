@@ -1411,7 +1411,7 @@ release cannot serve project-table requests while the schema is parked.
    selected predecessor. From this locked shell run
    `VEETBOT_CATALOG_ROLLBACK_PREFLIGHT=1 bash ./rollback.sh` before stopping
    writers or changing the database. Continue only after it verifies the target
-   release, website and documentation identities, target images and interpreter,
+   release, website and documentation identities, target images, Cockpit runtime and interpreter,
    and the expected source and target revisions. Keep the verified artifacts
    and script in place throughout the operation. Stop independent writers,
    including import jobs and any surface or calling services outside the rollback
@@ -1650,6 +1650,34 @@ cockpit_runtime_dir="$({
   set +a
   printf '%s' "${AGENT_ARTIFACT_ROOT:-/var/lib/veetbot/artifacts}"
 })/cockpit-runtime"
+
+# Ask the target's own reader to open each digest from the shared serving directory.
+verify_rollback_runtime() (
+  cd "$target"
+  [[ -f "$1/manifest.json" && ! -L "$1/manifest.json" ]]
+  "$target/.venv/bin/python" - "$1" "$cockpit_runtime_dir" <<'PY'
+import hashlib
+import sys
+from pathlib import Path
+
+from agent_core.adapters.cockpit.runtime import FileCockpitRuntime
+
+manifest = FileCockpitRuntime(Path(sys.argv[1])).manifest()
+if manifest is None or manifest.entry not in manifest.assets.values():
+    sys.exit("The destination Cockpit manifest or entry is missing.")
+serving = FileCockpitRuntime(Path(sys.argv[2]))
+for name, digest in manifest.assets.items():
+    asset = serving.asset(digest)
+    if asset is None or hashlib.sha256(asset.content).hexdigest() != digest:
+        sys.exit(f"The destination Cockpit asset is missing or corrupt: {name}")
+PY
+)
+verify_cockpit=0
+if [[ "$catalog_preflight" != 0 || "$receipt_kind" == catalog \
+  || ( -n "$abandoned_id" && ( -n "$target_builder_image" || -d "$target/cockpit" ) ) ]]; then
+  verify_cockpit=1
+  verify_rollback_runtime "$target/.cockpit-runtime"
+fi
 
 managed_units=(
   veetbot-execution
@@ -2099,6 +2127,10 @@ sudo systemctl restart "${managed_units[@]}"
 verify_running_release "$target"
 test "$(cat /opt/veetbot/shared/docs/current/release.txt)" = "$target_id"
 test "$(cat /opt/veetbot/shared/website/current/release.txt)" = "$target_id"
+if [[ "$verify_cockpit" == 1 ]]; then
+  cmp "$target/.cockpit-runtime/manifest.json" "$cockpit_runtime_dir/manifest.json"
+  verify_rollback_runtime "$cockpit_runtime_dir"
+fi
 rm -f -- "$health_headers"
 health_headers=""
 rollback_pending=0

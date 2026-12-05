@@ -45,6 +45,30 @@ printf '%s\n' \
   'POSTGRES_USER=agent' \
   'POSTGRES_DB=agent' \
   'COMPOSE_PROJECT_NAME=veetbot' >"$ENV_FILE"
+runtime="$TEST_ROOT/artifacts/cockpit-runtime"
+staged_runtime="$DEPLOY_ROOT/releases/$TARGET_ID/.cockpit-runtime"
+mkdir -p "$runtime" "$staged_runtime"
+printf 'AGENT_ARTIFACT_ROOT=%s\n' "$TEST_ROOT/artifacts" >>"$ENV_FILE"
+runtime_asset="$(python3 - "$runtime" "$staged_runtime" <<'PYTHON'
+import hashlib, json, sys
+from pathlib import Path
+content = b"<html>Target Cockpit</html>"
+digest = hashlib.sha256(content).hexdigest()
+name = digest + ".html"
+(Path(sys.argv[1]) / name).write_bytes(content)
+(Path(sys.argv[2]) / "manifest.json").write_text(json.dumps({
+    "kit_api": 1, "entry": name, "assets": {"host.html": {"name": name, "sha256": digest}}
+}))
+print(name)
+PYTHON
+)"
+export VEETBOT_TEST_RUNTIME_MANIFEST="$runtime/manifest.json"
+export VEETBOT_TEST_RUNTIME_PYTHON="$(command -v python3)"
+test_venv="${UV_PROJECT_ENVIRONMENT:-$REPOSITORY_ROOT/.venv}"
+if [[ -x "$test_venv/bin/python" ]]; then
+  VEETBOT_TEST_RUNTIME_PYTHON="$test_venv/bin/python"
+fi
+export VEETBOT_TEST_SRC="$REPOSITORY_ROOT/src"
 # A target that knows ADR-0291 accepts the flag, so every other case keeps it.
 printf '%s\n' 'AGENT_SVP_ENABLED=1' >"$SCHEDULE_ENV_FILE"
 printf '%s\n' 'AGENT_SVP_ENABLED=0' >"$PLAIN_SCHEDULE_ENV_FILE"
@@ -279,6 +303,9 @@ write_stub curl '
   fi
   printf "HTTP/1.1 200 OK\r\nX-Veetbot-Release: %s\r\n\r\n" \
     "$release" >"$headers"
+  if [[ "${VEETBOT_TEST_STALE_MANIFEST:-0}" == 1 ]]; then
+    printf "{}\n" >"$VEETBOT_TEST_RUNTIME_MANIFEST"
+  fi
   if [[ "${VEETBOT_TEST_KILL_DURING_READINESS:-0}" == 1 ]]; then
     [[ ! -e "$VEETBOT_TEST_SERVICES_STOPPED" ]]
     kill -KILL "$PPID"
@@ -292,7 +319,9 @@ cat >"$DEPLOY_ROOT/releases/$TARGET_ID/.venv/bin/python" <<'STUB'
 #!/usr/bin/env bash
 set -Eeuo pipefail
 program="$(cat)"
-if [[ "$program" == *EXPECTED_REVISION* ]]; then
+if [[ "$program" == *FileCockpitRuntime* ]]; then
+  PYTHONPATH="$VEETBOT_TEST_SRC" "$VEETBOT_TEST_RUNTIME_PYTHON" "$@" <<<"$program"
+elif [[ "$program" == *EXPECTED_REVISION* ]]; then
   printf '%s\n' "${VEETBOT_TEST_TARGET_SCHEMA_COMPATIBILITY:-compatible}"
 elif [[ "$program" == *DIRECT_MESSAGES* ]]; then
   printf '%s\n' "${VEETBOT_TEST_DELIVERY_COMPATIBILITY:-compatible}"
@@ -382,6 +411,19 @@ catalog_preflight >"$TEST_ROOT/catalog-preflight.out" 2>&1 || {
   exit 1
 }
 grep -Fq "Catalog rollback target verified" "$TEST_ROOT/catalog-preflight.out"
+for missing in "$staged_runtime/manifest.json" "$runtime/$runtime_asset"; do
+  mv "$missing" "$missing.saved"
+  if catalog_preflight >"$TEST_ROOT/missing-runtime.out" 2>&1; then
+    echo "Catalog rollback accepted a missing destination Cockpit manifest or asset" >&2
+    exit 1
+  fi
+  mv "$missing.saved" "$missing"
+done
+cp "$runtime/$runtime_asset" "$TEST_ROOT/expected-runtime"
+printf 'corrupt' >"$runtime/$runtime_asset"
+if catalog_preflight; then echo "Accepted a corrupt Cockpit asset" >&2; exit 1; fi
+cp "$TEST_ROOT/expected-runtime" "$runtime/$runtime_asset"
+
 printf '%s\n' wrong >"$WEBSITE_ROOT/releases/$TARGET_ID/release.txt"
 if catalog_preflight >"$TEST_ROOT/missing-target.out" 2>&1; then
   echo "Catalog rollback preflight accepted a mismatched target website" >&2
@@ -428,7 +470,13 @@ if VEETBOT_TEST_KILL_DURING_READINESS=1 run_rollback >"$TEST_ROOT/catalog-killed
   exit 1
 fi
 [[ -f "$receipt" && "$(readlink -f "$DEPLOY_ROOT/current")" == "$DEPLOY_ROOT/releases/$TARGET_ID" ]]
+if VEETBOT_TEST_STALE_MANIFEST=1 run_rollback; then
+  echo "Cleared rollback recovery while serving an outgoing Cockpit manifest" >&2
+  exit 1
+fi
+[[ -f "$receipt" ]]
 run_rollback
+cmp "$staged_runtime/manifest.json" "$runtime/manifest.json"
 [[ ! -f "$receipt" ]]
 # Exercise the explicit restoration of a previously healthy source. The stub
 # target now represents the source after its catalog schema has been restored.
