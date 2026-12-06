@@ -365,7 +365,9 @@ class OwnerRequestAuthorizer:
                 return refused
             if operation == "private_table":
                 reel_request = begins_highlight_reel_request(instruction)
-                if reel_request and not requested_highlight_reel(instruction):
+                if reel_request and (
+                    not requested_highlight_reel(instruction) or not turn.project_table_sources_only
+                ):
                     return refused
                 if reel_request and action.arguments["table"] not in {
                     "highlight_reels",

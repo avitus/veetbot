@@ -8,7 +8,11 @@ The authenticated owner's current instruction to make a highlight reel can
 authorize new keys in the private `highlight_shots` and `highlight_reels`
 tables after catalog reads. PostgreSQL checks revisions and preserves existing
 drafts. The editing workflow uses the project tools directly to read, save
-and verify the draft.
+and verify the draft. The executor checks the full visible conversation before
+granting the private draft write. It admits owner text, project-table calls
+and reads of captures produced by those catalog reads. Other sources and
+compacted history require ordinary approval. The owner delegates the choice
+of draft keys and editorial fields to the agent.
 
 For one preview, match the direct request to the exact `highlight_reel` method
 on the configured Mac and its pinned catalog. Check the live catalog before

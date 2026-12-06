@@ -194,12 +194,13 @@ async def test_catalog_isolation_concurrency_atomicity_and_replay(catalog_databa
 
 
 @pytest.mark.parametrize(
-    "instruction,table,revision",
+    "instruction,table,revision,other_source",
     [
-        ("Create a highlight reel. Put saving on hold.", "highlight_reels", 0),
-        ("List my project tables.", "unrequested", 0),
-        ("Create a highlight reel.", "unrelated", 0),
-        ("Create a highlight reel.", "highlight_reels", 1),
+        ("Create a highlight reel. Put saving on hold.", "highlight_reels", 0, False),
+        ("List my project tables.", "unrequested", 0, False),
+        ("Create a highlight reel.", "unrelated", 0, False),
+        ("Create a highlight reel.", "highlight_reels", 1, False),
+        ("Create a highlight reel.", "highlight_reels", 0, True),
     ],
 )
 async def test_outside_content_needs_owner_consent_before_a_new_table(
@@ -207,12 +208,14 @@ async def test_outside_content_needs_owner_consent_before_a_new_table(
     instruction: str,
     table: str,
     revision: int,
+    other_source: bool,
 ) -> None:
     from tests.integration.test_records_runtime_postgres_m34 import _resolve_pending
 
     script = FakeModelScript(
         turns=[
             _calls(_deferred("records.read_table", {}, "outside-data")),
+            *([_calls(_deferred("records.list", {}, "numeric-series"))] if other_source else []),
             _calls(
                 _deferred(
                     "records.write_table",

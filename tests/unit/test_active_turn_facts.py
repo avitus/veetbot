@@ -13,6 +13,7 @@ from typing import Any
 
 from agent_core.domain.messages import (
     AssistantMessage,
+    FileReferencePart,
     TextPart,
     ToolCallItem,
     ToolResultItem,
@@ -20,7 +21,11 @@ from agent_core.domain.messages import (
 )
 from agent_core.domain.policies import TrustLevel
 from agent_core.domain.runs import RunCheckpoint, RunStatus
-from agent_core.tools.executor import _active_turn_facts, _private_mailbox_server
+from agent_core.tools.executor import (
+    _active_turn_facts,
+    _private_mailbox_server,
+    _project_table_sources_only,
+)
 from tests.contract.support import NOW, RUN_ID
 
 
@@ -182,3 +187,23 @@ def test_a_compacted_chat_cannot_prove_private_draft_mailbox_provenance() -> Non
         update={"compacted_summary": "Earlier mailbox activity.", "replaced_through_sequence": 5}
     )
     assert _private_mailbox_server(compacted, draft) is None
+
+
+def test_reel_draft_admits_only_captures_from_an_observed_project_read() -> None:
+    reference = FileReferencePart(artifact_id=RUN_ID, media_type="application/json")
+    catalog = result(0, TrustLevel.EXTERNAL_UNTRUSTED)
+    catalog.context_content = [reference]
+    turn = checkpoint(
+        user("Create a highlight reel."),
+        call("tool.call", {"name": "records.read_table", "arguments": {}}, 0),
+        catalog,
+        call(
+            "tool.call",
+            {"name": "artifact.read_capture", "arguments": {"artifact": f"artifact:{RUN_ID}"}},
+            1,
+        ),
+    )
+    assert _project_table_sources_only(turn)
+    assert not _project_table_sources_only(turn.model_copy(update={"replaced_through_sequence": 2}))
+    catalog.context_content = [TextPart(text=f"artifact:{RUN_ID}")]
+    assert not _project_table_sources_only(turn)
