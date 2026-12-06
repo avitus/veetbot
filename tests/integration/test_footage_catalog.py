@@ -19,6 +19,9 @@ async def catalog_database() -> AsyncIterator[str]:
 async def test_paired_mac_catalog_commits_and_recovers_after_a_lost_reply(
     catalog_database: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    from agent_core.adapters.persistence.database import create_engine
+    from agent_core.adapters.persistence.project_tables import PostgresProjectTables
+    from agent_core.domain.agents import Principal
     from final_cut.catalog_store import receive
 
     monkeypatch.setenv("DATABASE_URL", catalog_database)
@@ -34,6 +37,26 @@ async def test_paired_mac_catalog_commits_and_recovers_after_a_lost_reply(
     await receive(write)
     await receive(write)
     assert await receive(read) == {key: fields}
+    owner = Principal(tenant_id="catalog-test", principal_id="owner")
+    engine = create_engine(catalog_database)
+    try:
+        await PostgresProjectTables(engine).write(
+            owner,
+            "footage_motion",
+            [{"key": key, "fields": {"local_motion": 1.0}, "expected_revision": 1}],
+        )
+    finally:
+        await engine.dispose()
+    second = "c" * 64
+    batch = {
+        "table": "footage_motion",
+        "insert": [{"key": identity, "fields": fields} for identity in (key, second)],
+        "lookup": [key, second],
+    }
+    assert await receive(json.dumps(batch).encode()) == {
+        key: {**fields, "local_motion": 1.0},
+        second: fields,
+    }
     monkeypatch.setenv("AUTH_PRINCIPAL_ID", "another-owner")
     assert await receive(read) == {}
     monkeypatch.setenv("AGENT_RECORDS_ENABLED", "0")

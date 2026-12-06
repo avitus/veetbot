@@ -35,7 +35,7 @@ revision identify reusable range evidence. As in ADR-0374, the owner can correct
 project rows through an authorized write. Reuse trusts the paired owner's
 catalog, including those corrections. A content key identifies the original
 and the analysis settings. It does not certify which authorized writer last
-edited the measurements. A separate source index maps the
+edited the measurements. The receiver fills missing source and analysis rows under the owner transaction lock, preserving existing rows when the Mac replays a measurement. Publishing verified cuts and edit headers still requires an exact replay of their submitted fields. A separate source index maps the
 current worker handles to those originals. A grant records the destination for
 shared scene notes when the owner selects a folder. A paired folder with this
 option enabled permits saving representative scene descriptions and timed

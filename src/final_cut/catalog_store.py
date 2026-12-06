@@ -110,7 +110,12 @@ async def receive(raw: bytes) -> dict[str, dict[str, Any]]:
                 raise ValueError("Project catalogs are unavailable.")
             if request.insert:
                 await write_project_rows(
-                    conn, owner, request.table, [r.model_dump() for r in request.insert]
+                    conn,
+                    owner,
+                    request.table,
+                    [r.model_dump() for r in request.insert],
+                    preserve_existing=request.table
+                    in {"footage_sources", "footage_motion", "footage_quality", "footage_scenes"},
                 )
             if request.lookup:
                 return await lookup_project_rows(conn, owner, request.table, request.lookup)

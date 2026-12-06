@@ -196,7 +196,12 @@ async def lookup_project_rows(
 
 
 async def write_project_rows(
-    conn: AsyncConnection, owner: Principal, table: str, rows: list[dict[str, Any]]
+    conn: AsyncConnection,
+    owner: Principal,
+    table: str,
+    rows: list[dict[str, Any]],
+    *,
+    preserve_existing: bool = False,
 ) -> dict[str, Any]:
     """Create or patch a catalog within the caller's transaction."""
     prefix = _prefix(owner)
@@ -246,7 +251,7 @@ async def write_project_rows(
         previous = current.get(key)
         # Compare the incoming fields in PostgreSQL, where JSONB numeric equality
         # includes exponent notation and keeps booleans distinct from numbers.
-        if previous and previous.unchanged:
+        if previous and (preserve_existing or previous.unchanged):
             continue
         if previous:
             _validate_fields({**previous.fields, **fields})

@@ -404,6 +404,7 @@ def test_finished_catalog_survives_an_interrupted_folder_change(
     consume(jobs)  # A second attempt while the picker is open must keep the saved result.
     assert jobs.status(grant, job)["status"] == "queued"
     editor.end_selection(tickets[0])
+    editor.catalog_host = "replacement-pair"  # A local completion needs no remote dispatch.
     jobs = EditJobs(editor, lambda _: {}, catalog)
     consume(jobs)
     assert len(tickets) == 1

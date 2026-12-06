@@ -36,7 +36,7 @@ found a face. Other people-presence results remain unknown. A folder grant
 from before pairing keeps scene notes local until you select it with this option.
 Incomplete focus or stability measurements can guide the current cut. A later catalog retries those windows and fills gaps left by an unreadable range.
 The first full assessment can take much longer than rendering. Later cuts can
-reuse assessments across folder selections and file renames. A change in
+reuse assessments across folder selections and file renames. The receiver fills missing source and analysis rows and preserves owner corrections. A Mac can use a measurement already cached locally. On a cache miss it reads the paired catalog. A change in
 original bytes, editing rate or analyzer revision requires fresh evidence.
 
 The editor uses the brief to compare openings and endings and assembles the
@@ -368,7 +368,7 @@ publication eligible for repair again. If an ordinary folder picker interrupts
 a verified publication, cancel the picker to restore the original grant, then
 let the original chat collect the cancellation with an inventory request, and
 use the same repair command. A completed catalog-only job acknowledges its
-saved result automatically when the original grant becomes available.
+saved result automatically when the original grant becomes available. A later pairing change does not prevent that local acknowledgment.
 The Mac checks the active folder grant at each SSH dispatch. Revoking the
 folder stops later dispatches. The server can finish committing a batch that
 the Mac already sent, including any scene notes in that batch.

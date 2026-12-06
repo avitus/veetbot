@@ -384,6 +384,14 @@ class EditJobs:
                 raise ValueError("Invalid stored editing job.")
             if (
                 isinstance(request, HighlightReel)
+                and request.grant is not None
+                and self.publish_saved_outcome(
+                    job, request.grant, catalog_only=request.catalog_only
+                )
+            ):
+                return
+            if (
+                isinstance(request, HighlightReel)
                 and row["catalog_host"] != self.editor.catalog_host
             ):
                 if "_catalog_publication" in json.loads(row["result"]):
@@ -592,8 +600,6 @@ class EditJobs:
         if isinstance(request, HighlightReel):
             if self.build_reel is None or request.grant is None:
                 raise ValueError("Cannot run the stored highlight reel.")
-            if self.publish_saved_outcome(job, request.grant, catalog_only=request.catalog_only):
-                return
             if not self.update(job, "running", "Starting reel", done=0, total=0):
                 return
             token = media.JOB_STAGE.set(stage)
