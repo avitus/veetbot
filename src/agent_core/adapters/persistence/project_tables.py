@@ -175,6 +175,26 @@ async def _identity(conn: AsyncConnection, owner: Principal) -> None:
     )
 
 
+async def lookup_project_rows(
+    conn: AsyncConnection, owner: Principal, table: str, keys: list[str]
+) -> dict[str, dict[str, Any]]:
+    """Look up one bounded worker batch by its exact keys in the owner's catalog."""
+    if not keys or len(keys) > MAX_BATCH:
+        raise ProjectTableError("Choose a bounded batch of row keys.")
+    for key in keys:
+        _validate_key(key)
+    prefix = _prefix(owner)
+    relation = _relation(prefix, table)
+    await _identity(conn, owner)
+    if table not in await _tables(conn, prefix):
+        return {}
+    rows = await conn.execute(
+        text(f"SELECT key, fields FROM {relation} WHERE key = ANY(CAST(:keys AS text[]))"),
+        {"keys": keys},
+    )
+    return {row.key: row.fields for row in rows}
+
+
 async def write_project_rows(
     conn: AsyncConnection, owner: Principal, table: str, rows: list[dict[str, Any]]
 ) -> dict[str, Any]:

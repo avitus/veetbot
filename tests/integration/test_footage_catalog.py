@@ -1,0 +1,204 @@
+"""The paired Mac catalogs a folder and finishes its preview independently of chat."""
+
+import json
+import subprocess
+from collections.abc import AsyncIterator
+from pathlib import Path
+
+import pytest
+
+from tests.integration.disposable_database import clone_recall_database
+
+
+@pytest.fixture
+async def catalog_database() -> AsyncIterator[str]:
+    async with clone_recall_database() as url:
+        yield url
+
+
+async def test_paired_mac_catalog_commits_and_recovers_after_a_lost_reply(
+    catalog_database: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from final_cut.catalog_store import receive
+
+    monkeypatch.setenv("DATABASE_URL", catalog_database)
+    monkeypatch.setenv("AGENT_RECORDS_ENABLED", "1")
+    monkeypatch.setenv("AUTH_TENANT_ID", "catalog-test")
+    monkeypatch.setenv("AUTH_PRINCIPAL_ID", "owner")
+    key = "a" * 64
+    fields = {"sha256": "b" * 64, "first": 0, "end": 48, "local_motion": 2.7}
+    write = json.dumps(
+        {"table": "footage_motion", "insert": [{"key": key, "fields": fields}]}
+    ).encode()
+    read = json.dumps({"table": "footage_motion", "lookup": [key]}).encode()
+    await receive(write)
+    await receive(write)
+    assert await receive(read) == {key: fields}
+    monkeypatch.setenv("AUTH_PRINCIPAL_ID", "another-owner")
+    assert await receive(read) == {}
+    monkeypatch.setenv("AGENT_RECORDS_ENABLED", "0")
+    with pytest.raises(ValueError, match="Enable owner project records"):
+        await receive(read)
+
+
+async def test_catalog_job_hands_a_reel_to_the_renderer_with_chat_closed(
+    tmp_path: Path, catalog_database: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import asyncio
+    import shutil
+    import socketserver
+    import sqlite3
+    import tempfile
+    import time
+    from contextlib import closing
+    from contextvars import copy_context
+    from typing import Any
+
+    from mcp.types import CallToolResult
+
+    from final_cut import catalog_store, media, observations, video_tasks, worker
+    from final_cut.catalog import CatalogStoppedError
+    from final_cut.editor import DTD, Editor, preview_verified
+    from final_cut.plan import Shot
+    from final_cut.server import create_server
+    from tests.unit.test_final_cut_highlight_reel import running_worker
+
+    if shutil.which("ffmpeg") is None:
+        pytest.skip("Requires the media sandbox with FFmpeg.")
+    monkeypatch.setenv("DATABASE_URL", catalog_database)
+    monkeypatch.setenv("AGENT_RECORDS_ENABLED", "1")
+    monkeypatch.setenv("AUTH_TENANT_ID", "reel-test")
+    monkeypatch.setenv("AUTH_PRINCIPAL_ID", "owner")
+    test_context = copy_context()
+    saved_edits = []
+    rankings: list[int] = []
+
+    def exchange(host: str, req: catalog_store.Exchange, authorize: Any) -> Any:
+        with authorize():
+            answer = test_context.run(
+                asyncio.run, catalog_store.receive(req.model_dump_json().encode())
+            )
+        if req.table == "footage_edits" and req.insert:
+            saved_edits.append((req.insert[0].key, len(rankings)))
+            if len(saved_edits) == 1:
+                # Interrupt the worker after the commit, before the receipt is published.
+                raise CatalogStoppedError
+        return answer
+
+    monkeypatch.setattr(catalog_store, "exchange", exchange)
+    folder = tmp_path / "originals"
+    folder.mkdir()
+    for name, pattern in (("Opening", "testsrc2"), ("Ending", "smptebars")):
+        subprocess.run(
+            [
+                "ffmpeg",
+                "-v",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                pattern + "=size=96x64:rate=24",
+                "-t",
+                "2",
+                "-c:v",
+                "mpeg4",
+                str(folder / (name + ".mov")),
+            ],
+            check=True,
+        )
+    editor = Editor(tmp_path / "private", 0, tmp_path)
+    editor.catalog_host = "test-pair"
+    grant = editor.select(folder, share_notes=True)["grant"]
+    analyses = []
+
+    def report(e: Editor, g: str, task: str, shot: Shot, *args: Any, **kw: Any) -> Any:
+        analyses.append(task)
+        return {
+            "method": "subject_regions",
+            "revision": video_tasks.revisions()[task],
+            "ranges": [{"first": shot.first, "end": shot.end, "state": "usable"}],
+        }
+
+    monkeypatch.setattr(video_tasks, "run_range", report)
+    monkeypatch.setattr(
+        observations,
+        "observations",
+        lambda *_: {"audiovisual_observation": "A synthetic color pattern.", "transcript": []},
+    )
+
+    def rank(model: Path, reviews: list[dict[str, Any]], *args: Any) -> list[tuple[int, str]]:
+        rankings.append(len(reviews))
+        return [(i, "steady_composition") for i in range(len(reviews))]
+
+    monkeypatch.setattr(observations, "rank", rank)
+    if not DTD.exists():
+        run = media.run
+        monkeypatch.setattr(
+            media,
+            "run",
+            lambda command, *args, **kw: (
+                b"" if command[0] == "/usr/bin/xmllint" else run(command, *args, **kw)
+            ),
+        )
+    failures = []
+    from final_cut.reel import make_preview
+
+    def preview(*args: Any, **kw: Any) -> Any:
+        try:
+            return make_preview(*args, **kw)
+        except CatalogStoppedError:
+            raise
+        except Exception as exc:
+            failures.append(exc)
+            raise
+
+    monkeypatch.setattr(worker, "make_preview", preview)
+    servers: list[socketserver.UnixStreamServer] = []
+
+    class Server(socketserver.ThreadingUnixStreamServer):
+        def serve_forever(self, poll_interval: float = 0.5) -> None:
+            servers.append(self)
+            super().serve_forever(0.01)
+
+    monkeypatch.setattr(socketserver, "ThreadingUnixStreamServer", Server)
+    with tempfile.TemporaryDirectory(dir="/tmp") as directory:
+        socket = Path(directory) / "paired.sock"
+        with running_worker(editor, socket, servers):
+            for name in ("catalog_folder", "highlight_reel"):
+                args: dict[str, Any] = {"grant": grant}
+                if name == "highlight_reel":
+                    args.update(seconds=3, brief="Hold the ending.")
+                receipt = await create_server(socket).call_tool(name, args)
+                assert isinstance(receipt, CallToolResult) and not receipt.is_error, receipt
+                assert receipt.structured_content
+                job = receipt.structured_content["job"]
+                # No further MCP calls drive the job. A new chat reads its terminal receipt.
+                deadline = time.monotonic() + 120
+
+                while time.monotonic() < deadline:
+                    with closing(sqlite3.connect(editor.state / "jobs.sqlite3")) as db:
+                        status = db.execute(
+                            "SELECT status FROM jobs WHERE job=?", (job,)
+                        ).fetchone()
+                    if status[0] in ("complete", "failed"):
+                        break
+                    await asyncio.sleep(0.1)
+                saved = await create_server(socket).call_tool(
+                    "job_status", {"grant": grant, "job": job}
+                )
+                assert isinstance(saved, CallToolResult) and saved.structured_content
+                state = saved.structured_content
+                if failures:
+                    raise failures[0]
+                assert state["status"] == "complete", state
+                assert len(analyses) == 4  # A fresh cut reused the catalog-only job.
+                assert state["result"]["catalog"]["described_clips"] == 2
+                if name == "highlight_reel":
+                    assert preview_verified(editor.state / grant / state["result"]["version"])
+                    assert len(saved_edits) == 2 and saved_edits[0] == saved_edits[1]
+                    edit = state["result"]["catalog_edit"]
+                    lookup = catalog_store.Exchange(table="footage_edits", lookup=[edit])
+                    header = await catalog_store.receive(lookup.model_dump_json().encode())
+                    assert header[edit]["version"] == state["result"]["version"]
+                else:
+                    assert "preview" not in state["result"]

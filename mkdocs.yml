@@ -516,4 +516,5 @@ nav:
       - "ADR-0374 — Store working project catalogs in PostgreSQL": adr/0374-project-tables.md
       - "ADR-0375 — An explicit call request can name a previously confirmed recipient": adr/0375-explicit-call-to-confirmed-recipient.md
       - "ADR-0376 — An explicit highlight reel request covers the private draft and preview": adr/0376-private-highlight-reel-request.md
+      - "ADR-0377 — Catalog the selected footage before assembling the highlight reel": adr/0377-automatic-footage-catalog.md
   - Changelog: changelog.md

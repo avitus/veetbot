@@ -56,7 +56,10 @@ class EditJobs:
                 job TEXT UNIQUE NOT NULL, grant_id TEXT NOT NULL, request TEXT NOT NULL,
                 status TEXT NOT NULL, stage TEXT NOT NULL, done INTEGER NOT NULL,
                 total INTEGER NOT NULL, result TEXT NOT NULL)""")
-            if "picker_unclaimed" not in {r["name"] for r in db.execute("PRAGMA table_info(jobs)")}:
+            columns = {r["name"] for r in db.execute("PRAGMA table_info(jobs)")}
+            if "catalog_host" not in columns:
+                db.execute("ALTER TABLE jobs ADD COLUMN catalog_host TEXT")
+            if "picker_unclaimed" not in columns:
                 db.execute(
                     "ALTER TABLE jobs ADD COLUMN picker_unclaimed INTEGER NOT NULL DEFAULT 0"
                 )
@@ -138,7 +141,10 @@ class EditJobs:
             yield self.receipt(request, request.grant, job)
 
     def _enqueue(self, request: Work, *, picking: bool) -> str:
-        raw = request.model_dump_json(exclude={"receipt_id"})
+        exclude = {"receipt_id"}
+        if isinstance(request, HighlightReel) and not request.catalog_only:
+            exclude.add("catalog_only")
+        raw = request.model_dump_json(exclude=exclude)
         handle = request.receipt_id if isinstance(request, HighlightReel) else None
         if request.grant is None:
             raise ValueError("An editing job requires a specific folder grant.")
@@ -155,8 +161,11 @@ class EditJobs:
                     if previous["request"] != raw or previous["grant_id"] != request.grant:
                         raise ValueError("This receipt belongs to a different reel.")
                     return str(previous["job"])
+            host = self.editor.catalog_host if isinstance(request, HighlightReel) else None
             row = db.execute(
-                "SELECT job FROM jobs WHERE request=? AND status IN ('queued','running')", (raw,)
+                "SELECT job FROM jobs WHERE request=? AND catalog_host IS ? "
+                "AND status IN ('queued','running')",
+                (raw, host),
             ).fetchone()
             if row:
                 job = str(row["job"])
@@ -166,9 +175,9 @@ class EditJobs:
                 total = len(request.shots) if isinstance(request, ReviewExcerpts) else 1
                 db.execute(
                     "INSERT INTO jobs (job,grant_id,request,status,stage,done,total,result,"
-                    "picker_unclaimed) "
-                    "VALUES (?,?,?,'queued','Queued on Mac',0,?,'{}',?)",
-                    (job, request.grant, raw, total, int(picking)),
+                    "picker_unclaimed,catalog_host) "
+                    "VALUES (?,?,?,'queued','Queued on Mac',0,?,'{}',?,?)",
+                    (job, request.grant, raw, total, int(picking), host),
                 )
             if handle:
                 db.execute("INSERT INTO reel_receipts(handle,job) VALUES (?,?)", (handle, job))
@@ -182,6 +191,8 @@ class EditJobs:
             else "Reply with the exact progress_url link in this chat and end the turn. "
             "The Mac chat displays live progress. On a follow-up, read job_status for the result."
         )
+        if isinstance(request, HighlightReel) and request.catalog_only:
+            next_step = "Link progress_url in chat. The Mac will finish cataloging the folder."
         return {
             **self.status(grant, job, public=True),
             "grant": request.grant,
@@ -318,6 +329,14 @@ class EditJobs:
             request = REQUEST.validate_json(row["request"])
             if not isinstance(request, (ReviewExcerpts, Excerpt, Cut, Revision, HighlightReel)):
                 raise ValueError("Invalid stored editing job.")
+            if (
+                isinstance(request, HighlightReel)
+                and row["catalog_host"] != self.editor.catalog_host
+            ):
+                self.update(
+                    job, "failed", "Catalog pairing changed. Start a job on the paired Mac."
+                )
+                return
             self.run(job, request, row["done"], json.loads(row["result"]))
         except ReelSelectionPendingError:
             self.update(job, "queued", "Waiting for folder selection")
@@ -401,6 +420,9 @@ class EditJobs:
                 outcome = self.build_reel(request, job, stage, self.stopping)
                 if outcome is None:
                     self.update(job, "queued", "Resuming on Mac")
+                elif request.catalog_only and "catalog" in outcome:
+                    with self.editor.grant_lock(request.grant):
+                        self.update(job, "complete", "Catalog ready", result=outcome)
                 elif "preview" in outcome:
                     try:
                         with self.editor.grant_lock(request.grant):

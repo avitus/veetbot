@@ -142,7 +142,13 @@ def _sample_range(
 
 
 def run_range(
-    editor: Editor, grant: str, name: str, shot: Shot, native: stability.NativeSession | None = None
+    editor: Editor,
+    grant: str,
+    name: str,
+    shot: Shot,
+    native: stability.NativeSession | None = None,
+    *,
+    catalog: bool = False,
 ) -> dict[str, Any]:
     task = lookup(name)
     if task.inputs != "video.gray8.v1":
@@ -166,9 +172,14 @@ def run_range(
         media.source(directory, clip.name, clip.fingerprint, clip.source_ctime_ns),
     ):
         if name == STABILITY:
-            spans, method = stability.screen_spans(
-                editor, grant, shot, clip, native or stability.NativeSession()
-            )
+            session = native or stability.NativeSession()
+            if catalog:
+                with editor.catalog_excerpt(grant, shot, analyze=False) as work:
+                    spans, method = stability.assess_preview(
+                        editor, grant, shot, clip, session, work / "excerpt.mp4"
+                    )
+            else:
+                spans, method = stability.screen_spans(editor, grant, shot, clip, session)
         else:
             project = editor.state / grant
             key = hashlib.sha256(

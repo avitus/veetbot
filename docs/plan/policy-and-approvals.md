@@ -1792,3 +1792,6 @@ and the current owner message as the entire outbound brief.
 
 [ADR-0376](../adr/0376-private-highlight-reel-request.md) accepts the owner's direct
 highlight reel request for new private draft rows and one preview on the paired Mac.
+[ADR-0377](../adr/0377-automatic-footage-catalog.md) includes private metadata
+writes to the Mac's operator-paired catalog in that job. The standalone catalog
+method inherits the connector's write approval.

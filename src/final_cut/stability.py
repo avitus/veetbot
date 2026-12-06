@@ -426,6 +426,12 @@ def screen_spans(
     if not cached.is_file():
         editor.excerpt(grant, shot, analyze=False)
         cached = editor.excerpt_directory(grant, shot, analyze=False) / "excerpt.mp4"
+    return assess_preview(editor, grant, shot, clip, session, cached)
+
+
+def assess_preview(
+    editor: Editor, grant: str, shot: Shot, clip: Clip, session: NativeSession, cached: Path
+) -> tuple[list[Span], str]:
     native = [shot]
     method = session.unavailable or "local_motion"
     if session.unavailable is None and FCPTOOL.is_file():

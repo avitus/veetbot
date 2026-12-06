@@ -54,6 +54,7 @@ class Recommend(Strict):
 
 
 class HighlightReel(Strict):
+    catalog_only: bool = False
     operation: Literal["highlight_reel"]
     receipt_id: Handle | None = None
     grant: Handle | None = None

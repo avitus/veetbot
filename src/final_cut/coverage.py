@@ -349,7 +349,12 @@ class FolderCoverage:
             and hmac.compare_digest(fields[2], self._signature(grant, snapshot, fields[1]))
         )
 
-    def inspect(self, inventory: dict[str, Any]) -> dict[str, Any]:
+    def inspect(
+        self,
+        inventory: dict[str, Any],
+        *,
+        restore: Callable[[motion.MotionSweep], None] | None = None,
+    ) -> dict[str, Any]:
         result = self.still_coverage(inventory)
         ids = inventory_ids(inventory)
         result["playback_reviewed_clips"] = self.editor.reviewed_clip_count(
@@ -376,7 +381,10 @@ class FolderCoverage:
                     "next_step": "Recheck the current selection.",
                 }
             clips = self.editor.clips(grant)
-            self.sweep = motion.MotionSweep(directory, [clips[cid] for cid in ids])
+            sweep = motion.MotionSweep(directory, [clips[cid] for cid in ids])
+            if restore and not sweep.too_large:
+                restore(sweep)
+            self.sweep = sweep
         sweep = self.sweep
         if sweep.too_large:
             return {

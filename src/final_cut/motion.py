@@ -16,7 +16,7 @@ from pydantic import Field
 
 from final_cut import media
 from final_cut.plan import Clip, Shot, Strict
-from final_cut.screening_revision import screening_revision
+from final_cut.screening_revision import motion_revision
 from task_library.video.subject_sharpness.task import classify
 
 if TYPE_CHECKING:
@@ -286,7 +286,7 @@ class MotionSweep:
     def _path(self, shot: Shot) -> Path:
         return (
             self.directory
-            / ("motion-v2-" + screening_revision("video.subject_sharpness")[:16])
+            / ("motion-v2-" + motion_revision()[:16])
             / shot.clip
             / f"{shot.first}-{shot.end}.json"
         )

@@ -21,6 +21,30 @@ To try the workflow quickly, select a folder containing just two short clips and
 **“Make a 2-second highlight reel from these clips. Save a new draft and render a private preview.”**
 The Mac scans the selected folder, so the size of the source folder matters even for a short reel.
 
+## A reusable footage catalog
+
+With the catalog receiver paired, the same reel request fingerprints the
+originals, records available camera timestamps and their source, saves whole-folder motion and audio measurements, and checks focus
+and stability across each clip. Your chat can close as soon as you have the
+progress link. To prepare footage without making a cut, ask **“Catalog this
+footage folder.”** Reuse its selection for the next reel.
+
+In the paired folder picker, **Include transcripts and descriptions in the
+server catalog and chat** also catalogs a representative excerpt per clip.
+The worker records a positive face observation when the focus assessment
+found a face. Other people-presence results remain unknown. A folder grant
+from before pairing keeps scene notes local until you select it with this option.
+The first full assessment can take much longer than rendering. Later cuts can
+reuse assessments across folder selections and file renames. A change in
+original bytes, editing rate or analyzer revision requires fresh evidence.
+
+The editor uses the brief to compare openings and endings and assembles the
+chosen moments in playback order. Its saved handoff lets the same job resume
+the selected sequence after a worker restart with unchanged sources. Once
+the preview is verified, the server stores the actual edit and ordered shots.
+You can ask about `footage_sources`, `footage_motion`, `footage_quality`,
+`footage_scenes`, `footage_cuts` and `footage_edits` in a later chat.
+
 Before choosing automatic highlights, the Mac screens the actual moving image.
 On Final Cut Pro 13, a local helper can enable Stabilization in a private
 analysis project and read Excessive Shake tags from its XML export. The worker creates
@@ -104,7 +128,7 @@ Chat counts clips with a cached audiovisual excerpt separately and shows how
 many current nominees have already been reviewed. The local editor assesses
 every nominated excerpt with audio for action,
 delivery and repeated takes. It rates each as strong, usable or a shot to skip.
-It orders strong shots first and breaks ties using the whole-folder scores.
+It follows the local editor’s sequence positions, breaking ties with quality and whole-folder scores.
 If the target length would leave a final shot shorter than one second, it shares
 time between the final two shots when their reviewed ranges allow it.
 When the reviewed material falls short, it returns more ranges for inspection.
@@ -295,6 +319,38 @@ as the initial connection and any read retry.
 No raw media travels through this connection. The Mac worker reclaims its
 own stale socket on restart. If the SSH tunnel leaves a stale socket at
 the remote end, confirm it has no listener before removing it and reconnecting.
+
+### Pair the footage catalog receiver
+
+Install the matching release on the editing Mac and server. The existing
+editing socket carries chat submissions. Configure a separate, dedicated
+SSH key on the editing Mac for catalog exchanges. Its server-side authorized
+key must run the fixed receiver command. For the standard release layout,
+the authorized key options are:
+
+```text
+restrict,command="/opt/veetbot/current/.venv/bin/python -m final_cut.catalog_store --env-file /etc/veetbot/footage-catalog.env"
+```
+
+Append the Mac’s public key to that entry. Give the receiver account read
+access to a private environment file containing only `DATABASE_URL`,
+`AGENT_RECORDS_ENABLED=1`, `AUTH_TENANT_ID` and `AUTH_PRINCIPAL_ID` for the
+existing project-table owner. Configure a Mac SSH host alias for this key
+and pin the server host key. For example, with alias `veetbot-footage`,
+start the existing worker with the additional option
+`--catalog-host veetbot-footage`. A read-only pairing check from the Mac is:
+
+```sh
+echo '{"table":"footage_sources","lookup":["00000000000000000000000000000000"]}' | ssh -T -oBatchMode=yes veetbot-footage footage-catalog
+```
+
+An empty JSON object means the receiver accepted the lookup and the key
+was absent. Keep the worker and tunnel running through the job. A temporary
+connection loss pauses catalog work and retries it automatically. A refused
+batch requires checking the receiver configuration and project-table limits.
+Stopping the worker preserves committed batches. Changing the configured
+destination fences previously queued jobs. With the option omitted the worker
+uses the existing Mac-only reel workflow.
 
 ## Supported footage and timing
 

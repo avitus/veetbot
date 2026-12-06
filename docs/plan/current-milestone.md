@@ -4,6 +4,9 @@ title: Current Milestone
 
 # Current milestone
 
+- **Footage catalogs.** The owner authorized the paired catalog-to-preview job in
+  [ADR-0377](../adr/0377-automatic-footage-catalog.md).
+
 - **Project tables.** The owner authorized PostgreSQL catalogs for reusable project
   metadata on 2026-12-04. [ADR-0374](../adr/0374-project-tables.md) covers creation,
   updates and read-back from owner chat.

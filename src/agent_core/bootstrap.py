@@ -7980,12 +7980,14 @@ async def build(
         )
         + (CODE_MODE_AGENT_INSTRUCTIONS if SANDBOX_RUN_CODE_TOOL_NAME in agent_tools else "")
         + (
-            " For a requested highlight reel, call the project tools directly to page the catalog, "
-            "append draft and cut rows to highlight_reels and highlight_shots, and read them back. "
-            "Use artifact.read_capture directly for large results. Queue one private preview with "
-            "mcp.final_cut.highlight_reel. Reuse the current folder grant, or omit it to open the "
-            "Mac picker only when the owner asks to choose footage. These steps need no sandbox "
-            "script."
+            " For a highlight reel, submit the brief once to mcp.final_cut.highlight_reel. "
+            "The paired Mac handles its configured footage catalog, editorial sequence and "
+            "verified preview while chat is closed. Link its progress receipt. Use the current "
+            "grant or open the picker when asked to choose footage. The reel job owns the steps "
+            "in the editing skill. Use mcp.final_cut.catalog_folder for catalog-only "
+            "work. For explicitly requested draft tables, append and read back highlight_reels "
+            "and highlight_shots with the project tools. "
+            "Use artifact.read_capture directly for large results."
             if final_cut_rows and set(project_table_tools).issubset(agent_tools)
             else ""
         )

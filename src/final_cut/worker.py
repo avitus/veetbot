@@ -22,6 +22,8 @@ from pathlib import Path
 from typing import Any
 
 from final_cut import media
+from final_cut.catalog import CatalogStoppedError
+from final_cut.catalog_store import CatalogRejectedError
 from final_cut.coverage import inventory_ids
 from final_cut.editor import (
     MAX_FOLDER_CLIPS,
@@ -70,6 +72,7 @@ def dispatch(
         return {
             "editing_protocol": EDITING_PROTOCOL,
             "highlight_reel": True,
+            "footage_catalog": bool(editor.catalog_host),
             "stability_screening": True,
             "subject_sharpness": True,
         }
@@ -135,6 +138,7 @@ def _dispatch_media(
             }
         return {
             "editing_protocol": EDITING_PROTOCOL,
+            "footage_catalog": bool(editor.catalog_host),
             "coverage": editor.coverage.inspect(inventory),
             **inventory,
         }
@@ -379,14 +383,20 @@ def serve(editor: Editor, endpoint: Path) -> None:
         else:
             return None
         with media_lock:
-            return make_preview(
-                editor,
-                grant,
-                request,
-                lambda r, checked: _dispatch_media(editor, r, screened=checked),
-                stage,
-                stopping,
-            )
+            try:
+                return make_preview(
+                    editor,
+                    grant,
+                    request,
+                    lambda r, checked: _dispatch_media(editor, r, screened=checked),
+                    stage,
+                    stopping,
+                    job=job,
+                )
+            except CatalogRejectedError:
+                return {"stage": "Check the footage catalog receiver and its database limits."}
+            except CatalogStoppedError:
+                return None
 
     @contextlib.contextmanager
     def handle_request(request: Request) -> Iterator[dict[str, Any]]:
@@ -487,9 +497,11 @@ def main() -> None:
     )
     parser.add_argument("--port", type=int, default=59381)
     parser.add_argument("--model", type=Path)
+    parser.add_argument("--catalog-host", help="Paired SSH alias for the footage catalog receiver.")
     args = parser.parse_args()
     os.umask(0o077)
     editor = Editor(args.state, args.port, args.model)
+    editor.catalog_host = args.catalog_host
     if args.action == "revoke":
         editor.revoke()
     elif args.action == "cleanup-analysis":

@@ -266,6 +266,7 @@ FINAL_CUT_SKILL_TOOLS = tuple(
         "inventory",
         "select_folder",
         "highlight_reel",
+        "catalog_folder",
         "list_analyzers",
         "analyze_range",
         "review_excerpts",
