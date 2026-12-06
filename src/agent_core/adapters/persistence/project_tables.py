@@ -201,13 +201,20 @@ async def write_project_rows(
     table: str,
     rows: list[dict[str, Any]],
     *,
-    preserve_existing: bool = False,
+    from_footage_receiver: bool = False,
 ) -> dict[str, Any]:
     """Create or patch a catalog within the caller's transaction."""
     prefix = _prefix(owner)
     relation = _relation(prefix, table)
     if not 1 <= len(rows) <= MAX_BATCH or len({r["key"] for r in rows}) != len(rows):
         raise ProjectTableError("Send one batch of up to 300 rows with distinct keys.")
+    edit_table = table in {"footage_cuts", "footage_edits"}
+    verified_field = "verified_by_paired_mac"
+    if edit_table and any(verified_field in row["fields"] for row in rows):
+        raise ProjectTableError("Only the footage receiver may mark a verified edit record.")
+    seal_edit = edit_table and from_footage_receiver
+    if seal_edit:
+        rows = [{**row, "fields": {**row["fields"], verified_field: True}} for row in rows]
     for row in rows:
         _validate_key(row["key"])
         _validate_fields(row["fields"])
@@ -234,11 +241,14 @@ async def write_project_rows(
         await conn.execute(
             text(f"CREATE POLICY project_owner ON {relation} USING {_OWNER_PREDICATE}")
         )
+    # Published edit rows must replay exactly. Owner patches may supply a subset.
+    comparison = "=" if seal_edit else "@>"
     current = {
         r.key: r
         for r in await conn.execute(
             text(
-                "SELECT r.key, r.fields, r.revision, r.fields @> patch.value AS unchanged "
+                "SELECT r.key, r.fields, r.revision, "
+                f"r.fields {comparison} patch.value AS unchanged "
                 f"FROM {relation} AS r JOIN jsonb_each(CAST(:patches AS jsonb)) AS patch "
                 "ON patch.key = r.key FOR UPDATE OF r"
             ),
@@ -251,9 +261,13 @@ async def write_project_rows(
         previous = current.get(key)
         # Compare the incoming fields in PostgreSQL, where JSONB numeric equality
         # includes exponent notation and keeps booleans distinct from numbers.
-        if previous and (preserve_existing or previous.unchanged):
+        if previous and ((from_footage_receiver and not edit_table) or previous.unchanged):
             continue
         if previous:
+            if edit_table and previous.fields.get(verified_field) is True:
+                raise ProjectTableError(
+                    "A verified edit record is read-only. Save a separate note."
+                )
             _validate_fields({**previous.fields, **fields})
         revision = previous.revision if previous else 0
         if row.get("expected_revision", 0) != revision:

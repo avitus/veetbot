@@ -64,6 +64,44 @@ async def test_paired_mac_catalog_commits_and_recovers_after_a_lost_reply(
         await receive(read)
 
 
+@pytest.mark.parametrize("table", ["footage_cuts", "footage_edits"])
+async def test_owner_can_read_but_cannot_replace_a_verified_edit_record(
+    catalog_database: str, monkeypatch: pytest.MonkeyPatch, table: str
+) -> None:
+    from agent_core.adapters.persistence.database import create_engine
+    from agent_core.adapters.persistence.project_tables import PostgresProjectTables
+    from agent_core.domain.agents import Principal
+    from agent_core.ports.project_tables import ProjectTableError
+    from final_cut.catalog_store import receive
+
+    monkeypatch.setenv("DATABASE_URL", catalog_database)
+    monkeypatch.setenv("AGENT_RECORDS_ENABLED", "1")
+    monkeypatch.setenv("AUTH_TENANT_ID", "catalog-test")
+    monkeypatch.setenv("AUTH_PRINCIPAL_ID", "owner")
+    owner = Principal(tenant_id="catalog-test", principal_id="owner")
+    engine = create_engine(catalog_database)
+    store = PostgresProjectTables(engine)
+    key = "c" * 64
+    fields = {"frames": 24}
+    write = json.dumps({"table": table, "insert": [{"key": key, "fields": fields}]}).encode()
+    try:
+        await receive(write)
+        with pytest.raises(ProjectTableError, match="verified"):
+            await store.write(
+                owner, table, [{"key": key, "expected_revision": 1, "fields": {"frames": 48}}]
+            )
+        with pytest.raises(ProjectTableError, match="verified"):
+            await store.write(
+                owner, table, [{"key": "d" * 64, "fields": {"verified_by_paired_mac": True}}]
+            )
+        await store.write(owner, table, [{"key": "notes", "fields": {"label": "Owner notes"}}])
+        await receive(write)
+        read = json.dumps({"table": table, "lookup": [key]}).encode()
+        assert await receive(read) == {key: {**fields, "verified_by_paired_mac": True}}
+    finally:
+        await engine.dispose()
+
+
 async def test_catalog_job_hands_a_reel_to_the_renderer_with_chat_closed(
     tmp_path: Path, catalog_database: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:

@@ -42,7 +42,8 @@ original bytes, editing rate or analyzer revision requires fresh evidence.
 The editor uses the brief to compare openings and endings and assembles the
 chosen moments in playback order. Its saved handoff lets the same job resume
 the selected sequence after a worker restart with unchanged sources. Once
-the preview is verified, the server stores the actual edit and ordered shots. The free-form brief stays in the chat and Mac job.
+the preview is verified, the server stores the actual edit and ordered shots. Published cut and edit rows carry `verified_by_paired_mac`.
+Chat can read them and save corrections or notes in separate rows. The free-form brief stays in the chat and Mac job.
 You can ask about `footage_sources`, `footage_motion`, `footage_quality`,
 `footage_scenes`, `footage_cuts` and `footage_edits` in a later chat.
 
@@ -410,7 +411,30 @@ Cuts using generation-bound handles require the current reader. A native
 render rechecks its open source after encoding and reopens the selected
 originals immediately before publishing. For older records it checks device,
 inode, size and modification time. New records also check change time. Before a Mac worker downgrade, finish or cancel any open catalog folder picker
-and let the current worker reconcile its pending ticket. Then stop the worker and run the current
+and let the current worker reconcile its pending ticket. Stop submissions, let the
+queue drain, then stop the worker. Before revoking the grant or starting an older
+binary, inspect the stopped worker's queue:
+
+```sh
+sqlite3 -readonly "$HOME/Library/Application Support/Veetbot/Edit/jobs.sqlite3" <<'SQL'
+  SELECT job, status, stage FROM jobs
+  WHERE status IN ('running', 'queued')
+     OR json_type(CASE WHEN json_valid(result) THEN result ELSE '{}' END,
+                  '$._catalog_publication') = 'object'
+     OR job IN (SELECT job FROM pending_reel_previews);
+SQL
+```
+
+Use the worker's configured state directory if it differs. The query must succeed
+and return no rows. If it returns work, restart the current release with the
+original pairing and grant, finish outstanding jobs and use `retry-publication`
+for parked edits. Stop the worker and repeat the check. An older worker can
+overwrite a queued publication or prune a parked one. If a revoked grant or
+unavailable receiver prevents recovery, retain the entire stopped state directory
+privately and use a separate empty state directory for the older worker. Configure
+its socket and tunnel together and select footage afresh. The retained state
+can be reopened only by a compatible worker under its normal grant checks.
+For an in-place downgrade with the queue clear, run the current
 release's `python -m final_cut.worker revoke` with its usual state directory.
 With the worker stopped, run the current release's
 `python -m final_cut.worker cleanup-analysis` against the same state directory.
