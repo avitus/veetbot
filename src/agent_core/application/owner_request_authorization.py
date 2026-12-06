@@ -6,7 +6,10 @@ from datetime import datetime, timedelta
 from typing import Any
 from uuid import UUID
 
-from agent_core.application.highlight_reel_request import requested_highlight_reel
+from agent_core.application.highlight_reel_request import (
+    begins_highlight_reel_request,
+    requested_highlight_reel,
+)
 from agent_core.application.job_request_grants import run_allows_job_request_grant
 from agent_core.application.magicpath_request_grants import magicpath_login, magicpath_read
 from agent_core.domain.agents import Principal, owned_by
@@ -335,13 +338,17 @@ class OwnerRequestAuthorizer:
                 return refused
             instruction = owner_message_instruction(newest.payload.get("content"))
             if operation == "highlight_reel" and not requested_highlight_reel(
-                instruction, seconds=action.arguments["seconds"]
+                instruction,
+                seconds=action.arguments["seconds"],
+                opens_picker=action.arguments.get("grant") is None,
             ):
                 return refused
             if operation == "canvas_read" and await magicpath_login(uow, principal) is None:
                 return refused
             if operation == "private_table":
-                reel_request = requested_highlight_reel(instruction)
+                reel_request = begins_highlight_reel_request(instruction)
+                if reel_request and not requested_highlight_reel(instruction):
+                    return refused
                 if reel_request and action.arguments["table"] not in {
                     "highlight_reels",
                     "highlight_shots",

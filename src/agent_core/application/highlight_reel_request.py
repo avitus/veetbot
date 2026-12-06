@@ -4,32 +4,49 @@ import re
 
 _REQUEST = re.compile(
     r"^(?:(?:can|could|would) you |i(?:'d like| want) you to )?(?:please )?"
-    r"(?:choose footage and |select my footage folder on this mac and )?"
+    r"(?P<picker>choose footage and |select my footage folder on this mac and )?"
     r"(?:make|create|build|generate|render|put together|continue (?:to build|building)|"
     r"i want|i['\u2019]d like) "
     r"(?:me |us )?(?:(?:a|an|the|my|our) )?(?:(?:new|short|private|draft) )*"
     r"(?:(?P<low>\d{1,4})(?:\s*[-\u2013\u2014]\s*(?P<high>\d{1,4}))?[ -]?"
     r"(?P<unit>seconds?|secs?|s|minutes?|mins?)\s+)?"
     r"(?:(?:private|test|sample|vacation|travel|family|(?-i:[A-Z][a-z]+)) ){0,4}"
-    r"highlight reel(?=$|[.?!,]| (?:of|from|for|using|with|on|in|and|but|please)\b)",
+    r"highlight reel\b",
     re.IGNORECASE,
 )
-_HOLD = re.compile(
-    r"\b(?:(?:do not|don['\u2019]t|never|without) (?:yet |actually )?"
-    r"(?:creat\w*|build\w*|mak\w*|generat\w*|render\w*|sav\w*|writ\w*|a preview)|"
-    r"hold off|before you|before (?:saving|rendering)|(?:after|once|when) I (?:approve|confirm)|"
-    r"(?:only if|if I (?:approve|confirm)|no (?:preview|render|draft)|"
-    r"ask (?:me )?(?:first|before)|wait (?:for|until)|only (?:plan|describe))|"
-    r"(?:draft|plan|metadata|storyboard) only)\b",
+# Recognize the entire instruction. An unfamiliar qualifier goes to ordinary approval.
+_SUBJECT = (
+    r"(?: (?:of|from|for|using|with) (?:(?:my|our|the|these) )?"
+    r"(?:(?-i:[A-Z][a-z]+)(?: (?:trip|vacation|footage|clips))?|"
+    r"(?:selected )?(?:clips|footage|trip|vacation)))?"
+)
+_DETAIL = (
+    r"(?:start by )?(?:read|reading) the existing clip catalog, cuts, and reel from postgres|"
+    r"save a new draft(?: alongside the existing reel)?|"
+    r"(?:if you can access the footage, )?(?:render|queue) a (?:private )?preview|"
+    r"open with the best moment|keep the natural sound|skip repeated takes|"
+    r"show me the rough cut|(?:do not|don['\u2019]t) share it"
+)
+_REMAINDER = re.compile(
+    _SUBJECT + rf"(?:(?:[.,!?]\s*(?:and )?| and )(?:{_DETAIL}))*[.!?]?",
     re.IGNORECASE,
 )
 
 
-def requested_highlight_reel(instruction: str, *, seconds: int | None = None) -> bool:
-    """Match an affirmative request and respect an explicitly requested duration."""
+def begins_highlight_reel_request(instruction: str) -> bool:
+    """Identify a reel instruction even when its qualifiers require approval."""
+    return _REQUEST.match(" ".join(instruction.split())) is not None
+
+
+def requested_highlight_reel(
+    instruction: str, *, seconds: int | None = None, opens_picker: bool = False
+) -> bool:
+    """Authorize only a complete request covering this duration and folder selection."""
     text = " ".join(instruction.split())
     match = _REQUEST.match(text)
-    if match is None or _HOLD.search(text):
+    if match is None or (opens_picker and match["picker"] is None):
+        return False
+    if _REMAINDER.fullmatch(text, match.end()) is None:
         return False
     if seconds is None or match["low"] is None:
         return True

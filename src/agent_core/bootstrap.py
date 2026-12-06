@@ -7984,7 +7984,8 @@ async def build(
             "append draft and cut rows to highlight_reels and highlight_shots, and read them back. "
             "Use artifact.read_capture directly for large results. Queue one private preview with "
             "mcp.final_cut.highlight_reel. Reuse the current folder grant, or omit it to open the "
-            "Mac picker as part of that job. These steps need no sandbox script."
+            "Mac picker only when the owner asks to choose footage. These steps need no sandbox "
+            "script."
             if final_cut_rows and set(project_table_tools).issubset(agent_tools)
             else ""
         )

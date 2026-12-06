@@ -5,8 +5,10 @@ Open a new Veetbot chat on the Mac running Final Cut and send this request.
 > Select my footage folder on this Mac and make a 60-second highlight reel. Open with the best moment, keep the natural sound, skip repeated takes, and show me the rough cut.
 
 Your explicit request covers saving a new private draft and queuing one preview.
-For a new selection, choose the source
-directory in the **Veetbot footage folder** window on the editing Mac and
+Ask to choose footage if you want to open a new folder. A request to use existing
+footage uses its current grant. Chat asks for approval if it cannot match the full
+instruction or if the proposed preview would open an unrequested picker.
+For a new selection, choose the source directory in the **Veetbot footage folder** window on the editing Mac and
 click **Use this folder**. For an existing selection, Chat can reuse its grant.
 The Mac scans the footage, reviews the nominated excerpts, chooses shots and
 renders the rough cut. Select the progress link in the reply to open **Activity**

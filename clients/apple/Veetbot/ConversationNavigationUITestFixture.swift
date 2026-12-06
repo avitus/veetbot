@@ -280,8 +280,6 @@ enum ConversationNavigationUITestFixture {
 private final class ConversationNavigationUITestURLProtocol: URLProtocol {
     private var pendingResponse: DispatchWorkItem?
     private var stagedDeliveries: [DispatchWorkItem] = []
-    private static let editLock = NSLock()
-    private static var editProgressReads = 0
     private static let emailLock = NSLock()
     private static var emailBody = "Thanks, Alex. I'll review the agenda."
     private static var emailHasDraft = true
@@ -515,12 +513,10 @@ private final class ConversationNavigationUITestURLProtocol: URLProtocol {
         var stagedInterval = 0.01
         switch (request.httpMethod, url.path) {
         case ("GET", ConversationNavigationUITestFixture.editProgressPath) where ConversationNavigationUITestFixture.isEditProgress:
-            let reads = Self.editLock.withLock {
-                Self.editProgressReads += 1
-                return Self.editProgressReads
-            }
+            let completionFile = ProcessInfo.processInfo.environment["VEETBOT_UI_TEST_EDIT_COMPLETE"]
+            let complete = completionFile.map { FileManager.default.fileExists(atPath: $0) } ?? false
             statusCode = 200
-            body = reads <= 2
+            body = !complete
                 ? #"{"status":"running","stage":"Reviewing excerpts","done":2,"total":5,"gap_count":0}"#
                 : #"{"status":"complete","stage":"Preview ready","done":5,"total":5,"gap_count":0,"version":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}"#
         case ("GET", "/v1/calls/\(ConversationNavigationUITestFixture.callResultID)"):

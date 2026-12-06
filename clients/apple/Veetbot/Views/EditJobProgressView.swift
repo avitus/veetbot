@@ -63,7 +63,7 @@ struct ConversationEditJob: Identifiable {
             case .message(let message):
                 if message.role == .user {
                     title = ToolLedgerGroups.title(of: message) ?? "Editing on this Mac"
-                } else {
+                } else if !message.isStreaming {
                     for receipt in EditJobReceipt.find(in: message.text) { append(receipt) }
                 }
             case .tool(let activity): append(EditJobReceipt.from(activity))
@@ -97,6 +97,21 @@ private final class LocalEditRedirectPolicy: NSObject, URLSessionTaskDelegate {
         willPerformHTTPRedirection response: HTTPURLResponse, newRequest request: URLRequest,
         completionHandler: @escaping @Sendable (URLRequest?) -> Void
     ) { completionHandler(nil) }
+}
+
+/// Standalone conversations (including People) have no Activity panel to reveal.
+struct EditJobProgressAction: View {
+    @Environment(\.inspectorReveal) private var inspectorReveal
+    let receipt: EditJobReceipt
+
+    var body: some View {
+        if let inspectorReveal {
+            Button("View task progress") { inspectorReveal.progress(receipt.url) }
+                .buttonStyle(SecondaryCapsuleButtonStyle())
+        } else {
+            EditJobProgressView(receipt: receipt)
+        }
+    }
 }
 
 struct EditJobProgressView: View {

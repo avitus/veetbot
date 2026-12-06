@@ -15,6 +15,10 @@ struct EditJobReceiptTests {
         let tool = ToolResultView(content: [.text(String(decoding: payload, as: UTF8.self))])
         #expect(EditJobReceipt.from(tool) == receipts.first)
         #expect(receipts.count == 1)
+        let markdownLink = "[Track](\(link))"
+        #expect(MarkdownContentParser.parse(markdownLink).flatMap(\.linkDestinations) == receipts.map(\.url))
+        #expect(MarkdownContentParser.parse("`\(markdownLink)`").flatMap(\.linkDestinations).isEmpty)
+        #expect(MarkdownContentParser.parse("```\n\(markdownLink)\n```").flatMap(\.linkDestinations).isEmpty)
         let receipt = try #require(receipts.first)
         #expect(receipt.preview(version: grant)?.absoluteString == "\(root)/\(grant)/preview.mp4")
         #expect(receipt.preview(version: "../private") == nil)
@@ -39,6 +43,8 @@ struct EditJobReceiptTests {
         let nextRequest = TimelineItem(id: "next", role: .user, content: [.text("Revise the opening")])
         let answer = TimelineItem(id: "answer", role: .assistant, content: [.text("Track it at \(next).")])
         let timeline = [.message(request)] + reducer.activityTimeline + [.message(repeated), .message(nextRequest), .message(answer)]
+        let streaming = TimelineItem(id: "partial", role: .assistant, content: [.text(next)], isStreaming: true)
+        #expect(ConversationEditJob.collect(from: [.message(streaming)]).isEmpty)
         let jobs = ConversationEditJob.collect(from: timeline)
         #expect(ConversationEditJob.collect(from: reducer.activityTimeline).map(\.id.absoluteString) == [link])
         #expect(jobs.map(\.id.absoluteString) == [link, next])

@@ -161,20 +161,34 @@ def test_excerpt_uses_only_the_current_picker_consent(
 
 
 @pytest.mark.parametrize(
-    "instruction,automatic,next_tool",
+    "instruction,has_grant,automatic,next_tool",
     [
-        ("Choose footage and make a 60-second highlight reel.", True, "deliver"),
-        ("Can you create a highlight reel of our Japan trip?", True, "highlight_reel"),
-        ("Make a 60-second Japan vacation highlight reel. Don't share it.", True, "deliver"),
-        ("Inspect the footage folder.", False, "deliver"),
-        ("Explain how to make a highlight reel.", False, "deliver"),
-        ("Make a highlight reel but ask before rendering.", False, "deliver"),
-        ("Make a highlight reel of Japan, but no preview yet.", False, "deliver"),
-        ("Make a 2-second highlight reel.", False, "deliver"),
+        (
+            "Select my footage folder on this Mac and make a 60-second highlight reel. "
+            "Open with the best moment, keep the natural sound, skip repeated takes, "
+            "and show me the rough cut.",
+            False,
+            True,
+            "deliver",
+        ),
+        ("Choose footage and make a 60-second highlight reel.", False, True, "deliver"),
+        ("Can you create a highlight reel of our Japan trip?", True, True, "highlight_reel"),
+        ("Make a 60-second Japan vacation highlight reel. Don't share it.", True, True, "deliver"),
+        ("Make a highlight reel of Japan.", False, False, "deliver"),
+        ("Make a highlight reel of Japan.", True, True, "deliver"),
+        ("Make a highlight reel, but do not preview it.", True, False, "deliver"),
+        ("Make a highlight reel, but don't queue it.", True, False, "deliver"),
+        ("Make a highlight reel, but do not start until I approve.", True, False, "deliver"),
+        ("Make a highlight reel of Japan. Put rendering on hold.", True, False, "deliver"),
+        ("Inspect the footage folder.", True, False, "deliver"),
+        ("Explain how to make a highlight reel.", True, False, "deliver"),
+        ("Make a highlight reel but ask before rendering.", True, False, "deliver"),
+        ("Make a highlight reel of Japan, but no preview yet.", True, False, "deliver"),
+        ("Make a 2-second highlight reel.", True, False, "deliver"),
     ],
 )
 async def test_requested_private_reel_dispatches_once_and_delivery_still_asks(
-    tmp_path: Path, instruction: str, automatic: bool, next_tool: str
+    tmp_path: Path, instruction: str, has_grant: bool, automatic: bool, next_tool: str
 ) -> None:
     from agent_core.domain.approvals import ApprovalResolutionType
     from tests.gates.test_deferred_tools_adr0123 import _tool_call
@@ -192,10 +206,13 @@ async def test_requested_private_reel_dispatches_once_and_delivery_still_asks(
         discovery=discovery,
         responses=(ScriptedMCPResponse(name="highlight_reel"),),
     )
+    arguments: dict[str, Any] = {"seconds": 60}
+    if has_grant:
+        arguments["grant"] = "a" * 32
     factory, context = await _production(
         tmp_path,
         [
-            ScriptedTurn(tool_calls=[_tool_call("mcp.final_cut.highlight_reel", {"seconds": 60})]),
+            ScriptedTurn(tool_calls=[_tool_call("mcp.final_cut.highlight_reel", arguments)]),
             ScriptedTurn(
                 tool_calls=[
                     _tool_call(

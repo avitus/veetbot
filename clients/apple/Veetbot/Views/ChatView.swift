@@ -500,11 +500,8 @@ public struct ChatView: View {
             }
             #if os(macOS)
             ForEach(unlinkedEditReceipts, id: \.self) { receipt in
-                if let inspectorReveal {
-                    Button("View task progress") { inspectorReveal.progress(receipt.url) }
-                        .buttonStyle(SecondaryCapsuleButtonStyle())
-                        .padding(.top, VeetSpace.s3)
-                }
+                EditJobProgressAction(receipt: receipt)
+                    .padding(.top, VeetSpace.s3)
             }
             #endif
             ForEach(detachedApprovals) { approval in
@@ -1324,18 +1321,21 @@ private struct TimelineBubble: View {
                 switch block {
                 case .text(let text):
                     #if os(macOS)
-                    if item.role == .assistant, let inspectorReveal {
+                    if item.role == .assistant && !item.isStreaming {
                         let receipts = EditJobReceipt.find(in: text)
                         MarkdownContentView(text: text)
                             .environment(\.openURL, OpenURLAction { url in
-                                guard receipts.contains(where: { $0.url == url }) else { return .systemAction }
+                                guard let inspectorReveal, receipts.contains(where: { $0.url == url }) else {
+                                    return .systemAction
+                                }
                                 inspectorReveal.progress(url)
                                 return .handled
                             })
-                        // A bare URL or a code span can be plain text in the transcript.
-                        ForEach(receipts.filter { !text.contains("](\($0.url.absoluteString))") }, id: \.self) { receipt in
-                            Button("View task progress") { inspectorReveal.progress(receipt.url) }
-                                .buttonStyle(SecondaryCapsuleButtonStyle())
+                        if !receipts.isEmpty {
+                            let links = inspectorReveal == nil ? [] : Set(MarkdownContentParser.parse(text).flatMap(\.linkDestinations))
+                            ForEach(receipts.filter { !links.contains($0.url) }, id: \.self) { receipt in
+                                EditJobProgressAction(receipt: receipt)
+                            }
                         }
                     } else {
                         MarkdownContentView(text: text)

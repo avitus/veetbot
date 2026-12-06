@@ -63,6 +63,10 @@ import Testing
         #expect(panel.contains("TaskPlanProgressView("))
         #expect(chat.contains("OpenURLAction"))
         #expect(!chat.contains("EditJobProgressView(receipt:"))
+        let progress = try source(at: "Veetbot/Views/EditJobProgressView.swift")
+        #expect(chat.components(separatedBy: "EditJobProgressAction(receipt:").count == 3)
+        #expect(progress.contains("if let inspectorReveal {"))
+        #expect(progress.contains("} else {\n            EditJobProgressView(receipt: receipt)"))
     }
 
     /// Keeps Mac tool details in Activity and each pending approval target in the dock.

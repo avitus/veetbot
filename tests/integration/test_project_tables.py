@@ -129,7 +129,11 @@ async def test_highlight_reel_saves_draft_and_dispatches_private_preview(
                 _calls(_deferred("records.write_table", {"table": table, "rows": [row]}, table))
                 for table, row in draft.items()
             ],
-            _calls(_deferred("mcp.final_cut.highlight_reel", {"seconds": 64}, "preview")),
+            _calls(
+                _deferred(
+                    "mcp.final_cut.highlight_reel", {"seconds": 64, "grant": "a" * 32}, "preview"
+                )
+            ),
             ScriptedTurn(text="Saved and queued."),
         ]
     )
@@ -192,6 +196,7 @@ async def test_catalog_isolation_concurrency_atomicity_and_replay(catalog_databa
 @pytest.mark.parametrize(
     "instruction,table,revision",
     [
+        ("Create a highlight reel. Put saving on hold.", "highlight_reels", 0),
         ("List my project tables.", "unrequested", 0),
         ("Create a highlight reel.", "unrelated", 0),
         ("Create a highlight reel.", "highlight_reels", 1),

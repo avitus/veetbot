@@ -56,6 +56,22 @@ indirect enum MarkdownContentBlock: Equatable, Sendable {
     case table(MarkdownTable)
 }
 
+extension MarkdownContentBlock {
+    /// Only inline content renders tappable links. Fenced and indented code stays literal.
+    var linkDestinations: Set<URL> {
+        func links(_ text: String) -> Set<URL> {
+            Set(inlineMarkdown(text)?.runs.compactMap(\.link) ?? [])
+        }
+        switch self {
+        case .heading(_, let text), .paragraph(let text): return links(text)
+        case .blockquote(let blocks): return Set(blocks.flatMap(\.linkDestinations))
+        case .list(let items): return Set(items.flatMap { links($0.text) })
+        case .table(let table): return Set((table.headers + table.rows.flatMap { $0 }).flatMap(links))
+        case .codeBlock, .thematicBreak: return []
+        }
+    }
+}
+
 enum MarkdownContentParser {
     static func parse(_ text: String) -> [MarkdownContentBlock] {
         let normalized =
@@ -829,15 +845,14 @@ private struct MarkdownTableView: View {
     }
 }
 
+private func inlineMarkdown(_ source: String) -> AttributedString? {
+    try? AttributedString(markdown: source, options: .init(interpretedSyntax: .inlineOnlyPreservingWhitespace))
+}
+
 /// Inline Markdown as one `Text`. Strong text renders at 600, never bold:
 /// its runs drop the strong intent and take the semibold weight instead.
 private func inlineMarkdownText(_ source: String) -> Text {
-    guard
-        let attributed = try? AttributedString(
-            markdown: source,
-            options: .init(interpretedSyntax: .inlineOnlyPreservingWhitespace)
-        )
-    else { return Text(source) }
+    guard let attributed = inlineMarkdown(source) else { return Text(source) }
     let runs = attributed.runs
     guard runs.contains(where: { $0.inlinePresentationIntent?.contains(.stronglyEmphasized) == true }) else {
         return Text(attributed)

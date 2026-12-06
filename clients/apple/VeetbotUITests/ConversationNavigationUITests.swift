@@ -577,7 +577,10 @@ final class ConversationNavigationUITests: XCTestCase {
         XCTAssertTrue(panel.progressIndicators["1 of 2 steps complete"].exists)
     }
 
-    func testReelProgressLinkOpensActivityInACollapsedPanel() {
+    func testReelProgressLinkOpensActivityInACollapsedPanel() throws {
+        let completionFile = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: completionFile) }
+        app.launchEnvironment["VEETBOT_UI_TEST_EDIT_COMPLETE"] = completionFile.path
         app.launchArguments.append("--ui-testing-edit-progress")
         app.launchEnvironment["VEETBOT_UI_TEST_OPEN_SESSION"] = "00000000-0000-0000-0000-000000000123"
         app.launchEnvironment["VEETBOT_UI_TEST_MAIN_WINDOW_FRAME"] = "1000,800"
@@ -590,6 +593,7 @@ final class ConversationNavigationUITests: XCTestCase {
         XCTAssertTrue(panel.waitForExistence(timeout: 5))
         XCTAssertTrue(panel.descendants(matching: .any)["inspector.chat.editProgress"].exists)
         XCTAssertTrue(panel.staticTexts["2 of 5 ranges processed"].waitForExistence(timeout: 5))
+        try Data().write(to: completionFile)
         XCTAssertTrue(panel.staticTexts["Preview ready"].waitForExistence(timeout: 12))
         XCTAssertTrue(panel.descendants(matching: .any)["Play verified preview"].firstMatch.exists)
     }
