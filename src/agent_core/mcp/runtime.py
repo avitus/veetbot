@@ -20,6 +20,7 @@ from agent_core.domain.agents import Principal
 from agent_core.domain.credentials import CredentialRef, SecretValue
 from agent_core.domain.errors import (
     ConflictError,
+    MCPServerUnavailableError,
     MCPTransportError,
     MCPUnauthorizedError,
     MCPUnavailableError,
@@ -742,6 +743,7 @@ class MCPRuntime:
                 self._unregister_session(session_id, keep=earlier)
                 raise
             connections: dict[str, _Connection] = {}
+            deferred_servers: set[str] = set()
             # Catalog generations and events commit together, in configured order (ADR-0131).
             writes: list[_Connection | tuple[str, dict[str, Any]]] = []
             try:
@@ -749,6 +751,9 @@ class MCPRuntime:
                     raise MCPUnavailableError("tool.server_unreachable")
                 for result in prepared:
                     if isinstance(result, _DisconnectedServer):
+                        if result.cleanup_pending:
+                            deferred_servers.add(result.config.server_id)
+                            continue
                         writes.append(
                             (
                                 "mcp.server.disconnected",
@@ -806,9 +811,11 @@ class MCPRuntime:
                 raise
             self._sessions.setdefault(session_id, {}).update(connections)
             self._attempted.setdefault(session_id, set()).update(
-                result.config.server_id for result in prepared
+                result.config.server_id
+                for result in prepared
+                if result.config.server_id not in deferred_servers
             )
-            if server_ids is None:
+            if server_ids is None and not deferred_servers:
                 self._prepared.add(session_id)
             self._principals[session_id] = principal
             if self._maintenance_task is None:
@@ -1473,6 +1480,20 @@ class MCPRuntime:
         principal: Principal,
     ) -> list[CatalogEntry]:
         await self.prepare(session_id, principal)
+        if session_id not in self._prepared:
+            # A skill catalog freezes its entries. Give retiring transports a bounded
+            # chance to settle before asking the caller to retry that snapshot.
+            pending = {
+                task
+                for task, (config, _) in self._preparation_cleanup_tasks.items()
+                if config.tenant_id == principal.tenant_id
+                and is_paired_final_cut(config, self._final_cut_socket)
+            }
+            if pending:
+                await asyncio.wait(pending, timeout=self._connect_timeout_seconds)
+            await self.prepare(session_id, principal)
+            if session_id not in self._prepared:
+                raise MCPServerUnavailableError("The editing connection is closing. Please retry.")
         candidates: dict[str, list[CatalogEntry]] = {}
         for server_id, connection in sorted(self._sessions.get(session_id, {}).items()):
             for prompt in connection.discovery.prompts:

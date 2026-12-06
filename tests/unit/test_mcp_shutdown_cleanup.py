@@ -172,7 +172,9 @@ async def test_cancelled_shutdown_preserves_active_transport_ownership() -> None
 async def test_reel_reconnect_waits_for_retained_cleanup(tmp_path: Path) -> None:
     """A failed admission, subsequent probes and execution share one retiring transport."""
     from dataclasses import replace
+    from uuid import uuid4
 
+    from agent_core.domain.errors import MCPServerUnavailableError
     from agent_core.domain.mcp import MCPRemoteTool, ScriptedMCPResponse
     from tests.unit.test_mcp_idle_lifecycle import context
 
@@ -224,6 +226,13 @@ async def test_reel_reconnect_waits_for_retained_cleanup(tmp_path: Path) -> None
             async with app.mcp.paired_reel(waiting_session, spec.version) as ready:
                 assert not ready
             assert len(created) == 2
+            fresh = uuid4()
+            await app.mcp.prepare(fresh, app.principal)
+            assert fresh not in app.mcp._prepared
+            assert "final_cut" not in app.mcp._attempted.get(fresh, set())
+            with pytest.raises(MCPServerUnavailableError, match="retry"):
+                await app.sessions.create()
+            assert len(created) == 2
         finally:
             release.set()
             async with asyncio.timeout(2):
@@ -232,4 +241,10 @@ async def test_reel_reconnect_waits_for_retained_cleanup(tmp_path: Path) -> None
         result = await app.mcp.call_tool(context(app, session), spec, "highlight_reel", {})
         assert result.ok and len(created) == 3
         async with app.mcp.paired_reel(waiting_session, spec.version) as ready:
+            assert ready
+        await app.mcp.prepare(fresh, app.principal)
+        async with app.mcp.paired_reel(fresh, spec.version) as ready:
+            assert ready
+        recovered = await app.sessions.create()
+        async with app.mcp.paired_reel(recovered, spec.version) as ready:
             assert ready
