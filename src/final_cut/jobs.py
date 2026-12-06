@@ -228,7 +228,7 @@ class EditJobs:
             if public:
                 if "preview" in result and (
                     row["status"] == "complete"
-                    or (publishing and row["status"] in {"queued", "running"})
+                    or (publishing and row["status"] in {"queued", "running", "gaps"})
                 ):
                     view["version"] = result["version"]
                 return view
@@ -376,7 +376,7 @@ class EditJobs:
                     db.execute("SELECT result FROM jobs WHERE job=?", (job,)).fetchone()[0]
                 )
                 publishing = "_catalog_publication" in saved
-                if publishing or isinstance(exc, CatalogUnavailableError):
+                if isinstance(exc, CatalogUnavailableError):
                     stage = (
                         "Preview ready. Retrying the footage catalog after a receiver failure."
                         if publishing
@@ -388,6 +388,13 @@ class EditJobs:
                         (stage, time.time() + CATALOG_RETRY_SECONDS, job),
                     )
                     return
+            if publishing:
+                self.update(
+                    job,
+                    "gaps",
+                    "Preview ready. Repair the catalog receiver and retry publication on the Mac.",
+                )
+                return
             self.update(
                 job,
                 "failed",
@@ -442,6 +449,44 @@ class EditJobs:
                 "Saving the verified edit",
                 result={**outcome, "_catalog_publication": edit.model_dump()},
             )
+
+    def retry_publication(self, grant: str, handle: str) -> Result:
+        """Readmit a retained, previously refused edit after an operator repairs the receiver."""
+        with self._admission, self.editor.grant_lock(grant), self.db() as db:
+            if self.stopping.is_set():
+                raise ValueError("The editing worker is stopping. Retry after it restarts.")
+            db.execute("BEGIN IMMEDIATE")
+            row = db.execute(
+                "SELECT job, catalog_host, status, result FROM jobs WHERE grant_id=? AND job="
+                "coalesce((SELECT job FROM reel_receipts WHERE handle=?), ?)",
+                (grant, handle, handle),
+            ).fetchone()
+            if (
+                not row
+                or not row["catalog_host"]
+                or row["catalog_host"] != self.editor.catalog_host
+            ):
+                raise ValueError("This receipt does not belong to the active catalog pairing.")
+            outcome = json.loads(row["result"])
+            status = row["status"]
+            if status == "complete" and outcome.get("catalog_edit"):
+                return {"status": "complete"}
+            if not outcome.get("_catalog_publication") or status not in {
+                "gaps",
+                "queued",
+                "running",
+            }:
+                raise ValueError("This job has no verified edit awaiting catalog publication.")
+            if status == "gaps":
+                check_capacity(db, catalog=True)
+                db.execute(
+                    "UPDATE jobs SET status='queued',stage='Retrying verified edit publication',"
+                    "catalog_retry_at=0 WHERE job=?",
+                    (row["job"],),
+                )
+                status = "queued"
+        self.wake.set()
+        return {"status": status}
 
     def pending_catalog_edit(self, job: str) -> tuple[Result, CatalogEdit] | None:
         with self.db() as db:

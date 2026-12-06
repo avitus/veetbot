@@ -14,11 +14,15 @@ An operator pairs a restricted SSH receiver with one server-side owner. The
 Mac can read exact content keys and insert rows in six named footage tables.
 The receiver uses the project store's owner namespace, row policies, validation,
 quotas and atomic writes. It obtains its identity and database credentials from
-the server installation. The receiver acknowledges a batch after commit.
+the server installation. The Mac holds the folder grant through SSH dispatch.
+An admitted batch can commit after revocation. Each later dispatch checks the
+current grant. The receiver acknowledges a batch after commit.
 Connection loss can replay a batch. Persistent outages release the Mac media
 slot between retries. A permanent rejection surfaces in the job. After rendering,
 the worker retains the verified preview and exact edit rows in the job transaction
-and retries publication without repeating the editorial decisions. Each SSH alias
+and replays publication without repeating the editorial decisions. Temporary
+outages retry automatically. A permanent refusal parks the receipt until the
+operator repairs the receiver and explicitly readmits the saved publication. Each SSH alias
 and restricted key represents one fixed server and project owner. The shared queue
 reserves one slot for local work. A completed catalog awaiting folder confirmation
 uses the same private receipt handoff as a completed preview. The startup interruption

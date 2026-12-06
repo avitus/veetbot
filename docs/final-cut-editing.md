@@ -350,8 +350,20 @@ An empty JSON object means the receiver accepted the lookup and the key
 was absent. Keep the worker and tunnel running through the job. After three unsuccessful connection attempts the job releases the media slot.
 It retries in five minutes, so later jobs can proceed. A refused batch requires
 checking the receiver configuration and project-table limits. After rendering,
-the receipt retains the verified preview and its exact unpublished rows. The same
-job retries publication after repair, even after a worker restart.
+the receipt retains the verified preview and exact unpublished rows. A permanent
+refusal releases the queue slot and leaves a repair message in Activity.
+After correcting the receiver, run the following from the installed worker
+environment on the editing Mac, using the grant and job from its progress URL:
+
+```sh
+python -m final_cut.worker retry-publication --grant "$grant" --job "$job"
+```
+
+This requeues the same retained edit under its active folder grant and original
+pairing. Repeating the command after success returns the completed status.
+The Mac checks the active folder grant at each SSH dispatch. Revoking the
+folder stops later dispatches. The server can finish committing a batch that
+the Mac already sent, including any scene notes in that batch.
 Stopping the worker preserves committed batches. Changing the configured
 destination fences previously queued jobs. Give each receiver and catalog owner
 a distinct SSH alias and key. Retire the old key and select the folder again

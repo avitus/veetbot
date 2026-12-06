@@ -15,6 +15,7 @@ import stat
 import subprocess
 import sys
 import threading
+import time
 from _thread import LockType
 from collections.abc import Iterator
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -49,6 +50,7 @@ from final_cut.protocol import (
     ListAnalyzers,
     Recommend,
     Request,
+    RetryPublication,
     ReviewExcerpts,
     Revision,
     Select,
@@ -76,7 +78,7 @@ def dispatch(
             "stability_screening": True,
             "subject_sharpness": True,
         }
-    if isinstance(request, HighlightReel):
+    if isinstance(request, (HighlightReel, RetryPublication)):
         raise ValueError("Use the editing queue for this operation.")
     if isinstance(request, (Select, Inventory)):
         with picker.lock:
@@ -426,6 +428,8 @@ def serve(editor: Editor, endpoint: Path) -> None:
         elif isinstance(request, HighlightReel):
             with jobs.submission(request) as receipt:
                 yield receipt
+        elif isinstance(request, RetryPublication):
+            yield jobs.retry_publication(request.grant, request.job)
         elif isinstance(request, JobStatus):
             yield jobs.status(request.grant, request.job)
         elif isinstance(request, ReviewExcerpts) or (
@@ -504,18 +508,37 @@ def serve(editor: Editor, endpoint: Path) -> None:
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("action", choices=("serve", "select", "revoke", "cleanup-analysis"))
+    parser.add_argument(
+        "action", choices=("serve", "select", "revoke", "cleanup-analysis", "retry-publication")
+    )
     parser.add_argument(
         "--state", type=Path, default=Path.home() / "Library/Application Support/Veetbot/Edit"
     )
     parser.add_argument("--port", type=int, default=59381)
     parser.add_argument("--model", type=Path)
     parser.add_argument("--catalog-host", help="Paired SSH alias for the footage catalog receiver.")
+    parser.add_argument("--grant", help="Folder grant from the editing receipt to repair.")
+    parser.add_argument("--job", help="Job from the editing receipt to repair.")
     args = parser.parse_args()
     os.umask(0o077)
     editor = Editor(args.state, args.port, args.model)
     editor.catalog_host = args.catalog_host
-    if args.action == "revoke":
+    if args.action == "retry-publication":
+        from final_cut.connection import EditorConnectionError, exchange
+
+        if not args.grant or not args.job:
+            parser.error("A publication retry requires --grant and --job from the receipt.")
+        try:
+            request = RetryPublication(
+                operation="retry_publication", grant=args.grant, job=args.job
+            )
+            reply = exchange(editor.state / "editor.sock", request, time.monotonic() + 10)
+        except (ValueError, EditorConnectionError) as exc:
+            parser.exit(1, f"Could not request catalog publication: {exc}\n")
+        if "error" in reply:
+            parser.exit(1, f"{reply['error']}\n")
+        print(f"Catalog publication status: {reply['status']}")
+    elif args.action == "revoke":
         editor.revoke()
     elif args.action == "cleanup-analysis":
         from final_cut.stability import cleanup_analysis

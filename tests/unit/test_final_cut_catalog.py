@@ -399,3 +399,29 @@ def test_finished_catalog_survives_an_interrupted_folder_change(tmp_path: Path) 
     consume(jobs)
     assert len(tickets) == 1
     assert jobs.status(grant, job)["result"] == {"catalog": {"clips": 3}}
+
+
+def test_repair_requires_the_original_pairing_and_a_retained_publication(tmp_path: Path) -> None:
+    from final_cut.jobs import EditJobs
+    from final_cut.protocol import HighlightReel, RetryPublication
+
+    folder = tmp_path / "raw"
+    folder.mkdir()
+    editor = Editor(tmp_path / "state", 0)
+    grant = editor.select(folder)["grant"]
+    editor.catalog_host = "paired"
+    queue = EditJobs(editor, lambda _: {})
+    receipt = queue.submit(HighlightReel(operation="highlight_reel", grant=grant, seconds=1))
+    job = receipt["job"]
+    with pytest.raises(ValueError, match="no verified edit"):
+        queue.retry_publication(grant, job)
+    editor.catalog_host = "other-pair"
+    with pytest.raises(ValueError, match="catalog pairing"):
+        queue.retry_publication(grant, job)
+    editor.select(folder)
+    with pytest.raises(ValueError, match="Folder permission"):
+        queue.retry_publication(grant, job)
+    with pytest.raises(ValueError):
+        RetryPublication.model_validate(
+            {"operation": "retry_publication", "grant": grant, "job": "unknown"}
+        )

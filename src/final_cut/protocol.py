@@ -74,6 +74,12 @@ class JobStatus(Strict):
     job: Handle
 
 
+class RetryPublication(Strict):
+    operation: Literal["retry_publication"]
+    grant: Handle
+    job: Handle
+
+
 class Cut(Strict):
     operation: Literal["cut"]
     background: bool = False
@@ -108,7 +114,8 @@ Request = Annotated[
     | Handoff
     | ReviewExcerpts
     | HighlightReel
-    | JobStatus,
+    | JobStatus
+    | RetryPublication,
     Field(discriminator="operation"),
 ]
 REQUEST = TypeAdapter[Request](Request)

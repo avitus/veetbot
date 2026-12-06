@@ -48,6 +48,7 @@ async def test_catalog_job_hands_a_reel_to_the_renderer_with_chat_closed(
     import shutil
     import socketserver
     import sqlite3
+    import sys
     import tempfile
     import time
     from contextlib import closing
@@ -182,11 +183,36 @@ async def test_catalog_job_hands_a_reel_to_the_renderer_with_chat_closed(
                 # No further MCP calls drive the job. A new chat reads its terminal receipt.
                 deadline = time.monotonic() + 120
 
+                repaired = False
                 while time.monotonic() < deadline:
                     with closing(sqlite3.connect(editor.state / "jobs.sqlite3")) as db:
                         status = db.execute(
                             "SELECT status FROM jobs WHERE job=?", (job,)
                         ).fetchone()
+                    if status[0] == "gaps":
+                        assert not repaired and len(saved_edits) == 2
+                        parked = await create_server(socket).call_tool(
+                            "job_status", {"grant": grant, "job": job}
+                        )
+                        assert isinstance(parked, CallToolResult) and parked.structured_content
+                        parked_result = parked.structured_content["result"]
+                        assert preview_verified(editor.state / grant / parked_result["version"])
+                        assert "_catalog_publication" not in parked_result
+                        (editor.state / "editor.sock").symlink_to(socket)
+                        retry_command = [
+                            sys.executable,
+                            "-m",
+                            "final_cut.worker",
+                            "retry-publication",
+                            "--state",
+                            str(editor.state),
+                            "--grant",
+                            grant,
+                            "--job",
+                            job,
+                        ]
+                        subprocess.run(retry_command, check=True, capture_output=True)
+                        repaired = True
                     if status[0] in ("complete", "failed"):
                         break
                     await asyncio.sleep(0.1)
@@ -202,7 +228,9 @@ async def test_catalog_job_hands_a_reel_to_the_renderer_with_chat_closed(
                 assert state["result"]["catalog"]["described_clips"] == 2
                 if name == "highlight_reel":
                     assert preview_verified(editor.state / grant / state["result"]["version"])
+                    assert repaired
                     assert len(saved_edits) == 3 and len(set(saved_edits)) == 1
+                    assert b"complete" in subprocess.check_output(retry_command)
                     edit = state["result"]["catalog_edit"]
                     lookup = catalog_store.Exchange(table="footage_edits", lookup=[edit])
                     header = await catalog_store.receive(lookup.model_dump_json().encode())
