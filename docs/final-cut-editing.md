@@ -186,19 +186,20 @@ them. While a reel is running, Activity shows the current file number and clips 
 discovery, the clip or range being analyzed, and how many excerpts and distinct
 source clips are under review. Rendering and verification show how many shots
 and source clips make up the preview. A catalog-only receipt shows the number
-of clips cataloged. Under **Completed steps**, the worker saves each finished
-stage with its counts in the job receipt. You can close Activity or restart the
-worker and reopen the job to see the steps in order, including those completed
-before a failure. Restored range counts include each copy of identical footage.
-Activity reads the current file, clip, range, or shot directly from the worker.
-The worker saves completed milestones outside timed media work. It checkpoints
-any unsaved steps when a clean stop returns the job to the queue. If the live display
-cannot save an update, the reel continues. The worker retries
-unsaved steps at the next milestone and includes any still pending when it saves
-the verified edit or final receipt. The receipt shows **Published edit** once
-it records the catalog’s acknowledgment.
-Retries update the same step. Older receipts show the history
-their worker recorded. The card also shows any reported gaps.
+of clips cataloged.
+
+**Completed steps** lists milestones after the worker saves them. Reopening
+Activity shows the same history, including work saved before a failure. The
+current stage and its counts come directly from the running worker. During
+timed media work, they can advance before a milestone appears in the history.
+If progress storage is busy, the worker retries at the next milestone and
+includes outstanding steps when it saves the verified edit, final result, or
+clean-stop checkpoint. A folder-selection wait retains the latest counts.
+Retries update the same step. Restored range counts include each copy of
+identical footage. **Published edit** appears once the job receipt records the
+catalog’s acknowledgment. Older receipts show the history their worker recorded.
+The card also shows any reported gaps.
+
 The completed render has a **Play verified preview** link. Reopening the panel
 reads the current state again. For a standalone excerpt review, say “Use the
 completed review to choose the shots.” Chat can retrieve

@@ -41,7 +41,6 @@ class LiveProgress(NamedTuple):
     stage: str
     done: int | None
     total: int | None
-    steps: dict[str, str]
 
 
 def pending_steps(job: str) -> dict[str, str] | None:
@@ -295,7 +294,6 @@ class EditJobs:
                     view["done"] = live.done
                 if live.total is not None:
                     view["total"] = live.total
-                steps.update(live.steps)
             # The acknowledged catalog key and clip counts are already durable in the result.
             if (
                 row["status"] == "complete"
@@ -487,10 +485,16 @@ class EditJobs:
             with self.db() as db:
                 deferred = db.execute(
                     """UPDATE jobs SET status='queued', stage='Waiting for folder selection',
-                    catalog_retry_at=?, result=json_patch(result,?) WHERE job=?
+                    catalog_retry_at=?, result=json_patch(result,?),
+                    done=coalesce(?,done), total=coalesce(?,total) WHERE job=?
                     AND status IN ('running','queued') AND job IN
                     (SELECT job FROM pending_reel_previews)""",
-                    (time.time() + 1, json.dumps(checkpoint_steps(job, {})), job),
+                    (
+                        time.time() + 1,
+                        json.dumps(checkpoint_steps(job, {})),
+                        *self.live_counts(job),
+                        job,
+                    ),
                 ).rowcount
             if not deferred:
                 self.update(
@@ -510,11 +514,13 @@ class EditJobs:
                     )
                     db.execute(
                         "UPDATE jobs SET status='queued', stage=?, catalog_retry_at=?, "
-                        "result=? WHERE job=? AND status IN ('queued','running')",
+                        "result=?,done=coalesce(?,done),total=coalesce(?,total) "
+                        "WHERE job=? AND status IN ('queued','running')",
                         (
                             stage,
                             time.time() + CATALOG_RETRY_SECONDS,
                             json.dumps(checkpoint_steps(job, saved)),
+                            *self.live_counts(job),
                             job,
                         ),
                     )
@@ -542,7 +548,12 @@ class EditJobs:
                 "Check the selected folder, local editor and free disk space. Submit again.",
             )
         finally:
+            self._live_progress = None
             _PENDING_STEPS.reset(token)
+
+    def live_counts(self, job: str) -> tuple[int | None, int | None]:
+        live = self._live_progress
+        return (live.done, live.total) if live and live.job == job else (None, None)
 
     def update(
         self,
@@ -694,9 +705,7 @@ class EditJobs:
                 last_done = done
             if total is not None:
                 last_total = total
-            self._live_progress = LiveProgress(
-                job, text, last_done, last_total, dict(pending_steps(job) or {})
-            )
+            self._live_progress = LiveProgress(job, text, last_done, last_total)
 
         if isinstance(request, HighlightReel):
             if self.build_reel is None or request.grant is None:
@@ -711,7 +720,7 @@ class EditJobs:
             pending.update(result.get("_pending_steps", {}))
 
             def flush_steps() -> None:
-                if not pending:
+                if not pending and last_done is None and last_total is None:
                     return
                 with contextlib.suppress(sqlite3.Error):
                     with self.db(timeout=0) as db:
@@ -737,9 +746,6 @@ class EditJobs:
                 pending[title] = detail
                 if not media.in_reply_budget():
                     flush_steps()
-                live = self._live_progress
-                if live and live.job == job:
-                    self._live_progress = live._replace(steps=dict(pending))
 
             token = media.JOB_STAGE.set(stage)
             recorder = STEP_RECORDER.set(record_step)
@@ -768,7 +774,6 @@ class EditJobs:
                 else:
                     self.update(job, "failed", outcome["stage"], result=outcome)
             finally:
-                self._live_progress = None
                 flush_steps()
                 _PENDING_STEPS.reset(pending_token)
                 STEP_RECORDER.reset(recorder)

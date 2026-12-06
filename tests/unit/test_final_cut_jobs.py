@@ -502,10 +502,10 @@ def test_render_progress_remains_live_while_sqlite_is_locked(
                 event("Rendering preview · 3 shots from 1 clip")
             live = queue.status(grant, job, public=True)
             assert live["stage"] == "Rendering preview · 3 shots from 1 clip"
+            # While storage is locked, the stage stays live and history contains only
+            # milestones that reopening the receipt can recover.
             if operation == "highlight_reel":
-                assert {"title": "Prepared preview", "detail": "3 shots from 1 clip"} in live[
-                    "completed_steps"
-                ]
+                assert not live.get("completed_steps")
         return {"preview": "verified", "version": "2" * 32}
 
     def build(
@@ -569,3 +569,29 @@ def test_reel_discovery_and_clean_stop_preserve_activity(tmp_path: Path, phase: 
     reopened = EditJobs(editor, lambda _: {}).status(grant, job, public=True)
     assert reopened["status"] == "queued"
     assert reopened["completed_steps"] == [{"title": "Scanned folder", "detail": "2 clips"}]
+
+
+def test_folder_selection_wait_retains_latest_counts_without_a_new_milestone(
+    tmp_path: Path,
+) -> None:
+    from final_cut.editor import ReelSelectionPendingError
+    from final_cut.protocol import HighlightReel
+    from final_cut.reel import ReelStage
+
+    folder = tmp_path / "originals"
+    folder.mkdir()
+    editor = Editor(tmp_path / "state", 0)
+    grant = editor.select(folder)["grant"]
+
+    def pause(req: HighlightReel, job: str, stage: ReelStage, stopping: threading.Event) -> None:
+        stage("Identifying originals", 3, 7)
+        raise ReelSelectionPendingError("Awaiting folder selection")
+
+    queue = EditJobs(editor, lambda _: {}, pause)
+    job = queue.submit(HighlightReel(operation="highlight_reel", grant=grant, seconds=2))["job"]
+    with queue.db() as db:
+        row = db.execute("SELECT * FROM jobs WHERE job=?", (job,)).fetchone()
+    queue.process(row)
+    receipt = EditJobs(editor, lambda _: {}).status(grant, job, public=True)
+    assert receipt["status"] == "queued"
+    assert (receipt["done"], receipt["total"]) == (3, 7)
