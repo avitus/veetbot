@@ -246,10 +246,16 @@ once. A playable movie can be delivered even if the import is unconfirmed.
 
 Upgrade the editing Mac worker before enabling the matching tool server on
 the API and interactive worker. The earlier Mac worker cannot accept queued
-requests or read their receipts. For a rollback, stop submitting edits, let
-the queue finish, and collect any results you need before following the
-worker downgrade and grant-revocation steps below. Roll back the tool server
-with the Mac worker.
+requests or read their receipts. For a rollback, stop submitting edits and collect available results.
+Follow the worker downgrade procedure below before switching either component.
+The current hosted project-table writer enforces the verified edit marker.
+Before an older hosted release serves the same database, stop the receiver
+and drain or stop every process with write access to its edit and cut tables,
+including API workers, queued runs and importers. Keep project writes on a
+compatible release, or disable owner records on every older service and keep
+incompatible writers disconnected. Use a separate database for an older
+release that needs write access. Re-enable writes against the original
+records only when all writers enforce the marker.
 On the Apple silicon editing Mac, install Final Cut Pro, FFmpeg with H.264
 and AAC encoders, and the locked project environment. Prepare the local
 speech and audiovisual models once, before opening personal footage.
@@ -411,9 +417,13 @@ Cuts using generation-bound handles require the current reader. A native
 render rechecks its open source after encoding and reopens the selected
 originals immediately before publishing. For older records it checks device,
 inode, size and modification time. New records also check change time. Before a Mac worker downgrade, finish or cancel any open catalog folder picker
-and let the current worker reconcile its pending ticket. Stop submissions, let the
-queue drain, then stop the worker. Before revoking the grant or starting an older
-binary, inspect the stopped worker's queue:
+and let the current worker reconcile its pending ticket. Stop submissions.
+Let healthy jobs finish. If a receiver outage or another failure prevents
+progress, stop the worker with the jobs still queued. With the worker stopped,
+run the current release's `python -m final_cut.worker cleanup-analysis` against
+its original state directory. Confirm that its detached native analyzer has
+exited before starting either older component, including with a separate state
+directory. Retry cleanup if it cannot confirm exit. Inspect the stopped queue:
 
 ```sh
 sqlite3 -readonly "$HOME/Library/Application Support/Veetbot/Edit/jobs.sqlite3" <<'SQL'
@@ -425,22 +435,19 @@ sqlite3 -readonly "$HOME/Library/Application Support/Veetbot/Edit/jobs.sqlite3" 
 SQL
 ```
 
-Use the worker's configured state directory if it differs. The query must succeed
-and return no rows. If it returns work, restart the current release with the
+Use the worker's configured state directory if it differs. For an in-place
+downgrade the query must succeed and return no rows. To recover pending work,
+restart the current release with the
 original pairing and grant, finish outstanding jobs and use `retry-publication`
-for parked edits. Stop the worker and repeat the check. An older worker can
+for parked edits. Stop the worker and repeat native cleanup and the queue check. An older worker can
 overwrite a queued publication or prune a parked one. If a revoked grant or
 unavailable receiver prevents recovery, retain the entire stopped state directory
-privately and use a separate empty state directory for the older worker. Configure
+privately with its grant intact and use a separate empty state directory for the older worker. Configure
 its socket and tunnel together and select footage afresh. The retained state
 can be reopened only by a compatible worker under its normal grant checks.
 For an in-place downgrade with the queue clear, run the current
 release's `python -m final_cut.worker revoke` with its usual state directory.
-With the worker stopped, run the current release's
-`python -m final_cut.worker cleanup-analysis` against the same state directory.
-This waits for a detached analyzer and removes its private workspace after
-confirming process exit. If cleanup is unconfirmed, retry it before starting the older
-binary. After revocation and successful cleanup, select the folder again. Revocation also clears pending reel tickets and makes screened versions
+After revocation and successful cleanup, select the folder again. Revocation also clears pending reel tickets and makes screened versions
 under the prior grant inaccessible to legacy revision code. Finish any revisions
 to a screened parent with the current release before downgrading. The current
 connector requires focus and stability support for every revision because the parent

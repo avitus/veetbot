@@ -85,7 +85,13 @@ async def test_owner_can_read_but_cannot_replace_a_verified_edit_record(
     fields = {"frames": 24}
     write = json.dumps({"table": table, "insert": [{"key": key, "fields": fields}]}).encode()
     try:
+        # A receipt from the earlier receiver can already have committed its unmarked row.
+        await store.write(owner, table, [{"key": key, "fields": fields}])
         await receive(write)
+        after_replay = await store.read(owner, table, key=key, after=None, limit=1)
+        assert after_replay["rows"] == [
+            {"key": key, "revision": 1, "fields": {**fields, "verified_by_paired_mac": True}}
+        ]
         with pytest.raises(ProjectTableError, match="verified"):
             await store.write(
                 owner, table, [{"key": key, "expected_revision": 1, "fields": {"frames": 48}}]

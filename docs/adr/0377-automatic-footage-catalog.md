@@ -37,7 +37,7 @@ catalog, including those corrections. A content key identifies the original
 and the analysis settings. It does not certify which authorized writer last
 edited the measurements. The receiver fills missing source and analysis rows under the owner transaction lock, preserving existing rows when the Mac replays a measurement. The receiver marks verified cuts and edit headers in the same transaction that
 inserts them. Project-table writes cannot set that marker or change a marked
-row. Receiver retries require exact field equality. The owner can annotate
+row. Receiver retries require exact field equality. An authenticated replay of an identical legacy row adds its verification marker at the original revision. The owner can annotate
 a verified edit in a separate row. A separate source index maps the
 current worker handles to those originals. A grant records the destination for
 shared scene notes when the owner selects a folder. A paired folder with this

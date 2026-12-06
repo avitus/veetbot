@@ -241,6 +241,18 @@ async def write_project_rows(
         await conn.execute(
             text(f"CREATE POLICY project_owner ON {relation} USING {_OWNER_PREDICATE}")
         )
+    patches = {"patches": json.dumps({row["key"]: row["fields"] for row in rows})}
+    if seal_edit:
+        # A trusted replay attests a legacy row only when every original field matches.
+        # Install the marker without changing the revision of the already committed cut.
+        await conn.execute(
+            text(
+                f"UPDATE {relation} AS r SET fields = patch.value "
+                "FROM jsonb_each(CAST(:patches AS jsonb)) AS patch "
+                "WHERE r.key = patch.key AND r.fields = (patch.value - 'verified_by_paired_mac')"
+            ),
+            patches,
+        )
     # Published edit rows must replay exactly. Owner patches may supply a subset.
     comparison = "=" if seal_edit else "@>"
     current = {
@@ -252,7 +264,7 @@ async def write_project_rows(
                 f"FROM {relation} AS r JOIN jsonb_each(CAST(:patches AS jsonb)) AS patch "
                 "ON patch.key = r.key FOR UPDATE OF r"
             ),
-            {"patches": json.dumps({row["key"]: row["fields"] for row in rows})},
+            patches,
         )
     }
     changes = []
