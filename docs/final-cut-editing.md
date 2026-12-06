@@ -372,10 +372,21 @@ The Mac keeps an active grant's repair records separately from the 256 most
 recent terminal receipts. It reserves space for up to 256 outstanding catalog
 publications per grant. Restoring a mistaken pairing makes the original
 publication eligible for repair again. If an ordinary folder picker interrupts
-a verified publication, cancel the picker to restore the original grant, then
-let the original chat collect the cancellation with an inventory request, and
-use the same repair command. A completed catalog-only job acknowledges its
-saved result automatically when the original grant becomes available. A later pairing change does not prevent that local acknowledgment.
+a verified publication, cancel the picker and let the chat collect the
+cancellation with an inventory request. This restores the original grant.
+
+If the worker restarted before collecting that ordinary picker, its pending
+ticket survives. The worker keeps the fence because an independent local
+picker can still own a ticket. Once you have confirmed the old choice should
+be abandoned, run `python -m final_cut.worker select` on the Mac with the
+worker's usual state directory. Click **Cancel** in the new panel. The command
+replaces the old ticket and reports “Folder selection was cancelled” after it
+releases the new one. Choosing a folder would create a new grant. Canceling
+preserves the previously recorded grant and cannot undo a revocation.
+
+Use `retry-publication` for the parked edit. A completed catalog-only job
+acknowledges its saved result automatically when the original grant becomes
+available. A later pairing change does not prevent that local acknowledgment.
 The Mac checks the active folder grant at each SSH dispatch. Revoking the
 folder stops later dispatches. The server can finish committing a batch that
 the Mac already sent, including any scene notes in that batch.
