@@ -13,7 +13,7 @@ import uuid
 from collections.abc import Callable, Iterator
 from contextvars import ContextVar
 from pathlib import Path
-from typing import Any
+from typing import Any, NamedTuple
 
 from final_cut import media
 from final_cut.catalog import CatalogEdit
@@ -31,11 +31,26 @@ from final_cut.reel import ReelStage
 Work = ReviewExcerpts | Excerpt | Cut | Revision | HighlightReel
 Result = dict[str, Any]
 CATALOG_RETRY_SECONDS = 300
-_PENDING_STEPS: ContextVar[dict[str, str] | None] = ContextVar("pending_edit_steps", default=None)
+_PENDING_STEPS: ContextVar[tuple[str, dict[str, str]] | None] = ContextVar(
+    "pending_edit_steps", default=None
+)
 
 
-def checkpoint_steps(result: Result) -> Result:
-    pending = _PENDING_STEPS.get()
+class LiveProgress(NamedTuple):
+    job: str
+    stage: str
+    done: int | None
+    total: int | None
+    steps: dict[str, str]
+
+
+def pending_steps(job: str) -> dict[str, str] | None:
+    bound = _PENDING_STEPS.get()
+    return bound[1] if bound and bound[0] == job else None
+
+
+def checkpoint_steps(job: str, result: Result) -> Result:
+    pending = pending_steps(job)
     return {**result, "_pending_steps": dict(pending)} if pending else result
 
 
@@ -73,7 +88,7 @@ class EditJobs:
         self.stopping = threading.Event()
         self._admission = threading.Lock()
         # One consumer publishes immutable snapshots for concurrent Activity readers.
-        self._render_progress: tuple[str, str, dict[str, str]] | None = None
+        self._live_progress: LiveProgress | None = None
         with self.db() as db:
             db.execute("BEGIN IMMEDIATE")
             db.execute("""CREATE TABLE IF NOT EXISTS jobs (
@@ -273,10 +288,14 @@ class EditJobs:
                 )
             )
             steps.update(result.pop("_pending_steps", {}))
-            render = self._render_progress
-            if render and render[0] == row["job"] and row["status"] == "running":
-                view["stage"] = render[1]
-                steps.update(render[2])
+            live = self._live_progress
+            if live and live.job == row["job"] and row["status"] == "running":
+                view["stage"] = live.stage
+                if live.done is not None:
+                    view["done"] = live.done
+                if live.total is not None:
+                    view["total"] = live.total
+                steps.update(live.steps)
             # The acknowledged catalog key and clip counts are already durable in the result.
             if (
                 row["status"] == "complete"
@@ -424,7 +443,11 @@ class EditJobs:
 
     def process(self, row: sqlite3.Row) -> None:
         job = row["job"]
+        pending: dict[str, str] = {}
+        token = _PENDING_STEPS.set((job, pending))
         try:
+            result = json.loads(row["result"])
+            pending.update(result.get("_pending_steps", {}))
             request = REQUEST.validate_json(row["request"])
             if not isinstance(request, (ReviewExcerpts, Excerpt, Cut, Revision, HighlightReel)):
                 raise ValueError("Invalid stored editing job.")
@@ -454,7 +477,7 @@ class EditJobs:
                     result={},
                 )
                 return
-            self.run(job, request, row["done"], json.loads(row["result"]))
+            self.run(job, request, row["done"], result)
         except ReelSelectionPendingError:
             self.update(job, "queued", "Waiting for folder selection")
             # The picker row normally commits before this read. Avoid spinning during admission.
@@ -464,9 +487,10 @@ class EditJobs:
             with self.db() as db:
                 deferred = db.execute(
                     """UPDATE jobs SET status='queued', stage='Waiting for folder selection',
-                    catalog_retry_at=? WHERE job=? AND status IN ('running','queued') AND job IN
+                    catalog_retry_at=?, result=json_patch(result,?) WHERE job=?
+                    AND status IN ('running','queued') AND job IN
                     (SELECT job FROM pending_reel_previews)""",
-                    (time.time() + 1, job),
+                    (time.time() + 1, json.dumps(checkpoint_steps(job, {})), job),
                 ).rowcount
             if not deferred:
                 self.update(
@@ -485,9 +509,14 @@ class EditJobs:
                         else "Waiting for the footage catalog. Check the Mac pairing."
                     )
                     db.execute(
-                        "UPDATE jobs SET status='queued', stage=?, catalog_retry_at=? "
-                        "WHERE job=? AND status IN ('queued','running')",
-                        (stage, time.time() + CATALOG_RETRY_SECONDS, job),
+                        "UPDATE jobs SET status='queued', stage=?, catalog_retry_at=?, "
+                        "result=? WHERE job=? AND status IN ('queued','running')",
+                        (
+                            stage,
+                            time.time() + CATALOG_RETRY_SECONDS,
+                            json.dumps(checkpoint_steps(job, saved)),
+                            job,
+                        ),
                     )
                     return
             if publishing:
@@ -512,6 +541,8 @@ class EditJobs:
                 "failed",
                 "Check the selected folder, local editor and free disk space. Submit again.",
             )
+        finally:
+            _PENDING_STEPS.reset(token)
 
     def update(
         self,
@@ -523,10 +554,14 @@ class EditJobs:
         total: int | None = None,
         result: Result | None = None,
     ) -> bool:
+        live = self._live_progress
+        if live and live.job == job:
+            done = live.done if done is None else done
+            total = live.total if total is None else total
         with self.db() as db:
+            db.execute("BEGIN IMMEDIATE")
             if status == "failed":
                 # A folder picker can interrupt either dispatch or acknowledgment after rendering.
-                db.execute("BEGIN IMMEDIATE")
                 retained = db.execute(
                     f"SELECT 1 FROM jobs WHERE job=? AND {_HAS_PUBLICATION}", (job,)
                 ).fetchone()
@@ -534,6 +569,14 @@ class EditJobs:
                     status = "gaps"
                     stage = "Preview ready. Check the folder and pairing, then retry publication."
                     result = None
+            if pending_steps(job):
+                if result is None:
+                    stored = db.execute("SELECT result FROM jobs WHERE job=?", (job,)).fetchone()
+                    if stored is None:
+                        return False
+                    result = json.loads(stored["result"])
+                assert result is not None
+                result = checkpoint_steps(job, result)
             changed = db.execute(
                 """UPDATE jobs SET status=?, stage=?, done=coalesce(?,done),
                        total=coalesce(?,total), result=coalesce(?,result),
@@ -553,6 +596,8 @@ class EditJobs:
                 db.execute("DELETE FROM pending_reel_previews WHERE job=?", (job,))
                 db.execute("DELETE FROM interruptions WHERE job=?", (job,))
                 db.execute(_PRUNE_RECEIPTS, (self.editor.recorded_grant(),))
+            if changed.rowcount and live and live.job == job:
+                self._live_progress = None
             return changed.rowcount > 0
 
     def retain_catalog_edit(self, job: str, grant: str, outcome: Result, edit: CatalogEdit) -> None:
@@ -561,7 +606,7 @@ class EditJobs:
                 job,
                 "running",
                 "Saving the verified edit",
-                result=checkpoint_steps({**outcome, "_catalog_publication": edit.model_dump()}),
+                result={**outcome, "_catalog_publication": edit.model_dump()},
             )
 
     def retry_publication(self, grant: str, handle: str) -> Result:
@@ -640,19 +685,18 @@ class EditJobs:
         return True
 
     def run(self, job: str, request: Work, done: int, result: Result) -> None:
-        last_progress: tuple[str, int | None, int | None] | None = None
-
-        def render_stage(text: str) -> None:
-            self._render_progress = job, text, dict(_PENDING_STEPS.get() or {})
+        last_done: int | None = None
+        last_total: int | None = None
 
         def stage(text: str, done: int | None = None, total: int | None = None) -> None:
-            nonlocal last_progress
-            self._render_progress = None
-            progress = (text, done, total)
-            if progress == last_progress:
-                return
-            self.update(job, "running", text, done=done, total=total)
-            last_progress = progress
+            nonlocal last_done, last_total
+            if done is not None:
+                last_done = done
+            if total is not None:
+                last_total = total
+            self._live_progress = LiveProgress(
+                job, text, last_done, last_total, dict(pending_steps(job) or {})
+            )
 
         if isinstance(request, HighlightReel):
             if self.build_reel is None or request.grant is None:
@@ -662,13 +706,9 @@ class EditJobs:
 
             recorded: dict[str, str] = {}
 
-            pending: dict[str, str] = dict(result.get("_pending_steps", {}))
-
-            def reel_stage(text: str, done: int | None = None, total: int | None = None) -> None:
-                # Only the live display is optional. Job state and publication checkpoints
-                # continue to propagate storage errors through the queue's recovery path.
-                with contextlib.suppress(sqlite3.Error):
-                    stage(text, done, total)
+            inherited = pending_steps(job)
+            pending: dict[str, str] = {} if inherited is None else inherited
+            pending.update(result.get("_pending_steps", {}))
 
             def flush_steps() -> None:
                 if not pending:
@@ -682,6 +722,12 @@ class EditJobs:
                             WHERE detail != excluded.detail""",
                             [(t, d, job) for t, d in pending.items()],
                         )
+                        db.execute(
+                            """UPDATE jobs SET result=json_remove(result, '$._pending_steps'),
+                            done=coalesce(?,done), total=coalesce(?,total)
+                            WHERE job=? AND status='running'""",
+                            (last_done, last_total, job),
+                        )
                     recorded.update(pending)
                     pending.clear()
 
@@ -691,14 +737,17 @@ class EditJobs:
                 pending[title] = detail
                 if not media.in_reply_budget():
                     flush_steps()
+                live = self._live_progress
+                if live and live.job == job:
+                    self._live_progress = live._replace(steps=dict(pending))
 
-            token = media.JOB_STAGE.set(render_stage)
+            token = media.JOB_STAGE.set(stage)
             recorder = STEP_RECORDER.set(record_step)
-            pending_token = _PENDING_STEPS.set(pending)
+            pending_token = _PENDING_STEPS.set((job, pending))
             try:
-                outcome = self.build_reel(request, job, reel_stage, self.stopping)
+                outcome = self.build_reel(request, job, stage, self.stopping)
                 if outcome is not None:
-                    outcome = checkpoint_steps(outcome)
+                    outcome = checkpoint_steps(job, outcome)
                 if outcome is None:
                     self.update(job, "queued", "Resuming on Mac")
                 elif "preview" in outcome or (request.catalog_only and "catalog" in outcome):
@@ -719,7 +768,7 @@ class EditJobs:
                 else:
                     self.update(job, "failed", outcome["stage"], result=outcome)
             finally:
-                self._render_progress = None
+                self._live_progress = None
                 flush_steps()
                 _PENDING_STEPS.reset(pending_token)
                 STEP_RECORDER.reset(recorder)
@@ -728,8 +777,8 @@ class EditJobs:
 
         review = isinstance(request, (ReviewExcerpts, Excerpt))
         self.editor.active(request.grant)
-        stage("Reviewing excerpts" if review else "Rendering preview")
-        token = media.JOB_STAGE.set(render_stage)
+        self.update(job, "running", "Reviewing excerpts" if review else "Rendering preview")
+        token = media.JOB_STAGE.set(stage)
         try:
             if isinstance(request, ReviewExcerpts):
                 evidence = result.setdefault("evidence", [])
@@ -779,7 +828,7 @@ class EditJobs:
                     result=result,
                 )
         finally:
-            self._render_progress = None
+            self._live_progress = None
             media.JOB_STAGE.reset(token)
 
     def close(self) -> None:

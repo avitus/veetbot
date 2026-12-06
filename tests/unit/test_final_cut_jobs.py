@@ -533,3 +533,39 @@ def test_render_progress_remains_live_while_sqlite_is_locked(
     assert receipt["status"] == "complete"
     if operation == "highlight_reel":
         assert receipt["completed_steps"][0]["title"] == "Prepared preview"
+
+
+@pytest.mark.parametrize("phase", ["discovery", "shutdown"])
+def test_reel_discovery_and_clean_stop_preserve_activity(tmp_path: Path, phase: str) -> None:
+    from unittest.mock import patch
+
+    from final_cut.progress import completed
+    from final_cut.protocol import HighlightReel
+    from final_cut.reel import ReelStage
+
+    folder = tmp_path / "originals"
+    folder.mkdir()
+    editor = Editor(tmp_path / "state", 0)
+    grant = editor.select(folder)["grant"]
+
+    def build(req: HighlightReel, job: str, stage: ReelStage, stopping: threading.Event) -> None:
+        if phase == "discovery":
+            with patch.object(
+                queue, "db", side_effect=AssertionError("Folder progress opened SQLite")
+            ):
+                stage("Scanning footage · file 2 of 2, 1 clip found")
+            assert queue.status(grant, job, public=True)["stage"].startswith("Scanning footage")
+        completed("Scanned folder", "2 clips")
+        stopping.set()
+        return None
+
+    queue = EditJobs(editor, lambda _: {}, build)
+    request = HighlightReel(operation="highlight_reel", grant=grant, seconds=1)
+    job = queue.submit(request)["job"]
+    with queue.db() as db:
+        db.execute("""CREATE TRIGGER fail_history BEFORE INSERT ON completed_steps
+            BEGIN SELECT RAISE(ABORT, 'History unavailable'); END""")
+    queue.run(job, request, 0, {})
+    reopened = EditJobs(editor, lambda _: {}).status(grant, job, public=True)
+    assert reopened["status"] == "queued"
+    assert reopened["completed_steps"] == [{"title": "Scanned folder", "detail": "2 clips"}]
