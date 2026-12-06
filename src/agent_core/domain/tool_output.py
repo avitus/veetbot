@@ -5,10 +5,12 @@ from __future__ import annotations
 import json
 
 from agent_core.domain.messages import (
+    AssistantMessage,
     ContentPart,
     ConversationItem,
     FileReferencePart,
     TextPart,
+    ToolCallItem,
     ToolResultItem,
 )
 
@@ -60,6 +62,8 @@ def output_excerpt(
 
 def context_view(item: ConversationItem) -> ConversationItem:
     """Select model presentation without rewriting canonical tool evidence."""
+    if isinstance(item, (AssistantMessage, ToolCallItem)):
+        return item.model_copy(update={"request_context_trust": None}, deep=True)
     if isinstance(item, ToolResultItem) and item.context_content is not None:
         return item.model_copy(
             update={"content": item.context_content, "context_content": None},

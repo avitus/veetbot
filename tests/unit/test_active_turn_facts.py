@@ -36,6 +36,7 @@ def call(name: str, arguments: dict[str, Any], index: int) -> ToolCallItem:
         name=name,
         arguments=arguments,
         raw_arguments=json.dumps(arguments),
+        request_context_trust=TrustLevel.USER,
     )
 
 
@@ -207,3 +208,18 @@ def test_reel_draft_admits_only_captures_from_an_observed_project_read() -> None
     assert not _project_table_sources_only(turn.model_copy(update={"replaced_through_sequence": 2}))
     catalog.context_content = [TextPart(text=f"artifact:{RUN_ID}")]
     assert not _project_table_sources_only(turn)
+
+
+def test_reel_draft_needs_a_successful_catalog_read_in_the_owner_turn() -> None:
+    lookup = call("records.read_table", {}, 0)
+    rows = result(0, TrustLevel.EXTERNAL_UNTRUSTED)
+    request = user("Create a highlight reel.")
+    assert not _project_table_sources_only(checkpoint(lookup, rows, request))
+    assert not _project_table_sources_only(checkpoint(lookup, request, rows))
+    assert not _project_table_sources_only(
+        checkpoint(request, lookup, rows.model_copy(update={"is_error": True}))
+    )
+    legacy = lookup.model_dump(exclude={"request_context_trust"})
+    assert not _project_table_sources_only(
+        checkpoint(request, ToolCallItem.model_validate(legacy), rows)
+    )

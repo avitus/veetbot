@@ -94,6 +94,7 @@ from agent_core.domain.memory import (
     lexical_tokens,
 )
 from agent_core.domain.messages import (
+    AssistantMessage,
     ContentPart,
     FileReferencePart,
     TextPart,
@@ -459,12 +460,20 @@ def _project_table_sources_only(checkpoint: RunCheckpoint) -> bool:
         or checkpoint.context_origin_trust is not TrustLevel.USER
     ):
         return False
-    calls: dict[str, str] = {}
+    calls: dict[str, tuple[str, int]] = {}
     captures: set[str] = set()
-    for item in checkpoint.conversation:
-        if isinstance(item, UserMessage) and (
-            item.trust is not TrustLevel.USER
-            or any(not isinstance(part, TextPart) for part in item.content)
+    owner_index = -1
+    catalog_read = False
+    for index, item in enumerate(checkpoint.conversation):
+        if isinstance(item, UserMessage):
+            if item.trust is not TrustLevel.USER or any(
+                not isinstance(part, TextPart) for part in item.content
+            ):
+                return False
+            owner_index = index
+            catalog_read = False
+        if isinstance(item, (AssistantMessage, ToolCallItem)) and (
+            item.request_context_trust is not TrustLevel.USER
         ):
             return False
         if isinstance(item, ToolCallItem):
@@ -486,11 +495,14 @@ def _project_table_sources_only(checkpoint: RunCheckpoint) -> bool:
                 return False
             if item.call_id in calls:
                 return False
-            calls[item.call_id] = name
+            calls[item.call_id] = (name, index)
         if isinstance(item, ToolResultItem):
             if item.call_id not in calls:
                 return False
-            if calls[item.call_id] == "records.read_table" and not item.is_error:
+            source, proposed_at = calls[item.call_id]
+            if source == "records.read_table" and not item.is_error:
+                if 0 <= owner_index < proposed_at:
+                    catalog_read = True
                 # The builtin emits text. Only the executor adds a typed file
                 # reference when it stores an oversized catalog result.
                 captures.update(
@@ -498,7 +510,7 @@ def _project_table_sources_only(checkpoint: RunCheckpoint) -> bool:
                     for part in (item.context_content or item.content)
                     if isinstance(part, FileReferencePart)
                 )
-    return True
+    return catalog_read
 
 
 def _private_mailbox_server(checkpoint: RunCheckpoint, name: str) -> str | None:

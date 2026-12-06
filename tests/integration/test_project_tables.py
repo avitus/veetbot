@@ -194,13 +194,15 @@ async def test_catalog_isolation_concurrency_atomicity_and_replay(catalog_databa
 
 
 @pytest.mark.parametrize(
-    "instruction,table,revision,other_source",
+    "instruction,table,revision,source",
     [
-        ("Create a highlight reel. Put saving on hold.", "highlight_reels", 0, False),
-        ("List my project tables.", "unrequested", 0, False),
-        ("Create a highlight reel.", "unrelated", 0, False),
-        ("Create a highlight reel.", "highlight_reels", 1, False),
-        ("Create a highlight reel.", "highlight_reels", 0, True),
+        ("Create a highlight reel. Put saving on hold.", "highlight_reels", 0, "catalog"),
+        ("List my project tables.", "unrequested", 0, "catalog"),
+        ("Create a highlight reel.", "unrelated", 0, "catalog"),
+        ("Create a highlight reel.", "highlight_reels", 1, "catalog"),
+        ("Create a highlight reel.", "highlight_reels", 0, "mixed"),
+        ("Create a highlight reel.", "highlight_reels", 0, "no-read"),
+        ("Create a highlight reel.", "highlight_reels", 0, "earlier-memory"),
     ],
 )
 async def test_outside_content_needs_owner_consent_before_a_new_table(
@@ -208,14 +210,37 @@ async def test_outside_content_needs_owner_consent_before_a_new_table(
     instruction: str,
     table: str,
     revision: int,
-    other_source: bool,
+    source: str,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    from agent_core.domain.messages import ModelRequest
+    from agent_core.domain.runs import Step
+    from agent_core.runtime import loop
     from tests.integration.test_records_runtime_postgres_m34 import _resolve_pending
+
+    if source == "earlier-memory":
+        build_request = loop.build_with_pressure
+
+        async def with_first_step_recall(context: loop.RunContext, step: Step) -> ModelRequest:
+            request = await build_request(context, step)
+            if step.step_number == 1:
+                request.metadata["context_origin_trust"] = "memory"
+            return request
+
+        monkeypatch.setattr(loop, "build_with_pressure", with_first_step_recall)
 
     script = FakeModelScript(
         turns=[
-            _calls(_deferred("records.read_table", {}, "outside-data")),
-            *([_calls(_deferred("records.list", {}, "numeric-series"))] if other_source else []),
+            *(
+                [_calls(_deferred("records.read_table", {}, "outside-data"))]
+                if source != "no-read"
+                else []
+            ),
+            *(
+                [_calls(_deferred("records.list", {}, "numeric-series"))]
+                if source == "mixed"
+                else []
+            ),
             _calls(
                 _deferred(
                     "records.write_table",
