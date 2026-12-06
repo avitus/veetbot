@@ -455,7 +455,11 @@ def serve(editor: Editor, endpoint: Path) -> None:
                 request = REQUEST.validate_json(line)
                 with handle_request(request) as result:
                     grant = getattr(request, "grant", None) or result.get("grant")
-                    if grant:
+                    # A repair reply only acknowledges queue admission. It contains no
+                    # folder data and remains accurate if the picker opens after commit.
+                    if isinstance(request, RetryPublication):
+                        self.connection.settimeout(2)
+                    elif grant:
                         lock = (
                             editor.receipt_lock
                             if isinstance(request, (HighlightReel, JobStatus))

@@ -169,6 +169,14 @@ async def test_catalog_job_hands_a_reel_to_the_renderer_with_chat_closed(
             super().serve_forever(0.01)
 
     monkeypatch.setattr(socketserver, "ThreadingUnixStreamServer", Server)
+    original_retry = jobs.EditJobs.retry_publication
+    tickets = []
+
+    def start_picker_after_admission(queue: jobs.EditJobs, g: str, handle: str) -> Any:
+        result = original_retry(queue, g, handle)
+        tickets.append(editor.begin_selection(reel=True))
+        return result
+
     with tempfile.TemporaryDirectory(dir="/tmp") as directory:
         socket = Path(directory) / "paired.sock"
         with running_worker(editor, socket, servers):
@@ -230,7 +238,13 @@ async def test_catalog_job_hands_a_reel_to_the_renderer_with_chat_closed(
                     assert preview_verified(editor.state / grant / state["result"]["version"])
                     assert repaired
                     assert len(saved_edits) == 3 and len(set(saved_edits)) == 1
-                    assert b"complete" in subprocess.check_output(retry_command)
+                    # A picker opened after admission cannot turn a committed reply into a refusal.
+                    with monkeypatch.context() as boundary:
+                        boundary.setattr(
+                            jobs.EditJobs, "retry_publication", start_picker_after_admission
+                        )
+                        assert b"complete" in subprocess.check_output(retry_command)
+                    editor.end_selection(tickets[0])
                     edit = state["result"]["catalog_edit"]
                     lookup = catalog_store.Exchange(table="footage_edits", lookup=[edit])
                     header = await catalog_store.receive(lookup.model_dump_json().encode())

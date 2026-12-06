@@ -34,9 +34,14 @@ def check_capacity(db: sqlite3.Connection, *, catalog: bool) -> None:
         raise ValueError("The editing queue is full. Try again after a job finishes.")
 
 
-_PRUNE_RECEIPTS = """DELETE FROM jobs WHERE rowid IN (
+_HAS_PUBLICATION = (
+    "json_type(CASE WHEN json_valid(result) THEN result ELSE '{}' END, "
+    "'$._catalog_publication') IS 'object'"
+)
+_PRUNE_RECEIPTS = f"""DELETE FROM jobs WHERE rowid IN (
     SELECT rowid FROM jobs WHERE status IN ('complete','failed','gaps')
-    ORDER BY rowid DESC LIMIT -1 OFFSET 256)"""
+    AND NOT (grant_id IS ? AND status='gaps' AND {_HAS_PUBLICATION})
+    ORDER BY finished_at DESC, rowid DESC LIMIT -1 OFFSET 256)"""
 
 
 class EditJobs:
@@ -61,6 +66,8 @@ class EditJobs:
                 status TEXT NOT NULL, stage TEXT NOT NULL, done INTEGER NOT NULL,
                 total INTEGER NOT NULL, result TEXT NOT NULL)""")
             columns = {r["name"] for r in db.execute("PRAGMA table_info(jobs)")}
+            if "finished_at" not in columns:
+                db.execute("ALTER TABLE jobs ADD COLUMN finished_at REAL NOT NULL DEFAULT 0")
             if "catalog_retry_at" not in columns:
                 db.execute("ALTER TABLE jobs ADD COLUMN catalog_retry_at REAL NOT NULL DEFAULT 0")
             if "catalog_host" not in columns:
@@ -94,10 +101,13 @@ class EditJobs:
                 WHERE status='running' ON CONFLICT(job) DO UPDATE SET
                 count=CASE WHEN checkpoint>=excluded.checkpoint THEN count+1 ELSE 1 END,
                 checkpoint=max(checkpoint, excluded.checkpoint)""")
-            db.execute("""UPDATE jobs SET status='failed',
+            db.execute(
+                """UPDATE jobs SET status='failed', finished_at=?,
                 stage='Repeated worker interruptions. Check the Mac and submit again.'
-                WHERE status='running' AND job IN (SELECT job FROM interruptions WHERE count>=3)""")
-            db.execute(_PRUNE_RECEIPTS)
+                WHERE status='running' AND job IN (SELECT job FROM interruptions WHERE count>=3)""",
+                (time.time(),),
+            )
+            db.execute(_PRUNE_RECEIPTS, (self.editor.recorded_grant(),))
             db.execute(
                 "UPDATE jobs SET status='queued', stage='Resuming on Mac' WHERE status='running'"
             )
@@ -182,6 +192,19 @@ class EditJobs:
                 job = str(row["job"])
             else:
                 check_capacity(db, catalog=host is not None)
+                if host and isinstance(request, HighlightReel) and not request.catalog_only:
+                    # Reserve repair storage at admission. A parked edit cannot evict another.
+                    reserved = db.execute(
+                        "SELECT count(*) FROM jobs WHERE grant_id=? AND catalog_host IS NOT NULL "
+                        "AND ((status IN ('queued','running') AND "
+                        "coalesce(json_extract(request,'$.catalog_only'),0)=0) OR "
+                        f"(status='gaps' AND {_HAS_PUBLICATION}))",
+                        (request.grant,),
+                    ).fetchone()[0]
+                    if reserved >= 256:
+                        raise ValueError(
+                            "Repair pending catalog publications before starting another reel."
+                        )
                 job = request.grant if picking else (handle or uuid.uuid4().hex)
                 total = len(request.shots) if isinstance(request, ReviewExcerpts) else 1
                 db.execute(
@@ -271,11 +294,11 @@ class EditJobs:
             # A canceled picker can also have closed before its running job published the result.
             with self.db() as db:
                 db.executemany(
-                    "UPDATE jobs SET status='failed', stage=? WHERE grant_id=? "
+                    "UPDATE jobs SET status='failed', stage=?, finished_at=? WHERE grant_id=? "
                     "AND status IN ('queued','running')",
-                    [(interrupted, t) for t in self.editor.ended_tickets()],
+                    [(interrupted, time.time(), t) for t in self.editor.ended_tickets()],
                 )
-                db.execute(_PRUNE_RECEIPTS)
+                db.execute(_PRUNE_RECEIPTS, (self.editor.recorded_grant(),))
             ticket, is_reel = self.editor.pending_selection()
             if ticket is None:
                 return
@@ -358,6 +381,13 @@ class EditJobs:
                 isinstance(request, HighlightReel)
                 and row["catalog_host"] != self.editor.catalog_host
             ):
+                if "_catalog_publication" in json.loads(row["result"]):
+                    self.update(
+                        job,
+                        "gaps",
+                        "Preview ready. Restore the original pairing and retry publication.",
+                    )
+                    return
                 self.update(
                     job,
                     "failed",
@@ -424,7 +454,8 @@ class EditJobs:
         with self.db() as db:
             changed = db.execute(
                 """UPDATE jobs SET status=?, stage=?, done=coalesce(?,done),
-                       total=coalesce(?,total), result=coalesce(?,result)
+                       total=coalesce(?,total), result=coalesce(?,result),
+                       finished_at=coalesce(?,finished_at)
                        WHERE job=? AND status IN ('queued','running')""",
                 (
                     status,
@@ -432,13 +463,14 @@ class EditJobs:
                     done,
                     total,
                     json.dumps(result) if result is not None else None,
+                    time.time() if status in {"complete", "gaps", "failed"} else None,
                     job,
                 ),
             )
             if status in {"complete", "gaps", "failed"}:
                 db.execute("DELETE FROM pending_reel_previews WHERE job=?", (job,))
                 db.execute("DELETE FROM interruptions WHERE job=?", (job,))
-                db.execute(_PRUNE_RECEIPTS)
+                db.execute(_PRUNE_RECEIPTS, (self.editor.recorded_grant(),))
             return changed.rowcount > 0
 
     def retain_catalog_edit(self, job: str, grant: str, outcome: Result, edit: CatalogEdit) -> None:

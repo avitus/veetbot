@@ -425,3 +425,79 @@ def test_repair_requires_the_original_pairing_and_a_retained_publication(tmp_pat
         RetryPublication.model_validate(
             {"operation": "retry_publication", "grant": grant, "job": "unknown"}
         )
+
+
+@pytest.mark.parametrize("interruption", ["pruning", "pairing"])
+def test_parked_edit_remains_repairable(tmp_path: Path, interruption: str) -> None:
+    from final_cut.catalog import CatalogEdit
+    from final_cut.catalog_store import Row
+    from final_cut.jobs import EditJobs
+    from final_cut.protocol import HighlightReel
+
+    folder = tmp_path / "originals"
+    folder.mkdir()
+    editor = Editor(tmp_path / "state", 0)
+    grant = editor.select(folder)["grant"]
+    editor.catalog_host = "original"
+    queue = EditJobs(editor, lambda _: {})
+    job = queue.submit(HighlightReel(operation="highlight_reel", grant=grant, seconds=1))["job"]
+    edit = CatalogEdit(header=Row(key="a" * 64, fields={"version": "b" * 32}), cuts=[])
+    outcome = {"preview": "private preview", "version": "b" * 32}
+    queue.retain_catalog_edit(job, grant, outcome, edit)
+    with queue.db() as db:
+        db.executemany(
+            "INSERT INTO jobs(job,grant_id,request,status,stage,done,total,result) "
+            "VALUES (?,?,'{}','complete','Done',1,1,'{}')",
+            [(f"{i:032x}", grant) for i in range(256)],
+        )
+        row = db.execute("SELECT * FROM jobs WHERE job=?", (job,)).fetchone()
+    if interruption == "pairing":
+        editor.catalog_host = "different"
+        queue.process(row)
+        editor.catalog_host = "original"
+    else:
+        queue.update(job, "gaps", "Repair the receiver")
+    assert queue.status(grant, job, public=True)["version"] == outcome["version"]
+    assert queue.retry_publication(grant, job) == {"status": "queued"}
+    assert queue.pending_catalog_edit(job) == (outcome, edit)
+    queue.update(
+        job, "complete", "Preview ready", result={**outcome, "catalog_edit": edit.header.key}
+    )
+    assert queue.status(grant, job)["status"] == "complete"
+    with queue.db() as db:
+        assert db.execute("SELECT count(*) FROM jobs").fetchone()[0] == 256
+
+
+def test_outstanding_repair_limit_preserves_existing_edits(tmp_path: Path) -> None:
+    import json
+
+    from final_cut.jobs import EditJobs
+    from final_cut.protocol import HighlightReel
+
+    folder = tmp_path / "raw"
+    folder.mkdir()
+    editor = Editor(tmp_path / "state", 0)
+    grant = editor.select(folder)["grant"]
+    editor.catalog_host = "paired"
+    queue = EditJobs(editor, lambda _: {})
+    payload = json.dumps(
+        {
+            "_catalog_publication": {
+                "header": {"key": "a" * 64, "fields": {"version": "b" * 32}},
+                "cuts": [],
+            },
+            "version": "b" * 32,
+            "preview": "private",
+        }
+    )
+    with queue.db() as db:
+        db.executemany(
+            "INSERT INTO jobs(job,grant_id,catalog_host,request,status,stage,done,total,result) "
+            "VALUES (?,?,'paired','{}','gaps','Repair required',1,1,?)",
+            [(f"{i:032x}", grant, payload) for i in range(256)],
+        )
+    request = HighlightReel(operation="highlight_reel", grant=grant, seconds=3)
+    with pytest.raises(ValueError, match="Repair pending"):
+        queue.submit(request)
+    assert queue.submit(request.model_copy(update={"catalog_only": True}))["status"] == "queued"
+    assert queue.retry_publication(grant, "0" * 32)["status"] == "queued"
