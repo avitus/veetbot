@@ -84,6 +84,10 @@ def reply_budget(message: str, seconds: int = 270) -> Iterator[None]:
         _MEDIA_BUDGET.reset(token)
 
 
+def in_reply_budget() -> bool:
+    return _MEDIA_BUDGET.get() is not None
+
+
 def media_time_left() -> float | None:
     budget = _MEDIA_BUDGET.get()
     if budget is None:

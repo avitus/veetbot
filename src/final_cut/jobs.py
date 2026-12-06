@@ -72,6 +72,8 @@ class EditJobs:
         self.wake = threading.Event()
         self.stopping = threading.Event()
         self._admission = threading.Lock()
+        # One consumer publishes immutable snapshots for concurrent Activity readers.
+        self._render_progress: tuple[str, str, dict[str, str]] | None = None
         with self.db() as db:
             db.execute("BEGIN IMMEDIATE")
             db.execute("""CREATE TABLE IF NOT EXISTS jobs (
@@ -130,8 +132,8 @@ class EditJobs:
         self.thread = threading.Thread(target=self.consume, daemon=True, name="edit-jobs")
 
     @contextlib.contextmanager
-    def db(self) -> Iterator[sqlite3.Connection]:
-        with contextlib.closing(sqlite3.connect(self.path)) as db, db:
+    def db(self, *, timeout: float = 5.0) -> Iterator[sqlite3.Connection]:
+        with contextlib.closing(sqlite3.connect(self.path, timeout=timeout)) as db, db:
             db.execute("PRAGMA foreign_keys=ON")
             db.row_factory = sqlite3.Row
             yield db
@@ -271,6 +273,10 @@ class EditJobs:
                 )
             )
             steps.update(result.pop("_pending_steps", {}))
+            render = self._render_progress
+            if render and render[0] == row["job"] and row["status"] == "running":
+                view["stage"] = render[1]
+                steps.update(render[2])
             # The acknowledged catalog key and clip counts are already durable in the result.
             if (
                 row["status"] == "complete"
@@ -636,8 +642,12 @@ class EditJobs:
     def run(self, job: str, request: Work, done: int, result: Result) -> None:
         last_progress: tuple[str, int | None, int | None] | None = None
 
+        def render_stage(text: str) -> None:
+            self._render_progress = job, text, dict(_PENDING_STEPS.get() or {})
+
         def stage(text: str, done: int | None = None, total: int | None = None) -> None:
             nonlocal last_progress
+            self._render_progress = None
             progress = (text, done, total)
             if progress == last_progress:
                 return
@@ -660,12 +670,11 @@ class EditJobs:
                 with contextlib.suppress(sqlite3.Error):
                     stage(text, done, total)
 
-            def record_step(title: str, detail: str) -> None:
-                if recorded.get(title) == detail and not pending:
+            def flush_steps() -> None:
+                if not pending:
                     return
-                pending[title] = detail
                 with contextlib.suppress(sqlite3.Error):
-                    with self.db() as db:
+                    with self.db(timeout=0) as db:
                         db.executemany(
                             """INSERT INTO completed_steps(job,title,detail)
                             SELECT job,?,? FROM jobs WHERE job=? AND status='running'
@@ -676,7 +685,14 @@ class EditJobs:
                     recorded.update(pending)
                     pending.clear()
 
-            token = media.JOB_STAGE.set(reel_stage)
+            def record_step(title: str, detail: str) -> None:
+                if recorded.get(title) == detail and not pending:
+                    return
+                pending[title] = detail
+                if not media.in_reply_budget():
+                    flush_steps()
+
+            token = media.JOB_STAGE.set(render_stage)
             recorder = STEP_RECORDER.set(record_step)
             pending_token = _PENDING_STEPS.set(pending)
             try:
@@ -703,6 +719,8 @@ class EditJobs:
                 else:
                     self.update(job, "failed", outcome["stage"], result=outcome)
             finally:
+                self._render_progress = None
+                flush_steps()
                 _PENDING_STEPS.reset(pending_token)
                 STEP_RECORDER.reset(recorder)
                 media.JOB_STAGE.reset(token)
@@ -711,7 +729,7 @@ class EditJobs:
         review = isinstance(request, (ReviewExcerpts, Excerpt))
         self.editor.active(request.grant)
         stage("Reviewing excerpts" if review else "Rendering preview")
-        token = media.JOB_STAGE.set(stage)
+        token = media.JOB_STAGE.set(render_stage)
         try:
             if isinstance(request, ReviewExcerpts):
                 evidence = result.setdefault("evidence", [])
@@ -761,6 +779,7 @@ class EditJobs:
                     result=result,
                 )
         finally:
+            self._render_progress = None
             media.JOB_STAGE.reset(token)
 
     def close(self) -> None:

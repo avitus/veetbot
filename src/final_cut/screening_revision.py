@@ -28,7 +28,7 @@ def _adapter_digest() -> bytes:
         digest.update(content)
     # Only progress reporting changed since cb9b378e. Preserve its verified assessments
     # for this exact set of installed sources; any subsequent analyzer change gets a new ID.
-    if digest.hexdigest() == "e1bd4534d8d75ffafd514321010593d26d74cf9ee167b4b187f983b4dfbc9655":
+    if digest.hexdigest() == "c66e4f798dc6deabc60e587caa34a7b373af02324948fe50c18e33ff93d98925":
         return bytes.fromhex("37d0e831a17ad98d0a220da5da19807555f1f65ee2ee339f3b4aa83b306a054d")
     return digest.digest()
 
@@ -56,6 +56,6 @@ def motion_revision() -> str:
     revision = digest.hexdigest()
     # This exact implementation measures the same windows as the pre-catalog worker.
     # Keep its existing completed range files on the first catalog run.
-    if revision == "1d2beabeadc4b3583c667a55c22a8c127bf9aad26fb899259cb4ca5e3dbfa773":
+    if revision == "22a8441dad856a120f9284176f4762d4f61621687d3b09a09ed5bf0c3c7c2206":
         return "f1fbed6fdb1c12fe61dbf174f435aea289f8dd8e7d109f7bc2796918c4495564"
     return revision

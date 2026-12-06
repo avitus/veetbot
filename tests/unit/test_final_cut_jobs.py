@@ -459,3 +459,77 @@ def test_shutdown_stops_queue_before_draining_rpc(
     assert "retry" in replies[0].get("error", "").lower()
     with queues[0].db() as db:
         assert db.execute("SELECT count(*) FROM jobs").fetchone()[0] == 0
+
+
+@pytest.mark.parametrize("operation", ["highlight_reel", "cut", "revise"])
+def test_render_progress_remains_live_while_sqlite_is_locked(
+    tmp_path: Path, operation: str
+) -> None:
+    from unittest.mock import patch
+
+    from final_cut import media
+    from final_cut.plan import Change
+    from final_cut.progress import completed
+    from final_cut.protocol import Cut, HighlightReel, Revision
+    from final_cut.reel import ReelStage
+
+    folder = tmp_path / "originals"
+    folder.mkdir()
+    editor = Editor(tmp_path / "state", 0)
+    grant = editor.select(folder)["grant"]
+    shot = Shot(clip="1" * 32, first=0, end=24)
+
+    def render(*args: Any) -> dict[str, Any]:
+        event = media.JOB_STAGE.get()
+        assert event is not None
+        with (
+            queue.db() as writer,
+            media.reply_budget(media.PREVIEW_TIMEOUT),
+        ):
+            writer.execute("BEGIN IMMEDIATE")
+            for index in range(3):
+                with patch.object(
+                    queue, "db", side_effect=AssertionError("Render progress opened SQLite")
+                ):
+                    event(f"Preparing preview · shot {index + 1} of 3")
+                assert queue.status(grant, job, public=True)["stage"].endswith(
+                    f"shot {index + 1} of 3"
+                )
+            with patch.object(
+                queue, "db", side_effect=AssertionError("Render milestone opened SQLite")
+            ):
+                completed("Prepared preview", "3 shots from 1 clip")
+                event("Rendering preview · 3 shots from 1 clip")
+            live = queue.status(grant, job, public=True)
+            assert live["stage"] == "Rendering preview · 3 shots from 1 clip"
+            if operation == "highlight_reel":
+                assert {"title": "Prepared preview", "detail": "3 shots from 1 clip"} in live[
+                    "completed_steps"
+                ]
+        return {"preview": "verified", "version": "2" * 32}
+
+    def build(
+        req: HighlightReel, job: str, stage: ReelStage, stopping: threading.Event
+    ) -> dict[str, Any]:
+        outcome = render()
+        completed("Verified preview", "3 shots from 1 clip")
+        return outcome
+
+    queue = EditJobs(editor, render, build)
+    requests: dict[str, Cut | Revision | HighlightReel] = {
+        "cut": Cut(operation="cut", grant=grant, shots=[shot]),
+        "revise": Revision(
+            operation="revise",
+            grant=grant,
+            version="2" * 32,
+            changes=[Change(index=0, action="replace", shot=shot)],
+        ),
+        "highlight_reel": HighlightReel(operation="highlight_reel", grant=grant, seconds=1),
+    }
+    request = requests[operation]
+    job = queue.submit(request)["job"]
+    queue.run(job, request, 0, {})
+    receipt = EditJobs(editor, render).status(grant, job, public=True)
+    assert receipt["status"] == "complete"
+    if operation == "highlight_reel":
+        assert receipt["completed_steps"][0]["title"] == "Prepared preview"

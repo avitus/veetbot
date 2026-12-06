@@ -190,7 +190,9 @@ of clips cataloged. Under **Completed steps**, the worker saves each finished
 stage with its counts in the job receipt. You can close Activity or restart the
 worker and reopen the job to see the steps in order, including those completed
 before a failure. Restored range counts include each copy of identical footage.
-If the live display cannot save an update, the reel continues. The worker retries
+During rendering, Activity reads shot progress directly from the worker. It
+saves those completed steps after the timed media work. If the live display
+cannot save an update, the reel continues. The worker retries
 unsaved steps at the next milestone and includes any still pending when it saves
 the verified edit or final receipt. The receipt shows **Published edit** once
 it records the catalog’s acknowledgment.
