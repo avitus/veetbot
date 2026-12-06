@@ -8,18 +8,22 @@ import re
 import sqlite3
 import subprocess
 import threading
+import time
 import uuid
 from collections.abc import Callable, Iterator
 from pathlib import Path
 from typing import Any
 
 from final_cut import media
+from final_cut.catalog import CatalogEdit
+from final_cut.catalog_store import CatalogRejectedError, CatalogUnavailableError
 from final_cut.editor import Editor, ReelSelectionPendingError, preview_verified
 from final_cut.protocol import REQUEST, Cut, Excerpt, HighlightReel, ReviewExcerpts, Revision
 from final_cut.reel import ReelStage
 
 Work = ReviewExcerpts | Excerpt | Cut | Revision | HighlightReel
 Result = dict[str, Any]
+CATALOG_RETRY_SECONDS = 300
 
 
 def check_capacity(db: sqlite3.Connection) -> None:
@@ -57,6 +61,8 @@ class EditJobs:
                 status TEXT NOT NULL, stage TEXT NOT NULL, done INTEGER NOT NULL,
                 total INTEGER NOT NULL, result TEXT NOT NULL)""")
             columns = {r["name"] for r in db.execute("PRAGMA table_info(jobs)")}
+            if "catalog_retry_at" not in columns:
+                db.execute("ALTER TABLE jobs ADD COLUMN catalog_retry_at REAL NOT NULL DEFAULT 0")
             if "catalog_host" not in columns:
                 db.execute("ALTER TABLE jobs ADD COLUMN catalog_host TEXT")
             if "picker_unclaimed" not in columns:
@@ -211,10 +217,14 @@ class EditJobs:
             if row is None:
                 raise ValueError("Unknown editing job for this folder.")
             result = json.loads(row["result"])
+            publishing = result.pop("_catalog_publication", None) is not None
             view = {key: row[key] for key in ("status", "stage", "done", "total")}
             view["gap_count"] = len(result.get("gaps", []))
             if public:
-                if row["status"] == "complete" and "preview" in result:
+                if "preview" in result and (
+                    row["status"] == "complete"
+                    or (publishing and row["status"] in {"queued", "running"})
+                ):
                     view["version"] = result["version"]
                 return view
             return {**view, "job": job, "result": result}
@@ -307,14 +317,24 @@ class EditJobs:
             try:
                 ticket = self.picker_to_service()
                 with self.db() as db:
+                    now = time.time()
                     row = db.execute(
                         "SELECT * FROM jobs WHERE status IN ('queued','running') "
+                        "AND catalog_retry_at<=? "
                         "ORDER BY CASE WHEN grant_id=? THEN 0 ELSE 1 END, rowid LIMIT 1",
-                        (ticket,),
+                        (now, ticket),
                     ).fetchone()
+                    next_retry = (
+                        None
+                        if row
+                        else db.execute(
+                            "SELECT min(catalog_retry_at) FROM jobs "
+                            "WHERE status IN ('queued','running')"
+                        ).fetchone()[0]
+                    )
                 if row is None:
                     if not self.stopping.is_set():
-                        self.wake.wait()
+                        self.wake.wait(max(0.0, next_retry - now) if next_retry else None)
                 else:
                     self.process(row)
                 delay = 0.1
@@ -334,7 +354,10 @@ class EditJobs:
                 and row["catalog_host"] != self.editor.catalog_host
             ):
                 self.update(
-                    job, "failed", "Catalog pairing changed. Start a job on the paired Mac."
+                    job,
+                    "failed",
+                    "Catalog pairing changed. Start a job on the paired Mac.",
+                    result={},
                 )
                 return
             self.run(job, request, row["done"], json.loads(row["result"]))
@@ -342,6 +365,30 @@ class EditJobs:
             self.update(job, "queued", "Waiting for folder selection")
             # The picker row normally commits before this read. Avoid spinning during admission.
             self.stopping.wait(0.05)
+        except (CatalogRejectedError, CatalogUnavailableError) as exc:
+            with self.db() as db:
+                saved = json.loads(
+                    db.execute("SELECT result FROM jobs WHERE job=?", (job,)).fetchone()[0]
+                )
+                publishing = "_catalog_publication" in saved
+                if publishing or isinstance(exc, CatalogUnavailableError):
+                    stage = (
+                        "Preview ready. Retrying the footage catalog after a receiver failure."
+                        if publishing
+                        else "Waiting for the footage catalog. Check the Mac pairing."
+                    )
+                    db.execute(
+                        "UPDATE jobs SET status='queued', stage=?, catalog_retry_at=? "
+                        "WHERE job=? AND status IN ('queued','running')",
+                        (stage, time.time() + CATALOG_RETRY_SECONDS, job),
+                    )
+                    return
+            self.update(
+                job,
+                "failed",
+                "Check the footage catalog receiver and its database limits.",
+                result={},
+            )
         except sqlite3.Error:
             raise
         except Exception:
@@ -381,6 +428,25 @@ class EditJobs:
                 db.execute("DELETE FROM interruptions WHERE job=?", (job,))
                 db.execute(_PRUNE_RECEIPTS)
             return changed.rowcount > 0
+
+    def retain_catalog_edit(self, job: str, grant: str, outcome: Result, edit: CatalogEdit) -> None:
+        with self.editor.grant_lock(grant):
+            self.update(
+                job,
+                "running",
+                "Saving the verified edit",
+                result={**outcome, "_catalog_publication": edit.model_dump()},
+            )
+
+    def pending_catalog_edit(self, job: str) -> tuple[Result, CatalogEdit] | None:
+        with self.db() as db:
+            outcome = json.loads(
+                db.execute("SELECT result FROM jobs WHERE job=?", (job,)).fetchone()[0]
+            )
+        publication = outcome.pop("_catalog_publication", None)
+        if publication is None:
+            return None
+        return outcome, CatalogEdit.model_validate(publication)
 
     def publish_saved_preview(self, job: str, grant: str) -> bool:
         with self.db() as db:

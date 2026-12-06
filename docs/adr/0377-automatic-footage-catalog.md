@@ -15,7 +15,11 @@ Mac can read exact content keys and insert rows in six named footage tables.
 The receiver uses the project store's owner namespace, row policies, validation,
 quotas and atomic writes. It obtains its identity and database credentials from
 the server installation. The receiver acknowledges a batch after commit.
-Connection loss can replay a batch. A permanent rejection surfaces in the job.
+Connection loss can replay a batch. Persistent outages release the Mac media
+slot between retries. A permanent rejection surfaces in the job. After rendering,
+the worker retains the verified preview and exact edit rows in the job transaction
+and retries publication without repeating the editorial decisions. Each SSH alias
+and restricted key represents one fixed server and project owner.
 
 Original-file SHA-256, editing rate, source-frame bounds and measurement
 revision identify reusable range evidence. A separate source index maps the

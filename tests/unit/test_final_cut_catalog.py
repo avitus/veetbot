@@ -39,7 +39,9 @@ def test_catalog_reuses_the_bytes_and_time_grid_across_folder_grants(
     def analyze(e: Editor, g: str, name: str, shot: Shot, *args: Any, **kwargs: Any) -> Any:
         measured.append(name)
         return {
-            "method": "local",
+            "method": "subject_regions"
+            if name == video_tasks.FOCUS
+            else "final_cut_tags_and_local_motion",
             "revision": video_tasks.revisions()[name],
             "ranges": [{"first": shot.first, "end": shot.end, "state": "usable"}],
         }
@@ -132,3 +134,185 @@ def test_first_catalog_keeps_the_shipped_whole_folder_measurements(tmp_path: Pat
     )
     status, rows, gaps = motion.MotionSweep(tmp_path, [clip]).snapshot()
     assert status["analyzed_ranges"] == 1 and rows[0][1].local_motion == 2 and not gaps
+
+
+def test_catalog_receiver_retries_a_database_disconnect(monkeypatch: pytest.MonkeyPatch) -> None:
+    import io
+    import sys
+    from unittest.mock import Mock
+
+    from sqlalchemy.exc import InterfaceError
+
+    async def disconnected(raw: bytes) -> Any:
+        raise InterfaceError(None, None, RuntimeError("Connection was closed."))
+
+    monkeypatch.setattr(catalog_store, "receive", disconnected)
+    monkeypatch.setattr(sys, "argv", ["receiver"])
+    monkeypatch.setattr(sys, "stdin", Mock(buffer=io.BytesIO(b"{}")))
+    with pytest.raises(SystemExit) as caught:
+        catalog_store.main()
+    assert caught.value.code == 75
+
+
+def test_catalog_connection_yields_after_persistent_outage(tmp_path: Path) -> None:
+    from unittest.mock import Mock, patch
+
+    editor = Editor(tmp_path / "state", 0)
+    source = tmp_path / "originals"
+    source.mkdir()
+    grant = editor.select(source)["grant"]
+    stopping = Mock()
+    stopping.is_set.return_value = False
+    stopping.wait.return_value = False
+    catalog = FootageCatalog(editor, grant, "paired", stopping, lambda *_: None)
+    # A fourth attempt would still hold the media lock.
+    with (
+        patch.object(
+            catalog_store,
+            "exchange",
+            side_effect=[
+                catalog_store.CatalogUnavailableError(),
+                catalog_store.CatalogUnavailableError(),
+                catalog_store.CatalogUnavailableError(),
+                AssertionError("Media lock still held"),
+            ],
+        ),
+        pytest.raises(catalog_store.CatalogUnavailableError),
+    ):
+        catalog.send(Exchange(table="footage_motion", lookup=["a" * 32]))
+
+
+def test_catalog_quality_skips_gaps_and_rechecks_fallbacks(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    editor = Editor(tmp_path / "state", 0)
+    source = tmp_path / "originals"
+    source.mkdir()
+    grant = editor.select(source)["grant"]
+    catalog = FootageCatalog(editor, grant, "paired", threading.Event(), lambda *_: None)
+    clip = Clip(
+        id="a" * 32,
+        name="one.mov",
+        fingerprint="source",
+        fps="10",
+        frames=250,
+        origin=0,
+        channels=0,
+        width=32,
+        height=32,
+    )
+    sweep = motion.MotionSweep(tmp_path, [clip])
+    assert len(sweep.ranges) >= 3
+    catalog.sources[clip.id] = "b" * 64
+    saved: dict[str, Any] = {}
+    attempts = []
+
+    def exchange(req: Exchange) -> dict[str, Any]:
+        saved.update((r.key, r.fields) for r in req.insert)
+        return {k: saved[k] for k in req.lookup if k in saved}
+
+    monkeypatch.setattr(catalog, "send", exchange)
+
+    def analyze(e: Any, g: str, task: str, s: Shot, *args: Any, **kw: Any) -> Any:
+        attempts.append(s)
+        if attempts.count(s) == 1 and s == sweep.ranges[0]:
+            raise OSError("Unreadable window")
+        fallback = attempts.count(s) == 1 and s == sweep.ranges[1]
+        return {
+            "revision": catalog.revisions[task],
+            "method": "local_motion_control_busy"
+            if fallback
+            else "final_cut_tags_and_local_motion",
+            "ranges": [{"first": s.first, "end": s.end, "state": "usable"}],
+        }
+
+    monkeypatch.setattr(video_tasks, "run_range", analyze)
+    catalog.assess(sweep, video_tasks.STABILITY, "stability")
+    assert len(saved) == len(sweep.ranges) - 2
+    assert catalog.spans(sweep.ranges[1], "stability")[1] == "local_motion_control_busy"
+    with pytest.raises(ValueError):
+        catalog.spans(sweep.ranges[0], "stability")
+    assert not list((editor.state / grant / "catalog-pending").iterdir())
+    catalog.assess(sweep, video_tasks.STABILITY, "stability")
+    assert len(attempts) == len(sweep.ranges) + 2
+    assert len(saved) == len(sweep.ranges)
+
+
+def test_catalog_takes_over_an_idle_existing_sweep_once(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from unittest.mock import Mock
+
+    editor = Editor(tmp_path / "state", 0)
+    source = tmp_path / "originals"
+    source.mkdir()
+    grant = editor.select(source)["grant"]
+    catalog = FootageCatalog(editor, grant, "paired", threading.Event(), lambda *_: None)
+    directory = editor.state / grant / "snapshot"
+    directory.mkdir()
+    clip = Clip(
+        id="b" * 32,
+        name="one.mov",
+        fingerprint="file",
+        fps="10",
+        frames=20,
+        origin=0,
+        channels=0,
+        width=32,
+        height=32,
+    )
+    sweep = motion.MotionSweep(directory, [clip])
+    sweep.storage_retry_after = float("inf")
+    coverage = editor.coverage
+    coverage.sweep = sweep
+    thread = Mock()
+    coverage.thread = thread
+    monkeypatch.setattr(
+        coverage,
+        "still_coverage",
+        lambda _: {"status": "complete", "report": "snapshot/coverage.json"},
+    )
+    monkeypatch.setattr(editor, "reviewed_clip_count", lambda *_: 0)
+    catalog.sources[clip.id] = "a" * 64
+    send = Mock(return_value={})
+    monkeypatch.setattr(catalog, "send", send)
+    inventory = {"grant": grant, "clips": [{"id": clip.id}]}
+    thread.is_alive.return_value = True
+    coverage.inspect(inventory, restore=catalog.restore_motion)
+    assert not send.called
+    thread.is_alive.return_value = False
+    for _ in range(2):
+        coverage.inspect(inventory, restore=catalog.restore_motion)
+    assert send.call_count == 1
+
+
+def test_catalog_outage_yields_the_queue_to_another_edit(tmp_path: Path) -> None:
+    import time
+
+    from final_cut.jobs import EditJobs
+    from final_cut.protocol import Excerpt, HighlightReel
+
+    editor = Editor(tmp_path / "state", 0)
+    source = tmp_path / "originals"
+    source.mkdir()
+    grant = editor.select(source)["grant"]
+    editor.catalog_host = "paired"
+
+    def offline(*args: Any) -> Any:
+        raise catalog_store.CatalogUnavailableError
+
+    jobs = EditJobs(editor, lambda _: {"evidence_id": "e" * 32}, offline)
+    reel = jobs.submit(HighlightReel(operation="highlight_reel", grant=grant, seconds=3))["job"]
+    other = jobs.submit(
+        Excerpt(operation="excerpt", grant=grant, shot=Shot(clip="c" * 32, first=0, end=1))
+    )["job"]
+    jobs.thread.start()
+    try:
+        deadline = time.monotonic() + 5
+        while jobs.status(grant, other)["status"] != "complete":
+            assert time.monotonic() < deadline
+            time.sleep(0.01)
+        assert jobs.status(grant, reel)["status"] == "queued"
+        assert "pairing" in jobs.status(grant, reel)["stage"]
+    finally:
+        jobs.close()

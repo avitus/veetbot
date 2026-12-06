@@ -121,7 +121,7 @@ async def receive(raw: bytes) -> dict[str, dict[str, Any]]:
 
 def main() -> None:
     from dotenv import dotenv_values
-    from sqlalchemy.exc import OperationalError
+    from sqlalchemy.exc import InterfaceError, OperationalError
 
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--env-file", type=Path)
@@ -140,7 +140,7 @@ def main() -> None:
         raise SystemExit("Catalog batch exceeds its size limit.")
     try:
         print(json.dumps(asyncio.run(receive(raw))))
-    except (OperationalError, TimeoutError, OSError):
+    except (InterfaceError, OperationalError, TimeoutError, OSError):
         sys.exit(75)
     except (KeyError, ValueError):
         sys.exit("Invalid footage catalog request or receiver configuration.")

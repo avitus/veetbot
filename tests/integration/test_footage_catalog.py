@@ -83,6 +83,8 @@ async def test_catalog_job_hands_a_reel_to_the_renderer_with_chat_closed(
             if len(saved_edits) == 1:
                 # Interrupt the worker after the commit, before the receipt is published.
                 raise CatalogStoppedError
+            if len(saved_edits) == 2:
+                raise catalog_store.CatalogRejectedError
         return answer
 
     monkeypatch.setattr(catalog_store, "exchange", exchange)
@@ -114,7 +116,9 @@ async def test_catalog_job_hands_a_reel_to_the_renderer_with_chat_closed(
     def report(e: Editor, g: str, task: str, shot: Shot, *args: Any, **kw: Any) -> Any:
         analyses.append(task)
         return {
-            "method": "subject_regions",
+            "method": "subject_regions"
+            if task == video_tasks.FOCUS
+            else "final_cut_tags_and_local_motion",
             "revision": video_tasks.revisions()[task],
             "ranges": [{"first": shot.first, "end": shot.end, "state": "usable"}],
         }
@@ -141,12 +145,15 @@ async def test_catalog_job_hands_a_reel_to_the_renderer_with_chat_closed(
             ),
         )
     failures = []
+    from final_cut import jobs
+
+    monkeypatch.setattr(jobs, "CATALOG_RETRY_SECONDS", 0.1, raising=False)
     from final_cut.reel import make_preview
 
     def preview(*args: Any, **kw: Any) -> Any:
         try:
             return make_preview(*args, **kw)
-        except CatalogStoppedError:
+        except (CatalogStoppedError, catalog_store.CatalogRejectedError):
             raise
         except Exception as exc:
             failures.append(exc)
@@ -195,7 +202,7 @@ async def test_catalog_job_hands_a_reel_to_the_renderer_with_chat_closed(
                 assert state["result"]["catalog"]["described_clips"] == 2
                 if name == "highlight_reel":
                     assert preview_verified(editor.state / grant / state["result"]["version"])
-                    assert len(saved_edits) == 2 and saved_edits[0] == saved_edits[1]
+                    assert len(saved_edits) == 3 and len(set(saved_edits)) == 1
                     edit = state["result"]["catalog_edit"]
                     lookup = catalog_store.Exchange(table="footage_edits", lookup=[edit])
                     header = await catalog_store.receive(lookup.model_dump_json().encode())

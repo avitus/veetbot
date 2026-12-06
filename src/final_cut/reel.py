@@ -10,7 +10,7 @@ from fractions import Fraction
 from typing import Any, Protocol
 
 from final_cut import media, stability, video_tasks
-from final_cut.catalog import FootageCatalog, key
+from final_cut.catalog import CatalogEdit, FootageCatalog, key
 from final_cut.editor import (
     Editor,
     FolderTooLargeError,
@@ -35,6 +35,7 @@ def make_preview(
     stopping: threading.Event,
     *,
     job: str | None = None,
+    retain_edit: Callable[[dict[str, Any], CatalogEdit], None] | None = None,
 ) -> dict[str, Any] | None:
     """The queue owns the media lock. Every stage uses the ordinary grant and media checks."""
     catalog = None
@@ -87,7 +88,10 @@ def make_preview(
             return {"stage": "Coverage changed before rendering. Check the selected sources."}
         if catalog and job:
             stage("Saving the verified edit")
-            result["catalog_edit"] = catalog.save_edit(job, request, cut, result, summary)
+            edit = catalog.prepare_edit(job, request, cut, result, summary)
+            if retain_edit:
+                retain_edit({**result, **summary}, edit)
+            result["catalog_edit"] = catalog.publish_edit(edit)
         return {**result, **summary}
 
     checkpoint = None

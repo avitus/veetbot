@@ -34,6 +34,7 @@ server catalog and chat** also catalogs a representative excerpt per clip.
 The worker records a positive face observation when the focus assessment
 found a face. Other people-presence results remain unknown. A folder grant
 from before pairing keeps scene notes local until you select it with this option.
+Incomplete focus or stability measurements can guide the current cut. A later catalog retries those windows and fills gaps left by an unreadable range.
 The first full assessment can take much longer than rendering. Later cuts can
 reuse assessments across folder selections and file renames. A change in
 original bytes, editing rate or analyzer revision requires fresh evidence.
@@ -345,11 +346,15 @@ echo '{"table":"footage_sources","lookup":["00000000000000000000000000000000"]}'
 ```
 
 An empty JSON object means the receiver accepted the lookup and the key
-was absent. Keep the worker and tunnel running through the job. A temporary
-connection loss pauses catalog work and retries it automatically. A refused
-batch requires checking the receiver configuration and project-table limits.
+was absent. Keep the worker and tunnel running through the job. After three unsuccessful connection attempts the job releases the media slot.
+It retries in five minutes, so later jobs can proceed. A refused batch requires
+checking the receiver configuration and project-table limits. After rendering,
+the receipt retains the verified preview and its exact unpublished rows. The same
+job retries publication after repair, even after a worker restart.
 Stopping the worker preserves committed batches. Changing the configured
-destination fences previously queued jobs. With the option omitted the worker
+destination fences previously queued jobs. Give each receiver and catalog owner
+a distinct SSH alias and key. Retire the old key and select the folder again
+when changing owners. Reassigning an existing alias would preserve old grants. With the option omitted the worker
 uses the existing Mac-only reel workflow.
 
 ## Supported footage and timing
@@ -383,7 +388,8 @@ readers. Older readers can reopen the cuts they created with their own index.
 Cuts using generation-bound handles require the current reader. A native
 render rechecks its open source after encoding and reopens the selected
 originals immediately before publishing. For older records it checks device,
-inode, size and modification time. New records also check change time. Before a Mac worker downgrade, stop the worker and run the current
+inode, size and modification time. New records also check change time. Before a Mac worker downgrade, finish or cancel any open catalog folder picker
+and let the current worker reconcile its pending ticket. Then stop the worker and run the current
 release's `python -m final_cut.worker revoke` with its usual state directory.
 With the worker stopped, run the current release's
 `python -m final_cut.worker cleanup-analysis` against the same state directory.

@@ -14,8 +14,8 @@ from typing import Any
 from final_cut import catalog_store, media, motion, stability, video_tasks
 from final_cut.catalog_store import LIMIT, Exchange, Row, Table
 from final_cut.coverage import inventory_ids
-from final_cut.editor import Editor, write_json
-from final_cut.plan import Clip, Shot
+from final_cut.editor import Editor, ReelSelectionPendingError, write_json
+from final_cut.plan import Clip, Shot, Strict
 from final_cut.protocol import Cut, HighlightReel
 from final_cut.screening_revision import motion_revision
 from task_library.video import Span, checked_spans
@@ -70,6 +70,11 @@ class CatalogStoppedError(Exception):
     pass
 
 
+class CatalogEdit(Strict):
+    header: Row
+    cuts: list[Row]
+
+
 class FootageCatalog:
     def __init__(
         self,
@@ -84,6 +89,7 @@ class FootageCatalog:
         self.host = host
         self.stopping = stopping
         self.stage = stage
+        self.restored_sweep: motion.MotionSweep | None = None
         self.sources: dict[str, str] = {}
         self.quality: dict[tuple[str, int, int], dict[str, Any]] = {}
         self.revisions = video_tasks.revisions()
@@ -95,16 +101,19 @@ class FootageCatalog:
             raise CatalogStoppedError
 
     def send(self, request: Exchange) -> dict[str, dict[str, Any]]:
-        while True:
+        for attempt in range(3):
             self.check()
             try:
                 return catalog_store.exchange(
                     self.host, request, lambda: self.editor.grant_lock(self.grant)
                 )
             except catalog_store.CatalogUnavailableError:
+                if attempt == 2:
+                    raise
                 self.stage("Waiting for the footage catalog server", 0, 0)
                 if self.stopping.wait(10):
                     raise CatalogStoppedError from None
+        raise AssertionError("Unreachable catalog retry state.")
 
     def save(self, table: Table, rows: Iterable[Row]) -> None:
         for batch in itertools.batched(rows, LIMIT):
@@ -178,6 +187,8 @@ class FootageCatalog:
         return key("motion-v2", self.interval(shot, clip), motion_revision())
 
     def restore_motion(self, sweep: motion.MotionSweep) -> None:
+        if sweep is self.restored_sweep:
+            return
         missing = (
             s for s in sweep.ranges if not ((row := sweep.rows.get(sweep.key(s))) and row.measures)
         )
@@ -192,7 +203,9 @@ class FootageCatalog:
                     )
                     sweep.rows[sweep.key(shot)] = motion.RangeResult(attempts=1, measures=measures)
 
-    def build(self, sweep: motion.MotionSweep) -> dict[str, int]:
+        self.restored_sweep = sweep
+
+    def build(self, sweep: motion.MotionSweep) -> dict[str, Any]:
         _, pool, _ = sweep.snapshot()
         self.save(
             "footage_motion",
@@ -213,10 +226,18 @@ class FootageCatalog:
         choices = motion.shortlist(pool, limit=len(self.sources))
         self.stage("Describing representative scenes", 0, len(choices))
         self.describe(choices, sweep)
+        gaps = (
+            {"clip": shot.clip, "first": shot.first, "end": shot.end, "assessment": label}
+            for shot in sweep.ranges
+            for label in ("focus", "stability")
+            if label not in self.quality.get(sweep.key(shot), {})
+        )
         return {
             "clips": len(self.sources),
             "motion_ranges": len(pool),
-            "quality_ranges": len(self.quality),
+            "quality_ranges": sum(len(row) == 2 for row in self.quality.values()),
+            "quality_gaps": 2 * len(sweep.ranges) - sum(len(row) for row in self.quality.values()),
+            "quality_gap_examples": list(itertools.islice(gaps, 32)),
             "described_clips": len(self.scenes),
         }
 
@@ -233,15 +254,23 @@ class FootageCatalog:
             pending = []
             for shot, interval, identity in zip(batch, intervals, ids, strict=True):
                 self.check()
+                done += 1
+                self.stage(f"Cataloging {label}", done, len(sweep.ranges))
                 if identity not in found:
                     path = pending_dir / identity
                     if path.exists():
                         fields = json.loads(path.read_bytes())
                     else:
-                        with media.reply_budget("Footage analysis timed out.", seconds=270):
-                            report = video_tasks.run_range(
-                                self.editor, self.grant, name, shot, native, catalog=True
-                            )
+                        try:
+                            with media.reply_budget("Footage analysis timed out.", seconds=270):
+                                report = video_tasks.run_range(
+                                    self.editor, self.grant, name, shot, native, catalog=True
+                                )
+                        except ReelSelectionPendingError:
+                            raise
+                        except (OSError, ValueError):
+                            self.check()
+                            continue
                         fields = {
                             **interval,
                             "task": name,
@@ -252,9 +281,11 @@ class FootageCatalog:
                                 separators=(",", ":"),
                             ),
                         }
-                        with self.editor.grant_lock(self.grant):
-                            write_json(path, fields)
-                    pending.append(Row(key=identity, fields=fields))
+                        if video_tasks.reusable_assessment(fields["method"]):
+                            with self.editor.grant_lock(self.grant):
+                                write_json(path, fields)
+                    if video_tasks.reusable_assessment(fields["method"]):
+                        pending.append(Row(key=identity, fields=fields))
                     found[identity] = fields
                 fields = found[identity]
                 if any(
@@ -266,8 +297,6 @@ class FootageCatalog:
                     [Span(*r) for r in json.loads(fields["spans"])], shot.first, shot.end
                 )
                 self.quality.setdefault(sweep.key(shot), {})[label] = spans, fields["method"]
-                done += 1
-                self.stage(f"Cataloging {label}", done, len(sweep.ranges))
             self.save("footage_quality", pending)
             for identity in set(ids):
                 (pending_dir / identity).unlink(missing_ok=True)
@@ -289,22 +318,28 @@ class FootageCatalog:
                 if identity in found:
                     continue
                 fields = self.interval(shot, sweep.clips[shot.clip])
-                with (
-                    media.reply_budget(media.EXCERPT_TIMEOUT, seconds=270),
-                    self.editor.catalog_excerpt(self.grant, shot, analyze=True) as directory,
-                ):
-                    notes = json.loads((directory / "notes.json").read_bytes())
+                try:
+                    with (
+                        media.reply_budget(media.EXCERPT_TIMEOUT, seconds=270),
+                        self.editor.catalog_excerpt(self.grant, shot, analyze=True) as directory,
+                    ):
+                        notes = json.loads((directory / "notes.json").read_bytes())
+                except ReelSelectionPendingError:
+                    raise
+                except (OSError, ValueError):
+                    self.check()
+                    continue
                 fields["description"] = notes["audiovisual_observation"]
                 fields["transcript"] = json.dumps(notes["transcript"], ensure_ascii=False)
                 fields["model"] = self.editor.model.name if self.editor.model else ""
-                quality = self.quality[sweep.key(shot)]
+                focus = self.quality.get(sweep.key(shot), {}).get("focus")
                 fields["people_present"] = (
-                    True if quality["focus"][1] == "vision_faces_and_subject_detail" else None
+                    True if focus and focus[1] == "vision_faces_and_subject_detail" else None
                 )
                 rows.append(Row(key=identity, fields=fields))
                 found[identity] = fields
             self.save("footage_scenes", rows)
-            self.scenes.extend((s, found[k]) for s, k in zip(shots, ids, strict=True))
+            self.scenes.extend((s, found[k]) for s, k in zip(shots, ids, strict=True) if k in found)
 
     def editorial_candidates(self, seconds: int, brief: str) -> list[dict[str, Any]]:
         """Compare scene notes in bounded groups; watch the nominated ranges before cutting."""
@@ -344,14 +379,14 @@ class FootageCatalog:
             pool = finalists
         return []
 
-    def save_edit(
+    def prepare_edit(
         self,
         job: str,
         request: HighlightReel,
         cut: Cut,
         result: dict[str, Any],
         summary: dict[str, Any],
-    ) -> str:
+    ) -> CatalogEdit:
         clips = self.editor.clips(self.grant)
         version = result["version"]
         edit = key(job, version)
@@ -372,27 +407,30 @@ class FootageCatalog:
                     },
                 )
             )
-        self.save("footage_cuts", rows)
-        # Publish the header last. Its presence means every shot committed.
-        self.save(
-            "footage_edits",
-            [
-                Row(
-                    key=edit,
-                    fields={
-                        "version": version,
-                        "frames": result["frames"],
-                        "fps": clips[cut.shots[0].clip].fps,
-                        "shots": len(rows),
-                        "target_seconds": request.seconds,
-                        "brief": request.brief,
-                    },
-                )
-            ],
+        return CatalogEdit(
+            cuts=rows,
+            header=Row(
+                key=edit,
+                fields={
+                    "version": version,
+                    "frames": result["frames"],
+                    "fps": clips[cut.shots[0].clip].fps,
+                    "shots": len(rows),
+                    "target_seconds": request.seconds,
+                    "brief": request.brief,
+                },
+            ),
         )
 
-        return edit
+    def publish_edit(self, edit: CatalogEdit) -> str:
+        self.save("footage_cuts", edit.cuts)
+        # The visible header certifies every cut has committed.
+        self.save("footage_edits", [edit.header])
+        return edit.header.key
 
     def spans(self, shot: Shot, label: str) -> tuple[list[Span], str]:
-        spans, method = self.quality[motion.MotionSweep.key(shot)][label]
+        measured = self.quality.get(motion.MotionSweep.key(shot), {}).get(label)
+        if measured is None:
+            raise ValueError("This footage range has no assessment.")
+        spans, method = measured
         return spans, method

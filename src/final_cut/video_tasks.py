@@ -141,6 +141,17 @@ def _sample_range(
     return spans, method
 
 
+def reusable_assessment(method: str) -> bool:
+    """Only complete native observations may stand in for a later analysis."""
+    return method in {
+        "vision_faces_and_subject_detail",
+        "subject_regions",
+        "source_frames",
+        "final_cut_tags_and_local_motion",
+        "final_cut_no_tags_and_local_motion",
+    }
+
+
 def run_range(
     editor: Editor,
     grant: str,
@@ -236,7 +247,7 @@ def run_range(
         ):
             media.media_time_left()
             if name != STABILITY and not (
-                sys.platform == "darwin" and method.endswith("no_face_detector")
+                sys.platform == "darwin" and not reusable_assessment(method)
             ):
                 cache.parent.mkdir(exist_ok=True)
                 write_json(cache, {"key": key, "report": report})

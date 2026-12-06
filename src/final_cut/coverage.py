@@ -381,10 +381,7 @@ class FolderCoverage:
                     "next_step": "Recheck the current selection.",
                 }
             clips = self.editor.clips(grant)
-            sweep = motion.MotionSweep(directory, [clips[cid] for cid in ids])
-            if restore and not sweep.too_large:
-                restore(sweep)
-            self.sweep = sweep
+            self.sweep = motion.MotionSweep(directory, [clips[cid] for cid in ids])
         sweep = self.sweep
         if sweep.too_large:
             return {
@@ -392,6 +389,8 @@ class FolderCoverage:
                 "status": "analysis_capacity",
                 "next_step": "The folder exceeds 65,536 analysis windows. Select a smaller folder.",
             }
+        if idle and restore:
+            restore(sweep)
         summary, pool, gaps = sweep.snapshot()
         summary["report"] = result["report"].removesuffix("coverage.json") + "motion-audio.json"
         now = time.time()

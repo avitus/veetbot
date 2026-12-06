@@ -22,8 +22,7 @@ from pathlib import Path
 from typing import Any
 
 from final_cut import media
-from final_cut.catalog import CatalogStoppedError
-from final_cut.catalog_store import CatalogRejectedError
+from final_cut.catalog import CatalogStoppedError, FootageCatalog
 from final_cut.coverage import inventory_ids
 from final_cut.editor import (
     MAX_FOLDER_CLIPS,
@@ -31,6 +30,7 @@ from final_cut.editor import (
     FolderTooLargeError,
     InventoryTimeoutError,
     ReelSelectionPendingError,
+    preview_verified,
 )
 from final_cut.jobs import EditJobs
 from final_cut.picker import FolderPicker
@@ -384,6 +384,18 @@ def serve(editor: Editor, endpoint: Path) -> None:
             return None
         with media_lock:
             try:
+                retained = jobs.pending_catalog_edit(job)
+                if retained is not None:
+                    outcome, publication = retained
+                    if not editor.catalog_host or not preview_verified(
+                        editor.state / grant / outcome["version"]
+                    ):
+                        return {
+                            "stage": "The saved preview could not be verified. Start a new reel."
+                        }
+                    catalog = FootageCatalog(editor, grant, editor.catalog_host, stopping, stage)
+                    outcome["catalog_edit"] = catalog.publish_edit(publication)
+                    return outcome
                 return make_preview(
                     editor,
                     grant,
@@ -392,9 +404,10 @@ def serve(editor: Editor, endpoint: Path) -> None:
                     stage,
                     stopping,
                     job=job,
+                    retain_edit=lambda result, edit: jobs.retain_catalog_edit(
+                        job, grant, result, edit
+                    ),
                 )
-            except CatalogRejectedError:
-                return {"stage": "Check the footage catalog receiver and its database limits."}
             except CatalogStoppedError:
                 return None
 

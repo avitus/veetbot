@@ -142,7 +142,7 @@ struct EditJobProgressView: View {
                     Text("Ranges with gaps: \(progress.gap_count)")
                         .veetType(.meta).foregroundColor(AppTheme.amberText)
                 }
-                if progress.status == "complete", let url = receipt.preview(version: progress.version) {
+                if let url = receipt.preview(version: progress.version) {
                     Link("Play verified preview", destination: url)
                         .buttonStyle(SecondaryCapsuleButtonStyle())
                 }
