@@ -224,9 +224,9 @@ A new reel leaves a completed standalone choice available to its
 original caller. If the worker restarts
 while that picker is open, the receipt explains how to start a new reel.
 The worker records how far it has reached in each catalog assessment and excerpt
-review. Replacing source footage starts a new checkpoint for the affected work.
-Replaying the same ranges preserves the interruption count. Processing a
-new range resets it. After three worker interruptions without a new checkpoint,
+review for each set of footage. Returning to an earlier set resumes its own
+checkpoint. Replaying the same ranges preserves the interruption count.
+Processing a new range resets it. After three worker interruptions without a new checkpoint,
 the receipt reports failure. Check the Mac and resubmit the job. Once shutdown begins, new submissions
 receive a retry message. A graceful shutdown lets the active
 range or preview finish before releasing the worker socket. A folder change

@@ -595,3 +595,27 @@ def test_folder_selection_wait_retains_latest_counts_without_a_new_milestone(
     receipt = EditJobs(editor, lambda _: {}).status(grant, job, public=True)
     assert receipt["status"] == "queued"
     assert (receipt["done"], receipt["total"]) == (3, 7)
+
+
+@pytest.mark.parametrize("scoped", [False, True])
+def test_dev_checkpoint_upgrades_keep_recorded_work(tmp_path: Path, scoped: bool) -> None:
+    from final_cut.protocol import HighlightReel
+
+    folder = tmp_path / "originals"
+    folder.mkdir()
+    editor = Editor(tmp_path / "state", 0)
+    grant = editor.select(folder)["grant"]
+    queue = EditJobs(editor, lambda _: {})
+    job = queue.submit(HighlightReel(operation="highlight_reel", grant=grant, seconds=2))["job"]
+    with queue.db() as db:
+        db.execute("DROP TABLE reel_checkpoints")
+        db.execute("""CREATE TABLE reel_checkpoints (
+            job TEXT, phase TEXT, done INTEGER, PRIMARY KEY(job,phase))""")
+        db.execute("INSERT INTO reel_checkpoints VALUES (?, 'focus', 4)", (job,))
+        if scoped:
+            db.execute("ALTER TABLE reel_checkpoints ADD COLUMN scope TEXT DEFAULT 'original'")
+    queue = EditJobs(editor, lambda _: {})
+    with queue.db() as db:
+        db.execute("INSERT INTO reel_checkpoints VALUES (?, 'focus', 'replacement', 1)", (job,))
+        saved = dict(db.execute("SELECT scope,done FROM reel_checkpoints WHERE job=?", (job,)))
+        assert saved == {"original" if scoped else "": 4, "replacement": 1}

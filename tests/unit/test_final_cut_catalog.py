@@ -627,9 +627,9 @@ def test_acknowledged_catalog_edit_survives_activity_write_failure(
     ]
 
 
-@pytest.mark.parametrize("replace_footage", [False, True])
+@pytest.mark.parametrize("footage", ["unchanged", "replacement", "alternating"])
 def test_assessment_restarts_distinguish_new_ranges_from_replay(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, replace_footage: bool
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, footage: str
 ) -> None:
     import sqlite3
     from contextlib import closing
@@ -687,13 +687,20 @@ def test_assessment_restarts_distinguish_new_ranges_from_replay(
     queue = EditJobs(editor, lambda _: {}, assess)
     job = queue.submit(request)["job"]
     attempts = [(1, "queued"), (2, "queued"), (3, "queued"), (3, "queued"), (3, "failed")]
-    if replace_footage:
+    if footage == "replacement":
         attempts.insert(0, (4, "queued"))
+    elif footage == "alternating":
+        attempts = [(1, "queued"), (1, "queued"), (1, "queued"), (1, "failed")]
     for attempt, (stop_after, expected) in enumerate(attempts):
-        if replace_footage and attempt == 1:
+        if (footage == "replacement" and attempt >= 1) or (
+            footage == "alternating" and attempt % 2
+        ):
             replacement = clip.model_copy(update={"id": "c" * 32, "fingerprint": "replacement"})
             sweep = motion.MotionSweep(tmp_path / "replacement", [replacement])
             catalog.sources = {replacement.id: "d" * 64}
+        else:
+            sweep = motion.MotionSweep(tmp_path, [clip])
+            catalog.sources = {clip.id: "b" * 64}
         with pytest.raises(WorkerExitError):
             queue.run(job, request, 0, {})
         with closing(sqlite3.connect(snapshot)) as saved, queue.db() as db:
