@@ -198,6 +198,11 @@ async def test_reconnect_preserves_unchanged_tool_and_rejects_changed_schema(
         factory.discovery = MCPDiscovery(
             tools=(echo, MCPRemoteTool(name="added", description="New tool", input_schema={}))
         )
+        # A full-catalog authorization must also survive reconnect at dispatch.
+        pinned = replace(context(app, session), required_mcp_catalog_hash=spec.version)
+        refused = await app.mcp.call_tool(pinned, spec, "echo", {})
+        assert refused.failure is not None and refused.failure.reason_code == "tool.withdrawn"
+        assert not factory.started.is_set()
         result = await app.mcp.call_tool(context(app, session), spec, "echo", {})
         assert result.ok is not changed_schema
         if changed_schema:

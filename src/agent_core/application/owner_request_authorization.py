@@ -2,10 +2,15 @@
 
 import re
 from collections.abc import Callable
+from contextlib import AbstractAsyncContextManager, nullcontext
 from datetime import datetime, timedelta
 from typing import Any
 from uuid import UUID
 
+from agent_core.application.highlight_reel_request import (
+    begins_highlight_reel_request,
+    requested_highlight_reel,
+)
 from agent_core.application.job_request_grants import run_allows_job_request_grant
 from agent_core.application.magicpath_request_grants import magicpath_login, magicpath_read
 from agent_core.domain.agents import Principal, owned_by
@@ -78,6 +83,22 @@ def owner_message_instruction(content: object) -> str:
     return ""
 
 
+async def _current_owner_message(
+    uow: RepositoryUnitOfWork, run: Run, principal: Principal
+) -> EventEnvelope | None:
+    newest = await uow.events.latest_before(
+        run.session_id, (1 << 63) - 1, "user.message.created", principal
+    )
+    if (
+        newest is None
+        or newest.run_id != run.id
+        or newest.actor_type != "principal"
+        or newest.actor_id != principal.principal_id
+    ):
+        return None
+    return newest
+
+
 async def reserve_owner_request_receipt(
     uow: RepositoryUnitOfWork,
     principal: Principal,
@@ -87,7 +108,8 @@ async def reserve_owner_request_receipt(
 ) -> EventEnvelope | None:
     """Charge once under session admission, or recover the same undispatched invocation."""
     key = f"owner.request:{action.run_id}:{source_sequence}:{operation}"
-    if operation not in {"send", "call"}:
+    single_use = operation in {"send", "call", "highlight_reel"}
+    if not single_use:
         key += f":{action.target.server_id}:{action.normalized_arguments_hash}"
     existing = await uow.events.get_by_derivation(key, principal)
     if existing is not None:
@@ -117,7 +139,7 @@ async def reserve_owner_request_receipt(
 
     event_type = f"owner.request.{operation}.consumed"
     total = len(action.arguments["thread_ids"]) if operation == "organize" else 1
-    if operation not in {"send", "call"}:
+    if not single_use:
         previous = await uow.events.latest_before(
             action.session_id, (1 << 63) - 1, event_type, principal, run_id=action.run_id
         )
@@ -158,6 +180,7 @@ class OwnerRequestAuthorizer:
             [UUID, str, str, str | None, dict[str, Any]], DirectMessage | None
         ]
         | None = None,
+        paired_reel: Callable[[UUID, str | None], AbstractAsyncContextManager[bool]] | None = None,
         native_sms_confirmation: bool = False,
     ) -> None:
         self._owner = owner
@@ -165,6 +188,7 @@ class OwnerRequestAuthorizer:
         self._native_sms_confirmation = native_sms_confirmation
         self._uow_factory = uow_factory
         self._now = now
+        self._paired_reel = paired_reel
         self._catalog = magicpath_catalog
         self._policy_version = policy_version
         self._rules = standard_effects
@@ -220,6 +244,8 @@ class OwnerRequestAuthorizer:
         server = action.target.server_id
         account = self._accounts.get(server or "")
         message = None
+        catalog_lease: AbstractAsyncContextManager[bool] = nullcontext(True)
+        reel_source: int | None = None
         method = action.name.removeprefix(f"mcp.{server}.")
         if (
             action.name == "workspace.write_text"
@@ -279,6 +305,26 @@ class OwnerRequestAuthorizer:
             and action.side_effect is SideEffectClass.EXTERNAL_WRITE
         ):
             operation = "private_table"
+        elif (
+            action.name == "mcp.final_cut.highlight_reel"
+            and action.target.kind == "mcp"
+            and server == "final_cut"
+            and action.side_effect is SideEffectClass.EXTERNAL_WRITE
+            and self._paired_reel is not None
+        ):
+            # Read intent before opening a transport. Revalidate the same message
+            # under admission, with the catalog lease already held.
+            async with self._uow_factory() as uow:
+                reel_message = await _current_owner_message(uow, run, principal)
+                if reel_message is None or not requested_highlight_reel(
+                    owner_message_instruction(reel_message.payload.get("content")),
+                    seconds=action.arguments["seconds"],
+                    opens_picker=action.arguments.get("grant") is None,
+                ):
+                    return refused
+                reel_source = reel_message.id
+            catalog_lease = self._paired_reel(run.session_id, action.version)
+            operation = "highlight_reel"
         elif native_sms:
             recipient, body = action.arguments.get("recipient"), action.arguments.get("body")
             if (
@@ -305,34 +351,42 @@ class OwnerRequestAuthorizer:
             return refused
 
         async with (
+            catalog_lease as catalog_ready,
             self._uow_factory() as uow,
             uow.sessions.admission(run.session_id, principal) as session,
         ):
-            if not run_allows_job_request_grant(run, session, principal):
+            if not catalog_ready or not run_allows_job_request_grant(run, session, principal):
                 return refused
-            newest = await uow.events.latest_before(
-                session.id, (1 << 63) - 1, "user.message.created", principal
-            )
-            if (
-                newest is None
-                or newest.run_id != run.id
-                or newest.actor_type != "principal"
-                or newest.actor_id != principal.principal_id
-            ):
+            newest = await _current_owner_message(uow, run, principal)
+            if newest is None or (reel_source is not None and newest.id != reel_source):
                 return refused
+            instruction = owner_message_instruction(newest.payload.get("content"))
             if operation == "canvas_read" and await magicpath_login(uow, principal) is None:
                 return refused
-            if operation == "private_table" and (
-                turn.conversation_untrusted or action.origin_trust is not TrustLevel.USER
-            ):
-                instruction = owner_message_instruction(newest.payload.get("content")).strip()
-                if not _PROJECT_IMPORT.fullmatch(instruction) or any(
+            if operation == "private_table":
+                reel_request = begins_highlight_reel_request(instruction)
+                if reel_request and (
+                    not requested_highlight_reel(instruction) or not turn.project_table_sources_only
+                ):
+                    return refused
+                if reel_request and action.arguments["table"] not in {
+                    "highlight_reels",
+                    "highlight_shots",
+                }:
+                    return refused
+                needs_import_consent = (
+                    turn.conversation_untrusted or action.origin_trust is not TrustLevel.USER
+                )
+                if needs_import_consent and not (
+                    reel_request or _PROJECT_IMPORT.fullmatch(instruction.strip())
+                ):
+                    return refused
+                if (reel_request or needs_import_consent) and any(
                     row.get("expected_revision", 0) != 0 for row in action.arguments["rows"]
                 ):
                     return refused
             if operation == "private_series":
                 name = action.arguments.get("series")
-                instruction = owner_message_instruction(newest.payload.get("content"))
                 if (
                     not isinstance(name, str)
                     or not name.strip()
@@ -342,7 +396,6 @@ class OwnerRequestAuthorizer:
             if operation == "send":
                 if self._now() >= newest.created_at + timedelta(minutes=30):
                     return refused
-                instruction = owner_message_instruction(newest.payload.get("content"))
                 assert message is not None
                 source = message.requested_source(instruction)
                 if source is None:
@@ -379,7 +432,7 @@ class OwnerRequestAuthorizer:
                     ):
                         return refused
             reference = str(newest.id)
-            if operation in {"organize", "draft", "send"}:
+            if operation in {"organize", "draft", "send", "highlight_reel"}:
                 receipt = await reserve_owner_request_receipt(
                     uow, principal, action, operation, newest.sequence
                 )

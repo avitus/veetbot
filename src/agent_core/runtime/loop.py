@@ -1478,6 +1478,16 @@ async def _invoke_model(
                 step,
                 provider_details,
             )
+        # Record the source on each retained item before writing its event. It
+        # survives a later build without recall, a resumed run and history replay.
+        request_trust = attempt_request.metadata.get("context_origin_trust")
+        retained: Sequence[AssistantMessage | ToolCallItem] = [
+            *terminal.turn.assistant_messages,
+            *terminal.turn.tool_calls,
+        ]
+        origin = TrustLevel(request_trust) if request_trust else None
+        for item in retained:
+            item.request_context_trust = origin
         await _append_event(
             context,
             "model.response.completed",

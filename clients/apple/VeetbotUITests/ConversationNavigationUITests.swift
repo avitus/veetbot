@@ -561,6 +561,43 @@ final class ConversationNavigationUITests: XCTestCase {
         attachEmailScreenshot("Chat right panel")
     }
 
+    func testActivityShowsProgressForAChatTaskPlan() {
+        app.launchArguments.append("--ui-testing-task-plan")
+        app.launchEnvironment["VEETBOT_UI_TEST_OPEN_SESSION"] = "00000000-0000-0000-0000-000000000123"
+        app.launchEnvironment["VEETBOT_UI_TEST_MAIN_WINDOW_FRAME"] = "1400,860"
+        app.launch()
+        XCTAssertTrue(app.staticTexts["Historical answer loaded"].waitForExistence(timeout: 10))
+        let panel = app.descendants(matching: .any)["inspector.chat"]
+        if !panel.exists { app.buttons["inspector.toggle"].click() }
+        let input = app.descendants(matching: .any)["chat.composer"]
+        input.click()
+        input.typeText("Prepare the briefing")
+        app.buttons["Send"].click()
+        XCTAssertTrue(panel.staticTexts["Prepare the briefing"].waitForExistence(timeout: 10))
+        XCTAssertTrue(panel.progressIndicators["1 of 2 steps complete"].exists)
+    }
+
+    func testReelProgressLinkOpensActivityInACollapsedPanel() throws {
+        let completionFile = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: completionFile) }
+        app.launchEnvironment["VEETBOT_UI_TEST_EDIT_COMPLETE"] = completionFile.path
+        app.launchArguments.append("--ui-testing-edit-progress")
+        app.launchEnvironment["VEETBOT_UI_TEST_OPEN_SESSION"] = "00000000-0000-0000-0000-000000000123"
+        app.launchEnvironment["VEETBOT_UI_TEST_MAIN_WINDOW_FRAME"] = "1000,800"
+        app.launch()
+        let panel = app.descendants(matching: .any)["inspector.chat"]
+        let link = app.staticTexts["Track the reel"]
+        XCTAssertTrue(link.waitForExistence(timeout: 10))
+        if panel.exists { app.buttons["inspector.hide"].click() }
+        link.click()
+        XCTAssertTrue(panel.waitForExistence(timeout: 5))
+        XCTAssertTrue(panel.descendants(matching: .any)["inspector.chat.editProgress"].exists)
+        XCTAssertTrue(panel.staticTexts["2 of 5 ranges processed"].waitForExistence(timeout: 5))
+        try Data().write(to: completionFile)
+        XCTAssertTrue(panel.staticTexts["Preview ready"].waitForExistence(timeout: 12))
+        XCTAssertTrue(panel.descendants(matching: .any)["Play verified preview"].firstMatch.exists)
+    }
+
     /// The width the owner drags the panel to is kept for the next launch.
     func testPanelWidthPersistsAcrossApplicationRestart() {
         app.launchEnvironment["VEETBOT_UI_TEST_MAIN_WINDOW_FRAME"] = "1400,860"

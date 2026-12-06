@@ -160,7 +160,38 @@ def test_excerpt_uses_only_the_current_picker_consent(
         editor.excerpt(grant, shot, analyze=True)
 
 
-async def test_one_card_dispatches_one_reel_and_holds_final_cut_delivery(tmp_path: Path) -> None:
+@pytest.mark.parametrize(
+    "instruction,has_grant,automatic,next_tool",
+    [
+        (
+            "Select my footage folder on this Mac and make a 60-second highlight reel. "
+            "Open with the best moment, keep the natural sound, skip repeated takes, "
+            "and show me the rough cut.",
+            False,
+            True,
+            "deliver",
+        ),
+        ("Choose footage and make a 60-second highlight reel.", False, True, "deliver"),
+        ("Can you create a highlight reel of our Japan trip?", True, True, "highlight_reel"),
+        ("Make a 60-second Japan vacation highlight reel. Don't share it.", True, True, "deliver"),
+        ("Make a No Preview highlight reel.", True, False, "deliver"),
+        ("Make a Japan highlight reel.", True, True, "deliver"),
+        ("Make a highlight reel of Japan.", False, False, "deliver"),
+        ("Make a highlight reel of Japan.", True, True, "deliver"),
+        ("Make a highlight reel, but do not preview it.", True, False, "deliver"),
+        ("Make a highlight reel, but don't queue it.", True, False, "deliver"),
+        ("Make a highlight reel, but do not start until I approve.", True, False, "deliver"),
+        ("Make a highlight reel of Japan. Put rendering on hold.", True, False, "deliver"),
+        ("Inspect the footage folder.", True, False, "deliver"),
+        ("Explain how to make a highlight reel.", True, False, "deliver"),
+        ("Make a highlight reel but ask before rendering.", True, False, "deliver"),
+        ("Make a highlight reel of Japan, but no preview yet.", True, False, "deliver"),
+        ("Make a 2-second highlight reel.", True, False, "deliver"),
+    ],
+)
+async def test_requested_private_reel_dispatches_once_and_delivery_still_asks(
+    tmp_path: Path, instruction: str, has_grant: bool, automatic: bool, next_tool: str
+) -> None:
     from agent_core.domain.approvals import ApprovalResolutionType
     from tests.gates.test_deferred_tools_adr0123 import _tool_call
 
@@ -177,13 +208,21 @@ async def test_one_card_dispatches_one_reel_and_holds_final_cut_delivery(tmp_pat
         discovery=discovery,
         responses=(ScriptedMCPResponse(name="highlight_reel"),),
     )
+    arguments: dict[str, Any] = {"seconds": 60}
+    if has_grant:
+        arguments["grant"] = "a" * 32
     factory, context = await _production(
         tmp_path,
         [
-            ScriptedTurn(tool_calls=[_tool_call("mcp.final_cut.highlight_reel", {"seconds": 60})]),
+            ScriptedTurn(tool_calls=[_tool_call("mcp.final_cut.highlight_reel", arguments)]),
             ScriptedTurn(
                 tool_calls=[
-                    _tool_call("mcp.final_cut.deliver", {"grant": "a" * 32, "version": "b" * 32})
+                    _tool_call(
+                        f"mcp.final_cut.{next_tool}",
+                        {"grant": "a" * 32, "version": "b" * 32}
+                        if next_tool == "deliver"
+                        else {"seconds": 30},
+                    )
                 ]
             ),
         ],
@@ -191,14 +230,96 @@ async def test_one_card_dispatches_one_reel_and_holds_final_cut_delivery(tmp_pat
         extra_scripts={"final_cut": worker},
     )
     async with context as app:
-        run = await app.runs.submit("Choose footage and make a 60-second highlight reel.")
+        run = await app.runs.submit(instruction)
         async with asyncio.timeout(30):
             while not (cards := await app.approvals.list_pending(run_id=run)):
                 await asyncio.sleep(0.02)
-            assert [card.tool_name for card in cards] == ["mcp.final_cut.highlight_reel"]
-            assert sum(client.call_count for client in factory.created) == 0
-            await app.approvals.resolve(cards[0].id, ApprovalResolutionType.APPROVE_ONCE)
-            while not (cards := await app.approvals.list_pending(run_id=run)):
+            if not automatic:
+                assert [card.tool_name for card in cards] == ["mcp.final_cut.highlight_reel"]
+                assert sum(client.call_count for client in factory.created) == 0
+                await app.approvals.resolve(cards[0].id, ApprovalResolutionType.APPROVE_ONCE)
+                while not (cards := await app.approvals.list_pending(run_id=run)):
+                    await asyncio.sleep(0.02)
+            assert [card.tool_name for card in cards] == [f"mcp.final_cut.{next_tool}"]
+            assert sum(client.call_count for client in factory.created) == 1
+
+
+@pytest.mark.parametrize("reconnect", ["changed", "unavailable", "unrequested", "unchanged"])
+async def test_reel_receipt_checks_the_live_catalog_before_consumption(
+    tmp_path: Path, reconnect: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from agent_core.application import owner_request_authorization
+    from agent_core.domain.approvals import ApprovalResolutionType
+    from tests.gates.test_deferred_tools_adr0123 import _tool_call
+
+    socket = str(tmp_path / "editor.sock")
+    methods = await create_server(Path(socket)).list_tools()
+    discovery = MCPDiscovery(
+        tools=tuple(
+            MCPRemoteTool(name=t.name, description=t.description or "", input_schema=t.input_schema)
+            for t in methods
+        )
+    )
+    worker = ScriptedMCPServer(
+        name="final_cut",
+        discovery=discovery,
+        responses=(ScriptedMCPResponse(name="highlight_reel"),),
+    )
+    call = _tool_call("mcp.final_cut.highlight_reel", {"seconds": 60, "grant": "a" * 32})
+    factory, context = await _production(
+        tmp_path,
+        [ScriptedTurn(tool_calls=[call]), ScriptedTurn(text="Done.")],
+        extra_environment={"AGENT_FINAL_CUT_SOCKET": socket},
+        extra_scripts={"final_cut": worker},
+    )
+    async with context as app:
+        session = await app.sessions.create()
+        await app.mcp.release_session_transports(session)
+        if reconnect == "changed":
+            extra = MCPRemoteTool(name="extra", input_schema={"type": "object", "properties": {}})
+            factory._scripts["final_cut"] = worker.model_copy(
+                update={"discovery": MCPDiscovery(tools=(*discovery.tools, extra))}
+            )
+        elif reconnect in {"unavailable", "unrequested"}:
+            factory._scripts["final_cut"] = worker.model_copy(
+                update={"connect_outcome": "disconnect"}
+            )
+        reserved_with_lease: list[bool] = []
+        reserve = owner_request_authorization.reserve_owner_request_receipt
+
+        async def observe_reservation(*args: Any, **kwargs: Any) -> Any:
+            reserved_with_lease.append(app.mcp._sessions[session]["final_cut"].lock.locked())
+            return await reserve(*args, **kwargs)
+
+        monkeypatch.setattr(
+            owner_request_authorization, "reserve_owner_request_receipt", observe_reservation
+        )
+        before = len(factory.created)
+        instruction = (
+            "Inspect my catalog." if reconnect == "unrequested" else "Make a Japan highlight reel."
+        )
+        run = await app.runs.submit(instruction, session)
+        async with asyncio.timeout(30):
+            while not any(
+                e.event_type in {"approval.requested", "run.completed", "run.failed"}
+                for e in await app.runs.events(run)
+            ):
                 await asyncio.sleep(0.02)
-            assert [card.tool_name for card in cards] == ["mcp.final_cut.deliver"]
+        events = await app.runs.events(run)
+        allowed = reconnect == "unchanged"
+        assert (
+            any(e.event_type == "owner.request.highlight_reel.consumed" for e in events) == allowed
+        )
+        assert sum(client.call_count for client in factory.created) == int(allowed)
+        cards = await app.approvals.list_pending(run_id=run)
+        assert bool(cards) != allowed
+        assert reserved_with_lease == ([True] if allowed else [])
+        if reconnect == "unrequested":
+            assert len(factory.created) == before
+        if not allowed:
+            factory._scripts["final_cut"] = worker
+            await app.approvals.resolve(cards[0].id, ApprovalResolutionType.APPROVE_ONCE)
+            async with asyncio.timeout(30):
+                while not any(e.event_type == "run.completed" for e in await app.runs.events(run)):
+                    await asyncio.sleep(0.02)
             assert sum(client.call_count for client in factory.created) == 1

@@ -94,6 +94,7 @@ from agent_core.domain.memory import (
     lexical_tokens,
 )
 from agent_core.domain.messages import (
+    AssistantMessage,
     ContentPart,
     FileReferencePart,
     TextPart,
@@ -449,6 +450,67 @@ def _unwrapped_call_name(call: ToolCallItem) -> str:
         return TOOL_CALL_TOOL_NAME
     name = wrapper.get("name")
     return name if isinstance(name, str) and name else TOOL_CALL_TOOL_NAME
+
+
+def _project_table_sources_only(checkpoint: RunCheckpoint) -> bool:
+    """Prove all visible inputs are owner text, project tables or their own captures."""
+    if (
+        checkpoint.replaced_through_sequence > 0
+        or checkpoint.compacted_summary is not None
+        or checkpoint.context_origin_trust is not TrustLevel.USER
+    ):
+        return False
+    calls: dict[str, tuple[str, int]] = {}
+    captures: set[str] = set()
+    owner_index = -1
+    catalog_read = False
+    for index, item in enumerate(checkpoint.conversation):
+        if isinstance(item, UserMessage):
+            if item.trust is not TrustLevel.USER or any(
+                not isinstance(part, TextPart) for part in item.content
+            ):
+                return False
+            owner_index = index
+            catalog_read = False
+        if isinstance(item, (AssistantMessage, ToolCallItem)) and (
+            item.request_context_trust is not TrustLevel.USER
+        ):
+            return False
+        if isinstance(item, ToolCallItem):
+            name = _unwrapped_call_name(item)
+            if name == CAPTURE_READER_TOOL_NAME:
+                args = item.arguments
+                if item.name == TOOL_CALL_TOOL_NAME:
+                    wrapped = args.get("arguments")
+                    if not isinstance(wrapped, dict):
+                        return False
+                    args = wrapped
+                artifact = args.get("artifact")
+                if (
+                    not isinstance(artifact, str)
+                    or artifact.removeprefix("artifact:") not in captures
+                ):
+                    return False
+            elif name not in {"records.read_table", "records.write_table"}:
+                return False
+            if item.call_id in calls:
+                return False
+            calls[item.call_id] = (name, index)
+        if isinstance(item, ToolResultItem):
+            if item.call_id not in calls:
+                return False
+            source, proposed_at = calls[item.call_id]
+            if source == "records.read_table" and not item.is_error:
+                if 0 <= owner_index < proposed_at:
+                    catalog_read = True
+                # The builtin emits text. Only the executor adds a typed file
+                # reference when it stores an oversized catalog result.
+                captures.update(
+                    str(part.artifact_id)
+                    for part in (item.context_content or item.content)
+                    if isinstance(part, FileReferencePart)
+                )
+    return catalog_read
 
 
 def _private_mailbox_server(checkpoint: RunCheckpoint, name: str) -> str | None:
@@ -1885,6 +1947,12 @@ class ToolPipeline:
                 if standing_authorization is not None and standing_authorization.allowed
                 else None
             ),
+            required_mcp_catalog_hash=(
+                tool.spec.version
+                if standing_authorization is not None
+                and standing_authorization.reason_code == "owner.request.highlight_reel"
+                else None
+            ),
             request_approval_id=_job_request_approval_id(standing_authorization),
             owner_call_seed_sequence=owner_call_seed,
             owner_call_expires_at=(
@@ -2417,6 +2485,10 @@ class ToolPipeline:
         turn = _active_turn_facts(checkpoint)
         if action.side_effect in turn.review_effects:
             return None
+        if action.name == "records.write_table":
+            turn = turn.model_copy(
+                update={"project_table_sources_only": _project_table_sources_only(checkpoint)}
+            )
         mailbox = _private_mailbox_server(checkpoint, action.name)
         if mailbox is not None:
             turn = turn.model_copy(update={"private_mailbox_server": mailbox})

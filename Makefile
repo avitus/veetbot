@@ -260,6 +260,8 @@ test-apple-ui-macos:
 		-only-testing:VeetbotUITests/ConversationNavigationUITests/testSuspectedSpamNotSpamClearsTheFlag \
 		-only-testing:VeetbotUITests/ConversationNavigationUITests/testSuspectedSpamReportSpamRemovesTheConversation \
 		-only-testing:VeetbotUITests/ConversationNavigationUITests/testChatPanelHoldsTheRunAndRevealsAWorkStripsCalls \
+		-only-testing:VeetbotUITests/ConversationNavigationUITests/testReelProgressLinkOpensActivityInACollapsedPanel \
+		-only-testing:VeetbotUITests/ConversationNavigationUITests/testActivityShowsProgressForAChatTaskPlan \
 		-only-testing:VeetbotUITests/ConversationNavigationUITests/testPanelWidthPersistsAcrossApplicationRestart \
 		-only-testing:VeetbotUITests/ConversationNavigationUITests/testBriefingAboutAWindowTallIsDrawnAfterAShortReport \
 		-only-testing:VeetbotUITests/ConversationNavigationUITests/testEmailReadingViewCanRevealOriginal \

@@ -57,7 +57,11 @@ class ConservativeTokenEstimator:
         return math.ceil(base * factor)
 
     def estimate(self, items: Sequence[ConversationItem], model_id: str) -> int:
-        payload = canonical_json_bytes([item.model_dump(mode="json") for item in items])
+        # Compaction may measure canonical history directly. The request trust
+        # stamp is retained for authorization and never sent to the model.
+        payload = canonical_json_bytes(
+            [item.model_dump(mode="json", exclude={"request_context_trust"}) for item in items]
+        )
         estimate = self._estimate("items", payload, len(items), model_id)
         # ADR-0120: a reference serializes small, but the adapter may send the
         # file; count every attachment it could send so budgets stay honest.

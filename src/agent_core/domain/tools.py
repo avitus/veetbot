@@ -189,6 +189,8 @@ class ToolExecutionContext:
     # was measured before the call's pre-effect work, so a tool that must finish
     # inside the limit counts down to this instead. Trusted runtime state.
     monotonic_deadline: float | None = None
+    # Owner-authorized previews bind the executing transport to the admitted catalog.
+    required_mcp_catalog_hash: str | None = None
 
 
 class ToolOutcomeStatus(StrEnum):
