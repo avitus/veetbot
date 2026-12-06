@@ -7,8 +7,8 @@ import hashlib
 import json
 import logging
 import re
-from collections.abc import Awaitable, Callable, Iterable
-from contextlib import AsyncExitStack, suppress
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterable
+from contextlib import AsyncExitStack, asynccontextmanager, suppress
 from dataclasses import dataclass, field, replace
 from datetime import datetime
 from math import isfinite
@@ -411,8 +411,9 @@ class MCPRuntime:
             return DirectMessage(recipient, body, "connector", connector=server)
         return None
 
-    async def paired_reel(self, session_id: UUID, version: str | None) -> bool:
-        """Check the live editing catalog before reserving the owner's one preview."""
+    @asynccontextmanager
+    async def paired_reel(self, session_id: UUID, version: str | None) -> AsyncIterator[bool]:
+        """Lease the live editing catalog until the caller commits its receipt."""
         connection = self._sessions.get(session_id, {}).get("final_cut")
         if (
             connection is None
@@ -420,13 +421,21 @@ class MCPRuntime:
             or connection.report.catalog_hash != version
             or not any(item.remote_name == "highlight_reel" for item in connection.report.accepted)
         ):
-            return False
+            yield False
+            return
         async with connection.lock:
             if self._closing or connection.closed or connection.unavailable_reason is not None:
-                return False
+                yield False
+                return
             if connection.client is None:
+                # Admission is a probe. An approved call can retry a failed handshake.
                 await self._reconnect(connection)
-            return connection.client is not None and connection.live_catalog_hash == version
+            yield (
+                not self._closing
+                and not connection.closed
+                and connection.client is not None
+                and connection.live_catalog_hash == version
+            )
 
     def magicpath_catalog(self, session_id: UUID, tool_name: str) -> str | None:
         """Verify the exact remote method and endpoint pinned for this chat."""
@@ -1041,12 +1050,11 @@ class MCPRuntime:
             raise MCPTransportError
         return connection.client
 
-    async def _reconnect(self, connection: _Connection) -> None:
+    async def _reconnect(self, connection: _Connection) -> str | None:
         """Refresh transport availability while retaining the original advertisement."""
         replacement = await self._prepare_server(connection.session_id, connection.config)
         if isinstance(replacement, _DisconnectedServer):
-            connection.unavailable_reason = replacement.reason_code
-            return
+            return replacement.reason_code
         current = {tool.remote_name: tool.spec for tool in replacement.report.accepted}
         connection.withdrawn_tools = frozenset(
             tool.remote_name
@@ -1074,6 +1082,8 @@ class MCPRuntime:
                     "new_catalog_hash": replacement.report.catalog_hash,
                 },
             )
+
+        return None
 
     async def _invoke(
         self,
@@ -1112,7 +1122,7 @@ class MCPRuntime:
             try:
                 if connection.client is None:
                     await check_access()
-                    await self._reconnect(connection)
+                    connection.unavailable_reason = await self._reconnect(connection)
                 if connection.unavailable_reason is not None:
                     return self._unavailable(connection.unavailable_reason)
                 if remote_name in connection.withdrawn_tools or (

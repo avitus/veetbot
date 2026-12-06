@@ -1,7 +1,8 @@
 """Evidence for routine owner-chat actions that would otherwise raise a card."""
 
 import re
-from collections.abc import Awaitable, Callable
+from collections.abc import Callable
+from contextlib import AbstractAsyncContextManager, nullcontext
 from datetime import datetime, timedelta
 from typing import Any
 from uuid import UUID
@@ -80,6 +81,22 @@ def owner_message_instruction(content: object) -> str:
         ):
             return str(part["text"])
     return ""
+
+
+async def _current_owner_message(
+    uow: RepositoryUnitOfWork, run: Run, principal: Principal
+) -> EventEnvelope | None:
+    newest = await uow.events.latest_before(
+        run.session_id, (1 << 63) - 1, "user.message.created", principal
+    )
+    if (
+        newest is None
+        or newest.run_id != run.id
+        or newest.actor_type != "principal"
+        or newest.actor_id != principal.principal_id
+    ):
+        return None
+    return newest
 
 
 async def reserve_owner_request_receipt(
@@ -163,7 +180,7 @@ class OwnerRequestAuthorizer:
             [UUID, str, str, str | None, dict[str, Any]], DirectMessage | None
         ]
         | None = None,
-        paired_reel: Callable[[UUID, str | None], Awaitable[bool]] | None = None,
+        paired_reel: Callable[[UUID, str | None], AbstractAsyncContextManager[bool]] | None = None,
         native_sms_confirmation: bool = False,
     ) -> None:
         self._owner = owner
@@ -227,6 +244,8 @@ class OwnerRequestAuthorizer:
         server = action.target.server_id
         account = self._accounts.get(server or "")
         message = None
+        catalog_lease: AbstractAsyncContextManager[bool] = nullcontext(True)
+        reel_source: int | None = None
         method = action.name.removeprefix(f"mcp.{server}.")
         if (
             action.name == "workspace.write_text"
@@ -292,8 +311,19 @@ class OwnerRequestAuthorizer:
             and server == "final_cut"
             and action.side_effect is SideEffectClass.EXTERNAL_WRITE
             and self._paired_reel is not None
-            and await self._paired_reel(run.session_id, action.version)
         ):
+            # Read intent before opening a transport. Revalidate the same message
+            # under admission, with the catalog lease already held.
+            async with self._uow_factory() as uow:
+                reel_message = await _current_owner_message(uow, run, principal)
+                if reel_message is None or not requested_highlight_reel(
+                    owner_message_instruction(reel_message.payload.get("content")),
+                    seconds=action.arguments["seconds"],
+                    opens_picker=action.arguments.get("grant") is None,
+                ):
+                    return refused
+                reel_source = reel_message.id
+            catalog_lease = self._paired_reel(run.session_id, action.version)
             operation = "highlight_reel"
         elif native_sms:
             recipient, body = action.arguments.get("recipient"), action.arguments.get("body")
@@ -321,28 +351,16 @@ class OwnerRequestAuthorizer:
             return refused
 
         async with (
+            catalog_lease as catalog_ready,
             self._uow_factory() as uow,
             uow.sessions.admission(run.session_id, principal) as session,
         ):
-            if not run_allows_job_request_grant(run, session, principal):
+            if not catalog_ready or not run_allows_job_request_grant(run, session, principal):
                 return refused
-            newest = await uow.events.latest_before(
-                session.id, (1 << 63) - 1, "user.message.created", principal
-            )
-            if (
-                newest is None
-                or newest.run_id != run.id
-                or newest.actor_type != "principal"
-                or newest.actor_id != principal.principal_id
-            ):
+            newest = await _current_owner_message(uow, run, principal)
+            if newest is None or (reel_source is not None and newest.id != reel_source):
                 return refused
             instruction = owner_message_instruction(newest.payload.get("content"))
-            if operation == "highlight_reel" and not requested_highlight_reel(
-                instruction,
-                seconds=action.arguments["seconds"],
-                opens_picker=action.arguments.get("grant") is None,
-            ):
-                return refused
             if operation == "canvas_read" and await magicpath_login(uow, principal) is None:
                 return refused
             if operation == "private_table":

@@ -13,8 +13,10 @@ and verify the draft.
 For one preview, match the direct request to the exact `highlight_reel` method
 on the configured Mac and its pinned catalog. Check the live catalog before
 reserving the receipt and again on the transport that dispatches the job.
-An unavailable or changed catalog at admission leaves the receipt unused. Honor a duration or range in the
-request prefix. A durable receipt binds one invocation and its arguments to the
+Hold the connection lease through receipt reservation. An unavailable or
+changed catalog at admission leaves the receipt unused. After a failed
+admission handshake, the owner's approved call can reconnect in the same
+session. Honor a duration or range in the request prefix. A durable receipt binds one invocation and its arguments to the
 owner message. After reservation, a terminal failure or uncertain outcome requires fresh
 authority for another invocation. This preserves the conservative watermark
 in [ADR-0040](0040-milestone-4-policy-and-tool-seams.md).

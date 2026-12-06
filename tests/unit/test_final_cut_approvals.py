@@ -244,10 +244,12 @@ async def test_requested_private_reel_dispatches_once_and_delivery_still_asks(
             assert sum(client.call_count for client in factory.created) == 1
 
 
-@pytest.mark.parametrize("reconnect", ["changed", "unavailable", "unchanged"])
+@pytest.mark.parametrize("reconnect", ["changed", "unavailable", "unrequested", "unchanged"])
 async def test_reel_receipt_checks_the_live_catalog_before_consumption(
-    tmp_path: Path, reconnect: str
+    tmp_path: Path, reconnect: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    from agent_core.application import owner_request_authorization
+    from agent_core.domain.approvals import ApprovalResolutionType
     from tests.gates.test_deferred_tools_adr0123 import _tool_call
 
     socket = str(tmp_path / "editor.sock")
@@ -278,11 +280,25 @@ async def test_reel_receipt_checks_the_live_catalog_before_consumption(
             factory._scripts["final_cut"] = worker.model_copy(
                 update={"discovery": MCPDiscovery(tools=(*discovery.tools, extra))}
             )
-        elif reconnect == "unavailable":
+        elif reconnect in {"unavailable", "unrequested"}:
             factory._scripts["final_cut"] = worker.model_copy(
                 update={"connect_outcome": "disconnect"}
             )
-        run = await app.runs.submit("Make a Japan highlight reel.", session)
+        reserved_with_lease: list[bool] = []
+        reserve = owner_request_authorization.reserve_owner_request_receipt
+
+        async def observe_reservation(*args: Any, **kwargs: Any) -> Any:
+            reserved_with_lease.append(app.mcp._sessions[session]["final_cut"].lock.locked())
+            return await reserve(*args, **kwargs)
+
+        monkeypatch.setattr(
+            owner_request_authorization, "reserve_owner_request_receipt", observe_reservation
+        )
+        before = len(factory.created)
+        instruction = (
+            "Inspect my catalog." if reconnect == "unrequested" else "Make a Japan highlight reel."
+        )
+        run = await app.runs.submit(instruction, session)
         async with asyncio.timeout(30):
             while not any(
                 e.event_type in {"approval.requested", "run.completed", "run.failed"}
@@ -295,4 +311,15 @@ async def test_reel_receipt_checks_the_live_catalog_before_consumption(
             any(e.event_type == "owner.request.highlight_reel.consumed" for e in events) == allowed
         )
         assert sum(client.call_count for client in factory.created) == int(allowed)
-        assert bool(await app.approvals.list_pending(run_id=run)) != allowed
+        cards = await app.approvals.list_pending(run_id=run)
+        assert bool(cards) != allowed
+        assert reserved_with_lease == ([True] if allowed else [])
+        if reconnect == "unrequested":
+            assert len(factory.created) == before
+        if not allowed:
+            factory._scripts["final_cut"] = worker
+            await app.approvals.resolve(cards[0].id, ApprovalResolutionType.APPROVE_ONCE)
+            async with asyncio.timeout(30):
+                while not any(e.event_type == "run.completed" for e in await app.runs.events(run)):
+                    await asyncio.sleep(0.02)
+            assert sum(client.call_count for client in factory.created) == 1
