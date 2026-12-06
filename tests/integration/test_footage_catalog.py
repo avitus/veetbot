@@ -1,19 +1,22 @@
 """The paired Mac catalogs a folder and finishes its preview independently of chat."""
 
 import json
+import os
 import subprocess
 from collections.abc import AsyncIterator
 from pathlib import Path
+from unittest.mock import patch
 
 import pytest
 
-from tests.integration.disposable_database import clone_recall_database
+from tests.integration.disposable_database import cloned_migration_database
 
 
 @pytest.fixture
 async def catalog_database() -> AsyncIterator[str]:
-    async with clone_recall_database() as url:
-        yield url
+    async with cloned_migration_database() as (url, environment):
+        with patch.dict(os.environ, environment):
+            yield url
 
 
 async def test_paired_mac_catalog_commits_and_recovers_after_a_lost_reply(
@@ -24,7 +27,6 @@ async def test_paired_mac_catalog_commits_and_recovers_after_a_lost_reply(
     from agent_core.domain.agents import Principal
     from final_cut.catalog_store import receive
 
-    monkeypatch.setenv("DATABASE_URL", catalog_database)
     monkeypatch.setenv("AGENT_RECORDS_ENABLED", "1")
     monkeypatch.setenv("AUTH_TENANT_ID", "catalog-test")
     monkeypatch.setenv("AUTH_PRINCIPAL_ID", "owner")
@@ -74,7 +76,6 @@ async def test_owner_can_read_but_cannot_replace_a_verified_edit_record(
     from agent_core.ports.project_tables import ProjectTableError
     from final_cut.catalog_store import receive
 
-    monkeypatch.setenv("DATABASE_URL", catalog_database)
     monkeypatch.setenv("AGENT_RECORDS_ENABLED", "1")
     monkeypatch.setenv("AUTH_TENANT_ID", "catalog-test")
     monkeypatch.setenv("AUTH_PRINCIPAL_ID", "owner")
@@ -133,7 +134,6 @@ async def test_catalog_job_hands_a_reel_to_the_renderer_with_chat_closed(
 
     if shutil.which("ffmpeg") is None:
         pytest.skip("Requires the media sandbox with FFmpeg.")
-    monkeypatch.setenv("DATABASE_URL", catalog_database)
     monkeypatch.setenv("AGENT_RECORDS_ENABLED", "1")
     monkeypatch.setenv("AUTH_TENANT_ID", "reel-test")
     monkeypatch.setenv("AUTH_PRINCIPAL_ID", "owner")
