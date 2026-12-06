@@ -11,9 +11,13 @@ drafts. The editing workflow uses the project tools directly to read, save
 and verify the draft.
 
 For one preview, match the direct request to the exact `highlight_reel` method
-on the configured Mac and its pinned catalog. Honor a duration or range in the
+on the configured Mac and its pinned catalog. Check the live catalog before
+reserving the receipt and again on the transport that dispatches the job.
+An unavailable or changed catalog at admission leaves the receipt unused. Honor a duration or range in the
 request prefix. A durable receipt binds one invocation and its arguments to the
-owner message. A dispatch with an uncertain outcome consumes that permission.
+owner message. After reservation, a terminal failure or uncertain outcome requires fresh
+authority for another invocation. This preserves the conservative watermark
+in [ADR-0040](0040-milestone-4-policy-and-tool-seams.md).
 A fresh folder selection still requires the native picker. Final Cut delivery,
 revisions, reconciliation and general script execution keep their own policies.
 

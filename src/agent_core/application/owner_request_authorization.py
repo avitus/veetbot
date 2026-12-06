@@ -1,7 +1,7 @@
 """Evidence for routine owner-chat actions that would otherwise raise a card."""
 
 import re
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from datetime import datetime, timedelta
 from typing import Any
 from uuid import UUID
@@ -163,7 +163,7 @@ class OwnerRequestAuthorizer:
             [UUID, str, str, str | None, dict[str, Any]], DirectMessage | None
         ]
         | None = None,
-        paired_reel: Callable[[UUID, str | None], bool] | None = None,
+        paired_reel: Callable[[UUID, str | None], Awaitable[bool]] | None = None,
         native_sms_confirmation: bool = False,
     ) -> None:
         self._owner = owner
@@ -292,7 +292,7 @@ class OwnerRequestAuthorizer:
             and server == "final_cut"
             and action.side_effect is SideEffectClass.EXTERNAL_WRITE
             and self._paired_reel is not None
-            and self._paired_reel(run.session_id, action.version)
+            and await self._paired_reel(run.session_id, action.version)
         ):
             operation = "highlight_reel"
         elif native_sms:

@@ -1885,6 +1885,12 @@ class ToolPipeline:
                 if standing_authorization is not None and standing_authorization.allowed
                 else None
             ),
+            required_mcp_catalog_hash=(
+                tool.spec.version
+                if standing_authorization is not None
+                and standing_authorization.reason_code == "owner.request.highlight_reel"
+                else None
+            ),
             request_approval_id=_job_request_approval_id(standing_authorization),
             owner_call_seed_sequence=owner_call_seed,
             owner_call_expires_at=(

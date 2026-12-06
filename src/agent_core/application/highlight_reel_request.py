@@ -10,8 +10,16 @@ _REQUEST = re.compile(
     r"(?:me |us )?(?:(?:a|an|the|my|our) )?(?:(?:new|short|private|draft) )*"
     r"(?:(?P<low>\d{1,4})(?:\s*[-\u2013\u2014]\s*(?P<high>\d{1,4}))?[ -]?"
     r"(?P<unit>seconds?|secs?|s|minutes?|mins?)\s+)?"
-    r"(?:(?:private|test|sample|vacation|travel|family|(?-i:[A-Z][a-z]+)) ){0,4}"
+    r"(?P<topic>(?:(?:private|test|sample|vacation|travel|family|(?-i:[A-Z][a-z]+)) ){0,4})"
     r"highlight reel\b",
+    re.IGNORECASE,
+)
+# Only one free topic name may accompany the descriptive words. Never interpret
+# a negation or timing qualifier in that slot as the subject of the reel.
+_TOPIC = re.compile(
+    r"(?!(?:no|not|never|without|skip|stop|hold|wait|delay|deferred|delayed|later|"
+    r"tomorrow|conditional|pending|after|before|until|once|when|if|only)\b)"
+    r"(?:(?-i:[A-Z][a-z]+) )?(?:(?:private|test|sample|vacation|travel|family) ){0,4}",
     re.IGNORECASE,
 )
 # Recognize the entire instruction. An unfamiliar qualifier goes to ordinary approval.
@@ -46,7 +54,7 @@ def requested_highlight_reel(
     match = _REQUEST.match(text)
     if match is None or (opens_picker and match["picker"] is None):
         return False
-    if _REMAINDER.fullmatch(text, match.end()) is None:
+    if not _TOPIC.fullmatch(match["topic"]) or not _REMAINDER.fullmatch(text, match.end()):
         return False
     if seconds is None or match["low"] is None:
         return True

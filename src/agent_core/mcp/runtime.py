@@ -116,6 +116,7 @@ class _Connection:
     discovery: MCPDiscovery
     report: MCPMappingReport
     last_used_at: datetime
+    live_catalog_hash: str | None = None
     lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     withdrawn_tools: frozenset[str] = frozenset()
     available_resources: frozenset[str] | None = None
@@ -410,15 +411,22 @@ class MCPRuntime:
             return DirectMessage(recipient, body, "connector", connector=server)
         return None
 
-    def paired_reel(self, session_id: UUID, version: str | None) -> bool:
-        """Only the operator's pinned editing adapter can render a private preview."""
+    async def paired_reel(self, session_id: UUID, version: str | None) -> bool:
+        """Check the live editing catalog before reserving the owner's one preview."""
         connection = self._sessions.get(session_id, {}).get("final_cut")
-        return (
-            connection is not None
-            and is_paired_final_cut(connection.config, self._final_cut_socket)
-            and connection.report.catalog_hash == version
-            and any(item.remote_name == "highlight_reel" for item in connection.report.accepted)
-        )
+        if (
+            connection is None
+            or not is_paired_final_cut(connection.config, self._final_cut_socket)
+            or connection.report.catalog_hash != version
+            or not any(item.remote_name == "highlight_reel" for item in connection.report.accepted)
+        ):
+            return False
+        async with connection.lock:
+            if self._closing or connection.closed or connection.unavailable_reason is not None:
+                return False
+            if connection.client is None:
+                await self._reconnect(connection)
+            return connection.client is not None and connection.live_catalog_hash == version
 
     def magicpath_catalog(self, session_id: UUID, tool_name: str) -> str | None:
         """Verify the exact remote method and endpoint pinned for this chat."""
@@ -521,6 +529,7 @@ class MCPRuntime:
             client=discovered.client,
             discovery=discovered.discovery,
             report=discovered.report,
+            live_catalog_hash=discovered.report.catalog_hash,
             last_used_at=self._clock.now(),
             handshake_ms=discovered.handshake_ms,
         )
@@ -906,6 +915,11 @@ class MCPRuntime:
             raise MCPUnavailableError("tool.server_unreachable")
 
         async def operation() -> MCPCallResult:
+            if (
+                context.required_mcp_catalog_hash is not None
+                and context.required_mcp_catalog_hash != connection.live_catalog_hash
+            ):
+                raise MCPUnavailableError("tool.withdrawn")
             if spec.server_id in {"bland_read", "bland_call"}:
                 if self._call_interceptor is None:
                     return MCPCallResult(
@@ -1045,6 +1059,7 @@ class MCPRuntime:
             resource.uri for resource in replacement.discovery.resources
         )
         connection.client = replacement.client
+        connection.live_catalog_hash = replacement.report.catalog_hash
         # Every handshake is recorded with its duration, including this one (ADR-0131).
         await self._event(
             connection.session_id, "mcp.server.connected", self._connected_payload(replacement)
@@ -1549,6 +1564,7 @@ class MCPRuntime:
                 )
             finally:
                 connection.client = None
+                connection.live_catalog_hash = None
 
     async def release_session_transports(self, session_id: UUID) -> None:
         """Release idle execution resources without forgetting session pins or auth state."""

@@ -174,6 +174,8 @@ def test_excerpt_uses_only_the_current_picker_consent(
         ("Choose footage and make a 60-second highlight reel.", False, True, "deliver"),
         ("Can you create a highlight reel of our Japan trip?", True, True, "highlight_reel"),
         ("Make a 60-second Japan vacation highlight reel. Don't share it.", True, True, "deliver"),
+        ("Make a No Preview highlight reel.", True, False, "deliver"),
+        ("Make a Japan highlight reel.", True, True, "deliver"),
         ("Make a highlight reel of Japan.", False, False, "deliver"),
         ("Make a highlight reel of Japan.", True, True, "deliver"),
         ("Make a highlight reel, but do not preview it.", True, False, "deliver"),
@@ -240,3 +242,57 @@ async def test_requested_private_reel_dispatches_once_and_delivery_still_asks(
                     await asyncio.sleep(0.02)
             assert [card.tool_name for card in cards] == [f"mcp.final_cut.{next_tool}"]
             assert sum(client.call_count for client in factory.created) == 1
+
+
+@pytest.mark.parametrize("reconnect", ["changed", "unavailable", "unchanged"])
+async def test_reel_receipt_checks_the_live_catalog_before_consumption(
+    tmp_path: Path, reconnect: str
+) -> None:
+    from tests.gates.test_deferred_tools_adr0123 import _tool_call
+
+    socket = str(tmp_path / "editor.sock")
+    methods = await create_server(Path(socket)).list_tools()
+    discovery = MCPDiscovery(
+        tools=tuple(
+            MCPRemoteTool(name=t.name, description=t.description or "", input_schema=t.input_schema)
+            for t in methods
+        )
+    )
+    worker = ScriptedMCPServer(
+        name="final_cut",
+        discovery=discovery,
+        responses=(ScriptedMCPResponse(name="highlight_reel"),),
+    )
+    call = _tool_call("mcp.final_cut.highlight_reel", {"seconds": 60, "grant": "a" * 32})
+    factory, context = await _production(
+        tmp_path,
+        [ScriptedTurn(tool_calls=[call]), ScriptedTurn(text="Done.")],
+        extra_environment={"AGENT_FINAL_CUT_SOCKET": socket},
+        extra_scripts={"final_cut": worker},
+    )
+    async with context as app:
+        session = await app.sessions.create()
+        await app.mcp.release_session_transports(session)
+        if reconnect == "changed":
+            extra = MCPRemoteTool(name="extra", input_schema={"type": "object", "properties": {}})
+            factory._scripts["final_cut"] = worker.model_copy(
+                update={"discovery": MCPDiscovery(tools=(*discovery.tools, extra))}
+            )
+        elif reconnect == "unavailable":
+            factory._scripts["final_cut"] = worker.model_copy(
+                update={"connect_outcome": "disconnect"}
+            )
+        run = await app.runs.submit("Make a Japan highlight reel.", session)
+        async with asyncio.timeout(30):
+            while not any(
+                e.event_type in {"approval.requested", "run.completed", "run.failed"}
+                for e in await app.runs.events(run)
+            ):
+                await asyncio.sleep(0.02)
+        events = await app.runs.events(run)
+        allowed = reconnect == "unchanged"
+        assert (
+            any(e.event_type == "owner.request.highlight_reel.consumed" for e in events) == allowed
+        )
+        assert sum(client.call_count for client in factory.created) == int(allowed)
+        assert bool(await app.approvals.list_pending(run_id=run)) != allowed
