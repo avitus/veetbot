@@ -207,5 +207,6 @@ async def test_catalog_job_hands_a_reel_to_the_renderer_with_chat_closed(
                     lookup = catalog_store.Exchange(table="footage_edits", lookup=[edit])
                     header = await catalog_store.receive(lookup.model_dump_json().encode())
                     assert header[edit]["version"] == state["result"]["version"]
+                    assert "brief" not in header[edit]
                 else:
                     assert "preview" not in state["result"]

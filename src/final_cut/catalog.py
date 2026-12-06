@@ -417,7 +417,6 @@ class FootageCatalog:
                     "fps": clips[cut.shots[0].clip].fps,
                     "shots": len(rows),
                     "target_seconds": request.seconds,
-                    "brief": request.brief,
                 },
             ),
         )

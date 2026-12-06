@@ -42,7 +42,7 @@ original bytes, editing rate or analyzer revision requires fresh evidence.
 The editor uses the brief to compare openings and endings and assembles the
 chosen moments in playback order. Its saved handoff lets the same job resume
 the selected sequence after a worker restart with unchanged sources. Once
-the preview is verified, the server stores the actual edit and ordered shots.
+the preview is verified, the server stores the actual edit and ordered shots. The free-form brief stays in the chat and Mac job.
 You can ask about `footage_sources`, `footage_motion`, `footage_quality`,
 `footage_scenes`, `footage_cuts` and `footage_edits` in a later chat.
 
@@ -217,6 +217,7 @@ updates the queue receipt. Opening another picker keeps retained receipts readab
 the folder grant ends access to those receipts. If a job fails,
 check its status and the selected source before submitting it again. Up to
 16 jobs can wait or run at once, up to 2,048 ranges across full batches.
+Catalog-dependent jobs can occupy 15 of those slots, keeping one available for local editing.
 Foreground media operations can report that the editor is busy. Status requests
 and new queue submissions remain available during an inventory scan.
 The Activity panel uses the default local

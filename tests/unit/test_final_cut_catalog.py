@@ -316,3 +316,86 @@ def test_catalog_outage_yields_the_queue_to_another_edit(tmp_path: Path) -> None
         assert "pairing" in jobs.status(grant, reel)["stage"]
     finally:
         jobs.close()
+
+
+def test_full_catalog_backlog_admits_a_local_edit(tmp_path: Path) -> None:
+    from final_cut.jobs import EditJobs
+    from final_cut.protocol import Excerpt, HighlightReel
+
+    source = tmp_path / "originals"
+    source.mkdir()
+    editor = Editor(tmp_path / "state", 0)
+    editor.catalog_host = "paired"
+    grant = editor.select(source)["grant"]
+    queue = EditJobs(editor, lambda _: {})
+    for seconds in range(1, 16):
+        queue.submit(HighlightReel(operation="highlight_reel", seconds=seconds, grant=grant))
+    with pytest.raises(ValueError, match="queue"):
+        queue.submit(HighlightReel(operation="highlight_reel", seconds=16, grant=grant))
+    job = queue.submit(
+        Excerpt(operation="excerpt", grant=grant, shot=Shot(clip="a" * 32, first=0, end=1))
+    )
+    assert job["status"] == "queued"
+
+
+def test_verified_publication_survives_repeated_worker_stops(tmp_path: Path) -> None:
+    from final_cut.catalog import CatalogEdit
+    from final_cut.catalog_store import Row
+    from final_cut.editor import movie_digest
+    from final_cut.jobs import EditJobs
+    from final_cut.protocol import HighlightReel
+
+    editor = Editor(tmp_path / "state", 0)
+    folder = tmp_path / "raw"
+    folder.mkdir()
+    grant = editor.select(folder)["grant"]
+    editor.catalog_host = "paired"
+    version = "a" * 32
+    destination = editor.state / grant / version
+    destination.mkdir()
+    (destination / "preview.mp4").write_bytes(b"preview")
+    write_json(destination / "verified.json", movie_digest(destination / "preview.mp4"))
+    jobs = EditJobs(editor, lambda _: {})
+    job = jobs.submit(HighlightReel(operation="highlight_reel", grant=grant, seconds=3))["job"]
+    outcome = {"preview": "private preview", "version": version}
+    edit = CatalogEdit(header=Row(key="a" * 64, fields={"version": version}), cuts=[])
+    jobs.retain_catalog_edit(job, grant, outcome, edit)
+    for _ in range(4):
+        assert jobs.update(job, "running", "Saving the verified edit")
+        jobs = EditJobs(editor, lambda _: {})
+        assert jobs.status(grant, job, public=True)["version"] == version
+    assert jobs.pending_catalog_edit(job) == (outcome, edit)
+
+
+def test_finished_catalog_survives_an_interrupted_folder_change(tmp_path: Path) -> None:
+    from final_cut.jobs import EditJobs
+    from final_cut.protocol import HighlightReel
+
+    editor = Editor(tmp_path / "state", 0)
+    folder = tmp_path / "raw"
+    folder.mkdir()
+    grant = editor.select(folder)["grant"]
+    editor.catalog_host = "paired"
+    tickets = []
+
+    def catalog(*args: Any) -> dict[str, Any]:
+        tickets.append(editor.begin_selection(reel=True))
+        return {"catalog": {"clips": 3}}
+
+    jobs = EditJobs(editor, lambda _: {}, catalog)
+    job = jobs.submit(
+        HighlightReel(operation="highlight_reel", grant=grant, seconds=1, catalog_only=True)
+    )["job"]
+
+    def consume(queue: EditJobs) -> None:
+        with queue.db() as db:
+            row = db.execute("select * from jobs where job=?", (job,)).fetchone()
+        queue.process(row)
+
+    consume(jobs)
+    assert jobs.status(grant, job)["result"] == {}
+    editor.end_selection(tickets[0])
+    jobs = EditJobs(editor, lambda _: {}, catalog)
+    consume(jobs)
+    assert len(tickets) == 1
+    assert jobs.status(grant, job)["result"] == {"catalog": {"clips": 3}}

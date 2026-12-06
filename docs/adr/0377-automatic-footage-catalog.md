@@ -19,7 +19,10 @@ Connection loss can replay a batch. Persistent outages release the Mac media
 slot between retries. A permanent rejection surfaces in the job. After rendering,
 the worker retains the verified preview and exact edit rows in the job transaction
 and retries publication without repeating the editorial decisions. Each SSH alias
-and restricted key represents one fixed server and project owner.
+and restricted key represents one fixed server and project owner. The shared queue
+reserves one slot for local work. A completed catalog awaiting folder confirmation
+uses the same private receipt handoff as a completed preview. The startup interruption
+limit applies to unfinished analysis. Retained results resume acknowledgement.
 
 Original-file SHA-256, editing rate, source-frame bounds and measurement
 revision identify reusable range evidence. A separate source index maps the
