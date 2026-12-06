@@ -17,7 +17,12 @@ from typing import Any
 from final_cut import media
 from final_cut.catalog import CatalogEdit
 from final_cut.catalog_store import CatalogRejectedError, CatalogUnavailableError
-from final_cut.editor import Editor, ReelSelectionPendingError, preview_verified
+from final_cut.editor import (
+    Editor,
+    FolderSelectionPendingError,
+    ReelSelectionPendingError,
+    preview_verified,
+)
 from final_cut.protocol import REQUEST, Cut, Excerpt, HighlightReel, ReviewExcerpts, Revision
 from final_cut.reel import ReelStage
 
@@ -400,6 +405,19 @@ class EditJobs:
             self.update(job, "queued", "Waiting for folder selection")
             # The picker row normally commits before this read. Avoid spinning during admission.
             self.stopping.wait(0.05)
+        except FolderSelectionPendingError:
+            # The completed outcome can wait for an ordinary manual choice without holding the FIFO.
+            with self.db() as db:
+                deferred = db.execute(
+                    """UPDATE jobs SET status='queued', stage='Waiting for folder selection',
+                    catalog_retry_at=? WHERE job=? AND status IN ('running','queued') AND job IN
+                    (SELECT job FROM pending_reel_previews)""",
+                    (time.time() + 1, job),
+                ).rowcount
+            if not deferred:
+                self.update(
+                    job, "failed", "Folder selection interrupted the job. Check the folder."
+                )
         except (CatalogRejectedError, CatalogUnavailableError) as exc:
             with self.db() as db:
                 saved = json.loads(
@@ -588,7 +606,7 @@ class EditJobs:
                     try:
                         with self.editor.grant_lock(request.grant):
                             self.update(job, "complete", ready_stage, result=outcome)
-                    except ReelSelectionPendingError:
+                    except FolderSelectionPendingError:
                         # Keep the result private until its grant can publish a completion receipt.
                         with self.db() as db:
                             db.execute(

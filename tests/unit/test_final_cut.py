@@ -557,6 +557,8 @@ serve(Editor(state, 0), endpoint)
             assert editor.active() == previous
             cancelled = finish_choice("Cancel")
             assert "cancelled" in cancelled["error"]
+            assert editor.active(previous) == previous and editor.pending_selection()[0] is None
+            assert not editor.ended_tickets()
             assert request("inventory") == cancelled and editor.active() == previous
             release.unlink()
             assert request("select") == pending

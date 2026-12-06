@@ -371,7 +371,10 @@ def test_verified_publication_survives_repeated_worker_stops(tmp_path: Path) -> 
     assert jobs.pending_catalog_edit(job) == (outcome, edit)
 
 
-def test_finished_catalog_survives_an_interrupted_folder_change(tmp_path: Path) -> None:
+@pytest.mark.parametrize("reel_picker", [True, False])
+def test_finished_catalog_survives_an_interrupted_folder_change(
+    tmp_path: Path, reel_picker: bool
+) -> None:
     from final_cut.jobs import EditJobs
     from final_cut.protocol import HighlightReel
 
@@ -383,7 +386,7 @@ def test_finished_catalog_survives_an_interrupted_folder_change(tmp_path: Path) 
     tickets = []
 
     def catalog(*args: Any) -> dict[str, Any]:
-        tickets.append(editor.begin_selection(reel=True))
+        tickets.append(editor.begin_selection(reel=reel_picker))
         return {"catalog": {"clips": 3}}
 
     jobs = EditJobs(editor, lambda _: {}, catalog)
@@ -398,6 +401,8 @@ def test_finished_catalog_survives_an_interrupted_folder_change(tmp_path: Path) 
 
     consume(jobs)
     assert jobs.status(grant, job)["result"] == {}
+    consume(jobs)  # A second attempt while the picker is open must keep the saved result.
+    assert jobs.status(grant, job)["status"] == "queued"
     editor.end_selection(tickets[0])
     jobs = EditJobs(editor, lambda _: {}, catalog)
     consume(jobs)

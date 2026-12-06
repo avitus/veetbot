@@ -366,7 +366,9 @@ recent terminal receipts. It reserves space for up to 256 outstanding catalog
 publications per grant. Restoring a mistaken pairing makes the original
 publication eligible for repair again. If an ordinary folder picker interrupts
 a verified publication, cancel the picker to restore the original grant, then
-use the same repair command.
+let the original chat collect the cancellation with an inventory request, and
+use the same repair command. A completed catalog-only job acknowledges its
+saved result automatically when the original grant becomes available.
 The Mac checks the active folder grant at each SSH dispatch. Revoking the
 folder stops later dispatches. The server can finish committing a batch that
 the Mac already sent, including any scene notes in that batch.

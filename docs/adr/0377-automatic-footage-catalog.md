@@ -31,7 +31,11 @@ uses the same private receipt handoff as a completed preview. The startup interr
 limit applies to unfinished analysis. Retained results resume acknowledgement.
 
 Original-file SHA-256, editing rate, source-frame bounds and measurement
-revision identify reusable range evidence. A separate source index maps the
+revision identify reusable range evidence. As in ADR-0374, the owner can correct
+project rows through an authorized write. Reuse trusts the paired owner's
+catalog, including those corrections. A content key identifies the original
+and the analysis settings. It does not certify which authorized writer last
+edited the measurements. A separate source index maps the
 current worker handles to those originals. A grant records the destination for
 shared scene notes when the owner selects a folder. A paired folder with this
 option enabled permits saving representative scene descriptions and timed

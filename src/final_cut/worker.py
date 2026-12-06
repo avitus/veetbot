@@ -28,6 +28,7 @@ from final_cut.coverage import inventory_ids
 from final_cut.editor import (
     MAX_FOLDER_CLIPS,
     Editor,
+    FolderSelectionPendingError,
     FolderTooLargeError,
     InventoryTimeoutError,
     ReelSelectionPendingError,
@@ -477,7 +478,7 @@ def serve(editor: Editor, endpoint: Path) -> None:
                 # Input validation and system exceptions can contain paths or arguments.
                 message = (
                     str(exc)
-                    if type(exc) is ValueError
+                    if type(exc) is ValueError or isinstance(exc, FolderSelectionPendingError)
                     else "The Mac declined or could not complete this operation."
                 )
                 result = {"error": message}

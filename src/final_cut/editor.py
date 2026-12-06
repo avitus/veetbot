@@ -39,7 +39,11 @@ REVIEW_CACHE_RANGES = 2048
 MAX_FOLDER_CLIPS = 1024
 
 
-class ReelSelectionPendingError(ValueError):
+class FolderSelectionPendingError(ValueError):
+    """A picker is temporarily fencing the previous folder grant."""
+
+
+class ReelSelectionPendingError(FolderSelectionPendingError):
     """An earlier queued job can resume when a reel's temporary picker releases the grant."""
 
 
@@ -358,7 +362,7 @@ class Editor:
     def check_selection(self) -> None:
         pending, reel = self.pending_selection()
         if pending and self.recorded_grant() != pending:
-            error = ReelSelectionPendingError if reel else ValueError
+            error = ReelSelectionPendingError if reel else FolderSelectionPendingError
             raise error("Folder selection is incomplete. Ask to select the footage folder again.")
 
     def active(self, grant: str | None = None) -> str:

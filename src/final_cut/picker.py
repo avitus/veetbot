@@ -264,6 +264,9 @@ class FolderPicker:
         if process.returncode:
             raise ValueError(self.error)
         if output.rstrip(b"\r\n") == b"cancelled":
+            if self.reel_deadline is None and self.ticket is not None:
+                self.editor.end_selection(self.ticket, receipt=False)
+                self.ticket = None
             self.error = "Folder selection was cancelled. Ask to select a folder again."
             raise ValueError(self.error)
         try:
