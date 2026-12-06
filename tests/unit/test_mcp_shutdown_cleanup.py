@@ -214,11 +214,21 @@ async def test_reel_reconnect_waits_for_retained_cleanup(tmp_path: Path) -> None
         waiting_session = await app.sessions.create()
         spec = app.mcp._registry.get("mcp.final_cut.highlight_reel", tenant_id="local").spec
         await app.mcp.release_session_transports(session)
-        app.mcp._connect_timeout_seconds = 0.05
-        try:
+
+        async def failed_probe() -> None:
             async with app.mcp.paired_reel(session, spec.version) as ready:
                 assert not ready
-            assert closing.is_set()
+
+        app.mcp._connect_timeout_seconds = 2
+        first_probe = asyncio.create_task(failed_probe())
+        try:
+            await asyncio.wait_for(closing.wait(), timeout=1)
+            assert not first_probe.done()
+            async with app.mcp.paired_reel(waiting_session, spec.version) as ready:
+                assert not ready
+            assert len(created) == 2
+            await first_probe
+            app.mcp._connect_timeout_seconds = 0.05
             async with app.mcp.paired_reel(session, spec.version) as ready:
                 assert not ready
             refused = await app.mcp.call_tool(context(app, session), spec, "highlight_reel", {})
@@ -235,6 +245,7 @@ async def test_reel_reconnect_waits_for_retained_cleanup(tmp_path: Path) -> None
             assert len(created) == 2
         finally:
             release.set()
+            await first_probe
             async with asyncio.timeout(2):
                 while app.mcp._preparation_cleanup_tasks:
                     await asyncio.sleep(0.01)

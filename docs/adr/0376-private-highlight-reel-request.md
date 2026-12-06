@@ -23,7 +23,8 @@ reserving the receipt and again on the transport that dispatches the job.
 Hold the connection lease through receipt reservation. An unavailable or
 changed catalog at admission leaves the receipt unused. After a failed
 admission handshake, the owner's approved call can reconnect in the same
-session once the previous transport finishes closing. A new chat with no
+session once the previous transport finishes closing. Sibling sessions see
+the retiring transport from the start of graceful close through completion. A new chat with no
 reusable catalog waits up to the handshake timeout for cleanup. If the Mac
 is still closing, retrying chat creation obtains a fresh catalog. Honor a duration or range in the request prefix. A durable receipt binds one invocation and its arguments to the
 owner message. After reservation, a terminal failure or uncertain outcome requires fresh

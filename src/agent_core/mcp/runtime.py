@@ -485,13 +485,10 @@ class MCPRuntime:
 
     async def _close_preparation_client(self, config: MCPServerConfig, client: MCPClient) -> None:
         cleanup = asyncio.create_task(client.__aexit__(None, None, None))
-        try:
-            async with asyncio.timeout(self._connect_timeout_seconds):
-                await asyncio.shield(cleanup)
-        except BaseException:
-            self._preparation_cleanup_tasks[cleanup] = (config, client)
-            cleanup.add_done_callback(self._preparation_cleanup_finished)
-            raise
+        self._preparation_cleanup_tasks[cleanup] = (config, client)
+        cleanup.add_done_callback(self._preparation_cleanup_finished)
+        async with asyncio.timeout(self._connect_timeout_seconds):
+            await asyncio.shield(cleanup)
 
     async def _drain_preparation_cleanups(self) -> None:
         """Bound graceful draining, then stop transports before cancelling exit wrappers."""
