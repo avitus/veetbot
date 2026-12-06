@@ -364,7 +364,9 @@ pairing. Repeating the command after success returns the completed status.
 The Mac keeps an active grant's repair records separately from the 256 most
 recent terminal receipts. It reserves space for up to 256 outstanding catalog
 publications per grant. Restoring a mistaken pairing makes the original
-publication eligible for repair again.
+publication eligible for repair again. If an ordinary folder picker interrupts
+a verified publication, cancel the picker to restore the original grant, then
+use the same repair command.
 The Mac checks the active folder grant at each SSH dispatch. Revoking the
 folder stops later dispatches. The server can finish committing a batch that
 the Mac already sent, including any scene notes in that batch.

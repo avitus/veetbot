@@ -47,6 +47,6 @@ def motion_revision() -> str:
     revision = digest.hexdigest()
     # This exact implementation measures the same windows as the pre-catalog worker.
     # Keep its existing completed range files on the first catalog run.
-    if revision == "d05ea6738f8930dc121321f4e0ac6296ef8c5e5da08d39c5c1389e2c11103acb":
+    if revision == "4b933ef301360cf6f1fb4a41ed8c74872e5ec8c991958453bb64d20718534cc6":
         return "f1fbed6fdb1c12fe61dbf174f435aea289f8dd8e7d109f7bc2796918c4495564"
     return revision

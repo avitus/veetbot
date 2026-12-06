@@ -452,6 +452,16 @@ class EditJobs:
         result: Result | None = None,
     ) -> bool:
         with self.db() as db:
+            if status == "failed":
+                # A folder picker can interrupt either dispatch or acknowledgment after rendering.
+                db.execute("BEGIN IMMEDIATE")
+                retained = db.execute(
+                    f"SELECT 1 FROM jobs WHERE job=? AND {_HAS_PUBLICATION}", (job,)
+                ).fetchone()
+                if retained:
+                    status = "gaps"
+                    stage = "Preview ready. Check the folder and pairing, then retry publication."
+                    result = None
             changed = db.execute(
                 """UPDATE jobs SET status=?, stage=?, done=coalesce(?,done),
                        total=coalesce(?,total), result=coalesce(?,result),

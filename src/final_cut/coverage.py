@@ -424,7 +424,7 @@ class FolderCoverage:
             )
         elif result["status"] != "complete":
             status, step = result["status"], result["next_step"]
-        elif len(pool) + len(gaps) == summary["total_ranges"]:
+        elif len(pool) + len(gaps) == summary["total_ranges"] and (idle or restore is None):
             status = "analysis_gaps"
             step = (
                 "Report the failed clip IDs, frame ranges and attempts. Restore the source "

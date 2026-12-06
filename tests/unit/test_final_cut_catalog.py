@@ -262,7 +262,7 @@ def test_catalog_takes_over_an_idle_existing_sweep_once(
         height=32,
     )
     sweep = motion.MotionSweep(directory, [clip])
-    sweep.storage_retry_after = float("inf")
+    sweep.rows[sweep.key(sweep.ranges[0])] = motion.RangeResult(attempts=3, retry_after=1e12)
     coverage = editor.coverage
     coverage.sweep = sweep
     thread = Mock()
@@ -278,11 +278,15 @@ def test_catalog_takes_over_an_idle_existing_sweep_once(
     monkeypatch.setattr(catalog, "send", send)
     inventory = {"grant": grant, "clips": [{"id": clip.id}]}
     thread.is_alive.return_value = True
-    coverage.inspect(inventory, restore=catalog.restore_motion)
+    assert coverage.inspect(inventory, restore=catalog.restore_motion)["status"] == (
+        "motion_audio_scanning"
+    )
     assert not send.called
     thread.is_alive.return_value = False
     for _ in range(2):
-        coverage.inspect(inventory, restore=catalog.restore_motion)
+        assert (
+            coverage.inspect(inventory, restore=catalog.restore_motion)["status"] == "analysis_gaps"
+        )
     assert send.call_count == 1
 
 
@@ -427,7 +431,7 @@ def test_repair_requires_the_original_pairing_and_a_retained_publication(tmp_pat
         )
 
 
-@pytest.mark.parametrize("interruption", ["pruning", "pairing"])
+@pytest.mark.parametrize("interruption", ["pruning", "pairing", "picker_dispatch", "picker_ack"])
 def test_parked_edit_remains_repairable(tmp_path: Path, interruption: str) -> None:
     from final_cut.catalog import CatalogEdit
     from final_cut.catalog_store import Row
@@ -439,7 +443,16 @@ def test_parked_edit_remains_repairable(tmp_path: Path, interruption: str) -> No
     editor = Editor(tmp_path / "state", 0)
     grant = editor.select(folder)["grant"]
     editor.catalog_host = "original"
-    queue = EditJobs(editor, lambda _: {})
+    tickets = []
+
+    def publish(*args: Any) -> dict[str, Any]:
+        tickets.append(editor.begin_selection())
+        if interruption == "picker_dispatch":
+            with editor.grant_lock(grant):
+                pytest.fail("A pending selection must prevent dispatch.")
+        return {**outcome, "catalog_edit": edit.header.key}
+
+    queue = EditJobs(editor, lambda _: {}, publish)
     job = queue.submit(HighlightReel(operation="highlight_reel", grant=grant, seconds=1))["job"]
     edit = CatalogEdit(header=Row(key="a" * 64, fields={"version": "b" * 32}), cuts=[])
     outcome = {"preview": "private preview", "version": "b" * 32}
@@ -451,7 +464,10 @@ def test_parked_edit_remains_repairable(tmp_path: Path, interruption: str) -> No
             [(f"{i:032x}", grant) for i in range(256)],
         )
         row = db.execute("SELECT * FROM jobs WHERE job=?", (job,)).fetchone()
-    if interruption == "pairing":
+    if interruption.startswith("picker"):
+        queue.process(row)
+        editor.end_selection(tickets[0])
+    elif interruption == "pairing":
         editor.catalog_host = "different"
         queue.process(row)
         editor.catalog_host = "original"
