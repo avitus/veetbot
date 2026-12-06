@@ -257,12 +257,23 @@ class EditJobs:
             result = json.loads(row["result"])
             publishing = result.pop("_catalog_publication", None) is not None
             view = {key: row[key] for key in ("status", "stage", "done", "total")}
-            steps = db.execute(
-                "SELECT title, detail FROM completed_steps WHERE job=? ORDER BY rowid",
-                (row["job"],),
-            ).fetchall()
+            steps = dict(
+                db.execute(
+                    "SELECT title, detail FROM completed_steps WHERE job=? ORDER BY rowid",
+                    (row["job"],),
+                )
+            )
+            # The acknowledged catalog key and clip counts are already durable in the result.
+            if (
+                row["status"] == "complete"
+                and result.get("catalog_edit")
+                and "selected_shots" in result
+            ):
+                steps["Published edit"] = quantity(result["selected_shots"], "shot")
             if steps:
-                view["completed_steps"] = [dict(step) for step in steps]
+                view["completed_steps"] = [
+                    {"title": title, "detail": detail} for title, detail in steps.items()
+                ]
             if publishing or row["status"] == "complete":
                 if "selected_shots" in result and "selected_clips" in result:
                     counts = (

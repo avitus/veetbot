@@ -523,3 +523,84 @@ def test_outstanding_repair_limit_preserves_existing_edits(tmp_path: Path) -> No
         queue.submit(request)
     assert queue.submit(request.model_copy(update={"catalog_only": True}))["status"] == "queued"
     assert queue.retry_publication(grant, "0" * 32)["status"] == "queued"
+
+
+def test_restored_ranges_count_each_copy_of_identical_footage(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from unittest.mock import Mock
+
+    from final_cut.progress import STEP_RECORDER
+
+    clip = Clip(
+        id="1" * 32,
+        name="one.mov",
+        fingerprint="one",
+        fps="24",
+        frames=24,
+        origin=0,
+        channels=0,
+        width=32,
+        height=32,
+    )
+    clips = [clip, clip.model_copy(update={"id": "2" * 32, "name": "copy.mov"})]
+    sweep = motion.MotionSweep(tmp_path, clips)
+    catalog = FootageCatalog(
+        Editor(tmp_path / "state", 0), "grant", "paired", threading.Event(), Mock()
+    )
+    catalog.sources = {c.id: "a" * 64 for c in clips}
+    identity = catalog.motion_key(sweep.ranges[0], clip)
+    measures = motion.Measures(
+        video_samples=5, local_motion=1, reversal_pct=0, active_audio_pct=None, high_audio_pct=None
+    )
+    monkeypatch.setattr(catalog, "send", Mock(return_value={identity: measures.model_dump()}))
+    record = Mock()
+    token = STEP_RECORDER.set(record)
+    try:
+        catalog.restore_motion(sweep)
+    finally:
+        STEP_RECORDER.reset(token)
+    assert len(sweep.rows) == 2
+    record.assert_called_once_with("Checked saved measurements", "2 of 2 ranges restored")
+
+
+def test_acknowledged_catalog_edit_survives_history_write_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from unittest.mock import Mock
+
+    from final_cut.catalog import CatalogEdit
+    from final_cut.catalog_store import Row
+    from final_cut.jobs import EditJobs
+    from final_cut.protocol import HighlightReel
+
+    folder = tmp_path / "originals"
+    folder.mkdir()
+    editor = Editor(tmp_path / "state", 0)
+    grant = editor.select(folder)["grant"]
+    editor.catalog_host = "paired"
+    edit = CatalogEdit(header=Row(key="a" * 64, fields={}), cuts=[Row(key="b" * 64, fields={})])
+    catalog = FootageCatalog(editor, grant, "paired", threading.Event(), Mock())
+    save = Mock()
+    monkeypatch.setattr(catalog, "save", save)
+
+    def publish(*args: Any) -> dict[str, Any]:
+        return {
+            "preview": "verified",
+            "version": "c" * 32,
+            "selected_shots": 1,
+            "selected_clips": 1,
+            "catalog_edit": catalog.publish_edit(edit),
+        }
+
+    queue = EditJobs(editor, lambda _: {}, publish)
+    job = queue.submit(HighlightReel(operation="highlight_reel", grant=grant, seconds=1))["job"]
+    with queue.db() as db:
+        db.execute("""CREATE TRIGGER fail_activity BEFORE INSERT ON completed_steps
+            BEGIN SELECT RAISE(ABORT, 'Activity write failed'); END""")
+        row = db.execute("SELECT * FROM jobs WHERE job=?", (job,)).fetchone()
+    queue.process(row)
+    assert save.call_args_list[-1].args == ("footage_edits", [edit.header])
+    receipt = EditJobs(editor, lambda _: {}).status(grant, job, public=True)
+    assert receipt["status"] == "complete"
+    assert receipt["completed_steps"] == [{"title": "Published edit", "detail": "1 shot"}]

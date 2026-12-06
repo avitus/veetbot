@@ -207,7 +207,6 @@ class FootageCatalog:
             keys = [self.motion_key(s, sweep.clips[s.clip]) for s in batch]
             found = self.send(Exchange(table="footage_motion", lookup=keys))
             checked += len(batch)
-            restored += len(found)
             for shot, identity in zip(batch, keys, strict=True):
                 if identity in found:
                     fields = found[identity]
@@ -215,6 +214,7 @@ class FootageCatalog:
                         {name: fields[name] for name in motion.Measures.model_fields}
                     )
                     sweep.rows[sweep.key(shot)] = motion.RangeResult(attempts=1, measures=measures)
+                    restored += 1
 
         if checked:
             completed(
@@ -491,7 +491,6 @@ class FootageCatalog:
         )
         # The visible header certifies every cut has committed.
         self.save("footage_edits", [edit.header])
-        completed("Published edit", quantity(len(edit.cuts), "shot"))
         return edit.header.key
 
     def spans(self, shot: Shot, label: str) -> tuple[list[Span], str]:
