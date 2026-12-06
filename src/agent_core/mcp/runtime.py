@@ -132,6 +132,7 @@ class _Connection:
 class _DisconnectedServer:
     config: MCPServerConfig
     reason_code: str
+    cleanup_pending: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -278,7 +279,9 @@ class MCPRuntime:
         self._registration_owners: dict[_RegistrationKey, set[UUID]] = {}
         self._deferred_events: set[UUID] = set()
         self._pending_events: dict[UUID, list[NewEvent]] = {}
-        self._preparation_cleanup_tasks: dict[asyncio.Task[bool | None], MCPClient] = {}
+        self._preparation_cleanup_tasks: dict[
+            asyncio.Task[bool | None], tuple[MCPServerConfig, MCPClient]
+        ] = {}
 
     def _lock(self, session_id: UUID) -> asyncio.Lock:
         lock = self._locks.get(session_id)
@@ -479,13 +482,13 @@ class MCPRuntime:
         with suppress(BaseException):
             task.result()
 
-    async def _close_preparation_client(self, client: MCPClient) -> None:
+    async def _close_preparation_client(self, config: MCPServerConfig, client: MCPClient) -> None:
         cleanup = asyncio.create_task(client.__aexit__(None, None, None))
         try:
             async with asyncio.timeout(self._connect_timeout_seconds):
                 await asyncio.shield(cleanup)
         except BaseException:
-            self._preparation_cleanup_tasks[cleanup] = client
+            self._preparation_cleanup_tasks[cleanup] = (config, client)
             cleanup.add_done_callback(self._preparation_cleanup_finished)
             raise
 
@@ -499,8 +502,8 @@ class MCPRuntime:
             self._preparation_cleanup_finished(task)
         targets = [
             (task, client)
-            for task in pending
-            if (client := self._preparation_cleanup_tasks.get(task)) is not None
+            for task, (_, client) in self._preparation_cleanup_tasks.items()
+            if task in pending
         ]
         results = await asyncio.gather(
             *(client.force_close() for _, client in targets), return_exceptions=True
@@ -588,6 +591,11 @@ class MCPRuntime:
             if config.transport is MCPTransport.STDIO:
                 await capacity.enter_async_context(self._stdio_preparation_slots)
             await capacity.enter_async_context(self._preparation_slots)
+            if is_paired_final_cut(config, self._final_cut_socket) and any(
+                retiring == config and not task.done()
+                for task, (retiring, _) in self._preparation_cleanup_tasks.items()
+            ):
+                return _DisconnectedServer(config, "tool.server_unreachable", cleanup_pending=True)
             client: MCPClient | None = None
             entered: MCPClient | None = None
             started_at = self._clock.now()
@@ -606,14 +614,14 @@ class MCPRuntime:
                 target = entered or client
                 if target is not None:
                     with suppress(Exception):
-                        await self._close_preparation_client(target)
+                        await self._close_preparation_client(config, target)
                 return _DisconnectedServer(config, "tool.auth_failed")
             except (MCPTransportError, TimeoutError):
                 self._forget(config)
                 target = entered or client
                 if target is not None:
                     with suppress(Exception):
-                        await self._close_preparation_client(target)
+                        await self._close_preparation_client(config, target)
                 return _DisconnectedServer(config, "tool.server_unreachable")
             except BaseException as exc:
                 if isinstance(exc, Exception):
@@ -621,7 +629,7 @@ class MCPRuntime:
                 target = entered or client
                 if target is not None:
                     with suppress(BaseException):
-                        await self._close_preparation_client(target)
+                        await self._close_preparation_client(config, target)
                 raise
             try:
                 report = map_discovered_tools(
@@ -631,7 +639,7 @@ class MCPRuntime:
                 if isinstance(exc, Exception):
                     self._forget(config)
                 with suppress(BaseException):
-                    await self._close_preparation_client(entered)
+                    await self._close_preparation_client(config, entered)
                 raise
             if discovery.resources:
                 resource_name = f"mcp.{config.server_id}.read_resource"
@@ -1050,11 +1058,11 @@ class MCPRuntime:
             raise MCPTransportError
         return connection.client
 
-    async def _reconnect(self, connection: _Connection) -> str | None:
+    async def _reconnect(self, connection: _Connection) -> _DisconnectedServer | None:
         """Refresh transport availability while retaining the original advertisement."""
         replacement = await self._prepare_server(connection.session_id, connection.config)
         if isinstance(replacement, _DisconnectedServer):
-            return replacement.reason_code
+            return replacement
         current = {tool.remote_name: tool.spec for tool in replacement.report.accepted}
         connection.withdrawn_tools = frozenset(
             tool.remote_name
@@ -1122,9 +1130,13 @@ class MCPRuntime:
             try:
                 if connection.client is None:
                     await check_access()
-                    connection.unavailable_reason = await self._reconnect(connection)
-                if connection.unavailable_reason is not None:
-                    return self._unavailable(connection.unavailable_reason)
+                    failure = await self._reconnect(connection)
+                    if failure is not None:
+                        if not failure.cleanup_pending:
+                            connection.unavailable_reason = failure.reason_code
+                        return self._unavailable(
+                            failure.reason_code, retryable=failure.cleanup_pending
+                        )
                 if remote_name in connection.withdrawn_tools or (
                     resource_uri is not None
                     and connection.available_resources is not None
@@ -1559,7 +1571,7 @@ class MCPRuntime:
         client = connection.client
         if client is not None:
             try:
-                await self._close_preparation_client(client)
+                await self._close_preparation_client(connection.config, client)
             except Exception as exc:
                 logger.exception(
                     "mcp_connection_close_failed",
@@ -1685,7 +1697,7 @@ class MCPRuntime:
             return False
         if discovered.client is not None:
             try:
-                await self._close_preparation_client(discovered.client)
+                await self._close_preparation_client(config, discovered.client)
             except Exception as exc:
                 # The catalog is already remembered; one stuck close must not stop the rest.
                 logger.warning(
