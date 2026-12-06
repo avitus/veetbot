@@ -122,7 +122,12 @@ class EditJobs:
                 (SELECT job FROM jobs WHERE status IN ('queued','running'))""")
             db.execute("""CREATE TABLE IF NOT EXISTS reel_checkpoints (
                 job TEXT NOT NULL REFERENCES jobs(job) ON DELETE CASCADE,
-                phase TEXT NOT NULL, done INTEGER NOT NULL, PRIMARY KEY(job,phase))""")
+                phase TEXT NOT NULL, scope TEXT NOT NULL, done INTEGER NOT NULL,
+                PRIMARY KEY(job,phase))""")
+            if "scope" not in {
+                r["name"] for r in db.execute("PRAGMA table_info(reel_checkpoints)")
+            }:
+                db.execute("ALTER TABLE reel_checkpoints ADD COLUMN scope TEXT NOT NULL DEFAULT ''")
             db.execute("""CREATE TABLE IF NOT EXISTS interruptions (
                 job TEXT PRIMARY KEY, checkpoint INTEGER NOT NULL, count INTEGER NOT NULL)""")
             db.execute("""DELETE FROM interruptions WHERE job NOT IN (
@@ -753,23 +758,26 @@ class EditJobs:
                     flush_steps()
 
             with self.db() as db:
-                high_water = dict(
-                    db.execute("SELECT phase,done FROM reel_checkpoints WHERE job=?", (job,))
-                )
+                high_water = {
+                    row["phase"]: (row["scope"], row["done"])
+                    for row in db.execute("SELECT * FROM reel_checkpoints WHERE job=?", (job,))
+                }
 
-            def checkpoint(phase: str, done: int) -> None:
-                if done <= high_water.get(phase, 0):
+            def checkpoint(phase: str, scope: str, done: int) -> None:
+                previous_scope, previous_done = high_water.get(phase, (scope, 0))
+                if scope == previous_scope and done <= previous_done:
                     return
                 with self.db() as db:
                     advanced = db.execute(
-                        """INSERT INTO reel_checkpoints(job,phase,done) VALUES (?,?,?)
-                        ON CONFLICT(job,phase) DO UPDATE SET done=excluded.done
-                        WHERE excluded.done > reel_checkpoints.done""",
-                        (job, phase, done),
+                        """INSERT INTO reel_checkpoints(job,phase,scope,done) VALUES (?,?,?,?)
+                        ON CONFLICT(job,phase) DO UPDATE
+                        SET scope=excluded.scope, done=excluded.done
+                        WHERE scope != excluded.scope OR excluded.done > reel_checkpoints.done""",
+                        (job, phase, scope, done),
                     )
                     if advanced.rowcount:
                         db.execute("DELETE FROM interruptions WHERE job=?", (job,))
-                high_water[phase] = done
+                high_water[phase] = (scope, done)
 
             checkpoint_token = WORK_CHECKPOINT.set(checkpoint)
             token = media.JOB_STAGE.set(stage)
