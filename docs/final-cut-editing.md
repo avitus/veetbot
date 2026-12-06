@@ -377,12 +377,15 @@ cancellation with an inventory request. This restores the original grant.
 
 If the worker restarted before collecting that ordinary picker, its pending
 ticket survives. The worker keeps the fence because an independent local
-picker can still own a ticket. Once you have confirmed the old choice should
-be abandoned, run `python -m final_cut.worker select` on the Mac with the
-worker's usual state directory. Click **Cancel** in the new panel. The command
+picker can still own a ticket. Pause new submissions, finish any active reel
+picker and confirm the old manual choice should be abandoned. Stop the Mac
+worker and keep its launch agent stopped during recovery so a new request
+cannot open a competing picker. Run `python -m final_cut.worker select` on
+the Mac with the worker's usual state directory. Click **Cancel** in the new panel. The command
 replaces the old ticket and reports “Folder selection was cancelled” after it
 releases the new one. Choosing a folder would create a new grant. Canceling
-preserves the previously recorded grant and cannot undo a revocation.
+preserves the previously recorded grant and cannot undo a revocation. Restart
+the current worker with its original pairing before resuming submissions.
 
 Use `retry-publication` for the parked edit. A completed catalog-only job
 acknowledges its saved result automatically when the original grant becomes
