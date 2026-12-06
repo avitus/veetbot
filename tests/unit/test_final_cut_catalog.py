@@ -270,7 +270,7 @@ def test_catalog_takes_over_an_idle_existing_sweep_once(
     monkeypatch.setattr(
         coverage,
         "still_coverage",
-        lambda _: {"status": "complete", "report": "snapshot/coverage.json"},
+        lambda _: {"status": "complete", "sampled_clips": 1, "report": "snapshot/coverage.json"},
     )
     monkeypatch.setattr(editor, "reviewed_clip_count", lambda *_: 0)
     catalog.sources[clip.id] = "a" * 64

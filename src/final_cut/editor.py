@@ -16,7 +16,7 @@ import uuid
 import xml.etree.ElementTree as ET
 from _thread import LockType
 from collections import Counter
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from fractions import Fraction
 from pathlib import Path
 from typing import Any
@@ -25,6 +25,7 @@ from urllib.parse import unquote, urlsplit
 from final_cut import media
 from final_cut.coverage import FolderCoverage
 from final_cut.plan import Change, Clip, Handle, Shot, revised, timeline, validate
+from final_cut.progress import quantity
 
 DTD = Path(
     "/Applications/Final Cut Pro.app/Contents/Frameworks/Interchange.framework/"
@@ -392,7 +393,9 @@ class Editor:
         finally:
             os.close(fd)
 
-    def inventory(self, expected_grant: str | None = None) -> dict[str, Any]:
+    def inventory(
+        self, expected_grant: str | None = None, *, progress: Callable[[str], None] | None = None
+    ) -> dict[str, Any]:
         self.check_selection()
         grant = self.active(expected_grant)
         project = self.state / grant
@@ -418,17 +421,21 @@ class Editor:
             return InventoryTimeoutError(len(clips), advanced)
 
         with self.directory(grant) as (fd, _):
-            names = sorted(os.listdir(fd))
+            names = sorted(
+                name
+                for name in os.listdir(fd)
+                if not name.startswith(".")
+                and Path(name).suffix.lower() in {".mov", ".mp4", ".m4v"}
+            )
             for index, name in enumerate(names):
                 if time.monotonic() >= deadline:
                     raise checkpoint_timeout(set(names[index:]))
                 self.active(grant)
-                if name.startswith(".") or Path(name).suffix.lower() not in {
-                    ".mov",
-                    ".mp4",
-                    ".m4v",
-                }:
-                    continue
+                if progress:
+                    progress(
+                        f"Scanning footage · file {index + 1} of {len(names)}, "
+                        f"{quantity(len(clips), 'clip')} found"
+                    )
                 try:
                     info = os.stat(name, dir_fd=fd, follow_symlinks=False)
                     if not stat.S_ISREG(info.st_mode):
@@ -450,6 +457,8 @@ class Editor:
                 if len(clips) >= MAX_FOLDER_CLIPS:
                     raise FolderTooLargeError()
                 clips[c.id] = c
+            if progress:
+                progress(f"Scanning footage · {quantity(len(clips), 'clip')} found")
         # Give a folder a common editing grid, retaining native originals when possible.
         rates = Counter(c.fps for c in clips.values())
         rate = max(rates, key=lambda r: (rates[r], Fraction(r))) if rates else "30"

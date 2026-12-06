@@ -23,6 +23,7 @@ from final_cut.editor import (
     ReelSelectionPendingError,
     preview_verified,
 )
+from final_cut.progress import STEP_RECORDER, quantity
 from final_cut.protocol import REQUEST, Cut, Excerpt, HighlightReel, ReviewExcerpts, Revision
 from final_cut.reel import ReelStage
 
@@ -88,6 +89,9 @@ class EditJobs:
             db.execute("""CREATE TABLE IF NOT EXISTS reel_receipts (
                 handle TEXT PRIMARY KEY,
                 job TEXT NOT NULL REFERENCES jobs(job) ON DELETE CASCADE)""")
+            db.execute("""CREATE TABLE IF NOT EXISTS completed_steps (
+                job TEXT NOT NULL REFERENCES jobs(job) ON DELETE CASCADE,
+                title TEXT NOT NULL, detail TEXT NOT NULL, PRIMARY KEY(job,title))""")
             db.execute("""CREATE TABLE IF NOT EXISTS pending_reel_previews (
                 job TEXT PRIMARY KEY REFERENCES jobs(job) ON DELETE CASCADE,
                 outcome TEXT NOT NULL)""")
@@ -242,6 +246,7 @@ class EditJobs:
 
     def status(self, grant: str, job: str, *, public: bool = False) -> Result:
         with self.editor.receipt_lock(grant), self.db() as db:
+            db.execute("BEGIN")
             row = db.execute(
                 "SELECT * FROM jobs WHERE job=coalesce("
                 "(SELECT job FROM reel_receipts WHERE handle=?),?) AND grant_id=?",
@@ -252,6 +257,22 @@ class EditJobs:
             result = json.loads(row["result"])
             publishing = result.pop("_catalog_publication", None) is not None
             view = {key: row[key] for key in ("status", "stage", "done", "total")}
+            steps = db.execute(
+                "SELECT title, detail FROM completed_steps WHERE job=? ORDER BY rowid",
+                (row["job"],),
+            ).fetchall()
+            if steps:
+                view["completed_steps"] = [dict(step) for step in steps]
+            if publishing or row["status"] == "complete":
+                if "selected_shots" in result and "selected_clips" in result:
+                    counts = (
+                        f"{quantity(result['selected_shots'], 'shot')} from "
+                        f"{quantity(result['selected_clips'], 'clip')}"
+                    )
+                    if " · " not in view["stage"]:
+                        view["stage"] += f" · {counts}"
+                elif isinstance(result.get("catalog"), dict) and "clips" in result["catalog"]:
+                    view["stage"] += f" · {quantity(result['catalog']['clips'], 'clip')} cataloged"
             view["gap_count"] = len(result.get("gaps", []))
             if public:
                 if "preview" in result and (
@@ -594,7 +615,14 @@ class EditJobs:
         return True
 
     def run(self, job: str, request: Work, done: int, result: Result) -> None:
+        last_progress: tuple[str, int | None, int | None] | None = None
+
         def stage(text: str, done: int | None = None, total: int | None = None) -> None:
+            nonlocal last_progress
+            progress = (text, done, total)
+            if progress == last_progress:
+                return
+            last_progress = progress
             self.update(job, "running", text, done=done, total=total)
 
         if isinstance(request, HighlightReel):
@@ -602,7 +630,24 @@ class EditJobs:
                 raise ValueError("Cannot run the stored highlight reel.")
             if not self.update(job, "running", "Starting reel", done=0, total=0):
                 return
+
+            recorded: dict[str, str] = {}
+
+            def record_step(title: str, detail: str) -> None:
+                if recorded.get(title) == detail:
+                    return
+                with self.db() as db:
+                    db.execute(
+                        """INSERT INTO completed_steps(job,title,detail)
+                        SELECT job,?,? FROM jobs WHERE job=? AND status='running'
+                        ON CONFLICT(job,title) DO UPDATE SET detail=excluded.detail
+                        WHERE detail != excluded.detail""",
+                        (title, detail, job),
+                    )
+                recorded[title] = detail
+
             token = media.JOB_STAGE.set(stage)
+            recorder = STEP_RECORDER.set(record_step)
             try:
                 outcome = self.build_reel(request, job, stage, self.stopping)
                 if outcome is None:
@@ -625,6 +670,7 @@ class EditJobs:
                 else:
                     self.update(job, "failed", outcome["stage"], result=outcome)
             finally:
+                STEP_RECORDER.reset(recorder)
                 media.JOB_STAGE.reset(token)
             return
 

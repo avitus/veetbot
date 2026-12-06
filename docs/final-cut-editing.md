@@ -182,8 +182,15 @@ runs one queued job at a time. You can use another chat while it works.
 
 On the editing Mac, the progress link opens the job in Chat’s Activity panel.
 When a conversation has several editing jobs, use the task menu to switch between
-them. The card shows the number of ranges processed during excerpt review,
-any reported gaps, and the current stage during rendering and verification.
+them. While a reel is running, Activity shows the current file number and clips found during
+discovery, the clip or range being analyzed, and how many excerpts and distinct
+source clips are under review. Rendering and verification show how many shots
+and source clips make up the preview. A catalog-only receipt shows the number
+of clips cataloged. Under **Completed steps**, the worker saves each finished
+stage with its counts in the job receipt. You can close Activity or restart the
+worker and reopen the job to see the steps in order, including those completed
+before a failure. Retries update the same step. Older receipts show the history
+their worker recorded. The card also shows any reported gaps.
 The completed render has a **Play verified preview** link. Reopening the panel
 reads the current state again. For a standalone excerpt review, say “Use the
 completed review to choose the shots.” Chat can retrieve

@@ -773,7 +773,15 @@ def test_slow_inventory_resumes_before_whole_folder_coverage(
     progress = dispatch(editor, Inventory(operation="inventory"), FolderPicker(editor))
     assert progress["status"] == "inventory_in_progress" and progress["inspected_clips"] == 1
     assert "coverage" not in progress and "clips" not in progress
-    assert Editor(editor.state, 1234).inventory(grant)["total"] == 3
+    labels: list[str] = []
+    (folder / "notes.txt").touch()
+    assert Editor(editor.state, 1234).inventory(grant, progress=labels.append)["total"] == 3
+    assert labels == [
+        "Scanning footage · file 1 of 3, 0 clips found",
+        "Scanning footage · file 2 of 3, 1 clip found",
+        "Scanning footage · file 3 of 3, 2 clips found",
+        "Scanning footage · 3 clips found",
+    ]
     assert attempts == {"first.mov": 1, "second.mov": 2, "third.mov": 1}
 
 

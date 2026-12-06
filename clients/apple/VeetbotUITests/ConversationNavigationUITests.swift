@@ -593,11 +593,18 @@ final class ConversationNavigationUITests: XCTestCase {
         XCTAssertTrue(panel.waitForExistence(timeout: 5))
         XCTAssertTrue(panel.descendants(matching: .any)["inspector.chat.editProgress"].exists)
         XCTAssertTrue(panel.staticTexts["2 of 5 ranges processed"].waitForExistence(timeout: 5))
+        app.buttons["inspector.hide"].click()
         try Data("publishing".utf8).write(to: completionFile, options: .atomic)
+        link.click()
+        XCTAssertTrue(panel.staticTexts["Completed steps"].waitForExistence(timeout: 5))
+        XCTAssertTrue(panel.staticTexts["Scanned folder"].waitForExistence(timeout: 5))
+        let savedCount = panel.staticTexts["7 clips"]
+        XCTAssertTrue(savedCount.exists)
         XCTAssertTrue(panel.staticTexts["Saving the verified edit"].waitForExistence(timeout: 12))
         XCTAssertTrue(panel.descendants(matching: .any)["Play verified preview"].firstMatch.exists)
         try Data().write(to: completionFile, options: .atomic)
         XCTAssertTrue(panel.staticTexts["Preview ready"].waitForExistence(timeout: 12))
+        XCTAssertTrue(savedCount.exists)
         XCTAssertTrue(panel.descendants(matching: .any)["Play verified preview"].firstMatch.exists)
     }
 

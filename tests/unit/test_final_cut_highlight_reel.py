@@ -56,7 +56,7 @@ async def test_one_reel_request_reaches_preview_without_followup(
                 return b"cancelled", None
             return json.dumps({"folder": str(source), "share_notes": False}).encode(), None
 
-    def inventory(grant: str | None = None) -> dict[str, Any]:
+    def inventory(grant: str | None = None, **_: Any) -> dict[str, Any]:
         stages.append("inventory")
         return {"grant": editor.active(grant), "clips": [{"id": CLIP, "fps": "4"}]}
 
@@ -178,10 +178,16 @@ async def test_one_reel_request_reaches_preview_without_followup(
                     assert not stages
                     assert editor.active(old_grant) == old_grant
                 if scenario == "review_gap":
+                    assert status["completed_steps"][0] == {
+                        "title": "Scanned folder",
+                        "detail": "1 clip",
+                    }
+                    assert all(s["title"] != "Verified preview" for s in status["completed_steps"])
                     assert status["gap_count"] == 1 and "rank" not in stages
                 return
             assert status["status"] == "complete", status
             assert status["result"]["version"] == VERSION
+            assert "from 1 clip" in status["stage"]
             if scenario == "focus":
                 assert status["result"]["soft_excluded_frames"] == 3
                 assert status["result"]["short_focus_frames"] == 1
@@ -190,6 +196,15 @@ async def test_one_reel_request_reaches_preview_without_followup(
                 assert status["result"]["additional_frames_needed"] == 1
                 assert "review 4" in stages and "review 0" not in stages
                 return
+            from final_cut.jobs import EditJobs
+
+            reopened = EditJobs(editor, lambda _: {}).status(grant, job, public=True)
+            history = reopened["completed_steps"]
+            assert history == status["completed_steps"]
+            assert history[0] == {"title": "Scanned folder", "detail": "1 clip"}
+            assert [s["title"] for s in history].count("Reviewed excerpts") == 1
+            assert {"title": "Reviewed excerpts", "detail": "2 excerpts from 1 clip"} in history
+            assert history[-1]["title"] == "Verified preview"
             assert status["done"] == status["total"] == 2
             assert [s for s in stages if s != "inventory"] == [
                 "review 0",
@@ -987,6 +1002,7 @@ def test_picker_pause_does_not_exclude_a_reel_candidate(
     from final_cut.reel import make_preview
 
     editor = Mock()
+    editor.inventory.return_value = {"clips": [{"id": CLIP, "fps": "24"}]}
     editor.catalog_host = None
     shot = Shot(clip=CLIP, first=0, end=24)
     editor.coverage.inspect.return_value = {
@@ -1104,7 +1120,7 @@ def test_unmeasured_focus_is_reported_as_a_measurement_failure(
     shot = Shot(clip=CLIP, first=0, end=24)
     editor = Mock()
     editor.catalog_host = None
-    editor.inventory.return_value = {"fps": "24"}
+    editor.inventory.return_value = {"fps": "24", "clips": [{"id": CLIP}]}
     editor.coverage.sweep = None
     editor.coverage.inspect.return_value = {
         "status": "complete",
@@ -1139,7 +1155,7 @@ def test_additional_screening_stops_at_the_last_evidence_slot(
     candidates = [Shot(clip=f"{i:032x}", first=0, end=175) for i in range(12)]
     editor = Mock()
     editor.catalog_host = None
-    editor.inventory.return_value = {"fps": "24"}
+    editor.inventory.return_value = {"fps": "24", "clips": [{"id": s.clip} for s in candidates]}
     editor.coverage.inspect.return_value = {
         "status": "complete",
         "motion_audio": {"candidates": [s.model_dump() for s in candidates[:9]]},
@@ -1168,16 +1184,21 @@ def test_additional_screening_stops_at_the_last_evidence_slot(
             {"preview": "receipt"},
         ]
     )
+    progress = Mock()
     result = make_preview(
         editor,
         CLIP,
         HighlightReel(operation="highlight_reel", seconds=1, grant=CLIP),
         execute,
-        Mock(),
+        progress,
         threading.Event(),
     )
     assert result and result["preview"] == "receipt"
     assert screen.call_count == 10
+    labels = [call.args[0] for call in progress.call_args_list]
+    assert "Checking camera stability · 10 ranges from 10 clips considered" in labels
+    assert "Choosing highlights · 64 excerpts from 10 clips" in labels
+    assert "Rendering preview · 1 shot from 1 clip" in labels
 
 
 async def test_catalog_folder_is_available_without_a_reel_or_an_open_chat(tmp_path: Path) -> None:

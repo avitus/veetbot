@@ -16,6 +16,7 @@ from final_cut.catalog_store import LIMIT, Exchange, Row, Table
 from final_cut.coverage import inventory_ids
 from final_cut.editor import Editor, ReelSelectionPendingError, write_json
 from final_cut.plan import Clip, Shot, Strict
+from final_cut.progress import completed, quantity, shot_counts
 from final_cut.protocol import Cut, HighlightReel
 from final_cut.screening_revision import motion_revision
 from task_library.video import Span, checked_spans
@@ -110,7 +111,8 @@ class FootageCatalog:
             except catalog_store.CatalogUnavailableError:
                 if attempt == 2:
                     raise
-                self.stage("Waiting for the footage catalog server", 0, 0)
+                batch = quantity(len(request.lookup or request.insert), "row")
+                self.stage(f"Waiting for the footage catalog server · {batch} in this batch", 0, 0)
                 if self.stopping.wait(10):
                     raise CatalogStoppedError from None
         raise AssertionError("Unreachable catalog retry state.")
@@ -134,6 +136,9 @@ class FootageCatalog:
             def rows() -> Iterator[Row]:
                 for i, cid in enumerate(ids):
                     self.check()
+                    self.stage(
+                        f"Identifying original footage · clip {i + 1} of {len(ids)}", i, len(ids)
+                    )
                     clip = clips[cid]
                     cache = project / "source-digests" / cid
                     with media.source(
@@ -158,7 +163,6 @@ class FootageCatalog:
                                 cache.parent.mkdir(exist_ok=True)
                                 write_json(cache, [digest, recorded, date_source])
                     self.sources[cid] = digest
-                    self.stage("Identifying original footage", i + 1, len(ids))
                     yield Row(
                         key=cid,
                         fields={
@@ -192,9 +196,18 @@ class FootageCatalog:
         missing = (
             s for s in sweep.ranges if not ((row := sweep.rows.get(sweep.key(s))) and row.measures)
         )
-        for batch in itertools.batched(missing, LIMIT):
+        checked = restored = 0
+        for i, batch in enumerate(itertools.batched(missing, LIMIT)):
+            self.stage(
+                f"Checking saved measurements · {quantity(i * LIMIT, 'range')} checked, "
+                f"{quantity(len(sweep.clips), 'clip')} in folder",
+                i * LIMIT,
+                0,
+            )
             keys = [self.motion_key(s, sweep.clips[s.clip]) for s in batch]
             found = self.send(Exchange(table="footage_motion", lookup=keys))
+            checked += len(batch)
+            restored += len(found)
             for shot, identity in zip(batch, keys, strict=True):
                 if identity in found:
                     fields = found[identity]
@@ -203,28 +216,45 @@ class FootageCatalog:
                     )
                     sweep.rows[sweep.key(shot)] = motion.RangeResult(attempts=1, measures=measures)
 
+        if checked:
+            completed(
+                "Checked saved measurements", f"{restored} of {quantity(checked, 'range')} restored"
+            )
         self.restored_sweep = sweep
 
     def build(self, sweep: motion.MotionSweep) -> dict[str, Any]:
         _, pool, _ = sweep.snapshot()
-        self.save(
-            "footage_motion",
-            (
-                Row(
-                    key=self.motion_key(s, sweep.clips[s.clip]),
-                    fields={
-                        **self.interval(s, sweep.clips[s.clip]),
-                        **m.model_dump(),
-                        "revision": motion_revision(),
-                    },
-                )
-                for s, m in pool
-            ),
-        )
+        for i, batch in enumerate(itertools.batched(pool, LIMIT)):
+            self.stage(
+                f"Saving motion measurements · {i * LIMIT} of {len(pool)} ranges saved, "
+                f"{quantity(len(sweep.clips), 'clip')} in folder",
+                i * LIMIT,
+                len(pool),
+            )
+            self.save(
+                "footage_motion",
+                (
+                    Row(
+                        key=self.motion_key(s, sweep.clips[s.clip]),
+                        fields={
+                            **self.interval(s, sweep.clips[s.clip]),
+                            **m.model_dump(),
+                            "revision": motion_revision(),
+                        },
+                    )
+                    for s, m in batch
+                ),
+            )
+        completed("Saved motion measurements", quantity(len(pool), "range"))
         for name, label in ((video_tasks.FOCUS, "focus"), (video_tasks.STABILITY, "stability")):
             self.assess(sweep, name, label)
+            measured = sum(label in row for row in self.quality.values())
+            completed(
+                f"Checked {label}",
+                f"{measured} of {quantity(len(sweep.ranges), 'range')} measured across "
+                f"{quantity(len(sweep.clips), 'clip')}",
+            )
         choices = motion.shortlist(pool, limit=len(self.sources))
-        self.stage("Describing representative scenes", 0, len(choices))
         self.describe(choices, sweep)
         gaps = (
             {"clip": shot.clip, "first": shot.first, "end": shot.end, "assessment": label}
@@ -247,6 +277,7 @@ class FootageCatalog:
         pending_dir = self.editor.state / self.grant / "catalog-pending"
         pending_dir.mkdir(exist_ok=True)
         done = 0
+        positions = {cid: i for i, cid in enumerate(sweep.clips, 1)}
         for batch in itertools.batched(sweep.ranges, LIMIT):
             intervals = [self.interval(s, sweep.clips[s.clip]) for s in batch]
             ids = [key(name, revision, interval) for interval in intervals]
@@ -255,7 +286,12 @@ class FootageCatalog:
             for shot, interval, identity in zip(batch, intervals, ids, strict=True):
                 self.check()
                 done += 1
-                self.stage(f"Cataloging {label}", done, len(sweep.ranges))
+                self.stage(
+                    f"Cataloging {label} · clip {positions[shot.clip]} of {len(positions)}, "
+                    f"range {done} of {len(sweep.ranges)}",
+                    done - 1,
+                    len(sweep.ranges),
+                )
                 if identity not in found:
                     path = pending_dir / identity
                     if path.exists():
@@ -305,6 +341,7 @@ class FootageCatalog:
         grant = json.loads((self.editor.state / self.grant / "grant.json").read_bytes())
         if grant.get("catalog_notes_host") != self.host or not grant["share_notes"]:
             return
+        considered = 0
         for batch in itertools.batched(choices, LIMIT):
             shots = [Shot(clip=c["clip"], first=c["first"], end=c["end"]) for c in batch]
             ids = [
@@ -315,6 +352,13 @@ class FootageCatalog:
             rows = []
             for shot, identity in zip(shots, ids, strict=True):
                 self.check()
+                considered += 1
+                self.stage(
+                    f"Describing representative scenes · excerpt {considered} of {len(choices)} "
+                    f"from {quantity(len(self.sources), 'clip')}",
+                    considered - 1,
+                    len(choices),
+                )
                 if identity in found:
                     continue
                 fields = self.interval(shot, sweep.clips[shot.clip])
@@ -341,6 +385,8 @@ class FootageCatalog:
             self.save("footage_scenes", rows)
             self.scenes.extend((s, found[k]) for s, k in zip(shots, ids, strict=True) if k in found)
 
+        completed("Described scenes", shot_counts([s for s, _ in self.scenes], "excerpt"))
+
     def editorial_candidates(self, seconds: int, brief: str) -> list[dict[str, Any]]:
         """Compare scene notes in bounded groups; watch the nominated ranges before cutting."""
         from fractions import Fraction
@@ -352,7 +398,13 @@ class FootageCatalog:
         pool = self.scenes
         while pool:
             finalists = []
-            for group in itertools.batched(pool, 12):
+            for i, group in enumerate(itertools.batched(pool, 12)):
+                self.stage(
+                    f"Comparing scenes · scenes {i * 12 + 1} to {i * 12 + len(group)} "
+                    f"of {len(pool)} in this pass",
+                    i * 12,
+                    len(pool),
+                )
                 self.check()
                 shots = [s for s, _ in group]
                 reviews = [
@@ -370,6 +422,7 @@ class FootageCatalog:
                     brief,
                 )
                 if len(pool) <= 12:
+                    completed("Compared scenes", shot_counts([s for s, _ in self.scenes], "scene"))
                     return [shots[i].model_dump() for i, _ in order]
                 if order:
                     # Keep each group's suggested first and last beats for the next comparison.
@@ -377,6 +430,8 @@ class FootageCatalog:
                     if len(order) > 1:
                         finalists.append(group[order[-1][0]])
             pool = finalists
+        if self.scenes:
+            completed("Compared scenes", shot_counts([s for s, _ in self.scenes], "scene"))
         return []
 
     def prepare_edit(
@@ -422,9 +477,21 @@ class FootageCatalog:
         )
 
     def publish_edit(self, edit: CatalogEdit) -> str:
-        self.save("footage_cuts", edit.cuts)
+        for i, batch in enumerate(itertools.batched(edit.cuts, LIMIT)):
+            self.stage(
+                f"Publishing verified edit · {i * LIMIT} of {len(edit.cuts)} shots saved",
+                i * LIMIT,
+                len(edit.cuts),
+            )
+            self.save("footage_cuts", batch)
+        self.stage(
+            f"Publishing verified edit · {len(edit.cuts)} of {len(edit.cuts)} shots saved",
+            len(edit.cuts),
+            len(edit.cuts),
+        )
         # The visible header certifies every cut has committed.
         self.save("footage_edits", [edit.header])
+        completed("Published edit", quantity(len(edit.cuts), "shot"))
         return edit.header.key
 
     def spans(self, shot: Shot, label: str) -> tuple[list[Span], str]:

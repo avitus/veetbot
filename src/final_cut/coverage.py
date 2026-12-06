@@ -28,6 +28,7 @@ from pydantic import Field, FiniteFloat
 
 from final_cut import media, motion
 from final_cut.plan import Clip, Handle, Shot, Strict
+from final_cut.progress import completed, quantity
 
 if TYPE_CHECKING:
     from final_cut.editor import Editor
@@ -330,8 +331,27 @@ class FolderCoverage:
         self.cancel = threading.Event()
         self.snapshot = ""
         self.paused_snapshot = ""
+        self.sampling_progress: tuple[Path, str] | None = None
         self.sweep: motion.MotionSweep | None = None
         self.storage_retry: tuple[str, float] = ("", 0)
+
+    def scan_stage(self, grant: str, coverage: dict[str, Any]) -> str | None:
+        """Read a running pass without probing the folder or rescheduling the decoder."""
+        if "report" not in coverage:
+            return None
+        directory = self.editor.state / grant / coverage["report"].split("/")[-2]
+        if coverage["status"] == "motion_audio_scanning":
+            if self.sweep and self.sweep.directory == directory and self.sweep.progress:
+                return self.sweep.progress
+            summary = coverage["motion_audio"]
+            counts = f"{summary['analyzed_clips']} of {summary['total_clips']}"
+            return f"Measuring motion and audio · {counts} clips measured"
+        if self.sampling_progress and self.sampling_progress[0] == directory:
+            return self.sampling_progress[1]
+        if "sampled_clips" in coverage:
+            counts = f"{coverage['sampled_clips']} of {coverage['total_clips']}"
+            return f"Sampling footage · {counts} clips sampled"
+        return None
 
     def _signature(self, grant: str, snapshot: str, expiry: str) -> str:
         return hmac.digest(self._link_key, f"{grant}/{snapshot}/{expiry}".encode(), "sha256").hex()
@@ -356,6 +376,8 @@ class FolderCoverage:
         restore: Callable[[motion.MotionSweep], None] | None = None,
     ) -> dict[str, Any]:
         result = self.still_coverage(inventory)
+        if result["status"] == "complete":
+            completed("Sampled footage", quantity(result["sampled_clips"], "clip"))
         ids = inventory_ids(inventory)
         result["playback_reviewed_clips"] = self.editor.reviewed_clip_count(
             inventory["grant"], set(ids)
@@ -496,6 +518,7 @@ class FolderCoverage:
         resuming = idle and self.paused_snapshot == snapshot and bool(work)
         if work and idle and not storage_failure:
             self.paused_snapshot = ""
+            self.sampling_progress = None
             self.cancel = threading.Event()
             self.thread = threading.Thread(
                 target=self._scan,
@@ -585,8 +608,12 @@ class FolderCoverage:
         path = directory / "coverage.json"
         try:
             with self.editor.directory(grant) as (fd, _):
-                for clip in clips:
+                for index, clip in enumerate(clips, 1):
                     check_active()
+                    self.sampling_progress = (
+                        directory,
+                        f"Sampling footage · clip {index} of {len(clips)} in this pass",
+                    )
                     with tempfile.TemporaryDirectory(dir=directory) as scratch:
                         sheet = Path(scratch) / "sheet.jpg"
                         try:
