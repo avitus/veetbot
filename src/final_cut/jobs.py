@@ -8,31 +8,45 @@ import re
 import sqlite3
 import subprocess
 import threading
+import time
 import uuid
 from collections.abc import Callable, Iterator
 from pathlib import Path
 from typing import Any
 
 from final_cut import media
-from final_cut.editor import Editor, ReelSelectionPendingError, preview_verified
+from final_cut.catalog import CatalogEdit
+from final_cut.catalog_store import CatalogRejectedError, CatalogUnavailableError
+from final_cut.editor import (
+    Editor,
+    FolderSelectionPendingError,
+    ReelSelectionPendingError,
+    preview_verified,
+)
 from final_cut.protocol import REQUEST, Cut, Excerpt, HighlightReel, ReviewExcerpts, Revision
 from final_cut.reel import ReelStage
 
 Work = ReviewExcerpts | Excerpt | Cut | Revision | HighlightReel
 Result = dict[str, Any]
+CATALOG_RETRY_SECONDS = 300
 
 
-def check_capacity(db: sqlite3.Connection) -> None:
-    if (
-        db.execute("SELECT count(*) FROM jobs WHERE status IN ('queued','running')").fetchone()[0]
-        >= 16
-    ):
+def check_capacity(db: sqlite3.Connection, *, catalog: bool) -> None:
+    active, paired = db.execute(
+        "SELECT count(*), count(catalog_host) FROM jobs WHERE status IN ('queued','running')"
+    ).fetchone()
+    if active >= 16 or (catalog and paired >= 15):
         raise ValueError("The editing queue is full. Try again after a job finishes.")
 
 
-_PRUNE_RECEIPTS = """DELETE FROM jobs WHERE rowid IN (
+_HAS_PUBLICATION = (
+    "json_type(CASE WHEN json_valid(result) THEN result ELSE '{}' END, "
+    "'$._catalog_publication') IS 'object'"
+)
+_PRUNE_RECEIPTS = f"""DELETE FROM jobs WHERE rowid IN (
     SELECT rowid FROM jobs WHERE status IN ('complete','failed','gaps')
-    ORDER BY rowid DESC LIMIT -1 OFFSET 256)"""
+    AND NOT (grant_id IS ? AND status='gaps' AND {_HAS_PUBLICATION})
+    ORDER BY finished_at DESC, rowid DESC LIMIT -1 OFFSET 256)"""
 
 
 class EditJobs:
@@ -56,7 +70,14 @@ class EditJobs:
                 job TEXT UNIQUE NOT NULL, grant_id TEXT NOT NULL, request TEXT NOT NULL,
                 status TEXT NOT NULL, stage TEXT NOT NULL, done INTEGER NOT NULL,
                 total INTEGER NOT NULL, result TEXT NOT NULL)""")
-            if "picker_unclaimed" not in {r["name"] for r in db.execute("PRAGMA table_info(jobs)")}:
+            columns = {r["name"] for r in db.execute("PRAGMA table_info(jobs)")}
+            if "finished_at" not in columns:
+                db.execute("ALTER TABLE jobs ADD COLUMN finished_at REAL NOT NULL DEFAULT 0")
+            if "catalog_retry_at" not in columns:
+                db.execute("ALTER TABLE jobs ADD COLUMN catalog_retry_at REAL NOT NULL DEFAULT 0")
+            if "catalog_host" not in columns:
+                db.execute("ALTER TABLE jobs ADD COLUMN catalog_host TEXT")
+            if "picker_unclaimed" not in columns:
                 db.execute(
                     "ALTER TABLE jobs ADD COLUMN picker_unclaimed INTEGER NOT NULL DEFAULT 0"
                 )
@@ -76,14 +97,22 @@ class EditJobs:
                 job TEXT PRIMARY KEY, checkpoint INTEGER NOT NULL, count INTEGER NOT NULL)""")
             db.execute("""DELETE FROM interruptions WHERE job NOT IN (
                 SELECT job FROM jobs WHERE status IN ('queued','running'))""")
+            # A retained result can be acknowledged without rerunning interrupted analysis.
+            db.execute("""UPDATE jobs SET status='queued', stage='Resuming the saved result'
+                WHERE status='running' AND (job IN (SELECT job FROM pending_reel_previews)
+                    OR CASE WHEN json_valid(result) THEN
+                        json_type(result,'$._catalog_publication')='object' END)""")
             db.execute("""INSERT INTO interruptions SELECT job, done, 1 FROM jobs
                 WHERE status='running' ON CONFLICT(job) DO UPDATE SET
                 count=CASE WHEN checkpoint>=excluded.checkpoint THEN count+1 ELSE 1 END,
                 checkpoint=max(checkpoint, excluded.checkpoint)""")
-            db.execute("""UPDATE jobs SET status='failed',
+            db.execute(
+                """UPDATE jobs SET status='failed', finished_at=?,
                 stage='Repeated worker interruptions. Check the Mac and submit again.'
-                WHERE status='running' AND job IN (SELECT job FROM interruptions WHERE count>=3)""")
-            db.execute(_PRUNE_RECEIPTS)
+                WHERE status='running' AND job IN (SELECT job FROM interruptions WHERE count>=3)""",
+                (time.time(),),
+            )
+            db.execute(_PRUNE_RECEIPTS, (self.editor.recorded_grant(),))
             db.execute(
                 "UPDATE jobs SET status='queued', stage='Resuming on Mac' WHERE status='running'"
             )
@@ -123,7 +152,7 @@ class EditJobs:
                         ).fetchone()
                     ):
                         raise ValueError("This reel has a receipt. Use job_status to recover it.")
-                    check_capacity(db)
+                    check_capacity(db, catalog=self.editor.catalog_host is not None)
                 # Wake a sleeping consumer even if admission stops before a job row exists.
                 self.wake.set()
                 ticket = select_folder()
@@ -138,7 +167,10 @@ class EditJobs:
             yield self.receipt(request, request.grant, job)
 
     def _enqueue(self, request: Work, *, picking: bool) -> str:
-        raw = request.model_dump_json(exclude={"receipt_id"})
+        exclude = {"receipt_id"}
+        if isinstance(request, HighlightReel) and not request.catalog_only:
+            exclude.add("catalog_only")
+        raw = request.model_dump_json(exclude=exclude)
         handle = request.receipt_id if isinstance(request, HighlightReel) else None
         if request.grant is None:
             raise ValueError("An editing job requires a specific folder grant.")
@@ -155,20 +187,36 @@ class EditJobs:
                     if previous["request"] != raw or previous["grant_id"] != request.grant:
                         raise ValueError("This receipt belongs to a different reel.")
                     return str(previous["job"])
+            host = self.editor.catalog_host if isinstance(request, HighlightReel) else None
             row = db.execute(
-                "SELECT job FROM jobs WHERE request=? AND status IN ('queued','running')", (raw,)
+                "SELECT job FROM jobs WHERE request=? AND catalog_host IS ? "
+                "AND status IN ('queued','running')",
+                (raw, host),
             ).fetchone()
             if row:
                 job = str(row["job"])
             else:
-                check_capacity(db)
+                check_capacity(db, catalog=host is not None)
+                if host and isinstance(request, HighlightReel) and not request.catalog_only:
+                    # Reserve repair storage at admission. A parked edit cannot evict another.
+                    reserved = db.execute(
+                        "SELECT count(*) FROM jobs WHERE grant_id=? AND catalog_host IS NOT NULL "
+                        "AND ((status IN ('queued','running') AND "
+                        "coalesce(json_extract(request,'$.catalog_only'),0)=0) OR "
+                        f"(status='gaps' AND {_HAS_PUBLICATION}))",
+                        (request.grant,),
+                    ).fetchone()[0]
+                    if reserved >= 256:
+                        raise ValueError(
+                            "Repair pending catalog publications before starting another reel."
+                        )
                 job = request.grant if picking else (handle or uuid.uuid4().hex)
                 total = len(request.shots) if isinstance(request, ReviewExcerpts) else 1
                 db.execute(
                     "INSERT INTO jobs (job,grant_id,request,status,stage,done,total,result,"
-                    "picker_unclaimed) "
-                    "VALUES (?,?,?,'queued','Queued on Mac',0,?,'{}',?)",
-                    (job, request.grant, raw, total, int(picking)),
+                    "picker_unclaimed,catalog_host) "
+                    "VALUES (?,?,?,'queued','Queued on Mac',0,?,'{}',?,?)",
+                    (job, request.grant, raw, total, int(picking), host),
                 )
             if handle:
                 db.execute("INSERT INTO reel_receipts(handle,job) VALUES (?,?)", (handle, job))
@@ -182,6 +230,8 @@ class EditJobs:
             else "Reply with the exact progress_url link in this chat and end the turn. "
             "The Mac chat displays live progress. On a follow-up, read job_status for the result."
         )
+        if isinstance(request, HighlightReel) and request.catalog_only:
+            next_step = "Link progress_url in chat. The Mac will finish cataloging the folder."
         return {
             **self.status(grant, job, public=True),
             "grant": request.grant,
@@ -200,10 +250,14 @@ class EditJobs:
             if row is None:
                 raise ValueError("Unknown editing job for this folder.")
             result = json.loads(row["result"])
+            publishing = result.pop("_catalog_publication", None) is not None
             view = {key: row[key] for key in ("status", "stage", "done", "total")}
             view["gap_count"] = len(result.get("gaps", []))
             if public:
-                if row["status"] == "complete" and "preview" in result:
+                if "preview" in result and (
+                    row["status"] == "complete"
+                    or (publishing and row["status"] in {"queued", "running", "gaps"})
+                ):
                     view["version"] = result["version"]
                 return view
             return {**view, "job": job, "result": result}
@@ -245,11 +299,11 @@ class EditJobs:
             # A canceled picker can also have closed before its running job published the result.
             with self.db() as db:
                 db.executemany(
-                    "UPDATE jobs SET status='failed', stage=? WHERE grant_id=? "
+                    "UPDATE jobs SET status='failed', stage=?, finished_at=? WHERE grant_id=? "
                     "AND status IN ('queued','running')",
-                    [(interrupted, t) for t in self.editor.ended_tickets()],
+                    [(interrupted, time.time(), t) for t in self.editor.ended_tickets()],
                 )
-                db.execute(_PRUNE_RECEIPTS)
+                db.execute(_PRUNE_RECEIPTS, (self.editor.recorded_grant(),))
             ticket, is_reel = self.editor.pending_selection()
             if ticket is None:
                 return
@@ -296,14 +350,24 @@ class EditJobs:
             try:
                 ticket = self.picker_to_service()
                 with self.db() as db:
+                    now = time.time()
                     row = db.execute(
                         "SELECT * FROM jobs WHERE status IN ('queued','running') "
+                        "AND catalog_retry_at<=? "
                         "ORDER BY CASE WHEN grant_id=? THEN 0 ELSE 1 END, rowid LIMIT 1",
-                        (ticket,),
+                        (now, ticket),
                     ).fetchone()
+                    next_retry = (
+                        None
+                        if row
+                        else db.execute(
+                            "SELECT min(catalog_retry_at) FROM jobs "
+                            "WHERE status IN ('queued','running')"
+                        ).fetchone()[0]
+                    )
                 if row is None:
                     if not self.stopping.is_set():
-                        self.wake.wait()
+                        self.wake.wait(max(0.0, next_retry - now) if next_retry else None)
                 else:
                     self.process(row)
                 delay = 0.1
@@ -318,11 +382,81 @@ class EditJobs:
             request = REQUEST.validate_json(row["request"])
             if not isinstance(request, (ReviewExcerpts, Excerpt, Cut, Revision, HighlightReel)):
                 raise ValueError("Invalid stored editing job.")
+            if (
+                isinstance(request, HighlightReel)
+                and request.grant is not None
+                and self.publish_saved_outcome(
+                    job, request.grant, catalog_only=request.catalog_only
+                )
+            ):
+                return
+            if (
+                isinstance(request, HighlightReel)
+                and row["catalog_host"] != self.editor.catalog_host
+            ):
+                if "_catalog_publication" in json.loads(row["result"]):
+                    self.update(
+                        job,
+                        "gaps",
+                        "Preview ready. Restore the original pairing and retry publication.",
+                    )
+                    return
+                self.update(
+                    job,
+                    "failed",
+                    "Catalog pairing changed. Start a job on the paired Mac.",
+                    result={},
+                )
+                return
             self.run(job, request, row["done"], json.loads(row["result"]))
         except ReelSelectionPendingError:
             self.update(job, "queued", "Waiting for folder selection")
             # The picker row normally commits before this read. Avoid spinning during admission.
             self.stopping.wait(0.05)
+        except FolderSelectionPendingError:
+            # The completed outcome can wait for an ordinary manual choice without holding the FIFO.
+            with self.db() as db:
+                deferred = db.execute(
+                    """UPDATE jobs SET status='queued', stage='Waiting for folder selection',
+                    catalog_retry_at=? WHERE job=? AND status IN ('running','queued') AND job IN
+                    (SELECT job FROM pending_reel_previews)""",
+                    (time.time() + 1, job),
+                ).rowcount
+            if not deferred:
+                self.update(
+                    job, "failed", "Folder selection interrupted the job. Check the folder."
+                )
+        except (CatalogRejectedError, CatalogUnavailableError) as exc:
+            with self.db() as db:
+                saved = json.loads(
+                    db.execute("SELECT result FROM jobs WHERE job=?", (job,)).fetchone()[0]
+                )
+                publishing = "_catalog_publication" in saved
+                if isinstance(exc, CatalogUnavailableError):
+                    stage = (
+                        "Preview ready. Retrying the footage catalog after a receiver failure."
+                        if publishing
+                        else "Waiting for the footage catalog. Check the Mac pairing."
+                    )
+                    db.execute(
+                        "UPDATE jobs SET status='queued', stage=?, catalog_retry_at=? "
+                        "WHERE job=? AND status IN ('queued','running')",
+                        (stage, time.time() + CATALOG_RETRY_SECONDS, job),
+                    )
+                    return
+            if publishing:
+                self.update(
+                    job,
+                    "gaps",
+                    "Preview ready. Repair the catalog receiver and retry publication on the Mac.",
+                )
+                return
+            self.update(
+                job,
+                "failed",
+                "Check the footage catalog receiver and its database limits.",
+                result={},
+            )
         except sqlite3.Error:
             raise
         except Exception:
@@ -344,9 +478,20 @@ class EditJobs:
         result: Result | None = None,
     ) -> bool:
         with self.db() as db:
+            if status == "failed":
+                # A folder picker can interrupt either dispatch or acknowledgment after rendering.
+                db.execute("BEGIN IMMEDIATE")
+                retained = db.execute(
+                    f"SELECT 1 FROM jobs WHERE job=? AND {_HAS_PUBLICATION}", (job,)
+                ).fetchone()
+                if retained:
+                    status = "gaps"
+                    stage = "Preview ready. Check the folder and pairing, then retry publication."
+                    result = None
             changed = db.execute(
                 """UPDATE jobs SET status=?, stage=?, done=coalesce(?,done),
-                       total=coalesce(?,total), result=coalesce(?,result)
+                       total=coalesce(?,total), result=coalesce(?,result),
+                       finished_at=coalesce(?,finished_at)
                        WHERE job=? AND status IN ('queued','running')""",
                 (
                     status,
@@ -354,16 +499,74 @@ class EditJobs:
                     done,
                     total,
                     json.dumps(result) if result is not None else None,
+                    time.time() if status in {"complete", "gaps", "failed"} else None,
                     job,
                 ),
             )
             if status in {"complete", "gaps", "failed"}:
                 db.execute("DELETE FROM pending_reel_previews WHERE job=?", (job,))
                 db.execute("DELETE FROM interruptions WHERE job=?", (job,))
-                db.execute(_PRUNE_RECEIPTS)
+                db.execute(_PRUNE_RECEIPTS, (self.editor.recorded_grant(),))
             return changed.rowcount > 0
 
-    def publish_saved_preview(self, job: str, grant: str) -> bool:
+    def retain_catalog_edit(self, job: str, grant: str, outcome: Result, edit: CatalogEdit) -> None:
+        with self.editor.grant_lock(grant):
+            self.update(
+                job,
+                "running",
+                "Saving the verified edit",
+                result={**outcome, "_catalog_publication": edit.model_dump()},
+            )
+
+    def retry_publication(self, grant: str, handle: str) -> Result:
+        """Readmit a retained, previously refused edit after an operator repairs the receiver."""
+        with self._admission, self.editor.grant_lock(grant), self.db() as db:
+            if self.stopping.is_set():
+                raise ValueError("The editing worker is stopping. Retry after it restarts.")
+            db.execute("BEGIN IMMEDIATE")
+            row = db.execute(
+                "SELECT job, catalog_host, status, result FROM jobs WHERE grant_id=? AND job="
+                "coalesce((SELECT job FROM reel_receipts WHERE handle=?), ?)",
+                (grant, handle, handle),
+            ).fetchone()
+            if (
+                not row
+                or not row["catalog_host"]
+                or row["catalog_host"] != self.editor.catalog_host
+            ):
+                raise ValueError("This receipt does not belong to the active catalog pairing.")
+            outcome = json.loads(row["result"])
+            status = row["status"]
+            if status == "complete" and outcome.get("catalog_edit"):
+                return {"status": "complete"}
+            if not outcome.get("_catalog_publication") or status not in {
+                "gaps",
+                "queued",
+                "running",
+            }:
+                raise ValueError("This job has no verified edit awaiting catalog publication.")
+            if status == "gaps":
+                check_capacity(db, catalog=True)
+                db.execute(
+                    "UPDATE jobs SET status='queued',stage='Retrying verified edit publication',"
+                    "catalog_retry_at=0 WHERE job=?",
+                    (row["job"],),
+                )
+                status = "queued"
+        self.wake.set()
+        return {"status": status}
+
+    def pending_catalog_edit(self, job: str) -> tuple[Result, CatalogEdit] | None:
+        with self.db() as db:
+            outcome = json.loads(
+                db.execute("SELECT result FROM jobs WHERE job=?", (job,)).fetchone()[0]
+            )
+        publication = outcome.pop("_catalog_publication", None)
+        if publication is None:
+            return None
+        return outcome, CatalogEdit.model_validate(publication)
+
+    def publish_saved_outcome(self, job: str, grant: str, *, catalog_only: bool) -> bool:
         with self.db() as db:
             row = db.execute(
                 "SELECT outcome FROM pending_reel_previews WHERE job=?", (job,)
@@ -373,17 +576,22 @@ class EditJobs:
         self.editor.active(grant)
         outcome = json.loads(row["outcome"])
         version = outcome.get("version")
-        if (
-            isinstance(version, str)
+        if catalog_only and isinstance(outcome.get("catalog"), dict):
+            ready_stage = "Catalog ready"
+        elif (
+            not catalog_only
+            and isinstance(version, str)
             and re.fullmatch("[a-f0-9]{32}", version)
             and preview_verified(self.editor.state / grant / version)
         ):
-            with self.editor.grant_lock(grant):
-                self.update(job, "complete", "Preview ready", result=outcome)
-            return True
-        with self.db() as db:
-            db.execute("DELETE FROM pending_reel_previews WHERE job=?", (job,))
-        return False
+            ready_stage = "Preview ready"
+        else:
+            with self.db() as db:
+                db.execute("DELETE FROM pending_reel_previews WHERE job=?", (job,))
+            return False
+        with self.editor.grant_lock(grant):
+            self.update(job, "complete", ready_stage, result=outcome)
+        return True
 
     def run(self, job: str, request: Work, done: int, result: Result) -> None:
         def stage(text: str, done: int | None = None, total: int | None = None) -> None:
@@ -392,8 +600,6 @@ class EditJobs:
         if isinstance(request, HighlightReel):
             if self.build_reel is None or request.grant is None:
                 raise ValueError("Cannot run the stored highlight reel.")
-            if self.publish_saved_preview(job, request.grant):
-                return
             if not self.update(job, "running", "Starting reel", done=0, total=0):
                 return
             token = media.JOB_STAGE.set(stage)
@@ -401,11 +607,12 @@ class EditJobs:
                 outcome = self.build_reel(request, job, stage, self.stopping)
                 if outcome is None:
                     self.update(job, "queued", "Resuming on Mac")
-                elif "preview" in outcome:
+                elif "preview" in outcome or (request.catalog_only and "catalog" in outcome):
+                    ready_stage = "Catalog ready" if request.catalog_only else "Preview ready"
                     try:
                         with self.editor.grant_lock(request.grant):
-                            self.update(job, "complete", "Preview ready", result=outcome)
-                    except ReelSelectionPendingError:
+                            self.update(job, "complete", ready_stage, result=outcome)
+                    except FolderSelectionPendingError:
                         # Keep the result private until its grant can publish a completion receipt.
                         with self.db() as db:
                             db.execute(

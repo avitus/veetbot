@@ -3049,6 +3049,11 @@ notes-sharing choice. The write-classified `highlight_reel` method queues folder
 selection (when requested), coverage, excerpt review, ranking and private
 preview rendering. An explicit owner request can authorize one dispatch under
 [ADR-0376](../adr/0376-private-highlight-reel-request.md). Delivery remains a separate call.
+With the footage catalog paired, this same job records reusable metadata on the
+owner's server before making the cut. The external-write method `catalog_folder`
+runs the catalog stage alone. The worker binds its destination when it accepts
+the job and resumes the selected sequence after an interruption.
+[ADR-0377](../adr/0377-automatic-footage-catalog.md) specifies the paired receiver.
 Other methods inherit the server's external-write class. Refer to
 [the decision](../adr/0359-mac-final-cut-editing.md) and
 [Mac setup and use](../final-cut-editing.md).

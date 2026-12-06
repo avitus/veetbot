@@ -48,6 +48,7 @@ async def test_normal_mcp_registry_accepts_every_tool_and_discovers_the_skill(
         "inventory",
         "rough_cut",
         "highlight_reel",
+        "catalog_folder",
         "list_analyzers",
         "analyze_range",
         "select_folder",
@@ -556,6 +557,8 @@ serve(Editor(state, 0), endpoint)
             assert editor.active() == previous
             cancelled = finish_choice("Cancel")
             assert "cancelled" in cancelled["error"]
+            assert editor.active(previous) == previous and editor.pending_selection()[0] is None
+            assert not editor.ended_tickets()
             assert request("inventory") == cancelled and editor.active() == previous
             release.unlink()
             assert request("select") == pending

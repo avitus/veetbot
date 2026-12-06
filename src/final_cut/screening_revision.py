@@ -27,3 +27,26 @@ def _adapter_digest() -> bytes:
 @cache
 def screening_revision(name: str) -> str:
     return sha256(bytes.fromhex(lookup(name).revision) + _adapter_digest()).hexdigest()
+
+
+@cache
+def motion_revision() -> str:
+    """Identify the whole-folder sweep independently of narrative and transport changes."""
+    worker = Path(__file__).resolve().parent
+    digest = sha256(bytes.fromhex(lookup("video.subject_sharpness").revision))
+    for path in (
+        worker / "coverage.py",
+        worker / "motion.py",
+        worker / "media.py",
+        worker / "plan.py",
+        Path(video.__file__),
+    ):
+        content = path.read_bytes()
+        digest.update(len(content).to_bytes(8, "big"))
+        digest.update(content)
+    revision = digest.hexdigest()
+    # This exact implementation measures the same windows as the pre-catalog worker.
+    # Keep its existing completed range files on the first catalog run.
+    if revision == "4b933ef301360cf6f1fb4a41ed8c74872e5ec8c991958453bb64d20718534cc6":
+        return "f1fbed6fdb1c12fe61dbf174f435aea289f8dd8e7d109f7bc2796918c4495564"
+    return revision

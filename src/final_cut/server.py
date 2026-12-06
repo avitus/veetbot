@@ -18,6 +18,7 @@ from final_cut.plan import Change, Handle, Shot
 from final_cut.protocol import (
     EDITING_PROTOCOL,
     AnalyzeRange,
+    Capabilities,
     Cut,
     Evidence,
     Excerpt,
@@ -151,7 +152,9 @@ def create_server(endpoint: Path) -> MCPServer:
             "once with seconds and the owner's brief. Pass the current grant to reuse a selection. "
             "For an explicitly new folder, omit grant so the same job opens the local picker. "
             "Otherwise call inventory first to find the current grant. If none exists, omit grant. "
-            "The Mac handles coverage, review, ranking and rendering through the verified preview. "
+            "The paired Mac catalogs footage, chooses a sequence and verifies its preview. "
+            "Use mcp.final_cut.catalog_folder alone for a catalog-only request. A reel already "
+            "includes the configured catalog job. Return the progress link. "
             "It requests Final Cut shake tags and measures camera motion and subject sharpness. "
             "Use the reported shortfall if the stable material runs short. "
             "After an uncertain reel reply, use its handles with job_status. If the receipt "
@@ -204,6 +207,27 @@ def create_server(endpoint: Path) -> MCPServer:
                 task=task,
                 grant=grant,
                 shot=Shot(clip=clip, first=first, end=end),
+            )
+        )
+
+    @server.tool()
+    def catalog_folder(grant: Handle | None = None) -> CallToolResult:
+        """Catalog selected footage on the owner's paired server in the background.
+        Omit grant to choose a new folder. Return the progress link."""
+        capabilities = Capabilities(operation="capabilities")
+        try:
+            ready = exchange(endpoint, capabilities, time.monotonic() + 5)
+        except EditorConnectionError as exc:
+            return error(str(exc), status=exc.status)
+        if ready.get("footage_catalog") is not True:
+            return error("Configure the Mac worker's catalog host before cataloging footage.")
+        return call(
+            HighlightReel(
+                operation="highlight_reel",
+                catalog_only=True,
+                seconds=1,
+                grant=grant,
+                receipt_id=uuid.uuid4().hex,
             )
         )
 

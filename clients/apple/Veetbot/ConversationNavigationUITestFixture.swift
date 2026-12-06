@@ -514,11 +514,16 @@ private final class ConversationNavigationUITestURLProtocol: URLProtocol {
         switch (request.httpMethod, url.path) {
         case ("GET", ConversationNavigationUITestFixture.editProgressPath) where ConversationNavigationUITestFixture.isEditProgress:
             let completionFile = ProcessInfo.processInfo.environment["VEETBOT_UI_TEST_EDIT_COMPLETE"]
-            let complete = completionFile.map { FileManager.default.fileExists(atPath: $0) } ?? false
+            let marker = completionFile.flatMap { try? String(contentsOfFile: $0, encoding: .utf8) }
             statusCode = 200
-            body = !complete
-                ? #"{"status":"running","stage":"Reviewing excerpts","done":2,"total":5,"gap_count":0}"#
-                : #"{"status":"complete","stage":"Preview ready","done":5,"total":5,"gap_count":0,"version":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}"#
+            switch marker {
+            case nil:
+                body = #"{"status":"running","stage":"Reviewing excerpts","done":2,"total":5,"gap_count":0}"#
+            case "publishing":
+                body = #"{"status":"queued","stage":"Saving the verified edit","done":5,"total":5,"gap_count":0,"version":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}"#
+            default:
+                body = #"{"status":"complete","stage":"Preview ready","done":5,"total":5,"gap_count":0,"version":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}"#
+            }
         case ("GET", "/v1/calls/\(ConversationNavigationUITestFixture.callResultID)"):
             statusCode = 200
             body = Self.callResultJSON

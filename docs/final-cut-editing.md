@@ -21,6 +21,32 @@ To try the workflow quickly, select a folder containing just two short clips and
 **“Make a 2-second highlight reel from these clips. Save a new draft and render a private preview.”**
 The Mac scans the selected folder, so the size of the source folder matters even for a short reel.
 
+## A reusable footage catalog
+
+With the catalog receiver paired, the same reel request fingerprints the
+originals, records available camera timestamps and their source, saves whole-folder motion and audio measurements, and checks focus
+and stability across each clip. Your chat can close as soon as you have the
+progress link. To prepare footage without making a cut, ask **“Catalog this
+footage folder.”** Reuse its selection for the next reel.
+
+In the paired folder picker, **Include transcripts and descriptions in the
+server catalog and chat** also catalogs a representative excerpt per clip.
+The worker records a positive face observation when the focus assessment
+found a face. Other people-presence results remain unknown. A folder grant
+from before pairing keeps scene notes local until you select it with this option.
+Incomplete focus or stability measurements can guide the current cut. A later catalog retries those windows and fills gaps left by an unreadable range.
+The first full assessment can take much longer than rendering. Later cuts can
+reuse assessments across folder selections and file renames. The receiver fills missing source and analysis rows and preserves owner corrections. A Mac can use a measurement already cached locally. On a cache miss it reads the paired catalog. A change in
+original bytes, editing rate or analyzer revision requires fresh evidence.
+
+The editor uses the brief to compare openings and endings and assembles the
+chosen moments in playback order. Its saved handoff lets the same job resume
+the selected sequence after a worker restart with unchanged sources. Once
+the preview is verified, the server stores the actual edit and ordered shots. Published cut and edit rows carry `verified_by_paired_mac`.
+Chat can read them and save corrections or notes in separate rows. The free-form brief stays in the chat and Mac job.
+You can ask about `footage_sources`, `footage_motion`, `footage_quality`,
+`footage_scenes`, `footage_cuts` and `footage_edits` in a later chat.
+
 Before choosing automatic highlights, the Mac screens the actual moving image.
 On Final Cut Pro 13, a local helper can enable Stabilization in a private
 analysis project and read Excessive Shake tags from its XML export. The worker creates
@@ -104,7 +130,7 @@ Chat counts clips with a cached audiovisual excerpt separately and shows how
 many current nominees have already been reviewed. The local editor assesses
 every nominated excerpt with audio for action,
 delivery and repeated takes. It rates each as strong, usable or a shot to skip.
-It orders strong shots first and breaks ties using the whole-folder scores.
+It follows the local editor’s sequence positions, breaking ties with quality and whole-folder scores.
 If the target length would leave a final shot shorter than one second, it shares
 time between the final two shots when their reviewed ranges allow it.
 When the reviewed material falls short, it returns more ranges for inspection.
@@ -192,6 +218,7 @@ updates the queue receipt. Opening another picker keeps retained receipts readab
 the folder grant ends access to those receipts. If a job fails,
 check its status and the selected source before submitting it again. Up to
 16 jobs can wait or run at once, up to 2,048 ranges across full batches.
+Catalog-dependent jobs can occupy 15 of those slots, keeping one available for local editing.
 Foreground media operations can report that the editor is busy. Status requests
 and new queue submissions remain available during an inventory scan.
 The Activity panel uses the default local
@@ -219,10 +246,16 @@ once. A playable movie can be delivered even if the import is unconfirmed.
 
 Upgrade the editing Mac worker before enabling the matching tool server on
 the API and interactive worker. The earlier Mac worker cannot accept queued
-requests or read their receipts. For a rollback, stop submitting edits, let
-the queue finish, and collect any results you need before following the
-worker downgrade and grant-revocation steps below. Roll back the tool server
-with the Mac worker.
+requests or read their receipts. For a rollback, stop submitting edits and collect available results.
+Follow the worker downgrade procedure below before switching either component.
+The current hosted project-table writer enforces the verified edit marker.
+Before an older hosted release serves the same database, stop the receiver
+and drain or stop every process with write access to its edit and cut tables,
+including API workers, queued runs and importers. Keep project writes on a
+compatible release, or disable owner records on every older service and keep
+incompatible writers disconnected. Use a separate database for an older
+release that needs write access. Re-enable writes against the original
+records only when all writers enforce the marker.
 On the Apple silicon editing Mac, install Final Cut Pro, FFmpeg with H.264
 and AAC encoders, and the locked project environment. Prepare the local
 speech and audiovisual models once, before opening personal footage.
@@ -296,6 +329,76 @@ No raw media travels through this connection. The Mac worker reclaims its
 own stale socket on restart. If the SSH tunnel leaves a stale socket at
 the remote end, confirm it has no listener before removing it and reconnecting.
 
+### Pair the footage catalog receiver
+
+Install the matching release on the editing Mac and server. The existing
+editing socket carries chat submissions. Configure a separate, dedicated
+SSH key on the editing Mac for catalog exchanges. Its server-side authorized
+key must run the fixed receiver command. For the standard release layout,
+the authorized key options are:
+
+```text
+restrict,command="/opt/veetbot/current/.venv/bin/python -m final_cut.catalog_store --env-file /etc/veetbot/footage-catalog.env"
+```
+
+Append the Mac’s public key to that entry. Give the receiver account read
+access to a private environment file containing only `DATABASE_URL`,
+`AGENT_RECORDS_ENABLED=1`, `AUTH_TENANT_ID` and `AUTH_PRINCIPAL_ID` for the
+existing project-table owner. Configure a Mac SSH host alias for this key
+and pin the server host key. For example, with alias `veetbot-footage`,
+start the existing worker with the additional option
+`--catalog-host veetbot-footage`. A read-only pairing check from the Mac is:
+
+```sh
+echo '{"table":"footage_sources","lookup":["00000000000000000000000000000000"]}' | ssh -T -oBatchMode=yes veetbot-footage footage-catalog
+```
+
+An empty JSON object means the receiver accepted the lookup and the key
+was absent. Keep the worker and tunnel running through the job. After three unsuccessful connection attempts the job releases the media slot.
+It retries in five minutes, so later jobs can proceed. A refused batch requires
+checking the receiver configuration and project-table limits. After rendering,
+the receipt retains the verified preview and exact unpublished rows. A permanent
+refusal releases the queue slot and leaves a repair message in Activity.
+After correcting the receiver, run the following from the installed worker
+environment on the editing Mac, using the grant and job from its progress URL:
+
+```sh
+python -m final_cut.worker retry-publication --grant "$grant" --job "$job"
+```
+
+This requeues the same retained edit under its active folder grant and original
+pairing. Repeating the command after success returns the completed status.
+The Mac keeps an active grant's repair records separately from the 256 most
+recent terminal receipts. It reserves space for up to 256 outstanding catalog
+publications per grant. Restoring a mistaken pairing makes the original
+publication eligible for repair again. If an ordinary folder picker interrupts
+a verified publication, cancel the picker and let the chat collect the
+cancellation with an inventory request. This restores the original grant.
+
+If the worker restarted before collecting that ordinary picker, its pending
+ticket survives. The worker keeps the fence because an independent local
+picker can still own a ticket. Pause new submissions, finish any active reel
+picker and confirm the old manual choice should be abandoned. Stop the Mac
+worker and keep its launch agent stopped during recovery so a new request
+cannot open a competing picker. Run `python -m final_cut.worker select` on
+the Mac with the worker's usual state directory. Click **Cancel** in the new panel. The command
+replaces the old ticket and reports “Folder selection was cancelled” after it
+releases the new one. Choosing a folder would create a new grant. Canceling
+preserves the previously recorded grant and cannot undo a revocation. Restart
+the current worker with its original pairing before resuming submissions.
+
+Use `retry-publication` for the parked edit. A completed catalog-only job
+acknowledges its saved result automatically when the original grant becomes
+available. A later pairing change does not prevent that local acknowledgment.
+The Mac checks the active folder grant at each SSH dispatch. Revoking the
+folder stops later dispatches. The server can finish committing a batch that
+the Mac already sent, including any scene notes in that batch.
+Stopping the worker preserves committed batches. Changing the configured
+destination fences previously queued jobs. Give each receiver and catalog owner
+a distinct SSH alias and key. Retire the old key and select the folder again
+when changing owners. Reassigning an existing alias would preserve old grants. With the option omitted the worker
+uses the existing Mac-only reel workflow.
+
 ## Supported footage and timing
 
 Select up to 1,024 progressive, square-pixel SDR MOV, MP4 or M4V originals
@@ -327,13 +430,38 @@ readers. Older readers can reopen the cuts they created with their own index.
 Cuts using generation-bound handles require the current reader. A native
 render rechecks its open source after encoding and reopens the selected
 originals immediately before publishing. For older records it checks device,
-inode, size and modification time. New records also check change time. Before a Mac worker downgrade, stop the worker and run the current
+inode, size and modification time. New records also check change time. Before a Mac worker downgrade, finish or cancel any open catalog folder picker
+and let the current worker reconcile its pending ticket. Stop submissions.
+Let healthy jobs finish. If a receiver outage or another failure prevents
+progress, stop the worker with the jobs still queued. With the worker stopped,
+run the current release's `python -m final_cut.worker cleanup-analysis` against
+its original state directory. Confirm that its detached native analyzer has
+exited before starting either older component, including with a separate state
+directory. Retry cleanup if it cannot confirm exit. Inspect the stopped queue:
+
+```sh
+sqlite3 -readonly "$HOME/Library/Application Support/Veetbot/Edit/jobs.sqlite3" <<'SQL'
+  SELECT job, status, stage FROM jobs
+  WHERE status IN ('running', 'queued')
+     OR json_type(CASE WHEN json_valid(result) THEN result ELSE '{}' END,
+                  '$._catalog_publication') = 'object'
+     OR job IN (SELECT job FROM pending_reel_previews);
+SQL
+```
+
+Use the worker's configured state directory if it differs. For an in-place
+downgrade the query must succeed and return no rows. To recover pending work,
+restart the current release with the
+original pairing and grant, finish outstanding jobs and use `retry-publication`
+for parked edits. Stop the worker and repeat native cleanup and the queue check. An older worker can
+overwrite a queued publication or prune a parked one. If a revoked grant or
+unavailable receiver prevents recovery, retain the entire stopped state directory
+privately with its grant intact and use a separate empty state directory for the older worker. Configure
+its socket and tunnel together and select footage afresh. The retained state
+can be reopened only by a compatible worker under its normal grant checks.
+For an in-place downgrade with the queue clear, run the current
 release's `python -m final_cut.worker revoke` with its usual state directory.
-With the worker stopped, run the current release's
-`python -m final_cut.worker cleanup-analysis` against the same state directory.
-This waits for a detached analyzer and removes its private workspace after
-confirming process exit. If cleanup is unconfirmed, retry it before starting the older
-binary. After revocation and successful cleanup, select the folder again. Revocation also clears pending reel tickets and makes screened versions
+After revocation and successful cleanup, select the folder again. Revocation also clears pending reel tickets and makes screened versions
 under the prior grant inaccessible to legacy revision code. Finish any revisions
 to a screened parent with the current release before downgrading. The current
 connector requires focus and stability support for every revision because the parent

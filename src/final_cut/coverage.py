@@ -349,7 +349,12 @@ class FolderCoverage:
             and hmac.compare_digest(fields[2], self._signature(grant, snapshot, fields[1]))
         )
 
-    def inspect(self, inventory: dict[str, Any]) -> dict[str, Any]:
+    def inspect(
+        self,
+        inventory: dict[str, Any],
+        *,
+        restore: Callable[[motion.MotionSweep], None] | None = None,
+    ) -> dict[str, Any]:
         result = self.still_coverage(inventory)
         ids = inventory_ids(inventory)
         result["playback_reviewed_clips"] = self.editor.reviewed_clip_count(
@@ -384,6 +389,8 @@ class FolderCoverage:
                 "status": "analysis_capacity",
                 "next_step": "The folder exceeds 65,536 analysis windows. Select a smaller folder.",
             }
+        if idle and restore:
+            restore(sweep)
         summary, pool, gaps = sweep.snapshot()
         summary["report"] = result["report"].removesuffix("coverage.json") + "motion-audio.json"
         now = time.time()
@@ -417,7 +424,7 @@ class FolderCoverage:
             )
         elif result["status"] != "complete":
             status, step = result["status"], result["next_step"]
-        elif len(pool) + len(gaps) == summary["total_ranges"]:
+        elif len(pool) + len(gaps) == summary["total_ranges"] and (idle or restore is None):
             status = "analysis_gaps"
             step = (
                 "Report the failed clip IDs, frame ranges and attempts. Restore the source "

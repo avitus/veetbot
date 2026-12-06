@@ -140,7 +140,16 @@ def rank(
                 or (reason == "steady_composition" and metrics.get("reversal_pct", 0) > 10)
             ):
                 reason = "whole_folder_score"
+            position = row.get("position", len(reviews))
+            if type(position) is not int or not 0 <= position <= len(reviews):
+                raise ValueError("Invalid local editor sequence position.")
             ranked.append(
-                (row["quality"] != "strong", measurement.get("range_rank", i + 1), i, reason)
+                (
+                    position,
+                    row["quality"] != "strong",
+                    measurement.get("range_rank", i + 1),
+                    i,
+                    reason,
+                )
             )
-    return [(i, reason) for _, _, i, reason in sorted(ranked)]
+    return [(i, reason) for _, _, _, i, reason in sorted(ranked)]

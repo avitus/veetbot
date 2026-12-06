@@ -987,6 +987,7 @@ def test_picker_pause_does_not_exclude_a_reel_candidate(
     from final_cut.reel import make_preview
 
     editor = Mock()
+    editor.catalog_host = None
     shot = Shot(clip=CLIP, first=0, end=24)
     editor.coverage.inspect.return_value = {
         "status": "complete",
@@ -1102,6 +1103,7 @@ def test_unmeasured_focus_is_reported_as_a_measurement_failure(
 
     shot = Shot(clip=CLIP, first=0, end=24)
     editor = Mock()
+    editor.catalog_host = None
     editor.inventory.return_value = {"fps": "24"}
     editor.coverage.sweep = None
     editor.coverage.inspect.return_value = {
@@ -1136,6 +1138,7 @@ def test_additional_screening_stops_at_the_last_evidence_slot(
     # Nine distinct short candidates initially yield 63 reviewable pieces.
     candidates = [Shot(clip=f"{i:032x}", first=0, end=175) for i in range(12)]
     editor = Mock()
+    editor.catalog_host = None
     editor.inventory.return_value = {"fps": "24"}
     editor.coverage.inspect.return_value = {
         "status": "complete",
@@ -1175,3 +1178,30 @@ def test_additional_screening_stops_at_the_last_evidence_slot(
     )
     assert result and result["preview"] == "receipt"
     assert screen.call_count == 10
+
+
+async def test_catalog_folder_is_available_without_a_reel_or_an_open_chat(tmp_path: Path) -> None:
+    server = create_server(tmp_path / "paired.sock")
+    methods = {tool.name for tool in await server.list_tools()}
+    assert "catalog_folder" in methods
+
+
+def test_reel_honors_editorial_sequence_for_opening_and_ending(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import subprocess
+
+    from final_cut.observations import rank
+
+    shots = [Shot(clip=f"{i:032x}", first=0, end=60) for i in range(3)]
+    decisions = {
+        "0": {"quality": "strong", "reason": "clear_action", "position": 1},
+        "1": {"quality": "usable", "reason": "natural_sound", "position": 2},
+        "2": {"quality": "usable", "reason": "complete_beat", "position": 0},
+    }
+    monkeypatch.setattr(
+        subprocess,
+        "run",
+        lambda *a, **kw: subprocess.CompletedProcess([], 0, json.dumps(decisions)),
+    )
+    assert [i for i, _ in rank(tmp_path, [{}] * 3, shots, 180, "End quietly.")] == [2, 0, 1]

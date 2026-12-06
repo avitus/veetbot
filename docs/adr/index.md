@@ -49,6 +49,7 @@ title: Architecture Decisions
 - [ADR-0374. Store working project catalogs in PostgreSQL](0374-project-tables.md)
 - [ADR-0375. An explicit call request can name a previously confirmed recipient (Proposed)](0375-explicit-call-to-confirmed-recipient.md)
 - [ADR-0376. An explicit highlight reel request covers the private draft and preview](0376-private-highlight-reel-request.md)
+- [ADR-0377. Catalog the selected footage before assembling the highlight reel](0377-automatic-footage-catalog.md)
 
 ADRs record deliberate architectural decisions. They are canonical Markdown. A
 material architectural change requires a new ADR; requirements in the

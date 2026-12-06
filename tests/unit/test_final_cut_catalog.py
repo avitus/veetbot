@@ -1,0 +1,525 @@
+"""Folder catalog reuse is independent of the chat and selection handle."""
+
+import hashlib
+import threading
+from collections import defaultdict
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from final_cut import catalog_store, media, motion, video_tasks
+from final_cut.catalog import FootageCatalog
+from final_cut.catalog_store import Exchange
+from final_cut.editor import Editor, write_json
+from final_cut.plan import Clip, Shot
+
+
+def test_catalog_reuses_the_bytes_and_time_grid_across_folder_grants(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    source = tmp_path / "originals"
+    source.mkdir()
+    file = source / "First.mov"
+    file.write_bytes(b"one original")
+    editor = Editor(tmp_path / "state", 0, tmp_path)
+    editor.catalog_host = "paired"
+    tables: dict[str, dict[str, Any]] = defaultdict(dict)
+
+    def exchange(host: str, request: Exchange, authorize: Any) -> dict[str, Any]:
+        with authorize():
+            assert host == "paired"
+        for row in request.insert:
+            assert tables[request.table].setdefault(row.key, row.fields) == row.fields
+        return {k: tables[request.table][k] for k in request.lookup if k in tables[request.table]}
+
+    monkeypatch.setattr(catalog_store, "exchange", exchange)
+    measured = []
+
+    def analyze(e: Editor, g: str, name: str, shot: Shot, *args: Any, **kwargs: Any) -> Any:
+        measured.append(name)
+        return {
+            "method": "subject_regions"
+            if name == video_tasks.FOCUS
+            else "final_cut_tags_and_local_motion",
+            "revision": video_tasks.revisions()[name],
+            "ranges": [{"first": shot.first, "end": shot.end, "state": "usable"}],
+        }
+
+    monkeypatch.setattr(video_tasks, "run_range", analyze)
+    for i in range(3):
+        if i == 1:
+            file = file.rename(source / "Renamed.mov")
+        if i == 2:
+            file.write_bytes(b"new original")
+        gid = editor.select(source)["grant"]
+        cid = f"{i:032x}"
+        clip = Clip(
+            id=cid,
+            name=file.name,
+            fingerprint=media.fingerprint(file.stat()),
+            source_ctime_ns=file.stat().st_ctime_ns,
+            fps="10",
+            frames=120,
+            origin=0,
+            width=32,
+            height=32,
+            channels=0,
+        )
+        write_json(editor.state / gid / "clips-v3.json", {cid: clip.model_dump()})
+        sweep = motion.MotionSweep(editor.state / gid, [clip])
+        catalog = FootageCatalog(editor, gid, "paired", threading.Event(), lambda *_: None)
+        catalog.identify({"clips": [[cid, 120, 0, 0]]})
+        catalog.restore_motion(sweep)
+        assert len(sweep.rows) == (2 if i == 1 else 0)
+        for shot in sweep.ranges:
+            sweep.rows.setdefault(
+                sweep.key(shot),
+                motion.RangeResult(
+                    attempts=1,
+                    measures=motion.Measures(
+                        video_samples=5,
+                        local_motion=1,
+                        reversal_pct=0,
+                        active_audio_pct=None,
+                        high_audio_pct=None,
+                    ),
+                ),
+            )
+        counts = catalog.build(sweep)
+        assert counts["motion_ranges"] == counts["quality_ranges"] == 2
+        assert (
+            tables["footage_sources"][cid]["sha256"]
+            == hashlib.sha256(file.read_bytes()).hexdigest()
+        )
+        assert len(measured) == (4 if i < 2 else 8)
+        assert catalog.spans(sweep.ranges[0], "focus")[0][0].state == "usable"
+    assert len(tables["footage_motion"]) == 4
+    assert len(tables["footage_quality"]) == 8
+    assert not tables["footage_scenes"]
+
+
+def test_rejected_catalog_table_cannot_be_selected_by_the_caller() -> None:
+    with pytest.raises(ValueError):
+        Exchange.model_validate({"table": "highlight_reels", "insert": []})
+
+
+def test_first_catalog_keeps_the_shipped_whole_folder_measurements(tmp_path: Path) -> None:
+    """The pre-catalog worker wrote one checked file per range in this namespace."""
+    clip = Clip(
+        id="a" * 32,
+        name="one.mov",
+        fingerprint="example",
+        fps="24",
+        frames=24,
+        width=32,
+        height=32,
+        channels=0,
+        origin=0,
+    )
+    directory = tmp_path / "motion-v2-f1fbed6fdb1c12fe" / clip.id
+    directory.mkdir(parents=True)
+    write_json(
+        directory / "0-24.json",
+        {
+            "attempts": 1,
+            "measures": {
+                "video_samples": 12,
+                "local_motion": 2,
+                "reversal_pct": 0,
+                "active_audio_pct": None,
+                "high_audio_pct": None,
+            },
+        },
+    )
+    status, rows, gaps = motion.MotionSweep(tmp_path, [clip]).snapshot()
+    assert status["analyzed_ranges"] == 1 and rows[0][1].local_motion == 2 and not gaps
+
+
+def test_catalog_receiver_retries_a_database_disconnect(monkeypatch: pytest.MonkeyPatch) -> None:
+    import io
+    import sys
+    from unittest.mock import Mock
+
+    from sqlalchemy.exc import InterfaceError
+
+    async def disconnected(raw: bytes) -> Any:
+        raise InterfaceError(None, None, RuntimeError("Connection was closed."))
+
+    monkeypatch.setattr(catalog_store, "receive", disconnected)
+    monkeypatch.setattr(sys, "argv", ["receiver"])
+    monkeypatch.setattr(sys, "stdin", Mock(buffer=io.BytesIO(b"{}")))
+    with pytest.raises(SystemExit) as caught:
+        catalog_store.main()
+    assert caught.value.code == 75
+
+
+def test_catalog_connection_yields_after_persistent_outage(tmp_path: Path) -> None:
+    from unittest.mock import Mock, patch
+
+    editor = Editor(tmp_path / "state", 0)
+    source = tmp_path / "originals"
+    source.mkdir()
+    grant = editor.select(source)["grant"]
+    stopping = Mock()
+    stopping.is_set.return_value = False
+    stopping.wait.return_value = False
+    catalog = FootageCatalog(editor, grant, "paired", stopping, lambda *_: None)
+    # A fourth attempt would still hold the media lock.
+    with (
+        patch.object(
+            catalog_store,
+            "exchange",
+            side_effect=[
+                catalog_store.CatalogUnavailableError(),
+                catalog_store.CatalogUnavailableError(),
+                catalog_store.CatalogUnavailableError(),
+                AssertionError("Media lock still held"),
+            ],
+        ),
+        pytest.raises(catalog_store.CatalogUnavailableError),
+    ):
+        catalog.send(Exchange(table="footage_motion", lookup=["a" * 32]))
+
+
+def test_catalog_quality_skips_gaps_and_rechecks_fallbacks(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    editor = Editor(tmp_path / "state", 0)
+    source = tmp_path / "originals"
+    source.mkdir()
+    grant = editor.select(source)["grant"]
+    catalog = FootageCatalog(editor, grant, "paired", threading.Event(), lambda *_: None)
+    clip = Clip(
+        id="a" * 32,
+        name="one.mov",
+        fingerprint="source",
+        fps="10",
+        frames=250,
+        origin=0,
+        channels=0,
+        width=32,
+        height=32,
+    )
+    sweep = motion.MotionSweep(tmp_path, [clip])
+    assert len(sweep.ranges) >= 3
+    catalog.sources[clip.id] = "b" * 64
+    saved: dict[str, Any] = {}
+    attempts = []
+
+    def exchange(req: Exchange) -> dict[str, Any]:
+        saved.update((r.key, r.fields) for r in req.insert)
+        return {k: saved[k] for k in req.lookup if k in saved}
+
+    monkeypatch.setattr(catalog, "send", exchange)
+
+    def analyze(e: Any, g: str, task: str, s: Shot, *args: Any, **kw: Any) -> Any:
+        attempts.append(s)
+        if attempts.count(s) == 1 and s == sweep.ranges[0]:
+            raise OSError("Unreadable window")
+        fallback = attempts.count(s) == 1 and s == sweep.ranges[1]
+        return {
+            "revision": catalog.revisions[task],
+            "method": "local_motion_control_busy"
+            if fallback
+            else "final_cut_tags_and_local_motion",
+            "ranges": [{"first": s.first, "end": s.end, "state": "usable"}],
+        }
+
+    monkeypatch.setattr(video_tasks, "run_range", analyze)
+    catalog.assess(sweep, video_tasks.STABILITY, "stability")
+    assert len(saved) == len(sweep.ranges) - 2
+    assert catalog.spans(sweep.ranges[1], "stability")[1] == "local_motion_control_busy"
+    with pytest.raises(ValueError):
+        catalog.spans(sweep.ranges[0], "stability")
+    assert not list((editor.state / grant / "catalog-pending").iterdir())
+    catalog.assess(sweep, video_tasks.STABILITY, "stability")
+    assert len(attempts) == len(sweep.ranges) + 2
+    assert len(saved) == len(sweep.ranges)
+
+
+def test_catalog_takes_over_an_idle_existing_sweep_once(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from unittest.mock import Mock
+
+    editor = Editor(tmp_path / "state", 0)
+    source = tmp_path / "originals"
+    source.mkdir()
+    grant = editor.select(source)["grant"]
+    catalog = FootageCatalog(editor, grant, "paired", threading.Event(), lambda *_: None)
+    directory = editor.state / grant / "snapshot"
+    directory.mkdir()
+    clip = Clip(
+        id="b" * 32,
+        name="one.mov",
+        fingerprint="file",
+        fps="10",
+        frames=20,
+        origin=0,
+        channels=0,
+        width=32,
+        height=32,
+    )
+    sweep = motion.MotionSweep(directory, [clip])
+    sweep.rows[sweep.key(sweep.ranges[0])] = motion.RangeResult(attempts=3, retry_after=1e12)
+    coverage = editor.coverage
+    coverage.sweep = sweep
+    thread = Mock()
+    coverage.thread = thread
+    monkeypatch.setattr(
+        coverage,
+        "still_coverage",
+        lambda _: {"status": "complete", "report": "snapshot/coverage.json"},
+    )
+    monkeypatch.setattr(editor, "reviewed_clip_count", lambda *_: 0)
+    catalog.sources[clip.id] = "a" * 64
+    send = Mock(return_value={})
+    monkeypatch.setattr(catalog, "send", send)
+    inventory = {"grant": grant, "clips": [{"id": clip.id}]}
+    thread.is_alive.return_value = True
+    assert coverage.inspect(inventory, restore=catalog.restore_motion)["status"] == (
+        "motion_audio_scanning"
+    )
+    assert not send.called
+    thread.is_alive.return_value = False
+    for _ in range(2):
+        assert (
+            coverage.inspect(inventory, restore=catalog.restore_motion)["status"] == "analysis_gaps"
+        )
+    assert send.call_count == 1
+
+
+def test_catalog_outage_yields_the_queue_to_another_edit(tmp_path: Path) -> None:
+    import time
+
+    from final_cut.jobs import EditJobs
+    from final_cut.protocol import Excerpt, HighlightReel
+
+    editor = Editor(tmp_path / "state", 0)
+    source = tmp_path / "originals"
+    source.mkdir()
+    grant = editor.select(source)["grant"]
+    editor.catalog_host = "paired"
+
+    def offline(*args: Any) -> Any:
+        raise catalog_store.CatalogUnavailableError
+
+    jobs = EditJobs(editor, lambda _: {"evidence_id": "e" * 32}, offline)
+    reel = jobs.submit(HighlightReel(operation="highlight_reel", grant=grant, seconds=3))["job"]
+    other = jobs.submit(
+        Excerpt(operation="excerpt", grant=grant, shot=Shot(clip="c" * 32, first=0, end=1))
+    )["job"]
+    jobs.thread.start()
+    try:
+        deadline = time.monotonic() + 5
+        while jobs.status(grant, other)["status"] != "complete":
+            assert time.monotonic() < deadline
+            time.sleep(0.01)
+        assert jobs.status(grant, reel)["status"] == "queued"
+        assert "pairing" in jobs.status(grant, reel)["stage"]
+    finally:
+        jobs.close()
+
+
+def test_full_catalog_backlog_admits_a_local_edit(tmp_path: Path) -> None:
+    from final_cut.jobs import EditJobs
+    from final_cut.protocol import Excerpt, HighlightReel
+
+    source = tmp_path / "originals"
+    source.mkdir()
+    editor = Editor(tmp_path / "state", 0)
+    editor.catalog_host = "paired"
+    grant = editor.select(source)["grant"]
+    queue = EditJobs(editor, lambda _: {})
+    for seconds in range(1, 16):
+        queue.submit(HighlightReel(operation="highlight_reel", seconds=seconds, grant=grant))
+    with pytest.raises(ValueError, match="queue"):
+        queue.submit(HighlightReel(operation="highlight_reel", seconds=16, grant=grant))
+    job = queue.submit(
+        Excerpt(operation="excerpt", grant=grant, shot=Shot(clip="a" * 32, first=0, end=1))
+    )
+    assert job["status"] == "queued"
+
+
+def test_verified_publication_survives_repeated_worker_stops(tmp_path: Path) -> None:
+    from final_cut.catalog import CatalogEdit
+    from final_cut.catalog_store import Row
+    from final_cut.editor import movie_digest
+    from final_cut.jobs import EditJobs
+    from final_cut.protocol import HighlightReel
+
+    editor = Editor(tmp_path / "state", 0)
+    folder = tmp_path / "raw"
+    folder.mkdir()
+    grant = editor.select(folder)["grant"]
+    editor.catalog_host = "paired"
+    version = "a" * 32
+    destination = editor.state / grant / version
+    destination.mkdir()
+    (destination / "preview.mp4").write_bytes(b"preview")
+    write_json(destination / "verified.json", movie_digest(destination / "preview.mp4"))
+    jobs = EditJobs(editor, lambda _: {})
+    job = jobs.submit(HighlightReel(operation="highlight_reel", grant=grant, seconds=3))["job"]
+    outcome = {"preview": "private preview", "version": version}
+    edit = CatalogEdit(header=Row(key="a" * 64, fields={"version": version}), cuts=[])
+    jobs.retain_catalog_edit(job, grant, outcome, edit)
+    for _ in range(4):
+        assert jobs.update(job, "running", "Saving the verified edit")
+        jobs = EditJobs(editor, lambda _: {})
+        assert jobs.status(grant, job, public=True)["version"] == version
+    assert jobs.pending_catalog_edit(job) == (outcome, edit)
+
+
+@pytest.mark.parametrize("reel_picker", [True, False])
+def test_finished_catalog_survives_an_interrupted_folder_change(
+    tmp_path: Path, reel_picker: bool
+) -> None:
+    from final_cut.jobs import EditJobs
+    from final_cut.protocol import HighlightReel
+
+    editor = Editor(tmp_path / "state", 0)
+    folder = tmp_path / "raw"
+    folder.mkdir()
+    grant = editor.select(folder)["grant"]
+    editor.catalog_host = "paired"
+    tickets = []
+
+    def catalog(*args: Any) -> dict[str, Any]:
+        tickets.append(editor.begin_selection(reel=reel_picker))
+        return {"catalog": {"clips": 3}}
+
+    jobs = EditJobs(editor, lambda _: {}, catalog)
+    job = jobs.submit(
+        HighlightReel(operation="highlight_reel", grant=grant, seconds=1, catalog_only=True)
+    )["job"]
+
+    def consume(queue: EditJobs) -> None:
+        with queue.db() as db:
+            row = db.execute("select * from jobs where job=?", (job,)).fetchone()
+        queue.process(row)
+
+    consume(jobs)
+    assert jobs.status(grant, job)["result"] == {}
+    consume(jobs)  # A second attempt while the picker is open must keep the saved result.
+    assert jobs.status(grant, job)["status"] == "queued"
+    editor.end_selection(tickets[0])
+    editor.catalog_host = "replacement-pair"  # A local completion needs no remote dispatch.
+    jobs = EditJobs(editor, lambda _: {}, catalog)
+    consume(jobs)
+    assert len(tickets) == 1
+    assert jobs.status(grant, job)["result"] == {"catalog": {"clips": 3}}
+
+
+def test_repair_requires_the_original_pairing_and_a_retained_publication(tmp_path: Path) -> None:
+    from final_cut.jobs import EditJobs
+    from final_cut.protocol import HighlightReel, RetryPublication
+
+    folder = tmp_path / "raw"
+    folder.mkdir()
+    editor = Editor(tmp_path / "state", 0)
+    grant = editor.select(folder)["grant"]
+    editor.catalog_host = "paired"
+    queue = EditJobs(editor, lambda _: {})
+    receipt = queue.submit(HighlightReel(operation="highlight_reel", grant=grant, seconds=1))
+    job = receipt["job"]
+    with pytest.raises(ValueError, match="no verified edit"):
+        queue.retry_publication(grant, job)
+    editor.catalog_host = "other-pair"
+    with pytest.raises(ValueError, match="catalog pairing"):
+        queue.retry_publication(grant, job)
+    editor.select(folder)
+    with pytest.raises(ValueError, match="Folder permission"):
+        queue.retry_publication(grant, job)
+    with pytest.raises(ValueError):
+        RetryPublication.model_validate(
+            {"operation": "retry_publication", "grant": grant, "job": "unknown"}
+        )
+
+
+@pytest.mark.parametrize("interruption", ["pruning", "pairing", "picker_dispatch", "picker_ack"])
+def test_parked_edit_remains_repairable(tmp_path: Path, interruption: str) -> None:
+    from final_cut.catalog import CatalogEdit
+    from final_cut.catalog_store import Row
+    from final_cut.jobs import EditJobs
+    from final_cut.protocol import HighlightReel
+
+    folder = tmp_path / "originals"
+    folder.mkdir()
+    editor = Editor(tmp_path / "state", 0)
+    grant = editor.select(folder)["grant"]
+    editor.catalog_host = "original"
+    tickets = []
+
+    def publish(*args: Any) -> dict[str, Any]:
+        tickets.append(editor.begin_selection())
+        if interruption == "picker_dispatch":
+            with editor.grant_lock(grant):
+                pytest.fail("A pending selection must prevent dispatch.")
+        return {**outcome, "catalog_edit": edit.header.key}
+
+    queue = EditJobs(editor, lambda _: {}, publish)
+    job = queue.submit(HighlightReel(operation="highlight_reel", grant=grant, seconds=1))["job"]
+    edit = CatalogEdit(header=Row(key="a" * 64, fields={"version": "b" * 32}), cuts=[])
+    outcome = {"preview": "private preview", "version": "b" * 32}
+    queue.retain_catalog_edit(job, grant, outcome, edit)
+    with queue.db() as db:
+        db.executemany(
+            "INSERT INTO jobs(job,grant_id,request,status,stage,done,total,result) "
+            "VALUES (?,?,'{}','complete','Done',1,1,'{}')",
+            [(f"{i:032x}", grant) for i in range(256)],
+        )
+        row = db.execute("SELECT * FROM jobs WHERE job=?", (job,)).fetchone()
+    if interruption.startswith("picker"):
+        queue.process(row)
+        editor.end_selection(tickets[0])
+    elif interruption == "pairing":
+        editor.catalog_host = "different"
+        queue.process(row)
+        editor.catalog_host = "original"
+    else:
+        queue.update(job, "gaps", "Repair the receiver")
+    assert queue.status(grant, job, public=True)["version"] == outcome["version"]
+    assert queue.retry_publication(grant, job) == {"status": "queued"}
+    assert queue.pending_catalog_edit(job) == (outcome, edit)
+    queue.update(
+        job, "complete", "Preview ready", result={**outcome, "catalog_edit": edit.header.key}
+    )
+    assert queue.status(grant, job)["status"] == "complete"
+    with queue.db() as db:
+        assert db.execute("SELECT count(*) FROM jobs").fetchone()[0] == 256
+
+
+def test_outstanding_repair_limit_preserves_existing_edits(tmp_path: Path) -> None:
+    import json
+
+    from final_cut.jobs import EditJobs
+    from final_cut.protocol import HighlightReel
+
+    folder = tmp_path / "raw"
+    folder.mkdir()
+    editor = Editor(tmp_path / "state", 0)
+    grant = editor.select(folder)["grant"]
+    editor.catalog_host = "paired"
+    queue = EditJobs(editor, lambda _: {})
+    payload = json.dumps(
+        {
+            "_catalog_publication": {
+                "header": {"key": "a" * 64, "fields": {"version": "b" * 32}},
+                "cuts": [],
+            },
+            "version": "b" * 32,
+            "preview": "private",
+        }
+    )
+    with queue.db() as db:
+        db.executemany(
+            "INSERT INTO jobs(job,grant_id,catalog_host,request,status,stage,done,total,result) "
+            "VALUES (?,?,'paired','{}','gaps','Repair required',1,1,?)",
+            [(f"{i:032x}", grant, payload) for i in range(256)],
+        )
+    request = HighlightReel(operation="highlight_reel", grant=grant, seconds=3)
+    with pytest.raises(ValueError, match="Repair pending"):
+        queue.submit(request)
+    assert queue.submit(request.model_copy(update={"catalog_only": True}))["status"] == "queued"
+    assert queue.retry_publication(grant, "0" * 32)["status"] == "queued"

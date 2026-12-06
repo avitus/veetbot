@@ -11,6 +11,7 @@ from typing import Any
 from final_cut.protocol import (
     EDITING_PROTOCOL,
     Capabilities,
+    HighlightReel,
     Inventory,
     JobStatus,
     ListAnalyzers,
@@ -53,7 +54,12 @@ def exchange(endpoint: Path, request: Request, deadline: float) -> dict[str, Any
                 sock.connect(str(endpoint))
                 _set_remaining_timeout(sock, deadline)
                 sent = True
-                sock.sendall(request.model_dump_json().encode() + b"\n")
+                exclude = (
+                    {"catalog_only"}
+                    if isinstance(request, HighlightReel) and not request.catalog_only
+                    else set()
+                )
+                sock.sendall(request.model_dump_json(exclude=exclude).encode() + b"\n")
                 line = bytearray()
                 while len(line) <= limit:
                     _set_remaining_timeout(sock, deadline)

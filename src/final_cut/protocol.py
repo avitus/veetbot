@@ -54,6 +54,7 @@ class Recommend(Strict):
 
 
 class HighlightReel(Strict):
+    catalog_only: bool = False
     operation: Literal["highlight_reel"]
     receipt_id: Handle | None = None
     grant: Handle | None = None
@@ -69,6 +70,12 @@ class ReviewExcerpts(Strict):
 
 class JobStatus(Strict):
     operation: Literal["job_status"]
+    grant: Handle
+    job: Handle
+
+
+class RetryPublication(Strict):
+    operation: Literal["retry_publication"]
     grant: Handle
     job: Handle
 
@@ -107,7 +114,8 @@ Request = Annotated[
     | Handoff
     | ReviewExcerpts
     | HighlightReel
-    | JobStatus,
+    | JobStatus
+    | RetryPublication,
     Field(discriminator="operation"),
 ]
 REQUEST = TypeAdapter[Request](Request)

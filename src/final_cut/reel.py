@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import math
 import threading
 from collections.abc import Callable
@@ -9,11 +10,13 @@ from fractions import Fraction
 from typing import Any, Protocol
 
 from final_cut import media, stability, video_tasks
+from final_cut.catalog import CatalogEdit, FootageCatalog, key
 from final_cut.editor import (
     Editor,
     FolderTooLargeError,
     InventoryTimeoutError,
     ReelSelectionPendingError,
+    write_json,
 )
 from final_cut.plan import Shot
 from final_cut.protocol import Cut, Excerpt, HighlightReel, Recommend
@@ -30,8 +33,16 @@ def make_preview(
     execute: Callable[[Excerpt | Recommend | Cut, tuple[Shot, ...] | None], dict[str, Any]],
     stage: ReelStage,
     stopping: threading.Event,
+    *,
+    job: str | None = None,
+    retain_edit: Callable[[dict[str, Any], CatalogEdit], None] | None = None,
 ) -> dict[str, Any] | None:
     """The queue owns the media lock. Every stage uses the ordinary grant and media checks."""
+    catalog = None
+    if editor.catalog_host:
+        catalog = FootageCatalog(editor, grant, editor.catalog_host, stopping, stage)
+    elif request.catalog_only:
+        return {"stage": "Configure the Mac worker's footage catalog server."}
     stage("Scanning footage")
     while not stopping.is_set():
         try:
@@ -44,9 +55,15 @@ def make_preview(
             return {"stage": "Select a smaller footage folder."}
     else:
         return None
+    if catalog:
+        catalog.identify(inventory)
     while not stopping.is_set():
         editor.active(grant)
-        coverage = editor.coverage.inspect(inventory)
+        coverage = (
+            editor.coverage.inspect(inventory, restore=catalog.restore_motion)
+            if catalog
+            else editor.coverage.inspect(inventory)
+        )
         if coverage["status"] == "complete":
             break
         if coverage["status"] not in {"scanning", "resuming_after_budget", "motion_audio_scanning"}:
@@ -63,7 +80,58 @@ def make_preview(
     else:
         return None
 
+    def render(cut: Cut, summary: dict[str, Any]) -> dict[str, Any]:
+        stage("Rendering preview")
+        with media.reply_budget(media.PREVIEW_TIMEOUT, seconds=3600):
+            result = execute(cut, tuple(cut.shots))
+        if "preview" not in result:
+            return {"stage": "Coverage changed before rendering. Check the selected sources."}
+        if catalog and job:
+            stage("Saving the verified edit")
+            edit = catalog.prepare_edit(job, request, cut, result, summary)
+            if retain_edit:
+                retain_edit({**result, **summary}, edit)
+            result["catalog_edit"] = catalog.publish_edit(edit)
+        return {**result, **summary}
+
+    checkpoint = None
+    scope = {}
+    if catalog and job and not request.catalog_only and editor.coverage.sweep:
+        scope = {
+            "job": job,
+            "snapshot": editor.coverage.sweep.directory.name,
+            "tasks": catalog.revisions,
+            "request": request.model_dump(),
+            "catalog_host": editor.catalog_host,
+        }
+        checkpoint = editor.state / grant / "current-reel-plan.json"
+        try:
+            saved = json.loads(checkpoint.read_bytes())
+            saved_cut = Cut.model_validate(saved["cut"])
+            saved_summary = saved["summary"]
+        except (FileNotFoundError, ValueError, KeyError, TypeError):
+            pass
+        else:
+            if (
+                saved.get("scope") == scope
+                and saved.get("checksum") == key(scope, saved["cut"], saved_summary)
+                and saved_cut.grant == grant
+                and isinstance(saved_summary, dict)
+            ):
+                return render(saved_cut, saved_summary)
+
+    catalog_result = {}
+    if catalog:
+        if editor.coverage.sweep is None:
+            return {"stage": "The selected folder contains no catalogable footage."}
+        catalog_result = {"catalog": catalog.build(editor.coverage.sweep)}
+        if request.catalog_only:
+            return catalog_result
+
     candidates = coverage.get("motion_audio", {}).get("candidates", [])
+    if catalog and catalog.scenes:
+        stage("Comparing openings, scenes and endings")
+        candidates = [*candidates, *catalog.editorial_candidates(request.seconds, request.brief)]
     evidence: list[str] = []
     examined: list[Shot] = []
     eligible: list[Shot] = []
@@ -92,7 +160,18 @@ def make_preview(
             examined.append(original)
             stage("Checking camera stability")
             try:
-                ranges, method = stability.screen(editor, grant, original, native)
+                if catalog:
+                    spans, method = catalog.spans(original, "stability")
+                    assert editor.coverage.sweep is not None
+                    fps = Fraction(editor.coverage.sweep.clips[original.clip].fps)
+                    minimum = min(original.end - original.first, math.ceil(fps))
+                    ranges = [
+                        Shot(clip=original.clip, first=s.first, end=s.end)
+                        for s in spans
+                        if s.state == "usable" and s.end - s.first >= minimum
+                    ]
+                else:
+                    ranges, method = stability.screen(editor, grant, original, native)
             except ReelSelectionPendingError:
                 raise
             except (ValueError, OSError):
@@ -105,7 +184,11 @@ def make_preview(
             if ranges:
                 stage("Checking subject sharpness")
                 try:
-                    focus, focus_method = video_tasks.focus_ranges(editor, grant, original)
+                    focus, focus_method = (
+                        catalog.spans(original, "focus")
+                        if catalog
+                        else video_tasks.focus_ranges(editor, grant, original)
+                    )
                     focus_methods[focus_method] = focus_methods.get(focus_method, 0) + 1
                 except ReelSelectionPendingError:
                     raise
@@ -230,14 +313,22 @@ def make_preview(
     cut = Cut(operation="cut", grant=grant, shots=ranked["shots"])
     if not all(stability.contains(eligible, shot) for shot in cut.shots):
         raise ValueError("The automatic cut exceeds its stability-checked footage.")
-    stage("Rendering preview")
-    with media.reply_budget(media.PREVIEW_TIMEOUT, seconds=3600):
-        result = execute(cut, tuple(examined))
-    if "preview" not in result:
-        return {"stage": "Coverage changed before rendering. Check the selected sources."}
-    return {
-        **result,
+    summary = {
+        **catalog_result,
         "shot_reasons": ranked["shot_reasons"],
         **report,
         "additional_frames_needed": ranked["additional_frames_needed"],
     }
+    if checkpoint:
+        with editor.grant_lock(grant):
+            plan = cut.model_dump()
+            write_json(
+                checkpoint,
+                {
+                    "scope": scope,
+                    "cut": plan,
+                    "summary": summary,
+                    "checksum": key(scope, plan, summary),
+                },
+            )
+    return render(cut, summary)
