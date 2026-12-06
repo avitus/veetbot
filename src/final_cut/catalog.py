@@ -16,7 +16,7 @@ from final_cut.catalog_store import LIMIT, Exchange, Row, Table
 from final_cut.coverage import inventory_ids
 from final_cut.editor import Editor, ReelSelectionPendingError, write_json
 from final_cut.plan import Clip, Shot, Strict
-from final_cut.progress import completed, quantity, shot_counts
+from final_cut.progress import checkpoint, completed, quantity, shot_counts
 from final_cut.protocol import Cut, HighlightReel
 from final_cut.screening_revision import motion_revision
 from task_library.video import Span, checked_spans
@@ -163,6 +163,7 @@ class FootageCatalog:
                                 cache.parent.mkdir(exist_ok=True)
                                 write_json(cache, [digest, recorded, date_source])
                     self.sources[cid] = digest
+                    checkpoint("originals", i + 1)
                     yield Row(
                         key=cid,
                         fields={
@@ -245,6 +246,7 @@ class FootageCatalog:
                     for s, m in batch
                 ),
             )
+            checkpoint("motion_upload", min((i + 1) * LIMIT, len(pool)))
         completed("Saved motion measurements", quantity(len(pool), "range"))
         for name, label in ((video_tasks.FOCUS, "focus"), (video_tasks.STABILITY, "stability")):
             self.assess(sweep, name, label)
@@ -306,6 +308,7 @@ class FootageCatalog:
                             raise
                         except (OSError, ValueError):
                             self.check()
+                            checkpoint(label, done)
                             continue
                         fields = {
                             **interval,
@@ -333,6 +336,7 @@ class FootageCatalog:
                     [Span(*r) for r in json.loads(fields["spans"])], shot.first, shot.end
                 )
                 self.quality.setdefault(sweep.key(shot), {})[label] = spans, fields["method"]
+                checkpoint(label, done)
             self.save("footage_quality", pending)
             for identity in set(ids):
                 (pending_dir / identity).unlink(missing_ok=True)
@@ -383,6 +387,7 @@ class FootageCatalog:
                 rows.append(Row(key=identity, fields=fields))
                 found[identity] = fields
             self.save("footage_scenes", rows)
+            checkpoint("scenes", considered)
             self.scenes.extend((s, found[k]) for s, k in zip(shots, ids, strict=True) if k in found)
 
         completed("Described scenes", shot_counts([s for s, _ in self.scenes], "excerpt"))

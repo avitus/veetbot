@@ -24,7 +24,7 @@ from final_cut.editor import (
     ReelSelectionPendingError,
     preview_verified,
 )
-from final_cut.progress import STEP_RECORDER, quantity
+from final_cut.progress import STEP_RECORDER, WORK_CHECKPOINT, quantity
 from final_cut.protocol import REQUEST, Cut, Excerpt, HighlightReel, ReviewExcerpts, Revision
 from final_cut.reel import ReelStage
 
@@ -120,6 +120,9 @@ class EditJobs:
                 outcome TEXT NOT NULL)""")
             db.execute("""DELETE FROM pending_reel_previews WHERE job NOT IN
                 (SELECT job FROM jobs WHERE status IN ('queued','running'))""")
+            db.execute("""CREATE TABLE IF NOT EXISTS reel_checkpoints (
+                job TEXT NOT NULL REFERENCES jobs(job) ON DELETE CASCADE,
+                phase TEXT NOT NULL, done INTEGER NOT NULL, PRIMARY KEY(job,phase))""")
             db.execute("""CREATE TABLE IF NOT EXISTS interruptions (
                 job TEXT PRIMARY KEY, checkpoint INTEGER NOT NULL, count INTEGER NOT NULL)""")
             db.execute("""DELETE FROM interruptions WHERE job NOT IN (
@@ -129,7 +132,9 @@ class EditJobs:
                 WHERE status='running' AND (job IN (SELECT job FROM pending_reel_previews)
                     OR CASE WHEN json_valid(result) THEN
                         json_type(result,'$._catalog_publication')='object' END)""")
-            db.execute("""INSERT INTO interruptions SELECT job, done, 1 FROM jobs
+            db.execute("""INSERT INTO interruptions SELECT job,
+                CASE WHEN EXISTS (SELECT 1 FROM reel_checkpoints c WHERE c.job=jobs.job)
+                     THEN 0 ELSE done END, 1 FROM jobs
                 WHERE status='running' ON CONFLICT(job) DO UPDATE SET
                 count=CASE WHEN checkpoint>=excluded.checkpoint THEN count+1 ELSE 1 END,
                 checkpoint=max(checkpoint, excluded.checkpoint)""")
@@ -747,6 +752,26 @@ class EditJobs:
                 if not media.in_reply_budget():
                     flush_steps()
 
+            with self.db() as db:
+                high_water = dict(
+                    db.execute("SELECT phase,done FROM reel_checkpoints WHERE job=?", (job,))
+                )
+
+            def checkpoint(phase: str, done: int) -> None:
+                if done <= high_water.get(phase, 0):
+                    return
+                with self.db() as db:
+                    advanced = db.execute(
+                        """INSERT INTO reel_checkpoints(job,phase,done) VALUES (?,?,?)
+                        ON CONFLICT(job,phase) DO UPDATE SET done=excluded.done
+                        WHERE excluded.done > reel_checkpoints.done""",
+                        (job, phase, done),
+                    )
+                    if advanced.rowcount:
+                        db.execute("DELETE FROM interruptions WHERE job=?", (job,))
+                high_water[phase] = done
+
+            checkpoint_token = WORK_CHECKPOINT.set(checkpoint)
             token = media.JOB_STAGE.set(stage)
             recorder = STEP_RECORDER.set(record_step)
             pending_token = _PENDING_STEPS.set((job, pending))
@@ -776,6 +801,7 @@ class EditJobs:
             finally:
                 flush_steps()
                 _PENDING_STEPS.reset(pending_token)
+                WORK_CHECKPOINT.reset(checkpoint_token)
                 STEP_RECORDER.reset(recorder)
                 media.JOB_STAGE.reset(token)
             return

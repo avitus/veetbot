@@ -19,6 +19,7 @@ from final_cut.editor import (
     write_json,
 )
 from final_cut.plan import Shot
+from final_cut.progress import checkpoint as work_checkpoint
 from final_cut.progress import completed, quantity, shot_counts
 from final_cut.protocol import Cut, Excerpt, HighlightReel, Recommend
 
@@ -266,6 +267,7 @@ def make_preview(
                 }
             evidence.append(item["evidence_id"])
             eligible.append(shot)
+            work_checkpoint("excerpts", len(evidence))
             stage(
                 f"Reviewing excerpts · {shot_counts(eligible, 'excerpt')} reviewed",
                 len(evidence),

@@ -625,3 +625,76 @@ def test_acknowledged_catalog_edit_survives_activity_write_failure(
         {"title": "Verified preview", "detail": "1 shot from 1 clip"},
         {"title": "Published edit", "detail": "1 shot"},
     ]
+
+
+def test_assessment_restarts_distinguish_new_ranges_from_replay(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import sqlite3
+    from contextlib import closing
+
+    from final_cut.jobs import EditJobs
+    from final_cut.protocol import HighlightReel
+
+    editor = Editor(tmp_path / "state", 0)
+    source = tmp_path / "originals"
+    source.mkdir()
+    grant = editor.select(source)["grant"]
+    clip = Clip(
+        id="a" * 32,
+        name="one.mov",
+        fingerprint="source",
+        fps="10",
+        frames=600,
+        origin=0,
+        channels=0,
+        width=32,
+        height=32,
+    )
+    sweep = motion.MotionSweep(tmp_path, [clip])
+    request = HighlightReel(operation="highlight_reel", grant=grant, seconds=1)
+    catalog = FootageCatalog(editor, grant, "paired", threading.Event(), lambda *_: None)
+    catalog.sources[clip.id] = "b" * 64
+    monkeypatch.setattr(catalog, "send", lambda _: {})
+
+    def measure(e: Editor, g: str, name: str, shot: Shot, *args: Any, **kwargs: Any) -> Any:
+        return {
+            "method": "final_cut_tags_and_local_motion",
+            "revision": catalog.revisions[name],
+            "ranges": [{"first": shot.first, "end": shot.end, "state": "usable"}],
+        }
+
+    monkeypatch.setattr(video_tasks, "run_range", measure)
+
+    class WorkerExitError(Exception):
+        pass
+
+    snapshot = tmp_path / "crash.sqlite3"
+
+    def assess(req: HighlightReel, job: str, stage: Any, stop: threading.Event) -> None:
+        def report(text: str, done: int, total: int) -> None:
+            stage(text, done, total)
+            if done == stop_after:
+                # Capture the exact durable state before any shutdown cleanup runs.
+                with queue.db() as db, closing(sqlite3.connect(snapshot)) as saved:
+                    db.backup(saved)
+                raise WorkerExitError
+
+        catalog.stage = report
+        catalog.assess(sweep, video_tasks.STABILITY, "stability")
+
+    queue = EditJobs(editor, lambda _: {}, assess)
+    job = queue.submit(request)["job"]
+    for stop_after, expected in [
+        (1, "queued"),
+        (2, "queued"),
+        (3, "queued"),
+        (3, "queued"),
+        (3, "failed"),
+    ]:
+        with pytest.raises(WorkerExitError):
+            queue.run(job, request, 0, {})
+        with closing(sqlite3.connect(snapshot)) as saved, queue.db() as db:
+            saved.backup(db)
+        queue = EditJobs(editor, lambda _: {}, assess)
+        assert queue.status(grant, job)["status"] == expected, f"Restart after {stop_after} ranges"

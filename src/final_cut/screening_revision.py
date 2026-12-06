@@ -26,9 +26,9 @@ def _adapter_digest() -> bytes:
         digest.update(path.parent.name.encode() + b"/" + path.name.encode() + b"\0")
         digest.update(len(content).to_bytes(8, "big"))
         digest.update(content)
-    # Only progress reporting changed since cb9b378e. Preserve its verified assessments
+    # Only progress and recovery bookkeeping changed. Reuse the verified assessments
     # for this exact set of installed sources; any subsequent analyzer change gets a new ID.
-    if digest.hexdigest() == "e78143d8bc4c4b4695f8aa13f87aea8f3f854ab3edaf09ddfda96abc83755b3d":
+    if digest.hexdigest() == "f514e9ab1e9576f317888990b9e2f19b673aa6ad0e9e9fd98b6a5a38141b3fed":
         return bytes.fromhex("37d0e831a17ad98d0a220da5da19807555f1f65ee2ee339f3b4aa83b306a054d")
     return digest.digest()
 
