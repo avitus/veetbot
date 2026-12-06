@@ -564,15 +564,18 @@ def test_restored_ranges_count_each_copy_of_identical_footage(
     record.assert_called_once_with("Checked saved measurements", "2 of 2 ranges restored")
 
 
-def test_acknowledged_catalog_edit_survives_history_write_failure(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize("failure", ["history", "publication_progress"])
+def test_acknowledged_catalog_edit_survives_activity_write_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure: str
 ) -> None:
     from unittest.mock import Mock
 
     from final_cut.catalog import CatalogEdit
     from final_cut.catalog_store import Row
     from final_cut.jobs import EditJobs
+    from final_cut.progress import completed
     from final_cut.protocol import HighlightReel
+    from final_cut.reel import ReelStage
 
     folder = tmp_path / "originals"
     folder.mkdir()
@@ -584,23 +587,41 @@ def test_acknowledged_catalog_edit_survives_history_write_failure(
     save = Mock()
     monkeypatch.setattr(catalog, "save", save)
 
-    def publish(*args: Any) -> dict[str, Any]:
-        return {
+    def publish(
+        request: HighlightReel, job: str, stage: ReelStage, stopping: threading.Event
+    ) -> dict[str, Any]:
+        catalog.stage = stage
+        completed("Verified preview", "1 shot from 1 clip")
+        outcome = {
             "preview": "verified",
             "version": "c" * 32,
             "selected_shots": 1,
             "selected_clips": 1,
-            "catalog_edit": catalog.publish_edit(edit),
         }
+        queue.retain_catalog_edit(job, grant, outcome, edit)
+        retained = queue.status(grant, job)
+        assert retained["completed_steps"] == [
+            {"title": "Verified preview", "detail": "1 shot from 1 clip"}
+        ]
+        assert "_pending_steps" not in retained["result"]
+        return {**outcome, "catalog_edit": catalog.publish_edit(edit)}
 
     queue = EditJobs(editor, lambda _: {}, publish)
     job = queue.submit(HighlightReel(operation="highlight_reel", grant=grant, seconds=1))["job"]
     with queue.db() as db:
-        db.execute("""CREATE TRIGGER fail_activity BEFORE INSERT ON completed_steps
-            BEGIN SELECT RAISE(ABORT, 'Activity write failed'); END""")
+        if failure == "history":
+            db.execute("""CREATE TRIGGER fail_activity BEFORE INSERT ON completed_steps
+                BEGIN SELECT RAISE(ABORT, 'Activity write failed'); END""")
+        else:
+            db.execute("""CREATE TRIGGER fail_activity BEFORE UPDATE OF stage ON jobs
+                WHEN NEW.stage='Publishing verified edit · 1 of 1 shots saved'
+                BEGIN SELECT RAISE(ABORT, 'Activity write failed'); END""")
         row = db.execute("SELECT * FROM jobs WHERE job=?", (job,)).fetchone()
     queue.process(row)
     assert save.call_args_list[-1].args == ("footage_edits", [edit.header])
     receipt = EditJobs(editor, lambda _: {}).status(grant, job, public=True)
     assert receipt["status"] == "complete"
-    assert receipt["completed_steps"] == [{"title": "Published edit", "detail": "1 shot"}]
+    assert receipt["completed_steps"] == [
+        {"title": "Verified preview", "detail": "1 shot from 1 clip"},
+        {"title": "Published edit", "detail": "1 shot"},
+    ]

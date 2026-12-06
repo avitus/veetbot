@@ -11,6 +11,7 @@ import threading
 import time
 import uuid
 from collections.abc import Callable, Iterator
+from contextvars import ContextVar
 from pathlib import Path
 from typing import Any
 
@@ -30,6 +31,12 @@ from final_cut.reel import ReelStage
 Work = ReviewExcerpts | Excerpt | Cut | Revision | HighlightReel
 Result = dict[str, Any]
 CATALOG_RETRY_SECONDS = 300
+_PENDING_STEPS: ContextVar[dict[str, str] | None] = ContextVar("pending_edit_steps", default=None)
+
+
+def checkpoint_steps(result: Result) -> Result:
+    pending = _PENDING_STEPS.get()
+    return {**result, "_pending_steps": dict(pending)} if pending else result
 
 
 def check_capacity(db: sqlite3.Connection, *, catalog: bool) -> None:
@@ -263,6 +270,7 @@ class EditJobs:
                     (row["job"],),
                 )
             )
+            steps.update(result.pop("_pending_steps", {}))
             # The acknowledged catalog key and clip counts are already durable in the result.
             if (
                 row["status"] == "complete"
@@ -547,7 +555,7 @@ class EditJobs:
                 job,
                 "running",
                 "Saving the verified edit",
-                result={**outcome, "_catalog_publication": edit.model_dump()},
+                result=checkpoint_steps({**outcome, "_catalog_publication": edit.model_dump()}),
             )
 
     def retry_publication(self, grant: str, handle: str) -> Result:
@@ -633,8 +641,8 @@ class EditJobs:
             progress = (text, done, total)
             if progress == last_progress:
                 return
-            last_progress = progress
             self.update(job, "running", text, done=done, total=total)
+            last_progress = progress
 
         if isinstance(request, HighlightReel):
             if self.build_reel is None or request.grant is None:
@@ -644,23 +652,37 @@ class EditJobs:
 
             recorded: dict[str, str] = {}
 
-            def record_step(title: str, detail: str) -> None:
-                if recorded.get(title) == detail:
-                    return
-                with self.db() as db:
-                    db.execute(
-                        """INSERT INTO completed_steps(job,title,detail)
-                        SELECT job,?,? FROM jobs WHERE job=? AND status='running'
-                        ON CONFLICT(job,title) DO UPDATE SET detail=excluded.detail
-                        WHERE detail != excluded.detail""",
-                        (title, detail, job),
-                    )
-                recorded[title] = detail
+            pending: dict[str, str] = dict(result.get("_pending_steps", {}))
 
-            token = media.JOB_STAGE.set(stage)
+            def reel_stage(text: str, done: int | None = None, total: int | None = None) -> None:
+                # Only the live display is optional. Job state and publication checkpoints
+                # continue to propagate storage errors through the queue's recovery path.
+                with contextlib.suppress(sqlite3.Error):
+                    stage(text, done, total)
+
+            def record_step(title: str, detail: str) -> None:
+                if recorded.get(title) == detail and not pending:
+                    return
+                pending[title] = detail
+                with contextlib.suppress(sqlite3.Error):
+                    with self.db() as db:
+                        db.executemany(
+                            """INSERT INTO completed_steps(job,title,detail)
+                            SELECT job,?,? FROM jobs WHERE job=? AND status='running'
+                            ON CONFLICT(job,title) DO UPDATE SET detail=excluded.detail
+                            WHERE detail != excluded.detail""",
+                            [(t, d, job) for t, d in pending.items()],
+                        )
+                    recorded.update(pending)
+                    pending.clear()
+
+            token = media.JOB_STAGE.set(reel_stage)
             recorder = STEP_RECORDER.set(record_step)
+            pending_token = _PENDING_STEPS.set(pending)
             try:
-                outcome = self.build_reel(request, job, stage, self.stopping)
+                outcome = self.build_reel(request, job, reel_stage, self.stopping)
+                if outcome is not None:
+                    outcome = checkpoint_steps(outcome)
                 if outcome is None:
                     self.update(job, "queued", "Resuming on Mac")
                 elif "preview" in outcome or (request.catalog_only and "catalog" in outcome):
@@ -681,6 +703,7 @@ class EditJobs:
                 else:
                     self.update(job, "failed", outcome["stage"], result=outcome)
             finally:
+                _PENDING_STEPS.reset(pending_token)
                 STEP_RECORDER.reset(recorder)
                 media.JOB_STAGE.reset(token)
             return
