@@ -1,21 +1,37 @@
 """Attribute an atomic local publication to its reel across a worker exit."""
 
 import contextlib
-import errno
 import sqlite3
 from collections.abc import Collection
 from contextvars import ContextVar
 from pathlib import Path
+from typing import NamedTuple
 
-ARTIFACT_LINKS: ContextVar[Path | None] = ContextVar("reel_artifact_links", default=None)
+_DIRECTORY = {
+    "original_digest": "source-digests",
+    "excerpts": "",
+    "focus": "catalog-pending",
+    "stability": "catalog-pending",
+}
+
+
+class ArtifactOwner(NamedTuple):
+    project: Path
+    job: str
+
+    def marker(self, phase: str, item: str) -> Path:
+        return self.project / _DIRECTORY[phase] / f".reel-work.{self.job}.{phase}.{item}"
+
+
+ARTIFACT_LINKS: ContextVar[ArtifactOwner | None] = ContextVar("reel_artifact_links", default=None)
 
 
 def link_before_publication(phase: str, item: str, prepared: Path) -> None:
-    directory = ARTIFACT_LINKS.get()
-    if directory is None:
+    owner = ARTIFACT_LINKS.get()
+    if owner is None:
         return
-    directory.mkdir(parents=True, exist_ok=True)
-    link = directory / f"{phase}.{item}"
+    # The atomic publisher has already prepared this destination directory.
+    link = owner.marker(phase, item)
     link.unlink(missing_ok=True)
     link.hardlink_to(prepared)
 
@@ -32,37 +48,44 @@ def record_items(db: sqlite3.Connection, job: str, items: Collection[tuple[str, 
 
 def remove_links(links: Collection[Path]) -> None:
     for link in links:
-        link.unlink(missing_ok=True)
-    for directory in {link.parent for link in links}:
-        try:
-            directory.rmdir()
-        except OSError as exc:
-            if exc.errno not in (errno.ENOTEMPTY, errno.ENOENT):
-                raise
+        # The receipt already committed. A later startup can safely retry cleanup.
+        with contextlib.suppress(OSError):
+            link.unlink(missing_ok=True)
 
 
 def reconcile_publications(db: sqlite3.Connection, state: Path) -> list[Path]:
     """Compare inodes before counting interruptions. Delete links only after the commit."""
-    links = list((state / "reel-recovery").glob("*/*"))
-    for link in links:
+    jobs = {
+        row["job"]: (state / row["grant_id"], row["status"])
+        for row in db.execute("SELECT job,grant_id,status FROM jobs")
+    }
+    markers = []
+    # Read outstanding links from workers that used a dedicated recovery directory.
+    for link in (state / "reel-recovery").glob("*/*"):
         phase, _, item = link.name.partition(".")
-        job = link.parent.name
-        row = db.execute(
-            "SELECT grant_id FROM jobs WHERE job=? AND status IN ('queued','running')", (job,)
-        ).fetchone()
-        if row is None:
+        markers.append((link, link.parent.name, phase, item))
+
+    for project in {project for project, _ in jobs.values()}:
+        for directory in set(_DIRECTORY.values()):
+            for link in (project / directory).glob(".reel-work.*"):
+                parts = link.name.split(".")
+                if len(parts) == 5:
+                    _, _, job, phase, item = parts
+                    if phase in _DIRECTORY and link == ArtifactOwner(project, job).marker(
+                        phase, item
+                    ):
+                        markers.append((link, job, phase, item))
+
+    for link, job, phase, item in markers:
+        if job not in jobs or phase not in _DIRECTORY:
             continue
-        project = state / row["grant_id"]
+        project, status = jobs[job]
+        if status not in ("running", "queued"):
+            continue
+        destination = project / _DIRECTORY[phase] / item
         if phase == "excerpts":
-            destination = project / item / "range.json"
-        elif phase == "original_digest":
-            destination = project / "source-digests" / item
-        elif phase in ("focus", "stability"):
-            destination = project / "catalog-pending" / item
-        else:
-            continue
-        # A link to the prepared inode prevents reuse and distinguishes another job's cache entry.
+            destination /= "range.json"
         with contextlib.suppress(FileNotFoundError):
             if link.samefile(destination):
                 record_items(db, job, [(phase, item)])
-    return links
+    return [link for link, _, _, _ in markers]

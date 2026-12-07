@@ -27,7 +27,13 @@ from final_cut.editor import (
 )
 from final_cut.progress import STEP_RECORDER, WORK_CHECKPOINT, quantity
 from final_cut.protocol import REQUEST, Cut, Excerpt, HighlightReel, ReviewExcerpts, Revision
-from final_cut.recovery import ARTIFACT_LINKS, reconcile_publications, record_items, remove_links
+from final_cut.recovery import (
+    ARTIFACT_LINKS,
+    ArtifactOwner,
+    reconcile_publications,
+    record_items,
+    remove_links,
+)
 from final_cut.reel import ReelStage
 
 Work = ReviewExcerpts | Excerpt | Cut | Revision | HighlightReel
@@ -813,10 +819,10 @@ class EditJobs:
                         record_items(db, job, fresh)
                     seen.update(fresh)
                 if phase in {"original_digest", "excerpts", "focus", "stability"}:
-                    remove_links([link_directory / f"{phase}.{item}" for item in items])
+                    remove_links([owner.marker(phase, item) for item in items])
 
-            link_directory = self.editor.state / "reel-recovery" / job
-            links_token = ARTIFACT_LINKS.set(link_directory)
+            owner = ArtifactOwner(self.editor.state / request.grant, job)
+            links_token = ARTIFACT_LINKS.set(owner)
             scene_token = SCENE_DRAFTS.set(
                 SceneDrafts(partial(self.load_scene, job), partial(self.save_scene, job))
             )

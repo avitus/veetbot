@@ -874,7 +874,9 @@ def test_scene_survives_worker_exit_during_catalog_save(
 
 
 @pytest.mark.parametrize("phase", ["original_digest", "excerpts"])
-@pytest.mark.parametrize("publication", ["new", "already_cached", "before_rename"])
+@pytest.mark.parametrize(
+    "publication", ["new", "already_cached", "before_rename", "no_recovery_dir"]
+)
 def test_recovery_attributes_just_published_files_to_the_producing_reel(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, phase: str, publication: str
 ) -> None:
@@ -918,6 +920,9 @@ def test_recovery_attributes_just_published_files_to_the_producing_reel(
         else:
             editor.excerpt(grant, shot, analyze=True)
 
+    if publication == "no_recovery_dir":
+        # A file from a prior installation makes the separate marker subtree unusable.
+        (editor.state / "reel-recovery").write_text("occupied")
     if publication == "already_cached":
         publish()
     elif publication == "before_rename":
@@ -946,8 +951,9 @@ def test_recovery_attributes_just_published_files_to_the_producing_reel(
     with pytest.raises(InterruptedError):
         queue.run(job, request, 0, {})
     queue = EditJobs(editor, lambda _: {})
-    assert queue.status(grant, job)["status"] == ("queued" if publication == "new" else "failed")
-    if publication == "new":
+    published = publication in {"new", "no_recovery_dir"}
+    assert queue.status(grant, job)["status"] == ("queued" if published else "failed")
+    if published:
         with queue.db() as db:
             assert (
                 db.execute("SELECT count FROM interruptions WHERE job=?", (job,)).fetchone()[0] == 1
