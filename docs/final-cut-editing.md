@@ -225,7 +225,9 @@ original caller. If the worker restarts
 while that picker is open, the receipt explains how to start a new reel.
 An automatic reel resets its interruption count when it saves a new source
 digest, reusable assessment, scene description, or reviewed excerpt, or
-successfully publishes a pending assessment. The Mac saves a new scene
+successfully publishes a pending assessment. On restart the Mac checks which
+local files this reel actually published before it counts the interruption.
+The Mac saves a new scene
 description with its checkpoint before uploading it. It can retry the upload
 without analyzing the scene again. Display counts, cache reads, repeated uploads,
 and analysis gaps preserve the reel’s interruption count.

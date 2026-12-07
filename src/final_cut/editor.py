@@ -26,6 +26,7 @@ from final_cut import media
 from final_cut.coverage import FolderCoverage
 from final_cut.plan import Change, Clip, Handle, Shot, revised, timeline, validate
 from final_cut.progress import quantity
+from final_cut.recovery import link_before_publication
 
 DTD = Path(
     "/Applications/Final Cut Pro.app/Contents/Frameworks/Interchange.framework/"
@@ -83,7 +84,13 @@ def check_deadline(deadline: float | None) -> None:
         raise TimeoutError("Folder selection expired.")
 
 
-def write_json(path: Path, value: Any, *, deadline: float | None = None) -> None:
+def write_json(
+    path: Path,
+    value: Any,
+    *,
+    deadline: float | None = None,
+    recovery: tuple[str, str] | None = None,
+) -> None:
     with contextlib.ExitStack() as cleanup:
         with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as output:
             cleanup.callback(Path(output.name).unlink, missing_ok=True)
@@ -91,6 +98,8 @@ def write_json(path: Path, value: Any, *, deadline: float | None = None) -> None
             output.flush()
             os.fsync(output.fileno())
         check_deadline(deadline)
+        if recovery is not None:
+            link_before_publication(*recovery, Path(output.name))
         os.replace(output.name, path)
 
 
@@ -633,6 +642,8 @@ class Editor:
                         if not dest.exists():
                             check_review_capacity(project, review_size(work))
                             media.media_time_left()
+                            if analyze:
+                                link_before_publication("excerpts", dest.name, work / "range.json")
                             work.rename(dest)
         self.active(grant)
         result: dict[str, Any] = {

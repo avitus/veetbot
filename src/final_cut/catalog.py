@@ -170,7 +170,11 @@ class FootageCatalog:
                                 media.source(fd, clip.name, clip.fingerprint, clip.source_ctime_ns),
                             ):
                                 cache.parent.mkdir(exist_ok=True)
-                                write_json(cache, [digest, recorded, date_source])
+                                write_json(
+                                    cache,
+                                    [digest, recorded, date_source],
+                                    recovery=("original_digest", cid),
+                                )
                             checkpoint("original_digest", cid)
                     self.sources[cid] = digest
                     yield Row(
@@ -328,7 +332,7 @@ class FootageCatalog:
                         }
                         if video_tasks.reusable_assessment(fields["method"]):
                             with self.editor.grant_lock(self.grant):
-                                write_json(path, fields)
+                                write_json(path, fields, recovery=(label, identity))
                             measured = True
                     if video_tasks.reusable_assessment(fields["method"]):
                         pending.append(Row(key=identity, fields=fields))

@@ -27,6 +27,7 @@ from final_cut.editor import (
 )
 from final_cut.progress import STEP_RECORDER, WORK_CHECKPOINT, quantity
 from final_cut.protocol import REQUEST, Cut, Excerpt, HighlightReel, ReviewExcerpts, Revision
+from final_cut.recovery import ARTIFACT_LINKS, reconcile_publications, record_items, remove_links
 from final_cut.reel import ReelStage
 
 Work = ReviewExcerpts | Excerpt | Cut | Revision | HighlightReel
@@ -146,6 +147,7 @@ class EditJobs:
                 job TEXT PRIMARY KEY, checkpoint INTEGER NOT NULL, count INTEGER NOT NULL)""")
             db.execute("""DELETE FROM interruptions WHERE job NOT IN (
                 SELECT job FROM jobs WHERE status IN ('queued','running'))""")
+            published_links = reconcile_publications(db, editor.state)
             # A retained result can be acknowledged without rerunning interrupted analysis.
             db.execute("""UPDATE jobs SET status='queued', stage='Resuming the saved result'
                 WHERE status='running' AND (job IN (SELECT job FROM pending_reel_previews)
@@ -170,6 +172,7 @@ class EditJobs:
             db.execute(
                 "UPDATE jobs SET status='queued', stage='Resuming on Mac' WHERE status='running'"
             )
+        remove_links(published_links)
         self.thread = threading.Thread(target=self.consume, daemon=True, name="edit-jobs")
 
     @contextlib.contextmanager
@@ -805,18 +808,15 @@ class EditJobs:
 
             def checkpoint(phase: str, items: tuple[str, ...]) -> None:
                 fresh = {(phase, item) for item in items if (phase, item) not in seen}
-                if not fresh:
-                    return
-                with self.db() as db:
-                    advanced = db.executemany(
-                        """INSERT INTO reel_checkpoints(job,phase,scope,done) VALUES (?,?,?,1)
-                        ON CONFLICT(job,phase,scope) DO NOTHING""",
-                        [(job, phase, item) for phase, item in fresh],
-                    )
-                    if advanced.rowcount:
-                        db.execute("DELETE FROM interruptions WHERE job=?", (job,))
-                seen.update(fresh)
+                if fresh:
+                    with self.db() as db:
+                        record_items(db, job, fresh)
+                    seen.update(fresh)
+                if phase in {"original_digest", "excerpts", "focus", "stability"}:
+                    remove_links([link_directory / f"{phase}.{item}" for item in items])
 
+            link_directory = self.editor.state / "reel-recovery" / job
+            links_token = ARTIFACT_LINKS.set(link_directory)
             scene_token = SCENE_DRAFTS.set(
                 SceneDrafts(partial(self.load_scene, job), partial(self.save_scene, job))
             )
@@ -852,6 +852,7 @@ class EditJobs:
                 _PENDING_STEPS.reset(pending_token)
                 WORK_CHECKPOINT.reset(checkpoint_token)
                 SCENE_DRAFTS.reset(scene_token)
+                ARTIFACT_LINKS.reset(links_token)
                 STEP_RECORDER.reset(recorder)
                 media.JOB_STAGE.reset(token)
             return

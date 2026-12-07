@@ -871,3 +871,84 @@ def test_scene_survives_worker_exit_during_catalog_save(
     assert analyses == [shot]
     assert len(uploads) == (1 if server_committed else 2)
     assert uploads[-1] == uploads[0]
+
+
+@pytest.mark.parametrize("phase", ["original_digest", "excerpts"])
+@pytest.mark.parametrize("publication", ["new", "already_cached", "before_rename"])
+def test_recovery_attributes_just_published_files_to_the_producing_reel(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, phase: str, publication: str
+) -> None:
+    from final_cut.jobs import EditJobs
+    from final_cut.protocol import HighlightReel
+
+    source = tmp_path / "originals"
+    source.mkdir()
+    original = source / "test.mov"
+    original.write_bytes(b"test footage")
+    editor = Editor(tmp_path / "state", 0)
+    grant = editor.select(source)["grant"]
+    clip = Clip(
+        id="a" * 32,
+        name=original.name,
+        fingerprint=media.fingerprint(original.stat()),
+        source_ctime_ns=original.stat().st_ctime_ns,
+        fps="10",
+        frames=60,
+        origin=0,
+        width=32,
+        height=32,
+        channels=0,
+    )
+    write_json(editor.state / grant / "clips-v3.json", {clip.id: clip.model_dump()})
+    shot = Shot(clip=clip.id, first=0, end=10)
+    catalog = FootageCatalog(editor, grant, "paired", threading.Event(), lambda *_: None)
+    monkeypatch.setattr(catalog, "send", lambda req: {})
+    monkeypatch.setattr("final_cut.catalog.recording_time", lambda *_: (None, None))
+
+    def make_excerpt(fd: int, clip: Clip, shot: Shot, work: Path, **kwargs: Any) -> None:
+        write_json(work / "range.json", shot.model_dump())
+        write_json(work / "notes.json", {})
+        (work / "excerpt.mp4").write_bytes(b"fixture")
+
+    monkeypatch.setattr(editor, "_write_excerpt", make_excerpt)
+
+    def publish() -> None:
+        if phase == "original_digest":
+            catalog.identify({"clips": [[clip.id]]})
+        else:
+            editor.excerpt(grant, shot, analyze=True)
+
+    if publication == "already_cached":
+        publish()
+    elif publication == "before_rename":
+        from final_cut.recovery import link_before_publication
+
+        def interrupt_after_link(phase: str, item: str, prepared: Path) -> None:
+            link_before_publication(phase, item, prepared)
+            raise InterruptedError
+
+        monkeypatch.setattr("final_cut.editor.link_before_publication", interrupt_after_link)
+
+    def interrupted_checkpoint(*args: Any) -> None:
+        raise InterruptedError
+
+    monkeypatch.setattr("final_cut.catalog.checkpoint", interrupted_checkpoint)
+
+    def build(*args: Any) -> None:
+        publish()
+        raise InterruptedError
+
+    request = HighlightReel(operation="highlight_reel", grant=grant, seconds=1)
+    queue = EditJobs(editor, lambda _: {}, build)
+    job = queue.submit(request)["job"]
+    with queue.db() as db:
+        db.execute("INSERT INTO interruptions VALUES (?,0,2)", (job,))
+    with pytest.raises(InterruptedError):
+        queue.run(job, request, 0, {})
+    queue = EditJobs(editor, lambda _: {})
+    assert queue.status(grant, job)["status"] == ("queued" if publication == "new" else "failed")
+    if publication == "new":
+        with queue.db() as db:
+            assert (
+                db.execute("SELECT count FROM interruptions WHERE job=?", (job,)).fetchone()[0] == 1
+            )
