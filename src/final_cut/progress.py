@@ -12,15 +12,15 @@ STEP_RECORDER: ContextVar[Callable[[str, str], None] | None] = ContextVar(
 
 
 # Recovery tracks completed work independently of the text and units shown in Activity.
-WORK_CHECKPOINT: ContextVar[Callable[[str, str, int], None] | None] = ContextVar(
+WORK_CHECKPOINT: ContextVar[Callable[[str, tuple[str, ...]], None] | None] = ContextVar(
     "edit_work_checkpoint", default=None
 )
 
 
-def checkpoint(phase: str, scope: str, done: int) -> None:
+def checkpoint(phase: str, *items: str) -> None:
     record = WORK_CHECKPOINT.get()
     if record is not None:
-        record(phase, scope, done)
+        record(phase, items)
 
 
 def completed(title: str, detail: str) -> None:

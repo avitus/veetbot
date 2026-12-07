@@ -772,24 +772,26 @@ class EditJobs:
                     flush_steps()
 
             with self.db() as db:
-                high_water = {
-                    (row["phase"], row["scope"]): row["done"]
-                    for row in db.execute("SELECT * FROM reel_checkpoints WHERE job=?", (job,))
+                seen = {
+                    (row["phase"], row["scope"])
+                    for row in db.execute(
+                        "SELECT phase,scope FROM reel_checkpoints WHERE job=?", (job,)
+                    )
                 }
 
-            def checkpoint(phase: str, scope: str, done: int) -> None:
-                if done <= high_water.get((phase, scope), 0):
+            def checkpoint(phase: str, items: tuple[str, ...]) -> None:
+                fresh = {(phase, item) for item in items if (phase, item) not in seen}
+                if not fresh:
                     return
                 with self.db() as db:
-                    advanced = db.execute(
-                        """INSERT INTO reel_checkpoints(job,phase,scope,done) VALUES (?,?,?,?)
-                        ON CONFLICT(job,phase,scope) DO UPDATE SET done=excluded.done
-                        WHERE excluded.done > reel_checkpoints.done""",
-                        (job, phase, scope, done),
+                    advanced = db.executemany(
+                        """INSERT INTO reel_checkpoints(job,phase,scope,done) VALUES (?,?,?,1)
+                        ON CONFLICT(job,phase,scope) DO NOTHING""",
+                        [(job, phase, item) for phase, item in fresh],
                     )
                     if advanced.rowcount:
                         db.execute("DELETE FROM interruptions WHERE job=?", (job,))
-                high_water[phase, scope] = done
+                seen.update(fresh)
 
             checkpoint_token = WORK_CHECKPOINT.set(checkpoint)
             token = media.JOB_STAGE.set(stage)

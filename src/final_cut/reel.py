@@ -156,7 +156,6 @@ def make_preview(
     if catalog and catalog.scenes:
         stage(f"Comparing scenes · {quantity(len(catalog.scenes), 'scene')}")
         candidates = [*candidates, *catalog.editorial_candidates(request.seconds, request.brief)]
-    excerpt_scope = key(inventory["clips"], str(editor.model), catalog.revisions if catalog else {})
     evidence: list[str] = []
     examined: list[Shot] = []
     eligible: list[Shot] = []
@@ -268,7 +267,7 @@ def make_preview(
                 }
             evidence.append(item["evidence_id"])
             eligible.append(shot)
-            work_checkpoint("excerpts", excerpt_scope, len(evidence))
+            work_checkpoint("excerpts", item["evidence_id"])
             stage(
                 f"Reviewing excerpts · {shot_counts(eligible, 'excerpt')} reviewed",
                 len(evidence),

@@ -707,3 +707,46 @@ def test_assessment_restarts_distinguish_new_ranges_from_replay(
             saved.backup(db)
         queue = EditJobs(editor, lambda _: {}, assess)
         assert queue.status(grant, job)["status"] == expected, f"Restart after {stop_after} ranges"
+
+
+def test_replaying_cached_original_before_batch_ack_keeps_restart_budget(tmp_path: Path) -> None:
+    from final_cut.progress import WORK_CHECKPOINT
+
+    source = tmp_path / "originals"
+    source.mkdir()
+    file = source / "First.mov"
+    file.write_bytes(b"original")
+    editor = Editor(tmp_path / "state", 0)
+    grant = editor.select(source)["grant"]
+    cid = "a" * 32
+    clip = Clip(
+        id=cid,
+        name=file.name,
+        fingerprint=media.fingerprint(file.stat()),
+        source_ctime_ns=file.stat().st_ctime_ns,
+        fps="10",
+        frames=120,
+        origin=0,
+        width=32,
+        height=32,
+        channels=0,
+    )
+    write_json(editor.state / grant / "clips-v3.json", {cid: clip.model_dump()})
+    cache = editor.state / grant / "source-digests"
+    cache.mkdir()
+    write_json(cache / cid, [hashlib.sha256(file.read_bytes()).hexdigest(), None, None])
+
+    def interrupt(text: str, done: int, total: int) -> None:
+        if done == 1:
+            raise InterruptedError("Worker stopped before the second original")
+
+    catalog = FootageCatalog(editor, grant, "paired", threading.Event(), interrupt)
+    recorded = []
+    token = WORK_CHECKPOINT.set(lambda *args: recorded.append(args))
+    try:
+        for suffix in ["b", "c", "d"]:
+            with pytest.raises(InterruptedError):
+                catalog.identify({"clips": [[cid], [suffix * 32]]})
+    finally:
+        WORK_CHECKPOINT.reset(token)
+    assert recorded == []

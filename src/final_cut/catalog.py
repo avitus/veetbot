@@ -125,7 +125,6 @@ class FootageCatalog:
 
     def identify(self, inventory: dict[str, Any]) -> None:
         ids = inventory_ids(inventory)
-        scope = key(ids)
         clips = self.editor.clips(self.grant)
         project = self.editor.state / self.grant
         # Only the queue's media consumer uses this disposable workspace.
@@ -163,8 +162,8 @@ class FootageCatalog:
                             ):
                                 cache.parent.mkdir(exist_ok=True)
                                 write_json(cache, [digest, recorded, date_source])
+                            checkpoint("original_digest", cid)
                     self.sources[cid] = digest
-                    checkpoint("originals", scope, i + 1)
                     yield Row(
                         key=cid,
                         fields={
@@ -179,7 +178,9 @@ class FootageCatalog:
                         },
                     )
 
-            self.save("footage_sources", rows())
+            for batch in itertools.batched(rows(), LIMIT):
+                self.save("footage_sources", batch)
+                checkpoint("originals", *(row.key for row in batch))
 
     def interval(self, shot: Shot, clip: Clip) -> dict[str, Any]:
         return {
@@ -233,21 +234,19 @@ class FootageCatalog:
                 i * LIMIT,
                 len(pool),
             )
-            self.save(
-                "footage_motion",
-                (
-                    Row(
-                        key=self.motion_key(s, sweep.clips[s.clip]),
-                        fields={
-                            **self.interval(s, sweep.clips[s.clip]),
-                            **m.model_dump(),
-                            "revision": motion_revision(),
-                        },
-                    )
-                    for s, m in batch
-                ),
-            )
-            checkpoint("motion_upload", sweep.directory.name, min((i + 1) * LIMIT, len(pool)))
+            rows = [
+                Row(
+                    key=self.motion_key(shot, sweep.clips[shot.clip]),
+                    fields={
+                        **self.interval(shot, sweep.clips[shot.clip]),
+                        **measures.model_dump(),
+                        "revision": motion_revision(),
+                    },
+                )
+                for shot, measures in batch
+            ]
+            self.save("footage_motion", rows)
+            checkpoint("motion_upload", *(row.key for row in rows))
         completed("Saved motion measurements", quantity(len(pool), "range"))
         for name, label in ((video_tasks.FOCUS, "focus"), (video_tasks.STABILITY, "stability")):
             self.assess(sweep, name, label)
@@ -277,7 +276,6 @@ class FootageCatalog:
     def assess(self, sweep: motion.MotionSweep, name: str, label: str) -> None:
         native = stability.NativeSession()
         revision = self.revisions[name]
-        scope = key(sweep.directory.name, revision)
         pending_dir = self.editor.state / self.grant / "catalog-pending"
         pending_dir.mkdir(exist_ok=True)
         done = 0
@@ -310,7 +308,7 @@ class FootageCatalog:
                             raise
                         except (OSError, ValueError):
                             self.check()
-                            checkpoint(label, scope, done)
+                            checkpoint(f"{label}_gap", identity)
                             continue
                         fields = {
                             **interval,
@@ -338,7 +336,7 @@ class FootageCatalog:
                     [Span(*r) for r in json.loads(fields["spans"])], shot.first, shot.end
                 )
                 self.quality.setdefault(sweep.key(shot), {})[label] = spans, fields["method"]
-                checkpoint(label, scope, done)
+                checkpoint(label, identity)
             self.save("footage_quality", pending)
             for identity in set(ids):
                 (pending_dir / identity).unlink(missing_ok=True)
@@ -347,11 +345,6 @@ class FootageCatalog:
         grant = json.loads((self.editor.state / self.grant / "grant.json").read_bytes())
         if grant.get("catalog_notes_host") != self.host or not grant["share_notes"]:
             return
-        scope = key(
-            sweep.directory.name,
-            str(self.editor.model),
-            [(c["clip"], c["first"], c["end"]) for c in choices],
-        )
         considered = 0
         for batch in itertools.batched(choices, LIMIT):
             shots = [Shot(clip=c["clip"], first=c["first"], end=c["end"]) for c in batch]
@@ -394,7 +387,7 @@ class FootageCatalog:
                 rows.append(Row(key=identity, fields=fields))
                 found[identity] = fields
             self.save("footage_scenes", rows)
-            checkpoint("scenes", scope, considered)
+            checkpoint("scenes", *(identity for identity in ids if identity in found))
             self.scenes.extend((s, found[k]) for s, k in zip(shots, ids, strict=True) if k in found)
 
         completed("Described scenes", shot_counts([s for s, _ in self.scenes], "excerpt"))
