@@ -37,6 +37,7 @@ from final_cut.progress import STEP_RECORDER, WORK_CHECKPOINT, quantity
 from final_cut.protocol import REQUEST, Cut, Excerpt, HighlightReel, ReviewExcerpts, Revision
 from final_cut.recovery import (
     ARTIFACT_LINKS,
+    CONFIRMING_ASSESSMENTS,
     WAITING_FOR_FILES,
     ArtifactOwner,
     record_items,
@@ -164,7 +165,15 @@ class EditJobs:
                 SELECT job FROM jobs WHERE status IN ('queued','running'))""")
             db.execute("""CREATE TABLE IF NOT EXISTS pending_assessment_uploads (
                 job TEXT PRIMARY KEY REFERENCES jobs(job) ON DELETE CASCADE,
-                label TEXT NOT NULL, payload TEXT NOT NULL)""")
+                label TEXT NOT NULL, payload TEXT NOT NULL,
+                replay_interruptions INTEGER NOT NULL DEFAULT 0)""")
+            if "replay_interruptions" not in {
+                r["name"] for r in db.execute("PRAGMA table_info(pending_assessment_uploads)")
+            }:
+                db.execute(
+                    "ALTER TABLE pending_assessment_uploads "
+                    "ADD COLUMN replay_interruptions INTEGER NOT NULL DEFAULT 0"
+                )
             db.execute("""DELETE FROM pending_assessment_uploads WHERE job NOT IN
                       (SELECT job FROM jobs WHERE status IN ('queued','running'))""")
             published_links = recover_jobs(db, editor.state)
@@ -756,6 +765,8 @@ class EditJobs:
         if pending is None:
             return
         rows = [Row.model_validate(row) for row in json.loads(pending["payload"])]
+        if not self.update(job, "running", CONFIRMING_ASSESSMENTS, done=0, total=len(rows)):
+            return
         self.editor.active(grant)
         catalog = FootageCatalog(self.editor, grant, host, self.stopping, lambda *_: None)
         catalog.save("footage_quality", rows)

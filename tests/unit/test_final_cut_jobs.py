@@ -698,3 +698,39 @@ def test_unreadable_publication_preserves_evidence_and_allows_other_jobs_to_reco
     with queue.db() as db:
         assert {r["job"] for r in db.execute("SELECT job FROM reel_checkpoints")} == set(jobs)
     assert not links[0].exists()
+
+
+@pytest.mark.parametrize("location", ["legacy", "project"])
+def test_unlistable_recovery_folder_defers_an_interrupted_reel(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, location: str
+) -> None:
+    from final_cut.protocol import HighlightReel
+
+    folder = tmp_path / "originals"
+    folder.mkdir()
+    editor = Editor(tmp_path / "state", 0)
+    grant = editor.select(folder)["grant"]
+    queue = EditJobs(editor, lambda _: {})
+    job = queue.submit(HighlightReel(operation="highlight_reel", grant=grant, seconds=1))["job"]
+    queue.update(job, "running", "Reviewing excerpts")
+    with queue.db() as db:
+        db.execute("INSERT INTO interruptions VALUES (?,0,2)", (job,))
+    blocked = editor.state / ("reel-recovery" if location == "legacy" else grant)
+    blocked.mkdir(exist_ok=True)
+    import os
+
+    scandir = os.scandir
+
+    def list_entries(path: Any) -> Any:
+        if not isinstance(path, int) and Path(path) == blocked:
+            raise PermissionError
+        return scandir(path)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "scandir", list_entries)
+        recovered = EditJobs(editor, lambda _: {})
+    assert recovered.status(grant, job)["status"] == "queued"
+    with recovered.db() as db:
+        assert db.execute("SELECT count FROM interruptions WHERE job=?", (job,)).fetchone()[0] == 2
+    # The folder held no confirming evidence. Charge the deferred interruption when readable.
+    assert EditJobs(editor, lambda _: {}).status(grant, job)["status"] == "failed"

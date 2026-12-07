@@ -1,9 +1,10 @@
 """Attribute an atomic local publication to its reel across a worker exit."""
 
 import contextlib
+import os
 import sqlite3
 import time
-from collections.abc import Collection, Iterator
+from collections.abc import Collection
 from contextvars import ContextVar
 from pathlib import Path
 from typing import NamedTuple
@@ -54,10 +55,18 @@ def remove_links(links: Collection[Path]) -> None:
             link.unlink(missing_ok=True)
 
 
-def _marker_paths(directory: Path, pattern: str) -> Iterator[Path]:
-    # Leave markers in an unavailable folder for a later recovery pass.
-    with contextlib.suppress(OSError):
-        yield from directory.glob(pattern)
+def _marker_paths(
+    directory: Path, prefix: str, owners: Collection[str], waiting: set[str]
+) -> list[Path]:
+    try:
+        # pathlib glob hides permission failures, which must defer a terminal decision.
+        with os.scandir(directory) as entries:
+            return [directory / entry.name for entry in entries if entry.name.startswith(prefix)]
+    except (FileNotFoundError, NotADirectoryError):
+        return []
+    except OSError:
+        waiting.update(owners)
+        return []
 
 
 def reconcile_publications(
@@ -71,14 +80,22 @@ def reconcile_publications(
         )
     }
     markers = []
+    waiting: set[str] = set()
     # Read outstanding links from workers that used a dedicated recovery directory.
-    for link in _marker_paths(state / "reel-recovery", "*/*"):
-        phase, _, item = link.name.partition(".")
-        markers.append((link, link.parent.name, phase, item))
+    for legacy_job_dir in _marker_paths(state / "reel-recovery", "", jobs.keys(), waiting):
+        job = legacy_job_dir.name
+        if only_job is not None and only_job != job:
+            continue
+        for link in _marker_paths(legacy_job_dir, "", [job], waiting):
+            phase, _, item = link.name.partition(".")
+            markers.append((link, job, phase, item))
 
-    for project in {project for project, _ in jobs.values()}:
+    projects: dict[Path, set[str]] = {}
+    for job, (project, _) in jobs.items():
+        projects.setdefault(project, set()).add(job)
+    for project, owners in projects.items():
         for directory in set(_DIRECTORY.values()):
-            for link in _marker_paths(project / directory, ".reel-work.*"):
+            for link in _marker_paths(project / directory, ".reel-work.", owners, waiting):
                 parts = link.name.split(".")
                 if len(parts) == 5:
                     _, _, job, phase, item = parts
@@ -90,7 +107,6 @@ def reconcile_publications(
     if only_job is not None:
         markers = [marker for marker in markers if marker[1] == only_job]
     deferred = set()
-    waiting = set()
     for link, job, phase, item in markers:
         if job not in jobs or phase not in _DIRECTORY:
             continue
@@ -113,13 +129,15 @@ def reconcile_publications(
     return [link for link, _, _, _ in markers if link not in deferred], waiting
 
 
+CONFIRMING_ASSESSMENTS = "Confirming saved assessments with the footage catalog"
 WAITING_FOR_FILES = "Waiting to verify saved files on the Mac"
 
 
 def recover_jobs(db: sqlite3.Connection, state: Path, only_job: str | None = None) -> list[Path]:
     links, waiting = reconcile_publications(db, state, only_job)
     rows = db.execute(
-        """SELECT job, done, json_extract(CASE WHEN json_valid(request) THEN request ELSE '{}' END,
+        """SELECT job, stage, done,
+           json_extract(CASE WHEN json_valid(request) THEN request ELSE '{}' END,
                   '$.operation') AS operation,
            job IN (SELECT job FROM pending_reel_previews) OR
              json_type(CASE WHEN json_valid(result) THEN result ELSE '{}' END,
@@ -134,12 +152,33 @@ def recover_jobs(db: sqlite3.Connection, state: Path, only_job: str | None = Non
         retry_at = 0.0
         if row["retained"]:
             stage = "Resuming the saved result"
-        elif job in waiting:
+        elif (
+            job in waiting
+            and row["operation"] == "highlight_reel"
+            and row["stage"] != CONFIRMING_ASSESSMENTS
+        ):
             # Revisit this interruption after storage is readable. Other jobs keep their turn.
             stage = WAITING_FOR_FILES
             retry_at = time.time() + 30
         elif row["uploading"]:
-            stage = "Confirming saved assessments with the footage catalog"
+            if row["stage"] == CONFIRMING_ASSESSMENTS:
+                count = db.execute(
+                    """UPDATE pending_assessment_uploads
+                    SET replay_interruptions=replay_interruptions+1
+                    WHERE job=? RETURNING replay_interruptions""",
+                    (job,),
+                ).fetchone()[0]
+                if count >= 3:
+                    db.execute(
+                        """UPDATE jobs SET status='failed', finished_at=?,
+                        stage='Assessment confirmation interrupted three times. Resubmit the job.'
+                        WHERE job=?""",
+                        (time.time(), job),
+                    )
+                    db.execute("DELETE FROM pending_assessment_uploads WHERE job=?", (job,))
+                    db.execute("DELETE FROM reel_checkpoints WHERE job=?", (job,))
+                    continue
+            stage = "Resuming saved assessment upload"
         else:
             value = 0 if row["operation"] == "highlight_reel" else row["done"]
             count = db.execute(

@@ -140,7 +140,15 @@ class FootageCatalog:
         for batch in itertools.batched(rows, LIMIT):
             # Identical originals may occur under two names in the same folder.
             distinct = {row.key: row for row in batch}
-            self.send(Exchange(table=table, insert=list(distinct.values())))
+            lookup = list(distinct) if table == "footage_quality" else []
+            saved = self.send(Exchange(table=table, insert=list(distinct.values()), lookup=lookup))
+            if table == "footage_quality" and any(
+                json.dumps(saved.get(k), sort_keys=True) != json.dumps(row.fields, sort_keys=True)
+                for k, row in distinct.items()
+            ):
+                raise catalog_store.CatalogRejectedError(
+                    "The stored assessment differs from the upload."
+                )
 
     def identify(self, inventory: dict[str, Any]) -> None:
         ids = inventory_ids(inventory)

@@ -1037,3 +1037,53 @@ def test_pending_assessment_acknowledgment_survives_worker_exit(
     assert len(sent) == 2 and sent[0] == sent[1]
     with queue.db() as db:
         assert db.execute("SELECT count(*) FROM pending_assessment_uploads").fetchone()[0] == 0
+
+
+def test_quality_upload_rejects_a_conflicting_committed_row(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from final_cut.catalog_store import CatalogRejectedError, Row
+
+    editor = Editor(tmp_path / "state", 0)
+    catalog = FootageCatalog(editor, "a" * 32, "paired", threading.Event(), lambda *_: None)
+    row = Row(key="b" * 64, fields={"method": "new"})
+    monkeypatch.setattr(catalog, "send", lambda req: {row.key: {"method": "existing"}})
+    with pytest.raises(CatalogRejectedError):
+        catalog.save("footage_quality", [row])
+
+
+def test_three_interrupted_assessment_replays_release_the_queue(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from final_cut.catalog_store import Row
+    from final_cut.jobs import EditJobs
+    from final_cut.protocol import HighlightReel
+
+    class WorkerExitError(BaseException):
+        pass
+
+    def exit_during_upload(*args: Any) -> Any:
+        raise WorkerExitError
+
+    monkeypatch.setattr(FootageCatalog, "send", exit_during_upload)
+    editor = Editor(tmp_path / "state", 0)
+    source = tmp_path / "source"
+    source.mkdir()
+    grant = editor.select(source)["grant"]
+    editor.catalog_host = "paired"
+    queue = EditJobs(editor, lambda _: {})
+    request = HighlightReel(operation="highlight_reel", grant=grant, seconds=1, catalog_only=True)
+    job = queue.submit(request)["job"]
+    other = queue.submit(request.model_copy(update={"seconds": 2}))["job"]
+    queue.update(job, "running", "Saving assessments")
+    queue.prepare_assessment_upload(job, "focus", [Row(key="a" * 64, fields={"method": "new"})])
+    for _ in range(3):
+        queue = EditJobs(editor, lambda _: {})
+        with queue.db() as db:
+            row = db.execute("SELECT * FROM jobs WHERE job=?", (job,)).fetchone()
+        assert row["status"] == "queued"
+        with pytest.raises(WorkerExitError):
+            queue.process(row)
+    queue = EditJobs(editor, lambda _: {})
+    assert queue.status(grant, job)["status"] == "failed"
+    assert queue.status(grant, other)["status"] == "queued"
