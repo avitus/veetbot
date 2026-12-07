@@ -769,8 +769,8 @@ class EditJobs:
             return
         self.editor.active(grant)
         catalog = FootageCatalog(self.editor, grant, host, self.stopping, lambda *_: None)
-        catalog.save("footage_quality", rows)
-        self.acknowledge_assessment_upload(job, pending["label"], rows)
+        confirmed, _ = catalog.save_assessments(rows)
+        self.acknowledge_assessment_upload(job, pending["label"], confirmed)
 
     def load_scene(self, job: str, identity: str) -> Row | None:
         with self.db() as db:

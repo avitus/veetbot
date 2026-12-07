@@ -233,7 +233,8 @@ file while other jobs continue. It applies the interruption limit after the
 evidence becomes readable. Before uploading pending assessments, the worker
 saves the batch on the Mac. If acknowledgment is interrupted, it resends the
 same rows to the paired catalog and checks the stored fields before recording
-the confirmed work. A conflicting row keeps its original contents. Three
+each matching row. If an owner corrected a range during upload, the reel uses
+the stored correction for that range and continues with the other results. Three
 worker exits during retries of the same batch end the job and release the queue.
 The Mac saves a new scene
 description with its checkpoint before uploading it. It can retry the upload

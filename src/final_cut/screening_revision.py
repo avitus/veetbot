@@ -28,7 +28,7 @@ def _adapter_digest() -> bytes:
         digest.update(content)
     # Only progress and recovery bookkeeping changed. Reuse the verified assessments
     # for this exact set of installed sources; any subsequent analyzer change gets a new ID.
-    if digest.hexdigest() == "aee96cde5a11418e4714fa6a2cb3cfb295535bf10a0da872398c0b991e504138":
+    if digest.hexdigest() == "fdf12ec323a6b2253b29ee22349b39597aa21b261553034641b49c9d1ffcab80":
         return bytes.fromhex("37d0e831a17ad98d0a220da5da19807555f1f65ee2ee339f3b4aa83b306a054d")
     return digest.digest()
 

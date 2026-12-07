@@ -95,6 +95,18 @@ class SceneDrafts(NamedTuple):
 SCENE_DRAFTS: ContextVar[SceneDrafts | None] = ContextVar("reel_scene_drafts", default=None)
 
 
+def read_assessment(fields: dict[str, Any], expected: dict[str, Any]) -> tuple[list[Span], str]:
+    if any(fields[k] != expected[k] for k in ("sha256", "fps", "first", "end", "task", "revision")):
+        raise ValueError("The saved assessment belongs to another range or revision.")
+    method = fields["method"]
+    if not isinstance(method, str):
+        raise ValueError("Invalid assessment method.")
+    spans = checked_spans(
+        [Span(*r) for r in json.loads(fields["spans"])], expected["first"], expected["end"]
+    )
+    return spans, method
+
+
 class FootageCatalog:
     def __init__(
         self,
@@ -140,15 +152,30 @@ class FootageCatalog:
         for batch in itertools.batched(rows, LIMIT):
             # Identical originals may occur under two names in the same folder.
             distinct = {row.key: row for row in batch}
-            lookup = list(distinct) if table == "footage_quality" else []
-            saved = self.send(Exchange(table=table, insert=list(distinct.values()), lookup=lookup))
-            if table == "footage_quality" and any(
-                json.dumps(saved.get(k), sort_keys=True) != json.dumps(row.fields, sort_keys=True)
-                for k, row in distinct.items()
-            ):
-                raise catalog_store.CatalogRejectedError(
-                    "The stored assessment differs from the upload."
-                )
+            self.send(Exchange(table=table, insert=list(distinct.values())))
+
+    def save_assessments(
+        self, rows: list[Row]
+    ) -> tuple[list[Row], dict[str, tuple[list[Span], str]]]:
+        distinct = {row.key: row for row in rows}
+        stored = self.send(
+            Exchange(table="footage_quality", insert=list(distinct.values()), lookup=list(distinct))
+        )
+        if stored.keys() != distinct.keys():
+            raise catalog_store.CatalogUnavailableError("Incomplete assessment acknowledgment.")
+        confirmed = []
+        corrections = {}
+        for identity, row in distinct.items():
+            fields = stored[identity]
+            if json.dumps(fields, sort_keys=True) == json.dumps(row.fields, sort_keys=True):
+                confirmed.append(row)
+            else:
+                # Keep the owner's authoritative assessment for this range and revision.
+                try:
+                    corrections[identity] = read_assessment(fields, row.fields)
+                except (TypeError, KeyError, ValueError) as exc:
+                    raise catalog_store.CatalogRejectedError("Invalid stored assessment.") from exc
+        return confirmed, corrections
 
     def identify(self, inventory: dict[str, Any]) -> None:
         ids = inventory_ids(inventory)
@@ -355,27 +382,23 @@ class FootageCatalog:
                     if video_tasks.reusable_assessment(fields["method"]):
                         pending.append(Row(key=identity, fields=fields))
                     found[identity] = fields
-                fields = found[identity]
-                if any(
-                    fields[k] != v
-                    for k, v in {**interval, "task": name, "revision": revision}.items()
-                ):
-                    raise ValueError("The saved assessment belongs to another range or revision.")
-                spans = checked_spans(
-                    [Span(*r) for r in json.loads(fields["spans"])], shot.first, shot.end
+                self.quality.setdefault(sweep.key(shot), {})[label] = read_assessment(
+                    found[identity], {**interval, "task": name, "revision": revision}
                 )
-                self.quality.setdefault(sweep.key(shot), {})[label] = spans, fields["method"]
                 if measured:
                     checkpoint(label, identity)
             if pending:
                 uploads = ASSESSMENT_UPLOADS.get()
                 if uploads:
                     uploads.prepare(label, pending)
-                self.save("footage_quality", pending)
+                confirmed, corrections = self.save_assessments(pending)
+                for shot, identity in zip(batch, ids, strict=True):
+                    if identity in corrections:
+                        self.quality[sweep.key(shot)][label] = corrections[identity]
                 if uploads:
-                    uploads.acknowledge(label, pending)
+                    uploads.acknowledge(label, confirmed)
                 else:
-                    checkpoint(label, *(row.key for row in pending))
+                    checkpoint(label, *(row.key for row in confirmed))
             for identity in set(ids):
                 (pending_dir / identity).unlink(missing_ok=True)
 

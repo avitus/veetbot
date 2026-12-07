@@ -1039,7 +1039,7 @@ def test_pending_assessment_acknowledgment_survives_worker_exit(
         assert db.execute("SELECT count(*) FROM pending_assessment_uploads").fetchone()[0] == 0
 
 
-def test_quality_upload_rejects_a_conflicting_committed_row(
+def test_quality_upload_rejects_an_invalid_conflicting_committed_row(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     from final_cut.catalog_store import CatalogRejectedError, Row
@@ -1049,7 +1049,7 @@ def test_quality_upload_rejects_a_conflicting_committed_row(
     row = Row(key="b" * 64, fields={"method": "new"})
     monkeypatch.setattr(catalog, "send", lambda req: {row.key: {"method": "existing"}})
     with pytest.raises(CatalogRejectedError):
-        catalog.save("footage_quality", [row])
+        catalog.save_assessments([row])
 
 
 def test_three_interrupted_assessment_replays_release_the_queue(
@@ -1087,3 +1087,70 @@ def test_three_interrupted_assessment_replays_release_the_queue(
     queue = EditJobs(editor, lambda _: {})
     assert queue.status(grant, job)["status"] == "failed"
     assert queue.status(grant, other)["status"] == "queued"
+
+
+def test_mixed_quality_upload_uses_owner_correction_and_credits_matching_rows(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import json
+
+    from final_cut.catalog import ASSESSMENT_UPLOADS, AssessmentUploads
+
+    editor = Editor(tmp_path / "state", 0)
+    source = tmp_path / "originals"
+    source.mkdir()
+    grant = editor.select(source)["grant"]
+    clip = Clip(
+        id="a" * 32,
+        name="one.mov",
+        fingerprint="source",
+        fps="10",
+        frames=120,
+        origin=0,
+        channels=0,
+        width=32,
+        height=32,
+    )
+    catalog = FootageCatalog(editor, grant, "paired", threading.Event(), lambda *_: None)
+    catalog.sources[clip.id] = "b" * 64
+    sweep = motion.MotionSweep(editor.state / grant, [clip])
+    first, second = sweep.ranges
+    task = video_tasks.STABILITY
+    method = "final_cut_tags_and_local_motion"
+
+    def measure(*args: Any, **kwargs: Any) -> Any:
+        shot = args[3]
+        return {
+            "method": method,
+            "revision": catalog.revisions[task],
+            "ranges": [{"first": shot.first, "end": shot.end, "state": "usable"}],
+        }
+
+    def send(req: Exchange) -> dict[str, Any]:
+        if not req.insert:
+            return {}
+        corrected, accepted = req.insert
+        return {
+            corrected.key: {
+                **corrected.fields,
+                "spans": json.dumps([[first.first, first.end, "excluded"]]),
+            },
+            accepted.key: accepted.fields,
+        }
+
+    monkeypatch.setattr(video_tasks, "run_range", measure)
+    monkeypatch.setattr(catalog, "send", send)
+    staged: list[Any] = []
+    credited: list[Any] = []
+    token = ASSESSMENT_UPLOADS.set(
+        AssessmentUploads(
+            lambda label, rows: staged.extend(rows), lambda label, rows: credited.extend(rows)
+        )
+    )
+    try:
+        catalog.assess(sweep, task, "stability")
+    finally:
+        ASSESSMENT_UPLOADS.reset(token)
+    assert catalog.spans(first, "stability")[0][0].state == "excluded"
+    assert catalog.spans(second, "stability")[0][0].state == "usable"
+    assert len(staged) == 2 and credited == staged[1:]
