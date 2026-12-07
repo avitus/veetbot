@@ -259,6 +259,7 @@ def make_preview(
                 len(evidence),
                 batch_target,
             )
+            cached = editor.excerpt_directory(grant, shot, analyze=True).exists()
             item = execute(Excerpt(operation="excerpt", grant=grant, shot=shot), None)
             if "evidence_id" not in item:
                 return {
@@ -267,7 +268,8 @@ def make_preview(
                 }
             evidence.append(item["evidence_id"])
             eligible.append(shot)
-            work_checkpoint("excerpts", item["evidence_id"])
+            if not cached:
+                work_checkpoint("excerpts", item["evidence_id"])
             stage(
                 f"Reviewing excerpts · {shot_counts(eligible, 'excerpt')} reviewed",
                 len(evidence),

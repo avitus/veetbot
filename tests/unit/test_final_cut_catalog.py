@@ -227,7 +227,17 @@ def test_catalog_quality_skips_gaps_and_rechecks_fallbacks(
         }
 
     monkeypatch.setattr(video_tasks, "run_range", analyze)
-    catalog.assess(sweep, video_tasks.STABILITY, "stability")
+    from final_cut.progress import WORK_CHECKPOINT
+
+    credited: set[str] = set()
+    token = WORK_CHECKPOINT.set(lambda phase, items: credited.update(items))
+    try:
+        catalog.assess(sweep, video_tasks.STABILITY, "stability")
+        # Only the reusable results survived this pass. Gaps and control-busy
+        # fallbacks left no durable work for the next attempt.
+        assert credited == set(saved)
+    finally:
+        WORK_CHECKPOINT.reset(token)
     assert len(saved) == len(sweep.ranges) - 2
     assert catalog.spans(sweep.ranges[1], "stability")[1] == "local_motion_control_busy"
     with pytest.raises(ValueError):
@@ -236,6 +246,37 @@ def test_catalog_quality_skips_gaps_and_rechecks_fallbacks(
     catalog.assess(sweep, video_tasks.STABILITY, "stability")
     assert len(attempts) == len(sweep.ranges) + 2
     assert len(saved) == len(sweep.ranges)
+
+    credited.clear()
+    token = WORK_CHECKPOINT.set(lambda phase, items: credited.update(items))
+    try:
+        catalog.assess(sweep, video_tasks.STABILITY, "stability")
+    finally:
+        WORK_CHECKPOINT.reset(token)
+    assert not credited
+
+    # A staged result survives a worker exit. Recovery earns credit only once the
+    # server acknowledges the previously missing row.
+    identity, fields = saved.popitem()
+    write_json(editor.state / grant / "catalog-pending" / identity, fields)
+    reject_upload = True
+
+    def retry_exchange(req: Exchange) -> dict[str, Any]:
+        if reject_upload and req.insert:
+            raise InterruptedError
+        return exchange(req)
+
+    monkeypatch.setattr(catalog, "send", retry_exchange)
+    token = WORK_CHECKPOINT.set(lambda phase, items: credited.update(items))
+    try:
+        with pytest.raises(InterruptedError):
+            catalog.assess(sweep, video_tasks.STABILITY, "stability")
+        assert not credited
+        reject_upload = False
+        catalog.assess(sweep, video_tasks.STABILITY, "stability")
+        assert credited == {identity}
+    finally:
+        WORK_CHECKPOINT.reset(token)
 
 
 def test_catalog_takes_over_an_idle_existing_sweep_once(

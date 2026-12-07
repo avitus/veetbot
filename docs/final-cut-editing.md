@@ -223,10 +223,10 @@ its requesting job across a worker restart.
 A new reel leaves a completed standalone choice available to its
 original caller. If the worker restarts
 while that picker is open, the receipt explains how to start a new reel.
-The worker records which originals, measurements, and excerpts the job has
-processed. A new digest, catalog acknowledgment for a new item, or assessment
-of a new range resets the interruption count. Replaying an item preserves the
-count even when other files in the folder change. After three worker interruptions without a new checkpoint,
+The worker resets the interruption count when it saves a new source digest,
+reusable assessment, or reviewed excerpt, or successfully publishes a pending
+assessment or new scene description. Cache reads, repeated uploads, and
+analysis gaps preserve the count. After three interruptions without a new checkpoint,
 the receipt reports failure. Check the Mac and resubmit the job. Once shutdown begins, new submissions
 receive a retry message. A graceful shutdown lets the active
 range or preview finish before releasing the worker socket. A folder change

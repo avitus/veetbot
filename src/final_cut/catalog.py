@@ -178,9 +178,7 @@ class FootageCatalog:
                         },
                     )
 
-            for batch in itertools.batched(rows(), LIMIT):
-                self.save("footage_sources", batch)
-                checkpoint("originals", *(row.key for row in batch))
+            self.save("footage_sources", rows())
 
     def interval(self, shot: Shot, clip: Clip) -> dict[str, Any]:
         return {
@@ -246,7 +244,6 @@ class FootageCatalog:
                 for shot, measures in batch
             ]
             self.save("footage_motion", rows)
-            checkpoint("motion_upload", *(row.key for row in rows))
         completed("Saved motion measurements", quantity(len(pool), "range"))
         for name, label in ((video_tasks.FOCUS, "focus"), (video_tasks.STABILITY, "stability")):
             self.assess(sweep, name, label)
@@ -294,6 +291,7 @@ class FootageCatalog:
                     done - 1,
                     len(sweep.ranges),
                 )
+                measured = False
                 if identity not in found:
                     path = pending_dir / identity
                     if path.exists():
@@ -308,7 +306,6 @@ class FootageCatalog:
                             raise
                         except (OSError, ValueError):
                             self.check()
-                            checkpoint(f"{label}_gap", identity)
                             continue
                         fields = {
                             **interval,
@@ -323,6 +320,7 @@ class FootageCatalog:
                         if video_tasks.reusable_assessment(fields["method"]):
                             with self.editor.grant_lock(self.grant):
                                 write_json(path, fields)
+                            measured = True
                     if video_tasks.reusable_assessment(fields["method"]):
                         pending.append(Row(key=identity, fields=fields))
                     found[identity] = fields
@@ -336,8 +334,11 @@ class FootageCatalog:
                     [Span(*r) for r in json.loads(fields["spans"])], shot.first, shot.end
                 )
                 self.quality.setdefault(sweep.key(shot), {})[label] = spans, fields["method"]
-                checkpoint(label, identity)
+                if measured:
+                    checkpoint(label, identity)
             self.save("footage_quality", pending)
+            if pending:
+                checkpoint(label, *(row.key for row in pending))
             for identity in set(ids):
                 (pending_dir / identity).unlink(missing_ok=True)
 
@@ -387,7 +388,8 @@ class FootageCatalog:
                 rows.append(Row(key=identity, fields=fields))
                 found[identity] = fields
             self.save("footage_scenes", rows)
-            checkpoint("scenes", *(identity for identity in ids if identity in found))
+            if rows:
+                checkpoint("scenes", *(row.key for row in rows))
             self.scenes.extend((s, found[k]) for s, k in zip(shots, ids, strict=True) if k in found)
 
         completed("Described scenes", shot_counts([s for s, _ in self.scenes], "excerpt"))
