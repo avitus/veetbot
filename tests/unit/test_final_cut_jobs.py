@@ -638,3 +638,50 @@ def test_reel_display_counts_cannot_reset_initial_restart_budget(tmp_path: Path)
         queue.update(job, "running", "Checking saved measurements", done=done)
         queue = EditJobs(editor, lambda _: {})
         assert queue.status(grant, job)["status"] == expected
+
+
+def test_unreadable_publication_preserves_evidence_and_allows_other_jobs_to_recover(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from final_cut.protocol import HighlightReel
+    from final_cut.recovery import ArtifactOwner
+
+    folder = tmp_path / "originals"
+    folder.mkdir()
+    editor = Editor(tmp_path / "state", 0)
+    grant = editor.select(folder)["grant"]
+    project = editor.state / grant
+    queue = EditJobs(editor, lambda _: {})
+    jobs = []
+    links = []
+    for n in (1, 2):
+        request = HighlightReel(operation="highlight_reel", grant=grant, seconds=n)
+        job = queue.submit(request)["job"]
+        jobs.append(job)
+        queue.update(job, "running", "Reviewing excerpts")
+        item = str(n) * 32
+        output = project / item / "range.json"
+        output.parent.mkdir()
+        output.write_text("{}")
+        link = ArtifactOwner(project, job).marker("excerpts", item)
+        link.hardlink_to(output)
+        links.append(link)
+
+    samefile = Path.samefile
+
+    def check_file(path: Path, other: Path) -> bool:
+        if path == links[0]:
+            raise PermissionError
+        return samefile(path, other)
+
+    with monkeypatch.context() as blocked:
+        blocked.setattr(Path, "samefile", check_file)
+        queue = EditJobs(editor, lambda _: {})
+    assert all(queue.status(grant, job)["status"] == "queued" for job in jobs)
+    with queue.db() as db:
+        assert [r["job"] for r in db.execute("SELECT job FROM reel_checkpoints")] == [jobs[1]]
+    assert links[0].exists() and not links[1].exists()
+    queue = EditJobs(editor, lambda _: {})
+    with queue.db() as db:
+        assert {r["job"] for r in db.execute("SELECT job FROM reel_checkpoints")} == set(jobs)
+    assert not links[0].exists()

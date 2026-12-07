@@ -2,7 +2,7 @@
 
 import contextlib
 import sqlite3
-from collections.abc import Collection
+from collections.abc import Collection, Iterator
 from contextvars import ContextVar
 from pathlib import Path
 from typing import NamedTuple
@@ -53,6 +53,12 @@ def remove_links(links: Collection[Path]) -> None:
             link.unlink(missing_ok=True)
 
 
+def _marker_paths(directory: Path, pattern: str) -> Iterator[Path]:
+    # Leave markers in an unavailable folder for a later recovery pass.
+    with contextlib.suppress(OSError):
+        yield from directory.glob(pattern)
+
+
 def reconcile_publications(db: sqlite3.Connection, state: Path) -> list[Path]:
     """Compare inodes before counting interruptions. Delete links only after the commit."""
     jobs = {
@@ -61,13 +67,13 @@ def reconcile_publications(db: sqlite3.Connection, state: Path) -> list[Path]:
     }
     markers = []
     # Read outstanding links from workers that used a dedicated recovery directory.
-    for link in (state / "reel-recovery").glob("*/*"):
+    for link in _marker_paths(state / "reel-recovery", "*/*"):
         phase, _, item = link.name.partition(".")
         markers.append((link, link.parent.name, phase, item))
 
     for project in {project for project, _ in jobs.values()}:
         for directory in set(_DIRECTORY.values()):
-            for link in (project / directory).glob(".reel-work.*"):
+            for link in _marker_paths(project / directory, ".reel-work.*"):
                 parts = link.name.split(".")
                 if len(parts) == 5:
                     _, _, job, phase, item = parts
@@ -76,6 +82,7 @@ def reconcile_publications(db: sqlite3.Connection, state: Path) -> list[Path]:
                     ):
                         markers.append((link, job, phase, item))
 
+    deferred = set()
     for link, job, phase, item in markers:
         if job not in jobs or phase not in _DIRECTORY:
             continue
@@ -85,7 +92,13 @@ def reconcile_publications(db: sqlite3.Connection, state: Path) -> list[Path]:
         destination = project / _DIRECTORY[phase] / item
         if phase == "excerpts":
             destination /= "range.json"
-        with contextlib.suppress(FileNotFoundError):
-            if link.samefile(destination):
-                record_items(db, job, [(phase, item)])
-    return [link for link, _, _, _ in markers]
+        try:
+            published = link.samefile(destination)
+        except FileNotFoundError:
+            continue
+        except OSError:
+            deferred.add(link)
+            continue
+        if published:
+            record_items(db, job, [(phase, item)])
+    return [link for link, _, _, _ in markers if link not in deferred]
