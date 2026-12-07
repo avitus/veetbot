@@ -640,8 +640,9 @@ def test_reel_display_counts_cannot_reset_initial_restart_budget(tmp_path: Path)
         assert queue.status(grant, job)["status"] == expected
 
 
+@pytest.mark.parametrize("restart", [True, False])
 def test_unreadable_publication_preserves_evidence_and_allows_other_jobs_to_recover(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, restart: bool
 ) -> None:
     from final_cut.protocol import HighlightReel
     from final_cut.recovery import ArtifactOwner
@@ -667,6 +668,8 @@ def test_unreadable_publication_preserves_evidence_and_allows_other_jobs_to_reco
         link.hardlink_to(output)
         links.append(link)
 
+    with queue.db() as db:
+        db.execute("INSERT INTO interruptions VALUES (?,0,2)", (jobs[0],))
     samefile = Path.samefile
 
     def check_file(path: Path, other: Path) -> bool:
@@ -677,11 +680,21 @@ def test_unreadable_publication_preserves_evidence_and_allows_other_jobs_to_reco
     with monkeypatch.context() as blocked:
         blocked.setattr(Path, "samefile", check_file)
         queue = EditJobs(editor, lambda _: {})
+        with queue.db() as db:
+            row = db.execute("SELECT * FROM jobs WHERE job=?", (jobs[0],)).fetchone()
+            assert (
+                db.execute("SELECT count FROM interruptions WHERE job=?", (jobs[0],)).fetchone()[0]
+                == 2
+            )
+        queue.process(row)
     assert all(queue.status(grant, job)["status"] == "queued" for job in jobs)
     with queue.db() as db:
         assert [r["job"] for r in db.execute("SELECT job FROM reel_checkpoints")] == [jobs[1]]
     assert links[0].exists() and not links[1].exists()
-    queue = EditJobs(editor, lambda _: {})
+    if restart:
+        queue = EditJobs(editor, lambda _: {})
+    else:
+        queue.process(row)
     with queue.db() as db:
         assert {r["job"] for r in db.execute("SELECT job FROM reel_checkpoints")} == set(jobs)
     assert not links[0].exists()

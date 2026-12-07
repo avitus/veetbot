@@ -228,8 +228,11 @@ digest, reusable assessment, scene description, or reviewed excerpt, or
 successfully publishes a pending assessment. On restart the Mac checks which
 local files this reel actually published before it counts the interruption. A
 temporary hard link beside each new artifact identifies the reel that wrote it.
-If a link cannot be inspected, the Mac keeps it for a later startup and
-continues serving other jobs and Activity receipts.
+If a link cannot be inspected, the worker queues that reel and rechecks the
+file while other jobs continue. It applies the interruption limit after the
+evidence becomes readable. Before uploading pending assessments, the worker
+saves the batch on the Mac. If acknowledgment is interrupted, it resends the
+same rows to the paired catalog and records the confirmed work once.
 The Mac saves a new scene
 description with its checkpoint before uploading it. It can retry the upload
 without analyzing the scene again. Display counts, cache reads, repeated uploads,

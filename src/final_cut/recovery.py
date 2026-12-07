@@ -2,6 +2,7 @@
 
 import contextlib
 import sqlite3
+import time
 from collections.abc import Collection, Iterator
 from contextvars import ContextVar
 from pathlib import Path
@@ -59,11 +60,15 @@ def _marker_paths(directory: Path, pattern: str) -> Iterator[Path]:
         yield from directory.glob(pattern)
 
 
-def reconcile_publications(db: sqlite3.Connection, state: Path) -> list[Path]:
+def reconcile_publications(
+    db: sqlite3.Connection, state: Path, only_job: str | None = None
+) -> tuple[list[Path], set[str]]:
     """Compare inodes before counting interruptions. Delete links only after the commit."""
     jobs = {
         row["job"]: (state / row["grant_id"], row["status"])
-        for row in db.execute("SELECT job,grant_id,status FROM jobs")
+        for row in db.execute(
+            "SELECT job,grant_id,status FROM jobs WHERE ? IS NULL OR job=?", (only_job, only_job)
+        )
     }
     markers = []
     # Read outstanding links from workers that used a dedicated recovery directory.
@@ -82,7 +87,10 @@ def reconcile_publications(db: sqlite3.Connection, state: Path) -> list[Path]:
                     ):
                         markers.append((link, job, phase, item))
 
+    if only_job is not None:
+        markers = [marker for marker in markers if marker[1] == only_job]
     deferred = set()
+    waiting = set()
     for link, job, phase, item in markers:
         if job not in jobs or phase not in _DIRECTORY:
             continue
@@ -98,7 +106,60 @@ def reconcile_publications(db: sqlite3.Connection, state: Path) -> list[Path]:
             continue
         except OSError:
             deferred.add(link)
+            waiting.add(job)
             continue
         if published:
             record_items(db, job, [(phase, item)])
-    return [link for link, _, _, _ in markers if link not in deferred]
+    return [link for link, _, _, _ in markers if link not in deferred], waiting
+
+
+WAITING_FOR_FILES = "Waiting to verify saved files on the Mac"
+
+
+def recover_jobs(db: sqlite3.Connection, state: Path, only_job: str | None = None) -> list[Path]:
+    links, waiting = reconcile_publications(db, state, only_job)
+    rows = db.execute(
+        """SELECT job, done, json_extract(CASE WHEN json_valid(request) THEN request ELSE '{}' END,
+                  '$.operation') AS operation,
+           job IN (SELECT job FROM pending_reel_previews) OR
+             json_type(CASE WHEN json_valid(result) THEN result ELSE '{}' END,
+                       '$._catalog_publication') IS 'object' AS retained,
+           job IN (SELECT job FROM pending_assessment_uploads) AS uploading FROM jobs
+           WHERE (status='running' OR (status='queued' AND stage=?))
+           AND (? IS NULL OR job=?)""",
+        (WAITING_FOR_FILES, only_job, only_job),
+    ).fetchall()
+    for row in rows:
+        job = row["job"]
+        retry_at = 0.0
+        if row["retained"]:
+            stage = "Resuming the saved result"
+        elif job in waiting:
+            # Revisit this interruption after storage is readable. Other jobs keep their turn.
+            stage = WAITING_FOR_FILES
+            retry_at = time.time() + 30
+        elif row["uploading"]:
+            stage = "Confirming saved assessments with the footage catalog"
+        else:
+            value = 0 if row["operation"] == "highlight_reel" else row["done"]
+            count = db.execute(
+                """INSERT INTO interruptions VALUES (?,?,1) ON CONFLICT(job) DO UPDATE SET
+                count=CASE WHEN checkpoint>=excluded.checkpoint THEN count+1 ELSE 1 END,
+                checkpoint=max(checkpoint, excluded.checkpoint) RETURNING count""",
+                (job, value),
+            ).fetchone()[0]
+            if count >= 3:
+                db.execute(
+                    """UPDATE jobs SET status='failed', finished_at=?,
+                    stage='Repeated worker interruptions. Check the Mac and submit again.'
+                    WHERE job=?""",
+                    (time.time(), job),
+                )
+                db.execute("DELETE FROM reel_checkpoints WHERE job=?", (job,))
+                continue
+            stage = "Resuming on Mac"
+        db.execute(
+            "UPDATE jobs SET status='queued',stage=?,catalog_retry_at=? WHERE job=?",
+            (stage, retry_at, job),
+        )
+    return links

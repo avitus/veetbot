@@ -77,6 +77,16 @@ class CatalogEdit(Strict):
     cuts: list[Row]
 
 
+class AssessmentUploads(NamedTuple):
+    prepare: Callable[[str, list[Row]], None]
+    acknowledge: Callable[[str, list[Row]], None]
+
+
+ASSESSMENT_UPLOADS: ContextVar[AssessmentUploads | None] = ContextVar(
+    "reel_assessment_uploads", default=None
+)
+
+
 class SceneDrafts(NamedTuple):
     load: Callable[[str], Row | None]
     save: Callable[[Row], None]
@@ -349,9 +359,15 @@ class FootageCatalog:
                 self.quality.setdefault(sweep.key(shot), {})[label] = spans, fields["method"]
                 if measured:
                     checkpoint(label, identity)
-            self.save("footage_quality", pending)
             if pending:
-                checkpoint(label, *(row.key for row in pending))
+                uploads = ASSESSMENT_UPLOADS.get()
+                if uploads:
+                    uploads.prepare(label, pending)
+                self.save("footage_quality", pending)
+                if uploads:
+                    uploads.acknowledge(label, pending)
+                else:
+                    checkpoint(label, *(row.key for row in pending))
             for identity in set(ids):
                 (pending_dir / identity).unlink(missing_ok=True)
 

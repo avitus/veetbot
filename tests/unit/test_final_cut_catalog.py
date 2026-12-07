@@ -958,3 +958,82 @@ def test_recovery_attributes_just_published_files_to_the_producing_reel(
             assert (
                 db.execute("SELECT count FROM interruptions WHERE job=?", (job,)).fetchone()[0] == 1
             )
+
+
+def test_pending_assessment_acknowledgment_survives_worker_exit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import json
+
+    from final_cut.catalog import key
+    from final_cut.jobs import EditJobs
+    from final_cut.protocol import HighlightReel
+
+    editor = Editor(tmp_path / "state", 0)
+    source = tmp_path / "originals"
+    source.mkdir()
+    grant = editor.select(source)["grant"]
+    editor.catalog_host = "paired"
+    choice = HighlightReel(operation="highlight_reel", grant=grant, seconds=1, catalog_only=True)
+    catalog = FootageCatalog(editor, grant, "paired", threading.Event(), lambda *_: None)
+    clip = Clip(
+        id="a" * 32,
+        name="one.mov",
+        fingerprint="source",
+        fps="10",
+        frames=15,
+        origin=0,
+        channels=0,
+        width=32,
+        height=32,
+    )
+    catalog.sources[clip.id] = "b" * 64
+    sweep = motion.MotionSweep(editor.state / grant, [clip])
+    shot = sweep.ranges[0]
+    interval = catalog.interval(shot, clip)
+    task = video_tasks.STABILITY
+    revision = catalog.revisions[task]
+    identity = key(task, revision, interval)
+    fields = {
+        **interval,
+        "task": task,
+        "revision": revision,
+        "method": "final_cut_tags_and_local_motion",
+        "spans": json.dumps([[shot.first, shot.end, "usable"]]),
+    }
+    staged = editor.state / grant / "catalog-pending" / identity
+    staged.parent.mkdir()
+    write_json(staged, fields)
+    received: dict[str, Any] = {}
+    sent = []
+
+    def send(cat: FootageCatalog, req: Exchange) -> dict[str, Any]:
+        if req.insert:
+            received.update((r.key, r.fields) for r in req.insert)
+            sent.append(req.insert)
+            if len(sent) == 1:
+                raise InterruptedError
+        return {k: received[k] for k in req.lookup if k in received}
+
+    monkeypatch.setattr(FootageCatalog, "send", send)
+
+    def build(*args: Any) -> dict[str, Any]:
+        catalog.assess(sweep, task, "stability")
+        return {"catalog": {"clips": 1}}
+
+    queue = EditJobs(editor, lambda _: {}, build)
+    job = queue.submit(choice)["job"]
+    with queue.db() as db:
+        db.execute("INSERT INTO interruptions VALUES (?,0,2)", (job,))
+    with pytest.raises(InterruptedError):
+        queue.run(job, choice, 0, {})
+    queue = EditJobs(editor, lambda _: {}, build)
+    assert queue.status(grant, job)["status"] == "queued"
+    with queue.db() as db:
+        row = db.execute("SELECT * FROM jobs WHERE job=?", (job,)).fetchone()
+    queue.process(row)
+    assert queue.status(grant, job)["status"] == "complete"
+    assert received == {identity: fields}
+    assert len(sent) == 2 and sent[0] == sent[1]
+    with queue.db() as db:
+        assert db.execute("SELECT count(*) FROM pending_assessment_uploads").fetchone()[0] == 0
