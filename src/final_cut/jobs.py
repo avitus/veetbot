@@ -12,12 +12,13 @@ import time
 import uuid
 from collections.abc import Callable, Iterator
 from contextvars import ContextVar
+from functools import partial
 from pathlib import Path
 from typing import Any, NamedTuple
 
 from final_cut import media
-from final_cut.catalog import CatalogEdit
-from final_cut.catalog_store import CatalogRejectedError, CatalogUnavailableError
+from final_cut.catalog import SCENE_DRAFTS, CatalogEdit, SceneDrafts
+from final_cut.catalog_store import CatalogRejectedError, CatalogUnavailableError, Row
 from final_cut.editor import (
     Editor,
     FolderSelectionPendingError,
@@ -79,7 +80,9 @@ def init_reel_checkpoints(db: sqlite3.Connection) -> None:
     db.execute("""CREATE TABLE IF NOT EXISTS reel_checkpoints (
         job TEXT NOT NULL REFERENCES jobs(job) ON DELETE CASCADE,
         phase TEXT NOT NULL, scope TEXT NOT NULL, done INTEGER NOT NULL,
-        PRIMARY KEY(job,phase,scope))""")
+        scene TEXT, PRIMARY KEY(job,phase,scope))""")
+    if columns and not migrate and "scene" not in columns:
+        db.execute("ALTER TABLE reel_checkpoints ADD COLUMN scene TEXT")
     if migrate:
         scope = "scope" if "scope" in columns else "''"
         db.execute(
@@ -149,8 +152,9 @@ class EditJobs:
                     OR CASE WHEN json_valid(result) THEN
                         json_type(result,'$._catalog_publication')='object' END)""")
             db.execute("""INSERT INTO interruptions SELECT job,
-                CASE WHEN EXISTS (SELECT 1 FROM reel_checkpoints c WHERE c.job=jobs.job)
-                     THEN 0 ELSE done END, 1 FROM jobs
+                CASE WHEN json_extract(CASE WHEN json_valid(request) THEN request ELSE '{}' END,
+                          '$.operation') = 'highlight_reel' THEN 0 ELSE done END, 1
+                FROM jobs
                 WHERE status='running' ON CONFLICT(job) DO UPDATE SET
                 count=CASE WHEN checkpoint>=excluded.checkpoint THEN count+1 ELSE 1 END,
                 checkpoint=max(checkpoint, excluded.checkpoint)""")
@@ -719,6 +723,26 @@ class EditJobs:
             self.update(job, "complete", ready_stage, result=outcome)
         return True
 
+    def load_scene(self, job: str, identity: str) -> Row | None:
+        with self.db() as db:
+            draft = db.execute(
+                "SELECT scene FROM reel_checkpoints WHERE job=? AND phase='scenes' AND scope=?",
+                (job, identity),
+            ).fetchone()
+        return Row.model_validate_json(draft["scene"]) if draft and draft["scene"] else None
+
+    def save_scene(self, job: str, row: Row) -> None:
+        # Stage the exact upload and its recovery credit together, before contacting the server.
+        with self.db() as db:
+            saved = db.execute(
+                """INSERT INTO reel_checkpoints(job,phase,scope,done,scene)
+                VALUES (?,'scenes',?,1,?) ON CONFLICT(job,phase,scope) DO UPDATE SET
+                scene=excluded.scene WHERE reel_checkpoints.scene IS NULL""",
+                (job, row.key, row.model_dump_json()),
+            )
+            if saved.rowcount:
+                db.execute("DELETE FROM interruptions WHERE job=?", (job,))
+
     def run(self, job: str, request: Work, done: int, result: Result) -> None:
         last_done: int | None = None
         last_total: int | None = None
@@ -793,6 +817,9 @@ class EditJobs:
                         db.execute("DELETE FROM interruptions WHERE job=?", (job,))
                 seen.update(fresh)
 
+            scene_token = SCENE_DRAFTS.set(
+                SceneDrafts(partial(self.load_scene, job), partial(self.save_scene, job))
+            )
             checkpoint_token = WORK_CHECKPOINT.set(checkpoint)
             token = media.JOB_STAGE.set(stage)
             recorder = STEP_RECORDER.set(record_step)
@@ -824,6 +851,7 @@ class EditJobs:
                 flush_steps()
                 _PENDING_STEPS.reset(pending_token)
                 WORK_CHECKPOINT.reset(checkpoint_token)
+                SCENE_DRAFTS.reset(scene_token)
                 STEP_RECORDER.reset(recorder)
                 media.JOB_STAGE.reset(token)
             return

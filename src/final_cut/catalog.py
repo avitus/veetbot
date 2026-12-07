@@ -8,8 +8,9 @@ import json
 import shutil
 import threading
 from collections.abc import Callable, Iterable, Iterator
+from contextvars import ContextVar
 from datetime import UTC, datetime
-from typing import Any
+from typing import Any, NamedTuple
 
 from final_cut import catalog_store, media, motion, stability, video_tasks
 from final_cut.catalog_store import LIMIT, Exchange, Row, Table
@@ -74,6 +75,14 @@ class CatalogStoppedError(Exception):
 class CatalogEdit(Strict):
     header: Row
     cuts: list[Row]
+
+
+class SceneDrafts(NamedTuple):
+    load: Callable[[str], Row | None]
+    save: Callable[[Row], None]
+
+
+SCENE_DRAFTS: ContextVar[SceneDrafts | None] = ContextVar("reel_scene_drafts", default=None)
 
 
 class FootageCatalog:
@@ -346,6 +355,7 @@ class FootageCatalog:
         grant = json.loads((self.editor.state / self.grant / "grant.json").read_bytes())
         if grant.get("catalog_notes_host") != self.host or not grant["share_notes"]:
             return
+        drafts = SCENE_DRAFTS.get()
         considered = 0
         for batch in itertools.batched(choices, LIMIT):
             shots = [Shot(clip=c["clip"], first=c["first"], end=c["end"]) for c in batch]
@@ -366,6 +376,11 @@ class FootageCatalog:
                 )
                 if identity in found:
                     continue
+                draft = drafts.load(identity) if drafts else None
+                if draft is not None:
+                    rows.append(draft)
+                    found[identity] = draft.fields
+                    continue
                 fields = self.interval(shot, sweep.clips[shot.clip])
                 try:
                     with (
@@ -385,11 +400,12 @@ class FootageCatalog:
                 fields["people_present"] = (
                     True if focus and focus[1] == "vision_faces_and_subject_detail" else None
                 )
-                rows.append(Row(key=identity, fields=fields))
+                row = Row(key=identity, fields=fields)
+                if drafts:
+                    drafts.save(row)
+                rows.append(row)
                 found[identity] = fields
             self.save("footage_scenes", rows)
-            if rows:
-                checkpoint("scenes", *(row.key for row in rows))
             self.scenes.extend((s, found[k]) for s, k in zip(shots, ids, strict=True) if k in found)
 
         completed("Described scenes", shot_counts([s for s, _ in self.scenes], "excerpt"))

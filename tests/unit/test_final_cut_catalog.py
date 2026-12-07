@@ -791,3 +791,83 @@ def test_replaying_cached_original_before_batch_ack_keeps_restart_budget(tmp_pat
     finally:
         WORK_CHECKPOINT.reset(token)
     assert recorded == []
+
+
+@pytest.mark.parametrize("server_committed", [True, False])
+def test_scene_survives_worker_exit_during_catalog_save(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, server_committed: bool
+) -> None:
+    import contextlib
+    import json
+
+    from final_cut.jobs import EditJobs
+    from final_cut.protocol import HighlightReel
+
+    editor = Editor(tmp_path / "state", 0)
+    source = tmp_path / "originals"
+    source.mkdir()
+    grant = editor.select(source)["grant"]
+    folder = editor.state / grant
+    config = json.loads((folder / "grant.json").read_bytes())
+    write_json(
+        folder / "grant.json", {**config, "catalog_notes_host": "paired", "share_notes": True}
+    )
+    clip = Clip(
+        id="a" * 32,
+        name="one.mov",
+        fingerprint="source",
+        fps="10",
+        frames=60,
+        origin=0,
+        channels=0,
+        width=32,
+        height=32,
+    )
+    sweep = motion.MotionSweep(folder, [clip])
+    shot = sweep.ranges[0]
+    catalog = FootageCatalog(editor, grant, "paired", threading.Event(), lambda *_: None)
+    catalog.sources[clip.id] = "b" * 64
+    notes = tmp_path / "notes"
+    notes.mkdir()
+    write_json(notes / "notes.json", {"audiovisual_observation": "Wide shot", "transcript": []})
+    analyses = []
+
+    @contextlib.contextmanager
+    def analyze(*args: Any, **kwargs: Any) -> Any:
+        analyses.append(shot)
+        yield notes
+
+    monkeypatch.setattr(editor, "catalog_excerpt", analyze)
+    uploads = []
+    saved: dict[str, Any] = {}
+
+    def exchange(req: Exchange) -> dict[str, Any]:
+        if req.insert:
+            uploads.append(req.insert)
+            if server_committed or len(uploads) > 1:
+                saved.update((row.key, row.fields) for row in req.insert)
+            if len(uploads) == 1:
+                raise InterruptedError
+        return {identity: saved[identity] for identity in req.lookup if identity in saved}
+
+    monkeypatch.setattr(catalog, "send", exchange)
+
+    def describe(*args: Any) -> dict[str, Any]:
+        catalog.describe([shot.model_dump()], sweep)
+        return {"catalog": {"clips": 1}}
+
+    request = HighlightReel(operation="highlight_reel", grant=grant, seconds=1, catalog_only=True)
+    queue = EditJobs(editor, lambda _: {}, describe)
+    job = queue.submit(request)["job"]
+    # The worker has one attempt left before startup marks the job failed.
+    with queue.db() as db:
+        db.execute("INSERT INTO interruptions VALUES (?,0,2)", (job,))
+    with pytest.raises(InterruptedError):
+        queue.run(job, request, 0, {})
+    queue = EditJobs(editor, lambda _: {}, describe)
+    assert queue.status(grant, job)["status"] == "queued"
+    queue.run(job, request, 0, {})
+    assert queue.status(grant, job)["status"] == "complete"
+    assert analyses == [shot]
+    assert len(uploads) == (1 if server_committed else 2)
+    assert uploads[-1] == uploads[0]

@@ -223,11 +223,21 @@ its requesting job across a worker restart.
 A new reel leaves a completed standalone choice available to its
 original caller. If the worker restarts
 while that picker is open, the receipt explains how to start a new reel.
-The worker resets the interruption count when it saves a new source digest,
-reusable assessment, or reviewed excerpt, or successfully publishes a pending
-assessment or new scene description. Cache reads, repeated uploads, and
-analysis gaps preserve the count. After three interruptions without a new checkpoint,
-the receipt reports failure. Check the Mac and resubmit the job. Once shutdown begins, new submissions
+An automatic reel resets its interruption count when it saves a new source
+digest, reusable assessment, scene description, or reviewed excerpt, or
+successfully publishes a pending assessment. The Mac saves a new scene
+description with its checkpoint before uploading it. It can retry the upload
+without analyzing the scene again. Display counts, cache reads, repeated uploads,
+and analysis gaps preserve the reel’s interruption count.
+
+A standalone excerpt batch checkpoints each reviewed range, including a range
+saved as a gap. Advancing that checkpoint resets its interruption count.
+After three interruptions without a new checkpoint, an unfinished job reports
+failure. Check the Mac and resubmit the job. A retained preview or verified edit
+awaiting catalog publication resumes acknowledgment separately from this limit.
+Successful acknowledgment completes the receipt. An expired or canceled folder
+choice can end a waiting job, and a rejected catalog publication leaves a
+verified edit available for retry. Once shutdown begins, new submissions
 receive a retry message. A graceful shutdown lets the active
 range or preview finish before releasing the worker socket. A folder change
 blocks publication for the old grant. An already running decoder can still

@@ -616,6 +616,25 @@ def test_dev_checkpoint_upgrades_keep_recorded_work(tmp_path: Path, scoped: bool
             db.execute("ALTER TABLE reel_checkpoints ADD COLUMN scope TEXT DEFAULT 'original'")
     queue = EditJobs(editor, lambda _: {})
     with queue.db() as db:
-        db.execute("INSERT INTO reel_checkpoints VALUES (?, 'focus', 'replacement', 1)", (job,))
+        db.execute(
+            "INSERT INTO reel_checkpoints(job,phase,scope,done) "
+            "VALUES (?, 'focus', 'replacement', 1)",
+            (job,),
+        )
         saved = dict(db.execute("SELECT scope,done FROM reel_checkpoints WHERE job=?", (job,)))
         assert saved == {"original" if scoped else "": 4, "replacement": 1}
+
+
+def test_reel_display_counts_cannot_reset_initial_restart_budget(tmp_path: Path) -> None:
+    from final_cut.protocol import HighlightReel
+
+    folder = tmp_path / "originals"
+    folder.mkdir()
+    editor = Editor(tmp_path / "state", 0)
+    grant = editor.select(folder)["grant"]
+    queue = EditJobs(editor, lambda _: {})
+    job = queue.submit(HighlightReel(operation="highlight_reel", grant=grant, seconds=2))["job"]
+    for done, expected in [(4, "queued"), (8, "queued"), (12, "failed")]:
+        queue.update(job, "running", "Checking saved measurements", done=done)
+        queue = EditJobs(editor, lambda _: {})
+        assert queue.status(grant, job)["status"] == expected
