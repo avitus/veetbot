@@ -262,6 +262,7 @@ class MotionSweep:
         self.lock = threading.Lock()
         self.rows: dict[tuple[str, int, int], RangeResult] = {}
         self.ranges: list[Shot] = []
+        self.progress: str | None = None
         self.storage_retry_after = 0.0
         self.too_large = False
         for clip in clips:
@@ -306,14 +307,19 @@ class MotionSweep:
         try:
             with editor.directory(grant) as (fd, _):
                 # Healthy ranges get a first pass before any problematic range is retried.
+                positions = {cid: i for i, cid in enumerate(self.clips, 1)}
                 for _ in range(3):
-                    for shot in self.ranges:
+                    for index, shot in enumerate(self.ranges, 1):
                         active()
                         key = self.key(shot)
                         row = self.rows.get(key)
                         if row and (row.measures or row.retry_after > time.time()):
                             continue
                         clip = self.clips[shot.clip]
+                        self.progress = (
+                            f"Measuring motion and audio · clip {positions[clip.id]} of "
+                            f"{len(self.clips)}, range {index} of {len(self.ranges)}"
+                        )
                         try:
                             with media.source(
                                 fd, clip.name, clip.fingerprint, clip.source_ctime_ns

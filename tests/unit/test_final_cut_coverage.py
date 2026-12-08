@@ -118,6 +118,9 @@ def test_selection_and_replacement_are_fenced_by_current_coverage(
     cut = Cut(operation="cut", grant=grant, shots=[shot])
     try:
         assert started.wait(5)
+        assert editor.coverage.scan_stage(grant, result["coverage"]) == (
+            "Sampling footage · clip 1 of 1 in this pass"
+        )
         for request in (rank, cut):
             assert dispatch(editor, request, picker)["status"] == "coverage_required"
     finally:

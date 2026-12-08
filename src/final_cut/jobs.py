@@ -11,24 +11,64 @@ import threading
 import time
 import uuid
 from collections.abc import Callable, Iterator
+from contextvars import ContextVar
+from functools import partial
 from pathlib import Path
-from typing import Any
+from typing import Any, NamedTuple
 
 from final_cut import media
-from final_cut.catalog import CatalogEdit
-from final_cut.catalog_store import CatalogRejectedError, CatalogUnavailableError
+from final_cut.catalog import (
+    ASSESSMENT_UPLOADS,
+    SCENE_DRAFTS,
+    AssessmentUploads,
+    CatalogEdit,
+    CatalogStoppedError,
+    FootageCatalog,
+    SceneDrafts,
+)
+from final_cut.catalog_store import CatalogRejectedError, CatalogUnavailableError, Row
 from final_cut.editor import (
     Editor,
     FolderSelectionPendingError,
     ReelSelectionPendingError,
     preview_verified,
 )
+from final_cut.progress import STEP_RECORDER, WORK_CHECKPOINT, quantity
 from final_cut.protocol import REQUEST, Cut, Excerpt, HighlightReel, ReviewExcerpts, Revision
+from final_cut.recovery import (
+    ARTIFACT_LINKS,
+    CONFIRMING_ASSESSMENTS,
+    WAITING_FOR_FILES,
+    ArtifactOwner,
+    record_items,
+    recover_jobs,
+    remove_links,
+)
 from final_cut.reel import ReelStage
 
 Work = ReviewExcerpts | Excerpt | Cut | Revision | HighlightReel
 Result = dict[str, Any]
 CATALOG_RETRY_SECONDS = 300
+_PENDING_STEPS: ContextVar[tuple[str, dict[str, str]] | None] = ContextVar(
+    "pending_edit_steps", default=None
+)
+
+
+class LiveProgress(NamedTuple):
+    job: str
+    stage: str
+    done: int | None
+    total: int | None
+
+
+def pending_steps(job: str) -> dict[str, str] | None:
+    bound = _PENDING_STEPS.get()
+    return bound[1] if bound and bound[0] == job else None
+
+
+def checkpoint_steps(job: str, result: Result) -> Result:
+    pending = pending_steps(job)
+    return {**result, "_pending_steps": dict(pending)} if pending else result
 
 
 def check_capacity(db: sqlite3.Connection, *, catalog: bool) -> None:
@@ -49,6 +89,26 @@ _PRUNE_RECEIPTS = f"""DELETE FROM jobs WHERE rowid IN (
     ORDER BY finished_at DESC, rowid DESC LIMIT -1 OFFSET 256)"""
 
 
+def init_reel_checkpoints(db: sqlite3.Connection) -> None:
+    columns = {r["name"]: r["pk"] for r in db.execute("PRAGMA table_info(reel_checkpoints)")}
+    migrate = bool(columns) and not columns.get("scope")
+    if migrate:
+        db.execute("ALTER TABLE reel_checkpoints RENAME TO previous_reel_checkpoints")
+    db.execute("""CREATE TABLE IF NOT EXISTS reel_checkpoints (
+        job TEXT NOT NULL REFERENCES jobs(job) ON DELETE CASCADE,
+        phase TEXT NOT NULL, scope TEXT NOT NULL, done INTEGER NOT NULL,
+        scene TEXT, PRIMARY KEY(job,phase,scope))""")
+    if columns and not migrate and "scene" not in columns:
+        db.execute("ALTER TABLE reel_checkpoints ADD COLUMN scene TEXT")
+    if migrate:
+        scope = "scope" if "scope" in columns else "''"
+        db.execute(
+            f"INSERT INTO reel_checkpoints(job,phase,scope,done) "
+            f"SELECT job,phase,{scope},done FROM previous_reel_checkpoints"
+        )
+        db.execute("DROP TABLE previous_reel_checkpoints")
+
+
 class EditJobs:
     def __init__(
         self,
@@ -64,6 +124,8 @@ class EditJobs:
         self.wake = threading.Event()
         self.stopping = threading.Event()
         self._admission = threading.Lock()
+        # One consumer publishes immutable snapshots for concurrent Activity readers.
+        self._live_progress: LiveProgress | None = None
         with self.db() as db:
             db.execute("BEGIN IMMEDIATE")
             db.execute("""CREATE TABLE IF NOT EXISTS jobs (
@@ -88,39 +150,42 @@ class EditJobs:
             db.execute("""CREATE TABLE IF NOT EXISTS reel_receipts (
                 handle TEXT PRIMARY KEY,
                 job TEXT NOT NULL REFERENCES jobs(job) ON DELETE CASCADE)""")
+            db.execute("""CREATE TABLE IF NOT EXISTS completed_steps (
+                job TEXT NOT NULL REFERENCES jobs(job) ON DELETE CASCADE,
+                title TEXT NOT NULL, detail TEXT NOT NULL, PRIMARY KEY(job,title))""")
             db.execute("""CREATE TABLE IF NOT EXISTS pending_reel_previews (
                 job TEXT PRIMARY KEY REFERENCES jobs(job) ON DELETE CASCADE,
                 outcome TEXT NOT NULL)""")
             db.execute("""DELETE FROM pending_reel_previews WHERE job NOT IN
                 (SELECT job FROM jobs WHERE status IN ('queued','running'))""")
+            init_reel_checkpoints(db)
             db.execute("""CREATE TABLE IF NOT EXISTS interruptions (
                 job TEXT PRIMARY KEY, checkpoint INTEGER NOT NULL, count INTEGER NOT NULL)""")
             db.execute("""DELETE FROM interruptions WHERE job NOT IN (
                 SELECT job FROM jobs WHERE status IN ('queued','running'))""")
-            # A retained result can be acknowledged without rerunning interrupted analysis.
-            db.execute("""UPDATE jobs SET status='queued', stage='Resuming the saved result'
-                WHERE status='running' AND (job IN (SELECT job FROM pending_reel_previews)
-                    OR CASE WHEN json_valid(result) THEN
-                        json_type(result,'$._catalog_publication')='object' END)""")
-            db.execute("""INSERT INTO interruptions SELECT job, done, 1 FROM jobs
-                WHERE status='running' ON CONFLICT(job) DO UPDATE SET
-                count=CASE WHEN checkpoint>=excluded.checkpoint THEN count+1 ELSE 1 END,
-                checkpoint=max(checkpoint, excluded.checkpoint)""")
-            db.execute(
-                """UPDATE jobs SET status='failed', finished_at=?,
-                stage='Repeated worker interruptions. Check the Mac and submit again.'
-                WHERE status='running' AND job IN (SELECT job FROM interruptions WHERE count>=3)""",
-                (time.time(),),
-            )
+            db.execute("""CREATE TABLE IF NOT EXISTS pending_assessment_uploads (
+                job TEXT PRIMARY KEY REFERENCES jobs(job) ON DELETE CASCADE,
+                label TEXT NOT NULL, payload TEXT NOT NULL,
+                replay_interruptions INTEGER NOT NULL DEFAULT 0)""")
+            if "replay_interruptions" not in {
+                r["name"] for r in db.execute("PRAGMA table_info(pending_assessment_uploads)")
+            }:
+                db.execute(
+                    "ALTER TABLE pending_assessment_uploads "
+                    "ADD COLUMN replay_interruptions INTEGER NOT NULL DEFAULT 0"
+                )
+            db.execute("""DELETE FROM pending_assessment_uploads WHERE job NOT IN
+                      (SELECT job FROM jobs WHERE status IN ('queued','running'))""")
+            published_links = recover_jobs(db, editor.state)
+            db.execute("""DELETE FROM reel_checkpoints WHERE job IN
+                (SELECT job FROM jobs WHERE status IN ('complete','gaps','failed'))""")
             db.execute(_PRUNE_RECEIPTS, (self.editor.recorded_grant(),))
-            db.execute(
-                "UPDATE jobs SET status='queued', stage='Resuming on Mac' WHERE status='running'"
-            )
+        remove_links(published_links)
         self.thread = threading.Thread(target=self.consume, daemon=True, name="edit-jobs")
 
     @contextlib.contextmanager
-    def db(self) -> Iterator[sqlite3.Connection]:
-        with contextlib.closing(sqlite3.connect(self.path)) as db, db:
+    def db(self, *, timeout: float = 5.0) -> Iterator[sqlite3.Connection]:
+        with contextlib.closing(sqlite3.connect(self.path, timeout=timeout)) as db, db:
             db.execute("PRAGMA foreign_keys=ON")
             db.row_factory = sqlite3.Row
             yield db
@@ -242,6 +307,7 @@ class EditJobs:
 
     def status(self, grant: str, job: str, *, public: bool = False) -> Result:
         with self.editor.receipt_lock(grant), self.db() as db:
+            db.execute("BEGIN")
             row = db.execute(
                 "SELECT * FROM jobs WHERE job=coalesce("
                 "(SELECT job FROM reel_receipts WHERE handle=?),?) AND grant_id=?",
@@ -252,6 +318,41 @@ class EditJobs:
             result = json.loads(row["result"])
             publishing = result.pop("_catalog_publication", None) is not None
             view = {key: row[key] for key in ("status", "stage", "done", "total")}
+            steps = dict(
+                db.execute(
+                    "SELECT title, detail FROM completed_steps WHERE job=? ORDER BY rowid",
+                    (row["job"],),
+                )
+            )
+            steps.update(result.pop("_pending_steps", {}))
+            live = self._live_progress
+            if live and live.job == row["job"] and row["status"] == "running":
+                view["stage"] = live.stage
+                if live.done is not None:
+                    view["done"] = live.done
+                if live.total is not None:
+                    view["total"] = live.total
+            # The acknowledged catalog key and clip counts are already durable in the result.
+            if (
+                row["status"] == "complete"
+                and result.get("catalog_edit")
+                and "selected_shots" in result
+            ):
+                steps["Published edit"] = quantity(result["selected_shots"], "shot")
+            if steps:
+                view["completed_steps"] = [
+                    {"title": title, "detail": detail} for title, detail in steps.items()
+                ]
+            if publishing or row["status"] == "complete":
+                if "selected_shots" in result and "selected_clips" in result:
+                    counts = (
+                        f"{quantity(result['selected_shots'], 'shot')} from "
+                        f"{quantity(result['selected_clips'], 'clip')}"
+                    )
+                    if " · " not in view["stage"]:
+                        view["stage"] += f" · {counts}"
+                elif isinstance(result.get("catalog"), dict) and "clips" in result["catalog"]:
+                    view["stage"] += f" · {quantity(result['catalog']['clips'], 'clip')} cataloged"
             view["gap_count"] = len(result.get("gaps", []))
             if public:
                 if "preview" in result and (
@@ -378,7 +479,11 @@ class EditJobs:
 
     def process(self, row: sqlite3.Row) -> None:
         job = row["job"]
+        pending: dict[str, str] = {}
+        token = _PENDING_STEPS.set((job, pending))
         try:
+            result = json.loads(row["result"])
+            pending.update(result.get("_pending_steps", {}))
             request = REQUEST.validate_json(row["request"])
             if not isinstance(request, (ReviewExcerpts, Excerpt, Cut, Revision, HighlightReel)):
                 raise ValueError("Invalid stored editing job.")
@@ -408,7 +513,17 @@ class EditJobs:
                     result={},
                 )
                 return
-            self.run(job, request, row["done"], json.loads(row["result"]))
+            if row["stage"] == WAITING_FOR_FILES:
+                with self.db() as db:
+                    db.execute("BEGIN IMMEDIATE")
+                    links = recover_jobs(db, self.editor.state, job)
+                remove_links(links)
+                return
+            if isinstance(request, HighlightReel) and request.grant and self.editor.catalog_host:
+                self.retry_assessment_upload(job, request.grant, self.editor.catalog_host)
+            self.run(job, request, row["done"], result)
+        except CatalogStoppedError:
+            self.update(job, "queued", "Resuming on Mac")
         except ReelSelectionPendingError:
             self.update(job, "queued", "Waiting for folder selection")
             # The picker row normally commits before this read. Avoid spinning during admission.
@@ -418,9 +533,16 @@ class EditJobs:
             with self.db() as db:
                 deferred = db.execute(
                     """UPDATE jobs SET status='queued', stage='Waiting for folder selection',
-                    catalog_retry_at=? WHERE job=? AND status IN ('running','queued') AND job IN
+                    catalog_retry_at=?, result=json_patch(result,?),
+                    done=coalesce(?,done), total=coalesce(?,total) WHERE job=?
+                    AND status IN ('running','queued') AND job IN
                     (SELECT job FROM pending_reel_previews)""",
-                    (time.time() + 1, job),
+                    (
+                        time.time() + 1,
+                        json.dumps(checkpoint_steps(job, {})),
+                        *self.live_counts(job),
+                        job,
+                    ),
                 ).rowcount
             if not deferred:
                 self.update(
@@ -439,9 +561,16 @@ class EditJobs:
                         else "Waiting for the footage catalog. Check the Mac pairing."
                     )
                     db.execute(
-                        "UPDATE jobs SET status='queued', stage=?, catalog_retry_at=? "
+                        "UPDATE jobs SET status='queued', stage=?, catalog_retry_at=?, "
+                        "result=?,done=coalesce(?,done),total=coalesce(?,total) "
                         "WHERE job=? AND status IN ('queued','running')",
-                        (stage, time.time() + CATALOG_RETRY_SECONDS, job),
+                        (
+                            stage,
+                            time.time() + CATALOG_RETRY_SECONDS,
+                            json.dumps(checkpoint_steps(job, saved)),
+                            *self.live_counts(job),
+                            job,
+                        ),
                     )
                     return
             if publishing:
@@ -466,6 +595,13 @@ class EditJobs:
                 "failed",
                 "Check the selected folder, local editor and free disk space. Submit again.",
             )
+        finally:
+            self._live_progress = None
+            _PENDING_STEPS.reset(token)
+
+    def live_counts(self, job: str) -> tuple[int | None, int | None]:
+        live = self._live_progress
+        return (live.done, live.total) if live and live.job == job else (None, None)
 
     def update(
         self,
@@ -477,10 +613,14 @@ class EditJobs:
         total: int | None = None,
         result: Result | None = None,
     ) -> bool:
+        live = self._live_progress
+        if live and live.job == job:
+            done = live.done if done is None else done
+            total = live.total if total is None else total
         with self.db() as db:
+            db.execute("BEGIN IMMEDIATE")
             if status == "failed":
                 # A folder picker can interrupt either dispatch or acknowledgment after rendering.
-                db.execute("BEGIN IMMEDIATE")
                 retained = db.execute(
                     f"SELECT 1 FROM jobs WHERE job=? AND {_HAS_PUBLICATION}", (job,)
                 ).fetchone()
@@ -488,6 +628,14 @@ class EditJobs:
                     status = "gaps"
                     stage = "Preview ready. Check the folder and pairing, then retry publication."
                     result = None
+            if pending_steps(job):
+                if result is None:
+                    stored = db.execute("SELECT result FROM jobs WHERE job=?", (job,)).fetchone()
+                    if stored is None:
+                        return False
+                    result = json.loads(stored["result"])
+                assert result is not None
+                result = checkpoint_steps(job, result)
             changed = db.execute(
                 """UPDATE jobs SET status=?, stage=?, done=coalesce(?,done),
                        total=coalesce(?,total), result=coalesce(?,result),
@@ -505,8 +653,12 @@ class EditJobs:
             )
             if status in {"complete", "gaps", "failed"}:
                 db.execute("DELETE FROM pending_reel_previews WHERE job=?", (job,))
+                db.execute("DELETE FROM reel_checkpoints WHERE job=?", (job,))
+                db.execute("DELETE FROM pending_assessment_uploads WHERE job=?", (job,))
                 db.execute("DELETE FROM interruptions WHERE job=?", (job,))
                 db.execute(_PRUNE_RECEIPTS, (self.editor.recorded_grant(),))
+            if changed.rowcount and live and live.job == job:
+                self._live_progress = None
             return changed.rowcount > 0
 
     def retain_catalog_edit(self, job: str, grant: str, outcome: Result, edit: CatalogEdit) -> None:
@@ -593,18 +745,141 @@ class EditJobs:
             self.update(job, "complete", ready_stage, result=outcome)
         return True
 
+    def prepare_assessment_upload(self, job: str, label: str, rows: list[Row]) -> None:
+        with self.db() as db:
+            db.execute(
+                "INSERT INTO pending_assessment_uploads(job,label,payload) VALUES (?,?,?)",
+                (job, label, json.dumps([row.model_dump() for row in rows])),
+            )
+
+    def acknowledge_assessment_upload(self, job: str, label: str, rows: list[Row]) -> None:
+        with self.db() as db:
+            record_items(db, job, [(label, row.key) for row in rows])
+            db.execute("DELETE FROM pending_assessment_uploads WHERE job=?", (job,))
+
+    def retry_assessment_upload(self, job: str, grant: str, host: str) -> None:
+        with self.db() as db:
+            pending = db.execute(
+                "SELECT label,payload FROM pending_assessment_uploads WHERE job=?", (job,)
+            ).fetchone()
+        if pending is None:
+            return
+        rows = [Row.model_validate(row) for row in json.loads(pending["payload"])]
+        if not self.update(job, "running", CONFIRMING_ASSESSMENTS, done=0, total=len(rows)):
+            return
+        self.editor.active(grant)
+        catalog = FootageCatalog(self.editor, grant, host, self.stopping, lambda *_: None)
+        confirmed, _ = catalog.save_assessments(rows)
+        self.acknowledge_assessment_upload(job, pending["label"], confirmed)
+
+    def load_scene(self, job: str, identity: str) -> Row | None:
+        with self.db() as db:
+            draft = db.execute(
+                "SELECT scene FROM reel_checkpoints WHERE job=? AND phase='scenes' AND scope=?",
+                (job, identity),
+            ).fetchone()
+        return Row.model_validate_json(draft["scene"]) if draft and draft["scene"] else None
+
+    def save_scene(self, job: str, row: Row) -> None:
+        # Stage the exact upload and its recovery credit together, before contacting the server.
+        with self.db() as db:
+            saved = db.execute(
+                """INSERT INTO reel_checkpoints(job,phase,scope,done,scene)
+                VALUES (?,'scenes',?,1,?) ON CONFLICT(job,phase,scope) DO UPDATE SET
+                scene=excluded.scene WHERE reel_checkpoints.scene IS NULL""",
+                (job, row.key, row.model_dump_json()),
+            )
+            if saved.rowcount:
+                db.execute("DELETE FROM interruptions WHERE job=?", (job,))
+
     def run(self, job: str, request: Work, done: int, result: Result) -> None:
+        last_done: int | None = None
+        last_total: int | None = None
+
         def stage(text: str, done: int | None = None, total: int | None = None) -> None:
-            self.update(job, "running", text, done=done, total=total)
+            nonlocal last_done, last_total
+            if done is not None:
+                last_done = done
+            if total is not None:
+                last_total = total
+            self._live_progress = LiveProgress(job, text, last_done, last_total)
 
         if isinstance(request, HighlightReel):
             if self.build_reel is None or request.grant is None:
                 raise ValueError("Cannot run the stored highlight reel.")
             if not self.update(job, "running", "Starting reel", done=0, total=0):
                 return
+
+            recorded: dict[str, str] = {}
+
+            inherited = pending_steps(job)
+            pending: dict[str, str] = {} if inherited is None else inherited
+            pending.update(result.get("_pending_steps", {}))
+
+            def flush_steps() -> None:
+                if not pending and last_done is None and last_total is None:
+                    return
+                with contextlib.suppress(sqlite3.Error):
+                    with self.db(timeout=0) as db:
+                        db.executemany(
+                            """INSERT INTO completed_steps(job,title,detail)
+                            SELECT job,?,? FROM jobs WHERE job=? AND status='running'
+                            ON CONFLICT(job,title) DO UPDATE SET detail=excluded.detail
+                            WHERE detail != excluded.detail""",
+                            [(t, d, job) for t, d in pending.items()],
+                        )
+                        db.execute(
+                            """UPDATE jobs SET result=json_remove(result, '$._pending_steps'),
+                            done=coalesce(?,done), total=coalesce(?,total)
+                            WHERE job=? AND status='running'""",
+                            (last_done, last_total, job),
+                        )
+                    recorded.update(pending)
+                    pending.clear()
+
+            def record_step(title: str, detail: str) -> None:
+                if recorded.get(title) == detail and not pending:
+                    return
+                pending[title] = detail
+                if not media.in_reply_budget():
+                    flush_steps()
+
+            with self.db() as db:
+                seen = {
+                    (row["phase"], row["scope"])
+                    for row in db.execute(
+                        "SELECT phase,scope FROM reel_checkpoints WHERE job=?", (job,)
+                    )
+                }
+
+            def checkpoint(phase: str, items: tuple[str, ...]) -> None:
+                fresh = {(phase, item) for item in items if (phase, item) not in seen}
+                if fresh:
+                    with self.db() as db:
+                        record_items(db, job, fresh)
+                    seen.update(fresh)
+                if phase in {"original_digest", "excerpts", "focus", "stability"}:
+                    remove_links([owner.marker(phase, item) for item in items])
+
+            owner = ArtifactOwner(self.editor.state / request.grant, job)
+            links_token = ARTIFACT_LINKS.set(owner)
+            upload_token = ASSESSMENT_UPLOADS.set(
+                AssessmentUploads(
+                    partial(self.prepare_assessment_upload, job),
+                    partial(self.acknowledge_assessment_upload, job),
+                )
+            )
+            scene_token = SCENE_DRAFTS.set(
+                SceneDrafts(partial(self.load_scene, job), partial(self.save_scene, job))
+            )
+            checkpoint_token = WORK_CHECKPOINT.set(checkpoint)
             token = media.JOB_STAGE.set(stage)
+            recorder = STEP_RECORDER.set(record_step)
+            pending_token = _PENDING_STEPS.set((job, pending))
             try:
                 outcome = self.build_reel(request, job, stage, self.stopping)
+                if outcome is not None:
+                    outcome = checkpoint_steps(job, outcome)
                 if outcome is None:
                     self.update(job, "queued", "Resuming on Mac")
                 elif "preview" in outcome or (request.catalog_only and "catalog" in outcome):
@@ -625,12 +900,19 @@ class EditJobs:
                 else:
                     self.update(job, "failed", outcome["stage"], result=outcome)
             finally:
+                flush_steps()
+                _PENDING_STEPS.reset(pending_token)
+                WORK_CHECKPOINT.reset(checkpoint_token)
+                SCENE_DRAFTS.reset(scene_token)
+                ASSESSMENT_UPLOADS.reset(upload_token)
+                ARTIFACT_LINKS.reset(links_token)
+                STEP_RECORDER.reset(recorder)
                 media.JOB_STAGE.reset(token)
             return
 
         review = isinstance(request, (ReviewExcerpts, Excerpt))
         self.editor.active(request.grant)
-        stage("Reviewing excerpts" if review else "Rendering preview")
+        self.update(job, "running", "Reviewing excerpts" if review else "Rendering preview")
         token = media.JOB_STAGE.set(stage)
         try:
             if isinstance(request, ReviewExcerpts):
@@ -681,6 +963,7 @@ class EditJobs:
                     result=result,
                 )
         finally:
+            self._live_progress = None
             media.JOB_STAGE.reset(token)
 
     def close(self) -> None:

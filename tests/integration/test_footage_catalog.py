@@ -270,6 +270,10 @@ async def test_catalog_job_hands_a_reel_to_the_renderer_with_chat_closed(
                             "job_status", {"grant": grant, "job": job}
                         )
                         assert isinstance(parked, CallToolResult) and parked.structured_content
+                        assert (
+                            parked.structured_content["completed_steps"][-1]["title"]
+                            == "Verified preview"
+                        )
                         parked_result = parked.structured_content["result"]
                         assert preview_verified(editor.state / grant / parked_result["version"])
                         assert "_catalog_publication" not in parked_result
@@ -299,6 +303,17 @@ async def test_catalog_job_hands_a_reel_to_the_renderer_with_chat_closed(
                 if failures:
                     raise failures[0]
                 assert state["status"] == "complete", state
+                titles = [s["title"] for s in state["completed_steps"]]
+                assert len(set(titles)) == len(titles)
+                assert [t for t in titles if t != "Checked saved measurements"][:4] == [
+                    "Scanned folder",
+                    "Identified originals",
+                    "Sampled footage",
+                    "Measured motion and audio",
+                ]
+                assert titles[-1] == (
+                    "Published edit" if name == "highlight_reel" else "Cataloged footage"
+                )
                 assert len(analyses) == 4  # A fresh cut reused the catalog-only job.
                 assert state["result"]["catalog"]["described_clips"] == 2
                 if name == "highlight_reel":

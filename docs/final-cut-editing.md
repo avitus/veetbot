@@ -182,8 +182,24 @@ runs one queued job at a time. You can use another chat while it works.
 
 On the editing Mac, the progress link opens the job in Chat’s Activity panel.
 When a conversation has several editing jobs, use the task menu to switch between
-them. The card shows the number of ranges processed during excerpt review,
-any reported gaps, and the current stage during rendering and verification.
+them. While a reel is running, Activity shows the current file number and clips found during
+discovery, the clip or range being analyzed, and how many excerpts and distinct
+source clips are under review. Rendering and verification show how many shots
+and source clips make up the preview. A catalog-only receipt shows the number
+of clips cataloged.
+
+**Completed steps** lists milestones after the worker saves them. Reopening
+Activity shows the same history, including work saved before a failure. The
+current stage and its counts come directly from the running worker. During
+timed media work, they can advance before a milestone appears in the history.
+If progress storage is busy, the worker retries at the next milestone and
+includes outstanding steps when it saves the verified edit, final result, or
+clean-stop checkpoint. A folder-selection wait retains the latest counts.
+Retries update the same step. Restored range counts include each copy of
+identical footage. **Published edit** appears once the job receipt records the
+catalog’s acknowledgment. Older receipts show the history their worker recorded.
+The card also shows any reported gaps.
+
 The completed render has a **Play verified preview** link. Reopening the panel
 reads the current state again. For a standalone excerpt review, say “Use the
 completed review to choose the shots.” Chat can retrieve
@@ -207,8 +223,32 @@ its requesting job across a worker restart.
 A new reel leaves a completed standalone choice available to its
 original caller. If the worker restarts
 while that picker is open, the receipt explains how to start a new reel.
-After three worker interruptions without a new checkpoint, the receipt reports
-failure. Check the Mac and resubmit the job. Once shutdown begins, new submissions
+An automatic reel resets its interruption count when it saves a new source
+digest, reusable assessment, scene description, or reviewed excerpt, or
+successfully publishes a pending assessment. On restart the Mac checks which
+local files this reel actually published before it counts the interruption. A
+temporary hard link beside each new artifact identifies the reel that wrote it.
+If a link cannot be inspected, the worker queues that reel and rechecks the
+file while other jobs continue. It applies the interruption limit after the
+evidence becomes readable. Before uploading pending assessments, the worker
+saves the batch on the Mac. If acknowledgment is interrupted, it resends the
+same rows to the paired catalog and checks the stored fields before recording
+each matching row. If an owner corrected a range during upload, the reel uses
+the stored correction for that range and continues with the other results. Three
+worker exits during retries of the same batch end the job and release the queue.
+The Mac saves a new scene
+description with its checkpoint before uploading it. It can retry the upload
+without analyzing the scene again. Display counts, cache reads, repeated uploads,
+and analysis gaps preserve the reel’s interruption count.
+
+A standalone excerpt batch checkpoints each reviewed range, including a range
+saved as a gap. Advancing that checkpoint resets its interruption count.
+After three interruptions without a new checkpoint, an unfinished job reports
+failure. Check the Mac and resubmit the job. A retained preview or verified edit
+awaiting catalog publication resumes acknowledgment separately from this limit.
+Successful acknowledgment completes the receipt. An expired or canceled folder
+choice can end a waiting job, and a rejected catalog publication leaves a
+verified edit available for retry. Once shutdown begins, new submissions
 receive a retry message. A graceful shutdown lets the active
 range or preview finish before releasing the worker socket. A folder change
 blocks publication for the old grant. An already running decoder can still

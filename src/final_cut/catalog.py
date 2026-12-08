@@ -8,14 +8,16 @@ import json
 import shutil
 import threading
 from collections.abc import Callable, Iterable, Iterator
+from contextvars import ContextVar
 from datetime import UTC, datetime
-from typing import Any
+from typing import Any, NamedTuple
 
 from final_cut import catalog_store, media, motion, stability, video_tasks
 from final_cut.catalog_store import LIMIT, Exchange, Row, Table
 from final_cut.coverage import inventory_ids
 from final_cut.editor import Editor, ReelSelectionPendingError, write_json
 from final_cut.plan import Clip, Shot, Strict
+from final_cut.progress import checkpoint, completed, quantity, shot_counts
 from final_cut.protocol import Cut, HighlightReel
 from final_cut.screening_revision import motion_revision
 from task_library.video import Span, checked_spans
@@ -75,6 +77,36 @@ class CatalogEdit(Strict):
     cuts: list[Row]
 
 
+class AssessmentUploads(NamedTuple):
+    prepare: Callable[[str, list[Row]], None]
+    acknowledge: Callable[[str, list[Row]], None]
+
+
+ASSESSMENT_UPLOADS: ContextVar[AssessmentUploads | None] = ContextVar(
+    "reel_assessment_uploads", default=None
+)
+
+
+class SceneDrafts(NamedTuple):
+    load: Callable[[str], Row | None]
+    save: Callable[[Row], None]
+
+
+SCENE_DRAFTS: ContextVar[SceneDrafts | None] = ContextVar("reel_scene_drafts", default=None)
+
+
+def read_assessment(fields: dict[str, Any], expected: dict[str, Any]) -> tuple[list[Span], str]:
+    if any(fields[k] != expected[k] for k in ("sha256", "fps", "first", "end", "task", "revision")):
+        raise ValueError("The saved assessment belongs to another range or revision.")
+    method = fields["method"]
+    if not isinstance(method, str):
+        raise ValueError("Invalid assessment method.")
+    spans = checked_spans(
+        [Span(*r) for r in json.loads(fields["spans"])], expected["first"], expected["end"]
+    )
+    return spans, method
+
+
 class FootageCatalog:
     def __init__(
         self,
@@ -110,7 +142,8 @@ class FootageCatalog:
             except catalog_store.CatalogUnavailableError:
                 if attempt == 2:
                     raise
-                self.stage("Waiting for the footage catalog server", 0, 0)
+                batch = quantity(len(request.lookup or request.insert), "row")
+                self.stage(f"Waiting for the footage catalog server · {batch} in this batch", 0, 0)
                 if self.stopping.wait(10):
                     raise CatalogStoppedError from None
         raise AssertionError("Unreachable catalog retry state.")
@@ -120,6 +153,29 @@ class FootageCatalog:
             # Identical originals may occur under two names in the same folder.
             distinct = {row.key: row for row in batch}
             self.send(Exchange(table=table, insert=list(distinct.values())))
+
+    def save_assessments(
+        self, rows: list[Row]
+    ) -> tuple[list[Row], dict[str, tuple[list[Span], str]]]:
+        distinct = {row.key: row for row in rows}
+        stored = self.send(
+            Exchange(table="footage_quality", insert=list(distinct.values()), lookup=list(distinct))
+        )
+        if stored.keys() != distinct.keys():
+            raise catalog_store.CatalogUnavailableError("Incomplete assessment acknowledgment.")
+        confirmed = []
+        corrections = {}
+        for identity, row in distinct.items():
+            fields = stored[identity]
+            if json.dumps(fields, sort_keys=True) == json.dumps(row.fields, sort_keys=True):
+                confirmed.append(row)
+            else:
+                # Keep the owner's authoritative assessment for this range and revision.
+                try:
+                    corrections[identity] = read_assessment(fields, row.fields)
+                except (TypeError, KeyError, ValueError) as exc:
+                    raise catalog_store.CatalogRejectedError("Invalid stored assessment.") from exc
+        return confirmed, corrections
 
     def identify(self, inventory: dict[str, Any]) -> None:
         ids = inventory_ids(inventory)
@@ -134,6 +190,9 @@ class FootageCatalog:
             def rows() -> Iterator[Row]:
                 for i, cid in enumerate(ids):
                     self.check()
+                    self.stage(
+                        f"Identifying original footage · clip {i + 1} of {len(ids)}", i, len(ids)
+                    )
                     clip = clips[cid]
                     cache = project / "source-digests" / cid
                     with media.source(
@@ -156,9 +215,13 @@ class FootageCatalog:
                                 media.source(fd, clip.name, clip.fingerprint, clip.source_ctime_ns),
                             ):
                                 cache.parent.mkdir(exist_ok=True)
-                                write_json(cache, [digest, recorded, date_source])
+                                write_json(
+                                    cache,
+                                    [digest, recorded, date_source],
+                                    recovery=("original_digest", cid),
+                                )
+                            checkpoint("original_digest", cid)
                     self.sources[cid] = digest
-                    self.stage("Identifying original footage", i + 1, len(ids))
                     yield Row(
                         key=cid,
                         fields={
@@ -192,9 +255,17 @@ class FootageCatalog:
         missing = (
             s for s in sweep.ranges if not ((row := sweep.rows.get(sweep.key(s))) and row.measures)
         )
-        for batch in itertools.batched(missing, LIMIT):
+        checked = restored = 0
+        for i, batch in enumerate(itertools.batched(missing, LIMIT)):
+            self.stage(
+                f"Checking saved measurements · {quantity(i * LIMIT, 'range')} checked, "
+                f"{quantity(len(sweep.clips), 'clip')} in folder",
+                i * LIMIT,
+                0,
+            )
             keys = [self.motion_key(s, sweep.clips[s.clip]) for s in batch]
             found = self.send(Exchange(table="footage_motion", lookup=keys))
+            checked += len(batch)
             for shot, identity in zip(batch, keys, strict=True):
                 if identity in found:
                     fields = found[identity]
@@ -202,29 +273,45 @@ class FootageCatalog:
                         {name: fields[name] for name in motion.Measures.model_fields}
                     )
                     sweep.rows[sweep.key(shot)] = motion.RangeResult(attempts=1, measures=measures)
+                    restored += 1
 
+        if checked:
+            completed(
+                "Checked saved measurements", f"{restored} of {quantity(checked, 'range')} restored"
+            )
         self.restored_sweep = sweep
 
     def build(self, sweep: motion.MotionSweep) -> dict[str, Any]:
         _, pool, _ = sweep.snapshot()
-        self.save(
-            "footage_motion",
-            (
+        for i, batch in enumerate(itertools.batched(pool, LIMIT)):
+            self.stage(
+                f"Saving motion measurements · {i * LIMIT} of {len(pool)} ranges saved, "
+                f"{quantity(len(sweep.clips), 'clip')} in folder",
+                i * LIMIT,
+                len(pool),
+            )
+            rows = [
                 Row(
-                    key=self.motion_key(s, sweep.clips[s.clip]),
+                    key=self.motion_key(shot, sweep.clips[shot.clip]),
                     fields={
-                        **self.interval(s, sweep.clips[s.clip]),
-                        **m.model_dump(),
+                        **self.interval(shot, sweep.clips[shot.clip]),
+                        **measures.model_dump(),
                         "revision": motion_revision(),
                     },
                 )
-                for s, m in pool
-            ),
-        )
+                for shot, measures in batch
+            ]
+            self.save("footage_motion", rows)
+        completed("Saved motion measurements", quantity(len(pool), "range"))
         for name, label in ((video_tasks.FOCUS, "focus"), (video_tasks.STABILITY, "stability")):
             self.assess(sweep, name, label)
+            measured = sum(label in row for row in self.quality.values())
+            completed(
+                f"Checked {label}",
+                f"{measured} of {quantity(len(sweep.ranges), 'range')} measured across "
+                f"{quantity(len(sweep.clips), 'clip')}",
+            )
         choices = motion.shortlist(pool, limit=len(self.sources))
-        self.stage("Describing representative scenes", 0, len(choices))
         self.describe(choices, sweep)
         gaps = (
             {"clip": shot.clip, "first": shot.first, "end": shot.end, "assessment": label}
@@ -247,6 +334,7 @@ class FootageCatalog:
         pending_dir = self.editor.state / self.grant / "catalog-pending"
         pending_dir.mkdir(exist_ok=True)
         done = 0
+        positions = {cid: i for i, cid in enumerate(sweep.clips, 1)}
         for batch in itertools.batched(sweep.ranges, LIMIT):
             intervals = [self.interval(s, sweep.clips[s.clip]) for s in batch]
             ids = [key(name, revision, interval) for interval in intervals]
@@ -255,7 +343,13 @@ class FootageCatalog:
             for shot, interval, identity in zip(batch, intervals, ids, strict=True):
                 self.check()
                 done += 1
-                self.stage(f"Cataloging {label}", done, len(sweep.ranges))
+                self.stage(
+                    f"Cataloging {label} · clip {positions[shot.clip]} of {len(positions)}, "
+                    f"range {done} of {len(sweep.ranges)}",
+                    done - 1,
+                    len(sweep.ranges),
+                )
+                measured = False
                 if identity not in found:
                     path = pending_dir / identity
                     if path.exists():
@@ -283,21 +377,28 @@ class FootageCatalog:
                         }
                         if video_tasks.reusable_assessment(fields["method"]):
                             with self.editor.grant_lock(self.grant):
-                                write_json(path, fields)
+                                write_json(path, fields, recovery=(label, identity))
+                            measured = True
                     if video_tasks.reusable_assessment(fields["method"]):
                         pending.append(Row(key=identity, fields=fields))
                     found[identity] = fields
-                fields = found[identity]
-                if any(
-                    fields[k] != v
-                    for k, v in {**interval, "task": name, "revision": revision}.items()
-                ):
-                    raise ValueError("The saved assessment belongs to another range or revision.")
-                spans = checked_spans(
-                    [Span(*r) for r in json.loads(fields["spans"])], shot.first, shot.end
+                self.quality.setdefault(sweep.key(shot), {})[label] = read_assessment(
+                    found[identity], {**interval, "task": name, "revision": revision}
                 )
-                self.quality.setdefault(sweep.key(shot), {})[label] = spans, fields["method"]
-            self.save("footage_quality", pending)
+                if measured:
+                    checkpoint(label, identity)
+            if pending:
+                uploads = ASSESSMENT_UPLOADS.get()
+                if uploads:
+                    uploads.prepare(label, pending)
+                confirmed, corrections = self.save_assessments(pending)
+                for shot, identity in zip(batch, ids, strict=True):
+                    if identity in corrections:
+                        self.quality[sweep.key(shot)][label] = corrections[identity]
+                if uploads:
+                    uploads.acknowledge(label, confirmed)
+                else:
+                    checkpoint(label, *(row.key for row in confirmed))
             for identity in set(ids):
                 (pending_dir / identity).unlink(missing_ok=True)
 
@@ -305,6 +406,8 @@ class FootageCatalog:
         grant = json.loads((self.editor.state / self.grant / "grant.json").read_bytes())
         if grant.get("catalog_notes_host") != self.host or not grant["share_notes"]:
             return
+        drafts = SCENE_DRAFTS.get()
+        considered = 0
         for batch in itertools.batched(choices, LIMIT):
             shots = [Shot(clip=c["clip"], first=c["first"], end=c["end"]) for c in batch]
             ids = [
@@ -315,7 +418,19 @@ class FootageCatalog:
             rows = []
             for shot, identity in zip(shots, ids, strict=True):
                 self.check()
+                considered += 1
+                self.stage(
+                    f"Describing representative scenes · excerpt {considered} of {len(choices)} "
+                    f"from {quantity(len(self.sources), 'clip')}",
+                    considered - 1,
+                    len(choices),
+                )
                 if identity in found:
+                    continue
+                draft = drafts.load(identity) if drafts else None
+                if draft is not None:
+                    rows.append(draft)
+                    found[identity] = draft.fields
                     continue
                 fields = self.interval(shot, sweep.clips[shot.clip])
                 try:
@@ -336,10 +451,15 @@ class FootageCatalog:
                 fields["people_present"] = (
                     True if focus and focus[1] == "vision_faces_and_subject_detail" else None
                 )
-                rows.append(Row(key=identity, fields=fields))
+                row = Row(key=identity, fields=fields)
+                if drafts:
+                    drafts.save(row)
+                rows.append(row)
                 found[identity] = fields
             self.save("footage_scenes", rows)
             self.scenes.extend((s, found[k]) for s, k in zip(shots, ids, strict=True) if k in found)
+
+        completed("Described scenes", shot_counts([s for s, _ in self.scenes], "excerpt"))
 
     def editorial_candidates(self, seconds: int, brief: str) -> list[dict[str, Any]]:
         """Compare scene notes in bounded groups; watch the nominated ranges before cutting."""
@@ -352,7 +472,13 @@ class FootageCatalog:
         pool = self.scenes
         while pool:
             finalists = []
-            for group in itertools.batched(pool, 12):
+            for i, group in enumerate(itertools.batched(pool, 12)):
+                self.stage(
+                    f"Comparing scenes · scenes {i * 12 + 1} to {i * 12 + len(group)} "
+                    f"of {len(pool)} in this pass",
+                    i * 12,
+                    len(pool),
+                )
                 self.check()
                 shots = [s for s, _ in group]
                 reviews = [
@@ -370,6 +496,7 @@ class FootageCatalog:
                     brief,
                 )
                 if len(pool) <= 12:
+                    completed("Compared scenes", shot_counts([s for s, _ in self.scenes], "scene"))
                     return [shots[i].model_dump() for i, _ in order]
                 if order:
                     # Keep each group's suggested first and last beats for the next comparison.
@@ -377,6 +504,8 @@ class FootageCatalog:
                     if len(order) > 1:
                         finalists.append(group[order[-1][0]])
             pool = finalists
+        if self.scenes:
+            completed("Compared scenes", shot_counts([s for s, _ in self.scenes], "scene"))
         return []
 
     def prepare_edit(
@@ -422,7 +551,18 @@ class FootageCatalog:
         )
 
     def publish_edit(self, edit: CatalogEdit) -> str:
-        self.save("footage_cuts", edit.cuts)
+        for i, batch in enumerate(itertools.batched(edit.cuts, LIMIT)):
+            self.stage(
+                f"Publishing verified edit · {i * LIMIT} of {len(edit.cuts)} shots saved",
+                i * LIMIT,
+                len(edit.cuts),
+            )
+            self.save("footage_cuts", batch)
+        self.stage(
+            f"Publishing verified edit · {len(edit.cuts)} of {len(edit.cuts)} shots saved",
+            len(edit.cuts),
+            len(edit.cuts),
+        )
         # The visible header certifies every cut has committed.
         self.save("footage_edits", [edit.header])
         return edit.header.key

@@ -19,6 +19,8 @@ from final_cut.editor import (
     write_json,
 )
 from final_cut.plan import Shot
+from final_cut.progress import checkpoint as work_checkpoint
+from final_cut.progress import completed, quantity, shot_counts
 from final_cut.protocol import Cut, Excerpt, HighlightReel, Recommend
 
 
@@ -43,10 +45,10 @@ def make_preview(
         catalog = FootageCatalog(editor, grant, editor.catalog_host, stopping, stage)
     elif request.catalog_only:
         return {"stage": "Configure the Mac worker's footage catalog server."}
-    stage("Scanning footage")
+    stage("Scanning footage · 0 clips found")
     while not stopping.is_set():
         try:
-            inventory = editor.inventory(grant)
+            inventory = editor.inventory(grant, progress=stage)
             break
         except InventoryTimeoutError as exc:
             if not exc.advanced:
@@ -55,8 +57,12 @@ def make_preview(
             return {"stage": "Select a smaller footage folder."}
     else:
         return None
+    clip_count = len(inventory["clips"])
+    completed("Scanned folder", quantity(clip_count, "clip"))
     if catalog:
         catalog.identify(inventory)
+        completed("Identified originals", quantity(len(catalog.sources), "clip"))
+    stage(f"Preparing folder analysis · {quantity(clip_count, 'clip')}")
     while not stopping.is_set():
         editor.active(grant)
         coverage = (
@@ -65,6 +71,13 @@ def make_preview(
             else editor.coverage.inspect(inventory)
         )
         if coverage["status"] == "complete":
+            motion = coverage.get("motion_audio", {})
+            if "analyzed_ranges" in motion:
+                completed(
+                    "Measured motion and audio",
+                    f"{quantity(motion['analyzed_ranges'], 'range')} from "
+                    f"{quantity(motion['analyzed_clips'], 'clip')}",
+                )
             break
         if coverage["status"] not in {"scanning", "resuming_after_budget", "motion_audio_scanning"}:
             return {"stage": coverage["next_step"], "coverage": coverage}
@@ -72,6 +85,9 @@ def make_preview(
         # rediscover the originals and fence the final publication against replacement.
         scan = editor.coverage.thread
         while scan and scan.is_alive():
+            label = editor.coverage.scan_stage(grant, coverage)
+            if label:
+                stage(label)
             if stopping.wait(0.5):
                 return None
             editor.active(grant)
@@ -81,13 +97,20 @@ def make_preview(
         return None
 
     def render(cut: Cut, summary: dict[str, Any]) -> dict[str, Any]:
-        stage("Rendering preview")
+        completed("Selected highlights", shot_counts(cut.shots))
+        stage(f"Rendering preview · {shot_counts(cut.shots)}")
         with media.reply_budget(media.PREVIEW_TIMEOUT, seconds=3600):
             result = execute(cut, tuple(cut.shots))
         if "preview" not in result:
             return {"stage": "Coverage changed before rendering. Check the selected sources."}
+        completed("Verified preview", shot_counts(cut.shots))
+        summary = {
+            **summary,
+            "selected_clips": len({s.clip for s in cut.shots}),
+            "selected_shots": len(cut.shots),
+        }
         if catalog and job:
-            stage("Saving the verified edit")
+            stage(f"Saving the verified edit · {shot_counts(cut.shots)}")
             edit = catalog.prepare_edit(job, request, cut, result, summary)
             if retain_edit:
                 retain_edit({**result, **summary}, edit)
@@ -125,12 +148,13 @@ def make_preview(
         if editor.coverage.sweep is None:
             return {"stage": "The selected folder contains no catalogable footage."}
         catalog_result = {"catalog": catalog.build(editor.coverage.sweep)}
+        completed("Cataloged footage", quantity(catalog_result["catalog"]["clips"], "clip"))
         if request.catalog_only:
             return catalog_result
 
     candidates = coverage.get("motion_audio", {}).get("candidates", [])
     if catalog and catalog.scenes:
-        stage("Comparing openings, scenes and endings")
+        stage(f"Comparing scenes · {quantity(len(catalog.scenes), 'scene')}")
         candidates = [*candidates, *catalog.editorial_candidates(request.seconds, request.brief)]
     evidence: list[str] = []
     examined: list[Shot] = []
@@ -158,7 +182,7 @@ def make_preview(
             if original in examined:
                 continue
             examined.append(original)
-            stage("Checking camera stability")
+            stage(f"Checking camera stability · {shot_counts(examined, 'range')} considered")
             try:
                 if catalog:
                     spans, method = catalog.spans(original, "stability")
@@ -182,7 +206,7 @@ def make_preview(
                 shake_frames += original.end - original.first - sum(s.end - s.first for s in ranges)
             usable_count = 0
             if ranges:
-                stage("Checking subject sharpness")
+                stage(f"Checking subject sharpness · {shot_counts(examined, 'range')} considered")
                 try:
                     focus, focus_method = (
                         catalog.spans(original, "focus")
@@ -221,12 +245,21 @@ def make_preview(
                 excluded += 1
             elif usable_count < original.end - original.first:
                 trimmed += 1
+        if examined:
+            completed("Screened candidates", f"{shot_counts(examined, 'range')} considered")
+        batch_target = min(64, len(evidence) + len(ready))
         for shot in ready:
             if stopping.is_set():
                 return None
             if len(evidence) == 64:
                 break
-            stage("Reviewing excerpts", len(evidence), len(evidence) + 1)
+            stage(
+                f"Reviewing excerpts · excerpt {len(evidence) + 1} of {batch_target}, "
+                f"{quantity(len({s.clip for s in eligible} | {shot.clip}), 'clip')} in review",
+                len(evidence),
+                batch_target,
+            )
+            cached = editor.excerpt_directory(grant, shot, analyze=True).exists()
             item = execute(Excerpt(operation="excerpt", grant=grant, shot=shot), None)
             if "evidence_id" not in item:
                 return {
@@ -235,11 +268,18 @@ def make_preview(
                 }
             evidence.append(item["evidence_id"])
             eligible.append(shot)
-            stage("Reviewing excerpts", len(evidence), len(evidence))
+            if not cached:
+                work_checkpoint("excerpts", item["evidence_id"])
+            stage(
+                f"Reviewing excerpts · {shot_counts(eligible, 'excerpt')} reviewed",
+                len(evidence),
+                batch_target,
+            )
         if stopping.is_set():
             return None
         if evidence:
-            stage("Choosing highlights")
+            completed("Reviewed excerpts", shot_counts(eligible, "excerpt"))
+            stage(f"Choosing highlights · {shot_counts(eligible, 'excerpt')}")
             ranked = execute(
                 Recommend(
                     operation="recommend",

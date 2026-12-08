@@ -518,11 +518,11 @@ private final class ConversationNavigationUITestURLProtocol: URLProtocol {
             statusCode = 200
             switch marker {
             case nil:
-                body = #"{"status":"running","stage":"Reviewing excerpts","done":2,"total":5,"gap_count":0}"#
+                body = #"{"status":"running","stage":"Reviewing excerpts","done":2,"total":5,"completed_steps":[{"title":"Scanned folder","detail":"7 clips"}],"gap_count":0}"#
             case "publishing":
-                body = #"{"status":"queued","stage":"Saving the verified edit","done":5,"total":5,"gap_count":0,"version":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}"#
+                body = #"{"status":"queued","stage":"Saving the verified edit","done":5,"total":5,"completed_steps":[{"title":"Scanned folder","detail":"7 clips"}],"gap_count":0,"version":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}"#
             default:
-                body = #"{"status":"complete","stage":"Preview ready","done":5,"total":5,"gap_count":0,"version":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}"#
+                body = #"{"status":"complete","stage":"Preview ready","done":5,"total":5,"completed_steps":[{"title":"Scanned folder","detail":"7 clips"}],"gap_count":0,"version":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}"#
             }
         case ("GET", "/v1/calls/\(ConversationNavigationUITestFixture.callResultID)"):
             statusCode = 200

@@ -16,7 +16,7 @@ import uuid
 import xml.etree.ElementTree as ET
 from _thread import LockType
 from collections import Counter
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from fractions import Fraction
 from pathlib import Path
 from typing import Any
@@ -25,6 +25,8 @@ from urllib.parse import unquote, urlsplit
 from final_cut import media
 from final_cut.coverage import FolderCoverage
 from final_cut.plan import Change, Clip, Handle, Shot, revised, timeline, validate
+from final_cut.progress import quantity
+from final_cut.recovery import link_before_publication
 
 DTD = Path(
     "/Applications/Final Cut Pro.app/Contents/Frameworks/Interchange.framework/"
@@ -82,7 +84,13 @@ def check_deadline(deadline: float | None) -> None:
         raise TimeoutError("Folder selection expired.")
 
 
-def write_json(path: Path, value: Any, *, deadline: float | None = None) -> None:
+def write_json(
+    path: Path,
+    value: Any,
+    *,
+    deadline: float | None = None,
+    recovery: tuple[str, str] | None = None,
+) -> None:
     with contextlib.ExitStack() as cleanup:
         with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as output:
             cleanup.callback(Path(output.name).unlink, missing_ok=True)
@@ -90,6 +98,8 @@ def write_json(path: Path, value: Any, *, deadline: float | None = None) -> None
             output.flush()
             os.fsync(output.fileno())
         check_deadline(deadline)
+        if recovery is not None:
+            link_before_publication(*recovery, Path(output.name))
         os.replace(output.name, path)
 
 
@@ -392,7 +402,9 @@ class Editor:
         finally:
             os.close(fd)
 
-    def inventory(self, expected_grant: str | None = None) -> dict[str, Any]:
+    def inventory(
+        self, expected_grant: str | None = None, *, progress: Callable[[str], None] | None = None
+    ) -> dict[str, Any]:
         self.check_selection()
         grant = self.active(expected_grant)
         project = self.state / grant
@@ -418,17 +430,21 @@ class Editor:
             return InventoryTimeoutError(len(clips), advanced)
 
         with self.directory(grant) as (fd, _):
-            names = sorted(os.listdir(fd))
+            names = sorted(
+                name
+                for name in os.listdir(fd)
+                if not name.startswith(".")
+                and Path(name).suffix.lower() in {".mov", ".mp4", ".m4v"}
+            )
             for index, name in enumerate(names):
                 if time.monotonic() >= deadline:
                     raise checkpoint_timeout(set(names[index:]))
                 self.active(grant)
-                if name.startswith(".") or Path(name).suffix.lower() not in {
-                    ".mov",
-                    ".mp4",
-                    ".m4v",
-                }:
-                    continue
+                if progress:
+                    progress(
+                        f"Scanning footage · file {index + 1} of {len(names)}, "
+                        f"{quantity(len(clips), 'clip')} found"
+                    )
                 try:
                     info = os.stat(name, dir_fd=fd, follow_symlinks=False)
                     if not stat.S_ISREG(info.st_mode):
@@ -450,6 +466,8 @@ class Editor:
                 if len(clips) >= MAX_FOLDER_CLIPS:
                     raise FolderTooLargeError()
                 clips[c.id] = c
+            if progress:
+                progress(f"Scanning footage · {quantity(len(clips), 'clip')} found")
         # Give a folder a common editing grid, retaining native originals when possible.
         rates = Counter(c.fps for c in clips.values())
         rate = max(rates, key=lambda r: (rates[r], Fraction(r))) if rates else "30"
@@ -624,6 +642,8 @@ class Editor:
                         if not dest.exists():
                             check_review_capacity(project, review_size(work))
                             media.media_time_left()
+                            if analyze:
+                                link_before_publication("excerpts", dest.name, work / "range.json")
                             work.rename(dest)
         self.active(grant)
         result: dict[str, Any] = {

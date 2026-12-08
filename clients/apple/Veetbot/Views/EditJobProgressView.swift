@@ -75,6 +75,12 @@ struct ConversationEditJob: Identifiable {
     }
 }
 
+struct EditJobCompletedStep: Decodable, Identifiable {
+    let title: String
+    let detail: String
+    var id: String { title }
+}
+
 struct EditJobProgress: Decodable {
     let stage: String
     let status: String
@@ -82,10 +88,24 @@ struct EditJobProgress: Decodable {
     let total: Int
     let gap_count: Int
     let version: String?
+    var completed_steps: [EditJobCompletedStep]?
+
+    var stageLabel: String {
+        guard total > 0, (0...total).contains(done) else { return stage }
+        switch stage {
+        case "Identifying original footage":
+            return "\(stage) · \(done) of \(total) clips identified"
+        case "Cataloging focus", "Cataloging stability":
+            return "\(stage) · range \(done) of \(total)"
+        default:
+            return stage
+        }
+    }
 
     var showsRangeCounts: Bool {
         total > 0 && (0...total).contains(done)
-            && ["Reviewing excerpts", "Review finished with gaps", "Review complete"].contains(stage)
+            && (["Reviewing excerpts", "Review finished with gaps", "Review complete"].contains(stage)
+                || stage.hasPrefix("Reviewing excerpts · "))
     }
 
     var terminal: Bool { ["complete", "gaps", "failed"].contains(status) }
@@ -127,7 +147,7 @@ struct EditJobProgressView: View {
                 Text("Check the editing Mac and selected folder.")
                     .veetType(.meta)
             } else if let progress {
-                Label(progress.stage, systemImage: symbol(for: progress.status))
+                Label(progress.stageLabel, systemImage: symbol(for: progress.status))
                     .veetType(.ui, weight: .semibold)
                 if progress.showsRangeCounts {
                     ProgressView(value: Double(progress.done), total: Double(progress.total))
@@ -136,7 +156,7 @@ struct EditJobProgressView: View {
                         .veetType(.meta).monospacedDigit()
                 } else if !progress.terminal {
                     ProgressView().progressViewStyle(.linear)
-                        .accessibilityLabel(progress.stage)
+                        .accessibilityLabel(progress.stageLabel)
                 }
                 if progress.gap_count > 0 {
                     Text("Ranges with gaps: \(progress.gap_count)")
@@ -145,6 +165,16 @@ struct EditJobProgressView: View {
                 if let url = receipt.preview(version: progress.version) {
                     Link("Play verified preview", destination: url)
                         .buttonStyle(SecondaryCapsuleButtonStyle())
+                }
+                if let steps = progress.completed_steps, !steps.isEmpty {
+                    Text("Completed steps").veetType(.ui, weight: .semibold)
+                    ForEach(steps) { step in
+                        VStack(alignment: .leading) {
+                            Label(step.title, systemImage: "checkmark.circle")
+                                .veetType(.meta, weight: .semibold)
+                            Text(step.detail).veetType(.meta).monospacedDigit()
+                        }
+                    }
                 }
             } else {
                 ProgressView("Checking the editing Mac…").controlSize(.small)

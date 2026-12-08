@@ -57,6 +57,10 @@ struct EditJobReceiptTests {
             EditJobProgress(stage: stage, status: status, done: done, total: total, gap_count: 0, version: nil)
         }
         #expect(snapshot("Reviewing excerpts", "running", done: 0, total: 1).showsRangeCounts)
+        #expect(snapshot("Reviewing excerpts · 2 excerpts from 1 clip reviewed", "running").showsRangeCounts)
+        #expect(snapshot("Identifying original footage", "running").stageLabel == "Identifying original footage · 2 of 3 clips identified")
+        #expect(snapshot("Cataloging stability", "running").stageLabel == "Cataloging stability · range 2 of 3")
+        #expect(snapshot("Rendering preview", "running").stageLabel == "Rendering preview")
         #expect(!snapshot("Rendering preview", "running").showsRangeCounts)
         #expect(!snapshot("Reviewing excerpts", "running", total: 0).showsRangeCounts)
         #expect(snapshot("Review finished with gaps", "gaps").terminal)

@@ -459,3 +459,278 @@ def test_shutdown_stops_queue_before_draining_rpc(
     assert "retry" in replies[0].get("error", "").lower()
     with queues[0].db() as db:
         assert db.execute("SELECT count(*) FROM jobs").fetchone()[0] == 0
+
+
+@pytest.mark.parametrize("operation", ["highlight_reel", "cut", "revise"])
+def test_render_progress_remains_live_while_sqlite_is_locked(
+    tmp_path: Path, operation: str
+) -> None:
+    from unittest.mock import patch
+
+    from final_cut import media
+    from final_cut.plan import Change
+    from final_cut.progress import completed
+    from final_cut.protocol import Cut, HighlightReel, Revision
+    from final_cut.reel import ReelStage
+
+    folder = tmp_path / "originals"
+    folder.mkdir()
+    editor = Editor(tmp_path / "state", 0)
+    grant = editor.select(folder)["grant"]
+    shot = Shot(clip="1" * 32, first=0, end=24)
+
+    def render(*args: Any) -> dict[str, Any]:
+        event = media.JOB_STAGE.get()
+        assert event is not None
+        with (
+            queue.db() as writer,
+            media.reply_budget(media.PREVIEW_TIMEOUT),
+        ):
+            writer.execute("BEGIN IMMEDIATE")
+            for index in range(3):
+                with patch.object(
+                    queue, "db", side_effect=AssertionError("Render progress opened SQLite")
+                ):
+                    event(f"Preparing preview · shot {index + 1} of 3")
+                assert queue.status(grant, job, public=True)["stage"].endswith(
+                    f"shot {index + 1} of 3"
+                )
+            with patch.object(
+                queue, "db", side_effect=AssertionError("Render milestone opened SQLite")
+            ):
+                completed("Prepared preview", "3 shots from 1 clip")
+                event("Rendering preview · 3 shots from 1 clip")
+            live = queue.status(grant, job, public=True)
+            assert live["stage"] == "Rendering preview · 3 shots from 1 clip"
+            # While storage is locked, the stage stays live and history contains only
+            # milestones that reopening the receipt can recover.
+            if operation == "highlight_reel":
+                assert not live.get("completed_steps")
+        return {"preview": "verified", "version": "2" * 32}
+
+    def build(
+        req: HighlightReel, job: str, stage: ReelStage, stopping: threading.Event
+    ) -> dict[str, Any]:
+        outcome = render()
+        completed("Verified preview", "3 shots from 1 clip")
+        return outcome
+
+    queue = EditJobs(editor, render, build)
+    requests: dict[str, Cut | Revision | HighlightReel] = {
+        "cut": Cut(operation="cut", grant=grant, shots=[shot]),
+        "revise": Revision(
+            operation="revise",
+            grant=grant,
+            version="2" * 32,
+            changes=[Change(index=0, action="replace", shot=shot)],
+        ),
+        "highlight_reel": HighlightReel(operation="highlight_reel", grant=grant, seconds=1),
+    }
+    request = requests[operation]
+    job = queue.submit(request)["job"]
+    queue.run(job, request, 0, {})
+    receipt = EditJobs(editor, render).status(grant, job, public=True)
+    assert receipt["status"] == "complete"
+    if operation == "highlight_reel":
+        assert receipt["completed_steps"][0]["title"] == "Prepared preview"
+
+
+@pytest.mark.parametrize("phase", ["discovery", "shutdown"])
+def test_reel_discovery_and_clean_stop_preserve_activity(tmp_path: Path, phase: str) -> None:
+    from unittest.mock import patch
+
+    from final_cut.progress import completed
+    from final_cut.protocol import HighlightReel
+    from final_cut.reel import ReelStage
+
+    folder = tmp_path / "originals"
+    folder.mkdir()
+    editor = Editor(tmp_path / "state", 0)
+    grant = editor.select(folder)["grant"]
+
+    def build(req: HighlightReel, job: str, stage: ReelStage, stopping: threading.Event) -> None:
+        if phase == "discovery":
+            with patch.object(
+                queue, "db", side_effect=AssertionError("Folder progress opened SQLite")
+            ):
+                stage("Scanning footage · file 2 of 2, 1 clip found")
+            assert queue.status(grant, job, public=True)["stage"].startswith("Scanning footage")
+        completed("Scanned folder", "2 clips")
+        stopping.set()
+        return None
+
+    queue = EditJobs(editor, lambda _: {}, build)
+    request = HighlightReel(operation="highlight_reel", grant=grant, seconds=1)
+    job = queue.submit(request)["job"]
+    with queue.db() as db:
+        db.execute("""CREATE TRIGGER fail_history BEFORE INSERT ON completed_steps
+            BEGIN SELECT RAISE(ABORT, 'History unavailable'); END""")
+    queue.run(job, request, 0, {})
+    reopened = EditJobs(editor, lambda _: {}).status(grant, job, public=True)
+    assert reopened["status"] == "queued"
+    assert reopened["completed_steps"] == [{"title": "Scanned folder", "detail": "2 clips"}]
+
+
+def test_folder_selection_wait_retains_latest_counts_without_a_new_milestone(
+    tmp_path: Path,
+) -> None:
+    from final_cut.editor import ReelSelectionPendingError
+    from final_cut.protocol import HighlightReel
+    from final_cut.reel import ReelStage
+
+    folder = tmp_path / "originals"
+    folder.mkdir()
+    editor = Editor(tmp_path / "state", 0)
+    grant = editor.select(folder)["grant"]
+
+    def pause(req: HighlightReel, job: str, stage: ReelStage, stopping: threading.Event) -> None:
+        stage("Identifying originals", 3, 7)
+        raise ReelSelectionPendingError("Awaiting folder selection")
+
+    queue = EditJobs(editor, lambda _: {}, pause)
+    job = queue.submit(HighlightReel(operation="highlight_reel", grant=grant, seconds=2))["job"]
+    with queue.db() as db:
+        row = db.execute("SELECT * FROM jobs WHERE job=?", (job,)).fetchone()
+    queue.process(row)
+    receipt = EditJobs(editor, lambda _: {}).status(grant, job, public=True)
+    assert receipt["status"] == "queued"
+    assert (receipt["done"], receipt["total"]) == (3, 7)
+
+
+@pytest.mark.parametrize("scoped", [False, True])
+def test_dev_checkpoint_upgrades_keep_recorded_work(tmp_path: Path, scoped: bool) -> None:
+    from final_cut.protocol import HighlightReel
+
+    folder = tmp_path / "originals"
+    folder.mkdir()
+    editor = Editor(tmp_path / "state", 0)
+    grant = editor.select(folder)["grant"]
+    queue = EditJobs(editor, lambda _: {})
+    job = queue.submit(HighlightReel(operation="highlight_reel", grant=grant, seconds=2))["job"]
+    with queue.db() as db:
+        db.execute("DROP TABLE reel_checkpoints")
+        db.execute("""CREATE TABLE reel_checkpoints (
+            job TEXT, phase TEXT, done INTEGER, PRIMARY KEY(job,phase))""")
+        db.execute("INSERT INTO reel_checkpoints VALUES (?, 'focus', 4)", (job,))
+        if scoped:
+            db.execute("ALTER TABLE reel_checkpoints ADD COLUMN scope TEXT DEFAULT 'original'")
+    queue = EditJobs(editor, lambda _: {})
+    with queue.db() as db:
+        db.execute(
+            "INSERT INTO reel_checkpoints(job,phase,scope,done) "
+            "VALUES (?, 'focus', 'replacement', 1)",
+            (job,),
+        )
+        saved = dict(db.execute("SELECT scope,done FROM reel_checkpoints WHERE job=?", (job,)))
+        assert saved == {"original" if scoped else "": 4, "replacement": 1}
+
+
+def test_reel_display_counts_cannot_reset_initial_restart_budget(tmp_path: Path) -> None:
+    from final_cut.protocol import HighlightReel
+
+    folder = tmp_path / "originals"
+    folder.mkdir()
+    editor = Editor(tmp_path / "state", 0)
+    grant = editor.select(folder)["grant"]
+    queue = EditJobs(editor, lambda _: {})
+    job = queue.submit(HighlightReel(operation="highlight_reel", grant=grant, seconds=2))["job"]
+    for done, expected in [(4, "queued"), (8, "queued"), (12, "failed")]:
+        queue.update(job, "running", "Checking saved measurements", done=done)
+        queue = EditJobs(editor, lambda _: {})
+        assert queue.status(grant, job)["status"] == expected
+
+
+@pytest.mark.parametrize("restart", [True, False])
+def test_unreadable_publication_preserves_evidence_and_allows_other_jobs_to_recover(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, restart: bool
+) -> None:
+    from final_cut.protocol import HighlightReel
+    from final_cut.recovery import ArtifactOwner
+
+    folder = tmp_path / "originals"
+    folder.mkdir()
+    editor = Editor(tmp_path / "state", 0)
+    grant = editor.select(folder)["grant"]
+    project = editor.state / grant
+    queue = EditJobs(editor, lambda _: {})
+    jobs = []
+    links = []
+    for n in (1, 2):
+        request = HighlightReel(operation="highlight_reel", grant=grant, seconds=n)
+        job = queue.submit(request)["job"]
+        jobs.append(job)
+        queue.update(job, "running", "Reviewing excerpts")
+        item = str(n) * 32
+        output = project / item / "range.json"
+        output.parent.mkdir()
+        output.write_text("{}")
+        link = ArtifactOwner(project, job).marker("excerpts", item)
+        link.hardlink_to(output)
+        links.append(link)
+
+    with queue.db() as db:
+        db.execute("INSERT INTO interruptions VALUES (?,0,2)", (jobs[0],))
+    samefile = Path.samefile
+
+    def check_file(path: Path, other: Path) -> bool:
+        if path == links[0]:
+            raise PermissionError
+        return samefile(path, other)
+
+    with monkeypatch.context() as blocked:
+        blocked.setattr(Path, "samefile", check_file)
+        queue = EditJobs(editor, lambda _: {})
+        with queue.db() as db:
+            row = db.execute("SELECT * FROM jobs WHERE job=?", (jobs[0],)).fetchone()
+            assert (
+                db.execute("SELECT count FROM interruptions WHERE job=?", (jobs[0],)).fetchone()[0]
+                == 2
+            )
+        queue.process(row)
+    assert all(queue.status(grant, job)["status"] == "queued" for job in jobs)
+    with queue.db() as db:
+        assert [r["job"] for r in db.execute("SELECT job FROM reel_checkpoints")] == [jobs[1]]
+    assert links[0].exists() and not links[1].exists()
+    if restart:
+        queue = EditJobs(editor, lambda _: {})
+    else:
+        queue.process(row)
+    with queue.db() as db:
+        assert {r["job"] for r in db.execute("SELECT job FROM reel_checkpoints")} == set(jobs)
+    assert not links[0].exists()
+
+
+@pytest.mark.parametrize("location", ["legacy", "project"])
+def test_unlistable_recovery_folder_defers_an_interrupted_reel(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, location: str
+) -> None:
+    from final_cut.protocol import HighlightReel
+
+    folder = tmp_path / "originals"
+    folder.mkdir()
+    editor = Editor(tmp_path / "state", 0)
+    grant = editor.select(folder)["grant"]
+    queue = EditJobs(editor, lambda _: {})
+    job = queue.submit(HighlightReel(operation="highlight_reel", grant=grant, seconds=1))["job"]
+    queue.update(job, "running", "Reviewing excerpts")
+    with queue.db() as db:
+        db.execute("INSERT INTO interruptions VALUES (?,0,2)", (job,))
+    blocked = editor.state / ("reel-recovery" if location == "legacy" else grant)
+    blocked.mkdir(exist_ok=True)
+    import os
+
+    scandir = os.scandir
+
+    def list_entries(path: Any) -> Any:
+        if not isinstance(path, int) and Path(path) == blocked:
+            raise PermissionError
+        return scandir(path)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "scandir", list_entries)
+        recovered = EditJobs(editor, lambda _: {})
+    assert recovered.status(grant, job)["status"] == "queued"
+    with recovered.db() as db:
+        assert db.execute("SELECT count FROM interruptions WHERE job=?", (job,)).fetchone()[0] == 2
+    # The folder held no confirming evidence. Charge the deferred interruption when readable.
+    assert EditJobs(editor, lambda _: {}).status(grant, job)["status"] == "failed"

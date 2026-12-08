@@ -24,6 +24,7 @@ from typing import Any, BinaryIO
 from PIL import Image, ImageDraw
 
 from final_cut.plan import Clip, Shot, timecode_frames, validate
+from final_cut.progress import completed, shot_counts
 
 
 def editor_busy() -> dict[str, str]:
@@ -81,6 +82,10 @@ def reply_budget(message: str, seconds: int = 270) -> Iterator[None]:
         yield
     finally:
         _MEDIA_BUDGET.reset(token)
+
+
+def in_reply_budget() -> bool:
+    return _MEDIA_BUDGET.get() is not None
 
 
 def media_time_left() -> float | None:
@@ -487,6 +492,7 @@ def sheet(fd: int, clip: Clip, first: int, end: int, output: Path, label_offset:
 def render(
     directory: int, shots: list[Shot], clips: dict[str, Clip], movie: Path, *, proxy: bool = False
 ) -> None:
+    stage = None if proxy else JOB_STAGE.get()
     fps = validate(shots, clips)
     first_clip = clips[shots[0].clip]
     inputs: list[str] = []
@@ -494,6 +500,8 @@ def render(
     fds: list[int] = []
     with contextlib.ExitStack() as stack:
         for i, s in enumerate(shots):
+            if stage:
+                stage(f"Preparing preview · shot {i + 1} of {len(shots)}")
             c = clips[s.clip]
             fd = stack.enter_context(edit_source(directory, c)).fileno()
             fds.append(fd)
@@ -531,6 +539,9 @@ def render(
             if label == "v":
                 chain += f",settb=expr={fps.denominator}/{fps.numerator},setpts=N"
             filters.append(chain + f"[{label}]")
+        if stage:
+            completed("Prepared preview", shot_counts(shots))
+            stage(f"Rendering preview · {shot_counts(shots)}")
         ffmpeg(
             [
                 *inputs,
@@ -568,8 +579,9 @@ def render(
             ],
             tuple(fds),
         )
-    if (stage := JOB_STAGE.get()) and not proxy:
-        stage("Verifying picture and audio")
+    if stage:
+        completed("Rendered preview", shot_counts(shots))
+        stage(f"Verifying picture and audio · {shot_counts(shots)}")
     expected = sum(s.end - s.first for s in shots)
     streams = probe(["-i", str(movie)])["streams"]
     if [stream["codec_type"] for stream in streams] != ["video", "audio"]:
