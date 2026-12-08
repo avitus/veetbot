@@ -199,6 +199,8 @@ def test_failed_row_retries_after_backoff_and_preserves_completed_sheet(
     editor.coverage.still_coverage(inv)
     editor.coverage.thread.join(5)
     assert editor.coverage.still_coverage(inv)["sampled_clips"] == 1
+    # Exercise the decoder failure even when the successful pass populated the cache.
+    (editor.state / "still-samples-v1.sqlite3").unlink()
     monkeypatch.setattr(scanner, "sample", fail)
     editor.coverage._scan(
         grant, directory, [clip], threading.Event(), {cid: source.stat().st_ctime_ns}, 0
@@ -293,7 +295,7 @@ def test_scan_time_budget_checkpoints_and_resumes_unfinished_clips(
     clips = {}
     for name in ("one.mov", "two.mov"):
         src = folder / name
-        src.touch()
+        src.write_bytes(name.encode())
         fp = media.fingerprint(src.stat())
         cid = media.clip_id(grant, name, fp)
         clips[cid] = Clip(
@@ -687,3 +689,96 @@ def test_report_ticket_scopes_local_report_and_sheets_until_expiry(
         editor.revoke()
         assert status(fresh) == 404
         assert status(fresh.replace("coverage.json", "motion-audio.json")) == 404
+
+
+def test_sample_reuse_by_verified_bytes_across_selections(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import sqlite3
+    from hashlib import sha256
+    from typing import Any
+
+    from PIL import Image
+
+    state = tmp_path / "state"
+    folder = tmp_path / "raw"
+    folder.mkdir()
+    original = folder / "old.mov"
+    original.write_bytes(b"original")
+    decoded = []
+
+    def sample(fd: int, clip: Clip, sheet: Path, *args: object) -> dict[str, object]:
+        data = os.pread(fd, 32, 0)
+        decoded.append(data)
+        Image.new("RGB", (160, 108), (data[0], 0, 0)).save(sheet, "JPEG")
+        return {
+            "source_frames": [0],
+            "timestamps_us": [0],
+            "source_frame_count": 1,
+            "editing_fps": clip.fps,
+            "editing_frames": clip.frames,
+            "sheet": clip.id + ".jpg",
+        }
+
+    monkeypatch.setattr(scanner, "sample", sample)
+
+    def select(path: Path) -> tuple[Path, dict[str, Any], Clip]:
+        editor = Editor(state, 0)
+        grant = editor.select(folder)["grant"]
+        stat = path.stat()
+        fp = media.fingerprint(stat)
+        cid = media.clip_id(grant, path.name, f"generation-1/{fp}/{stat.st_ctime_ns}")
+        clip = Clip(
+            id=cid,
+            name=path.name,
+            fingerprint=fp,
+            source_ctime_ns=stat.st_ctime_ns,
+            fps="30",
+            frames=1,
+            origin=0,
+            channels=0,
+            width=32,
+            height=32,
+        )
+        monkeypatch.setattr(editor, "clips", lambda _: {cid: clip})
+        inv = {"grant": grant, "clips": [{"id": cid}], "unsupported": 0}
+        result = editor.coverage.still_coverage(inv)
+        assert editor.coverage.thread
+        editor.coverage.thread.join(5)
+        result = editor.coverage.still_coverage(inv)
+        assert result["status"] == "complete"
+        directory = state / grant / result["report"].split("/")[-2]
+        return directory, result, clip
+
+    directory, _, clip = select(original)
+    # Model the last deployed worker: its only reusable data is the grant-bound
+    # SHA-256 receipt, coverage report, and contact sheet. Remove the new cache.
+    (state / "still-samples-v1.sqlite3").unlink(missing_ok=True)
+    report = directory / "coverage.json"
+    old = json.loads(report.read_bytes())
+    old.pop("sample_cache_version", None)
+    report.write_text(json.dumps(old))
+    old_jpeg = (directory / (clip.id + ".jpg")).read_bytes()
+    digests = directory.parent / "source-digests"
+    digests.mkdir(exist_ok=True)
+    (digests / clip.id).write_text(json.dumps([sha256(b"original").hexdigest(), None, None]))
+    renamed = original.rename(folder / "renamed.mov")
+    second, result, next_clip = select(renamed)
+    assert decoded == [b"original"]
+    assert result["reused_clips"] == 1
+    assert not directory.exists() and next_clip.id != clip.id
+    assert (second / (next_clip.id + ".jpg")).read_bytes() == old_jpeg
+    renamed.write_bytes(b"modified")
+    _, result, _ = select(renamed)
+    assert result["reused_clips"] == 0
+    assert decoded == [b"original", b"modified"]
+    renamed.write_bytes(b"original")
+    _, result, _ = select(renamed)
+    assert result["reused_clips"] == 1 and decoded == [b"original", b"modified"]
+    with sqlite3.connect(state / "still-samples-v1.sqlite3") as db:
+        db.execute(
+            "UPDATE samples SET jpeg=? WHERE digest=?",
+            (b"damaged", sha256(b"original").hexdigest()),
+        )
+    _, result, _ = select(renamed)
+    assert result["reused_clips"] == 0 and decoded[-2:] == [b"modified", b"original"]

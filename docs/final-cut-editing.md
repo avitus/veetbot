@@ -144,7 +144,14 @@ additions. Trimming, removing and moving shots from the parent
 cut can proceed without another scan. Completed samples survive worker restarts.
 The Mac retains the current coverage snapshot, with at most 1,024 sheets of
 512 KiB each. When a different snapshot starts, the worker expires older
-coverage reports and sheets. Saved cuts and excerpt evidence remain available
+coverage reports and their playback links. A separate private Mac cache retains
+the 1,024 most recently used still samples. After verifying the original’s SHA-256,
+the worker reuses its frame positions, timestamps and JPEG under the current clip
+handle, including after a rename, copy or new folder selection. The completed
+sampling step counts reused clips. Changed content, missing samples and damaged
+cache entries require a fresh decode. The first run after upgrading can recover
+sheets from the previous coverage report when it has a saved source digest.
+Saved cuts and excerpt evidence remain available
 under their existing permissions. Long clips get a decode budget based on their
 duration and frame count. Changing the selection cancels an active decode.
 If a scan fails, restore the source or free local disk space. Ask for inventory
