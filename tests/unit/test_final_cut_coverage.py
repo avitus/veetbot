@@ -827,7 +827,7 @@ def test_optional_sample_cache_allows_normal_decode(
         monkeypatch.setattr(still_samples, "source_digest", unexpected_read)
     elif failure == "unreadable_fingerprint":
 
-        def fail_read(*args: Any) -> str:
+        def fail_read(*args: Any, **kwargs: Any) -> str:
             raise OSError("Fingerprint read failed")
 
         monkeypatch.setattr(still_samples, "source_digest", fail_read)
@@ -1044,3 +1044,32 @@ def test_cache_writes_run_only_in_background_outside_folder_lock(
     result = editor.coverage.still_coverage(inv)
     assert result["status"] == "complete" and result["reused_clips"] == int(legacy)
     assert writes == [("footage-scan", True)]
+
+
+def test_stalled_optional_fingerprint_yields_scanner_and_bounds_pending_reads(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from final_cut import still_samples
+
+    started, release = threading.Event(), threading.Event()
+    calls = []
+
+    def stalled(fd: int, size: int, offset: int) -> bytes:
+        calls.append(offset)
+        started.set()
+        release.wait(3)
+        return b""
+
+    monkeypatch.setattr(still_samples, "_HASH_SECONDS", 0.25, raising=False)
+    monkeypatch.setattr(os, "pread", stalled)
+    path = tmp_path / "original"
+    path.write_bytes(b"footage")
+    try:
+        with path.open("rb") as source:
+            before = time.monotonic()
+            assert still_samples.source_digest(source, lambda: None) is None
+            assert started.is_set() and time.monotonic() - before < 2
+            assert still_samples.source_digest(source, lambda: None) is None
+            assert calls == [0] and source.read() == b"footage"
+    finally:
+        release.set()

@@ -683,7 +683,12 @@ class FolderCoverage:
                                 if os.fstat(source.fileno()).st_ctime_ns != changes[clip.id]:
                                     raise ValueError("Source changed before sampling.")
                                 digest = still_samples.reuse_digest(
-                                    cache, directory.parent, clip.id, source, check_active
+                                    cache,
+                                    directory.parent,
+                                    clip.id,
+                                    source,
+                                    check_active,
+                                    deadline - 2 * _decode_seconds(clip),
                                 )
                                 stored = still_samples.restore(cache, digest, sheet)
                                 if stored is None and digest is not None:

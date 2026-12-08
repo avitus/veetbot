@@ -154,7 +154,10 @@ Inventory expires its old links immediately. The background scanner can recover
 an individual sheet when the current clip matches its saved source digest.
 You can revoke the selection while a sheet is being recovered.
 If the cache is unavailable or reading a fresh fingerprint fails or exceeds its
-30-second budget, the worker proceeds to the normal clip decode.
+30-second budget, the worker proceeds to the normal clip decode. Fingerprinting
+also yields when the batch needs its remaining time for decoding. A stalled
+drive read can occupy one optional reader until the drive responds. Other clips
+can still use recorded catalog digests or proceed directly to sampling.
 Saved cuts and excerpt evidence remain available
 under their existing permissions. Long clips get a decode budget based on their
 duration and frame count. Changing the selection cancels an active decode.

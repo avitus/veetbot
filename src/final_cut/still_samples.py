@@ -5,9 +5,11 @@ from __future__ import annotations
 import hashlib
 import io
 import json
+import math
 import os
 import re
 import sqlite3
+import threading
 import time
 from collections.abc import Callable, Iterator
 from contextlib import closing, contextmanager, suppress
@@ -19,6 +21,8 @@ from PIL import Image
 MAX_SHEET_BYTES = 512 * 1024
 # Change the namespace when frame selection, labeling, or sheet encoding changes.
 _DATABASE = "still-samples-v1.sqlite3"
+_HASH_SECONDS = 30.0
+_HASH_SLOT = threading.Lock()
 
 
 def recorded_digest(project: Path, cid: str) -> str | None:
@@ -31,19 +35,58 @@ def recorded_digest(project: Path, cid: str) -> str | None:
     return None
 
 
-def source_digest(source: BinaryIO, check: Callable[[], None]) -> str | None:
-    # Leave the decoder's file offset alone, even on a partial read or timeout.
-    digest = hashlib.sha256()
-    offset = 0
-    deadline = time.monotonic() + 30
-    while time.monotonic() < deadline:
-        check()
-        block = os.pread(source.fileno(), 4 * 1024 * 1024, offset)
-        if not block:
-            return digest.hexdigest()
-        digest.update(block)
-        offset += len(block)
-    return None
+def source_digest(
+    source: BinaryIO, check: Callable[[], None], *, latest: float = math.inf
+) -> str | None:
+    """A blocked drive may retain one private reader, never the scanner or its file offset."""
+    check()
+    deadline = min(time.monotonic() + _HASH_SECONDS, latest)
+    if time.monotonic() >= deadline or not _HASH_SLOT.acquire(blocking=False):
+        return None
+
+    stopped = threading.Event()
+    finished = threading.Event()
+    result = None
+
+    def read(fd: int) -> None:
+        nonlocal result
+        try:
+            digest = hashlib.sha256()
+            offset = 0
+            while not stopped.is_set():
+                block = os.pread(fd, 4 * 1024 * 1024, offset)
+                if not block:
+                    result = digest.hexdigest()
+                    break
+                digest.update(block)
+                offset += len(block)
+        except OSError:
+            pass
+        finally:
+            os.close(fd)
+            _HASH_SLOT.release()
+            finished.set()
+
+    try:
+        fd = os.dup(source.fileno())
+    except OSError:
+        _HASH_SLOT.release()
+        return None
+    try:
+        threading.Thread(target=read, args=(fd,), name="still-fingerprint", daemon=True).start()
+    except RuntimeError:
+        os.close(fd)
+        _HASH_SLOT.release()
+        return None
+    try:
+        while (remaining := deadline - time.monotonic()) > 0:
+            check()
+            if finished.wait(min(0.1, remaining)):
+                check()
+                return result if time.monotonic() < deadline else None
+        return None
+    finally:
+        stopped.set()
 
 
 def reuse_digest(
@@ -52,10 +95,11 @@ def reuse_digest(
     cid: str,
     source: BinaryIO,
     check: Callable[[], None],
+    latest: float,
 ) -> str | None:
     if db is not None:
         with suppress(OSError):
-            return recorded_digest(project, cid) or source_digest(source, check)
+            return recorded_digest(project, cid) or source_digest(source, check, latest=latest)
     return None
 
 
