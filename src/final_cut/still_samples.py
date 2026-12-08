@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import io
 import json
+import os
 import re
 import sqlite3
 import time
@@ -30,13 +31,32 @@ def recorded_digest(project: Path, cid: str) -> str | None:
     return None
 
 
-def source_digest(source: BinaryIO, check: Callable[[], None]) -> str:
+def source_digest(source: BinaryIO, check: Callable[[], None]) -> str | None:
+    # Leave the decoder's file offset alone, even on a partial read or timeout.
     digest = hashlib.sha256()
-    while block := source.read(4 * 1024 * 1024):
+    offset = 0
+    deadline = time.monotonic() + 30
+    while time.monotonic() < deadline:
         check()
+        block = os.pread(source.fileno(), 4 * 1024 * 1024, offset)
+        if not block:
+            return digest.hexdigest()
         digest.update(block)
-    source.seek(0)
-    return digest.hexdigest()
+        offset += len(block)
+    return None
+
+
+def reuse_digest(
+    db: sqlite3.Connection | None,
+    project: Path,
+    cid: str,
+    source: BinaryIO,
+    check: Callable[[], None],
+) -> str | None:
+    if db is not None:
+        with suppress(OSError):
+            return recorded_digest(project, cid) or source_digest(source, check)
+    return None
 
 
 @contextmanager
@@ -57,11 +77,16 @@ def open_cache(state: Path) -> Iterator[sqlite3.Connection | None]:
         yield db
 
 
-def restore(db: sqlite3.Connection | None, digest: str, sheet: Path) -> dict[str, Any] | None:
-    if db is not None:
-        with suppress(sqlite3.Error):
+def restore(
+    db: sqlite3.Connection | None, digest: str | None, sheet: Path
+) -> dict[str, Any] | None:
+    if db is not None and digest is not None:
+        with suppress(sqlite3.Error, OSError, ValueError):
             row = db.execute(
-                "SELECT metadata,jpeg,checksum FROM samples WHERE digest=?", (digest,)
+                """SELECT metadata,jpeg,checksum FROM samples WHERE digest=?
+                   AND typeof(metadata)='text' AND typeof(jpeg)='blob' AND typeof(checksum)='blob'
+                   AND length(jpeg) BETWEEN 1 AND ?""",
+                (digest, MAX_SHEET_BYTES),
             ).fetchone()
             if row and hashlib.sha256(row[0].encode() + row[1]).digest() == row[2]:
                 metadata: dict[str, Any] = json.loads(row[0])
@@ -76,7 +101,7 @@ def restore(db: sqlite3.Connection | None, digest: str, sheet: Path) -> dict[str
 
 def remember(
     db: sqlite3.Connection | None,
-    digest: str,
+    digest: str | None,
     row: dict[str, Any],
     sheet: Path,
     *,
@@ -84,7 +109,7 @@ def remember(
 ) -> None:
     from final_cut.editor import MAX_FOLDER_CLIPS
 
-    if db is None:
+    if db is None or digest is None:
         return
     with suppress(sqlite3.Error, OSError, Image.DecompressionBombError), db:
         with sheet.open("rb") as stream:

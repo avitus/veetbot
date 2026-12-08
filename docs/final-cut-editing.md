@@ -151,6 +151,8 @@ handle, including after a rename, copy or new folder selection. The completed
 sampling step counts reused clips. Changed content, missing samples and damaged
 cache entries require a fresh decode. The first run after upgrading can recover
 sheets from the previous coverage report when it has a saved source digest.
+If the cache is unavailable or reading a fresh fingerprint fails or exceeds its
+30-second budget, the worker proceeds to the normal clip decode.
 Saved cuts and excerpt evidence remain available
 under their existing permissions. Long clips get a decode budget based on their
 duration and frame count. Changing the selection cancels an active decode.
@@ -516,7 +518,9 @@ lives on the Mac. During a mixed-version upgrade it asks for the matching worker
 including when the parent was created before focus screening.
 Retain the Mac state and use this reader or later for
 plans that reference conformed media. An older worker can use its legacy
-index for cuts it created.
+index for cuts it created. A worker predating sample reuse treats a newer coverage
+report as invalid and rebuilds its contact sheets. Keep the selected originals
+readable and allow time for a full still-frame scan after rollback.
 
 A timeline takes its dimensions from the opening shot. Other shots fit inside
 that frame with their aspect ratio preserved. A cut uses at most 64 shots and

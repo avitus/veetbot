@@ -652,9 +652,9 @@ class FolderCoverage:
                             ) as source:
                                 if os.fstat(source.fileno()).st_ctime_ns != changes[clip.id]:
                                     raise ValueError("Source changed before sampling.")
-                                digest = still_samples.recorded_digest(
-                                    directory.parent, clip.id
-                                ) or still_samples.source_digest(source, check_active)
+                                digest = still_samples.reuse_digest(
+                                    cache, directory.parent, clip.id, source, check_active
+                                )
                                 stored = still_samples.restore(cache, digest, sheet)
                                 if stored is None:
                                     self.sampling_progress = (

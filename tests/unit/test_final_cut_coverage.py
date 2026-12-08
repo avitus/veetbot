@@ -782,3 +782,92 @@ def test_sample_reuse_by_verified_bytes_across_selections(
         )
     _, result, _ = select(renamed)
     assert result["reused_clips"] == 0 and decoded[-2:] == [b"modified", b"original"]
+
+
+@pytest.mark.parametrize(
+    "failure", ["unavailable_cache", "unreadable_fingerprint", "slow_fingerprint"]
+)
+def test_optional_sample_cache_allows_normal_decode(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure: str
+) -> None:
+    from contextlib import nullcontext
+    from types import SimpleNamespace
+    from typing import Any
+
+    from final_cut import still_samples
+
+    editor = Editor(tmp_path / "state", 0)
+    folder = tmp_path / "raw"
+    folder.mkdir()
+    source = folder / "take.mov"
+    source.write_bytes(b"original")
+    grant = editor.select(folder)["grant"]
+    clip = Clip(
+        id="b" * 32,
+        name=source.name,
+        fingerprint=media.fingerprint(source.stat()),
+        fps="30",
+        frames=1,
+        origin=0,
+        width=32,
+        height=32,
+        channels=0,
+    )
+    monkeypatch.setattr(editor, "clips", lambda _: {clip.id: clip})
+    if failure == "unavailable_cache":
+        monkeypatch.setattr(still_samples, "open_cache", lambda _: nullcontext(None))
+
+        def unexpected_read(*args: Any) -> str:
+            raise AssertionError("A worker without a sample cache should go straight to decoding.")
+
+        monkeypatch.setattr(still_samples, "source_digest", unexpected_read)
+    elif failure == "unreadable_fingerprint":
+
+        def fail_read(*args: Any) -> str:
+            raise OSError("Fingerprint read failed")
+
+        monkeypatch.setattr(still_samples, "source_digest", fail_read)
+    else:
+        ticks = iter(range(0, 8640000, 90000))
+        monkeypatch.setattr(
+            still_samples,
+            "time",
+            SimpleNamespace(monotonic=lambda: next(ticks), time_ns=time.time_ns),
+        )
+
+    def decode(fd: int, clip: Clip, path: Path, *args: Any) -> dict[str, Any]:
+        assert os.read(fd, 8) == b"original"
+        path.write_bytes(b"sheet")
+        return {
+            "source_frames": [0],
+            "timestamps_us": [0],
+            "source_frame_count": 1,
+            "editing_frames": 1,
+            "editing_fps": "30",
+            "sheet": clip.id + ".jpg",
+        }
+
+    monkeypatch.setattr(scanner, "sample", decode)
+    inv = {"grant": grant, "clips": [{"id": clip.id}], "unsupported": 0}
+    editor.coverage.still_coverage(inv)
+    assert editor.coverage.thread
+    editor.coverage.thread.join(5)
+    assert editor.coverage.still_coverage(inv)["status"] == "complete"
+    if failure == "slow_fingerprint":
+        import sqlite3
+
+        with sqlite3.connect(editor.state / "still-samples-v1.sqlite3") as db:
+            assert db.execute("SELECT count(*) FROM samples").fetchone()[0] == 0
+
+
+def test_damaged_cache_column_types_are_misses(tmp_path: Path) -> None:
+    from final_cut import still_samples
+
+    with still_samples.open_cache(tmp_path) as db:
+        assert db is not None
+        for metadata, jpeg in [(b"{}", b"jpeg"), ("{}", "wrong type")]:
+            db.execute(
+                "INSERT OR REPLACE INTO samples VALUES (?,?,?,?,?)",
+                ("a" * 64, metadata, jpeg, b"checksum", 0),
+            )
+            assert still_samples.restore(db, "a" * 64, tmp_path / "sheet") is None
