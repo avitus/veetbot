@@ -144,7 +144,26 @@ additions. Trimming, removing and moving shots from the parent
 cut can proceed without another scan. Completed samples survive worker restarts.
 The Mac retains the current coverage snapshot, with at most 1,024 sheets of
 512 KiB each. When a different snapshot starts, the worker expires older
-coverage reports and sheets. Saved cuts and excerpt evidence remain available
+coverage reports and their playback links. A separate private Mac cache retains
+the 1,024 most recently used still samples. After verifying the original’s SHA-256,
+the worker reuses its frame positions, timestamps and JPEG under the current clip
+handle, including after a rename, copy or new folder selection. The completed
+sampling step counts reused clips. Changed content, missing samples and damaged
+cache entries require a fresh decode. After an upgrade, the Mac keeps the last pre-upgrade snapshot privately.
+Inventory expires its old links immediately. The background scanner can recover
+an individual sheet when the current clip matches its saved source digest.
+Legacy reports associate the clip handle with a JPEG in the worker’s private
+directory. The worker checks the report, decodes the JPEG and verifies its
+dimensions. Older releases recorded no checksum for the JPEG itself. Recovery
+therefore trusts that private copy. A different, valid JPEG substituted there
+before recovery could be reused. The new cache checks its stored checksum on
+every read. You can revoke the selection while a sheet is being recovered.
+If the cache is unavailable or reading a fresh fingerprint fails or exceeds its
+30-second budget, the worker proceeds to the normal clip decode. Fingerprinting
+also yields when the batch needs its remaining time for decoding. A stalled
+drive read can occupy one optional reader until the drive responds. Other clips
+can still use recorded catalog digests or proceed directly to sampling.
+Saved cuts and excerpt evidence remain available
 under their existing permissions. Long clips get a decode budget based on their
 duration and frame count. Changing the selection cancels an active decode.
 If a scan fails, restore the source or free local disk space. Ask for inventory
@@ -509,7 +528,9 @@ lives on the Mac. During a mixed-version upgrade it asks for the matching worker
 including when the parent was created before focus screening.
 Retain the Mac state and use this reader or later for
 plans that reference conformed media. An older worker can use its legacy
-index for cuts it created.
+index for cuts it created. A worker predating sample reuse treats a newer coverage
+report as invalid and rebuilds its contact sheets. Keep the selected originals
+readable and allow time for a full still-frame scan after rollback.
 
 A timeline takes its dimensions from the opening shot. Other shots fit inside
 that frame with their aspect ratio preserved. A cut uses at most 64 shots and

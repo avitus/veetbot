@@ -199,6 +199,8 @@ def test_failed_row_retries_after_backoff_and_preserves_completed_sheet(
     editor.coverage.still_coverage(inv)
     editor.coverage.thread.join(5)
     assert editor.coverage.still_coverage(inv)["sampled_clips"] == 1
+    # Exercise the decoder failure even when the successful pass populated the cache.
+    (editor.state / "still-samples-v1.sqlite3").unlink()
     monkeypatch.setattr(scanner, "sample", fail)
     editor.coverage._scan(
         grant, directory, [clip], threading.Event(), {cid: source.stat().st_ctime_ns}, 0
@@ -293,7 +295,7 @@ def test_scan_time_budget_checkpoints_and_resumes_unfinished_clips(
     clips = {}
     for name in ("one.mov", "two.mov"):
         src = folder / name
-        src.touch()
+        src.write_bytes(name.encode())
         fp = media.fingerprint(src.stat())
         cid = media.clip_id(grant, name, fp)
         clips[cid] = Clip(
@@ -687,3 +689,387 @@ def test_report_ticket_scopes_local_report_and_sheets_until_expiry(
         editor.revoke()
         assert status(fresh) == 404
         assert status(fresh.replace("coverage.json", "motion-audio.json")) == 404
+
+
+def test_sample_reuse_by_verified_bytes_across_selections(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import sqlite3
+    from hashlib import sha256
+    from typing import Any
+
+    from PIL import Image
+
+    state = tmp_path / "state"
+    folder = tmp_path / "raw"
+    folder.mkdir()
+    original = folder / "old.mov"
+    original.write_bytes(b"original")
+    decoded = []
+
+    def sample(fd: int, clip: Clip, sheet: Path, *args: object) -> dict[str, object]:
+        data = os.pread(fd, 32, 0)
+        decoded.append(data)
+        Image.new("RGB", (160, 108), (data[0], 0, 0)).save(sheet, "JPEG")
+        return {
+            "source_frames": [0],
+            "timestamps_us": [0],
+            "source_frame_count": 1,
+            "editing_fps": clip.fps,
+            "editing_frames": clip.frames,
+            "sheet": clip.id + ".jpg",
+        }
+
+    monkeypatch.setattr(scanner, "sample", sample)
+
+    def select(path: Path) -> tuple[Path, dict[str, Any], Clip]:
+        editor = Editor(state, 0)
+        grant = editor.select(folder)["grant"]
+        stat = path.stat()
+        fp = media.fingerprint(stat)
+        cid = media.clip_id(grant, path.name, f"generation-1/{fp}/{stat.st_ctime_ns}")
+        clip = Clip(
+            id=cid,
+            name=path.name,
+            fingerprint=fp,
+            source_ctime_ns=stat.st_ctime_ns,
+            fps="30",
+            frames=1,
+            origin=0,
+            channels=0,
+            width=32,
+            height=32,
+        )
+        monkeypatch.setattr(editor, "clips", lambda _: {cid: clip})
+        inv = {"grant": grant, "clips": [{"id": cid}], "unsupported": 0}
+        result = editor.coverage.still_coverage(inv)
+        assert editor.coverage.thread
+        editor.coverage.thread.join(5)
+        result = editor.coverage.still_coverage(inv)
+        assert result["status"] == "complete"
+        directory = state / grant / result["report"].split("/")[-2]
+        return directory, result, clip
+
+    directory, _, clip = select(original)
+    # Model the last deployed worker: its only reusable data is the grant-bound
+    # SHA-256 receipt, coverage report, and contact sheet. Remove the new cache.
+    (state / "still-samples-v1.sqlite3").unlink(missing_ok=True)
+    report = directory / "coverage.json"
+    (directory / ".still-samples-v1").unlink(missing_ok=True)
+    old = json.loads(report.read_bytes())
+    old.pop("sample_cache_version", None)
+    report.write_text(json.dumps(old))
+    old_jpeg = (directory / (clip.id + ".jpg")).read_bytes()
+    digests = directory.parent / "source-digests"
+    digests.mkdir(exist_ok=True)
+    (digests / clip.id).write_text(json.dumps([sha256(b"original").hexdigest(), None, None]))
+    renamed = original.rename(folder / "renamed.mov")
+    second, result, next_clip = select(renamed)
+    assert decoded == [b"original"]
+    assert result["reused_clips"] == 1
+    assert not directory.exists() and next_clip.id != clip.id
+    assert (second / (next_clip.id + ".jpg")).read_bytes() == old_jpeg
+    renamed.write_bytes(b"modified")
+    _, result, _ = select(renamed)
+    assert result["reused_clips"] == 0
+    assert decoded == [b"original", b"modified"]
+    renamed.write_bytes(b"original")
+    _, result, _ = select(renamed)
+    assert result["reused_clips"] == 1 and decoded == [b"original", b"modified"]
+    parked = state / ".legacy-stills-v1"
+    if parked.exists():
+        shutil.rmtree(parked)
+    with sqlite3.connect(state / "still-samples-v1.sqlite3") as db:
+        db.execute(
+            "UPDATE samples SET jpeg=? WHERE digest=?",
+            (b"damaged", sha256(b"original").hexdigest()),
+        )
+    _, result, _ = select(renamed)
+    assert result["reused_clips"] == 0 and decoded[-2:] == [b"modified", b"original"]
+
+
+@pytest.mark.parametrize(
+    "failure", ["unavailable_cache", "unreadable_fingerprint", "slow_fingerprint"]
+)
+def test_optional_sample_cache_allows_normal_decode(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure: str
+) -> None:
+    from contextlib import nullcontext
+    from types import SimpleNamespace
+    from typing import Any
+
+    from final_cut import still_samples
+
+    editor = Editor(tmp_path / "state", 0)
+    folder = tmp_path / "raw"
+    folder.mkdir()
+    source = folder / "take.mov"
+    source.write_bytes(b"original")
+    grant = editor.select(folder)["grant"]
+    clip = Clip(
+        id="b" * 32,
+        name=source.name,
+        fingerprint=media.fingerprint(source.stat()),
+        fps="30",
+        frames=1,
+        origin=0,
+        width=32,
+        height=32,
+        channels=0,
+    )
+    monkeypatch.setattr(editor, "clips", lambda _: {clip.id: clip})
+    if failure == "unavailable_cache":
+        monkeypatch.setattr(still_samples, "open_cache", lambda _: nullcontext(None))
+
+        def unexpected_read(*args: Any) -> str:
+            raise AssertionError("A worker without a sample cache should go straight to decoding.")
+
+        monkeypatch.setattr(still_samples, "source_digest", unexpected_read)
+    elif failure == "unreadable_fingerprint":
+
+        def fail_read(*args: Any, **kwargs: Any) -> str:
+            raise OSError("Fingerprint read failed")
+
+        monkeypatch.setattr(still_samples, "source_digest", fail_read)
+    else:
+        ticks = iter(range(0, 8640000, 90000))
+        monkeypatch.setattr(
+            still_samples,
+            "time",
+            SimpleNamespace(monotonic=lambda: next(ticks), time_ns=time.time_ns),
+        )
+
+    def decode(fd: int, clip: Clip, path: Path, *args: Any) -> dict[str, Any]:
+        assert os.read(fd, 8) == b"original"
+        path.write_bytes(b"sheet")
+        return {
+            "source_frames": [0],
+            "timestamps_us": [0],
+            "source_frame_count": 1,
+            "editing_frames": 1,
+            "editing_fps": "30",
+            "sheet": clip.id + ".jpg",
+        }
+
+    monkeypatch.setattr(scanner, "sample", decode)
+    inv = {"grant": grant, "clips": [{"id": clip.id}], "unsupported": 0}
+    editor.coverage.still_coverage(inv)
+    assert editor.coverage.thread
+    editor.coverage.thread.join(5)
+    assert editor.coverage.still_coverage(inv)["status"] == "complete"
+    if failure == "slow_fingerprint":
+        import sqlite3
+
+        with sqlite3.connect(editor.state / "still-samples-v1.sqlite3") as db:
+            assert db.execute("SELECT count(*) FROM samples").fetchone()[0] == 0
+
+
+def test_damaged_cache_column_types_are_misses(tmp_path: Path) -> None:
+    from final_cut import still_samples
+
+    with still_samples.open_cache(tmp_path) as db:
+        assert db is not None
+        for metadata, jpeg in [(b"{}", b"jpeg"), ("{}", "wrong type")]:
+            db.execute(
+                "INSERT OR REPLACE INTO samples VALUES (?,?,?,?,?)",
+                ("a" * 64, metadata, jpeg, b"checksum", 0),
+            )
+            assert still_samples.restore(db, "a" * 64, tmp_path / "sheet") is None
+
+
+def test_legacy_sample_import_releases_permission_lock_between_rows(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import fcntl
+    from hashlib import sha256
+    from typing import Any
+
+    from final_cut import still_samples
+
+    editor = Editor(tmp_path / "state", 0)
+    folder = tmp_path / "raw"
+    folder.mkdir()
+    old_grant = editor.select(folder)["grant"]
+    project = editor.state / old_grant
+    directory = project / ("b" * 32)
+    directory.mkdir()
+    digests = project / "source-digests"
+    digests.mkdir()
+    clips = {}
+    for char in "cd":
+        cid = char * 32
+        clips[cid] = {
+            "sheet": cid + ".jpg",
+            "source_frames": [0],
+            "source_frame_count": 1,
+            "timestamps_us": [0],
+            "editing_frames": 1,
+            "editing_fps": "30",
+        }
+        (digests / cid).write_text(json.dumps([sha256(char.encode()).hexdigest(), None, None]))
+    (directory / "coverage.json").write_text(
+        json.dumps(
+            {"scan_id": directory.name, "source_ids": list(clips), "unsupported": 0, "clips": clips}
+        )
+    )
+    grant = editor.select(folder)["grant"]
+    selected = {}
+    for char in "cd":
+        source = folder / (char + ".mov")
+        source.write_bytes(char.encode())
+        cid = char * 32
+        selected[cid] = Clip(
+            id=cid,
+            name=source.name,
+            fingerprint=media.fingerprint(source.stat()),
+            fps="30",
+            frames=1,
+            origin=0,
+            width=32,
+            height=32,
+            channels=0,
+        )
+    monkeypatch.setattr(editor, "clips", lambda _: selected)
+    imports = []
+
+    def revoke_while_importing(*args: Any, **kwargs: Any) -> None:
+        with (editor.state / "grant.lock").open("rb") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        editor.revoke()
+        imports.append(True)
+
+    monkeypatch.setattr(still_samples, "remember", revoke_while_importing)
+    inv = {"grant": grant, "clips": [{"id": cid} for cid in selected], "unsupported": 0}
+    result = editor.coverage.still_coverage(inv)
+    assert editor.coverage.thread
+    editor.coverage.thread.join(5)
+    report = editor.state / grant / result["report"].split("/")[-2] / "coverage.json"
+    assert json.loads(report.read_bytes())["clips"] == {}
+    with pytest.raises(ValueError, match="revoked"):
+        editor.active(grant)
+    assert imports == [True]
+
+
+@pytest.mark.parametrize("legacy", [True, False])
+def test_cache_writes_run_only_in_background_outside_folder_lock(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, legacy: bool
+) -> None:
+    import fcntl
+    from hashlib import sha256
+    from typing import Any
+
+    from PIL import Image
+
+    from final_cut import still_samples
+
+    editor = Editor(tmp_path / "state", 0)
+    root = tmp_path / "raw"
+    root.mkdir()
+    source = root / "one.mov"
+    source.write_bytes(b"original")
+    if legacy:
+        old = editor.select(root)["grant"]
+        project = editor.state / old
+        previous = project / ("a" * 32)
+        previous.mkdir()
+        cid = "b" * 32
+        (project / "source-digests").mkdir()
+        (project / "source-digests" / cid).write_text(
+            json.dumps([sha256(b"original").hexdigest(), None, None])
+        )
+        Image.new("RGB", (160, 108)).save(previous / (cid + ".jpg"), "JPEG")
+        row = {
+            "sheet": cid + ".jpg",
+            "source_frame_count": 1,
+            "source_frames": [0],
+            "timestamps_us": [0],
+            "editing_frames": 1,
+            "editing_fps": "30",
+        }
+        (previous / "coverage.json").write_text(
+            json.dumps(
+                {
+                    "scan_id": previous.name,
+                    "source_ids": [cid],
+                    "unsupported": 0,
+                    "clips": {cid: row},
+                }
+            )
+        )
+    grant = editor.select(root)["grant"]
+    clip = Clip(
+        id="c" * 32,
+        name=source.name,
+        fingerprint=media.fingerprint(source.stat()),
+        fps="30",
+        frames=1,
+        origin=0,
+        width=32,
+        height=32,
+        channels=0,
+    )
+    monkeypatch.setattr(editor, "clips", lambda _: {clip.id: clip})
+    inv = {"grant": grant, "clips": [{"id": clip.id}], "unsupported": 0}
+    writes = []
+    original_remember = still_samples.remember
+
+    def remember(*args: Any, **kwargs: Any) -> None:
+        try:
+            with (editor.state / "grant.lock").open("rb") as lock:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            free = False
+        else:
+            free = True
+        writes.append((threading.current_thread().name, free))
+        original_remember(*args, **kwargs)
+
+    monkeypatch.setattr(still_samples, "remember", remember)
+
+    def decode(fd: int, c: Clip, path: Path, *args: Any) -> dict[str, Any]:
+        Image.new("RGB", (160, 108)).save(path, "JPEG")
+        return {
+            "sheet": c.id + ".jpg",
+            "source_frame_count": 1,
+            "source_frames": [0],
+            "timestamps_us": [0],
+            "editing_frames": 1,
+            "editing_fps": "30",
+        }
+
+    monkeypatch.setattr(scanner, "sample", decode)
+    editor.coverage.still_coverage(inv)
+    assert editor.coverage.thread
+    editor.coverage.thread.join(5)
+    result = editor.coverage.still_coverage(inv)
+    assert result["status"] == "complete" and result["reused_clips"] == int(legacy)
+    assert writes == [("footage-scan", True)]
+
+
+def test_stalled_optional_fingerprint_yields_scanner_and_bounds_pending_reads(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from final_cut import still_samples
+
+    started, release = threading.Event(), threading.Event()
+    calls = []
+
+    def stalled(fd: int, size: int, offset: int) -> bytes:
+        calls.append(offset)
+        started.set()
+        release.wait(3)
+        return b""
+
+    monkeypatch.setattr(still_samples, "_HASH_SECONDS", 0.25, raising=False)
+    monkeypatch.setattr(os, "pread", stalled)
+    path = tmp_path / "original"
+    path.write_bytes(b"footage")
+    try:
+        with path.open("rb") as source:
+            before = time.monotonic()
+            assert still_samples.source_digest(source, lambda: None) is None
+            assert started.is_set() and time.monotonic() - before < 2
+            assert still_samples.source_digest(source, lambda: None) is None
+            assert calls == [0] and source.read() == b"footage"
+    finally:
+        release.set()

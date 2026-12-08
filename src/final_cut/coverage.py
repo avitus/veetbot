@@ -26,7 +26,7 @@ from typing import TYPE_CHECKING, Annotated, Any
 from PIL import Image, ImageDraw
 from pydantic import Field, FiniteFloat
 
-from final_cut import media, motion
+from final_cut import media, motion, still_samples
 from final_cut.plan import Clip, Handle, Shot, Strict
 from final_cut.progress import completed, quantity
 
@@ -49,7 +49,7 @@ def sample_positions(times: list[int]) -> list[int]:
     return sorted(selected)
 
 
-_MAX_SHEET_BYTES = 512 * 1024
+_MAX_SHEET_BYTES = still_samples.MAX_SHEET_BYTES
 _RETRY_SECONDS = 60
 
 
@@ -223,6 +223,7 @@ def sample(fd: int, clip: Clip, sheet: Path, check_active: Callable[[], None]) -
 
 
 class _SampleRow(Strict):
+    reused: bool = False
     sheet: str
     source_frame_count: int = Field(gt=0)
     source_frames: Annotated[list[int], Field(min_length=1, max_length=33)]
@@ -237,10 +238,33 @@ class _ErrorRow(Strict):
 
 
 class _Report(Strict):
+    sample_cache_version: int | None = None
     scan_id: Handle
     source_ids: list[Handle]
     unsupported: int
     clips: dict[Handle, _SampleRow | _ErrorRow]
+
+
+def _read_report(path: Path) -> _Report:
+    with path.open("rb") as stream:
+        data = stream.read(2 * 1024 * 1024 + 1)
+    if len(data) > 2 * 1024 * 1024:
+        raise ValueError("Oversized coverage report.")
+    saved = _Report.model_validate_json(data)
+    if saved.scan_id != path.parent.name or not set(saved.clips).issubset(saved.source_ids):
+        raise ValueError("Mismatched coverage report.")
+    for cid, row in saved.clips.items():
+        if isinstance(row, _SampleRow) and (
+            row.sheet != cid + ".jpg"
+            or row.source_frames[0] != 0
+            or row.source_frames[-1] != row.source_frame_count - 1
+            or len(row.timestamps_us) != len(row.source_frames)
+            or row.timestamps_us[0] != 0
+            or row.source_frames != sorted(set(row.source_frames))
+            or row.timestamps_us != sorted(set(row.timestamps_us))
+        ):
+            raise ValueError("Invalid sampled frames.")
+    return saved
 
 
 def _load_report(path: Path, ids: list[str], unsupported: int) -> dict[str, Any]:
@@ -248,40 +272,23 @@ def _load_report(path: Path, ids: list[str], unsupported: int) -> dict[str, Any]
     from final_cut.editor import write_json
 
     try:
-        with path.open("rb") as stream:
-            data = stream.read(2 * 1024 * 1024 + 1)
-        if len(data) > 2 * 1024 * 1024:
-            raise ValueError("Oversized coverage report.")
-        saved = _Report.model_validate_json(data)
-        if (
-            saved.scan_id != path.parent.name
-            or saved.source_ids != ids
-            or saved.unsupported != unsupported
-            or not set(saved.clips).issubset(ids)
-        ):
-            raise ValueError("Mismatched coverage report.")
-        for cid, row in saved.clips.items():
-            if isinstance(row, _SampleRow) and (
-                row.sheet != cid + ".jpg"
-                or row.source_frames[0] != 0
-                or row.source_frames[-1] != row.source_frame_count - 1
-                or len(row.timestamps_us) != len(row.source_frames)
-                or row.timestamps_us[0] != 0
-                or row.source_frames != sorted(set(row.source_frames))
-                or row.timestamps_us != sorted(set(row.timestamps_us))
-            ):
-                raise ValueError("Invalid sampled frames.")
+        saved = _read_report(path)
+        if saved.source_ids != ids or saved.unsupported != unsupported:
+            raise ValueError("Mismatched coverage inventory.")
         return saved.model_dump(exclude_unset=True)
     except FileNotFoundError:
         pass
     except ValueError:
         path.replace(path.with_suffix(".invalid"))
     empty = {
+        "sample_cache_version": 1,
         "scan_id": path.parent.name,
         "source_ids": ids,
         "unsupported": unsupported,
         "clips": {},
     }
+    # Future snapshot transitions only need this marker to identify pre-cache sheets.
+    (path.parent / ".still-samples-v1").touch()
     write_json(path, empty)
     return empty
 
@@ -302,9 +309,36 @@ def _sweep_scratch(directory: Path) -> None:
             entry.unlink()
 
 
-def _expire_old_reports(state: Path, current: Path) -> None:
+def _legacy_samples(
+    state: Path, check_active: Callable[[], None]
+) -> dict[str, tuple[_SampleRow, Path]]:
+    """Index verified identities in the parked snapshot. Read JPEGs only on demand."""
+    found: dict[str, tuple[_SampleRow, Path]] = {}
+    deadline = time.monotonic() + 30
+    archive = state / ".legacy-stills-v1"
+    if archive.is_symlink():
+        return found
+    for report in archive.glob("*/*/coverage.json"):
+        check_active()
+        try:
+            saved = _read_report(report)
+        except (ValueError, OSError):
+            continue
+        project = state / report.parent.parent.name
+        for cid, row in saved.clips.items():
+            check_active()
+            if time.monotonic() >= deadline:
+                return found
+            if isinstance(row, _SampleRow):
+                digest = still_samples.recorded_digest(project, cid)
+                if digest:
+                    found[digest] = (row, report.parent / row.sheet)
+    return found
+
+
+def _expire_old_reports(editor: Editor, grant: str, current: Path) -> None:
     # Only the worker creates a coverage.json in this private, reserved artifact layout.
-    for report in state.glob("*/*/coverage.json"):
+    for report in editor.state.glob("*/*/coverage.json"):
         directory = report.parent
         project = directory.parent
         if (
@@ -314,7 +348,25 @@ def _expire_old_reports(state: Path, current: Path) -> None:
             and re.fullmatch(r"[0-9a-f]{32}", project.name)
             and re.fullmatch(r"[0-9a-f]{32}", directory.name)
         ):
-            shutil.rmtree(directory)
+            legacy = not (directory / ".still-samples-v1").exists()
+            archive = editor.state / ".legacy-stills-v1"
+            if legacy:
+                editor.active(grant)
+                # The previous archive has no playback URLs. Cleanup needs no grant lock.
+                shutil.rmtree(archive, ignore_errors=True)
+            with editor.grant_lock(grant, exclusive=True):
+                if legacy:
+                    # Park one legacy snapshot without opening a report or decoding a sheet.
+                    parked = archive / project.name / directory.name
+                    try:
+                        archive.mkdir(mode=0o700)
+                        parked.parent.mkdir(mode=0o700)
+                        directory.rename(parked)
+                        continue
+                    except OSError:
+                        # An unavailable optional archive must not prevent normal expiry.
+                        pass
+                shutil.rmtree(directory)
 
 
 def inventory_ids(inventory: dict[str, Any]) -> list[str]:
@@ -377,7 +429,10 @@ class FolderCoverage:
     ) -> dict[str, Any]:
         result = self.still_coverage(inventory)
         if result["status"] == "complete":
-            completed("Sampled footage", quantity(result["sampled_clips"], "clip"))
+            detail = quantity(result["sampled_clips"], "clip")
+            if result.get("reused_clips"):
+                detail += f" · {result['reused_clips']} reused"
+            completed("Sampled footage", detail)
         ids = inventory_ids(inventory)
         result["playback_reviewed_clips"] = self.editor.reviewed_clip_count(
             inventory["grant"], set(ids)
@@ -500,11 +555,13 @@ class FolderCoverage:
         # Only the socket thread starts jobs. If a job is running at this point, this
         # inventory never schedules another from a potentially stale report read.
         idle = self.thread is None or not self.thread.is_alive()
+        switching = idle and self.snapshot != snapshot
+        if switching:
+            _expire_old_reports(self.editor, grant, directory)
         with self.editor.grant_lock(grant, exclusive=True):
             directory.mkdir(exist_ok=True, mode=0o700)
-            if idle and self.snapshot != snapshot:
+            if switching:
                 _sweep_scratch(directory)
-                _expire_old_reports(self.editor.state, directory)
                 self.snapshot = snapshot
             report = _load_report(path, ids, unsupported)
         rows = report["clips"]
@@ -550,6 +607,7 @@ class FolderCoverage:
             "status": status,
             "total_clips": len(ids) + unsupported,
             "sampled_clips": len(sampled),
+            "reused_clips": sum(row.get("reused", False) for row in sampled.values()),
             "pending_clips": len(pending),
             "failed_clips": len(failures),
             "unsupported_clips": unsupported,
@@ -604,16 +662,18 @@ class FolderCoverage:
             except ValueError as exc:
                 raise ScanCancelledError from exc
 
+        legacy: dict[str, tuple[_SampleRow, Path]] | None = None
         ids = list(changes)
         path = directory / "coverage.json"
         try:
-            with self.editor.directory(grant) as (fd, _):
+            with (
+                self.editor.directory(grant) as (fd, _),
+                still_samples.open_cache(self.editor.state) as cache,
+            ):
                 for index, clip in enumerate(clips, 1):
                     check_active()
-                    self.sampling_progress = (
-                        directory,
-                        f"Sampling footage · clip {index} of {len(clips)} in this pass",
-                    )
+                    position = f"clip {index} of {len(clips)} in this pass"
+                    self.sampling_progress = directory, f"Checking saved samples · {position}"
                     with tempfile.TemporaryDirectory(dir=directory) as scratch:
                         sheet = Path(scratch) / "sheet.jpg"
                         try:
@@ -622,7 +682,45 @@ class FolderCoverage:
                             ) as source:
                                 if os.fstat(source.fileno()).st_ctime_ns != changes[clip.id]:
                                     raise ValueError("Source changed before sampling.")
-                                row = sample(source.fileno(), clip, sheet, check_active)
+                                digest = still_samples.reuse_digest(
+                                    cache,
+                                    directory.parent,
+                                    clip.id,
+                                    source,
+                                    check_active,
+                                    deadline - 2 * _decode_seconds(clip),
+                                )
+                                stored = still_samples.restore(cache, digest, sheet)
+                                if stored is None and digest is not None:
+                                    if legacy is None:
+                                        legacy = _legacy_samples(self.editor.state, check_active)
+                                    candidate = legacy.pop(digest, None)
+                                    if candidate is not None:
+                                        prior, jpeg = candidate
+                                        check_active()
+                                        still_samples.remember(
+                                            cache, digest, prior.model_dump(), jpeg, legacy=True
+                                        )
+                                        check_active()
+                                        stored = still_samples.restore(cache, digest, sheet)
+                                if stored is None:
+                                    self.sampling_progress = (
+                                        directory,
+                                        f"Sampling footage · {position}",
+                                    )
+                                    row = sample(source.fileno(), clip, sheet, check_active)
+                                else:
+                                    self.sampling_progress = (
+                                        directory,
+                                        f"Reusing verified samples · {position}",
+                                    )
+                                    row = {
+                                        **stored,
+                                        "sheet": clip.id + ".jpg",
+                                        "editing_fps": clip.fps,
+                                        "editing_frames": clip.frames,
+                                        "reused": True,
+                                    }
                             with media.source(
                                 fd, clip.name, clip.fingerprint, clip.source_ctime_ns
                             ) as reopened:
@@ -644,6 +742,8 @@ class FolderCoverage:
                                 sheet.replace(directory / row["sheet"])
                             report["clips"][clip.id] = row
                             write_json(path, report)
+                        if "sheet" in row and not row.get("reused"):
+                            still_samples.remember(cache, digest, row, directory / row["sheet"])
         except OSError:
             self.storage_retry = (directory.name, time.time() + _RETRY_SECONDS)
         except (ValueError, ScanCancelledError):
