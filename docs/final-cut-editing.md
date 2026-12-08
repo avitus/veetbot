@@ -152,7 +152,12 @@ sampling step counts reused clips. Changed content, missing samples and damaged
 cache entries require a fresh decode. After an upgrade, the Mac keeps the last pre-upgrade snapshot privately.
 Inventory expires its old links immediately. The background scanner can recover
 an individual sheet when the current clip matches its saved source digest.
-You can revoke the selection while a sheet is being recovered.
+Legacy reports associate the clip handle with a JPEG in the worker’s private
+directory. The worker checks the report, decodes the JPEG and verifies its
+dimensions. Older releases recorded no checksum for the JPEG itself. Recovery
+therefore trusts that private copy. A different, valid JPEG substituted there
+before recovery could be reused. The new cache checks its stored checksum on
+every read. You can revoke the selection while a sheet is being recovered.
 If the cache is unavailable or reading a fresh fingerprint fails or exceeds its
 30-second budget, the worker proceeds to the normal clip decode. Fingerprinting
 also yields when the batch needs its remaining time for decoding. A stalled
