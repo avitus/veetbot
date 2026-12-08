@@ -112,9 +112,6 @@ def remember(
     if db is None or digest is None:
         return
     with suppress(sqlite3.Error, OSError, Image.DecompressionBombError), db:
-        if legacy and db.execute("SELECT 1 FROM samples WHERE digest=?", (digest,)).fetchone():
-            # A previous migration pass may have yielded to its request deadline.
-            return
         with sheet.open("rb") as stream:
             jpeg = stream.read(MAX_SHEET_BYTES + 1)
         if not 0 < len(jpeg) <= MAX_SHEET_BYTES:

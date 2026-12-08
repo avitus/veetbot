@@ -287,6 +287,8 @@ def _load_report(path: Path, ids: list[str], unsupported: int) -> dict[str, Any]
         "unsupported": unsupported,
         "clips": {},
     }
+    # Future snapshot transitions only need this marker to identify pre-cache sheets.
+    (path.parent / ".still-samples-v1").touch()
     write_json(path, empty)
     return empty
 
@@ -307,29 +309,31 @@ def _sweep_scratch(directory: Path) -> None:
             entry.unlink()
 
 
-def _cache_legacy_samples(editor: Editor, grant: str, report: Path) -> None:
-    """Recover verified samples created before the Mac had a cross-selection cache."""
-    editor.active(grant)
-    media.media_time_left()
-    try:
-        saved = _read_report(report)
-    except (ValueError, OSError):
-        return
-    if saved.sample_cache_version is not None:
-        return
-    directory = report.parent
-    with still_samples.open_cache(editor.state) as db:
-        if db is None:
-            return
+def _legacy_samples(
+    state: Path, check_active: Callable[[], None]
+) -> dict[str, tuple[_SampleRow, Path]]:
+    """Index verified identities in the parked snapshot. Read JPEGs only on demand."""
+    found: dict[str, tuple[_SampleRow, Path]] = {}
+    deadline = time.monotonic() + 30
+    archive = state / ".legacy-stills-v1"
+    if archive.is_symlink():
+        return found
+    for report in archive.glob("*/*/coverage.json"):
+        check_active()
+        try:
+            saved = _read_report(report)
+        except (ValueError, OSError):
+            continue
+        project = state / report.parent.parent.name
         for cid, row in saved.clips.items():
-            editor.active(grant)
-            media.media_time_left()
+            check_active()
+            if time.monotonic() >= deadline:
+                return found
             if isinstance(row, _SampleRow):
-                digest = still_samples.recorded_digest(directory.parent, cid)
+                digest = still_samples.recorded_digest(project, cid)
                 if digest:
-                    still_samples.remember(
-                        db, digest, row.model_dump(), directory / row.sheet, legacy=True
-                    )
+                    found[digest] = (row, report.parent / row.sheet)
+    return found
 
 
 def _expire_old_reports(editor: Editor, grant: str, current: Path) -> None:
@@ -344,8 +348,24 @@ def _expire_old_reports(editor: Editor, grant: str, current: Path) -> None:
             and re.fullmatch(r"[0-9a-f]{32}", project.name)
             and re.fullmatch(r"[0-9a-f]{32}", directory.name)
         ):
-            _cache_legacy_samples(editor, grant, report)
+            legacy = not (directory / ".still-samples-v1").exists()
+            archive = editor.state / ".legacy-stills-v1"
+            if legacy:
+                editor.active(grant)
+                # The previous archive has no playback URLs. Cleanup needs no grant lock.
+                shutil.rmtree(archive, ignore_errors=True)
             with editor.grant_lock(grant, exclusive=True):
+                if legacy:
+                    # Park one legacy snapshot without opening a report or decoding a sheet.
+                    parked = archive / project.name / directory.name
+                    try:
+                        archive.mkdir(mode=0o700)
+                        parked.parent.mkdir(mode=0o700)
+                        directory.rename(parked)
+                        continue
+                    except OSError:
+                        # An unavailable optional archive must not prevent normal expiry.
+                        pass
                 shutil.rmtree(directory)
 
 
@@ -642,6 +662,7 @@ class FolderCoverage:
             except ValueError as exc:
                 raise ScanCancelledError from exc
 
+        legacy: dict[str, tuple[_SampleRow, Path]] | None = None
         ids = list(changes)
         path = directory / "coverage.json"
         try:
@@ -665,6 +686,18 @@ class FolderCoverage:
                                     cache, directory.parent, clip.id, source, check_active
                                 )
                                 stored = still_samples.restore(cache, digest, sheet)
+                                if stored is None and digest is not None:
+                                    if legacy is None:
+                                        legacy = _legacy_samples(self.editor.state, check_active)
+                                    candidate = legacy.pop(digest, None)
+                                    if candidate is not None:
+                                        prior, jpeg = candidate
+                                        check_active()
+                                        still_samples.remember(
+                                            cache, digest, prior.model_dump(), jpeg, legacy=True
+                                        )
+                                        check_active()
+                                        stored = still_samples.restore(cache, digest, sheet)
                                 if stored is None:
                                     self.sampling_progress = (
                                         directory,
@@ -704,8 +737,8 @@ class FolderCoverage:
                                 sheet.replace(directory / row["sheet"])
                             report["clips"][clip.id] = row
                             write_json(path, report)
-                            if "sheet" in row and not row.get("reused"):
-                                still_samples.remember(cache, digest, row, directory / row["sheet"])
+                        if "sheet" in row and not row.get("reused"):
+                            still_samples.remember(cache, digest, row, directory / row["sheet"])
         except OSError:
             self.storage_retry = (directory.name, time.time() + _RETRY_SECONDS)
         except (ValueError, ScanCancelledError):

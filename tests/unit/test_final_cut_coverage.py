@@ -755,6 +755,7 @@ def test_sample_reuse_by_verified_bytes_across_selections(
     # SHA-256 receipt, coverage report, and contact sheet. Remove the new cache.
     (state / "still-samples-v1.sqlite3").unlink(missing_ok=True)
     report = directory / "coverage.json"
+    (directory / ".still-samples-v1").unlink(missing_ok=True)
     old = json.loads(report.read_bytes())
     old.pop("sample_cache_version", None)
     report.write_text(json.dumps(old))
@@ -775,6 +776,9 @@ def test_sample_reuse_by_verified_bytes_across_selections(
     renamed.write_bytes(b"original")
     _, result, _ = select(renamed)
     assert result["reused_clips"] == 1 and decoded == [b"original", b"modified"]
+    parked = state / ".legacy-stills-v1"
+    if parked.exists():
+        shutil.rmtree(parked)
     with sqlite3.connect(state / "still-samples-v1.sqlite3") as db:
         db.execute(
             "UPDATE samples SET jpeg=? WHERE digest=?",
@@ -877,6 +881,7 @@ def test_legacy_sample_import_releases_permission_lock_between_rows(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     import fcntl
+    from hashlib import sha256
     from typing import Any
 
     from final_cut import still_samples
@@ -901,13 +906,30 @@ def test_legacy_sample_import_releases_permission_lock_between_rows(
             "editing_frames": 1,
             "editing_fps": "30",
         }
-        (digests / cid).write_text(json.dumps([char * 64, None, None]))
+        (digests / cid).write_text(json.dumps([sha256(char.encode()).hexdigest(), None, None]))
     (directory / "coverage.json").write_text(
         json.dumps(
             {"scan_id": directory.name, "source_ids": list(clips), "unsupported": 0, "clips": clips}
         )
     )
     grant = editor.select(folder)["grant"]
+    selected = {}
+    for char in "cd":
+        source = folder / (char + ".mov")
+        source.write_bytes(char.encode())
+        cid = char * 32
+        selected[cid] = Clip(
+            id=cid,
+            name=source.name,
+            fingerprint=media.fingerprint(source.stat()),
+            fps="30",
+            frames=1,
+            origin=0,
+            width=32,
+            height=32,
+            channels=0,
+        )
+    monkeypatch.setattr(editor, "clips", lambda _: selected)
     imports = []
 
     def revoke_while_importing(*args: Any, **kwargs: Any) -> None:
@@ -917,6 +939,108 @@ def test_legacy_sample_import_releases_permission_lock_between_rows(
         imports.append(True)
 
     monkeypatch.setattr(still_samples, "remember", revoke_while_importing)
+    inv = {"grant": grant, "clips": [{"id": cid} for cid in selected], "unsupported": 0}
+    result = editor.coverage.still_coverage(inv)
+    assert editor.coverage.thread
+    editor.coverage.thread.join(5)
+    report = editor.state / grant / result["report"].split("/")[-2] / "coverage.json"
+    assert json.loads(report.read_bytes())["clips"] == {}
     with pytest.raises(ValueError, match="revoked"):
-        editor.coverage.still_coverage({"grant": grant, "clips": [], "unsupported": 0})
+        editor.active(grant)
     assert imports == [True]
+
+
+@pytest.mark.parametrize("legacy", [True, False])
+def test_cache_writes_run_only_in_background_outside_folder_lock(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, legacy: bool
+) -> None:
+    import fcntl
+    from hashlib import sha256
+    from typing import Any
+
+    from PIL import Image
+
+    from final_cut import still_samples
+
+    editor = Editor(tmp_path / "state", 0)
+    root = tmp_path / "raw"
+    root.mkdir()
+    source = root / "one.mov"
+    source.write_bytes(b"original")
+    if legacy:
+        old = editor.select(root)["grant"]
+        project = editor.state / old
+        previous = project / ("a" * 32)
+        previous.mkdir()
+        cid = "b" * 32
+        (project / "source-digests").mkdir()
+        (project / "source-digests" / cid).write_text(
+            json.dumps([sha256(b"original").hexdigest(), None, None])
+        )
+        Image.new("RGB", (160, 108)).save(previous / (cid + ".jpg"), "JPEG")
+        row = {
+            "sheet": cid + ".jpg",
+            "source_frame_count": 1,
+            "source_frames": [0],
+            "timestamps_us": [0],
+            "editing_frames": 1,
+            "editing_fps": "30",
+        }
+        (previous / "coverage.json").write_text(
+            json.dumps(
+                {
+                    "scan_id": previous.name,
+                    "source_ids": [cid],
+                    "unsupported": 0,
+                    "clips": {cid: row},
+                }
+            )
+        )
+    grant = editor.select(root)["grant"]
+    clip = Clip(
+        id="c" * 32,
+        name=source.name,
+        fingerprint=media.fingerprint(source.stat()),
+        fps="30",
+        frames=1,
+        origin=0,
+        width=32,
+        height=32,
+        channels=0,
+    )
+    monkeypatch.setattr(editor, "clips", lambda _: {clip.id: clip})
+    inv = {"grant": grant, "clips": [{"id": clip.id}], "unsupported": 0}
+    writes = []
+    original_remember = still_samples.remember
+
+    def remember(*args: Any, **kwargs: Any) -> None:
+        try:
+            with (editor.state / "grant.lock").open("rb") as lock:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            free = False
+        else:
+            free = True
+        writes.append((threading.current_thread().name, free))
+        original_remember(*args, **kwargs)
+
+    monkeypatch.setattr(still_samples, "remember", remember)
+
+    def decode(fd: int, c: Clip, path: Path, *args: Any) -> dict[str, Any]:
+        Image.new("RGB", (160, 108)).save(path, "JPEG")
+        return {
+            "sheet": c.id + ".jpg",
+            "source_frame_count": 1,
+            "source_frames": [0],
+            "timestamps_us": [0],
+            "editing_frames": 1,
+            "editing_fps": "30",
+        }
+
+    monkeypatch.setattr(scanner, "sample", decode)
+    editor.coverage.still_coverage(inv)
+    assert editor.coverage.thread
+    editor.coverage.thread.join(5)
+    result = editor.coverage.still_coverage(inv)
+    assert result["status"] == "complete" and result["reused_clips"] == int(legacy)
+    assert writes == [("footage-scan", True)]

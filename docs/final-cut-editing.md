@@ -149,9 +149,10 @@ the 1,024 most recently used still samples. After verifying the original’s SHA
 the worker reuses its frame positions, timestamps and JPEG under the current clip
 handle, including after a rename, copy or new folder selection. The completed
 sampling step counts reused clips. Changed content, missing samples and damaged
-cache entries require a fresh decode. The first run after upgrading can recover
-sheets from the previous coverage report when it has a saved source digest.
-You can revoke the selection while those sheets are being recovered.
+cache entries require a fresh decode. After an upgrade, the Mac keeps the last pre-upgrade snapshot privately.
+Inventory expires its old links immediately. The background scanner can recover
+an individual sheet when the current clip matches its saved source digest.
+You can revoke the selection while a sheet is being recovered.
 If the cache is unavailable or reading a fresh fingerprint fails or exceeds its
 30-second budget, the worker proceeds to the normal clip decode.
 Saved cuts and excerpt evidence remain available
