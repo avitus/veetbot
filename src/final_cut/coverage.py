@@ -307,8 +307,10 @@ def _sweep_scratch(directory: Path) -> None:
             entry.unlink()
 
 
-def _cache_legacy_samples(state: Path, report: Path) -> None:
+def _cache_legacy_samples(editor: Editor, grant: str, report: Path) -> None:
     """Recover verified samples created before the Mac had a cross-selection cache."""
+    editor.active(grant)
+    media.media_time_left()
     try:
         saved = _read_report(report)
     except (ValueError, OSError):
@@ -316,8 +318,12 @@ def _cache_legacy_samples(state: Path, report: Path) -> None:
     if saved.sample_cache_version is not None:
         return
     directory = report.parent
-    with still_samples.open_cache(state) as db:
+    with still_samples.open_cache(editor.state) as db:
+        if db is None:
+            return
         for cid, row in saved.clips.items():
+            editor.active(grant)
+            media.media_time_left()
             if isinstance(row, _SampleRow):
                 digest = still_samples.recorded_digest(directory.parent, cid)
                 if digest:
@@ -326,9 +332,9 @@ def _cache_legacy_samples(state: Path, report: Path) -> None:
                     )
 
 
-def _expire_old_reports(state: Path, current: Path) -> None:
+def _expire_old_reports(editor: Editor, grant: str, current: Path) -> None:
     # Only the worker creates a coverage.json in this private, reserved artifact layout.
-    for report in state.glob("*/*/coverage.json"):
+    for report in editor.state.glob("*/*/coverage.json"):
         directory = report.parent
         project = directory.parent
         if (
@@ -338,8 +344,9 @@ def _expire_old_reports(state: Path, current: Path) -> None:
             and re.fullmatch(r"[0-9a-f]{32}", project.name)
             and re.fullmatch(r"[0-9a-f]{32}", directory.name)
         ):
-            _cache_legacy_samples(state, report)
-            shutil.rmtree(directory)
+            _cache_legacy_samples(editor, grant, report)
+            with editor.grant_lock(grant, exclusive=True):
+                shutil.rmtree(directory)
 
 
 def inventory_ids(inventory: dict[str, Any]) -> list[str]:
@@ -528,11 +535,13 @@ class FolderCoverage:
         # Only the socket thread starts jobs. If a job is running at this point, this
         # inventory never schedules another from a potentially stale report read.
         idle = self.thread is None or not self.thread.is_alive()
+        switching = idle and self.snapshot != snapshot
+        if switching:
+            _expire_old_reports(self.editor, grant, directory)
         with self.editor.grant_lock(grant, exclusive=True):
             directory.mkdir(exist_ok=True, mode=0o700)
-            if idle and self.snapshot != snapshot:
+            if switching:
                 _sweep_scratch(directory)
-                _expire_old_reports(self.editor.state, directory)
                 self.snapshot = snapshot
             report = _load_report(path, ids, unsupported)
         rows = report["clips"]

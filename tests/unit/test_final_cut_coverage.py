@@ -871,3 +871,52 @@ def test_damaged_cache_column_types_are_misses(tmp_path: Path) -> None:
                 ("a" * 64, metadata, jpeg, b"checksum", 0),
             )
             assert still_samples.restore(db, "a" * 64, tmp_path / "sheet") is None
+
+
+def test_legacy_sample_import_releases_permission_lock_between_rows(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import fcntl
+    from typing import Any
+
+    from final_cut import still_samples
+
+    editor = Editor(tmp_path / "state", 0)
+    folder = tmp_path / "raw"
+    folder.mkdir()
+    old_grant = editor.select(folder)["grant"]
+    project = editor.state / old_grant
+    directory = project / ("b" * 32)
+    directory.mkdir()
+    digests = project / "source-digests"
+    digests.mkdir()
+    clips = {}
+    for char in "cd":
+        cid = char * 32
+        clips[cid] = {
+            "sheet": cid + ".jpg",
+            "source_frames": [0],
+            "source_frame_count": 1,
+            "timestamps_us": [0],
+            "editing_frames": 1,
+            "editing_fps": "30",
+        }
+        (digests / cid).write_text(json.dumps([char * 64, None, None]))
+    (directory / "coverage.json").write_text(
+        json.dumps(
+            {"scan_id": directory.name, "source_ids": list(clips), "unsupported": 0, "clips": clips}
+        )
+    )
+    grant = editor.select(folder)["grant"]
+    imports = []
+
+    def revoke_while_importing(*args: Any, **kwargs: Any) -> None:
+        with (editor.state / "grant.lock").open("rb") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        editor.revoke()
+        imports.append(True)
+
+    monkeypatch.setattr(still_samples, "remember", revoke_while_importing)
+    with pytest.raises(ValueError, match="revoked"):
+        editor.coverage.still_coverage({"grant": grant, "clips": [], "unsupported": 0})
+    assert imports == [True]
