@@ -1339,8 +1339,9 @@ def test_optional_local_samples_cannot_prevent_a_quality_pass(
 
 
 @pytest.mark.parametrize("foreign_key", [False, True])
-def test_catalog_transport_accepts_conflicts_only_for_guarded_uploads(
-    monkeypatch: pytest.MonkeyPatch, foreign_key: bool
+@pytest.mark.parametrize("guarded", [False, True])
+def test_catalog_transport_accepts_conflicts_only_for_submitted_quality_rows(
+    monkeypatch: pytest.MonkeyPatch, foreign_key: bool, guarded: bool
 ) -> None:
     import json
     from unittest.mock import MagicMock
@@ -1352,8 +1353,13 @@ def test_catalog_transport_accepts_conflicts_only_for_guarded_uploads(
     monkeypatch.setattr("final_cut.catalog_store.subprocess.Popen", lambda *a, **kw: child)
     request = Exchange(
         table="footage_quality",
-        compare_samples=True,
-        insert=[catalog_store.Row(key=identity, fields={"local_sample_hash": "b" * 64})],
+        compare_samples=guarded,
+        insert=[
+            catalog_store.Row(
+                key=identity,
+                fields={"local_sample_hash": "b" * 64} if guarded else {"method": "measured"},
+            )
+        ],
         lookup=[identity],
     )
     if foreign_key:

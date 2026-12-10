@@ -14,7 +14,7 @@ An operator pairs a restricted SSH receiver with one server-side owner. The
 Mac can read exact content keys and insert rows in six required footage tables.
 The optional `footage_local_samples` table holds the same owner’s provisional focus and
 stability evidence under its own row limit. While this table exists, every new project table must leave room for any of
-the six required footage tables still missing. Confirmation checks the local sample snapshot under the same owner transaction lock as a correction. A stale confirmation is rebuilt from the current sample. The worker commits confirmed assessments first and can render with
+the six required footage tables still missing. For every new confirmation, the receiver checks for a saved sample under the same owner transaction lock as a correction. When a sample exists, the submission must carry its matching digest. An older worker can still confirm a range with no saved sample or replay an existing confirmation. A stale confirmation is rebuilt from the current sample. The worker commits confirmed assessments first and can render with
 its measured ranges when the receiver declines optional storage.
 The receiver uses the project store's owner namespace, row policies, validation,
 quotas and atomic writes. It obtains its identity and database credentials from

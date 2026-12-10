@@ -85,13 +85,13 @@ def exchange(
                     child.kill()
                     child.communicate()
                     raise
-                if child.returncode == 76 and request.compare_samples:
+                if child.returncode == 76 and request.table == "footage_quality" and request.insert:
                     changed = json.loads(output)
-                    guarded = {r.key for r in request.insert if "local_sample_hash" in r.fields}
+                    submitted = {r.key for r in request.insert}
                     if (
                         not isinstance(changed, list)
                         or not changed
-                        or not all(isinstance(k, str) and k in guarded for k in changed)
+                        or not all(isinstance(k, str) and k in submitted for k in changed)
                     ):
                         raise CatalogUnavailableError("Invalid sample conflict acknowledgement.")
                     raise CatalogSamplesChangedError(changed)
@@ -132,20 +132,20 @@ async def receive(raw: bytes) -> dict[str, dict[str, Any]]:
         async with engine.begin() as conn:
             if not await conn.run_sync(project_catalogs_ready, owner):
                 raise ValueError("Project catalogs are unavailable.")
-            if request.compare_samples:
-                if request.table != "footage_quality" or not request.insert:
-                    raise ValueError("Sample comparison requires a quality upload.")
+            if request.compare_samples and (
+                request.table != "footage_quality" or not request.insert
+            ):
+                raise ValueError("Sample comparison requires a quality upload.")
+            if request.table == "footage_quality" and request.insert:
                 # Hold the same transaction lock as owner corrections through the insert.
                 await lock_project_owner(conn, owner)
-                guarded = {
-                    r.key: r.fields["local_sample_hash"]
-                    for r in request.insert
-                    if "local_sample_hash" in r.fields
-                }
-                existing = await lookup_project_rows(conn, owner, "footage_quality", list(guarded))
+                snapshots = {r.key: r.fields.get("local_sample_hash") for r in request.insert}
+                existing = await lookup_project_rows(
+                    conn, owner, "footage_quality", list(snapshots)
+                )
                 missing = {
                     identity: key("local-samples-v1", identity)
-                    for identity in guarded
+                    for identity in snapshots
                     if identity not in existing
                 }
                 if missing:
@@ -155,7 +155,8 @@ async def receive(raw: bytes) -> dict[str, dict[str, Any]]:
                     changed = [
                         identity
                         for identity, sample in missing.items()
-                        if key(current.get(sample)) != guarded[identity]
+                        if (sample in current or snapshots[identity] is not None)
+                        and key(current.get(sample)) != snapshots[identity]
                     ]
                     if changed:
                         raise CatalogSamplesChangedError(changed)

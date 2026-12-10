@@ -5,6 +5,7 @@ import os
 import subprocess
 from collections.abc import AsyncIterator
 from pathlib import Path
+from typing import Any
 from unittest.mock import patch
 
 import pytest
@@ -369,13 +370,18 @@ async def test_optional_samples_reserve_room_for_required_catalogs(
         # Five places remain and five required footage catalogs still need a table.
         return ["footage_sources", *(f"project_{i}" for i in range(122))]
 
-    monkeypatch.setattr("agent_core.adapters.persistence.project_tables._tables", existing_tables)
     request = {
         "table": "footage_local_samples",
         "insert": [{"key": "a" * 64, "fields": {"confirmation": "pending"}}],
     }
-    with pytest.raises(ValueError, match="reserved"):
-        await receive(json.dumps(request).encode())
+    with monkeypatch.context() as at_capacity:
+        at_capacity.setattr(
+            "agent_core.adapters.persistence.project_tables._tables", existing_tables
+        )
+        with pytest.raises(ValueError, match="reserved"):
+            await receive(json.dumps(request).encode())
+    # The next scenario includes a real sample table that the receiver can read.
+    await receive(json.dumps(request).encode())
     from agent_core.adapters.persistence.database import create_engine
     from agent_core.adapters.persistence.project_tables import PostgresProjectTables
     from agent_core.domain.agents import Principal
@@ -521,3 +527,48 @@ async def test_late_owner_correction_retries_confirmation_from_the_saved_sample(
         assert json.loads(result["rows"][0]["fields"]["spans"]) == [[0, 10, "excluded"]]
     finally:
         await engine.dispose()
+
+
+async def test_receiver_checks_saved_samples_for_legacy_quality_submissions(
+    catalog_database: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from final_cut import catalog_store
+    from final_cut.catalog import key
+
+    monkeypatch.setenv("AGENT_RECORDS_ENABLED", "1")
+    monkeypatch.setenv("AUTH_TENANT_ID", "legacy-worker")
+    monkeypatch.setenv("AUTH_PRINCIPAL_ID", "owner")
+    target = "e" * 64
+    local_id = key("local-samples-v1", target)
+    sample = {"spans": '[[0,10,"excluded"]]'}
+    await catalog_store.receive(
+        json.dumps(
+            {"table": "footage_local_samples", "insert": [{"key": local_id, "fields": sample}]}
+        ).encode()
+    )
+    fields = {"method": "final_cut_tags_and_local_motion", "spans": '[[0,10,"usable"]]'}
+
+    # The request omits the newer protocol flag. The server owns the comparison.
+    async def submit() -> dict[str, dict[str, Any]]:
+        return await catalog_store.receive(
+            json.dumps(
+                {
+                    "table": "footage_quality",
+                    "insert": [{"key": target, "fields": fields}],
+                    "lookup": [target],
+                }
+            ).encode()
+        )
+
+    for wrong in (None, key(None)):
+        if wrong is not None:
+            fields["local_sample_hash"] = wrong
+        with pytest.raises(catalog_store.CatalogSamplesChangedError) as changed:
+            await submit()
+        assert changed.value.keys == [target]
+    fields.update(local_sample_hash=key(sample), spans=sample["spans"])
+    assert await submit() == {target: fields}
+    # An already committed full result stays authoritative on an older replay.
+    committed = fields.copy()
+    del fields["local_sample_hash"]
+    assert await submit() == {target: committed}
