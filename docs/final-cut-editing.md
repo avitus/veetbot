@@ -530,6 +530,32 @@ unavailable receiver prevents recovery, retain the entire stopped state director
 privately with its grant intact and use a separate empty state directory for the older worker. Configure
 its socket and tunnel together and select footage afresh. The retained state
 can be reopened only by a compatible worker under its normal grant checks.
+Before an older Mac worker resumes paired jobs, check the **server catalog** even
+if the Mac will use an empty state directory. Pause catalog writes for the paired
+owner while checking and switching workers. Using that owner’s `records.read_table`,
+list the tables. Read every page of `footage_local_samples` and `footage_quality`
+that exists, passing each returned `next` cursor as `after` until it is null.
+Export the row keys as JSON arrays called `samples.json` and `quality.json`.
+Use an empty array for a table confirmed absent from the listing. An incomplete
+read cannot establish that a downgrade is safe. Run this check with the current
+release’s Python:
+
+```python
+import json
+from pathlib import Path
+from final_cut.catalog_store import key
+
+samples = set(json.loads(Path("samples.json").read_text()))
+confirmed = json.loads(Path("quality.json").read_text())
+pending = samples.difference(key("local-samples-v1", identity) for identity in confirmed)
+print(f"{len(pending)} saved samples still need confirmation.")
+raise SystemExit(bool(pending))
+```
+
+Resume paired jobs on the older worker only at zero. If any remain, keep the
+current worker paired, run the affected folders with Final Cut analysis available,
+and repeat the check. Preserve the saved samples and owner corrections.
+
 For an in-place downgrade with the queue clear, run the current
 release's `python -m final_cut.worker revoke` with its usual state directory.
 After revocation and successful cleanup, select the folder again. Revocation also clears pending reel tickets and makes screened versions
