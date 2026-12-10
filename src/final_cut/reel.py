@@ -73,11 +73,14 @@ def make_preview(
         if coverage["status"] == "complete":
             motion = coverage.get("motion_audio", {})
             if "analyzed_ranges" in motion:
-                completed(
-                    "Measured motion and audio",
-                    f"{quantity(motion['analyzed_ranges'], 'range')} from "
-                    f"{quantity(motion['analyzed_clips'], 'clip')}",
+                ranges = motion["analyzed_ranges"]
+                detail = (
+                    f"{quantity(ranges, 'range')} from {quantity(motion['analyzed_clips'], 'clip')}"
                 )
+                if catalog:
+                    restored = catalog.restored_motion_count
+                    detail += f" · {restored} restored · {ranges - restored} newly measured"
+                completed("Checked motion and audio", detail)
             break
         if coverage["status"] not in {"scanning", "resuming_after_budget", "motion_audio_scanning"}:
             return {"stage": coverage["next_step"], "coverage": coverage}

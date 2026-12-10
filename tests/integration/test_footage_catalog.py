@@ -5,6 +5,7 @@ import os
 import subprocess
 from collections.abc import AsyncIterator
 from pathlib import Path
+from typing import Any
 from unittest.mock import patch
 
 import pytest
@@ -180,15 +181,31 @@ async def test_catalog_job_hands_a_reel_to_the_renderer_with_chat_closed(
     editor.catalog_host = "test-pair"
     grant = editor.select(folder, share_notes=True)["grant"]
     analyses = []
+    confirmations = []
 
     def report(e: Editor, g: str, task: str, shot: Shot, *args: Any, **kw: Any) -> Any:
-        analyses.append(task)
+        ranges = [{"first": shot.first, "end": shot.end, "state": "usable"}]
+        if kw.get("local") is None:
+            analyses.append(task)
+            if task == video_tasks.STABILITY:
+                return {
+                    "method": "local_motion_accessibility_unconfirmed",
+                    "revision": video_tasks.revisions()[task],
+                    "ranges": ranges,
+                    "local_ranges": ranges,
+                }
+        else:
+            assert task == video_tasks.STABILITY
+            assert [(s.first, s.end, s.state) for s in kw["local"]] == [
+                (shot.first, shot.end, "usable")
+            ]
+            confirmations.append(shot)
         return {
             "method": "subject_regions"
             if task == video_tasks.FOCUS
             else "final_cut_tags_and_local_motion",
             "revision": video_tasks.revisions()[task],
-            "ranges": [{"first": shot.first, "end": shot.end, "state": "usable"}],
+            "ranges": ranges,
         }
 
     monkeypatch.setattr(video_tasks, "run_range", report)
@@ -309,7 +326,7 @@ async def test_catalog_job_hands_a_reel_to_the_renderer_with_chat_closed(
                     "Scanned folder",
                     "Identified originals",
                     "Sampled footage",
-                    "Measured motion and audio",
+                    "Checked motion and audio",
                 ]
                 assert titles[-1] == (
                     "Published edit" if name == "highlight_reel" else "Cataloged footage"
@@ -317,6 +334,10 @@ async def test_catalog_job_hands_a_reel_to_the_renderer_with_chat_closed(
                 assert len(analyses) == 4  # A fresh cut reused the catalog-only job.
                 assert state["result"]["catalog"]["described_clips"] == 2
                 if name == "highlight_reel":
+                    assert len(confirmations) == 2
+                    details = {step["title"]: step["detail"] for step in state["completed_steps"]}
+                    for title in ("Checked motion and audio", "Checked focus", "Checked stability"):
+                        assert "2 restored · 0 newly measured" in details[title]
                     assert preview_verified(editor.state / grant / state["result"]["version"])
                     assert repaired
                     assert len(saved_edits) == 3 and len(set(saved_edits)) == 1
@@ -334,3 +355,220 @@ async def test_catalog_job_hands_a_reel_to_the_renderer_with_chat_closed(
                     assert "brief" not in header[edit]
                 else:
                     assert "preview" not in state["result"]
+
+
+async def test_optional_samples_reserve_room_for_required_catalogs(
+    catalog_database: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from final_cut.catalog_store import receive
+
+    monkeypatch.setenv("AGENT_RECORDS_ENABLED", "1")
+    monkeypatch.setenv("AUTH_TENANT_ID", "catalog-test")
+    monkeypatch.setenv("AUTH_PRINCIPAL_ID", "owner")
+
+    async def existing_tables(*args: object) -> list[str]:
+        # Five places remain and five required footage catalogs still need a table.
+        return ["footage_sources", *(f"project_{i}" for i in range(122))]
+
+    request = {
+        "table": "footage_local_samples",
+        "insert": [{"key": "a" * 64, "fields": {"confirmation": "pending"}}],
+    }
+    with monkeypatch.context() as at_capacity:
+        at_capacity.setattr(
+            "agent_core.adapters.persistence.project_tables._tables", existing_tables
+        )
+        with pytest.raises(ValueError, match="reserved"):
+            await receive(json.dumps(request).encode())
+    # The next scenario includes a real sample table that the receiver can read.
+    await receive(json.dumps(request).encode())
+    from agent_core.adapters.persistence.database import create_engine
+    from agent_core.adapters.persistence.project_tables import PostgresProjectTables
+    from agent_core.domain.agents import Principal
+
+    async def with_samples(*args: object) -> list[str]:
+        return ["footage_local_samples", "footage_sources", *(f"project_{i}" for i in range(121))]
+
+    monkeypatch.setattr("agent_core.adapters.persistence.project_tables._tables", with_samples)
+    engine = create_engine(catalog_database)
+    try:
+        with pytest.raises(ValueError, match="reserved"):
+            await PostgresProjectTables(engine).write(
+                Principal(tenant_id="catalog-test", principal_id="owner"),
+                "new_project",
+                [{"key": "first", "fields": {"value": 1}}],
+            )
+    finally:
+        await engine.dispose()
+    request["table"] = "footage_quality"
+    await receive(json.dumps(request).encode())
+
+
+@pytest.mark.parametrize("restart", [False, True])
+async def test_late_owner_correction_retries_confirmation_from_the_saved_sample(
+    catalog_database: str, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, restart: bool
+) -> None:
+    import asyncio
+    import threading
+    from typing import Any
+
+    from agent_core.adapters.persistence.database import create_engine
+    from agent_core.adapters.persistence.project_tables import PostgresProjectTables
+    from agent_core.domain.agents import Principal
+    from final_cut import catalog_store, motion, video_tasks
+    from final_cut.catalog import FootageCatalog, key
+    from final_cut.editor import Editor
+    from final_cut.jobs import EditJobs
+    from final_cut.plan import Clip, Shot
+    from final_cut.protocol import HighlightReel
+
+    class WorkerExit(BaseException):
+        pass
+
+    owner = Principal(tenant_id="catalog-race", principal_id="owner")
+    monkeypatch.setenv("AGENT_RECORDS_ENABLED", "1")
+    monkeypatch.setenv("AUTH_TENANT_ID", owner.tenant_id)
+    monkeypatch.setenv("AUTH_PRINCIPAL_ID", owner.principal_id)
+    editor = Editor(tmp_path / "state", 0)
+    folder = tmp_path / "source"
+    folder.mkdir()
+    grant = editor.select(folder)["grant"]
+    editor.catalog_host = "paired"
+    clip = Clip(
+        id="c" * 32,
+        name="test.mov",
+        fingerprint="test",
+        fps="10",
+        frames=10,
+        origin=0,
+        channels=0,
+        width=32,
+        height=32,
+    )
+    catalog = FootageCatalog(editor, grant, "paired", threading.Event(), lambda *_: None)
+    sweep = motion.MotionSweep(tmp_path, [clip])
+    shot = sweep.ranges[0]
+    catalog.sources[clip.id] = "a" * 64
+    task = video_tasks.STABILITY
+    interval = catalog.interval(shot, clip)
+    target = key(task, catalog.revisions[task], interval)
+    source = key("local-samples-v1", target)
+    fields = {
+        **interval,
+        "task": task + ".local",
+        "revision": catalog.revisions[task],
+        "method": "local_motion",
+        "confirmation": "pending",
+        "spans": '[[0,10,"usable"]]',
+    }
+    engine = create_engine(catalog_database)
+    store = PostgresProjectTables(engine)
+    outcomes = []
+    try:
+        await store.write(owner, "footage_local_samples", [{"key": source, "fields": fields}])
+        loop = asyncio.get_running_loop()
+
+        corrected = False
+
+        def exchange(self: Any, request: catalog_store.Exchange) -> Any:
+            nonlocal corrected
+            if request.table == "footage_quality" and request.insert and not corrected:
+                corrected = True
+                change = store.write(
+                    owner,
+                    "footage_local_samples",
+                    [
+                        {
+                            "key": source,
+                            "expected_revision": 1,
+                            "fields": {"spans": '[[0,10,"excluded"]]'},
+                        }
+                    ],
+                )
+                asyncio.run_coroutine_threadsafe(change, loop).result()
+                if restart:
+                    raise WorkerExit
+            return asyncio.run_coroutine_threadsafe(
+                catalog_store.receive(request.model_dump_json().encode()), loop
+            ).result()
+
+        def measure(e: Any, g: str, task: str, shot: Shot, *args: Any, **kw: Any) -> Any:
+            state = kw["local"][0].state
+            outcomes.append(state)
+            return {
+                "revision": catalog.revisions[task],
+                "method": "final_cut_tags_and_local_motion",
+                "ranges": [{"first": 0, "end": 10, "state": state}],
+            }
+
+        monkeypatch.setattr(FootageCatalog, "send", exchange)
+        monkeypatch.setattr(video_tasks, "run_range", measure)
+
+        def build(*args: Any) -> dict[str, Any]:
+            catalog.assess(sweep, task, "stability")
+            return {"catalog": {"clips": 1}}
+
+        queue = EditJobs(editor, lambda _: {}, build)
+        req = HighlightReel(operation="highlight_reel", grant=grant, seconds=1, catalog_only=True)
+        job = queue.submit(req)["job"]
+        if restart:
+            with queue.db() as db:
+                row = db.execute("SELECT * FROM jobs WHERE job=?", (job,)).fetchone()
+            with pytest.raises(WorkerExit):
+                await asyncio.to_thread(queue.process, row)
+            queue = EditJobs(editor, lambda _: {}, build)
+        for expected in ("queued", "complete"):
+            with queue.db() as db:
+                row = db.execute("SELECT * FROM jobs WHERE job=?", (job,)).fetchone()
+            await asyncio.to_thread(queue.process, row)
+            assert queue.status(grant, job)["status"] == expected
+        assert outcomes == ["usable", "excluded"]
+        result = await store.read(owner, "footage_quality", key=target, after=None, limit=1)
+        assert json.loads(result["rows"][0]["fields"]["spans"]) == [[0, 10, "excluded"]]
+    finally:
+        await engine.dispose()
+
+
+async def test_receiver_checks_saved_samples_for_legacy_quality_submissions(
+    catalog_database: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from final_cut import catalog_store
+    from final_cut.catalog import key
+
+    monkeypatch.setenv("AGENT_RECORDS_ENABLED", "1")
+    monkeypatch.setenv("AUTH_TENANT_ID", "legacy-worker")
+    monkeypatch.setenv("AUTH_PRINCIPAL_ID", "owner")
+    target = "e" * 64
+    local_id = key("local-samples-v1", target)
+    sample = {"spans": '[[0,10,"excluded"]]'}
+    await catalog_store.receive(
+        json.dumps(
+            {"table": "footage_local_samples", "insert": [{"key": local_id, "fields": sample}]}
+        ).encode()
+    )
+    fields = {"method": "final_cut_tags_and_local_motion", "spans": '[[0,10,"usable"]]'}
+
+    # The request omits the newer protocol flag. The server owns the comparison.
+    async def submit() -> dict[str, dict[str, Any]]:
+        return await catalog_store.receive(
+            json.dumps(
+                {
+                    "table": "footage_quality",
+                    "insert": [{"key": target, "fields": fields}],
+                    "lookup": [target],
+                }
+            ).encode()
+        )
+
+    for wrong in (None, key(None)):
+        if wrong is not None:
+            fields["local_sample_hash"] = wrong
+        with pytest.raises(catalog_store.CatalogSamplesChangedError) as changed:
+            await submit()
+        assert changed.value.keys == [target]
+    fields.update(local_sample_hash=key(sample), spans=sample["spans"])
+    assert await submit() == {target: fields}
+    # An already committed full result stays authoritative on an older replay.
+    committed = fields.copy()
+    del fields["local_sample_hash"]
+    assert await submit() == {target: committed}

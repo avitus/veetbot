@@ -34,7 +34,19 @@ server catalog and chat** also catalogs a representative excerpt per clip.
 The worker records a positive face observation when the focus assessment
 found a face. Other people-presence results remain unknown. A folder grant
 from before pairing keeps scene notes local until you select it with this option.
-Incomplete focus or stability measurements can guide the current cut. A later catalog retries those windows and fills gaps left by an unreadable range.
+If Vision or Final Cut cannot finish a check, the worker saves the local subject-detail
+or camera-motion measurements on your server. A later reel restores those measurements
+and retries the missing check. Vision may need to read the frames again to find faces.
+The worker measures detail only for newly detected faces. Activity shows how many
+ranges were restored, newly measured, and are still awaiting confirmation. A range
+can be both restored and awaiting confirmation. Unreadable ranges are counted separately.
+The server keeps partial readings in `footage_local_samples`. If its storage is full,
+Activity reports the unsaved samples and the current reel can still use the readings.
+If you correct a saved sample while the Mac is confirming it, the worker retries with
+your correction. Once a confirmed result exists, make further corrections in
+`footage_quality`. An unreadable saved sample is measured again from the source. The Mac also keeps up
+to 256 recent focus reports per folder grant, keyed by the full range identity.
+An older reel that discarded its local measurements needs to measure those ranges once.
 The first full assessment can take much longer than rendering. Later cuts can
 reuse assessments across folder selections and file renames. The receiver fills missing source and analysis rows and preserves owner corrections. A Mac can use a measurement already cached locally. On a cache miss it reads the paired catalog. A change in
 original bytes, editing rate or analyzer revision requires fresh evidence.
@@ -518,6 +530,35 @@ unavailable receiver prevents recovery, retain the entire stopped state director
 privately with its grant intact and use a separate empty state directory for the older worker. Configure
 its socket and tunnel together and select footage afresh. The retained state
 can be reopened only by a compatible worker under its normal grant checks.
+Before an older Mac worker resumes paired jobs, check the **server catalog** even
+if the Mac will use an empty state directory. Pause catalog writes for the paired
+owner while checking and switching workers. Using that owner’s `records.read_table`,
+list the tables. Read every page of `footage_local_samples` and `footage_quality`
+that exists, passing each returned `next` cursor as `after` until it is null.
+Export the row keys as JSON arrays called `samples.json` and `quality.json`.
+Use an empty array for a table confirmed absent from the listing. An incomplete
+read cannot establish that a downgrade is safe. Run this check with the current
+release’s Python:
+
+```python
+import json
+from pathlib import Path
+from final_cut.catalog_store import key
+
+samples = set(json.loads(Path("samples.json").read_text()))
+confirmed = json.loads(Path("quality.json").read_text())
+pending = samples.difference(key("local-samples-v1", identity) for identity in confirmed)
+print(f"{len(pending)} saved samples still need confirmation.")
+raise SystemExit(bool(pending))
+```
+
+Resume paired jobs on the older worker only at zero. If any remain, keep the
+current worker paired, run the affected folders with Final Cut analysis available,
+and repeat the check. A changed original or analyzer revision produces a different
+key. If the matching original and compatible analyzer are unavailable, the old
+sample remains outstanding and blocks the paired downgrade. Keep the current
+worker paired for that owner and preserve the sample and its corrections.
+
 For an in-place downgrade with the queue clear, run the current
 release's `python -m final_cut.worker revoke` with its usual state directory.
 After revocation and successful cleanup, select the folder again. Revocation also clears pending reel tickets and makes screened versions

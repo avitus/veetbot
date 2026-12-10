@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+from fractions import Fraction
 
 import numpy as np
 from numpy.typing import NDArray
@@ -63,13 +64,24 @@ def run(samples: Samples) -> list[Span]:
         classify(frame, samples.faces[i] if samples.faces else None)
         for i, frame in enumerate(samples.frames)
     ]
+    return sample_spans(values, samples.first, samples.end, samples.fps, samples.hz)
+
+
+def sample_spans(
+    values: list[State], start: int, stop: int, fps: Fraction, hz: Fraction, *, smooth: bool = True
+) -> list[Span]:
     spans: list[Span] = []
     for i, value in enumerate(values):
-        if value == "excluded" and not (
-            (i > 0 and values[i - 1] == value) or (i + 1 < len(values) and values[i + 1] == value)
+        if (
+            smooth
+            and value == "excluded"
+            and not (
+                (i > 0 and values[i - 1] == value)
+                or (i + 1 < len(values) and values[i + 1] == value)
+            )
         ):
             value = "uncertain"
-        first = samples.first + math.floor(i * samples.fps / samples.hz)
-        end = min(samples.end, samples.first + math.floor((i + 1) * samples.fps / samples.hz))
+        first = start + math.floor(i * fps / hz)
+        end = min(stop, start + math.floor((i + 1) * fps / hz))
         append_span(spans, first, end, value)
     return spans

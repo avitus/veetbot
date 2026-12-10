@@ -175,6 +175,14 @@ async def _identity(conn: AsyncConnection, owner: Principal) -> None:
     )
 
 
+async def lock_project_owner(conn: AsyncConnection, owner: Principal) -> None:
+    await _identity(conn, owner)
+    # Serialize discovery, first creation, quota and revisions for this owner.
+    await conn.execute(
+        text("SELECT pg_advisory_xact_lock(hashtextextended(:owner, 0))"), {"owner": _prefix(owner)}
+    )
+
+
 async def lookup_project_rows(
     conn: AsyncConnection, owner: Principal, table: str, keys: list[str]
 ) -> dict[str, dict[str, Any]]:
@@ -218,13 +226,22 @@ async def write_project_rows(
     for row in rows:
         _validate_key(row["key"])
         _validate_fields(row["fields"])
-    await _identity(conn, owner)
-    # Serialize discovery, first creation, quota and revisions for this owner.
-    await conn.execute(
-        text("SELECT pg_advisory_xact_lock(hashtextextended(:owner, 0))"), {"owner": prefix}
-    )
+    await lock_project_owner(conn, owner)
     tables = await _tables(conn, prefix)
     if table not in tables:
+        if table == "footage_local_samples" or "footage_local_samples" in tables:
+            required = {
+                "footage_sources",
+                "footage_motion",
+                "footage_quality",
+                "footage_scenes",
+                "footage_edits",
+                "footage_cuts",
+            }
+            if table not in required and len(tables) + len(required.difference(tables)) >= 128:
+                raise ProjectTableError(
+                    "The remaining project table slots are reserved for the footage catalog."
+                )
         if len(tables) >= 128:
             raise ProjectTableError("An owner can keep up to 128 project tables.")
         await conn.execute(

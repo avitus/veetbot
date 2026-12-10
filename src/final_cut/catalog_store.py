@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import contextlib
+import hashlib
 import json
 import os
 import subprocess
@@ -23,12 +24,17 @@ Table = Literal[
     "footage_sources",
     "footage_motion",
     "footage_quality",
+    "footage_local_samples",
     "footage_scenes",
     "footage_edits",
     "footage_cuts",
 ]
 Key = Annotated[str, StringConstraints(pattern="^[a-f0-9]{32,64}$")]
 LIMIT = 32
+
+
+def key(*parts: Any) -> str:
+    return hashlib.sha256(json.dumps(parts, sort_keys=True).encode()).hexdigest()
 
 
 class Row(Strict):
@@ -38,8 +44,15 @@ class Row(Strict):
 
 class Exchange(Strict):
     table: Table
+    compare_samples: bool = Field(default=False, exclude_if=lambda value: not value)
     lookup: Annotated[list[Key], Field(max_length=LIMIT)] = Field(default_factory=list)
     insert: Annotated[list[Row], Field(max_length=LIMIT)] = Field(default_factory=list)
+
+
+class CatalogSamplesChangedError(Exception):
+    def __init__(self, keys: list[str]) -> None:
+        super().__init__("Saved local samples changed during confirmation.")
+        self.keys = keys
 
 
 class CatalogRejectedError(Exception):
@@ -72,6 +85,16 @@ def exchange(
                     child.kill()
                     child.communicate()
                     raise
+                if child.returncode == 76 and request.table == "footage_quality" and request.insert:
+                    changed = json.loads(output)
+                    submitted = {r.key for r in request.insert}
+                    if (
+                        not isinstance(changed, list)
+                        or not changed
+                        or not all(isinstance(k, str) and k in submitted for k in changed)
+                    ):
+                        raise CatalogUnavailableError("Invalid sample conflict acknowledgement.")
+                    raise CatalogSamplesChangedError(changed)
                 if child.returncode:
                     raise subprocess.CalledProcessError(child.returncode, command)
         result = json.loads(output)
@@ -89,6 +112,7 @@ def exchange(
 async def receive(raw: bytes) -> dict[str, dict[str, Any]]:
     from agent_core.adapters.persistence.database import create_engine
     from agent_core.adapters.persistence.project_tables import (
+        lock_project_owner,
         lookup_project_rows,
         project_catalogs_ready,
         write_project_rows,
@@ -108,6 +132,34 @@ async def receive(raw: bytes) -> dict[str, dict[str, Any]]:
         async with engine.begin() as conn:
             if not await conn.run_sync(project_catalogs_ready, owner):
                 raise ValueError("Project catalogs are unavailable.")
+            if request.compare_samples and (
+                request.table != "footage_quality" or not request.insert
+            ):
+                raise ValueError("Sample comparison requires a quality upload.")
+            if request.table == "footage_quality" and request.insert:
+                # Hold the same transaction lock as owner corrections through the insert.
+                await lock_project_owner(conn, owner)
+                snapshots = {r.key: r.fields.get("local_sample_hash") for r in request.insert}
+                existing = await lookup_project_rows(
+                    conn, owner, "footage_quality", list(snapshots)
+                )
+                missing = {
+                    identity: key("local-samples-v1", identity)
+                    for identity in snapshots
+                    if identity not in existing
+                }
+                if missing:
+                    current = await lookup_project_rows(
+                        conn, owner, "footage_local_samples", list(missing.values())
+                    )
+                    changed = [
+                        identity
+                        for identity, sample in missing.items()
+                        if (sample in current or snapshots[identity] is not None)
+                        and key(current.get(sample)) != snapshots[identity]
+                    ]
+                    if changed:
+                        raise CatalogSamplesChangedError(changed)
             if request.insert:
                 await write_project_rows(
                     conn,
@@ -144,6 +196,9 @@ def main() -> None:
         raise SystemExit("Catalog batch exceeds its size limit.")
     try:
         print(json.dumps(asyncio.run(receive(raw))))
+    except CatalogSamplesChangedError as exc:
+        print(json.dumps(exc.keys))
+        sys.exit(76)
     except (InterfaceError, OperationalError, TimeoutError, OSError):
         sys.exit(75)
     except (KeyError, ValueError):
