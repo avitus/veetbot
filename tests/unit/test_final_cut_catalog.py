@@ -1263,3 +1263,76 @@ def test_partial_measurement_upgrade_restores_the_shipped_assessment_keys() -> N
         video_tasks.FOCUS: "0d259a34ece7949183a77408301f92e35ab61dad5f7686265c053efdce1f2545",
         video_tasks.STABILITY: "0019d5a7886d895686c1707e4c4e2013350ed6061a299c6498288d6c1c1752c2",
     }
+
+
+@pytest.mark.parametrize("failure", ["full", "malformed", "damaged_staging"])
+def test_optional_local_samples_cannot_prevent_a_quality_pass(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure: str
+) -> None:
+    from final_cut.catalog import key
+
+    editor = Editor(tmp_path / "state", 0)
+    folder = tmp_path / "originals"
+    folder.mkdir()
+    grant = editor.select(folder)["grant"]
+    clip = Clip(
+        id="a" * 32,
+        name="one.mov",
+        fingerprint="source",
+        fps="10",
+        frames=120,
+        origin=0,
+        channels=0,
+        width=32,
+        height=32,
+    )
+    sweep = motion.MotionSweep(tmp_path, [clip])
+    catalog = FootageCatalog(editor, grant, "paired", threading.Event(), lambda *_: None)
+    catalog.sources[clip.id] = "b" * 64
+    task = video_tasks.STABILITY
+    shots = sweep.ranges
+    ids = [key(task, catalog.revisions[task], catalog.interval(s, clip)) for s in shots]
+    local_id = key("local-samples-v1", ids[0])
+    saved: dict[str, Any] = {}
+    if failure == "malformed":
+        saved[local_id] = {"spans": "not json"}
+    if failure == "damaged_staging":
+        staged = editor.state / grant / "catalog-pending" / local_id
+        staged.parent.mkdir()
+        staged.write_text("{")
+    measured = []
+
+    def exchange(req: Exchange) -> dict[str, Any]:
+        for row in req.insert:
+            assert req.table == (
+                "footage_local_samples" if row.key == local_id else "footage_quality"
+            )
+        if failure == "full" and any(r.key == local_id for r in req.insert):
+            raise catalog_store.CatalogRejectedError("No more local sample storage")
+        saved.update((r.key, r.fields) for r in req.insert)
+        return {k: saved[k] for k in req.lookup if k in saved}
+
+    def analyze(e: Any, g: str, name: str, shot: Shot, *args: Any, **kwargs: Any) -> Any:
+        assert kwargs["local"] is None
+        measured.append(shot)
+        ranges = [{"first": shot.first, "end": shot.end, "state": "usable"}]
+        if shot == shots[0]:
+            return {
+                "revision": catalog.revisions[name],
+                "method": "local_motion",
+                "ranges": ranges,
+                "local_ranges": ranges,
+            }
+        return {
+            "revision": catalog.revisions[name],
+            "method": "final_cut_tags_and_local_motion",
+            "ranges": ranges,
+        }
+
+    monkeypatch.setattr(catalog, "send", exchange)
+    monkeypatch.setattr(video_tasks, "run_range", analyze)
+    catalog.assess(sweep, task, "stability")
+    assert measured == shots and ids[1] in saved
+    assert catalog.spans(shots[0], "stability")[1] == "local_motion"
+    if failure == "malformed":
+        assert saved[local_id] == {"spans": "not json"}

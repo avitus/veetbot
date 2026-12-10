@@ -11,7 +11,11 @@ A standalone catalog request ends after metadata is saved. The same catalog
 stage inside a reel continues into local editorial review and rendering.
 
 An operator pairs a restricted SSH receiver with one server-side owner. The
-Mac can read exact content keys and insert rows in six named footage tables.
+Mac can read exact content keys and insert rows in six required footage tables.
+The optional `footage_local_samples` table holds the same owner’s provisional focus and
+stability evidence under its own row limit. Its creation reserves slots for all six
+required tables. The worker commits confirmed assessments first and can render with
+its measured ranges when the receiver declines optional storage.
 The receiver uses the project store's owner namespace, row policies, validation,
 quotas and atomic writes. It obtains its identity and database credentials from
 the server installation. The Mac holds the folder grant through SSH dispatch.

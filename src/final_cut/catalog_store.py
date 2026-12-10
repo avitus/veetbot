@@ -23,6 +23,7 @@ Table = Literal[
     "footage_sources",
     "footage_motion",
     "footage_quality",
+    "footage_local_samples",
     "footage_scenes",
     "footage_edits",
     "footage_cuts",

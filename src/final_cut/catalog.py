@@ -8,6 +8,7 @@ import json
 import shutil
 import threading
 from collections.abc import Callable, Iterable, Iterator
+from contextlib import suppress
 from contextvars import ContextVar
 from datetime import UTC, datetime
 from typing import Any, NamedTuple
@@ -163,24 +164,42 @@ class FootageCatalog:
     def save_assessments(
         self, rows: list[Row]
     ) -> tuple[list[Row], dict[str, tuple[list[Span], str]]]:
-        distinct = {row.key: row for row in rows}
-        stored = self.send(
-            Exchange(table="footage_quality", insert=list(distinct.values()), lookup=list(distinct))
-        )
-        if stored.keys() != distinct.keys():
-            raise catalog_store.CatalogUnavailableError("Incomplete assessment acknowledgment.")
-        confirmed = []
-        corrections = {}
-        for identity, row in distinct.items():
-            fields = stored[identity]
-            if json.dumps(fields, sort_keys=True) == json.dumps(row.fields, sort_keys=True):
-                confirmed.append(row)
-            else:
-                # Keep the owner's authoritative assessment for this range and revision.
-                try:
-                    corrections[identity] = read_assessment(fields, row.fields)
-                except (TypeError, KeyError, ValueError) as exc:
-                    raise catalog_store.CatalogRejectedError("Invalid stored assessment.") from exc
+        confirmed: list[Row] = []
+        corrections: dict[str, tuple[list[Span], str]] = {}
+        groups: dict[Table, dict[str, Row]] = {"footage_quality": {}, "footage_local_samples": {}}
+        for row in rows:
+            table: Table = (
+                "footage_local_samples"
+                if row.fields.get("confirmation") == "pending"
+                else "footage_quality"
+            )
+            groups[table][row.key] = row
+        for table, distinct in groups.items():
+            if not distinct:
+                continue
+            try:
+                stored = self.send(
+                    Exchange(table=table, insert=list(distinct.values()), lookup=list(distinct))
+                )
+            except catalog_store.CatalogRejectedError:
+                if table == "footage_local_samples":
+                    continue
+                raise
+            if stored.keys() != distinct.keys():
+                raise catalog_store.CatalogUnavailableError("Incomplete assessment acknowledgment.")
+            for identity, row in distinct.items():
+                fields = stored[identity]
+                if json.dumps(fields, sort_keys=True) == json.dumps(row.fields, sort_keys=True):
+                    confirmed.append(row)
+                else:
+                    # Preserve owner corrections. An unreadable optional cache entry is a miss.
+                    try:
+                        corrections[identity] = read_assessment(fields, row.fields)
+                    except (TypeError, KeyError, ValueError) as exc:
+                        if table == "footage_quality":
+                            raise catalog_store.CatalogRejectedError(
+                                "Invalid stored assessment."
+                            ) from exc
         return confirmed, corrections
 
     def identify(self, inventory: dict[str, Any]) -> None:
@@ -342,9 +361,10 @@ class FootageCatalog:
         local_fields: dict[str, Any] | None,
     ) -> tuple[dict[str, Any], dict[str, Any] | None, bool] | None:
         local_expected = {**expected, "task": expected["task"] + ".local"}
-        local = (
-            read_assessment(local_fields, local_expected)[0] if local_fields is not None else None
-        )
+        local = None
+        if local_fields is not None:
+            with suppress(TypeError, KeyError, ValueError):
+                local, _ = read_assessment(local_fields, local_expected)
         try:
             with media.reply_budget("Footage analysis timed out.", seconds=270):
                 report = video_tasks.run_range(
@@ -369,7 +389,7 @@ class FootageCatalog:
         }
         read_assessment(fields, expected)
         component = None
-        if local is None and "local_ranges" in report:
+        if local_fields is None and "local_ranges" in report:
             component = {
                 **fields,
                 "task": local_expected["task"],
@@ -384,13 +404,15 @@ class FootageCatalog:
         revision = self.revisions[name]
         pending_dir = self.editor.state / self.grant / "catalog-pending"
         pending_dir.mkdir(exist_ok=True)
-        done = restored = fresh = partial = gaps = 0
+        done = restored = fresh = partial = gaps = unsaved = 0
         positions = {cid: i for i, cid in enumerate(sweep.clips, 1)}
 
         def counts() -> str:
             result = (
                 f"{restored} restored · {fresh} newly measured · {partial} awaiting confirmation"
             )
+            if unsaved:
+                result += f" · {unsaved} local samples unsaved"
             return result + (f" · {gaps} unavailable" if gaps else "")
 
         for batch in itertools.batched(sweep.ranges, LIMIT):
@@ -401,9 +423,15 @@ class FootageCatalog:
             missing = [
                 local_id for identity, local_id in local_ids.items() if identity not in found
             ]
-            local_rows = (
-                self.send(Exchange(table="footage_quality", lookup=missing)) if missing else {}
-            )
+            try:
+                local_rows = (
+                    self.send(Exchange(table="footage_local_samples", lookup=missing))
+                    if missing
+                    else {}
+                )
+            except catalog_store.CatalogRejectedError:
+                # An older paired receiver may only serve the required catalog tables.
+                local_rows = {}
             pending: dict[str, Row] = {}
             for shot, interval, identity in zip(batch, intervals, ids, strict=True):
                 self.check()
@@ -431,8 +459,14 @@ class FootageCatalog:
                 if fields is None:
                     local_fields = local_rows.get(local_id)
                     if local_fields is None and local_path.exists():
-                        local_fields = json.loads(local_path.read_bytes())
-                        pending[local_id] = Row(key=local_id, fields=local_fields)
+                        try:
+                            staged = json.loads(local_path.read_bytes())
+                            read_assessment(staged, {**expected, "task": name + ".local"})
+                            pending[local_id] = Row(key=local_id, fields=staged)
+                            local_fields = staged
+                        except (TypeError, KeyError, ValueError):
+                            # A damaged staging file can be regenerated from the original.
+                            local_fields = None
                     measurement = self.measure_quality(shot, expected, native, local_fields)
                     if measurement is None:
                         gaps += 1
@@ -444,6 +478,9 @@ class FootageCatalog:
                         pending.pop(local_id, None)
                     elif component is not None:
                         row = Row(key=local_id, fields=component)
+                    elif not reused and local_fields is not None:
+                        # An invalid owner row remains intact. This run used fresh evidence.
+                        unsaved += 1
                     if row:
                         with self.editor.grant_lock(self.grant):
                             write_json(pending_dir / row.key, row.fields, recovery=(label, row.key))
@@ -462,6 +499,7 @@ class FootageCatalog:
                 if uploads:
                     uploads.prepare(label, rows)
                 confirmed, corrections = self.save_assessments(rows)
+                unsaved += len(rows) - len(confirmed) - len(corrections)
                 if uploads:
                     uploads.acknowledge(label, confirmed)
                 else:

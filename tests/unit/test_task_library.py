@@ -84,9 +84,11 @@ def test_another_domain_is_discovered_and_runs_without_a_registry_edit(tmp_path:
 async def test_exact_source_focus_intervals_and_cached_grant_checks(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, rate: str, acquired: int
 ) -> None:
+    import hashlib
     import shutil
     import subprocess
     import tempfile
+    from types import SimpleNamespace
 
     import numpy as np
     from mcp.types import CallToolResult
@@ -99,6 +101,13 @@ async def test_exact_source_focus_intervals_and_cached_grant_checks(
 
     if not shutil.which("ffmpeg"):
         pytest.skip("The source decode requires FFmpeg")
+
+    # Distinct ranges may have the same first byte in the legacy 256-slot cache.
+    def colliding_prefix(data: bytes) -> SimpleNamespace:
+        digest = hashlib.sha256(data).hexdigest()
+        return SimpleNamespace(hexdigest=lambda: "aa" + digest[2:])
+
+    monkeypatch.setattr(video_tasks, "hashlib", SimpleNamespace(sha256=colliding_prefix))
     source = tmp_path / "footage"
     source.mkdir()
     sharp = (np.indices((96, 160)).sum(axis=0) // 13 % 2 * 220 + 15).astype(np.uint8)
@@ -156,6 +165,10 @@ async def test_exact_source_focus_intervals_and_cached_grant_checks(
         {"first": 4, "end": acquired, "state": "excluded"},
         {"first": acquired, "end": 47, "state": "usable"},
     ]
+    if rate == "24":
+        # A worker upgrade can still read a report stored in the old prefix slot.
+        entry = next((editor.state / grant / "video-tasks").glob("*.json"))
+        entry.rename(entry.with_name("aa.json"))
     edge = video_tasks.run_range(
         editor, grant, video_tasks.FOCUS, shot.model_copy(update={"first": 499, "end": 500})
     )

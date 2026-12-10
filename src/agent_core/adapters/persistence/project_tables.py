@@ -225,6 +225,19 @@ async def write_project_rows(
     )
     tables = await _tables(conn, prefix)
     if table not in tables:
+        if from_footage_receiver and table == "footage_local_samples":
+            required = {
+                "footage_sources",
+                "footage_motion",
+                "footage_quality",
+                "footage_scenes",
+                "footage_edits",
+                "footage_cuts",
+            }
+            if len(tables) + len(required.difference(tables)) >= 128:
+                raise ProjectTableError(
+                    "The remaining project table slots are reserved for the footage catalog."
+                )
         if len(tables) >= 128:
             raise ProjectTableError("An owner can keep up to 128 project tables.")
         await conn.execute(

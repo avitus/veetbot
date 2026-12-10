@@ -40,6 +40,10 @@ and retries the missing check. Vision may need to read the frames again to find 
 The worker measures detail only for newly detected faces. Activity shows how many
 ranges were restored, newly measured, and are still awaiting confirmation. A range
 can be both restored and awaiting confirmation. Unreadable ranges are counted separately.
+The server keeps partial readings in `footage_local_samples`. If its storage is full,
+Activity reports the unsaved samples and the current reel can still use the readings.
+An unreadable saved sample is measured again from the source. The Mac also keeps up
+to 256 recent focus reports per folder grant, keyed by the full range identity.
 An older reel that discarded its local measurements needs to measure those ranges once.
 The first full assessment can take much longer than rendering. Later cuts can
 reuse assessments across folder selections and file renames. The receiver fills missing source and analysis rows and preserves owner corrections. A Mac can use a measurement already cached locally. On a cache miss it reads the paired catalog. A change in

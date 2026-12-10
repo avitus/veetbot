@@ -242,10 +242,11 @@ def run_range(
                     sort_keys=True,
                 ).encode()
             ).hexdigest()
-            cache = project / "video-tasks" / (key[:2] + ".json")
+            cache = project / "video-tasks" / (key + ".json")
+            read_path = cache if cache.is_file() else cache.with_name(key[:2] + ".json")
             cached_report = None
             try:
-                with cache.open("rb") as stream:
+                with read_path.open("rb") as stream:
                     saved = json.loads(stream.read(65_537))
                 if saved["key"] == key:
                     result = saved["report"]
@@ -294,6 +295,11 @@ def run_range(
             ):
                 cache.parent.mkdir(exist_ok=True)
                 write_json(cache, {"key": key, "report": report})
+                others = [p for p in cache.parent.glob("*.json") if p != cache]
+                if len(others) >= 256:
+                    oldest = sorted(others, key=lambda p: (p.stat().st_mtime_ns, p.name))
+                    for expired in oldest[: len(others) - 255]:
+                        expired.unlink(missing_ok=True)
         if catalog and local is not None and not reusable_assessment(method):
             report["local_ranges"] = [asdict(span) for span in local]
         return report

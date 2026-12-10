@@ -354,3 +354,27 @@ async def test_catalog_job_hands_a_reel_to_the_renderer_with_chat_closed(
                     assert "brief" not in header[edit]
                 else:
                     assert "preview" not in state["result"]
+
+
+async def test_optional_samples_reserve_room_for_required_catalogs(
+    catalog_database: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from final_cut.catalog_store import receive
+
+    monkeypatch.setenv("AGENT_RECORDS_ENABLED", "1")
+    monkeypatch.setenv("AUTH_TENANT_ID", "catalog-test")
+    monkeypatch.setenv("AUTH_PRINCIPAL_ID", "owner")
+
+    async def existing_tables(*args: object) -> list[str]:
+        # Five places remain and five required footage catalogs still need a table.
+        return ["footage_sources", *(f"project_{i}" for i in range(122))]
+
+    monkeypatch.setattr("agent_core.adapters.persistence.project_tables._tables", existing_tables)
+    request = {
+        "table": "footage_local_samples",
+        "insert": [{"key": "a" * 64, "fields": {"confirmation": "pending"}}],
+    }
+    with pytest.raises(ValueError, match="reserved"):
+        await receive(json.dumps(request).encode())
+    request["table"] = "footage_quality"
+    await receive(json.dumps(request).encode())
