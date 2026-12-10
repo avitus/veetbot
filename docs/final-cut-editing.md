@@ -34,7 +34,13 @@ server catalog and chat** also catalogs a representative excerpt per clip.
 The worker records a positive face observation when the focus assessment
 found a face. Other people-presence results remain unknown. A folder grant
 from before pairing keeps scene notes local until you select it with this option.
-Incomplete focus or stability measurements can guide the current cut. A later catalog retries those windows and fills gaps left by an unreadable range.
+If Vision or Final Cut cannot finish a check, the worker saves the local subject-detail
+or camera-motion measurements on your server. A later reel restores those measurements
+and retries the missing check. Vision may need to read the frames again to find faces.
+The worker measures detail only for newly detected faces. Activity shows how many
+ranges were restored, newly measured, and are still awaiting confirmation. A range
+can be both restored and awaiting confirmation. Unreadable ranges are counted separately.
+An older reel that discarded its local measurements needs to measure those ranges once.
 The first full assessment can take much longer than rendering. Later cuts can
 reuse assessments across folder selections and file renames. The receiver fills missing source and analysis rows and preserves owner corrections. A Mac can use a measurement already cached locally. On a cache miss it reads the paired catalog. A change in
 original bytes, editing rate or analyzer revision requires fresh evidence.

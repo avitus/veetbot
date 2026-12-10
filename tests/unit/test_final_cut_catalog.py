@@ -233,8 +233,8 @@ def test_catalog_quality_skips_gaps_and_rechecks_fallbacks(
     token = WORK_CHECKPOINT.set(lambda phase, items: credited.update(items))
     try:
         catalog.assess(sweep, video_tasks.STABILITY, "stability")
-        # Only the reusable results survived this pass. Gaps and control-busy
-        # fallbacks left no durable work for the next attempt.
+        # This adapter returned a fallback verdict without the underlying samples.
+        # Only the complete reports can be saved.
         assert credited == set(saved)
     finally:
         WORK_CHECKPOINT.reset(token)
@@ -1154,3 +1154,112 @@ def test_mixed_quality_upload_uses_owner_correction_and_credits_matching_rows(
     assert catalog.spans(first, "stability")[0][0].state == "excluded"
     assert catalog.spans(second, "stability")[0][0].state == "usable"
     assert len(staged) == 2 and credited == staged[1:]
+
+
+@pytest.mark.parametrize("task", [video_tasks.STABILITY, video_tasks.FOCUS])
+def test_catalog_retains_local_evidence_until_native_confirmation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, task: str
+) -> None:
+    from contextlib import nullcontext
+
+    from final_cut import stability
+    from task_library.video import Span
+    from task_library.video.subject_sharpness import task as sharpness
+
+    source = tmp_path / "footage"
+    source.mkdir()
+    original = source / "one.mov"
+    original.write_bytes(b"same verified recording")
+    editor = Editor(tmp_path / "state", 0)
+    rows: dict[str, Any] = {}
+    measurements = []
+    native_calls: list[str | int] = []
+    attempt: int
+    steps: dict[str, str] = {}
+    label = "focus" if task == video_tasks.FOCUS else "stability"
+
+    def exchange(request: Exchange) -> dict[str, Any]:
+        for row in request.insert:
+            rows.setdefault(row.key, row.fields)
+        return {k: rows[k] for k in request.lookup if k in rows}
+
+    def picture(proxy: Any, shot: Shot, fps: Any) -> list[Span]:
+        measurements.append("local")
+        return [Span(shot.first, shot.end, "usable")]
+
+    def classify(frame: Any, face: Any) -> Any:
+        measurements.append("face" if face else "local")
+        return "excluded" if face else "usable"
+
+    def native(state: Any, proxy: Any, clip: Clip, shot: Shot, session: Any) -> list[Shot]:
+        native_calls.append(shot.clip)
+        if attempt < 3:
+            session.unavailable = "local_motion_accessibility_unconfirmed"
+            raise ValueError("Accessibility unavailable")
+        return [shot.model_copy(update={"first": 5})]
+
+    def faces(raw: bytes, w: int, h: int, count: int) -> Any:
+        native_calls.append(count)
+        return () if attempt < 3 else ((1, 1, 10, 10),) * 2 + (None,) * (count - 2)
+
+    monkeypatch.setattr(stability, "picture_spans", picture)
+    monkeypatch.setattr(stability, "guarded_ranges", native)
+    monkeypatch.setattr(stability, "FCPTOOL", original)
+
+    def excerpt(*args: Any, **kwargs: Any) -> Any:
+        assert attempt != 1, "Built an unnecessary stability proxy"
+        return nullcontext(tmp_path)
+
+    def decode(*args: Any, **kwargs: Any) -> bytes:
+        assert attempt != 1, "Decoded frames with no detector to retry"
+        return bytes(kwargs["max_bytes"])
+
+    monkeypatch.setattr(editor, "catalog_excerpt", excerpt)
+    monkeypatch.setattr(video_tasks, "_decode", decode)
+    monkeypatch.setattr(video_tasks, "faces", faces)
+    monkeypatch.setattr(video_tasks, "face_detector_available", lambda: attempt != 1)
+    monkeypatch.setattr(sharpness, "classify", classify)
+    monkeypatch.setattr("final_cut.catalog.completed", steps.__setitem__)
+
+    for attempt in range(5):
+        if attempt == 1:
+            monkeypatch.setattr(stability, "FCPTOOL", tmp_path / "unavailable")
+        else:
+            monkeypatch.setattr(stability, "FCPTOOL", original)
+        grant = editor.select(source)["grant"]
+        cid = f"{attempt:032x}"
+        clip = Clip(
+            id=cid,
+            name=original.name,
+            fingerprint=media.fingerprint(original.stat()),
+            fps="6",
+            frames=12,
+            origin=0,
+            channels=0,
+            width=32,
+            height=32,
+        )
+        write_json(editor.state / grant / "clips-v3.json", {cid: clip.model_dump()})
+        sweep = motion.MotionSweep(editor.state / grant, [clip])
+        catalog = FootageCatalog(editor, grant, "paired", threading.Event(), lambda *_: None)
+        catalog.sources[cid] = hashlib.sha256(original.read_bytes()).hexdigest()
+        monkeypatch.setattr(catalog, "send", exchange)
+        catalog.assess(sweep, task, label)
+        assert rows, "The first catalog discarded the local measurement"
+        assert measurements.count("local") == (12 if label == "focus" else 1)
+        assert measurements.count("face") == (2 if label == "focus" and attempt >= 3 else 0)
+        assert len(native_calls) == [1, 1, 2, 3, 3][attempt]
+        spans, method = catalog.spans(sweep.ranges[0], label)
+        assert spans[0].state == ("usable" if attempt < 3 else "excluded")
+        assert video_tasks.reusable_assessment(method) == (attempt >= 3)
+        detail = steps[f"Checked {label}"]
+        assert f"{int(attempt != 0)} restored" in detail
+        assert f"{int(attempt == 0)} newly measured" in detail
+        assert f"{int(attempt < 3)} awaiting confirmation" in detail
+
+
+def test_partial_measurement_upgrade_restores_the_shipped_assessment_keys() -> None:
+    assert video_tasks.revisions() == {
+        video_tasks.FOCUS: "0d259a34ece7949183a77408301f92e35ab61dad5f7686265c053efdce1f2545",
+        video_tasks.STABILITY: "0019d5a7886d895686c1707e4c4e2013350ed6061a299c6498288d6c1c1752c2",
+    }

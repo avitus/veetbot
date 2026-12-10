@@ -426,12 +426,19 @@ def screen_spans(
     if not cached.is_file():
         editor.excerpt(grant, shot, analyze=False)
         cached = editor.excerpt_directory(grant, shot, analyze=False) / "excerpt.mp4"
-    return assess_preview(editor, grant, shot, clip, session, cached)
+    spans, method, _ = assess_preview(editor, grant, shot, clip, session, cached)
+    return spans, method
 
 
 def assess_preview(
-    editor: Editor, grant: str, shot: Shot, clip: Clip, session: NativeSession, cached: Path
-) -> tuple[list[Span], str]:
+    editor: Editor,
+    grant: str,
+    shot: Shot,
+    clip: Clip,
+    session: NativeSession,
+    cached: Path,
+    local: list[Span] | None = None,
+) -> tuple[list[Span], str, list[Span]]:
     native = [shot]
     method = session.unavailable or "local_motion"
     if session.unavailable is None and FCPTOOL.is_file():
@@ -451,7 +458,8 @@ def assess_preview(
             session.unavailable = session.unavailable or "local_motion_export_unavailable"
             method = session.unavailable
     editor.active(grant)
-    local = picture_spans(cached, shot, Fraction(clip.fps))
+    if local is None:
+        local = picture_spans(cached, shot, Fraction(clip.fps))
     editor.active(grant)
     spans: list[Span] = []
     cursor = shot.first
@@ -463,7 +471,7 @@ def assess_preview(
             )
         cursor = interval.end
     append_span(spans, cursor, shot.end, "excluded")
-    return spans, method
+    return spans, method, local
 
 
 def screen(

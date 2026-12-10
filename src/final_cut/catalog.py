@@ -95,6 +95,10 @@ class SceneDrafts(NamedTuple):
 SCENE_DRAFTS: ContextVar[SceneDrafts | None] = ContextVar("reel_scene_drafts", default=None)
 
 
+def encode_ranges(ranges: list[dict[str, Any]]) -> str:
+    return json.dumps([[r["first"], r["end"], r["state"]] for r in ranges], separators=(",", ":"))
+
+
 def read_assessment(fields: dict[str, Any], expected: dict[str, Any]) -> tuple[list[Span], str]:
     if any(fields[k] != expected[k] for k in ("sha256", "fps", "first", "end", "task", "revision")):
         raise ValueError("The saved assessment belongs to another range or revision.")
@@ -122,6 +126,8 @@ class FootageCatalog:
         self.stopping = stopping
         self.stage = stage
         self.restored_sweep: motion.MotionSweep | None = None
+        self.server_motion: set[tuple[str, int, int]] = set()
+        self.restored_motion_count = 0
         self.sources: dict[str, str] = {}
         self.quality: dict[tuple[str, int, int], dict[str, Any]] = {}
         self.revisions = video_tasks.revisions()
@@ -252,6 +258,8 @@ class FootageCatalog:
     def restore_motion(self, sweep: motion.MotionSweep) -> None:
         if sweep is self.restored_sweep:
             return
+        self.server_motion.clear()
+        self.restored_motion_count = sum(row.measures is not None for row in sweep.rows.values())
         missing = (
             s for s in sweep.ranges if not ((row := sweep.rows.get(sweep.key(s))) and row.measures)
         )
@@ -274,21 +282,24 @@ class FootageCatalog:
                     )
                     sweep.rows[sweep.key(shot)] = motion.RangeResult(attempts=1, measures=measures)
                     restored += 1
+                    self.server_motion.add(sweep.key(shot))
 
         if checked:
             completed(
                 "Checked saved measurements", f"{restored} of {quantity(checked, 'range')} restored"
             )
+        self.restored_motion_count += restored
         self.restored_sweep = sweep
 
     def build(self, sweep: motion.MotionSweep) -> dict[str, Any]:
         _, pool, _ = sweep.snapshot()
-        for i, batch in enumerate(itertools.batched(pool, LIMIT)):
+        unsaved = [(s, m) for s, m in pool if sweep.key(s) not in self.server_motion]
+        for i, batch in enumerate(itertools.batched(unsaved, LIMIT)):
             self.stage(
-                f"Saving motion measurements · {i * LIMIT} of {len(pool)} ranges saved, "
+                f"Saving motion measurements · {i * LIMIT} of {len(unsaved)} ranges saved, "
                 f"{quantity(len(sweep.clips), 'clip')} in folder",
                 i * LIMIT,
-                len(pool),
+                len(unsaved),
             )
             rows = [
                 Row(
@@ -302,15 +313,10 @@ class FootageCatalog:
                 for shot, measures in batch
             ]
             self.save("footage_motion", rows)
-        completed("Saved motion measurements", quantity(len(pool), "range"))
+        if unsaved:
+            completed("Saved motion measurements", quantity(len(unsaved), "range"))
         for name, label in ((video_tasks.FOCUS, "focus"), (video_tasks.STABILITY, "stability")):
             self.assess(sweep, name, label)
-            measured = sum(label in row for row in self.quality.values())
-            completed(
-                f"Checked {label}",
-                f"{measured} of {quantity(len(sweep.ranges), 'range')} measured across "
-                f"{quantity(len(sweep.clips), 'clip')}",
-            )
         choices = motion.shortlist(pool, limit=len(self.sources))
         self.describe(choices, sweep)
         gaps = (
@@ -328,79 +334,157 @@ class FootageCatalog:
             "described_clips": len(self.scenes),
         }
 
+    def measure_quality(
+        self,
+        shot: Shot,
+        expected: dict[str, Any],
+        native: stability.NativeSession,
+        local_fields: dict[str, Any] | None,
+    ) -> tuple[dict[str, Any], dict[str, Any] | None, bool] | None:
+        local_expected = {**expected, "task": expected["task"] + ".local"}
+        local = (
+            read_assessment(local_fields, local_expected)[0] if local_fields is not None else None
+        )
+        try:
+            with media.reply_budget("Footage analysis timed out.", seconds=270):
+                report = video_tasks.run_range(
+                    self.editor,
+                    self.grant,
+                    expected["task"],
+                    shot,
+                    native,
+                    catalog=True,
+                    local=local,
+                )
+        except ReelSelectionPendingError:
+            raise
+        except (OSError, ValueError):
+            self.check()
+            return None
+        fields = {
+            **expected,
+            "revision": report["revision"],
+            "method": report["method"],
+            "spans": encode_ranges(report["ranges"]),
+        }
+        read_assessment(fields, expected)
+        component = None
+        if local is None and "local_ranges" in report:
+            component = {
+                **fields,
+                "task": local_expected["task"],
+                "confirmation": "pending",
+                "spans": encode_ranges(report["local_ranges"]),
+            }
+            read_assessment(component, local_expected)
+        return fields, component, local is not None or bool(report.get("restored"))
+
     def assess(self, sweep: motion.MotionSweep, name: str, label: str) -> None:
         native = stability.NativeSession()
         revision = self.revisions[name]
         pending_dir = self.editor.state / self.grant / "catalog-pending"
         pending_dir.mkdir(exist_ok=True)
-        done = 0
+        done = restored = fresh = partial = gaps = 0
         positions = {cid: i for i, cid in enumerate(sweep.clips, 1)}
+
+        def counts() -> str:
+            result = (
+                f"{restored} restored · {fresh} newly measured · {partial} awaiting confirmation"
+            )
+            return result + (f" · {gaps} unavailable" if gaps else "")
+
         for batch in itertools.batched(sweep.ranges, LIMIT):
             intervals = [self.interval(s, sweep.clips[s.clip]) for s in batch]
             ids = [key(name, revision, interval) for interval in intervals]
-            found = self.send(Exchange(table="footage_quality", lookup=ids))
-            pending = []
+            found = self.send(Exchange(table="footage_quality", lookup=list(dict.fromkeys(ids))))
+            local_ids = {identity: key("local-samples-v1", identity) for identity in ids}
+            missing = [
+                local_id for identity, local_id in local_ids.items() if identity not in found
+            ]
+            local_rows = (
+                self.send(Exchange(table="footage_quality", lookup=missing)) if missing else {}
+            )
+            pending: dict[str, Row] = {}
             for shot, interval, identity in zip(batch, intervals, ids, strict=True):
                 self.check()
                 done += 1
+                expected = {**interval, "task": name, "revision": revision}
+                local_id = local_ids[identity]
+                fields = found.get(identity)
+                path = pending_dir / identity
+                local_path = pending_dir / local_id
+                action = "Checking"
+                if fields is not None or path.exists():
+                    action = "Restoring"
+                elif local_id in local_rows or local_path.exists():
+                    action = "Restoring local" if native.unavailable else "Confirming"
                 self.stage(
-                    f"Cataloging {label} · clip {positions[shot.clip]} of {len(positions)}, "
-                    f"range {done} of {len(sweep.ranges)}",
+                    f"{action} {label} · clip {positions[shot.clip]} of {len(positions)}, "
+                    f"range {done} of {len(sweep.ranges)} · {counts()}",
                     done - 1,
                     len(sweep.ranges),
                 )
-                measured = False
-                if identity not in found:
-                    path = pending_dir / identity
-                    if path.exists():
-                        fields = json.loads(path.read_bytes())
-                    else:
-                        try:
-                            with media.reply_budget("Footage analysis timed out.", seconds=270):
-                                report = video_tasks.run_range(
-                                    self.editor, self.grant, name, shot, native, catalog=True
-                                )
-                        except ReelSelectionPendingError:
-                            raise
-                        except (OSError, ValueError):
-                            self.check()
-                            continue
-                        fields = {
-                            **interval,
-                            "task": name,
-                            "revision": report["revision"],
-                            "method": report["method"],
-                            "spans": json.dumps(
-                                [[r["first"], r["end"], r["state"]] for r in report["ranges"]],
-                                separators=(",", ":"),
-                            ),
-                        }
-                        if video_tasks.reusable_assessment(fields["method"]):
-                            with self.editor.grant_lock(self.grant):
-                                write_json(path, fields, recovery=(label, identity))
-                            measured = True
+                reused = True
+                if fields is None and path.exists():
+                    fields = json.loads(path.read_bytes())
+                    pending[identity] = Row(key=identity, fields=fields)
+                if fields is None:
+                    local_fields = local_rows.get(local_id)
+                    if local_fields is None and local_path.exists():
+                        local_fields = json.loads(local_path.read_bytes())
+                        pending[local_id] = Row(key=local_id, fields=local_fields)
+                    measurement = self.measure_quality(shot, expected, native, local_fields)
+                    if measurement is None:
+                        gaps += 1
+                        continue
+                    fields, component, reused = measurement
+                    row = None
                     if video_tasks.reusable_assessment(fields["method"]):
-                        pending.append(Row(key=identity, fields=fields))
-                    found[identity] = fields
+                        row = Row(key=identity, fields=fields)
+                        pending.pop(local_id, None)
+                    elif component is not None:
+                        row = Row(key=local_id, fields=component)
+                    if row:
+                        with self.editor.grant_lock(self.grant):
+                            write_json(pending_dir / row.key, row.fields, recovery=(label, row.key))
+                        pending[row.key] = row
+                        checkpoint(label, row.key)
+                found[identity] = fields
                 self.quality.setdefault(sweep.key(shot), {})[label] = read_assessment(
-                    found[identity], {**interval, "task": name, "revision": revision}
+                    fields, expected
                 )
-                if measured:
-                    checkpoint(label, identity)
+                restored += int(reused)
+                fresh += int(not reused)
+                partial += int(not video_tasks.reusable_assessment(fields["method"]))
             if pending:
                 uploads = ASSESSMENT_UPLOADS.get()
+                rows = list(pending.values())
                 if uploads:
-                    uploads.prepare(label, pending)
-                confirmed, corrections = self.save_assessments(pending)
-                for shot, identity in zip(batch, ids, strict=True):
-                    if identity in corrections:
-                        self.quality[sweep.key(shot)][label] = corrections[identity]
+                    uploads.prepare(label, rows)
+                confirmed, corrections = self.save_assessments(rows)
                 if uploads:
                     uploads.acknowledge(label, confirmed)
                 else:
                     checkpoint(label, *(row.key for row in confirmed))
-            for identity in set(ids):
+                for shot, identity in zip(batch, ids, strict=True):
+                    if local_ids[identity] in corrections:
+                        # Reapply the current native evidence to the owner's corrected samples.
+                        raise catalog_store.CatalogUnavailableError(
+                            "Local assessment changed during upload."
+                        )
+                    if identity in corrections:
+                        previous = self.quality[sweep.key(shot)][label][1]
+                        corrected = corrections[identity]
+                        partial += int(video_tasks.reusable_assessment(previous)) - int(
+                            video_tasks.reusable_assessment(corrected[1])
+                        )
+                        self.quality[sweep.key(shot)][label] = corrected
+            for identity in {*ids, *local_ids.values()}:
                 (pending_dir / identity).unlink(missing_ok=True)
+        completed(
+            f"Checked {label}",
+            f"{quantity(done, 'range')} across {quantity(len(positions), 'clip')} · {counts()}",
+        )
 
     def describe(self, choices: list[dict[str, Any]], sweep: motion.MotionSweep) -> None:
         grant = json.loads((self.editor.state / self.grant / "grant.json").read_bytes())

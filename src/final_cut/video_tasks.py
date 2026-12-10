@@ -22,6 +22,7 @@ from final_cut.plan import Clip, Shot
 from final_cut.screening_revision import screening_revision
 from task_library import catalogue, lookup
 from task_library.video import Box, Samples, Span, analyze, checked_spans
+from task_library.video.subject_sharpness import task as sharpness
 
 FOCUS = "video.subject_sharpness"
 STABILITY = "video.camera_stability"
@@ -43,11 +44,18 @@ def revisions() -> dict[str, str]:
     return {name: screening_revision(name) for name in (STABILITY, FOCUS)}
 
 
-def faces(raw: bytes, width: int, height: int, count: int) -> tuple[Box | None, ...]:
+def face_detector_available() -> bool:
     if sys.platform != "darwin":
-        return ()
+        return False
     try:
         media.run(["/usr/bin/xcode-select", "-p"], timeout=5)
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return False
+    return True
+
+
+def faces(raw: bytes, width: int, height: int, count: int) -> tuple[Box | None, ...]:
+    try:
         result = subprocess.run(
             [
                 "/usr/bin/swift",
@@ -80,16 +88,37 @@ def faces(raw: bytes, width: int, height: int, count: int) -> tuple[Box | None, 
 
 
 def _sample_range(
-    directory: int, project: Path, clip: Clip, shot: Shot, name: str, active: Callable[[], None]
-) -> tuple[list[Span], str]:
+    directory: int,
+    project: Path,
+    clip: Clip,
+    shot: Shot,
+    name: str,
+    active: Callable[[], None],
+    local: list[Span] | None = None,
+) -> tuple[list[Span], str, list[Span] | None]:
     fps = Fraction(clip.fps)
     hz = min(Fraction(6), fps)
     scale = min(1.0, 768 / max(clip.width, clip.height))
     width, height = max(2, round(clip.width * scale)), max(2, round(clip.height * scale))
     total = math.ceil((shot.end - shot.first) * hz / fps)
+    detector = name == FOCUS and face_detector_available()
+    values = (
+        [
+            next(s.state for s in local if s.first <= shot.first + i * fps // hz < s.end)
+            for i in range(total)
+        ]
+        if local is not None
+        else []
+    )
+    if values and not detector:
+        return (
+            sharpness.sample_spans(values, shot.first, shot.end, fps, hz),
+            "subject_regions_no_face_detector",
+            local,
+        )
     with (
-        media.inspection_clip(directory, clip, shot, project) as (local, interval),
-        media.edit_source(directory, local) as source,
+        media.inspection_clip(directory, clip, shot, project) as (source_clip, interval),
+        media.edit_source(directory, source_clip) as source,
     ):
         raw = _decode(
             [
@@ -128,17 +157,21 @@ def _sample_range(
     if len(raw) != total * width * height:
         raise ValueError("Incomplete subject-detail decode.")
     frames = np.frombuffer(raw, np.uint8).reshape(total, height, width)
-    boxes = faces(raw, width, height, total) if name == FOCUS else ()
-    spans = analyze(name, Samples(frames, shot.first, shot.end, fps, hz, boxes))
-    method = "source_frames"
-    if name == FOCUS:
-        if any(boxes):
-            method = "vision_faces_and_subject_detail"
-        elif boxes:
-            method = "subject_regions"
-        else:
-            method = "subject_regions_no_face_detector"
-    return spans, method
+    if name != FOCUS:
+        return analyze(name, Samples(frames, shot.first, shot.end, fps, hz)), "source_frames", None
+    boxes = faces(raw, width, height, total) if detector else ()
+    if boxes:
+        values = [
+            values[i] if values and box is None else sharpness.classify(frames[i], box)
+            for i, box in enumerate(boxes)
+        ]
+        method = "vision_faces_and_subject_detail" if any(boxes) else "subject_regions"
+    else:
+        method = "subject_regions_no_face_detector"
+        if local is None:
+            values = [sharpness.classify(frame, None) for frame in frames]
+            local = sharpness.sample_spans(values, shot.first, shot.end, fps, hz, smooth=False)
+    return sharpness.sample_spans(values, shot.first, shot.end, fps, hz), method, local
 
 
 def reusable_assessment(method: str) -> bool:
@@ -160,6 +193,7 @@ def run_range(
     native: stability.NativeSession | None = None,
     *,
     catalog: bool = False,
+    local: list[Span] | None = None,
 ) -> dict[str, Any]:
     task = lookup(name)
     if task.inputs != "video.gray8.v1":
@@ -184,10 +218,12 @@ def run_range(
     ):
         if name == STABILITY:
             session = native or stability.NativeSession()
-            if catalog:
+            if local is not None and (session.unavailable or not stability.FCPTOOL.is_file()):
+                spans, method = local, session.unavailable or "local_motion"
+            elif catalog:
                 with editor.catalog_excerpt(grant, shot, analyze=False) as work:
-                    spans, method = stability.assess_preview(
-                        editor, grant, shot, clip, session, work / "excerpt.mp4"
+                    spans, method, local = stability.assess_preview(
+                        editor, grant, shot, clip, session, work / "excerpt.mp4", local
                     )
             else:
                 spans, method = stability.screen_spans(editor, grant, shot, clip, session)
@@ -222,14 +258,21 @@ def run_range(
                         cached_report = dict(result)
             except (FileNotFoundError, KeyError, TypeError, ValueError):
                 pass
-            if cached_report is not None:
+            if cached_report is not None and (
+                not catalog or reusable_assessment(cached_report["method"])
+            ):
                 with (
                     editor.grant_lock(grant),
                     media.source(directory, clip.name, clip.fingerprint, clip.source_ctime_ns),
                 ):
                     media.media_time_left()
+                    if catalog:
+                        cached_report["restored"] = True
                     return cached_report
-            spans, method = _sample_range(directory, project, clip, shot, name, active)
+            spans, method, local = _sample_range(
+                directory, project, clip, shot, name, active, local
+            )
+        checked_spans(spans, shot.first, shot.end)
         report = {
             "task": name,
             "revision": revision,
@@ -251,6 +294,8 @@ def run_range(
             ):
                 cache.parent.mkdir(exist_ok=True)
                 write_json(cache, {"key": key, "report": report})
+        if catalog and local is not None and not reusable_assessment(method):
+            report["local_ranges"] = [asdict(span) for span in local]
         return report
 
 

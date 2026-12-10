@@ -180,15 +180,31 @@ async def test_catalog_job_hands_a_reel_to_the_renderer_with_chat_closed(
     editor.catalog_host = "test-pair"
     grant = editor.select(folder, share_notes=True)["grant"]
     analyses = []
+    confirmations = []
 
     def report(e: Editor, g: str, task: str, shot: Shot, *args: Any, **kw: Any) -> Any:
-        analyses.append(task)
+        ranges = [{"first": shot.first, "end": shot.end, "state": "usable"}]
+        if kw.get("local") is None:
+            analyses.append(task)
+            if task == video_tasks.STABILITY:
+                return {
+                    "method": "local_motion_accessibility_unconfirmed",
+                    "revision": video_tasks.revisions()[task],
+                    "ranges": ranges,
+                    "local_ranges": ranges,
+                }
+        else:
+            assert task == video_tasks.STABILITY
+            assert [(s.first, s.end, s.state) for s in kw["local"]] == [
+                (shot.first, shot.end, "usable")
+            ]
+            confirmations.append(shot)
         return {
             "method": "subject_regions"
             if task == video_tasks.FOCUS
             else "final_cut_tags_and_local_motion",
             "revision": video_tasks.revisions()[task],
-            "ranges": [{"first": shot.first, "end": shot.end, "state": "usable"}],
+            "ranges": ranges,
         }
 
     monkeypatch.setattr(video_tasks, "run_range", report)
@@ -309,7 +325,7 @@ async def test_catalog_job_hands_a_reel_to_the_renderer_with_chat_closed(
                     "Scanned folder",
                     "Identified originals",
                     "Sampled footage",
-                    "Measured motion and audio",
+                    "Checked motion and audio",
                 ]
                 assert titles[-1] == (
                     "Published edit" if name == "highlight_reel" else "Cataloged footage"
@@ -317,6 +333,10 @@ async def test_catalog_job_hands_a_reel_to_the_renderer_with_chat_closed(
                 assert len(analyses) == 4  # A fresh cut reused the catalog-only job.
                 assert state["result"]["catalog"]["described_clips"] == 2
                 if name == "highlight_reel":
+                    assert len(confirmations) == 2
+                    details = {step["title"]: step["detail"] for step in state["completed_steps"]}
+                    for title in ("Checked motion and audio", "Checked focus", "Checked stability"):
+                        assert "2 restored · 0 newly measured" in details[title]
                     assert preview_verified(editor.state / grant / state["result"]["version"])
                     assert repaired
                     assert len(saved_edits) == 3 and len(set(saved_edits)) == 1

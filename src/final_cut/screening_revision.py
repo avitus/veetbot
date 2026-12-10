@@ -28,21 +28,32 @@ def _adapter_digest() -> bytes:
         digest.update(content)
     # Only sample storage and reporting changed. Reuse the verified assessments
     # for this exact set of installed sources; any subsequent analyzer change gets a new ID.
-    if digest.hexdigest() == "e7e3bad7c503470d23c35bf433f0e5992c1dc55cf2a7d27bed10638da50cc8e9":
+    if digest.hexdigest() in {
+        "e7e3bad7c503470d23c35bf433f0e5992c1dc55cf2a7d27bed10638da50cc8e9",
+        "19bc1956431542fc737d6f9609914693db2d265f6d74ce9e3962f8ab0e965224",
+    }:
         return bytes.fromhex("37d0e831a17ad98d0a220da5da19807555f1f65ee2ee339f3b4aa83b306a054d")
     return digest.digest()
 
 
+def _measurement_package(name: str) -> bytes:
+    revision = lookup(name).revision
+    # Extracting the focus sample-to-span function preserved the measured values.
+    if revision == "00455bd3982d8ecb330bcc20818f7601ca300689b5e6468ccb9d3b4a33f85084":
+        revision = "aa19915c19d7042b3ca3949987cdce72333f0f4943aec76c0e4dc8c0b5d6804a"
+    return bytes.fromhex(revision)
+
+
 @cache
 def screening_revision(name: str) -> str:
-    return sha256(bytes.fromhex(lookup(name).revision) + _adapter_digest()).hexdigest()
+    return sha256(_measurement_package(name) + _adapter_digest()).hexdigest()
 
 
 @cache
 def motion_revision() -> str:
     """Identify the whole-folder sweep independently of narrative and transport changes."""
     worker = Path(__file__).resolve().parent
-    digest = sha256(bytes.fromhex(lookup("video.subject_sharpness").revision))
+    digest = sha256(_measurement_package("video.subject_sharpness"))
     for path in (
         worker / "coverage.py",
         worker / "motion.py",
