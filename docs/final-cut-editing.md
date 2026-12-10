@@ -554,7 +554,10 @@ raise SystemExit(bool(pending))
 
 Resume paired jobs on the older worker only at zero. If any remain, keep the
 current worker paired, run the affected folders with Final Cut analysis available,
-and repeat the check. Preserve the saved samples and owner corrections.
+and repeat the check. A changed original or analyzer revision produces a different
+key. If the matching original and compatible analyzer are unavailable, the old
+sample remains outstanding and blocks the paired downgrade. Keep the current
+worker paired for that owner and preserve the sample and its corrections.
 
 For an in-place downgrade with the queue clear, run the current
 release's `python -m final_cut.worker revoke` with its usual state directory.
