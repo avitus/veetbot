@@ -195,6 +195,7 @@ def run_range(
     catalog: bool = False,
     local: list[Span] | None = None,
 ) -> dict[str, Any]:
+    from_local_sample = local is not None
     task = lookup(name)
     if task.inputs != "video.gray8.v1":
         raise ValueError("Choose an installed video analyzer.")
@@ -259,8 +260,10 @@ def run_range(
                         cached_report = dict(result)
             except (FileNotFoundError, KeyError, TypeError, ValueError):
                 pass
-            if cached_report is not None and (
-                not catalog or reusable_assessment(cached_report["method"])
+            if (
+                not from_local_sample
+                and cached_report is not None
+                and (not catalog or reusable_assessment(cached_report["method"]))
             ):
                 with (
                     editor.grant_lock(grant),
@@ -290,8 +293,10 @@ def run_range(
             media.source(directory, clip.name, clip.fingerprint, clip.source_ctime_ns),
         ):
             media.media_time_left()
-            if name != STABILITY and not (
-                sys.platform == "darwin" and not reusable_assessment(method)
+            if (
+                name != STABILITY
+                and not from_local_sample
+                and not (sys.platform == "darwin" and not reusable_assessment(method))
             ):
                 cache.parent.mkdir(exist_ok=True)
                 write_json(cache, {"key": key, "report": report})

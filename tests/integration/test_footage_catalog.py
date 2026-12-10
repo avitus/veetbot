@@ -376,5 +376,148 @@ async def test_optional_samples_reserve_room_for_required_catalogs(
     }
     with pytest.raises(ValueError, match="reserved"):
         await receive(json.dumps(request).encode())
+    from agent_core.adapters.persistence.database import create_engine
+    from agent_core.adapters.persistence.project_tables import PostgresProjectTables
+    from agent_core.domain.agents import Principal
+
+    async def with_samples(*args: object) -> list[str]:
+        return ["footage_local_samples", "footage_sources", *(f"project_{i}" for i in range(121))]
+
+    monkeypatch.setattr("agent_core.adapters.persistence.project_tables._tables", with_samples)
+    engine = create_engine(catalog_database)
+    try:
+        with pytest.raises(ValueError, match="reserved"):
+            await PostgresProjectTables(engine).write(
+                Principal(tenant_id="catalog-test", principal_id="owner"),
+                "new_project",
+                [{"key": "first", "fields": {"value": 1}}],
+            )
+    finally:
+        await engine.dispose()
     request["table"] = "footage_quality"
     await receive(json.dumps(request).encode())
+
+
+@pytest.mark.parametrize("restart", [False, True])
+async def test_late_owner_correction_retries_confirmation_from_the_saved_sample(
+    catalog_database: str, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, restart: bool
+) -> None:
+    import asyncio
+    import threading
+    from typing import Any
+
+    from agent_core.adapters.persistence.database import create_engine
+    from agent_core.adapters.persistence.project_tables import PostgresProjectTables
+    from agent_core.domain.agents import Principal
+    from final_cut import catalog_store, motion, video_tasks
+    from final_cut.catalog import FootageCatalog, key
+    from final_cut.editor import Editor
+    from final_cut.jobs import EditJobs
+    from final_cut.plan import Clip, Shot
+    from final_cut.protocol import HighlightReel
+
+    class WorkerExit(BaseException):
+        pass
+
+    owner = Principal(tenant_id="catalog-race", principal_id="owner")
+    monkeypatch.setenv("AGENT_RECORDS_ENABLED", "1")
+    monkeypatch.setenv("AUTH_TENANT_ID", owner.tenant_id)
+    monkeypatch.setenv("AUTH_PRINCIPAL_ID", owner.principal_id)
+    editor = Editor(tmp_path / "state", 0)
+    folder = tmp_path / "source"
+    folder.mkdir()
+    grant = editor.select(folder)["grant"]
+    editor.catalog_host = "paired"
+    clip = Clip(
+        id="c" * 32,
+        name="test.mov",
+        fingerprint="test",
+        fps="10",
+        frames=10,
+        origin=0,
+        channels=0,
+        width=32,
+        height=32,
+    )
+    catalog = FootageCatalog(editor, grant, "paired", threading.Event(), lambda *_: None)
+    sweep = motion.MotionSweep(tmp_path, [clip])
+    shot = sweep.ranges[0]
+    catalog.sources[clip.id] = "a" * 64
+    task = video_tasks.STABILITY
+    interval = catalog.interval(shot, clip)
+    target = key(task, catalog.revisions[task], interval)
+    source = key("local-samples-v1", target)
+    fields = {
+        **interval,
+        "task": task + ".local",
+        "revision": catalog.revisions[task],
+        "method": "local_motion",
+        "confirmation": "pending",
+        "spans": '[[0,10,"usable"]]',
+    }
+    engine = create_engine(catalog_database)
+    store = PostgresProjectTables(engine)
+    outcomes = []
+    try:
+        await store.write(owner, "footage_local_samples", [{"key": source, "fields": fields}])
+        loop = asyncio.get_running_loop()
+
+        corrected = False
+
+        def exchange(self: Any, request: catalog_store.Exchange) -> Any:
+            nonlocal corrected
+            if request.table == "footage_quality" and request.insert and not corrected:
+                corrected = True
+                change = store.write(
+                    owner,
+                    "footage_local_samples",
+                    [
+                        {
+                            "key": source,
+                            "expected_revision": 1,
+                            "fields": {"spans": '[[0,10,"excluded"]]'},
+                        }
+                    ],
+                )
+                asyncio.run_coroutine_threadsafe(change, loop).result()
+                if restart:
+                    raise WorkerExit
+            return asyncio.run_coroutine_threadsafe(
+                catalog_store.receive(request.model_dump_json().encode()), loop
+            ).result()
+
+        def measure(e: Any, g: str, task: str, shot: Shot, *args: Any, **kw: Any) -> Any:
+            state = kw["local"][0].state
+            outcomes.append(state)
+            return {
+                "revision": catalog.revisions[task],
+                "method": "final_cut_tags_and_local_motion",
+                "ranges": [{"first": 0, "end": 10, "state": state}],
+            }
+
+        monkeypatch.setattr(FootageCatalog, "send", exchange)
+        monkeypatch.setattr(video_tasks, "run_range", measure)
+
+        def build(*args: Any) -> dict[str, Any]:
+            catalog.assess(sweep, task, "stability")
+            return {"catalog": {"clips": 1}}
+
+        queue = EditJobs(editor, lambda _: {}, build)
+        req = HighlightReel(operation="highlight_reel", grant=grant, seconds=1, catalog_only=True)
+        job = queue.submit(req)["job"]
+        if restart:
+            with queue.db() as db:
+                row = db.execute("SELECT * FROM jobs WHERE job=?", (job,)).fetchone()
+            with pytest.raises(WorkerExit):
+                await asyncio.to_thread(queue.process, row)
+            queue = EditJobs(editor, lambda _: {}, build)
+        for expected in ("queued", "complete"):
+            with queue.db() as db:
+                row = db.execute("SELECT * FROM jobs WHERE job=?", (job,)).fetchone()
+            await asyncio.to_thread(queue.process, row)
+            assert queue.status(grant, job)["status"] == expected
+        assert outcomes == ["usable", "excluded"]
+        result = await store.read(owner, "footage_quality", key=target, after=None, limit=1)
+        assert json.loads(result["rows"][0]["fields"]["spans"]) == [[0, 10, "excluded"]]
+    finally:
+        await engine.dispose()

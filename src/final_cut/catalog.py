@@ -15,6 +15,7 @@ from typing import Any, NamedTuple
 
 from final_cut import catalog_store, media, motion, stability, video_tasks
 from final_cut.catalog_store import LIMIT, Exchange, Row, Table
+from final_cut.catalog_store import key as key
 from final_cut.coverage import inventory_ids
 from final_cut.editor import Editor, ReelSelectionPendingError, write_json
 from final_cut.plan import Clip, Shot, Strict
@@ -22,10 +23,6 @@ from final_cut.progress import checkpoint, completed, quantity, shot_counts
 from final_cut.protocol import Cut, HighlightReel
 from final_cut.screening_revision import motion_revision
 from task_library.video import Span, checked_spans
-
-
-def key(*parts: Any) -> str:
-    return hashlib.sha256(json.dumps(parts, sort_keys=True).encode()).hexdigest()
 
 
 def recording_time(fd: int) -> tuple[str | None, str | None]:
@@ -179,7 +176,13 @@ class FootageCatalog:
                 continue
             try:
                 stored = self.send(
-                    Exchange(table=table, insert=list(distinct.values()), lookup=list(distinct))
+                    Exchange(
+                        table=table,
+                        insert=list(distinct.values()),
+                        lookup=list(distinct),
+                        compare_samples=table == "footage_quality"
+                        and any("local_sample_hash" in r.fields for r in distinct.values()),
+                    )
                 )
             except catalog_store.CatalogRejectedError:
                 if table == "footage_local_samples":
@@ -474,6 +477,8 @@ class FootageCatalog:
                     fields, component, reused = measurement
                     row = None
                     if video_tasks.reusable_assessment(fields["method"]):
+                        if local_fields is not None:
+                            fields["local_sample_hash"] = key(local_rows.get(local_id))
                         row = Row(key=identity, fields=fields)
                         pending.pop(local_id, None)
                     elif component is not None:

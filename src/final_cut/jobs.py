@@ -26,7 +26,12 @@ from final_cut.catalog import (
     FootageCatalog,
     SceneDrafts,
 )
-from final_cut.catalog_store import CatalogRejectedError, CatalogUnavailableError, Row
+from final_cut.catalog_store import (
+    CatalogRejectedError,
+    CatalogSamplesChangedError,
+    CatalogUnavailableError,
+    Row,
+)
 from final_cut.editor import (
     Editor,
     FolderSelectionPendingError,
@@ -522,6 +527,20 @@ class EditJobs:
             if isinstance(request, HighlightReel) and request.grant and self.editor.catalog_host:
                 self.retry_assessment_upload(job, request.grant, self.editor.catalog_host)
             self.run(job, request, row["done"], result)
+        except CatalogSamplesChangedError as exc:
+            # Discard only obsolete drafts before forgetting the replay batch. A crash
+            # before the transaction commits repeats the comparison on the next attempt.
+            for identity in exc.keys:
+                (self.editor.state / row["grant_id"] / "catalog-pending" / identity).unlink(
+                    missing_ok=True
+                )
+            with self.db() as db:
+                db.execute("DELETE FROM pending_assessment_uploads WHERE job=?", (job,))
+                db.execute(
+                    "UPDATE jobs SET status='queued',stage='Rechecking corrected samples' "
+                    "WHERE job=? AND status='running'",
+                    (job,),
+                )
         except CatalogStoppedError:
             self.update(job, "queued", "Resuming on Mac")
         except ReelSelectionPendingError:

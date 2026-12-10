@@ -1336,3 +1336,30 @@ def test_optional_local_samples_cannot_prevent_a_quality_pass(
     assert catalog.spans(shots[0], "stability")[1] == "local_motion"
     if failure == "malformed":
         assert saved[local_id] == {"spans": "not json"}
+
+
+@pytest.mark.parametrize("foreign_key", [False, True])
+def test_catalog_transport_accepts_conflicts_only_for_guarded_uploads(
+    monkeypatch: pytest.MonkeyPatch, foreign_key: bool
+) -> None:
+    import json
+    from unittest.mock import MagicMock
+
+    identity = "a" * 64
+    child = MagicMock(returncode=76)
+    changed = "../outside" if foreign_key else identity
+    child.communicate.return_value = (json.dumps([changed]).encode(), None)
+    monkeypatch.setattr("final_cut.catalog_store.subprocess.Popen", lambda *a, **kw: child)
+    request = Exchange(
+        table="footage_quality",
+        compare_samples=True,
+        insert=[catalog_store.Row(key=identity, fields={"local_sample_hash": "b" * 64})],
+        lookup=[identity],
+    )
+    if foreign_key:
+        with pytest.raises(catalog_store.CatalogUnavailableError):
+            catalog_store.exchange("paired", request)
+    else:
+        with pytest.raises(catalog_store.CatalogSamplesChangedError) as conflict:
+            catalog_store.exchange("paired", request)
+        assert conflict.value.keys == [identity]

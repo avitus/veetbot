@@ -30,7 +30,7 @@ def _adapter_digest() -> bytes:
     # for this exact set of installed sources; any subsequent analyzer change gets a new ID.
     if digest.hexdigest() in {
         "e7e3bad7c503470d23c35bf433f0e5992c1dc55cf2a7d27bed10638da50cc8e9",
-        "cf6d62d8c108096ed771c1932a83c9ddd03ef7abfd1e331c4b5b13d00f9a6513",
+        "bcab57f141d9996908d0e528215369c3559ee56c8a12e58a2369e26a09d76d53",
     }:
         return bytes.fromhex("37d0e831a17ad98d0a220da5da19807555f1f65ee2ee339f3b4aa83b306a054d")
     return digest.digest()

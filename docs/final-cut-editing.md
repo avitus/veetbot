@@ -42,7 +42,9 @@ ranges were restored, newly measured, and are still awaiting confirmation. A ran
 can be both restored and awaiting confirmation. Unreadable ranges are counted separately.
 The server keeps partial readings in `footage_local_samples`. If its storage is full,
 Activity reports the unsaved samples and the current reel can still use the readings.
-An unreadable saved sample is measured again from the source. The Mac also keeps up
+If you correct a saved sample while the Mac is confirming it, the worker retries with
+your correction. Once a confirmed result exists, make further corrections in
+`footage_quality`. An unreadable saved sample is measured again from the source. The Mac also keeps up
 to 256 recent focus reports per folder grant, keyed by the full range identity.
 An older reel that discarded its local measurements needs to measure those ranges once.
 The first full assessment can take much longer than rendering. Later cuts can
