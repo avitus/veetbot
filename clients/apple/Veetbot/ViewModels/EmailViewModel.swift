@@ -556,6 +556,8 @@ public final class EmailViewModel: ObservableObject {
     ///    may not have started yet, and nothing else may publish under that. A page is shown
     ///    only if the request has not changed since the page was asked for.
     private var listRequest = UUID()
+    /// Reply selection belongs to the open conversation, across reads within that visit.
+    private var threadVisit = UUID()
     private var selectionRequest = UUID()
     /// The conversation being read for the reader, with its account when a row or the reader
     /// already told it. A refusal of that account retires the read before it can answer.
@@ -1359,6 +1361,7 @@ public final class EmailViewModel: ObservableObject {
 
     /// Clears thread presentation and its errors without discarding draft edits stored by draft ID.
     public func clearSelection() {
+        threadVisit = UUID()
         threadETag = nil
         selectionRequest = UUID()
         threadRead = nil
@@ -1754,34 +1757,49 @@ public final class EmailViewModel: ObservableObject {
     public func selectReply(manual: Bool) async -> Bool {
         guard let selected = thread, let api = makeAPIClient(), canSelectReply else { return false }
         let connection = generation
-        let visit = selectionRequest
+        let visit = threadVisit
         isSelectingReply = true
         var ownsSelection = true
         defer { if ownsSelection && generation == connection { isSelectingReply = false } }
         draftActionError = nil
         if currentEdit?.isDirty == true, !(await saveDraft()) { return false }
-        guard generation == connection, selectedThreadID == selected.id, selectionRequest == visit else { return false }
+        guard generation == connection, threadVisit == visit else { return false }
         guard currentEdit?.isDirty != true else {
             draftActionError = "Finish editing before switching replies. Your text is preserved."
             return false
         }
         if let draft, draft.status != "discarded", draft.status != "sent", draft.isManual == manual { return true }
+        let observedDraft = draft
+        func canUseLookup(_ returnedDraft: EmailDraftView? = nil) -> Bool {
+            guard thread?.revision == selected.revision,
+                  draft == observedDraft || (returnedDraft != nil && draft == returnedDraft),
+                  currentEdit?.isDirty != true, conflict == nil else {
+                draftActionError = "The conversation or draft changed. Review it before replying."
+                return false
+            }
+            return true
+        }
         do {
             let value = try await api.selectEmailReply(
-                thread: selected, draft: draft, kind: manual ? "manual" : "veetbot",
+                thread: selected, draft: observedDraft, kind: manual ? "manual" : "veetbot",
                 idempotencyKey: UUID().uuidString)
-            guard generation == connection, selectedThreadID == selected.id, selectionRequest == visit else { return false }
+            guard generation == connection, threadVisit == visit, canUseLookup(value) else { return false }
+            // A detail read started before selection can still hold the outgoing draft.
+            selectionRequest = UUID()
+            threadRead = nil
+            threadETag = nil
             mergeDraft(value)
             await loadRevisions()
-            return true
+            return generation == connection && threadVisit == visit && draft?.isManual == manual
         } catch {
-            guard generation == connection, selectedThreadID == selected.id, selectionRequest == visit else { return false }
+            guard generation == connection, threadVisit == visit else { return false }
             // Only an explicit Veetbot action may request generation. Reply never falls back to it.
             if !manual, case HTTPTransportError.api(let failure) = error, failure.statusCode == 404 {
+                guard canUseLookup() else { return false }
                 isSelectingReply = false
                 ownsSelection = false
                 await generateDraft()
-                return draft?.isManual == false
+                return generation == connection && threadVisit == visit && draft?.isManual == false
             }
             report(error, draft: true)
             return false

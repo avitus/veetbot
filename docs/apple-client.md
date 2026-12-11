@@ -1053,7 +1053,11 @@ Refine draft button shows a spinner and "Refining…", with the current
 preparation step beneath it, until the new draft arrives.
 The reading view keeps the reply choices, Reply and Draft with Veetbot
 (Continue reply and Use Veetbot draft once a draft exists), at the bottom edge,
-and Discuss in Chat below the conversation while no reply is open. The Email learning, Draft history, pending-approval review and unsubscribe sheets
+and Discuss in Chat below the conversation while no reply is open. If Email
+refreshes the same conversation while Draft with Veetbot looks for a saved
+reply, the original press continues. If new mail or a changed draft arrives
+during the lookup, the reader asks you to review the change before drafting.
+The Email learning, Draft history, pending-approval review and unsubscribe sheets
 share `EmailSheetHeader` (a display-face title and a quiet way out); the
 Subscriptions census takes the same row and capsule styles.
 A compact mailbox-status disclosure retains

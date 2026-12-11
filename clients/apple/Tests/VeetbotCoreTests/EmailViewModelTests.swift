@@ -4562,9 +4562,10 @@ import SwiftUI
     private func makeArchiveRaceModel(
         refreshNanoseconds: UInt64 = 60_000_000_000,
         pollNanoseconds: UInt64 = 1_000_000_000,
+        responseHeaders: [String: String] = [:],
         handler: @escaping (URLRequest) throws -> (Int, String, EmailArchiveResponseGate?)
     ) throws -> EmailViewModel {
-        let id = EmailArchiveRaceURLProtocol.register(handler)
+        let id = EmailArchiveRaceURLProtocol.register(responseHeaders: responseHeaders, handler)
         let configuration = URLSessionConfiguration.ephemeral
         configuration.protocolClasses = [EmailArchiveRaceURLProtocol.self]
         configuration.httpAdditionalHeaders = ["X-Email-Archive-Race": id]
@@ -4919,6 +4920,29 @@ import SwiftUI
         #expect(!model.isSelectingReply)
     }
 
+    @Test func testEarlierThreadReadCannotRemoveSelectedReply() async throws {
+        let lookup = EmailArchiveResponseGate()
+        let refresh = EmailArchiveResponseGate()
+        let model = try makeArchiveRaceModel { request in
+            let path = request.url!.path
+            if path.hasSuffix("/reply") { return (200, self.draftJSON(), lookup) }
+            if path.hasSuffix("/revisions") { return (200, "{\"items\":[],\"next_cursor\":null}", nil) }
+            let detail = self.threadJSON().replacingOccurrences(of: "\"draft_id\":\"\(self.draftID)\"", with: "\"draft_id\":null")
+            return (200, detail, lookup.isWaiting ? refresh : nil)
+        }
+        defer { lookup.release(); refresh.release(); model.resetConnection() }
+        await model.openThread(threadID)
+        let selection = Task { await model.selectReply(manual: false) }
+        try await waitForEmailTestCondition { lookup.isWaiting }
+        let reading = Task { await model.openThread(threadID, refreshOnly: true) }
+        try await waitForEmailTestCondition { refresh.isWaiting }
+        lookup.release()
+        #expect(await selection.value)
+        refresh.release()
+        await reading.value
+        #expect(model.draft?.id == draftID)
+    }
+
     @Test func testReplySelectionWaitsForGeneration() async throws {
         let gate = EmailArchiveResponseGate()
         let model = try makeArchiveRaceModel { request in
@@ -5017,26 +5041,49 @@ import SwiftUI
         #expect(model.draftPreparationMessage == message)
     }
 
-    @Test func testOnlyExplicitVeetbotChoiceGeneratesAMissingSuggestion() async throws {
+    enum ReplyLookupOverlap: CaseIterable {
+        case none, refresh, newMail, changedDraft, reopen
+    }
+
+    @Test(arguments: ReplyLookupOverlap.allCases)
+    func testOnlyExplicitVeetbotChoiceGeneratesAMissingSuggestion(overlap: ReplyLookupOverlap) async throws {
         let requests = EmailRequestRecorder()
-        let model = try makeModel { request in
+        let lookup = EmailArchiveResponseGate()
+        let model = try makeArchiveRaceModel(responseHeaders: ["ETag": "W/\"thread\""]) { request in
             requests.append(request)
-            if request.url!.path.hasSuffix("accounts") { return (200, Self.accountsJSON) }
-            if request.url!.path.hasSuffix("/reply") { return (404, Self.error("not_found", "No Veetbot draft")) }
+            let path = request.url!.path
+            if path.hasSuffix("/reply") { return (404, Self.error("not_found", "No Veetbot draft"), lookup) }
             if request.httpMethod == "POST" {
-                return (200, "{\"draft\":\(self.draftJSON()),\"run_id\":\"\(self.runID)\",\"status\":\"COMPLETED\"}")
+                return (200, "{\"draft\":\(self.draftJSON()),\"run_id\":\"\(self.runID)\",\"status\":\"COMPLETED\"}", nil)
             }
-            if request.url!.path.contains("/runs/") { return (200, self.runJSON(status: "COMPLETED")) }
-            let generated = requests.snapshot.contains { $0.httpMethod == "POST" && $0.url!.path.hasSuffix("/drafts") }
-            let detail = self.threadJSON(draft: generated ? self.draftJSON() : "null")
-            return (200, generated ? detail : detail.replacingOccurrences(
-                of: "\"draft_id\":\"\(self.draftID)\"", with: "\"draft_id\":null"))
+            if path.contains("/runs/") { return (200, self.runJSON(status: "COMPLETED"), nil) }
+            if requests.snapshot.contains(where: { $0.url!.path.hasSuffix("/drafts") }) {
+                return (200, self.threadJSON(draft: self.draftJSON()), nil)
+            }
+            let initial = self.threadJSON().replacingOccurrences(of: "\"draft_id\":\"\(self.draftID)\"", with: "\"draft_id\":null")
+            if lookup.isWaiting && overlap == .refresh {
+                #expect(request.value(forHTTPHeaderField: "If-None-Match") != nil)
+                return (304, "", nil)
+            }
+            if lookup.isWaiting && overlap == .changedDraft {
+                return (200, self.threadJSON(draft: self.draftJSON()), nil)
+            }
+            let detail = lookup.isWaiting && overlap == .newMail
+                ? initial.replacingOccurrences(of: "\"revision\":1", with: "\"revision\":2") : initial
+            return (200, detail, nil)
         }
-        defer { model.resetConnection() }
+        defer { lookup.release(); model.resetConnection() }
         await model.openThread(threadID)
-        #expect(await model.selectReply(manual: false))
-        #expect(model.draft?.isManual == false)
-        #expect(requests.snapshot.filter { $0.httpMethod == "POST" }.map { $0.url!.lastPathComponent } == ["reply", "drafts"])
+        let selection = Task { await model.selectReply(manual: false) }
+        try await waitForEmailTestCondition { lookup.isWaiting }
+        if overlap != .none { await model.openThread(threadID, refreshOnly: overlap != .reopen) }
+        lookup.release()
+        let shouldGenerate = overlap == .none || overlap == .refresh
+        #expect(await selection.value == shouldGenerate)
+        #expect((model.draft?.isManual == false) == (shouldGenerate || overlap == .changedDraft))
+        let posts = requests.snapshot.filter { $0.httpMethod == "POST" }.map { $0.url!.lastPathComponent }
+        #expect(posts == (shouldGenerate ? ["reply", "drafts"] : ["reply"]))
+        if overlap == .newMail || overlap == .changedDraft { #expect(model.draftActionMessage != nil) }
         #expect(!model.isGeneratingDraft && !model.isSelectingReply)
     }
 
@@ -7558,12 +7605,18 @@ private final class EmailArchiveResponseGate: @unchecked Sendable {
 /// Allows deterministic response ordering while preserving the production JSON and HTTP transport paths.
 private final class EmailArchiveRaceURLProtocol: URLProtocol {
     private static let lock = NSLock()
-    private static var handlers: [String: (URLRequest) throws -> (Int, String, EmailArchiveResponseGate?)] = [:]
+    private static var handlers: [String: (URLRequest) throws -> (Int, String, EmailArchiveResponseGate?, [String: String])] = [:]
 
     /// Each model receives a distinct response handler so delayed delivery cannot affect another test.
-    static func register(_ handler: @escaping (URLRequest) throws -> (Int, String, EmailArchiveResponseGate?)) -> String {
+    static func register(responseHeaders: [String: String] = [:],
+                         _ handler: @escaping (URLRequest) throws -> (Int, String, EmailArchiveResponseGate?)) -> String {
         let id = UUID().uuidString
-        lock.withLock { handlers[id] = handler }
+        lock.withLock {
+            handlers[id] = { request in
+                let (status, body, gate) = try handler(request)
+                return (status, body, gate, responseHeaders)
+            }
+        }
         return id
     }
 
@@ -7578,10 +7631,10 @@ private final class EmailArchiveRaceURLProtocol: URLProtocol {
         guard let id = request.value(forHTTPHeaderField: "X-Email-Archive-Race"),
               let handler = Self.lock.withLock({ Self.handlers[id] }) else { return }
         do {
-            let (status, body, gate) = try handler(request)
+            let (status, body, gate, headers) = try handler(request)
             let deliver = {
                 let response = HTTPURLResponse(url: self.request.url!, statusCode: status, httpVersion: nil,
-                    headerFields: ["Content-Type": "application/json"])!
+                    headerFields: headers.merging(["Content-Type": "application/json"]) { current, _ in current })!
                 self.client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
                 self.client?.urlProtocol(self, didLoad: Data(body.utf8))
                 self.client?.urlProtocolDidFinishLoading(self)
