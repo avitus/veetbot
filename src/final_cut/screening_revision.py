@@ -26,11 +26,12 @@ def _adapter_digest() -> bytes:
         digest.update(path.parent.name.encode() + b"/" + path.name.encode() + b"\0")
         digest.update(len(content).to_bytes(8, "big"))
         digest.update(content)
-    # Only sample storage and reporting changed. Reuse the verified assessments
-    # for this exact set of installed sources; any subsequent analyzer change gets a new ID.
+    # These source versions differ only in sample storage, reporting or editorial retries.
+    # Reuse their verified assessments. Any subsequent analyzer change gets a new ID.
     if digest.hexdigest() in {
         "e7e3bad7c503470d23c35bf433f0e5992c1dc55cf2a7d27bed10638da50cc8e9",
         "a3573adf08a762696031b5d9b88d854754e03aa96373885fd49009c8db382a0e",
+        "eb16be12051d6d7632592be4be80eb23e00d4b5dfce37ec004d797e7e2618bf2",
     }:
         return bytes.fromhex("37d0e831a17ad98d0a220da5da19807555f1f65ee2ee339f3b4aa83b306a054d")
     return digest.digest()

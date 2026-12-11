@@ -77,7 +77,11 @@ The editor removes unstable sections, leaves a settling margin around measured
 jolts, and reviews the remaining excerpts. It can keep a steady ending after
 a shaky opening. The job reports how it checked the footage and any duration
 shortfall. Each job screens up to 128 nominated ranges and ranks up to 64
-reviewed excerpts. If all candidates are excluded, the job reports insufficient usable
+reviewed excerpts. A timed-out excerpt gets one more review with a fresh 270-second
+budget. If a range still cannot be reviewed, the job records the gap and continues
+with other candidates. Activity shows retry and skip counts. The job receipt includes
+the skipped clip, frame interval and failure reason. Only reviewed excerpts can enter
+the preview. If all candidates are excluded, the job reports insufficient usable
 footage. Extending a screened cut checks newly included frames.
 
 The initial folder scan also measures subject detail before nominating ranges. The

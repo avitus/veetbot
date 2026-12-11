@@ -3,6 +3,7 @@
 import contextlib
 import json
 import socketserver
+import subprocess
 import tempfile
 import threading
 import time
@@ -13,7 +14,7 @@ from typing import Any
 import pytest
 from mcp.types import CallToolResult
 
-from final_cut import worker
+from final_cut import media, worker
 from final_cut.editor import Editor
 from final_cut.plan import Shot
 from final_cut.reel import ReelStage
@@ -26,7 +27,19 @@ VERSION = "b" * 32
 
 @pytest.mark.parametrize(
     "scenario",
-    ["choose", "reuse", "cancel", "expire", "shortfall", "review_gap", "shake", "focus", "overrun"],
+    [
+        "choose",
+        "reuse",
+        "cancel",
+        "expire",
+        "shortfall",
+        "review_gap",
+        "shake",
+        "focus",
+        "overrun",
+        "timeout_recovers",
+        "timeout_skipped",
+    ],
 )
 async def test_one_reel_request_reaches_preview_without_followup(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, scenario: str
@@ -62,6 +75,11 @@ async def test_one_reel_request_reaches_preview_without_followup(
 
     def coverage(_: Any) -> dict[str, Any]:
         candidates = [shots[0].model_dump()]
+        if scenario == "timeout_skipped":
+            candidates = [
+                Shot(clip=CLIP, first=2, end=3).model_dump(),
+                *(s.model_dump() for s in shots),
+            ]
         if scenario in {"shake", "focus", "overrun"}:
             candidates = [Shot(clip=CLIP, first=0, end=8).model_dump()]
         return {"status": "complete", "motion_audio": {"candidates": candidates}}
@@ -70,6 +88,13 @@ async def test_one_reel_request_reaches_preview_without_followup(
         editor.active(grant)
         assert analyze
         stages.append(f"review {shot.first}")
+        if (
+            scenario == "timeout_recovers" and shot.first == 0 and stages.count("review 0") == 1
+        ) or (scenario == "timeout_skipped" and shot.first == 2):
+            cause = subprocess.TimeoutExpired(
+                ["nice", "-n", "10", "/local/mlx_vlm.generate", "private path"], 270
+            )
+            raise ValueError(media.EXCERPT_TIMEOUT) from cause
         if scenario == "review_gap":
             raise ValueError("Private source label")
         return {"evidence_id": f"{shot.first:032x}", "observations": "private notes"}
@@ -78,6 +103,8 @@ async def test_one_reel_request_reaches_preview_without_followup(
         editor.active(grant)
         assert (seconds, brief) == (2, "Natural sound.")
         stages.append("rank")
+        if scenario == "timeout_skipped":
+            assert evidence == [f"{s.first:032x}" for s in shots]
         if scenario in {"shake", "focus", "overrun"}:
             assert evidence == [f"{4:032x}"]
             selected = Shot(clip=CLIP, first=4 if scenario in {"shake", "focus"} else 0, end=8)
@@ -188,6 +215,19 @@ async def test_one_reel_request_reaches_preview_without_followup(
             assert status["status"] == "complete", status
             assert status["result"]["version"] == VERSION
             assert "from 1 clip" in status["stage"]
+            if scenario in {"timeout_recovers", "timeout_skipped"}:
+                assert (
+                    stages.count("review 0" if scenario == "timeout_recovers" else "review 2") == 2
+                )
+                assert status["gap_count"] == int(scenario == "timeout_skipped")
+                assert any(
+                    step["title"] == "Retried excerpt reviews" for step in status["completed_steps"]
+                )
+                if scenario == "timeout_skipped":
+                    (gap,) = status["result"]["gaps"]
+                    assert (gap["clip"], gap["first"], gap["end"]) == (CLIP, 2, 3)
+                    assert gap["reason"] == "Audiovisual model timed out."
+                return
             if scenario == "focus":
                 assert status["result"]["soft_excluded_frames"] == 3
                 assert status["result"]["short_focus_frames"] == 1
