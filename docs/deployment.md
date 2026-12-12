@@ -331,30 +331,29 @@ Copy `deploy/veetbot.env.example` to `/etc/veetbot/veetbot.env`, replace every
 model-policy overlay may instead retarget `astra` to another configured
 provider.
 
-New production sessions default to `astra`, selecting OpenAI `gpt-6-astra`;
-`flagship` and `fable` select Anthropic `claude-fable-5-1`. Existing sessions
-retain their recorded agent version and model policy. `balanced` explicitly
-selects `gpt-5.6-sol` (`gpt-5.6` alias), and `claude-opus-5` (`opus` alias)
-remains registered for operator overlays.
-The new profiles use the standard prices verified on 2026-09-11 in the
-[OpenAI model documentation](https://developers.openai.com/api/docs/models/gpt-6-astra)
-and [Anthropic model documentation](https://platform.claude.com/docs/en/models/fable-5-1/overview):
-USD 10 input and USD 50 output per million tokens; cached input is USD 1
-for Astra and USD 0.25 for Fable. Cache writes are USD 12.50 with the
-Anthropic adapter's default five-minute TTL. Astra retains the 272,000-token
-window required by ADR-0039's single-tier pricing rule; Fable uses 1,000,000
-tokens, and both allow up to 128,000 output tokens.
+New production sessions default to `astra`, selecting OpenAI `gpt-6.3-astra`;
+`flagship` and `fable` select Anthropic `claude-fable-5-1`, and `opus` selects
+`claude-opus-5-5`. Existing sessions retain their recorded agent version and
+model policy. `astra-6-2` is a retired chat choice that also selects
+`gpt-6.3-astra`, so chats created on it continue (ADR-0379). `balanced`
+explicitly selects `gpt-5.6-sol` (`gpt-5.6` alias).
+The profiles use standard prices per million tokens. Astra and Opus were
+verified on 2026-12-12 in the
+[OpenAI model documentation](https://developers.openai.com/api/docs/models/gpt-6.3-astra)
+and [Anthropic model documentation](https://platform.claude.com/docs/en/about-claude/pricing),
+Fable on 2026-09-11 in its
+[model page](https://platform.claude.com/docs/en/models/fable-5-1/overview):
 
-The owner may also choose `astra-6-2`, OpenAI `gpt-6.2-astra`, for new app
-chats in Settings (ADR-0119); it needs the same `VEETBOT_OPENAI_KEY` and changes
-no default. Its standard prices were verified on 2026-11-20 in the
-[OpenAI model documentation](https://developers.openai.com/api/docs/models/gpt-6.2-astra):
-USD 8 input, USD 0.40 cached input, USD 10 cache write and USD 40 output per
-million tokens. It keeps the same 272,000-token window, because OpenAI prices a
-request above 272,000 input tokens at a higher tier, and allows up to 128,000
-output tokens. That page states only that reasoning effort `none` is rejected;
-the profile lists the five efforts `gpt-6-astra` accepts, which a live request
-has not yet confirmed.
+| Model | Input | Cached input | Cache write | Output |
+| --- | --- | --- | --- | --- |
+| GPT-6.3 Astra | USD 8 | USD 0.40 | USD 10 | USD 40 |
+| Claude Opus 5.5 | USD 4 | USD 0.20 | USD 5 | USD 20 |
+| Claude Fable 5.1 | USD 10 | USD 0.25 | USD 12.50 | USD 50 |
+
+Anthropic cache writes are priced at the adapter's default five-minute TTL.
+Astra retains the 272,000-token window required by ADR-0039's single-tier
+pricing rule, because OpenAI prices a larger request at a higher tier; Opus and
+Fable use 1,000,000 tokens. All three allow up to 128,000 output tokens.
 
 Changing these profiles changes the registry version. Drain active and
 suspended runs before deploying: existing provider pins fail closed when

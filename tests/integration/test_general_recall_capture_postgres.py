@@ -59,7 +59,7 @@ async def test_confirmation_captures_distinct_chat_and_formation_models(
         manifest = await capture
     assert len(manifest.variants) == 12
     for variant in manifest.variants:
-        assert variant.configuration["reader"]["model"] == "gpt-6-astra"
+        assert variant.configuration["reader"]["model"] == "gpt-6.3-astra"
         if variant.pipeline == "formation":
             assert variant.configuration["composition"]["formation"]["default"] == {
                 "model_policy": "balanced",

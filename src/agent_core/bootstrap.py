@@ -1923,7 +1923,7 @@ async def operator_incident_repair() -> str:
                     PACKAGE_ROOT / "models", adapters=ADAPTER_DEFINITIONS
                 )
                 resolved = await StaticModelRouter(registry, clock).resolve(
-                    "astra-6-2", tenant_id=principal.tenant_id
+                    PRODUCTION_MODEL_POLICY, tenant_id=principal.tenant_id
                 )
                 provider = OpenAIResponsesProvider(api_key=key, max_internal_attempts=1)
                 step += 1

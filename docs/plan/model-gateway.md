@@ -717,7 +717,7 @@ provider default. Parse `input_tokens_details.cache_write_tokens` into the
 normalized write class and charge it instead of ordinary input, never in
 addition. Missing write usage retains the legacy zero default.
 
-GPT-6.2 Astra shares that profile, at its own prices. From GPT-6.2 the
+GPT-6.3 Astra is the shipped Astra model (ADR-0379). From GPT-6.2 the
 Responses API also removes a replayed reasoning item from the input when
 content before it was inserted or edited since the request that produced it;
 deleting whole earlier items and appending after it are allowed. The adapter

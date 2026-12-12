@@ -7,12 +7,14 @@ from typing import Any, cast
 from uuid import UUID
 
 from agent_core.adapters.determinism import FixedClock, SequenceIdFactory
+from agent_core.adapters.models.registry import ADAPTER_DEFINITIONS
 from agent_core.adapters.persistence.memory import (
     InMemoryCapabilityEvaluationRepository,
     InMemoryProcessEventRepository,
 )
 from agent_core.domain.runs import FailureReason, RunStatus
-from agent_core.evals.capability import CapabilityExecution, run_suite
+from agent_core.evals.capability import CapabilityExecution, load_scenarios, run_suite
+from agent_core.model.registry import ProviderRegistry, StaticModelRouter
 from agent_core.ports.persistence import UnitOfWorkFactory
 
 NOW = datetime(2026, 8, 17, 12, tzinfo=UTC)
@@ -300,3 +302,17 @@ async def test_capability_variance_preserves_decimal_precision(tmp_path: Path) -
     )
 
     assert result.variance == Decimal("0.0025")
+
+
+async def test_the_shipped_judge_resolves_to_the_model_it_is_pinned_to() -> None:
+    """A judge whose policy moved to another model aborts every scored suite."""
+    _settings, loaded = load_scenarios(Path.cwd(), "research")
+    judge = loaded[0].judge
+    registry = ProviderRegistry.load(Path("src/agent_core/models"), adapters=ADAPTER_DEFINITIONS)
+
+    resolved = await StaticModelRouter(registry, FixedClock(NOW)).resolve(
+        judge.model_policy, tenant_id="tenant-a"
+    )
+
+    assert (judge.id, judge.model) == ("judge.v2", "claude-opus-5-5")
+    assert (resolved.provider, resolved.model) == (judge.provider, judge.model)

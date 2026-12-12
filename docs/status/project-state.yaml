@@ -1,3 +1,4 @@
+# ADR-0379: On 2026-12-12 the owner moved Astra to GPT-6.3 and Opus to 5.5. No gate moves.
 # ADR-0377: Owner-authorized automatic footage catalog and editorial handoff on the paired Mac.
 # ADR-0374: The owner authorized agent-created PostgreSQL project tables.
 # ADR-0371: Owner-authorized W3 continuation enforces composed privacy across
