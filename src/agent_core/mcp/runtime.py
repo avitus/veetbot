@@ -891,7 +891,10 @@ class MCPRuntime:
     ) -> ToolResult:
         if spec.server_id is None:
             raise ConflictError("MCP tool has no server id")
-        connection = self._connection(context.session_id, spec.server_id)
+        try:
+            connection = self._connection(context.session_id, spec.server_id)
+        except MCPUnavailableError as exc:
+            return self._unavailable(exc.reason_code)
         if connection.config.tenant_id != context.tenant_id:
             raise MCPUnavailableError("tool.server_unreachable")
 
