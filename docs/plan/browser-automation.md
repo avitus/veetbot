@@ -2380,6 +2380,18 @@ extraction must pass its own acceptance checks. No additional workflow call
 or retry allowance is introduced. Omission or null preserves existing recipe
 identity and behavior. Configured waits bind the definition.
 
+[ADR-0383](../adr/0383-recheck-browser-extraction-readiness.md) adds the
+extraction-only strict boolean `recheck_readiness`. True requires
+`wait_before_extract` and binds the recipe definition. Omission or false
+preserves existing behavior and identity. Before applying row requirements
+or branching, evaluate the same condition once against the bounded observation
+that returned the valid extraction, including on a stale retry. Ignore earlier
+evidence and any condition flag on the extraction. A declared failure alone
+stops as `observed_failure`. Missing, ambiguous or conflicting evidence stops
+as `unverified`. A typed-row recheck requires matching collection kind, index,
+ordered field definitions and row limit, and disallows a zero maximum.
+Use the extraction's validated scope. This adds no read, polling or retry.
+
 [ADR-0365](../adr/0365-bounded-stale-workflow-extraction-recovery.md) adds the
 extraction-only strict boolean `retry_stale`, default false. A failed extraction
 with `tool.browser.page_changed` may receive one fresh ordinary observation and

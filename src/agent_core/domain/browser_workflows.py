@@ -52,6 +52,7 @@ class BrowserWorkflowStep(BaseModel):
     require_complete: bool = Field(default=False, strict=True)
     retry_stale: bool = Field(default=False, strict=True)
     wait_before_extract: BrowserCondition | None = None
+    recheck_readiness: bool = Field(default=False, strict=True)
     expected_row: list[BrowserRowField] | None = Field(default=None, min_length=1, max_length=8)
     failure_row: list[BrowserRowField] | None = Field(default=None, min_length=1, max_length=8)
     branches: BrowserWorkflowBranches | None = None
@@ -86,6 +87,7 @@ class BrowserWorkflowStep(BaseModel):
                 "require_complete",
                 "retry_stale",
                 "wait_before_extract",
+                "recheck_readiness",
                 "expected_row",
                 "failure_row",
                 "branches",
@@ -139,7 +141,21 @@ class BrowserWorkflowStep(BaseModel):
                 or not key <= required
             ):
                 raise ValueError("distinct_by requires unique names of required extraction fields")
-        for row in (self.expected_row, self.failure_row):
+        readiness_row = None
+        if self.recheck_readiness:
+            if self.wait_before_extract is None:
+                raise ValueError("rechecking readiness requires wait_before_extract")
+            evidence = self.wait_before_extract.evidence
+            if evidence is not None and evidence.kind == "row":
+                if (
+                    evidence.collection_kind != self.collection_kind
+                    or evidence.index != self.index
+                    or evidence.row_limit != self.row_limit
+                    or self.maximum_rows == 0
+                ):
+                    raise ValueError("row readiness requires a matching, nonempty extraction")
+                readiness_row = evidence.fields
+        for row in (self.expected_row, self.failure_row, readiness_row):
             if row is not None and (
                 len({field.name for field in row}) != len(row)
                 or [field.model_dump(exclude={"value"}) for field in row]

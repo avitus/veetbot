@@ -311,6 +311,11 @@ lets a reviewed extraction wait for a report to finish loading on its existing
 preliminary read. Stale recovery repeats the wait. Only the fresh extraction
 can satisfy row requirements or choose a branch.
 
+The W4/W6 continuation in [ADR-0383](adr/0383-recheck-browser-extraction-readiness.md)
+lets a reviewed recipe check readiness again in the observation that returns
+the rows. If the ready marker disappears during a refresh, the workflow stops
+before choosing a branch or requesting approval. The check adds no browser calls.
+
 ### Production diagnosis — 2026-10-18
 
 A read-only inspection of retained October 11–18 production records found 12

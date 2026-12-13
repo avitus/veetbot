@@ -46,6 +46,12 @@ from tests.unit.test_config import base_environment
         ("Repeated", True, False, "insufficient_evidence"),
         ("ShadowRepeated", True, False, "insufficient_evidence"),
         ("Partial", True, False, "insufficient_evidence"),
+        ("RecheckReady", True, False, "verified"),
+        ("RecheckReady", True, True, "verified"),
+        ("RecheckMissing", True, False, "unverified"),
+        ("RecheckFailed", True, False, "observed_failure"),
+        ("RecheckConflict", True, False, "unverified"),
+        ("RecheckShadow", True, False, "unverified"),
     ],
 )
 async def test_typed_row_branch_skips_or_approves_exactly_one_effect(
@@ -57,8 +63,11 @@ async def test_typed_row_branch_skips_or_approves_exactly_one_effect(
 ) -> None:
     effects: list[bool] = []
     keyed = initial in {"Distinct", "Repeated", "ShadowRepeated", "Partial"}
-    shadow = initial in {"Shadow", "ShadowRepeated"}
-    if keyed:
+    shadow = initial in {"Shadow", "ShadowRepeated", "RecheckShadow"}
+    recheck = initial.startswith("Recheck")
+    if recheck:
+        items = ["Closed"]
+    elif keyed:
         items = ["Closed", "Other"]
         if initial.endswith("Repeated"):
             items.append("Other")
@@ -75,6 +84,7 @@ async def test_typed_row_branch_skips_or_approves_exactly_one_effect(
         del request
         return html(
             '<div id="host"></div><p id="state">Pending</p>'
+            '<p id="loaded">Loaded</p>'
             '<button id="open">Open activity</button>',
             script="const host = document.querySelector('#host'); const root = "
             + ("host.attachShadow({mode:'open'});" if shadow else "host;")
@@ -106,6 +116,15 @@ async def test_typed_row_branch_skips_or_approves_exactly_one_effect(
         if initial == "Changed":
             catalog["recipes"][0]["steps"][1]["branches"]["failed"] = 3
         recipe = catalog["recipes"][0]
+        if recheck:
+            recipe["steps"][1].update(
+                wait_before_extract={
+                    "evidence": {"kind": "text", "text": "Loaded"},
+                    "failure_evidence": {"kind": "text", "text": "Unavailable"},
+                    "timeout_ms": 0,
+                },
+                recheck_readiness=True,
+            )
         if keyed:
             recipe["steps"][1]["distinct_by"] = ["item"]
             if initial == "Partial":
@@ -149,6 +168,16 @@ async def test_typed_row_branch_skips_or_approves_exactly_one_effect(
 
             async def extract(self, request: BrowserExtractionRequest) -> BrowserObservation:
                 self.requests.append(request)
+                if recheck and initial != "RecheckReady":
+                    marker = {
+                        "RecheckFailed": "Unavailable",
+                        "RecheckConflict": "Loaded\nUnavailable",
+                    }.get(initial, "Loading")
+                    await (
+                        runtime._current_page()
+                        .locator("#loaded")
+                        .evaluate("(node, text) => node.innerText = text", marker)
+                    )
                 return await runtime.extract(request)
 
             async def act(
@@ -200,7 +229,7 @@ async def test_typed_row_branch_skips_or_approves_exactly_one_effect(
             )
             run_id = await app.runs.submit("Read my saved report.", session.id)
             approvals = await app.approvals.list_pending(run_id=run_id)
-            needs_action = initial in {"Closed", "Skip", "Distinct"}
+            needs_action = initial in {"Closed", "Skip", "Distinct", "RecheckReady"}
             assert len(approvals) == int(needs_action)
             assert not effects and not provider.actions
             if needs_action:
@@ -223,7 +252,7 @@ async def test_typed_row_branch_skips_or_approves_exactly_one_effect(
             assert checkpoint is not None
             state = checkpoint.working_state["browser_workflow"]
             assert state["status"] == expected
-            if keyed and not needs_action:
+            if (keyed or recheck) and not needs_action:
                 assert "last_branch" not in state and state["completed_steps"] == 1
             if initial == "Skip":
                 assert state["completed_steps"] == 3 and state["next_step"] == 4

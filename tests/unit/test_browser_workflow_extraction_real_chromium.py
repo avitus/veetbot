@@ -48,6 +48,8 @@ from tests.unit.test_config import base_environment
         "wait_missing",
         "wait_conflict",
         "wait_row",
+        "wait_row_recheck",
+        "wait_row_held",
         "recover_wait_failed",
         "recover_wait_lost_response",
     ],
@@ -57,10 +59,12 @@ async def test_reviewed_extraction_uses_fresh_real_page_evidence(
 ) -> None:
     effects: list[bool] = []
     waiting = "wait_" in mode
+    row_wait = mode.startswith("wait_row")
     stopped = {
         "wait_failed": "observed_failure",
         "wait_missing": "unverified",
         "wait_conflict": "unverified",
+        "wait_row_recheck": "unverified",
         "recover_wait_failed": "observed_failure",
         "stale_extract": "unverified",
         "recover_always": "unverified",
@@ -75,7 +79,7 @@ async def test_reviewed_extraction_uses_fresh_real_page_evidence(
             script="const host = document.querySelector('#host'); const root = "
             + (
                 "host.attachShadow({mode:'open'});"
-                if mode in {"shadow", "recover_shadow"}
+                if mode in {"shadow", "recover_shadow", "wait_row_held"}
                 else "host;"
             )
             + """
@@ -120,11 +124,13 @@ async def test_reviewed_extraction_uses_fresh_real_page_evidence(
                     "collection_kind": "table",
                     "fields": [{"name": "item", "column": 0, "type": "string", "value": "New"}],
                 }
-                if mode == "wait_row"
+                if row_wait
                 else {"kind": "text", "text": "Loaded"},
                 "failure_evidence": {"kind": "text", "text": "Unavailable"},
-                "timeout_ms": 1500 if mode in {"wait_delayed", "wait_row"} else 0,
+                "timeout_ms": 1500 if mode == "wait_delayed" or row_wait else 0,
             }
+            if mode in {"wait_row_recheck", "wait_row_held"}:
+                extraction["recheck_readiness"] = True
         recipe["steps"].append(extraction)
         monkeypatch.setattr(
             bootstrap,
@@ -188,7 +194,7 @@ async def test_reviewed_extraction_uses_fresh_real_page_evidence(
                             .evaluate("node => node.textContent = 'Unavailable'")
                         )
                     await runtime.observe()
-                if mode == "wait_row" and len(self.requests) == 2:
+                if mode in {"wait_row", "wait_row_recheck"} and len(self.requests) == 2:
                     assert self.extracted is not None
                     assert request.expected_revision == self.extracted.revision
                     await (
@@ -264,17 +270,18 @@ async def test_reviewed_extraction_uses_fresh_real_page_evidence(
             assert not any(event.event_type == "run.waiting_for_user" for event in events)
         assert effects == [True] * int(has_action)
         assert len(provider.actions) == int(has_action)
-        if waiting and mode in stopped:
+        if waiting and mode in stopped and not row_wait:
             assert len(provider.requests) == int(mode == "recover_wait_failed")
             assert provider.extracted is None
             return
-        if mode in {"wait_delayed", "wait_row"}:
-            assert len(provider.requests) == (2 if mode == "wait_row" else 1)
+        if mode == "wait_delayed" or row_wait:
+            assert len(provider.requests) == (2 if row_wait else 1)
             if mode == "wait_delayed":
                 assert len(provider.reads) >= 2
                 assert provider.requests[0].expected_revision == provider.reads[-1].revision
             assert provider.extracted is not None and provider.extracted.extraction is not None
-            assert provider.extracted.extraction.rows[0].cells[0].value == "Final"
+            expected = "New" if mode == "wait_row_held" else "Final"
+            assert provider.extracted.extraction.rows[0].cells[0].value == expected
             return
         assert len(provider.requests) == (2 if mode.startswith("recover") else 1)
         source = provider.reads[-2] if mode == "stale_extract" else provider.reads[-1]

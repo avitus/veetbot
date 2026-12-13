@@ -55,6 +55,7 @@ title: Architecture Decisions
 - [ADR-0380: Bound visible row counts in reviewed browser workflows (Accepted)](0380-browser-workflow-row-counts.md)
 - [ADR-0381: Require distinct keys in reviewed browser extractions (Accepted)](0381-browser-workflow-distinct-rows.md)
 - [ADR-0382: Wait for readiness before reviewed browser extraction (Accepted)](0382-browser-workflow-extraction-readiness.md)
+- [ADR-0383: Recheck readiness in reviewed browser extraction results (Accepted)](0383-recheck-browser-extraction-readiness.md)
 
 ADRs record deliberate architectural decisions. They are canonical Markdown. A
 material architectural change requires a new ADR; requirements in the

@@ -21,7 +21,7 @@ from agent_core.domain.browser_evidence import (
     browser_condition_status,
     evidence_status,
 )
-from agent_core.domain.browser_extraction import BrowserExtractionResult
+from agent_core.domain.browser_extraction import BrowserExtractionResult, BrowserExtractionScope
 from agent_core.domain.browser_workflows import (
     BrowserWorkflowCatalog,
     BrowserWorkflowRecipe,
@@ -65,6 +65,7 @@ def _definition(recipe: BrowserWorkflowRecipe) -> str:
         "require_complete": False,
         "retry_stale": False,
         "wait_before_extract": None,
+        "recheck_readiness": False,
         "recheck_destination": False,
         "expected_row": None,
         "failure_row": None,
@@ -757,7 +758,7 @@ class BrowserWorkflowRunner:
                 branch_status: (
                     Literal["satisfied", "not_observed", "ambiguous", "failed"] | None
                 ) = None
-                if step.branches is None:
+                if step.branches is None and not step.recheck_readiness:
                     if observed.condition is not None and observed.condition.status != "satisfied":
                         terminal_status = (
                             "observed_failure"
@@ -781,6 +782,26 @@ class BrowserWorkflowRunner:
                 if step.kind == "extract":
                     extracted = observed.extraction
                     assert extracted is not None
+                    # The tool boundary checked the scope against the pinned request.
+                    row_scope: BrowserExtractionScope = (
+                        "main_document_and_open_shadow"
+                        if extracted.scope == "main_document_and_open_shadow"
+                        else "main_document"
+                    )
+                    if step.recheck_readiness:
+                        assert step.wait_before_extract is not None
+                        readiness_status = browser_condition_status(
+                            observed, step.wait_before_extract, row_scope=row_scope, projected=True
+                        )
+                        if readiness_status != "satisfied":
+                            await self._stop(
+                                context,
+                                state,
+                                "observed_failure"
+                                if readiness_status == "failed"
+                                else "unverified",
+                            )
+                            return None
                     if not _sufficient_rows(step, extracted):
                         await self._stop(context, state, "insufficient_evidence")
                         return None
@@ -796,17 +817,7 @@ class BrowserWorkflowRunner:
                             fields=fields,
                             row_limit=step.row_limit,
                         )
-                        # The tool boundary checked this result's scope against the
-                        # pinned request. Neither history nor a condition flag is proof.
-                        statuses.append(
-                            evidence_status(
-                                observed,
-                                predicate,
-                                row_scope="main_document_and_open_shadow"
-                                if extracted.scope == "main_document_and_open_shadow"
-                                else "main_document",
-                            )
-                        )
+                        statuses.append(evidence_status(observed, predicate, row_scope=row_scope))
                     if step.failure_row is not None:
                         if "ambiguous" in statuses or statuses == ["satisfied", "satisfied"]:
                             await self._stop(context, state, "unverified")
