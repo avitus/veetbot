@@ -99,7 +99,9 @@ class RepairBranchPublication:
             receipt = event.payload if event and event.event_type == "ops.repair.finished" else {}
             test_path = f"tests/unit/test_incident_{case.hex}.py"
             test = draft.files.get(test_path)
-            source_path = str(receipt.get("location", "")).rpartition(":")[0]
+            source_path = (
+                receipt.get("repair_path") or str(receipt.get("location", "")).rpartition(":")[0]
+            )
             if (
                 not test
                 or receipt.get("status") != "ready_for_review"

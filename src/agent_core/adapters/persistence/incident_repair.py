@@ -157,6 +157,8 @@ async def run_repair_tick(
             "controls": result.controls,
         }
         if result.files is not None:
+            if isinstance(inspected, RepairInputs) and inspected.replay:
+                receipt["repair_path"] = inspected.path
             draft = CodeDraft(
                 id=ids.new_id(),
                 tenant_id=tenant,
