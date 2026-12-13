@@ -64,6 +64,7 @@ def _definition(recipe: BrowserWorkflowRecipe) -> str:
         "distinct_by": None,
         "require_complete": False,
         "retry_stale": False,
+        "wait_before_extract": None,
         "recheck_destination": False,
         "expected_row": None,
         "failure_row": None,
@@ -111,6 +112,12 @@ def _condition(condition: BrowserCondition) -> dict[str, Any]:
     return value
 
 
+def _before_extract(step: BrowserWorkflowStep) -> dict[str, Any]:
+    if step.wait_before_extract is None:
+        return {}
+    return {"wait_for": _condition(step.wait_before_extract)}
+
+
 def _supports_recipe(
     recipe: BrowserWorkflowRecipe,
     available: set[str],
@@ -138,7 +145,7 @@ def _supports_recipe(
                 )
             )
             continue
-        calls.append(("browser.observe", {}))
+        calls.append(("browser.observe", _before_extract(step) if step.kind == "extract" else {}))
         if step.kind == "act":
             assert step.postcondition is not None
             if step.precondition is not None:
@@ -548,7 +555,9 @@ class BrowserWorkflowRunner:
                     context.checkpoint.working_state["browser_recovery_reads"] = count + 1
                     # _queue persists both allowances before the fresh read. Generation
                     # changes may restart reading, but never replenish this allowance.
-                    await self._queue(context, state, "before_extract", "browser.observe", {})
+                    await self._queue(
+                        context, state, "before_extract", "browser.observe", _before_extract(step)
+                    )
                     continue
                 if state["phase"] == "action":
                     if (
@@ -592,19 +601,27 @@ class BrowserWorkflowRunner:
                         {"wait_for": _condition(step.postcondition)},
                     )
                     continue
-                if state["phase"] == "before_ready":
-                    assert step.precondition is not None
-                    if observed.condition is None or observed.condition.status != "satisfied":
+                if state["phase"] in {"before_ready", "before_extract"}:
+                    readiness = (
+                        step.precondition
+                        if state["phase"] == "before_ready"
+                        else step.wait_before_extract
+                    )
+                    if readiness is not None and (
+                        observed.condition is None or observed.condition.status != "satisfied"
+                    ):
                         await self._stop(
                             context,
                             state,
                             "observed_failure"
                             if observed.condition is not None
                             and observed.condition.status == "failed"
-                            and step.precondition.failure_evidence is not None
+                            and readiness.failure_evidence is not None
                             else "unverified",
                         )
                         return None
+                if state["phase"] == "before_ready":
+                    assert step.precondition is not None
                     # Readiness is not a reusable target or a completed action step.
                     if not await self._read_target_window(
                         context,
@@ -863,7 +880,9 @@ class BrowserWorkflowRunner:
                 )
                 await self._queue(context, state, "read", "browser.observe", args)
             else:
-                await self._queue(context, state, "before_extract", "browser.observe", {})
+                await self._queue(
+                    context, state, "before_extract", "browser.observe", _before_extract(step)
+                )
         if state["status"] == "running":
             await self._stop(context, state, "verified")
         return None

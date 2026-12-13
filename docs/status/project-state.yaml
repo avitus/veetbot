@@ -1,3 +1,5 @@
+# ADR-0382: Reviewed browser extractions can wait for readiness on the initial
+# and recovery reads. No deployed recipe, authority or gate moves.
 # ADR-0381: Reviewed browser extractions can require distinct keys across a
 # complete visible collection. No deployed recipe, authority or gate moves.
 # ADR-0380: Reviewed browser extractions can require an upper or exact visible

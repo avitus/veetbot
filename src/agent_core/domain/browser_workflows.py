@@ -51,6 +51,7 @@ class BrowserWorkflowStep(BaseModel):
     )
     require_complete: bool = Field(default=False, strict=True)
     retry_stale: bool = Field(default=False, strict=True)
+    wait_before_extract: BrowserCondition | None = None
     expected_row: list[BrowserRowField] | None = Field(default=None, min_length=1, max_length=8)
     failure_row: list[BrowserRowField] | None = Field(default=None, min_length=1, max_length=8)
     branches: BrowserWorkflowBranches | None = None
@@ -84,6 +85,7 @@ class BrowserWorkflowStep(BaseModel):
                 "distinct_by",
                 "require_complete",
                 "retry_stale",
+                "wait_before_extract",
                 "expected_row",
                 "failure_row",
                 "branches",

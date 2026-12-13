@@ -306,6 +306,11 @@ lets a reviewed extraction require distinct keys such as order IDs or
 account and order ID pairs. Duplicate keys or incomplete evidence stop the
 workflow before branching or proposing another action.
 
+The W4/W6 continuation in [ADR-0382](adr/0382-browser-workflow-extraction-readiness.md)
+lets a reviewed extraction wait for a report to finish loading on its existing
+preliminary read. Stale recovery repeats the wait. Only the fresh extraction
+can satisfy row requirements or choose a branch.
+
 ### Production diagnosis — 2026-10-18
 
 A read-only inspection of retained October 11–18 production records found 12

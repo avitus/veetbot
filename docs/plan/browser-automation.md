@@ -2368,6 +2368,18 @@ Generation changes restart the unfinished read through
 the existing workflow binding checks. Both calls spend the existing workflow and
 run budgets, and final reporting retains the extraction's bounded coverage.
 
+[ADR-0382](../adr/0382-browser-workflow-extraction-readiness.md) lets an
+extraction declare `wait_before_extract`. Its existing preliminary read uses
+the reviewed `wait_for` condition, including on a stale retry or restart after
+verified sign-in. Preflight checks the literal wait against the pinned tool.
+Only `satisfied` permits extraction at the final observed revision. A declared
+failure stops as `observed_failure`, and missing or conflicting evidence stops
+as `unverified`. The wait retains the five-second and 21-read bounds. Even a
+typed-row wait cannot complete the step or select a branch. The separate
+extraction must pass its own acceptance checks. No additional workflow call
+or retry allowance is introduced. Omission or null preserves existing recipe
+identity and behavior. Configured waits bind the definition.
+
 [ADR-0365](../adr/0365-bounded-stale-workflow-extraction-recovery.md) adds the
 extraction-only strict boolean `retry_stale`, default false. A failed extraction
 with `tool.browser.page_changed` may receive one fresh ordinary observation and

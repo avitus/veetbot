@@ -54,6 +54,7 @@ title: Architecture Decisions
 - [ADR-0379. Astra moves to GPT-6.3 and Opus to Claude Opus 5.5 (Accepted)](0379-astra-6-3-and-opus-5-5.md)
 - [ADR-0380: Bound visible row counts in reviewed browser workflows (Accepted)](0380-browser-workflow-row-counts.md)
 - [ADR-0381: Require distinct keys in reviewed browser extractions (Accepted)](0381-browser-workflow-distinct-rows.md)
+- [ADR-0382: Wait for readiness before reviewed browser extraction (Accepted)](0382-browser-workflow-extraction-readiness.md)
 
 ADRs record deliberate architectural decisions. They are canonical Markdown. A
 material architectural change requires a new ADR; requirements in the
