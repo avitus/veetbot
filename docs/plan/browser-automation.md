@@ -2397,6 +2397,17 @@ the selected visible collection in the pinned scope, not hidden/virtualized data
 website truth or semantic row uniqueness. Empty collections may satisfy a zero
 minimum. No public tool schema or deployed recipe changes.
 
+[ADR-0380](../adr/0380-browser-workflow-row-counts.md) adds an optional
+extraction-only `maximum_rows`, a strict integer from `minimum_rows` through
+`row_limit`. Equal minimum and maximum require an exact visible count. A
+maximum of zero requires a complete empty collection and excludes positive
+row predicates. Any maximum requires complete coverage even with
+`require_complete: false`. Excess rows or incomplete coverage stop as
+`insufficient_evidence` before row matching, branching or later actions,
+including after stale-read recovery. The capture limit stays unchanged.
+Null or omitted maxima preserve legacy identities. Configured maxima bind
+the reviewed definition.
+
 [ADR-0354](../adr/0354-verify-expected-browser-extraction-rows.md) adds an optional
 extraction-only `expected_row`: one to eight required typed fields with values,
 whose definitions exactly match the extraction fields in order. Collection kind,

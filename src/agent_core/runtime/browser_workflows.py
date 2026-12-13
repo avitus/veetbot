@@ -55,6 +55,7 @@ def _definition(recipe: BrowserWorkflowRecipe) -> str:
         "target_region": None,
         "precondition": None,
         "minimum_rows": 0,
+        "maximum_rows": None,
         "require_complete": False,
         "retry_stale": False,
         "recheck_destination": False,
@@ -732,14 +733,18 @@ class BrowserWorkflowRunner:
                 if step.kind == "extract":
                     extracted = observed.extraction
                     assert extracted is not None
-                    if len(extracted.rows) < step.minimum_rows or (
-                        step.require_complete
-                        and (
-                            extracted.omitted_rows
-                            or extracted.source_scan_limit_reached
-                            or extracted.row_scan_limit_reached
-                            or extracted.byte_limit_reached
-                        )
+                    count = len(extracted.rows)
+                    # A retained prefix can prove a minimum, but never an upper bound.
+                    incomplete = (
+                        extracted.omitted_rows > 0
+                        or extracted.source_scan_limit_reached
+                        or extracted.row_scan_limit_reached
+                        or extracted.byte_limit_reached
+                    )
+                    if (
+                        count < step.minimum_rows
+                        or (step.maximum_rows is not None and count > step.maximum_rows)
+                        or (incomplete and (step.require_complete or step.maximum_rows is not None))
                     ):
                         await self._stop(context, state, "insufficient_evidence")
                         return None

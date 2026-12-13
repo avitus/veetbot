@@ -45,6 +45,7 @@ class BrowserWorkflowStep(BaseModel):
     fields: list[BrowserExtractionField] = Field(default_factory=list, max_length=8)
     row_limit: int = Field(default=20, ge=1, le=50)
     minimum_rows: int = Field(default=0, ge=0, le=50, strict=True)
+    maximum_rows: int | None = Field(default=None, ge=0, le=50, strict=True)
     require_complete: bool = Field(default=False, strict=True)
     retry_stale: bool = Field(default=False, strict=True)
     expected_row: list[BrowserRowField] | None = Field(default=None, min_length=1, max_length=8)
@@ -76,6 +77,7 @@ class BrowserWorkflowStep(BaseModel):
                 "fields",
                 "row_limit",
                 "minimum_rows",
+                "maximum_rows",
                 "require_complete",
                 "retry_stale",
                 "expected_row",
@@ -116,6 +118,11 @@ class BrowserWorkflowStep(BaseModel):
             raise ValueError("extraction requires a collection and fields")
         if self.minimum_rows > self.row_limit:
             raise ValueError("minimum rows exceeds the extraction row limit")
+        if self.maximum_rows is not None:
+            if not self.minimum_rows <= self.maximum_rows <= self.row_limit:
+                raise ValueError("maximum rows must be between minimum rows and the row limit")
+            if self.maximum_rows == 0 and self.expected_row is not None:
+                raise ValueError("an expected row requires a positive maximum")
         for row in (self.expected_row, self.failure_row):
             if row is not None and (
                 len({field.name for field in row}) != len(row)

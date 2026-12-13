@@ -58,6 +58,7 @@ def test_retry_stale_is_extraction_only(index: int) -> None:
         ("once", "verified", 2, 2),
         ("act_after", "verified", 2, 3),
         ("closed", "observed_failure", 2, 2),
+        ("over_maximum", "insufficient_evidence", 2, 2),
         ("both", "unverified", 2, 2),
         ("neither", "insufficient_evidence", 2, 2),
         ("invalid", "unverified", 2, 2),
@@ -82,6 +83,8 @@ async def test_stale_extraction_recovers_only_once_with_current_evidence(
     monkeypatch: pytest.MonkeyPatch, mode: str, status: str, attempts: int, reads: int
 ) -> None:
     catalog = recovery_catalog()
+    if mode == "over_maximum":
+        catalog["recipes"][0]["steps"][1]["maximum_rows"] = 1
     if mode == "act_after":
         catalog["recipes"][0]["steps"][1]["branches"]["failed"] = 2
     if mode == "disabled":

@@ -296,6 +296,11 @@ form labels and article links retain their visit bounds; editor descendants
 never become additional form rows. Content scopes and action authority stay
 unchanged. This is local construction, not live-site acceptance.
 
+The W6 continuation in [ADR-0380](adr/0380-browser-workflow-row-counts.md)
+lets reviewed recipes require an upper or exact visible row count. A maximum
+requires a complete extraction before a branch or later action can proceed.
+This leaves the deployed recipe catalog and ordinary approval rules unchanged.
+
 ### Production diagnosis — 2026-10-18
 
 A read-only inspection of retained October 11–18 production records found 12
