@@ -171,7 +171,47 @@ def configure_logging(
         safe_exception_fields,
         _redaction_processor(tuple(provider_key_prefixes)),
     ]
+
+    def classify_pool_termination(record: logging.LogRecord) -> logging.LogRecord:
+        if (
+            record.name != "sqlalchemy.pool.impl.AsyncAdaptedQueuePool"
+            or record.levelno != logging.ERROR
+            or record.msg != "Exception terminating connection %r"
+        ):
+            return record
+
+        import asyncio
+
+        replacement = logging.makeLogRecord(vars(record))
+        replacement.msg = "Exception terminating connection"
+        replacement.args = ()
+        args = record.args
+        if not isinstance(args, tuple) or len(args) != 1:
+            return replacement
+        if not record.exc_info or not isinstance(record.exc_info[1], asyncio.CancelledError):
+            return replacement
+
+        adapted = args[0]
+        adapter_type = type(adapted)
+        if (
+            adapter_type.__module__ != "sqlalchemy.dialects.postgresql.asyncpg"
+            or adapter_type.__name__ != "AsyncAdapt_asyncpg_connection"
+        ):
+            return replacement
+        try:
+            driver = getattr(adapted, "driver_connection", None)
+            if driver is None or driver.is_closed() is not True:
+                return replacement
+        except Exception:
+            return replacement
+
+        replacement.levelno = logging.WARNING
+        replacement.levelname = logging.getLevelName(logging.WARNING)
+        replacement.msg = "database_connection_termination_cancelled"
+        return replacement
+
     handler = _ServiceLogHandler(sys.stdout)
+    handler.addFilter(classify_pool_termination)
     handler.setFormatter(
         structlog.stdlib.ProcessorFormatter(
             foreign_pre_chain=shared,
