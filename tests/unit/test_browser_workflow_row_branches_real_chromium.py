@@ -41,6 +41,11 @@ from tests.unit.test_config import base_environment
         ("Closed", False, False, "unverified"),
         ("Pending", True, False, "insufficient_evidence"),
         ("Both", True, False, "unverified"),
+        ("Distinct", True, False, "verified"),
+        ("Distinct", True, True, "verified"),
+        ("Repeated", True, False, "insufficient_evidence"),
+        ("ShadowRepeated", True, False, "insufficient_evidence"),
+        ("Partial", True, False, "insufficient_evidence"),
     ],
 )
 async def test_typed_row_branch_skips_or_approves_exactly_one_effect(
@@ -51,6 +56,20 @@ async def test_typed_row_branch_skips_or_approves_exactly_one_effect(
     expected: str,
 ) -> None:
     effects: list[bool] = []
+    keyed = initial in {"Distinct", "Repeated", "ShadowRepeated", "Partial"}
+    shadow = initial in {"Shadow", "ShadowRepeated"}
+    if keyed:
+        items = ["Closed", "Other"]
+        if initial.endswith("Repeated"):
+            items.append("Other")
+    elif initial == "Both":
+        items = ["Ready", "Closed"]
+    elif initial == "Duplicate":
+        items = ["Ready", "Ready"]
+    elif initial in {"Shadow", "Changed", "Hidden", "Editable", "Skip"}:
+        items = ["Ready"]
+    else:
+        items = [initial]
 
     async def home(request: Request) -> Response:
         del request
@@ -58,17 +77,9 @@ async def test_typed_row_branch_skips_or_approves_exactly_one_effect(
             '<div id="host"></div><p id="state">Pending</p>'
             '<button id="open">Open activity</button>',
             script="const host = document.querySelector('#host'); const root = "
-            + ("host.attachShadow({mode:'open'});" if initial == "Shadow" else "host;")
+            + ("host.attachShadow({mode:'open'});" if shadow else "host;")
             + "root.innerHTML = '<table><caption>Report data</caption>"
-            + (
-                "<tr><td>Ready</td></tr><tr><td>Closed</td></tr>"
-                if initial == "Both"
-                else "<tr><td>Ready</td></tr><tr><td>Ready</td></tr>"
-                if initial == "Duplicate"
-                else "<tr><td>Ready</td></tr>"
-                if initial in {"Ready", "Shadow", "Changed", "Hidden", "Editable", "Skip"}
-                else f"<tr><td>{initial}</td></tr>"
-            )
+            + "".join(f"<tr><td>{item}</td></tr>" for item in items)
             + "</table>';"
             + ("root.querySelector('tr').hidden = true;" if initial == "Hidden" else "")
             + (
@@ -95,6 +106,10 @@ async def test_typed_row_branch_skips_or_approves_exactly_one_effect(
         if initial == "Changed":
             catalog["recipes"][0]["steps"][1]["branches"]["failed"] = 3
         recipe = catalog["recipes"][0]
+        if keyed:
+            recipe["steps"][1]["distinct_by"] = ["item"]
+            if initial == "Partial":
+                recipe["steps"][1]["row_limit"] = 1
         recipe["origin"] = site.origin
         recipe["steps"][0]["url"] = site.url("/account")
         recipe["steps"][2]["role"] = "button"
@@ -185,7 +200,7 @@ async def test_typed_row_branch_skips_or_approves_exactly_one_effect(
             )
             run_id = await app.runs.submit("Read my saved report.", session.id)
             approvals = await app.approvals.list_pending(run_id=run_id)
-            needs_action = initial in {"Closed", "Skip"}
+            needs_action = initial in {"Closed", "Skip", "Distinct"}
             assert len(approvals) == int(needs_action)
             assert not effects and not provider.actions
             if needs_action:
@@ -208,6 +223,8 @@ async def test_typed_row_branch_skips_or_approves_exactly_one_effect(
             assert checkpoint is not None
             state = checkpoint.working_state["browser_workflow"]
             assert state["status"] == expected
+            if keyed and not needs_action:
+                assert "last_branch" not in state and state["completed_steps"] == 1
             if initial == "Skip":
                 assert state["completed_steps"] == 3 and state["next_step"] == 4
             assert checkpoint.working_state["browser_workflow_report_only"]

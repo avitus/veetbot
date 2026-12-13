@@ -133,6 +133,7 @@ class RowProvider(FakeBrowserProvider):
             "neither": ["Pending"],
             "both": ["Ready", "Closed"],
             "over_maximum": ["Closed", "Other"],
+            "repeated_key": ["Closed", "Other", "Other"],
             "duplicate_success": ["Ready", "Ready"],
             "duplicate_failure": ["Closed", "Closed"],
             "empty": [],

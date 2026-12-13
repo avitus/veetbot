@@ -2408,6 +2408,16 @@ including after stale-read recovery. The capture limit stays unchanged.
 Null or omitted maxima preserve legacy identities. Configured maxima bind
 the reviewed definition.
 
+[ADR-0381](../adr/0381-browser-workflow-distinct-rows.md) adds the optional
+extraction-only `distinct_by` list. Select one to eight distinct required
+fields by exact name. Each tuple of extracted typed values must be unique
+across the complete visible collection, even with `require_complete: false`.
+Strings compare exactly and equal numeric values match. After schema checks,
+duplicates or incomplete coverage stop as `insufficient_evidence` before row
+predicates, branches or later actions, including after stale-read recovery.
+No rows are removed. Empty results still follow the minimum count requirement.
+The list binds the reviewed recipe. Omission or null preserves its identity.
+
 [ADR-0354](../adr/0354-verify-expected-browser-extraction-rows.md) adds an optional
 extraction-only `expected_row`: one to eight required typed fields with values,
 whose definitions exactly match the extraction fields in order. Collection kind,

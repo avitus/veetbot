@@ -53,6 +53,7 @@ title: Architecture Decisions
 - [ADR-0378. Recover individual excerpt reviews within the reel job (Proposed)](0378-reel-excerpt-recovery.md)
 - [ADR-0379. Astra moves to GPT-6.3 and Opus to Claude Opus 5.5 (Accepted)](0379-astra-6-3-and-opus-5-5.md)
 - [ADR-0380: Bound visible row counts in reviewed browser workflows (Accepted)](0380-browser-workflow-row-counts.md)
+- [ADR-0381: Require distinct keys in reviewed browser extractions (Accepted)](0381-browser-workflow-distinct-rows.md)
 
 ADRs record deliberate architectural decisions. They are canonical Markdown. A
 material architectural change requires a new ADR; requirements in the

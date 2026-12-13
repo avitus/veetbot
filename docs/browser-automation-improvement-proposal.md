@@ -301,6 +301,11 @@ lets reviewed recipes require an upper or exact visible row count. A maximum
 requires a complete extraction before a branch or later action can proceed.
 This leaves the deployed recipe catalog and ordinary approval rules unchanged.
 
+The W6 continuation in [ADR-0381](adr/0381-browser-workflow-distinct-rows.md)
+lets a reviewed extraction require distinct keys such as order IDs or
+account and order ID pairs. Duplicate keys or incomplete evidence stop the
+workflow before branching or proposing another action.
+
 ### Production diagnosis — 2026-10-18
 
 A read-only inspection of retained October 11–18 production records found 12

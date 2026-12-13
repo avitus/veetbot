@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import Literal
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic import BaseModel, ConfigDict, Field, StrictStr, field_validator, model_validator
 
 from agent_core.domain.browser import (
     BrowserAction,
@@ -46,6 +46,9 @@ class BrowserWorkflowStep(BaseModel):
     row_limit: int = Field(default=20, ge=1, le=50)
     minimum_rows: int = Field(default=0, ge=0, le=50, strict=True)
     maximum_rows: int | None = Field(default=None, ge=0, le=50, strict=True)
+    distinct_by: list[StrictStr] | None = Field(
+        default=None, min_length=1, max_length=8, strict=True
+    )
     require_complete: bool = Field(default=False, strict=True)
     retry_stale: bool = Field(default=False, strict=True)
     expected_row: list[BrowserRowField] | None = Field(default=None, min_length=1, max_length=8)
@@ -78,6 +81,7 @@ class BrowserWorkflowStep(BaseModel):
                 "row_limit",
                 "minimum_rows",
                 "maximum_rows",
+                "distinct_by",
                 "require_complete",
                 "retry_stale",
                 "expected_row",
@@ -123,6 +127,16 @@ class BrowserWorkflowStep(BaseModel):
                 raise ValueError("maximum rows must be between minimum rows and the row limit")
             if self.maximum_rows == 0 and self.expected_row is not None:
                 raise ValueError("an expected row requires a positive maximum")
+        if self.distinct_by is not None:
+            names = {field.name for field in self.fields}
+            required = {field.name for field in self.fields if field.required}
+            key = set(self.distinct_by)
+            if (
+                len(names) != len(self.fields)
+                or len(key) != len(self.distinct_by)
+                or not key <= required
+            ):
+                raise ValueError("distinct_by requires unique names of required extraction fields")
         for row in (self.expected_row, self.failure_row):
             if row is not None and (
                 len({field.name for field in row}) != len(row)

@@ -21,7 +21,12 @@ from agent_core.domain.browser_evidence import (
     browser_condition_status,
     evidence_status,
 )
-from agent_core.domain.browser_workflows import BrowserWorkflowCatalog, BrowserWorkflowRecipe
+from agent_core.domain.browser_extraction import BrowserExtractionResult
+from agent_core.domain.browser_workflows import (
+    BrowserWorkflowCatalog,
+    BrowserWorkflowRecipe,
+    BrowserWorkflowStep,
+)
 from agent_core.domain.errors import (
     ConflictError,
     NotFoundError,
@@ -56,6 +61,7 @@ def _definition(recipe: BrowserWorkflowRecipe) -> str:
         "precondition": None,
         "minimum_rows": 0,
         "maximum_rows": None,
+        "distinct_by": None,
         "require_complete": False,
         "retry_stale": False,
         "recheck_destination": False,
@@ -69,6 +75,31 @@ def _definition(recipe: BrowserWorkflowRecipe) -> str:
         }
     }
     return hashlib.sha256(recipe.model_dump_json(exclude=excluded).encode()).hexdigest()
+
+
+def _sufficient_rows(step: BrowserWorkflowStep, extracted: BrowserExtractionResult) -> bool:
+    count = len(extracted.rows)
+    if count < step.minimum_rows or (step.maximum_rows is not None and count > step.maximum_rows):
+        return False
+    # A prefix can prove a minimum, but cannot rule out extra rows or duplicate keys.
+    needs_all = (
+        step.require_complete or step.maximum_rows is not None or step.distinct_by is not None
+    )
+    if needs_all and (
+        extracted.omitted_rows
+        or extracted.source_scan_limit_reached
+        or extracted.row_scan_limit_reached
+        or extracted.byte_limit_reached
+    ):
+        return False
+    if step.distinct_by is None:
+        return True
+    # Cells follow the validated request field order, independent of DOM column order.
+    positions = [i for i, field in enumerate(extracted.fields) if field.name in step.distinct_by]
+    if len(positions) != len(step.distinct_by):
+        return False
+    keys = {tuple(row.cells[i].value for i in positions) for row in extracted.rows}
+    return len(keys) == count
 
 
 def _condition(condition: BrowserCondition) -> dict[str, Any]:
@@ -733,19 +764,7 @@ class BrowserWorkflowRunner:
                 if step.kind == "extract":
                     extracted = observed.extraction
                     assert extracted is not None
-                    count = len(extracted.rows)
-                    # A retained prefix can prove a minimum, but never an upper bound.
-                    incomplete = (
-                        extracted.omitted_rows > 0
-                        or extracted.source_scan_limit_reached
-                        or extracted.row_scan_limit_reached
-                        or extracted.byte_limit_reached
-                    )
-                    if (
-                        count < step.minimum_rows
-                        or (step.maximum_rows is not None and count > step.maximum_rows)
-                        or (incomplete and (step.require_complete or step.maximum_rows is not None))
-                    ):
+                    if not _sufficient_rows(step, extracted):
                         await self._stop(context, state, "insufficient_evidence")
                         return None
                     statuses = []
