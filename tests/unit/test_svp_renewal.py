@@ -1,0 +1,364 @@
+"""The bridge renews its own grant from the platform's callback (ADR-0384)."""
+
+from __future__ import annotations
+
+import io
+import json
+import os
+import stat
+from pathlib import Path
+from typing import Any
+from urllib.parse import parse_qs, parse_qsl, urlsplit
+
+import httpx
+import pytest
+
+import svp_mcp.__main__ as svp_main
+from svp_mcp import renewal
+from svp_mcp.constants import (
+    AUTHORIZATION_ENDPOINT,
+    CREDENTIAL_VARIABLE,
+    DOCUMENT_URL,
+    GRANT_LIFETIME_SECONDS,
+    REGISTRATION_ENDPOINT,
+    RESOURCE,
+    TOKEN_ENDPOINT,
+)
+from svp_mcp.credential import CredentialStore, read_state
+from svp_mcp.errors import SvpError
+
+NOW = 1_800_000_000.0
+CALLBACK = "https://api.example.test/v1/mcp-oauth/callback"
+ENDED = {
+    "version": 1,
+    "client_id": "client-old",
+    "refresh_token": "refresh-ended",
+    "access_token": "access-ended",
+    "expires_at": NOW - 86_400,
+}
+
+
+class Service:
+    def __init__(
+        self,
+        *,
+        registration: dict[str, object] | None = None,
+        token_status: int = 200,
+        refresh_token: str | None = "refresh-new",
+        document_status: int = 200,
+    ) -> None:
+        self.requests: list[httpx.Request] = []
+        self.registration = registration or {"client_id": "client-new"}
+        self.token_status = token_status
+        self.refresh_token = refresh_token
+        self.document_status = document_status
+
+    def __call__(self, request: httpx.Request) -> httpx.Response:
+        self.requests.append(request)
+        url = str(request.url)
+        if url == REGISTRATION_ENDPOINT:
+            return httpx.Response(201, json=self.registration)
+        if url == TOKEN_ENDPOINT:
+            if self.token_status != 200:
+                return httpx.Response(self.token_status, json={"error": "private diagnostic"})
+            grant: dict[str, object] = {
+                "access_token": "access-new",
+                "token_type": "Bearer",
+                "expires_in": 86_400,
+            }
+            if self.refresh_token is not None:
+                grant["refresh_token"] = self.refresh_token
+            return httpx.Response(200, json=grant)
+        if url == DOCUMENT_URL:
+            return httpx.Response(self.document_status, json={"paths": {}})
+        return httpx.Response(404)
+
+    @property
+    def urls(self) -> list[str]:
+        return [str(request.url) for request in self.requests]
+
+    def form(self, index: int) -> dict[str, str]:
+        return dict(parse_qsl(self.requests[index].content.decode("ascii")))
+
+
+def _http(service: Service) -> httpx.Client:
+    return httpx.Client(transport=httpx.MockTransport(service))
+
+
+def _grant_file(directory: Path, state: object = ENDED, mode: int = 0o600) -> Path:
+    path = directory / "svp.json"
+    path.write_text(json.dumps(state), encoding="utf-8")
+    os.chmod(path, mode)
+    return path
+
+
+def _start(service: Service, path: Path, **changes: Any) -> dict[str, Any]:
+    arguments: dict[str, Any] = {
+        "redirect_uri": CALLBACK,
+        "client_id": None,
+        "state": "state-1",
+        "challenge": "challenge-1",
+    }
+    arguments.update(changes)
+    return renewal.start(_http(service), path, **arguments)
+
+
+def _complete(service: Service, path: Path, **changes: Any) -> dict[str, Any]:
+    arguments: dict[str, Any] = {
+        "redirect_uri": CALLBACK,
+        "client_id": "client-new",
+        "code": "code-1",
+        "verifier": "verifier-1",
+    }
+    arguments.update(changes)
+    return renewal.complete(_http(service), path, clock=lambda: NOW, **arguments)
+
+
+def test_starting_registers_a_public_client_for_the_platform_callback(tmp_path: Path) -> None:
+    service = Service()
+
+    started = _start(service, _grant_file(tmp_path))
+
+    assert service.urls == [REGISTRATION_ENDPOINT]
+    registration = json.loads(service.requests[0].content)
+    assert registration["redirect_uris"] == [CALLBACK]
+    assert registration["token_endpoint_auth_method"] == "none"
+    assert started["client_id"] == "client-new"
+    url = urlsplit(started["authorization_url"])
+    assert f"{url.scheme}://{url.netloc}{url.path}" == AUTHORIZATION_ENDPOINT
+    query = {key: values[0] for key, values in parse_qs(url.query).items()}
+    assert query["client_id"] == "client-new"
+    assert query["redirect_uri"] == CALLBACK
+    assert query["state"] == "state-1"
+    assert query["code_challenge"] == "challenge-1"
+    assert query["code_challenge_method"] == "S256"
+    assert query["resource"] == RESOURCE
+    assert started["authorization_server"] == {
+        "resource": RESOURCE,
+        "issuer": RESOURCE,
+        "authorization_endpoint": AUTHORIZATION_ENDPOINT,
+        "token_endpoint": TOKEN_ENDPOINT,
+        "registration_endpoint": REGISTRATION_ENDPOINT,
+        "sign_in_lifetime_seconds": GRANT_LIFETIME_SECONDS,
+    }
+    assert GRANT_LIFETIME_SECONDS == 30 * 86_400
+
+
+def test_a_client_already_registered_for_the_callback_is_reused(tmp_path: Path) -> None:
+    service = Service()
+
+    started = _start(service, _grant_file(tmp_path), client_id="client-kept")
+
+    assert service.urls == []
+    assert started["client_id"] == "client-kept"
+    assert "client_id=client-kept" in started["authorization_url"]
+
+
+@pytest.mark.parametrize(
+    "changes",
+    [
+        {"redirect_uri": "http://api.example.test/v1/mcp-oauth/callback"},
+        {"redirect_uri": "https://owner@api.example.test/callback"},
+        {"redirect_uri": "https://api.example.test/callback#fragment"},
+        {"redirect_uri": "/v1/mcp-oauth/callback"},
+        {"state": ""},
+        {"state": "two words"},
+        {"challenge": "x" * 129},
+        {"client_id": ""},
+    ],
+    ids=[
+        "plain-http",
+        "user-information",
+        "fragment",
+        "relative",
+        "no-state",
+        "spaced-state",
+        "long-challenge",
+        "empty-client",
+    ],
+)
+def test_a_malformed_start_is_refused_before_any_request(
+    tmp_path: Path, changes: dict[str, Any]
+) -> None:
+    service = Service()
+
+    with pytest.raises(SvpError, match=r"^svp\.arguments_invalid$"):
+        _start(service, _grant_file(tmp_path), **changes)
+
+    assert service.urls == []
+
+
+def test_a_loopback_callback_is_allowed_for_development(tmp_path: Path) -> None:
+    started = _start(
+        Service(), _grant_file(tmp_path), redirect_uri="http://127.0.0.1:8000/v1/mcp-oauth/callback"
+    )
+
+    assert "redirect_uri=http%3A%2F%2F127.0.0.1%3A8000" in started["authorization_url"]
+
+
+def test_only_an_existing_grant_is_renewed(tmp_path: Path) -> None:
+    service = Service()
+    missing = tmp_path / "svp.json"
+
+    with pytest.raises(SvpError, match=r"^svp\.credential_invalid$"):
+        _start(service, missing)
+    with pytest.raises(SvpError, match=r"^svp\.credential_invalid$"):
+        _complete(service, missing)
+
+    assert service.urls == []
+    assert not missing.exists()
+
+
+def test_a_registration_that_issues_a_secret_is_refused(tmp_path: Path) -> None:
+    service = Service(
+        registration={"client_id": "client-new", "client_secret": "-".join(("issued", "value"))}
+    )
+
+    with pytest.raises(SvpError, match=r"^svp\.response_invalid$"):
+        _start(service, _grant_file(tmp_path))
+
+
+def test_completing_exchanges_the_code_and_replaces_the_grant(tmp_path: Path) -> None:
+    service = Service()
+    path = _grant_file(tmp_path)
+
+    completed = _complete(service, path)
+
+    assert service.urls == [TOKEN_ENDPOINT, DOCUMENT_URL]
+    assert service.form(0) == {
+        "grant_type": "authorization_code",
+        "code": "code-1",
+        "code_verifier": "verifier-1",
+        "redirect_uri": CALLBACK,
+        "client_id": "client-new",
+        "resource": RESOURCE,
+    }
+    assert service.requests[1].headers["authorization"] == "Bearer access-new"
+    assert read_state(path) == {
+        "version": 1,
+        "client_id": "client-new",
+        "refresh_token": "refresh-new",
+        "access_token": "access-new",
+        "expires_at": NOW + 86_400,
+    }
+    assert stat.S_IMODE(path.stat().st_mode) == 0o600
+    assert sorted(entry.name for entry in tmp_path.iterdir()) == ["svp.json", "svp.json.lock"]
+    assert completed == {"status": "renewed"}
+
+
+@pytest.mark.parametrize(
+    ("service", "code"),
+    [
+        (Service(token_status=400), "svp.credential_rejected"),
+        (Service(token_status=503), "svp.provider_unavailable"),
+        (Service(refresh_token=None), "svp.response_invalid"),
+        (Service(document_status=401), "svp.credential_rejected"),
+        (Service(document_status=503), "svp.provider_unavailable"),
+    ],
+    ids=["code-refused", "token-outage", "no-refresh-token", "api-refuses", "api-outage"],
+)
+def test_a_failed_renewal_leaves_the_grant_untouched(
+    tmp_path: Path, service: Service, code: str
+) -> None:
+    path = _grant_file(tmp_path)
+
+    with pytest.raises(SvpError) as raised:
+        _complete(service, path)
+
+    assert raised.value.code == code
+    assert read_state(path) == ENDED
+    assert sorted(entry.name for entry in tmp_path.iterdir()) == ["svp.json", "svp.json.lock"]
+
+
+@pytest.mark.parametrize(
+    "changes",
+    [{"code": ""}, {"code": "x" * 4097}, {"verifier": "two words"}, {"client_id": None}],
+    ids=["no-code", "long-code", "spaced-verifier", "no-client"],
+)
+def test_a_malformed_completion_is_refused_before_any_request(
+    tmp_path: Path, changes: dict[str, Any]
+) -> None:
+    service = Service()
+    path = _grant_file(tmp_path)
+
+    with pytest.raises(SvpError, match=r"^svp\.arguments_invalid$"):
+        _complete(service, path, **changes)
+
+    assert service.urls == []
+    assert read_state(path) == ENDED
+
+
+def test_a_running_server_adopts_the_renewed_grant(tmp_path: Path) -> None:
+    path = _grant_file(tmp_path)
+    refused = Service(token_status=400)
+    store = CredentialStore(path, http=_http(refused), clock=lambda: NOW)
+    with pytest.raises(SvpError, match=r"^svp\.credential_rejected$"):
+        store.access_token()
+
+    _complete(Service(), path)
+
+    assert store.access_token() == "access-new"
+    assert refused.urls == [TOKEN_ENDPOINT]
+
+
+def test_the_entry_point_reads_standard_input_and_prints_one_json_line(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    service = Service()
+    path = _grant_file(tmp_path)
+    monkeypatch.setattr(svp_main, "_http_client", lambda: _http(service))
+    monkeypatch.setenv(CREDENTIAL_VARIABLE, str(path))
+    monkeypatch.setattr(
+        "sys.stdin",
+        io.StringIO(
+            json.dumps(
+                {
+                    "redirect_uri": CALLBACK,
+                    "client_id": "client-new",
+                    "code": "code-1",
+                    "verifier": "verifier-1",
+                }
+            )
+        ),
+    )
+
+    svp_main.main(["renew", "complete"])
+
+    assert json.loads(capsys.readouterr().out) == {"status": "renewed"}
+    assert read_state(path)["refresh_token"] == "refresh-new"
+    assert CREDENTIAL_VARIABLE not in os.environ
+
+
+@pytest.mark.parametrize(
+    ("document", "code"),
+    [
+        ("not json", "svp.arguments_invalid"),
+        (json.dumps([]), "svp.arguments_invalid"),
+        (json.dumps({"redirect_uri": CALLBACK}), "svp.arguments_invalid"),
+        (
+            json.dumps(
+                {"redirect_uri": CALLBACK, "client_id": None, "state": "s", "challenge": "c"}
+            ),
+            "svp.credential_invalid",
+        ),
+    ],
+    ids=["not-json", "not-an-object", "missing-keys", "no-grant-file"],
+)
+def test_the_entry_point_fails_with_only_a_stable_code(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    document: str,
+    code: str,
+) -> None:
+    service = Service()
+    monkeypatch.setattr(svp_main, "_http_client", lambda: _http(service))
+    monkeypatch.setenv(CREDENTIAL_VARIABLE, str(tmp_path / "missing.json"))
+    monkeypatch.setattr("sys.stdin", io.StringIO(document))
+
+    with pytest.raises(SystemExit) as stopped:
+        svp_main.main(["renew", "start"])
+
+    assert stopped.value.code == code
+    assert capsys.readouterr().out == ""
+    assert service.urls == []

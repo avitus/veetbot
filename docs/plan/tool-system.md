@@ -1340,7 +1340,8 @@ against a credential the worker already holds. A refresh token would be a
 second long-lived secret to store, scope, rotate, and eventually leak,
 bought with nothing.
 
-**The user-delegated flow is for owner-added servers only.** MCP's
+**The user-delegated flow is for owner-added servers, and for renewing the
+Scale VP bridge (ADR-0384, below).** MCP's
 authorization specification describes an OAuth authorization-code flow with
 dynamic client registration, which is how a server asks a *human* for
 consent. It needs a browser redirect, a callback URL and a token store.
@@ -1895,7 +1896,8 @@ mcp_servers
 ```text
 mcp_server_authorizations                  -- ADR-0255, row-level security
   tenant_id, server_id  PK, FK mcp_servers ON DELETE CASCADE
-  metadata          JSONB NOT NULL    -- validated RFC 9728 / RFC 8414 discovery
+  metadata          JSONB NOT NULL    -- validated RFC 9728 / RFC 8414 discovery; a bridge's
+                                      -- may add sign_in_lifetime_seconds (ADR-0384)
   redirect_uri      TEXT NULL         -- the callback the client is registered for
   client_id         TEXT NULL
   client_secret_sealed, access_token_sealed, refresh_token_sealed  TEXT NULL
@@ -2541,6 +2543,65 @@ if the service issued a refresh token and the API neither refused the token
 nor failed. It prints the path and the number of read operations, and nothing
 secret. A document that is missing or unusable is reported with its HTTP
 status after the grant is saved.
+
+**A sign-in lasts thirty days (ADR-0384).** The service ends a sign-in thirty
+days after it was made, however often the refresh token rotates. Three
+sign-ins ended on that day. A refresh after it is refused, the bridge fails
+with `svp.credential_rejected`, and the runtime gives the model
+`tool.server_unauthorized` with a fixed detail: the sign-in has ended and the
+owner renews it in Settings. Every other bridge failure is unchanged.
+
+**Renewal from Settings (ADR-0384).**
+[ADR-0384](../adr/0384-renew-scale-vp-sign-in-from-settings.md) lets the owner
+renew the grant without the ceremony. When owner-added servers are also
+enabled, the row reports `authentication: sign_in` and the sign-in routes of
+*Owner-added servers* accept `svp_read`; access, removal and sign-out still
+answer `409`. The platform makes the state and the PKCE verifier and stores
+the state's hash and the sealed verifier exactly as it does for an owner-added
+server. Composition gives the Settings service this bridge only when the
+`svp_read` row is composed and the grant's path is configured; a role without
+the path offers no renewal. Everything that touches the service is the
+package's, run as a child that inherits only `SVP_MCP_CREDENTIAL_FILE` and
+reads one JSON object from standard input:
+
+| Command | Takes | Does | Answers |
+| --- | --- | --- | --- |
+| `python -m svp_mcp renew start` | `redirect_uri`, `client_id` or null, `state`, `challenge` | registers a public client for the redirect unless one is kept | `client_id`, `authorization_url`, `authorization_server` |
+| `python -m svp_mcp renew complete` | `redirect_uri`, `client_id`, `code`, `verifier` | exchanges the code, fetches the document with the new token, replaces the state file | `status` (`renewed`) |
+
+`authorization_server` holds the resource, the issuer, the three endpoints and
+`sign_in_lifetime_seconds`, thirty days, from the package's constants. A
+redirect is absolute HTTPS, or HTTP on a loopback host. Both commands refuse
+with `svp.credential_invalid` unless the state file exists and is valid, so a
+renewal replaces a grant the ceremony made and never makes the first one.
+`complete` takes the lock, reserves the replacement file, spends the code,
+and renames the new state into place only if the service issued a refresh
+token and the API neither refused the token nor failed; otherwise the file is
+as it was. A registration that issues a secret is refused. A failure is the
+stable code alone on standard error with a non-zero exit. The adapter treats
+`arguments_invalid`, `credential_rejected`, `provider_rejected` and
+`response_invalid` as a refused sign-in and everything else, a timeout
+included, as an outage; the callback reports either as `outcome=failed`, and a
+start that fails is `502 mcp_server_unavailable`. The adapter also refuses an
+authorization URL that is not HTTPS at the reported authorization endpoint.
+
+The platform's row for `svp_read` holds the client id, `signed_in_at`,
+`signed_in_by` and, as its `metadata`, the description the bridge reported.
+Its token columns stay null. A sign-in ends at `signed_in_at` plus the
+metadata's `sign_in_lifetime_seconds`; a row without that member, which is
+every owner-added server's, has no known end. No column is added and the
+schema revision does not move. Processes already running adopt the new grant
+at their next token read.
+
+**Telling the owner (ADR-0384).** The maintenance worker runs
+`sweep_sign_ins` hourly. A row whose sign-in ends within three days
+enqueues one `ops_alert` for `signed_in_by`, signal `mcp_sign_in`, reason
+`ops.mcp_sign_in.ending.<server_id>`; at or after that time it enqueues
+`ops.mcp_sign_in.ended.<server_id>` and the bridge's row reads
+`sign_in_required`. An owner-added server has no known lifetime and is never
+predicted: the refused refresh that signs it out enqueues the `ended` alert in
+the same transaction. The deduplication key is
+`mcp.sign_in.<phase>:<tenant>:<server_id>:<signed_in_at>`.
 
 ## Reading a capture in sections (ADR-0261)
 

@@ -123,6 +123,15 @@ struct MCPServerSettingsSection: View {
                     HStack(spacing: 8) { rowActions(server) }
                     VStack(alignment: .leading, spacing: 6) { rowActions(server) }
                 }
+            } else if server.renewsSignIn {
+                // A built-in server keeps its own grant: the owner renews it here
+                // and nothing else about the row can change (ADR-0384).
+                Button(server.status == .ready ? "Sign in again" : "Sign in") {
+                    Task { await settings.signIn(server) }
+                }
+                .buttonStyle(SecondaryCapsuleButtonStyle())
+                .disabled(settings.isBusy)
+                .accessibilityIdentifier("mcp-servers.sign-in.\(server.id)")
             }
         }
         .padding(.horizontal, 14)

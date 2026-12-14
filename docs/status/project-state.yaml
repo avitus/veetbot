@@ -1,3 +1,8 @@
+# ADR-0384: On 2026-12-14 the owner asked that the Scale VP token refresh
+# whenever it fails. Production showed the service ends each sign-in after
+# thirty days, which no refresh extends. The owner chose a warning before the
+# end and renewal from Settings. Implemented offline; no renewal has run
+# against the real service. Proposed; no milestone or gate moves.
 # ADR-0383: Reviewed extractions can recheck readiness in the returned
 # observation before branching. No deployed recipe, authority or gate moves.
 # ADR-0382: Reviewed browser extractions can wait for readiness on the initial

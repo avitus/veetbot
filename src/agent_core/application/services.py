@@ -847,6 +847,10 @@ class MCPServerSettings(Protocol):
         self, state: str | None, code: str | None, error: str | None
     ) -> tuple[str | None, Literal["signed_in", "failed", "expired"]]: ...
 
+    async def sweep_sign_ins(self) -> int:
+        """Tell the owner of each sign-in that is about to end or has ended (ADR-0384)."""
+        ...
+
 
 class PersonaService(Protocol):
     async def get(self, principal: Principal) -> PersonaView: ...

@@ -1,0 +1,152 @@
+# ADR-0384: The Scale VP sign-in is renewed from Settings, and the owner is told before it ends
+
+- Status: Proposed (drafted at the repository owner's request, 2026-12-14)
+- Date: 2026-12-14
+- Related: ADR-0071, ADR-0124, ADR-0291
+- Amends: ADR-0153 (the grant can be renewed without the terminal ceremony) and
+  ADR-0255 (one operator row offers the sign-in routes; a refused refresh
+  notifies the owner)
+- Detailed design: `docs/plan/tool-system.md`
+
+## Context
+
+The owner asked that the Scale VP token be refreshed whenever it fails. It
+already is. The bridge refreshes sixty seconds before expiry and again on a
+`401` (ADR-0153), and an owner-added server refreshes near expiry and on a
+refused call (ADR-0255). Production showed a different cause.
+
+The service ends a sign-in thirty days after it was made, however often its
+refresh token rotates. Three sign-ins ended that way:
+
+| Sign-in | Made (Pacific) | Last good refresh | First refusal |
+| --- | --- | --- | --- |
+| `svp_read`, first | 2026-10-05, afternoon | 2026-11-03 or 2026-11-04 | 2026-11-04 16:00 |
+| `svp_read`, second | 2026-11-06, 10:09 to 16:06 | 2026-12-05 16:00 | 2026-12-07 09:00 |
+| `scalevp`, owner-added | 2026-11-03 10:21 | 2026-12-02 19:33 | 2026-12-03 19:39 |
+
+ADR-0153 attributed the first ending to the service's move to public clients.
+That move blocked the ceremony; the refresh had already been refused on
+2026-11-04, on the thirtieth day. No refresh can extend a sign-in the service
+has ended. Only a new browser sign-in can.
+
+Two things made each ending expensive. Nothing told the owner: the bridge
+failed every scheduled call for a week as `tool.server_error`, and the
+owner-added server went quietly to `sign_in_required`. And the bridge's
+recovery is the terminal ceremony on a machine with a browser, followed by
+moving a file onto the host as root.
+
+The owner chose, on 2026-12-14, to be warned before a sign-in ends and to
+renew the bridge's sign-in from Settings.
+
+## Decision
+
+1. **The bridge's row offers the sign-in routes.** With both
+   `AGENT_SVP_ENABLED` and `AGENT_MCP_SERVERS_ENABLED`, the `svp_read` row
+   reports `authentication: sign_in` and stays `managed_by: operator`.
+   `POST /v1/mcp-servers/svp_read/sign-in` and the existing callback renew it.
+   Access, removal and sign-out stay `409`: the row is still the operator's.
+   No route, scope or model-callable tool is added.
+
+2. **The bridge exchanges the code, so the platform still holds no token.**
+   The platform makes the single-use state and the PKCE verifier, keeps the
+   state's hash and the sealed verifier in the row ADR-0255 already uses, and
+   receives the authorization code at its callback. It hands the code and the
+   verifier to the bridge package through a child process,
+   `python -m svp_mcp renew start` and `renew complete`, as one JSON object on
+   standard input. The child registers the public client, builds the
+   authorization URL from its own constants, exchanges the code at its fixed
+   token endpoint, proves the new grant against the API and replaces its state
+   file under its lock. It answers with one JSON line or one stable code. No
+   token, and no Scale VP endpoint, enters core; the import boundary of
+   ADR-0153 is unchanged.
+
+3. **Renewal replaces a grant; it never makes the first one.** Both commands
+   refuse unless the state file already exists and is valid, so the data-use
+   confirmation of the ceremony has always preceded an in-app sign-in. The
+   ceremony remains the only way to enable the integration. A failed renewal
+   leaves the file as it was. The replacement file is reserved before the
+   code is spent, as it is before a refresh.
+
+4. **The row records when, not what.** A completed renewal stores
+   `signed_in_at` and `signed_in_by` in `mcp_server_authorizations`, with the
+   bridge's client id and the authorization server's description as the bridge
+   reported it. The token columns stay null. That description carries one new
+   optional member, `sign_in_lifetime_seconds`: the bridge reports thirty days
+   from a package constant, and the platform does not assume one. A sign-in
+   ends at `signed_in_at` plus that lifetime. The description is the row's
+   existing JSON document, so the schema revision does not move and a release
+   without this change reads the same rows.
+
+5. **The owner is warned three days ahead and told at the end.** An hourly
+   maintenance sweep reads when each sign-in ends. Within three days
+   of it the owner who signed in gets one alert, and at or after it one more;
+   the bridge's row then reads `sign_in_required`. An owner-added server's
+   lifetime is not known, so nothing is predicted for it: it alerts once, when
+   its refresh is refused and the row signs out. Each alert is deduplicated by
+   the sign-in's own time, so a renewal is warned about afresh.
+
+6. **The alert is an `ops_alert`.** Signal `mcp_sign_in`, reason
+   `ops.mcp_sign_in.ending.<server_id>` or `ops.mcp_sign_in.ended.<server_id>`.
+   The lock-screen text names the server and says where to renew it. No
+   notification kind, database constraint or client enumeration changes.
+
+7. **The model is told the truth about a refused grant.** A call the bridge
+   fails with `svp.credential_rejected` reaches the model as
+   `tool.server_unauthorized` with a fixed detail saying the sign-in has ended
+   and that the owner renews it in Settings. It was `tool.server_error`.
+
+8. **The Apple client offers one action on that row.** A built-in row whose
+   authentication is `sign_in` shows "Sign in again", or "Sign in" once it has
+   ended. It never shows access, removal or sign-out.
+
+## Alternatives
+
+- **Retry the refresh harder.** The refresh is not failing; the grant is
+  gone. More attempts change nothing.
+- **Exchange the code in the platform and hand the grant to the bridge.**
+  Less code, since the ADR-0255 gateway already exchanges codes. It would put
+  the grant in the API process and copy the service's endpoints into core.
+  ADR-0153's rule that the platform never holds the grant is a security
+  property, and this request does not need it weakened.
+- **Replace the bridge with the owner-added `scalevp` server.** That server
+  reaches the hosted MCP endpoint and has one-tap sign-in already. Its tools
+  differ from the REST reads the daily schedule names, and both of its calls
+  in production failed as unreachable.
+- **Learn an owner-added server's lifetime from its last ending.** A grant can
+  also end because the owner revoked it at the provider, and a lifetime
+  learned from that would warn at once after every sign-in.
+- **A new notification kind.** It would widen two check constraints and three
+  closed lists in two languages for an alert the health-check kind already
+  carries.
+- **A column for the sign-in's end.** A migration makes the release
+  incompatible with a code-only rollback, and the catalog-preserving rollback
+  in `docs/deployment.md` names the current revision pair. One optional JSON
+  member costs neither.
+- **Ask the service to stop ending sign-ins.** The right fix if its operator
+  agrees, and compatible with this one: a sign-in that never ends is never
+  warned about once the bridge stops reporting a lifetime.
+
+## Consequences
+
+The owner renews once every thirty days, from the app, with one Google
+sign-in. A renewal made early simply starts the next thirty days. Running
+bridge processes adopt the new grant at their next token read, because every
+holder re-reads the file under the lock.
+
+The grant in production today came from the ceremony and has no row, so it
+shows `ready` and no time until its first renewal from Settings. That renewal
+is also its recovery.
+
+The thirty-day figure is an observation, not a published contract. If the
+service shortens it, the bridge still fails closed and the model now says why;
+only the warning would be late. If it lengthens it, the owner is warned early.
+Changing the constant takes effect at the next renewal, when the bridge
+reports it again.
+
+The API process now starts a child that reaches the service's authorization
+server. Its units already allow writes to the grant's directory, and the child
+inherits only the grant's path.
+
+Offline tests cover the two commands, the child-process adapter, the routes,
+the sweep, the alert text and the failure mapping. No renewal has run against
+the real service; the first one in production is the live check.

@@ -167,7 +167,7 @@ extension MCPServerManager: Codable {
 }
 
 /// One server as `/v1/mcp-servers` shows it. Operator rows have no URL and
-/// are read-only here.
+/// are read-only here, except that one may offer its sign-in for renewal.
 public struct MCPServerView: Codable, Identifiable, Hashable, Sendable {
     public let serverID: String
     public let url: String?
@@ -188,6 +188,10 @@ public struct MCPServerView: Codable, Identifiable, Hashable, Sendable {
     }
 
     public var usesSignIn: Bool { authentication == .signIn }
+
+    /// A built-in row whose sign-in the owner renews here and never signs out
+    /// of: the Scale VP bridge keeps its own grant (ADR-0384).
+    public var renewsSignIn: Bool { !isOwnerManaged && usesSignIn }
 
     enum CodingKeys: String, CodingKey {
         case url, access, authentication, status

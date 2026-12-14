@@ -32,6 +32,14 @@ private enum MCPFixture {
         )
     }
 
+    /// The Scale VP bridge: built in, yet its sign-in is renewed here (ADR-0384).
+    static func renewable(_ id: String, status: String = "ready", signedInAt: String? = nil) -> String {
+        view(
+            id, url: nil, managedBy: "operator", access: "read_only", authentication: "sign_in",
+            status: status, signInHost: "scalevp-mcp.com", signedInAt: signedInAt
+        )
+    }
+
     static func list(_ views: [String]) -> String {
         #"{"servers":[\#(views.joined(separator: ","))]}"#
     }
@@ -681,6 +689,46 @@ private final class FakeSignInPresenter: MCPSignInPresenting {
     }
 
     @Test
+    func testABuiltInServerThatSignsInIsRenewedAndNothingElse() async throws {
+        let presenter = FakeSignInPresenter(
+            result: .success(URL(string: "veetbot://mcp-sign-in?server_id=svp_read&outcome=signed_in")!)
+        )
+        let server = DeviceFlowServer { request in
+            request.httpMethod == "POST"
+                ? (200, MCPFixture.signInStart("svp_read"))
+                : (200, MCPFixture.list([MCPFixture.renewable("svp_read")]))
+        }
+        let (model, toasts) = try makeModel(server, presenter: presenter)
+        await model.load()
+        let bridge = try #require(model.servers.first)
+
+        #expect(bridge.renewsSignIn)
+        #expect(!bridge.isOwnerManaged)
+        await model.setAccess(.changes, for: bridge)
+        await model.remove(bridge)
+        await model.signOut(bridge)
+        #expect(server.routes == ["GET veetbot.test /v1/mcp-servers"])
+
+        await model.signIn(bridge)
+
+        #expect(server.routes.contains("POST veetbot.test /v1/mcp-servers/svp_read/sign-in"))
+        #expect(presenter.requests.count == 1)
+        #expect(model.errorMessage == nil)
+        #expect(toasts.current?.text == "Signed in to svp_read.")
+    }
+
+    @Test
+    func testOnlyABuiltInSignInIsRenewable() throws {
+        func decoded(_ json: String) throws -> MCPServerView {
+            try JSONDecoder.server.decode(MCPServerView.self, from: Data(json.utf8))
+        }
+
+        #expect(try decoded(MCPFixture.renewable("svp_read")).renewsSignIn)
+        #expect(try !decoded(MCPFixture.builtIn("gmail_personal")).renewsSignIn)
+        #expect(try !decoded(MCPFixture.view("magicpath")).renewsSignIn)
+    }
+
+    @Test
     func testRemovingAServerDropsItsRow() async throws {
         let server = DeviceFlowServer { request in
             request.httpMethod == "DELETE"
@@ -896,6 +944,19 @@ private final class FakeSignInPresenter: MCPSignInPresenting {
         #expect(card.contains(".accessibilityIdentifier(\"mcp-servers.add\")"))
         #expect(card.contains(".accessibilityIdentifier(\"mcp-servers.remove.\\(server.id)\")"))
         #expect(card.contains(".onChange(of: scenePhase)"))
+    }
+
+    @Test
+    func testABuiltInSignInRowOffersOnlyItsRenewal() throws {
+        let card = try source(at: "Veetbot/Views/MCPServerSettingsView.swift")
+
+        let branch = try #require(card.range(of: "} else if server.renewsSignIn {"))
+        let end = try #require(card.range(of: ".padding(.horizontal, 14)", range: branch.upperBound..<card.endIndex))
+        let renewal = card[branch.upperBound..<end.lowerBound]
+        #expect(renewal.contains("server.status == .ready ? \"Sign in again\" : \"Sign in\""))
+        #expect(renewal.contains("await settings.signIn(server)"))
+        #expect(renewal.contains(".accessibilityIdentifier(\"mcp-servers.sign-in.\\(server.id)\")"))
+        #expect(!renewal.contains("rowActions"), "a built-in row never offers access, removal or sign-out")
     }
 
     private func source(at relativePath: String) throws -> String {

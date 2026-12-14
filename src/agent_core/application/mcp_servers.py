@@ -10,6 +10,7 @@ from __future__ import annotations
 import base64
 import hashlib
 import secrets
+from collections.abc import Mapping
 from datetime import datetime, timedelta
 from typing import Literal
 from urllib.parse import urlencode, urlsplit
@@ -44,11 +45,21 @@ from agent_core.domain.mcp import (
     server_access,
     validate_owner_server_url,
 )
+from agent_core.domain.notifications import (
+    NOTIFICATION_TITLES,
+    NewNotification,
+    NotificationKind,
+    NotificationPayload,
+    NotificationSeverity,
+)
 from agent_core.ports.determinism import Clock, IdFactory
-from agent_core.ports.mcp import MCPOAuthGateway, SecretSealer
+from agent_core.ports.mcp import MCPBridgeSignIn, MCPOAuthGateway, SecretSealer
 from agent_core.ports.persistence import RepositoryUnitOfWork, UnitOfWorkFactory
 
 SIGN_IN_WINDOW = timedelta(minutes=10)
+# How far ahead the owner is told that a sign-in will end (ADR-0384).
+SIGN_IN_WARNING = timedelta(days=3)
+type SignInPhase = Literal["ending", "ended"]
 # A token this close to expiry is refreshed before it is used (ADR-0255).
 REFRESH_SKEW = timedelta(seconds=60)
 CALLBACK_SCHEME: Literal["veetbot"] = "veetbot"
@@ -78,6 +89,7 @@ class MCPServerSettingsService:
         sealer: SecretSealer,
         callback_url: str,
         tenant_id: str,
+        bridges: Mapping[str, MCPBridgeSignIn] | None = None,
     ) -> None:
         self._uow_factory = uow_factory
         self._clock = clock
@@ -87,6 +99,8 @@ class MCPServerSettingsService:
         self._callback_url = callback_url
         # The callback carries no principal; the runtime's tenant scopes its lookup.
         self._tenant_id = tenant_id
+        # First-party bridges that renew their own grant (ADR-0384), by server id.
+        self._bridges = dict(bridges or {})
 
     # Reading
 
@@ -107,6 +121,28 @@ class MCPServerSettingsService:
         self, config: MCPServerConfig, authorization: MCPServerAuthorization | None
     ) -> MCPServerView:
         if not config.owner_managed:
+            if config.server_id in self._bridges:
+                # The bridge keeps its grant; this row knows only when it was renewed.
+                return MCPServerView(
+                    server_id=config.server_id,
+                    url=None,
+                    managed_by="operator",
+                    access=server_access(config),
+                    authentication="sign_in",
+                    status=(
+                        MCPServerStatus.SIGN_IN_REQUIRED
+                        if authorization is not None
+                        and authorization.sign_in_expires_at is not None
+                        and authorization.sign_in_expires_at <= self._clock.now()
+                        else MCPServerStatus.READY
+                    ),
+                    sign_in_host=(
+                        None
+                        if authorization is None
+                        else urlsplit(authorization.metadata.authorization_endpoint).hostname
+                    ),
+                    signed_in_at=None if authorization is None else authorization.signed_in_at,
+                )
             return MCPServerView(
                 server_id=config.server_id,
                 url=None,
@@ -274,8 +310,16 @@ class MCPServerSettingsService:
     async def begin_sign_in(self, principal: Principal, server_id: str) -> MCPSignInStart:
         require_scope(principal, "settings.write")
         async with self._uow_factory() as uow:
-            config = await self._owner_server(uow, principal, server_id)
+            config = await uow.mcp_servers.get(principal.tenant_id, server_id)
+            bridge = (
+                None if config is None or config.owner_managed else self._bridges.get(server_id)
+            )
+            if bridge is None:
+                config = await self._owner_server(uow, principal, server_id)
             authorization = await uow.mcp_servers.get_authorization(principal.tenant_id, server_id)
+        if bridge is not None:
+            return await self._begin_bridge_sign_in(principal, server_id, authorization, bridge)
+        assert config is not None
         if config.auth_scheme is not MCPAuthScheme.OAUTH2_AUTHORIZATION or authorization is None:
             raise ConflictError("MCP server needs no sign-in", reason="mcp_sign_in_not_needed")
         if authorization.client_id is None or authorization.redirect_uri != self._callback_url:
@@ -357,6 +401,66 @@ class MCPServerSettingsService:
             expires_at=expires_at,
         )
 
+    async def _begin_bridge_sign_in(
+        self,
+        principal: Principal,
+        server_id: str,
+        authorization: MCPServerAuthorization | None,
+        bridge: MCPBridgeSignIn,
+    ) -> MCPSignInStart:
+        """Start a renewal whose code the bridge, not the platform, will exchange (ADR-0384)."""
+        state = secrets.token_urlsafe(32)
+        verifier, challenge = _pkce()
+        kept = authorization is not None and authorization.redirect_uri == self._callback_url
+        try:
+            # Network work, outside any transaction: the bridge may register a client.
+            started = await bridge.start(
+                redirect_uri=self._callback_url,
+                client_id=authorization.client_id if authorization is not None and kept else None,
+                state=state,
+                challenge=challenge,
+            )
+        except MCPGrantRejectedError:
+            raise MCPServerUnavailableError("MCP sign-in could not be started") from None
+        now = self._clock.now()
+        expires_at = now + SIGN_IN_WINDOW
+        async with self._uow_factory() as uow:
+            if await uow.mcp_servers.get(principal.tenant_id, server_id) is None:
+                raise NotFoundError("MCP server not found")
+            current = await uow.mcp_servers.get_authorization(
+                principal.tenant_id, server_id, for_update=True
+            )
+            if current is None:
+                current = MCPServerAuthorization(
+                    tenant_id=principal.tenant_id,
+                    server_id=server_id,
+                    metadata=started.metadata,
+                    updated_at=now,
+                )
+            await uow.mcp_servers.put_authorization(
+                current.model_copy(
+                    update={
+                        "metadata": started.metadata,
+                        "redirect_uri": self._callback_url,
+                        "client_id": started.client_id,
+                        "client_secret_sealed": None,
+                        "client_auth_method": "none",
+                        "pending_state_hash": _state_hash(state),
+                        "pending_verifier_sealed": self._sealer.seal(
+                            verifier, self._context(current, "verifier")
+                        ),
+                        "pending_expires_at": expires_at,
+                        "pending_principal_id": principal.principal_id,
+                        "updated_at": now,
+                    }
+                )
+            )
+        return MCPSignInStart(
+            authorization_url=started.authorization_url,
+            callback_scheme=CALLBACK_SCHEME,
+            expires_at=expires_at,
+        )
+
     async def complete_sign_in(
         self, state: str | None, code: str | None, error: str | None
     ) -> tuple[str | None, SignInOutcome]:
@@ -402,14 +506,26 @@ class MCPServerSettingsService:
         verifier = self._sealer.open(
             pending.pending_verifier_sealed, self._context(pending, "verifier")
         )
+        bridge = self._bridges.get(server_id)
+        grant: MCPTokenGrant | None = None
         try:
-            grant = await self._gateway.exchange(
-                pending.metadata,
-                self._registration(pending),
-                code=code,
-                verifier=verifier.reveal(),
-                redirect_uri=pending.redirect_uri,
-            )
+            if bridge is not None:
+                assert pending.client_id is not None
+                # The bridge exchanges the code and keeps the grant (ADR-0384).
+                await bridge.complete(
+                    redirect_uri=pending.redirect_uri,
+                    client_id=pending.client_id,
+                    code=code,
+                    verifier=verifier.reveal(),
+                )
+            else:
+                grant = await self._gateway.exchange(
+                    pending.metadata,
+                    self._registration(pending),
+                    code=code,
+                    verifier=verifier.reveal(),
+                    redirect_uri=pending.redirect_uri,
+                )
         except (MCPGrantRejectedError, MCPServerUnavailableError):
             return server_id, "failed"
         completed = self._clock.now()
@@ -422,7 +538,7 @@ class MCPServerSettingsService:
                 return server_id, "failed"
             signed_in = current.model_copy(
                 update={
-                    **self._sealed_grant(current, grant, completed),
+                    **({} if grant is None else self._sealed_grant(current, grant, completed)),
                     "signed_in_at": completed,
                     "signed_in_by": pending.pending_principal_id,
                     "exchanging_state_hash": None,
@@ -517,6 +633,7 @@ class MCPServerSettingsService:
                     )
                 except MCPGrantRejectedError:
                     await uow.mcp_servers.put_authorization(self._signed_out(authorization))
+                    await self._notify_sign_in(uow, authorization, "ended", self._clock.now())
                     signed_out = "MCP sign-in was rejected"
                 except MCPServerUnavailableError:
                     raise PermissionError("MCP authorization server is unavailable") from None
@@ -588,6 +705,64 @@ class MCPServerSettingsService:
                 "signed_in_by": None,
             }
         )
+
+    # Telling the owner (ADR-0384)
+
+    async def sweep_sign_ins(self) -> int:
+        """Warn of each sign-in about to end, and say when one has; returns how many were new."""
+        now = self._clock.now()
+        sent = 0
+        async with self._uow_factory() as uow:
+            for config in await uow.mcp_servers.list_enabled(self._tenant_id):
+                authorization = await uow.mcp_servers.get_authorization(
+                    config.tenant_id, config.server_id
+                )
+                if authorization is None or authorization.sign_in_expires_at is None:
+                    continue
+                remaining = authorization.sign_in_expires_at - now
+                if remaining > SIGN_IN_WARNING:
+                    continue
+                phase: SignInPhase = "ended" if remaining <= timedelta(0) else "ending"
+                sent += await self._notify_sign_in(uow, authorization, phase, now)
+        return sent
+
+    async def _notify_sign_in(
+        self,
+        uow: RepositoryUnitOfWork,
+        authorization: MCPServerAuthorization,
+        phase: SignInPhase,
+        now: datetime,
+    ) -> int:
+        """Queue one alert per sign-in and phase, for whoever signed in."""
+        if authorization.signed_in_at is None or authorization.signed_in_by is None:
+            return 0
+        notification_id = self._ids.new_id()
+        queued = await uow.notification_outbox.enqueue(
+            NewNotification(
+                id=notification_id,
+                tenant_id=authorization.tenant_id,
+                principal_id=authorization.signed_in_by,
+                kind=NotificationKind.OPS_ALERT,
+                # The sign-in's own time keys it, so a renewal is warned about afresh.
+                dedupe_key=(
+                    f"mcp.sign_in.{phase}:{authorization.tenant_id}:{authorization.server_id}:"
+                    f"{authorization.signed_in_at.isoformat()}"
+                ),
+                priority=10,
+                payload=NotificationPayload(
+                    kind=NotificationKind.OPS_ALERT,
+                    title=NOTIFICATION_TITLES[NotificationKind.OPS_ALERT],
+                    signal="mcp_sign_in",
+                    severity=NotificationSeverity.WARN,
+                    reason_code=f"ops.mcp_sign_in.{phase}.{authorization.server_id}",
+                    notification_id=notification_id,
+                ),
+                expires_at=now + SIGN_IN_WARNING,
+                next_attempt_at=now,
+                created_at=now,
+            )
+        )
+        return 0 if queued is None else 1
 
     async def _audit(
         self,

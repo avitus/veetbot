@@ -1,5 +1,7 @@
 """Lock-screen presentation derived only from the closed notification payload."""
 
+import re
+
 from agent_core.domain.devices import is_folder_capability
 from agent_core.domain.notifications import NotificationKind, NotificationPayload
 from agent_core.domain.runs import RunStatus
@@ -60,6 +62,9 @@ _INCIDENT_IMPACT = {
     "ops.recurring_error.unresolved": "User impact is unresolved.",
 }
 _SEVERITIES = {"info": "Info", "warn": "Warning", "critical": "Critical"}
+_SIGN_IN_REASON = re.compile(
+    r"ops\.mcp_sign_in\.(?P<phase>ending|ended)\.(?P<server>[a-z][a-z0-9_]{0,63})"
+)
 
 
 def apns_alert(payload: NotificationPayload) -> dict[str, str]:
@@ -112,6 +117,22 @@ def apns_alert(payload: NotificationPayload) -> dict[str, str]:
                 else:
                     title = "Error needs investigation"
                     body = "Use agent run review-repair to see the outcome."
+            elif payload.signal == "mcp_sign_in" and (
+                sign_in := _SIGN_IN_REASON.fullmatch(payload.reason_code or "")
+            ):
+                # The server's name is its Settings row, so the owner knows which to renew.
+                if sign_in["phase"] == "ending":
+                    title = "Sign-in ends soon"
+                    body = (
+                        f"The {sign_in['server']} sign-in ends within three days. "
+                        "Renew it in Settings, under MCP servers."
+                    )
+                else:
+                    title = "Sign-in ended"
+                    body = (
+                        f"The {sign_in['server']} sign-in has ended. "
+                        "Sign in again in Settings, under MCP servers."
+                    )
             elif payload.signal == "release_rollback":
                 body = "The application was rolled back to a previous release."
             else:

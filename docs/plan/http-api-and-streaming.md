@@ -2585,7 +2585,11 @@ write to an operator row is `409`, and an unknown server is `404` for `PATCH` an
 the sign-in routes.
 
 `POST .../sign-in` returns `authorization_url`, `callback_scheme` (`veetbot`) and
-`expires_at`, ten minutes ahead; a server that needs no sign-in is `409`.
+`expires_at`, ten minutes ahead; a server that needs no sign-in is `409`. One
+operator row is the exception to the rule above: with `AGENT_SVP_ENABLED` the
+`svp_read` row reports `authentication: sign_in`, and this route and the
+callback renew its sign-in (ADR-0384). Its other writes stay `409`, and its
+`status` is `sign_in_required` once its recorded sign-in has ended.
 `DELETE .../sign-in` is `204`, forgets the tokens, and withdraws a sign-in in
 progress, so a callback still exchanging its code stores nothing. The callback answers
 `303` to `veetbot://mcp-sign-in?server_id=…&outcome=signed_in|failed|expired`,

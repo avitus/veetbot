@@ -8,7 +8,7 @@ import json
 import secrets
 from dataclasses import dataclass
 from typing import Any
-from urllib.parse import urlencode
+from urllib.parse import urlencode, urlsplit
 
 import httpx
 
@@ -53,6 +53,36 @@ def _opaque(value: object) -> bool:
     )
 
 
+def opaque(value: object) -> bool:
+    """Whether a value is one printable token the service or the platform could have issued."""
+
+    return _opaque(value)
+
+
+def redirect_allowed(value: object) -> bool:
+    """A callback is absolute HTTPS, or plain HTTP on a loopback host for development."""
+
+    if not isinstance(value, str) or not 1 <= len(value) <= 2048 or not _opaque(value):
+        return False
+    try:
+        target = urlsplit(value)
+        host = target.hostname
+        _ = target.port
+    except ValueError:
+        return False
+    return (
+        host is not None
+        and target.username is None
+        and target.password is None
+        and not target.fragment
+        and "#" not in value
+        and (
+            target.scheme == "https"
+            or (target.scheme == "http" and host in {"127.0.0.1", "localhost", "::1"})
+        )
+    )
+
+
 def pkce() -> tuple[str, str]:
     """Return a fresh verifier and its S256 challenge."""
 
@@ -61,13 +91,15 @@ def pkce() -> tuple[str, str]:
     return verifier, base64.urlsafe_b64encode(digest).decode("ascii").rstrip("=")
 
 
-def authorization_url(client_id: str, *, state: str, challenge: str) -> str:
+def authorization_url(
+    client_id: str, *, state: str, challenge: str, redirect_uri: str = LOOPBACK_REDIRECT_URI
+) -> str:
     return f"{AUTHORIZATION_ENDPOINT}?{
         urlencode(
             {
                 'response_type': 'code',
                 'client_id': client_id,
-                'redirect_uri': LOOPBACK_REDIRECT_URI,
+                'redirect_uri': redirect_uri,
                 'scope': _SCOPE,
                 'state': state,
                 'code_challenge': challenge,
@@ -108,8 +140,11 @@ def _post(http: httpx.Client, url: str, *, grant: bool, **body: Any) -> dict[str
     return payload
 
 
-def register(http: httpx.Client) -> Client:
-    """Register one public client bound to the fixed loopback redirect; PKCE proves the sign-in."""
+def register(http: httpx.Client, redirect_uri: str = LOOPBACK_REDIRECT_URI) -> Client:
+    """Register one public client bound to one redirect; PKCE proves the sign-in.
+
+    The ceremony uses the fixed loopback redirect, a renewal the platform's callback.
+    """
 
     payload = _post(
         http,
@@ -117,7 +152,7 @@ def register(http: httpx.Client) -> Client:
         grant=False,
         json={
             "client_name": CLIENT_NAME,
-            "redirect_uris": [LOOPBACK_REDIRECT_URI],
+            "redirect_uris": [redirect_uri],
             "grant_types": ["authorization_code", "refresh_token"],
             "response_types": ["code"],
             "token_endpoint_auth_method": "none",
@@ -162,7 +197,14 @@ def _grant(http: httpx.Client, client: Client, form: dict[str, str]) -> Grant:
     )
 
 
-def exchange(http: httpx.Client, client: Client, *, code: str, verifier: str) -> Grant:
+def exchange(
+    http: httpx.Client,
+    client: Client,
+    *,
+    code: str,
+    verifier: str,
+    redirect_uri: str = LOOPBACK_REDIRECT_URI,
+) -> Grant:
     return _grant(
         http,
         client,
@@ -170,7 +212,7 @@ def exchange(http: httpx.Client, client: Client, *, code: str, verifier: str) ->
             "grant_type": "authorization_code",
             "code": code,
             "code_verifier": verifier,
-            "redirect_uri": LOOPBACK_REDIRECT_URI,
+            "redirect_uri": redirect_uri,
         },
     )
 

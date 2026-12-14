@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import json
 import logging
 import os
 import secrets
@@ -17,6 +18,7 @@ from urllib.parse import parse_qs, urlsplit
 
 import httpx
 
+from svp_mcp import renewal
 from svp_mcp.bootstrap import BootstrapError, bootstrap_credential
 from svp_mcp.client import SvpClient
 from svp_mcp.constants import (
@@ -25,6 +27,7 @@ from svp_mcp.constants import (
     LOOPBACK_REDIRECT_HOST,
     LOOPBACK_REDIRECT_PORT,
     LOOPBACK_REDIRECT_URI,
+    MAXIMUM_BODY_BYTES,
 )
 from svp_mcp.credential import CredentialStore, read_state
 from svp_mcp.errors import SvpError
@@ -138,6 +141,38 @@ def _confirm_disclosure(
         )
 
 
+_RENEWAL_ARGUMENTS = {
+    "start": frozenset({"redirect_uri", "client_id", "state", "challenge"}),
+    "complete": frozenset({"redirect_uri", "client_id", "code", "verifier"}),
+}
+
+
+def _renew(step: str) -> None:
+    """Run one renewal step: a JSON object on standard input, one JSON line or one code out."""
+
+    raw_path = os.environ.pop(CREDENTIAL_VARIABLE, "")
+    try:
+        try:
+            # The code and verifier arrive here, never in `argv`.
+            arguments = json.loads(sys.stdin.read(MAXIMUM_BODY_BYTES + 1)[:MAXIMUM_BODY_BYTES])
+        except ValueError:
+            raise SvpError("svp.arguments_invalid") from None
+        if not isinstance(arguments, dict) or set(arguments) != _RENEWAL_ARGUMENTS[step]:
+            raise SvpError("svp.arguments_invalid")
+        path = Path(raw_path)
+        if not raw_path or not path.is_absolute():
+            raise SvpError("svp.credential_invalid")
+        with _http_client() as http:
+            result = (
+                renewal.start(http, path, **arguments)
+                if step == "start"
+                else renewal.complete(http, path, **arguments)
+            )
+    except SvpError as exc:
+        raise SystemExit(exc.code) from None
+    print(json.dumps(result, sort_keys=True))
+
+
 def main(argv: list[str] | None = None) -> None:
     _quiet_transport_logging()
     parser = argparse.ArgumentParser(prog="python -m svp_mcp")
@@ -145,7 +180,14 @@ def main(argv: list[str] | None = None) -> None:
     commands = parser.add_subparsers(dest="command")
     bootstrap = commands.add_parser("bootstrap")
     bootstrap.add_argument("--output-file", type=Path, required=True)
+    renew = commands.add_parser("renew")
+    renew.add_argument("step", choices=tuple(_RENEWAL_ARGUMENTS))
     arguments = parser.parse_args(argv)
+    if arguments.command == "renew":
+        if arguments.mode is not None:
+            parser.error("renew takes no --mode")
+        _renew(arguments.step)
+        return
     if arguments.command == "bootstrap":
         output_file: Path = arguments.output_file
         if (

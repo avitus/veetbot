@@ -401,7 +401,10 @@ interactive run finished is, by construction, watching it. A surface reply
 producer that is not a run or schedule transition is Milestone 15's host
 health check, which enqueues only the `ops_alert` and `ops_recovered` kinds
 through the outbox port with its own tenant- and episode-scoped deduplication
-keys and cool-down; it adds no trigger to the six above.
+keys and cool-down; it adds no trigger to the six above. The MCP sign-in sweep
+(ADR-0384, [tool-system.md](tool-system.md)) is a second producer of
+`ops_alert` alone, with signal `mcp_sign_in`; its lock-screen text names the
+server and says to renew it in Settings.
 
 ## Dispatch
 

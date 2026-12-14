@@ -523,4 +523,5 @@ nav:
       - "ADR-0381 — Require distinct keys in reviewed browser extractions": adr/0381-browser-workflow-distinct-rows.md
       - "ADR-0382 — Wait for readiness before reviewed browser extraction": adr/0382-browser-workflow-extraction-readiness.md
       - "ADR-0383 — Recheck readiness in reviewed browser extraction results": adr/0383-recheck-browser-extraction-readiness.md
+      - "ADR-0384 — The Scale VP sign-in is renewed from Settings, and the owner is told before it ends": adr/0384-renew-scale-vp-sign-in-from-settings.md
   - Changelog: changelog.md

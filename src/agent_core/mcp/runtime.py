@@ -64,6 +64,7 @@ from agent_core.mcp.configuration import (
     is_paired_final_cut,
 )
 from agent_core.mcp.mapping import MCPMappingReport, map_discovered_tools
+from agent_core.mcp.svp_failures import svp_failure
 from agent_core.ports.credentials import CredentialResolver
 from agent_core.ports.determinism import Clock, IdFactory
 from agent_core.ports.mcp import MCPAccessTokens, MCPClient, MCPClientFactory
@@ -1379,6 +1380,9 @@ class MCPRuntime:
             calendar_error = calendar_failure(result, spec)
             if calendar_error is not None:
                 return ToolResult(ok=False, content=[], failure=calendar_error)
+            svp_error = svp_failure(result, spec)
+            if svp_error is not None:
+                return ToolResult(ok=False, content=[], failure=svp_error)
             gmail_code = MCPRuntime._gmail_failure_code(result)
             if gmail_code == "gmail.outcome_unknown":
                 return MCPRuntime._outcome_unknown("MCP server could not determine the outcome")

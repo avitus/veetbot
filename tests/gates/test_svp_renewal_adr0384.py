@@ -1,0 +1,408 @@
+"""ADR-0384: the Scale VP bridge's sign-in is renewed from Settings, and no token is stored."""
+
+from __future__ import annotations
+
+import base64
+import hashlib
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
+from datetime import timedelta
+from pathlib import Path
+from typing import Any
+from urllib.parse import parse_qs, urlsplit
+
+import httpx
+import pytest
+
+from agent_core.adapters.determinism import FixedClock
+from agent_core.application.mcp_servers import MCPServerSettingsService
+from agent_core.bootstrap import Composition
+from agent_core.domain.errors import MCPGrantRejectedError, MCPServerUnavailableError
+from agent_core.domain.mcp import (
+    MCPAuthorizationMetadata,
+    MCPBridgeSignInStart,
+    MCPDiscovery,
+    ScriptedMCPServer,
+)
+from tests.gates.test_owner_mcp_servers_adr0255 import (
+    CALLBACK,
+    ENABLED,
+    NOW,
+    TENANT,
+    FakeGateway,
+    _client,
+    _composition,
+    _signed_in,
+)
+
+ORIGIN = "https://scalevp-mcp.com"
+METADATA = MCPAuthorizationMetadata(
+    resource=ORIGIN + "/",
+    issuer=ORIGIN + "/",
+    authorization_endpoint=ORIGIN + "/authorize",
+    token_endpoint=ORIGIN + "/token",
+    registration_endpoint=ORIGIN + "/register",
+    sign_in_lifetime_seconds=30 * 86_400,
+)
+SVP_VIEW = {
+    "server_id": "svp_read",
+    "url": None,
+    "managed_by": "operator",
+    "access": "read_only",
+    "authentication": "sign_in",
+    "status": "ready",
+    "sign_in_host": None,
+    "signed_in_at": None,
+}
+
+
+class FakeBridge:
+    """The bridge's renewal commands, without the child process."""
+
+    def __init__(
+        self,
+        *,
+        start_error: Exception | None = None,
+        complete_error: Exception | None = None,
+        metadata: MCPAuthorizationMetadata = METADATA,
+    ) -> None:
+        self.start_error = start_error
+        self.complete_error = complete_error
+        self.metadata = metadata
+        self.started: list[dict[str, Any]] = []
+        self.completed: list[dict[str, Any]] = []
+
+    async def start(
+        self, *, redirect_uri: str, client_id: str | None, state: str, challenge: str
+    ) -> MCPBridgeSignInStart:
+        self.started.append(
+            {
+                "redirect_uri": redirect_uri,
+                "client_id": client_id,
+                "state": state,
+                "challenge": challenge,
+            }
+        )
+        if self.start_error is not None:
+            raise self.start_error
+        return MCPBridgeSignInStart(
+            client_id=client_id or "client-1",
+            authorization_url=f"{ORIGIN}/authorize?state={state}&code_challenge={challenge}",
+            metadata=self.metadata,
+        )
+
+    async def complete(
+        self, *, redirect_uri: str, client_id: str, code: str, verifier: str
+    ) -> None:
+        self.completed.append(
+            {
+                "redirect_uri": redirect_uri,
+                "client_id": client_id,
+                "code": code,
+                "verifier": verifier,
+            }
+        )
+        if self.complete_error is not None:
+            raise self.complete_error
+
+
+@asynccontextmanager
+async def _svp(
+    tmp_path: Path,
+    bridge: FakeBridge | None,
+    *,
+    owner_settings: bool = True,
+    clock: FixedClock | None = None,
+) -> AsyncIterator[tuple[Composition, httpx.AsyncClient]]:
+    grant = tmp_path / "credential.json"
+    grant.write_text("{}", encoding="utf-8")
+    grant.chmod(0o600)
+    options: dict[str, Any] = {}
+    if bridge is not None:
+        options["mcp_bridge_sign_ins"] = {"svp_read": bridge}
+    if clock is not None:
+        options["clock"] = clock
+    async with (
+        _composition(
+            environment={
+                **(ENABLED if owner_settings else {}),
+                "AGENT_SVP_ENABLED": "1",
+                "SVP_CREDENTIAL_FILE": str(grant),
+            },
+            mcp_scripts={"svp_read": ScriptedMCPServer(name="svp_read", discovery=MCPDiscovery())},
+            **options,
+        ) as composition,
+        _client(composition) as client,
+    ):
+        yield composition, client
+
+
+async def _row(client: httpx.AsyncClient) -> dict[str, Any]:
+    listed = await client.get("/v1/mcp-servers")
+    assert listed.status_code == 200, listed.text
+    (row,) = [server for server in listed.json()["servers"] if server["server_id"] == "svp_read"]
+    return dict(row)
+
+
+async def _begin(client: httpx.AsyncClient) -> str:
+    started = await client.post("/v1/mcp-servers/svp_read/sign-in")
+    assert started.status_code == 200, started.text
+    return str(parse_qs(urlsplit(started.json()["authorization_url"]).query)["state"][0])
+
+
+async def test_the_bridge_row_offers_a_sign_in_and_stays_operator_managed(tmp_path: Path) -> None:
+    async with _svp(tmp_path, FakeBridge()) as (_, client):
+        row = await _row(client)
+        patched = await client.patch("/v1/mcp-servers/svp_read", json={"access": "changes"})
+        removed = await client.delete("/v1/mcp-servers/svp_read")
+        signed_out = await client.delete("/v1/mcp-servers/svp_read/sign-in")
+
+    assert row == SVP_VIEW
+    for response in (patched, removed, signed_out):
+        assert response.status_code == 409, response.text
+        assert response.json()["error"]["code"] == "conflict"
+
+
+async def test_starting_asks_the_bridge_for_the_sign_in_page(tmp_path: Path) -> None:
+    bridge = FakeBridge()
+    async with _svp(tmp_path, bridge) as (composition, client):
+        started = await client.post("/v1/mcp-servers/svp_read/sign-in")
+        async with composition.uow_factory() as uow:
+            authorization = await uow.mcp_servers.get_authorization(TENANT, "svp_read")
+
+    assert started.status_code == 200, started.text
+    body = started.json()
+    (request,) = bridge.started
+    assert request["redirect_uri"] == CALLBACK and request["client_id"] is None
+    assert body["authorization_url"] == (
+        f"{ORIGIN}/authorize?state={request['state']}&code_challenge={request['challenge']}"
+    )
+    assert body["callback_scheme"] == "veetbot"
+    assert body["expires_at"] == (NOW + timedelta(minutes=10)).isoformat().replace("+00:00", "Z")
+    assert started.headers["Cache-Control"] == "private, no-store"
+    assert authorization is not None
+    assert authorization.metadata == METADATA
+    assert authorization.client_id == "client-1" and authorization.redirect_uri == CALLBACK
+    assert authorization.pending_state_hash == hashlib.sha256(request["state"].encode()).hexdigest()
+    # The platform keeps the state's hash and a sealed verifier, never the state itself.
+    assert request["state"] not in authorization.model_dump_json()
+
+
+async def test_the_callback_hands_the_code_to_the_bridge_and_records_only_the_time(
+    tmp_path: Path,
+) -> None:
+    bridge = FakeBridge()
+    async with _svp(tmp_path, bridge) as (composition, client):
+        state = await _begin(client)
+        callback = await client.get(
+            "/v1/mcp-oauth/callback", params={"state": state, "code": "code-1"}
+        )
+        replayed = await client.get(
+            "/v1/mcp-oauth/callback", params={"state": state, "code": "code-1"}
+        )
+        row = await _row(client)
+        async with composition.uow_factory() as uow:
+            authorization = await uow.mcp_servers.get_authorization(TENANT, "svp_read")
+            events = await uow.process_events.list("settings.mcp_servers.signed_in")
+
+    assert callback.status_code == 303
+    assert callback.headers["Location"] == (
+        "veetbot://mcp-sign-in?server_id=svp_read&outcome=signed_in"
+    )
+    assert replayed.headers["Location"] == "veetbot://mcp-sign-in?outcome=expired"
+    (request,) = bridge.completed
+    assert request["redirect_uri"] == CALLBACK
+    assert request["client_id"] == "client-1" and request["code"] == "code-1"
+    challenge = base64.urlsafe_b64encode(
+        hashlib.sha256(request["verifier"].encode("ascii")).digest()
+    )
+    assert challenge.decode("ascii").rstrip("=") == bridge.started[0]["challenge"]
+    assert row == {
+        **SVP_VIEW,
+        "sign_in_host": "scalevp-mcp.com",
+        "signed_in_at": NOW.isoformat().replace("+00:00", "Z"),
+    }
+    assert authorization is not None
+    assert authorization.signed_in_at == NOW and authorization.signed_in_by == "local-user"
+    # The grant is the bridge's: the platform's row holds no token at all.
+    assert authorization.access_token_sealed is None
+    assert authorization.refresh_token_sealed is None
+    assert authorization.pending_state_hash is None
+    assert authorization.exchanging_state_hash is None
+    assert [event.payload for event in events] == [{"tenant_id": TENANT, "server_id": "svp_read"}]
+
+
+async def test_the_client_registered_for_the_callback_is_reused(tmp_path: Path) -> None:
+    bridge = FakeBridge()
+    async with _svp(tmp_path, bridge) as (_, client):
+        await _begin(client)
+        await _begin(client)
+
+    assert [request["client_id"] for request in bridge.started] == [None, "client-1"]
+    assert bridge.started[0]["state"] != bridge.started[1]["state"]
+
+
+async def test_a_bridge_that_cannot_start_reports_the_server_unavailable(tmp_path: Path) -> None:
+    bridge = FakeBridge(start_error=MCPServerUnavailableError("bridge sign-in is unavailable"))
+    async with _svp(tmp_path, bridge) as (composition, client):
+        started = await client.post("/v1/mcp-servers/svp_read/sign-in")
+        async with composition.uow_factory() as uow:
+            authorization = await uow.mcp_servers.get_authorization(TENANT, "svp_read")
+
+    assert started.status_code == 502, started.text
+    assert started.json()["error"]["code"] == "mcp_server_unavailable"
+    assert authorization is None
+
+
+@pytest.mark.parametrize(
+    "error",
+    [MCPGrantRejectedError("refused"), MCPServerUnavailableError("unavailable")],
+    ids=["refused", "unavailable"],
+)
+async def test_a_renewal_the_bridge_could_not_complete_changes_nothing(
+    tmp_path: Path, error: Exception
+) -> None:
+    bridge = FakeBridge(complete_error=error)
+    async with _svp(tmp_path, bridge) as (composition, client):
+        state = await _begin(client)
+        callback = await client.get(
+            "/v1/mcp-oauth/callback", params={"state": state, "code": "code-1"}
+        )
+        row = await _row(client)
+        async with composition.uow_factory() as uow:
+            events = await uow.process_events.list("settings.mcp_servers.signed_in")
+
+    assert callback.headers["Location"] == (
+        "veetbot://mcp-sign-in?server_id=svp_read&outcome=failed"
+    )
+    assert row["signed_in_at"] is None and row["status"] == "ready"
+    assert events == []
+
+
+async def test_a_refused_authorization_never_reaches_the_bridge(tmp_path: Path) -> None:
+    bridge = FakeBridge()
+    async with _svp(tmp_path, bridge) as (_, client):
+        state = await _begin(client)
+        callback = await client.get(
+            "/v1/mcp-oauth/callback", params={"state": state, "error": "access_denied"}
+        )
+
+    assert callback.headers["Location"] == (
+        "veetbot://mcp-sign-in?server_id=svp_read&outcome=failed"
+    )
+    assert bridge.completed == []
+
+
+async def test_without_owner_server_settings_the_bridge_has_no_sign_in_route(
+    tmp_path: Path,
+) -> None:
+    async with _svp(tmp_path, None, owner_settings=False) as (composition, client):
+        started = await client.post("/v1/mcp-servers/svp_read/sign-in")
+
+    assert started.status_code == 404
+    assert composition.services.mcp_servers is None
+
+
+# The owner is told before the sign-in ends, and when it has
+
+
+async def _alerts(composition: Composition) -> list[tuple[str, str | None, str | None]]:
+    async with composition.uow_factory() as uow:
+        listed = await uow.notification_outbox.list(composition.principal, limit=50)
+    return sorted(
+        (notification.kind.value, notification.payload.signal, notification.payload.reason_code)
+        for notification in listed
+    )
+
+
+async def _renewed(client: httpx.AsyncClient) -> None:
+    state = await _begin(client)
+    callback = await client.get("/v1/mcp-oauth/callback", params={"state": state, "code": "c"})
+    assert callback.headers["Location"].endswith("outcome=signed_in")
+
+
+async def test_a_renewal_records_when_the_service_will_end_it(tmp_path: Path) -> None:
+    async with _svp(tmp_path, FakeBridge()) as (composition, client):
+        await _renewed(client)
+        async with composition.uow_factory() as uow:
+            authorization = await uow.mcp_servers.get_authorization(TENANT, "svp_read")
+
+    assert authorization is not None
+    assert authorization.sign_in_expires_at == NOW + timedelta(days=30)
+
+
+async def test_the_owner_is_warned_three_days_ahead_and_told_when_it_ends(
+    tmp_path: Path,
+) -> None:
+    clock = FixedClock(NOW)
+    ending = ("ops_alert", "mcp_sign_in", "ops.mcp_sign_in.ending.svp_read")
+    ended = ("ops_alert", "mcp_sign_in", "ops.mcp_sign_in.ended.svp_read")
+    async with _svp(tmp_path, FakeBridge(), clock=clock) as (composition, client):
+        service = composition.services.mcp_servers
+        assert service is not None
+        await _renewed(client)
+
+        clock.advance(timedelta(days=26, hours=23))
+        assert await service.sweep_sign_ins() == 0
+        assert await _alerts(composition) == []
+
+        clock.advance(timedelta(hours=2))
+        assert await service.sweep_sign_ins() == 1
+        assert await service.sweep_sign_ins() == 0
+        assert await _alerts(composition) == [ending]
+        assert (await _row(client))["status"] == "ready"
+
+        clock.advance(timedelta(days=3))
+        assert await service.sweep_sign_ins() == 1
+        assert await service.sweep_sign_ins() == 0
+        assert await _alerts(composition) == [ended, ending]
+        assert (await _row(client))["status"] == "sign_in_required"
+
+        # A renewal starts the next thirty days, with its own warning.
+        await _renewed(client)
+        assert (await _row(client))["status"] == "ready"
+        clock.advance(timedelta(days=28))
+        assert await service.sweep_sign_ins() == 1
+        assert await _alerts(composition) == [ended, ending, ending]
+
+
+async def test_a_bridge_that_reports_no_lifetime_is_never_predicted(tmp_path: Path) -> None:
+    unbounded = FakeBridge(metadata=METADATA.model_copy(update={"sign_in_lifetime_seconds": None}))
+    clock = FixedClock(NOW)
+    async with _svp(tmp_path, unbounded, clock=clock) as (composition, client):
+        service = composition.services.mcp_servers
+        assert service is not None
+        await _renewed(client)
+        clock.advance(timedelta(days=400))
+
+        assert await service.sweep_sign_ins() == 0
+        assert (await _row(client))["status"] == "ready"
+
+
+async def test_a_refused_refresh_tells_the_owner_the_sign_in_ended() -> None:
+    gateway = FakeGateway()
+    clock = FixedClock(NOW)
+    async with (
+        _composition(gateway=gateway, clock=clock) as composition,
+        _client(composition) as client,
+    ):
+        service = composition.services.mcp_servers
+        assert isinstance(service, MCPServerSettingsService)
+        created = await client.post(
+            "/v1/mcp-servers",
+            json={"server_id": "docs", "url": "https://mcp.example.com/mcp", "access": "changes"},
+        )
+        assert created.status_code == 201, created.text
+        await _signed_in(client)
+        gateway.refresh_error = MCPGrantRejectedError()
+        clock.advance(timedelta(days=30))
+
+        with pytest.raises(PermissionError):
+            await service.access_token(TENANT, "docs")
+        with pytest.raises(PermissionError):
+            await service.access_token(TENANT, "docs")
+        alerts = await _alerts(composition)
+        # An owner-added server's lifetime is not known, so nothing is predicted.
+        assert await service.sweep_sign_ins() == 0
+
+    assert alerts == [("ops_alert", "mcp_sign_in", "ops.mcp_sign_in.ended.docs")]

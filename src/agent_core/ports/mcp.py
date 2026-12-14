@@ -8,6 +8,7 @@ from typing import Any, Protocol, Self
 from agent_core.domain.credentials import SecretValue
 from agent_core.domain.mcp import (
     MCPAuthorizationMetadata,
+    MCPBridgeSignInStart,
     MCPCallResult,
     MCPClientRegistration,
     MCPDiscovery,
@@ -125,6 +126,23 @@ class MCPOAuthGateway(Protocol):
         *,
         refresh_token: str,
     ) -> MCPTokenGrant: ...
+
+
+class MCPBridgeSignIn(Protocol):
+    """A first-party bridge that renews its own grant (ADR-0384).
+
+    The platform holds the single-use state and the PKCE verifier and receives
+    the authorization code; the bridge exchanges it and keeps every token.
+    Failures are `MCPGrantRejectedError` or `MCPServerUnavailableError`.
+    """
+
+    async def start(
+        self, *, redirect_uri: str, client_id: str | None, state: str, challenge: str
+    ) -> MCPBridgeSignInStart: ...
+
+    async def complete(
+        self, *, redirect_uri: str, client_id: str, code: str, verifier: str
+    ) -> None: ...
 
 
 class MCPAccessTokens(Protocol):

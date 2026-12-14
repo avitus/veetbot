@@ -97,6 +97,67 @@ def create_state_file(path: Path, state: Mapping[str, Any]) -> None:
         raise
 
 
+@contextmanager
+def exclusive(path: Path) -> Iterator[None]:
+    """Hold the grant's advisory lock; every holder waits here and re-reads the file after."""
+
+    # Another server process may hold the same grant; a rotation is only
+    # safe while every holder waits here and re-reads the file afterwards.
+    if not path.is_absolute():
+        raise SvpError("svp.credential_invalid")
+    lock = path.with_name(path.name + ".lock")
+    try:
+        descriptor = os.open(lock, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+    except OSError:
+        raise SvpError("svp.credential_invalid") from None
+    try:
+        fcntl.flock(descriptor, fcntl.LOCK_EX)
+        yield
+    finally:
+        os.close(descriptor)
+
+
+@contextmanager
+def replacement(path: Path) -> Iterator[Callable[[Mapping[str, Any]], None]]:
+    """Reserve the file that will replace the grant before anything single-use is spent.
+
+    The caller publishes a state through the yielded function; a block that
+    ends without publishing leaves the grant as it was.
+    """
+
+    temporary = path.with_name(f"{path.name}.{secrets.token_hex(8)}.tmp")
+    try:
+        descriptor = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+    except OSError:
+        raise SvpError("svp.credential_invalid") from None
+    pending = [descriptor]
+    published = False
+
+    def publish(state: Mapping[str, Any]) -> None:
+        nonlocal published
+        document = _validated(dict(state))
+        try:
+            _write(pending.pop(), document)
+            os.replace(temporary, path)
+            directory = os.open(path.parent, os.O_RDONLY)
+            try:
+                os.fsync(directory)
+            finally:
+                os.close(directory)
+        except OSError:
+            raise SvpError("svp.credential_invalid") from None
+        published = True
+
+    try:
+        yield publish
+    finally:
+        for unused in pending:
+            os.close(unused)
+        if not published:
+            with suppress(OSError):
+                os.unlink(temporary)
+
+
 class CredentialStore:
     """Hand out a live access token, refreshing at use and keeping any rotation durable."""
 
@@ -126,64 +187,22 @@ class CredentialStore:
             bool(token) and token != rejected and expires_at - self._clock() > EXPIRY_SKEW_SECONDS
         )
 
-    @contextmanager
-    def _exclusive(self) -> Iterator[None]:
-        # Another server process may hold the same grant; a rotation is only
-        # safe while every holder waits here and re-reads the file afterwards.
-        if not self._path.is_absolute():
-            raise SvpError("svp.credential_invalid")
-        lock = self._path.with_name(self._path.name + ".lock")
-        try:
-            descriptor = os.open(lock, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
-        except OSError:
-            raise SvpError("svp.credential_invalid") from None
-        try:
-            fcntl.flock(descriptor, fcntl.LOCK_EX)
-            yield
-        finally:
-            os.close(descriptor)
-
     def _refreshed(self, state: dict[str, Any]) -> dict[str, Any]:
         # The replacement file is reserved before the refresh is spent: a
         # rotated token that could not be saved would end the grant.
-        temporary = self._path.with_name(f"{self._path.name}.{secrets.token_hex(8)}.tmp")
-        try:
-            descriptor = os.open(
-                temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600
+        with replacement(self._path) as publish:
+            grant = oauth.refresh(
+                self._http,
+                oauth.Client(state["client_id"], state.get("client_secret")),
+                state["refresh_token"],
             )
-        except OSError:
-            raise SvpError("svp.credential_invalid") from None
-        try:
-            try:
-                grant = oauth.refresh(
-                    self._http,
-                    oauth.Client(state["client_id"], state.get("client_secret")),
-                    state["refresh_token"],
-                )
-            except BaseException:
-                os.close(descriptor)
-                raise
             updated = {
                 **state,
                 "access_token": grant.access_token,
                 "expires_at": self._clock() + grant.expires_in,
                 "refresh_token": grant.refresh_token or state["refresh_token"],
             }
-            _write(descriptor, updated)
-            os.replace(temporary, self._path)
-            directory = os.open(self._path.parent, os.O_RDONLY)
-            try:
-                os.fsync(directory)
-            finally:
-                os.close(directory)
-        except OSError:
-            with suppress(OSError):
-                os.unlink(temporary)
-            raise SvpError("svp.credential_invalid") from None
-        except BaseException:
-            with suppress(OSError):
-                os.unlink(temporary)
-            raise
+            publish(updated)
         return updated
 
     def access_token(self, *, rejected: str | None = None) -> str:
@@ -191,7 +210,7 @@ class CredentialStore:
 
         with self._guard:
             if not self._usable(self._token, self._expires_at, rejected):
-                with self._exclusive():
+                with exclusive(self._path):
                     state = read_state(self._path)
                     if not self._usable(state["access_token"], state["expires_at"], rejected):
                         state = self._refreshed(state)

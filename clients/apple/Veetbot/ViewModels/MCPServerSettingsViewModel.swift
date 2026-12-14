@@ -253,7 +253,7 @@ public final class MCPServerSettingsViewModel: ObservableObject {
     /// the outcome the callback reports, and reloads the list. Closing the
     /// window is not an error.
     public func signIn(_ server: MCPServerView) async {
-        guard server.isOwnerManaged, server.usesSignIn, pendingServerID == nil,
+        guard server.isOwnerManaged || server.renewsSignIn, server.usesSignIn, pendingServerID == nil,
             let api = await makeAPIClient()
         else { return }
         pendingServerID = server.id

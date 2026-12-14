@@ -2533,10 +2533,15 @@ New chats are then offered `mcp.svp_read.list_operations`,
 when its schedule names `svp_read`. On the
 production roster the three are entries in the deferred tool index, reached
 with `tool.call`, and the production-roster gates include the flag
-(ADR-0124). A call that returns `svp.credential_rejected` after the grant
-was working means the grant has ended: repeat steps 1 and 2 with a new file.
-A grant made before 2026-11-06 used a client secret, which the service no
-longer accepts, so it must be replaced the same way.
+(ADR-0124).
+
+The service ends each sign-in thirty days after it was made (ADR-0384). With
+owner-added MCP servers enabled (the next section), renew it in the app:
+Settings → MCP servers → `svp_read` → Sign in again. The owner is alerted
+three days before the sign-in ends and again when it has. No file moves and
+no restart is needed. A call that returns `svp.credential_rejected` means the
+sign-in has ended; renew it the same way. Without owner-added servers, or if
+the file itself is lost, repeat steps 1 and 2 with a new file.
 
 
 ## Optional owner-added MCP servers
