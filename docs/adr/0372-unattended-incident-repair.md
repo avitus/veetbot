@@ -49,6 +49,10 @@ exceptions in these components continue to require investigation.
 The worker passes the same publication checks as ordinary repairs. The two
 paths do not grant a model general edits to the runtime or logging pipeline.
 
+A publisher from before these paths reads the target from the location only.
+After a code-only rollback to one, it refuses a queued repair of the asyncpg
+replay and writes nothing. `docs/deployment.md` states what the operator does.
+
 ## Verification
 
 In a disposable Linux release, one token-estimator exception caused Veetbot's

@@ -3065,6 +3065,19 @@ publisher settings only when present. Rolling back to an older release
 automatically disables its proposal sweep on restart, preserving queued and
 unconfirmed rows. Returning to a compatible release resumes their processing.
 
+That protection is for a release with no publisher settings. A release that has
+them but predates the reviewed exception paths of ADR-0372 keeps publishing
+after a code-only rollback, and it cannot publish a repair of the asyncpg
+termination replay. That incident has no application frame, so its receipt
+carries the reviewed target as `repair_path` and no location. The earlier
+publisher derives the target from the location alone and refuses the draft at
+its file-set check, before it publishes or looks for an outstanding write. The
+refusal writes nothing to `dev-veetbot`. It settles the draft as
+`ops.repair.branch_blocked` and returns it, and a later release does not
+publish it again by itself. Before such a rollback, let a queued repair of
+that replay publish. After one, if a refused draft had a ref update
+outstanding, look for its commit in the `dev-veetbot` history.
+
 Allow the App to
 create and fast-forward the exact `dev-veetbot` ref. Apply a separate ruleset
 that prohibits force updates and deletion on that ref for every actor, including
