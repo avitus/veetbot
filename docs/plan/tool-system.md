@@ -2700,8 +2700,10 @@ logged as `MCP sign-in alert could not be queued` and Settings shows
 process that stops between the two steps sends none and logs nothing, and no
 intent is kept to retry from, because keeping one would tie the sign-out to
 the outbox again. The fallback is the state itself, `sign_in_required` in
-Settings and `tool.auth_failed` on the next call. The alert is skipped when
-the row already holds a sign-in again by the time it is queued.
+Settings and `tool.auth_failed` on the next call. The alert is queued only
+while the row is exactly as that sign-out left it: a sign-in begun or made
+since, even one already signed out again, or a removal, means the owner has
+acted and the alert is skipped.
 
 An alert names one sign-in and can reach a device after the owner has
 replaced that sign-in. The notify role reads no MCP rows, so it cannot

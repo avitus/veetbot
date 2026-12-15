@@ -845,11 +845,12 @@ async def test_an_alert_that_cannot_be_queued_does_not_undo_the_sign_out(
     assert "the outbox is unavailable" not in caplog.text.split("MCP sign-in alert")[0]
 
 
-async def test_an_ended_alert_is_not_queued_once_the_owner_has_signed_in_again() -> None:
-    """The alert follows the sign-out in its own step; a replacement can land between them."""
+async def test_an_ended_alert_is_queued_only_for_the_sign_out_it_follows() -> None:
+    """The alert follows the sign-out in its own step; the row can move on between them."""
     gateway = FakeGateway()
+    clock = FixedClock(NOW)
     async with (
-        _composition(gateway=gateway) as composition,
+        _composition(gateway=gateway, clock=clock) as composition,
         _client(composition) as client,
     ):
         service = composition.services.mcp_servers
@@ -861,18 +862,33 @@ async def test_an_ended_alert_is_not_queued_once_the_owner_has_signed_in_again()
         await _signed_in(client)
         async with composition.uow_factory() as uow:
             ended = await uow.mcp_servers.get_authorization(TENANT, "docs")
-        assert ended is not None and ended.signed_in
+            assert ended is not None and ended.signed_in
+            # What a refused refresh commits: the same row, signed out.
+            left = service._signed_out(ended)
+            await uow.mcp_servers.put_authorization(left)
 
-        # The row holds a sign-in when the alert's turn comes: the replacement.
-        await service._alert_sign_in_ended(ended)
+        # The owner signs in again before the alert's turn comes.
+        clock.advance(timedelta(minutes=1))
+        await _signed_in(client)
+        await service._alert_sign_in_ended(ended, left)
         replaced = await _alerts(composition)
 
+        # And signs out of that replacement: the row is signed out again, but it
+        # is no longer the sign-out the alert was for.
+        clock.advance(timedelta(minutes=1))
         await client.delete("/v1/mcp-servers/docs/sign-in")
-        await service._alert_sign_in_ended(ended)
-        signed_out = await _alerts(composition)
+        await service._alert_sign_in_ended(ended, left)
+        replaced_and_signed_out = await _alerts(composition)
+
+        # Untouched since the refusal, the row still owes its alert.
+        async with composition.uow_factory() as uow:
+            await uow.mcp_servers.put_authorization(left)
+        await service._alert_sign_in_ended(ended, left)
+        untouched = await _alerts(composition)
 
     assert replaced == []
-    assert signed_out == [("ops_alert", "mcp_sign_in", "ops.mcp_sign_in.ended.docs")]
+    assert replaced_and_signed_out == []
+    assert untouched == [("ops_alert", "mcp_sign_in", "ops.mcp_sign_in.ended.docs")]
 
 
 async def test_a_recovered_renewal_belongs_to_whoever_authorized_that_attempt(

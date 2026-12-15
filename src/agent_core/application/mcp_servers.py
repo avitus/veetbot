@@ -805,6 +805,7 @@ class MCPServerSettingsService:
         """A current token; PermissionError when there is no sign-in to use."""
         signed_out: str | None = None
         ended: MCPServerAuthorization | None = None
+        left: MCPServerAuthorization | None = None
         async with self._uow_factory() as uow:
             authorization = await uow.mcp_servers.get_authorization(
                 tenant_id, server_id, for_update=True
@@ -839,7 +840,8 @@ class MCPServerSettingsService:
                         refresh_token=refresh_token.reveal(),
                     )
                 except MCPGrantRejectedError:
-                    await uow.mcp_servers.put_authorization(self._signed_out(authorization))
+                    left = self._signed_out(authorization)
+                    await uow.mcp_servers.put_authorization(left)
                     ended = authorization
                     signed_out = "MCP sign-in was rejected"
                 except MCPServerUnavailableError:
@@ -856,12 +858,18 @@ class MCPServerSettingsService:
         # Raised only once the sign-out has committed; raising inside the unit of
         # work would roll it back and leave a rejected token to be spent again.
         assert signed_out is not None
-        if ended is not None:
-            await self._alert_sign_in_ended(ended)
+        if ended is not None and left is not None:
+            await self._alert_sign_in_ended(ended, left)
         raise PermissionError(signed_out)
 
-    async def _alert_sign_in_ended(self, ended: MCPServerAuthorization) -> None:
+    async def _alert_sign_in_ended(
+        self, ended: MCPServerAuthorization, left: MCPServerAuthorization
+    ) -> None:
         """Tell the owner of a sign-out already committed; best-effort by design.
+
+        ``left`` is the row exactly as that sign-out committed it, and the alert
+        is queued only while the row is still that: the comparison is of the
+        sign-in's generation, not of whether a sign-in happens to be present.
 
         The alert has its own unit of work: an outbox that cannot take it must
         not undo the sign-out, and a refused token must never be offered again.
@@ -873,8 +881,10 @@ class MCPServerSettingsService:
         try:
             async with self._uow_factory() as uow:
                 current = await uow.mcp_servers.get_authorization(ended.tenant_id, ended.server_id)
-                if current is None or current.signed_in:
-                    # Removed, or signed in again already: there is nothing left to do.
+                if current != left:
+                    # The row is no longer the sign-out this alert follows: the server
+                    # was removed, or a sign-in was begun or made since, whether or not
+                    # that one still stands. Its owner already knows.
                     return
                 await self._notify_sign_in(uow, ended, "ended", self._clock.now())
         except Exception:
