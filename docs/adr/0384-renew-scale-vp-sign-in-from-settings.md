@@ -91,10 +91,12 @@ renew the bridge's sign-in from Settings.
    write. The platform names each attempt by its state's hash, and the bridge
    keeps a receipt beside the grant: that name, the time, and the digest of
    the grant's refresh token. The receipt is written before the grant is
-   renamed into place, and each token rotation adds the new digest before the
-   rotated grant is in place. A receipt therefore describes the grant that is
-   there or reports nothing; it cannot describe a grant that was never
-   installed, and a stop between the two writes loses no renewal.
+   renamed into place and keeps, beside the new entry, the entry of the grant
+   still there; each token rotation adds the new digest before the rotated
+   grant is in place. A receipt therefore describes the grant that is there
+   or reports nothing. It cannot describe a grant that was never installed, a
+   renewal that stops before installing its grant erases nothing, and a stop
+   between the two writes loses no renewal.
 
    `python -m svp_mcp renew status` reports the receipt's renewal when it
    names the grant in place, and the lifetime. Each sweep asks it, once any

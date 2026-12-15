@@ -26,8 +26,8 @@ from svp_mcp.constants import (
 from svp_mcp.credential import (
     exclusive,
     grant_mark,
-    read_receipt,
     read_state,
+    renewal_of,
     replacement,
     write_receipt,
 )
@@ -50,9 +50,9 @@ def status(path: Path) -> dict[str, object]:
     renewal: dict[str, object] = {"attempt": None, "renewed_at": None}
     # Waiting for the lock means a completion in flight has finished either way.
     with exclusive(path):
-        receipt = read_receipt(path)
-        if receipt is not None and grant_mark(read_state(path)) in receipt["grants"]:
-            renewal = {"attempt": receipt["attempt"], "renewed_at": receipt["renewed_at"]}
+        recorded = renewal_of(path, read_state(path))
+        if recorded is not None:
+            renewal = {"attempt": recorded["attempt"], "renewed_at": recorded["renewed_at"]}
     return {**renewal, "sign_in_lifetime_seconds": GRANT_LIFETIME_SECONDS}
 
 
@@ -133,7 +133,7 @@ def complete(
     # Refused before the lock file is made: there is no grant here to renew.
     read_state(path)
     with exclusive(path):
-        read_state(path)
+        in_place = read_state(path)
         # The code is single-use, so the file that will hold its grant comes first.
         with replacement(path) as publish:
             grant = oauth.exchange(
@@ -155,8 +155,14 @@ def complete(
                 "expires_at": expires_at,
             }
             renewed: dict[str, object] = {"attempt": attempt, "renewed_at": float(clock())}
-            # The receipt goes first and names the grant it is for. Stopped here,
-            # it names a grant that is not in place and reports nothing.
-            write_receipt(path, {**renewed, "grants": [grant_mark(state)]})
+            # The receipt goes first and names the grant it is for. It keeps the
+            # entry of the grant still in place beside the new one: stopped here,
+            # that grant is reported as before and the new entry names nothing.
+            mark = grant_mark(state)
+            kept = renewal_of(path, in_place)
+            if kept is not None and mark in kept["grants"]:
+                # The same grant issued again: one entry can name it, the newer.
+                kept = None
+            write_receipt(path, [*([] if kept is None else [kept]), {**renewed, "grants": [mark]}])
             publish(state)
     return renewed

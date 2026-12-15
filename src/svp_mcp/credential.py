@@ -11,7 +11,7 @@ import secrets
 import stat
 import threading
 import time
-from collections.abc import Callable, Iterator, Mapping
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager, suppress
 from pathlib import Path
 from typing import Any
@@ -173,24 +173,10 @@ def _receipt_path(path: Path) -> Path:
     return path.with_name(path.name + ".renewal")
 
 
-def read_receipt(path: Path) -> dict[str, Any] | None:
-    """Read the renewal receipt beside the grant, or nothing if it cannot be trusted."""
-
-    try:
-        with os.fdopen(os.open(_receipt_path(path), os.O_RDONLY | os.O_NOFOLLOW), "rb") as stream:
-            metadata = os.fstat(stream.fileno())
-            if (
-                not stat.S_ISREG(metadata.st_mode)
-                or metadata.st_mode & 0o077
-                or metadata.st_size > _MAXIMUM_RECEIPT_BYTES
-            ):
-                return None
-            receipt = json.loads(stream.read(_MAXIMUM_RECEIPT_BYTES + 1))
-    except (OSError, ValueError, UnicodeError):
+def _receipt_entry(entry: object) -> dict[str, Any] | None:
+    if not isinstance(entry, dict) or set(entry) != {"attempt", "renewed_at", "grants"}:
         return None
-    if not isinstance(receipt, dict) or set(receipt) != {"attempt", "renewed_at", "grants"}:
-        return None
-    attempt, renewed_at, grants = receipt["attempt"], receipt["renewed_at"], receipt["grants"]
+    attempt, renewed_at, grants = entry["attempt"], entry["renewed_at"], entry["grants"]
     if (
         not isinstance(attempt, str)
         or not 1 <= len(attempt) <= 128
@@ -212,14 +198,48 @@ def read_receipt(path: Path) -> dict[str, Any] | None:
     return {"attempt": attempt, "renewed_at": renewed_at, "grants": list(grants)}
 
 
-def write_receipt(path: Path, receipt: Mapping[str, Any]) -> bool:
+def read_receipt(path: Path) -> list[dict[str, Any]]:
+    """Read the renewals recorded beside the grant; none if the file cannot be trusted.
+
+    At most two are kept: the one whose grant is in place, and one being installed.
+    """
+
+    try:
+        with os.fdopen(os.open(_receipt_path(path), os.O_RDONLY | os.O_NOFOLLOW), "rb") as stream:
+            metadata = os.fstat(stream.fileno())
+            if (
+                not stat.S_ISREG(metadata.st_mode)
+                or metadata.st_mode & 0o077
+                or metadata.st_size > _MAXIMUM_RECEIPT_BYTES
+            ):
+                return []
+            receipt = json.loads(stream.read(_MAXIMUM_RECEIPT_BYTES + 1))
+    except (OSError, ValueError, UnicodeError):
+        return []
+    if not isinstance(receipt, dict) or set(receipt) != {"renewals"}:
+        return []
+    renewals = receipt["renewals"]
+    if not isinstance(renewals, list) or not 1 <= len(renewals) <= 2:
+        return []
+    entries = [_receipt_entry(entry) for entry in renewals]
+    return [] if any(entry is None for entry in entries) else [e for e in entries if e]
+
+
+def renewal_of(path: Path, state: Mapping[str, Any]) -> dict[str, Any] | None:
+    """The recorded renewal that names this grant, or a rotation of it."""
+
+    mark = grant_mark(state)
+    return next((entry for entry in read_receipt(path) if mark in entry["grants"]), None)
+
+
+def write_receipt(path: Path, renewals: Sequence[Mapping[str, Any]]) -> bool:
     """Replace the receipt atomically; a receipt that cannot be written is only missing."""
 
     target = _receipt_path(path)
     temporary = target.with_name(f"{target.name}.{secrets.token_hex(8)}.tmp")
     try:
         descriptor = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
-        _write(descriptor, receipt)
+        _write(descriptor, {"renewals": [dict(renewal) for renewal in renewals]})
         os.replace(temporary, target)
     except OSError:
         with suppress(OSError):
@@ -287,11 +307,11 @@ class CredentialStore:
             # A renewal's receipt names its grant by the refresh token, which has
             # just rotated. The receipt learns the new name before the new grant
             # is in place, so it describes whichever of the two is there.
-            receipt = read_receipt(self._path)
-            if receipt is not None and grant_mark(state) in receipt["grants"]:
+            renewal = renewal_of(self._path, state)
+            if renewal is not None:
                 write_receipt(
                     self._path,
-                    {**receipt, "grants": [grant_mark(state), grant_mark(updated)]},
+                    [{**renewal, "grants": [grant_mark(state), grant_mark(updated)]}],
                 )
             publish(updated)
         return updated

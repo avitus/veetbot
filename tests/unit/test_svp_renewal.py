@@ -34,6 +34,7 @@ CALLBACK = "https://api.example.test/v1/mcp-oauth/callback"
 SECOND = "-".join(("refresh", "second"))
 THIRD = "-".join(("refresh", "third"))
 NEWER = "-".join(("refresh", "newer"))
+_ENTRY = '{"attempt": "a", "renewed_at": 1, "grants": ["' + "0" * 64 + '"]}'
 NO_RENEWAL = {
     "attempt": None,
     "renewed_at": None,
@@ -357,18 +358,22 @@ def test_only_the_latest_renewal_is_remembered(tmp_path: Path) -> None:
         "not json",
         "[]",
         '{"attempt": "a"}',
-        '{"attempt": 7, "renewed_at": 1, "grants": []}',
-        '{"attempt": "a", "renewed_at": 1, "grants": ["not-a-digest"]}',
-        '{"attempt": "a", "renewed_at": 1, "grants": "' + "0" * 64 + '"}',
+        '{"renewals": []}',
+        '{"renewals": [{"attempt": 7, "renewed_at": 1, "grants": []}]}',
+        '{"renewals": [{"attempt": "a", "renewed_at": 1, "grants": ["not-a-digest"]}]}',
+        '{"renewals": [{"attempt": "a", "renewed_at": 1, "grants": "' + "0" * 64 + '"}]}',
+        '{"renewals": [' + ", ".join([_ENTRY] * 3) + "]}",
         "x" * 5000,
     ],
     ids=[
         "not-json",
         "not-an-object",
         "incomplete",
+        "no-renewals",
         "wrong-types",
         "bad-digest",
         "digests-not-a-list",
+        "too-many",
         "oversized",
     ],
 )
@@ -416,12 +421,7 @@ def test_the_receipt_follows_the_grant_through_each_rotation(tmp_path: Path) -> 
     assert renewal.status(path) == {**NO_RENEWAL, "attempt": "attempt-1", "renewed_at": NOW}
 
 
-def test_a_renewal_stopped_before_its_grant_is_in_place_is_not_reported(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """The receipt is written first and names its grant, so it cannot describe another."""
-    path = _grant_file(tmp_path)
-    _complete(Service(), path, attempt="attempt-1")
+def _stop_before_the_grant_is_renamed(monkeypatch: pytest.MonkeyPatch, path: Path) -> Any:
     replace = os.replace
 
     def stopped(source: Any, target: Any) -> None:
@@ -430,12 +430,47 @@ def test_a_renewal_stopped_before_its_grant_is_in_place_is_not_reported(
         replace(source, target)
 
     monkeypatch.setattr(os, "replace", stopped)
+    return replace
+
+
+def test_a_renewal_stopped_before_its_grant_is_in_place_is_not_reported(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The receipt is written first and names its grant, so it cannot describe another."""
+    path = _grant_file(tmp_path)
+    replace = _stop_before_the_grant_is_renamed(monkeypatch, path)
+    with pytest.raises(SvpError, match=r"^svp\.credential_invalid$"):
+        _complete(Service(), path, attempt="attempt-1")
+    monkeypatch.setattr(os, "replace", replace)
+
+    assert read_state(path) == ENDED
+    assert renewal.status(path) == NO_RENEWAL
+
+
+def test_a_stopped_renewal_does_not_erase_the_one_still_in_place(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The first renewal's grant stays installed, so its receipt must stay readable."""
+    path = _grant_file(tmp_path)
+    _complete(Service(), path, attempt="attempt-1")
+    replace = _stop_before_the_grant_is_renamed(monkeypatch, path)
     with pytest.raises(SvpError, match=r"^svp\.credential_invalid$"):
         _complete(Service(refresh_token=NEWER), path, attempt="attempt-2")
     monkeypatch.setattr(os, "replace", replace)
 
     assert read_state(path)["refresh_token"] == "refresh-new"
-    assert renewal.status(path) == NO_RENEWAL
+    assert renewal.status(path) == {**NO_RENEWAL, "attempt": "attempt-1", "renewed_at": NOW}
+
+    # The grant in place still rotates with its receipt, and a later renewal replaces both.
+    store = CredentialStore(
+        path, http=_http(Service(refresh_token=SECOND)), clock=lambda: NOW + 86_400
+    )
+    store.access_token()
+    assert read_state(path)["refresh_token"] == SECOND
+    assert renewal.status(path)["attempt"] == "attempt-1"
+    _complete(Service(refresh_token=THIRD), path, attempt="attempt-3")
+    assert renewal.status(path)["attempt"] == "attempt-3"
+    assert len(json.loads((tmp_path / "svp.json.renewal").read_text())["renewals"]) <= 2
 
 
 def test_a_rotation_stopped_before_its_grant_is_in_place_keeps_the_receipt(
@@ -445,14 +480,7 @@ def test_a_rotation_stopped_before_its_grant_is_in_place_keeps_the_receipt(
     _complete(Service(), path)
     rotating = Service(refresh_token=SECOND)
     store = CredentialStore(path, http=_http(rotating), clock=lambda: NOW + 86_400)
-    replace = os.replace
-
-    def stopped(source: Any, target: Any) -> None:
-        if Path(target) == path:
-            raise OSError("stopped before the grant was renamed into place")
-        replace(source, target)
-
-    monkeypatch.setattr(os, "replace", stopped)
+    replace = _stop_before_the_grant_is_renamed(monkeypatch, path)
     with pytest.raises(SvpError, match=r"^svp\.credential_invalid$"):
         store.access_token()
     monkeypatch.setattr(os, "replace", replace)

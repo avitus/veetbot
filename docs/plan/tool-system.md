@@ -2595,15 +2595,18 @@ ADR-0384 opens verifiers only under `verifier`, so after a code-only rollback
 a pending attempt fails there before any token request.
 
 `attempt` is the hash of the attempt's state. The receipt, `<file>.renewal`,
-is owner-only and holds exactly `attempt`, `renewed_at` and `grants`: one or
-two SHA-256 digests of a refresh token. `complete` writes it with the new
-grant's digest before it renames the new state file into place. A refresh
-that finds its own grant named there rewrites the receipt with the old and
-the new digest before it renames the rotated state. `status` reports the
-receipt's renewal only when the digest of the refresh token now in the state
-file is one of `grants`. A stop between the two writes of either operation
-therefore leaves a receipt that is still right or that reports nothing, and a
-grant installed any other way has no renewal. A receipt that cannot be
+is owner-only and holds `renewals`: one or two entries, each exactly
+`attempt`, `renewed_at` and `grants`, where `grants` is one or two SHA-256
+digests of a refresh token. `complete` writes the receipt before it renames
+the new state file into place: the entry that names the grant still in
+place, if there is one, and a new entry with the new grant's digest. A
+refresh that finds its own grant named there rewrites the receipt as that one
+entry with the old and the new digest before it renames the rotated state.
+`status` reports the entry whose `grants` include the digest of the refresh
+token now in the state file. A stop between the two writes of either
+operation therefore leaves the grant in place still described: a renewal
+that never installed its grant erases nothing, and a grant installed any
+other way has no renewal. A receipt that cannot be
 written does not stop a renewal or a rotation. The receipt is not part of the
 state file, whose members an earlier release checks exactly.
 
