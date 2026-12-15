@@ -78,6 +78,11 @@ def _state_hash(state: str) -> str:
     return hashlib.sha256(state.encode("ascii")).hexdigest()
 
 
+def _renewal_key(tenant_id: str, server_id: str, attempt: str) -> str:
+    """Name the record of who authorized one bridge renewal attempt (ADR-0384)."""
+    return f"settings.mcp_servers.renewal_started:{tenant_id}:{server_id}:{attempt}"
+
+
 def _pkce() -> tuple[str, str]:
     verifier = secrets.token_urlsafe(64)
     digest = hashlib.sha256(verifier.encode("ascii")).digest()
@@ -545,6 +550,21 @@ class MCPServerSettingsService:
                     }
                 )
             )
+            if bridge is not None and refused is None:
+                # Who authorized this attempt, kept apart from the row: a later
+                # begin replaces the row's pending owner, and the sweep may still
+                # have to record this attempt from the bridge's receipt.
+                await uow.process_events.append(
+                    ProcessEvent(
+                        id=self._ids.new_id(),
+                        event_type="settings.mcp_servers.renewal_started",
+                        actor_type="principal",
+                        actor_id=pending.pending_principal_id,
+                        payload={"tenant_id": pending.tenant_id, "server_id": pending.server_id},
+                        derivation_key=_renewal_key(pending.tenant_id, pending.server_id, attempt),
+                        created_at=now,
+                    )
+                )
         server_id = pending.server_id
         if refused is not None:
             return server_id, refused
@@ -726,6 +746,13 @@ class MCPServerSettingsService:
                 signed_in_by = self._renewal_owner(current)
                 if unrecorded:
                     assert renewal is not None
+                    # The owner who authorized the attempt the receipt names, where
+                    # that was recorded; the row's own owner may be a later one.
+                    started = await uow.process_events.get_by_derivation(
+                        _renewal_key(self._tenant_id, server_id, renewal.attempt)
+                    )
+                    if started is not None and started.actor_id is not None:
+                        signed_in_by = started.actor_id
                     update["signed_in_at"] = renewal.renewed_at
                     update["signed_in_by"] = signed_in_by
                     if current.pending_state_hash is None:

@@ -875,6 +875,50 @@ async def test_an_ended_alert_is_not_queued_once_the_owner_has_signed_in_again()
     assert signed_out == [("ops_alert", "mcp_sign_in", "ops.mcp_sign_in.ended.docs")]
 
 
+async def test_a_recovered_renewal_belongs_to_whoever_authorized_that_attempt(
+    tmp_path: Path,
+) -> None:
+    """One owner's renewal is installed and unheard; another then begins and never finishes."""
+    clock = FixedClock(NOW)
+    bridge = FakeBridge(lost_answer=True)
+    second_owner = Principal(
+        tenant_id=TENANT,
+        principal_id="second-user",
+        roles={"user"},
+        scopes={"settings.read", "settings.write"},
+    )
+    async with _svp(tmp_path, bridge, clock=clock) as (composition, client):
+        service = composition.services.mcp_servers
+        assert service is not None
+        first = await _begin(client)
+        await client.get("/v1/mcp-oauth/callback", params={"state": first, "code": "code-1"})
+        clock.advance(timedelta(minutes=1))
+        await service.begin_sign_in(second_owner, "svp_read", data_use_confirmed=True)
+
+        clock.advance(timedelta(minutes=6))
+        await service.sweep_sign_ins()
+        async with composition.uow_factory() as uow:
+            authorization = await uow.mcp_servers.get_authorization(TENANT, "svp_read")
+            events = await uow.process_events.list("settings.mcp_servers.signed_in")
+            started = await uow.process_events.list("settings.mcp_servers.renewal_started")
+
+    assert len(bridge.completed) == 1
+    assert authorization is not None
+    assert authorization.signed_in_at == NOW
+    # The grant in place was authorized by the first owner, not by the last to begin.
+    assert authorization.signed_in_by == "local-user"
+    assert [event.actor_id for event in events] == ["local-user"]
+    # The second owner's attempt is still open and still theirs.
+    assert authorization.pending_state_hash is not None
+    assert authorization.pending_principal_id == "second-user"
+    # What ties an attempt to its owner names the attempt by its hash, never its state.
+    assert [(event.actor_id, event.payload) for event in started] == [
+        ("local-user", {"tenant_id": TENANT, "server_id": "svp_read"})
+    ]
+    assert first not in started[0].derivation_key
+    assert hashlib.sha256(first.encode("ascii")).hexdigest() in started[0].derivation_key
+
+
 async def test_a_renewal_the_platform_heard_of_is_not_recorded_twice(tmp_path: Path) -> None:
     clock = FixedClock(NOW)
     async with _svp(tmp_path, FakeBridge(), clock=clock) as (composition, client):

@@ -2600,7 +2600,8 @@ progress, so a callback still exchanging its code stores nothing. The callback a
 or to `veetbot://mcp-sign-in?outcome=expired` for an unknown state, with a
 fixed HTML body; it reflects nothing from the request. Every response carries
 `Cache-Control: private, no-store`. Each add, access change, removal, sign-in
-and sign-out appends a content-free `settings.mcp_servers.*` process event
+and sign-out, and each bridge renewal whose exchange begins, appends a
+content-free `settings.mcp_servers.*` process event
 naming the server.
 
 

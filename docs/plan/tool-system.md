@@ -2657,10 +2657,19 @@ not the answers, so the answer of an older attempt can arrive after a newer
 renewal was recorded. It then changes neither the time nor the signer and
 appends no event, and the callback still reports `signed_in`.
 
-A recorded renewal needs someone to alert. The row of a bridge keeps the
-owner who last began a renewal, through a refused or failed callback, until a
-renewal is recorded for them, and recording an older attempt leaves that owner
-in place while a different attempt has begun or is exchanging; a refused callback also leaves an earlier
+A recorded renewal belongs to the owner who authorized that attempt. When a
+bridge attempt's state is spent and its exchange begins, the callback appends
+a content-free `settings.mcp_servers.renewal_started` process event whose
+actor is that owner and whose derivation key ends in the attempt's hash. A
+renewal recorded by the sweep is signed in by the actor of the event for the
+attempt the receipt names, so a different owner who began a later attempt
+and never finished it does not take the sign-in or its alerts.
+
+Where no such event exists, the row supplies someone to alert. The row of a
+bridge keeps the owner who last began a renewal, through a refused or failed
+callback, until a renewal is recorded for them, and recording an older attempt
+leaves that owner in place while a different attempt has begun or is
+exchanging; a refused callback also leaves an earlier
 attempt's exchange mark in place. A renewal recorded by the sweep is signed in
 by that owner, else by whoever signed in before, else by the principal the
 process was composed for.
