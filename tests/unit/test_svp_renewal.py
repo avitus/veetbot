@@ -588,6 +588,46 @@ def test_a_renewal_is_dated_after_the_sign_in_the_caller_last_recorded(tmp_path:
     assert later["renewed_at"] == NOW + 60
 
 
+def test_a_renewal_that_cannot_write_its_receipt_installs_nothing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Without the receipt nothing could later say which renewal the grant in place is."""
+    path = _grant_file(tmp_path)
+    replace = os.replace
+
+    def no_receipt(source: Any, target: Any) -> None:
+        if Path(target).name.endswith(".renewal"):
+            raise OSError("no space left for the receipt")
+        replace(source, target)
+
+    monkeypatch.setattr(os, "replace", no_receipt)
+    with pytest.raises(SvpError, match=r"^svp\.credential_invalid$"):
+        _complete(Service(), path)
+    monkeypatch.setattr(os, "replace", replace)
+
+    assert read_state(path) == ENDED
+    assert sorted(entry.name for entry in tmp_path.iterdir()) == ["svp.json", "svp.json.lock"]
+
+
+def test_a_renewal_is_dated_after_every_renewal_the_receipt_remembers(tmp_path: Path) -> None:
+    """A rotation that lost the receipt's thread must not lose the order with it."""
+    path = _grant_file(tmp_path)
+    _complete(Service(), path, attempt="attempt-1", clock=lambda: NOW)
+    # The first renewal's grant rotates and its receipt is not brought along.
+    _grant_file(tmp_path, {**read_state(path), "refresh_token": SECOND, "access_token": "a-2"})
+    assert renewal.status(path) == NO_RENEWAL
+
+    second = _complete(
+        Service(refresh_token=NEWER, access="access-newer"),
+        path,
+        attempt="attempt-2",
+        clock=lambda: NOW - 3600,
+    )
+
+    assert isinstance(second["renewed_at"], float) and second["renewed_at"] > NOW
+    assert renewal.status(path) == {**NO_RENEWAL, **second}
+
+
 def test_a_rotation_stopped_before_its_grant_is_in_place_keeps_the_receipt(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

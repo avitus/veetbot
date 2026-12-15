@@ -2622,12 +2622,15 @@ therefore leaves the grant in place still described: a renewal that never
 installed its grant erases nothing and is never reported, and a grant
 installed any other way has no renewal.
 
-That holds only while the receipt can be written. A receipt that cannot be,
-on a full disk for one, does not stop a renewal or a rotation, and a release
-from before ADR-0384 rotates the grant without the receipt. Either leaves the
-grant in place undescribed, so `status` reports no renewal. The callback's
-own answer still records the renewal. If that was lost as well, what happens
-depends on the row. A row with an earlier sign-in time keeps it, and the owner
+A renewal whose receipt cannot be written installs nothing: `complete` fails
+with `svp.credential_invalid` before it renames the state file, so every
+grant a renewal put in place has a receipt. A rotation is different, because
+there the grant matters more than its description: a rotation whose receipt
+cannot be written, on a full disk for one, goes ahead, and a release from
+before ADR-0384 rotates the grant without the receipt. Either leaves the
+grant in place undescribed, so `status` reports no renewal. The row already
+holds that renewal's time if its callback or a sweep recorded it before the
+rotation. If neither did, what happens depends on the row. A row with an earlier sign-in time keeps it, and the owner
 is warned and shown `sign_in_required` early, never late. A row with no
 sign-in time, which is a first renewal from Settings, has nothing to count
 from: no warning is sent, the status stays `ready`, and the owner learns that
@@ -2645,14 +2648,15 @@ If the platform never reads `complete`'s answer, because the child ran past
 its ninety seconds after replacing the file or the API stopped before its
 write, the row still names the attempt as the one being exchanged. The sweep
 below asks `status` once no attempt can still be running, five minutes after
-the row last changed, and the row follows the bridge. A reported renewal
-later than the row's `signed_in_at` is recorded at the receipt's time for the
-owner who began it, whichever attempt installed it. A lifetime that differs
+the row last changed, and the row follows the bridge. The renewal `status`
+reports is the grant authorized runs are using, so whenever its time differs
+from the row's `signed_in_at`, earlier or later, it is recorded at the
+receipt's time for the owner who began it, whichever attempt installed it. A lifetime that differs
 from the row's replaces it, which restores the member after a release from
 before ADR-0384 rewrote the row without it. An attempt still marked as
 exchanging is cleared. A completion whose answer is read is recorded at the
-receipt's time even if a later attempt has begun. The recorded sign-in only
-moves forward, in the callback as in the sweep: the lock orders the grants,
+receipt's time even if a later attempt has begun. In the callback the
+recorded sign-in only moves forward: the lock orders the grants,
 not the answers, so the answer of an older attempt can arrive after a newer
 renewal was recorded. It then changes neither the time nor the signer and
 appends no event, and the callback reports `superseded` instead of
@@ -2661,10 +2665,12 @@ runs use the other grant.
 
 "Later" is the bridge's ordering, not the wall clock's. Renewals are made one
 at a time under the lock, and `complete` dates a renewal at least a
-millisecond after two things: the entry of the grant it replaces, and
-`not_before`, the sign-in time on the platform's row when the attempt's state
-was spent, or null when the row has none. The second covers a grant in place
-that has no receipt, as after the ceremony. A host clock set back between two
+millisecond after two things: every renewal its receipt remembers, whether
+or not one of them still names the grant in place, and `not_before`, the
+sign-in time on the platform's row when the attempt's state was spent, or
+null when the row has none. The first survives a rotation that did not bring
+the receipt along; the second covers a grant in place that has no receipt at
+all, as after the ceremony. A host clock set back between two
 renewals therefore cannot make the successor look older than its predecessor
 or than the row; its recorded time is then ahead of the clock by at most that
 step, and so are the warnings counted from it.
@@ -2674,9 +2680,12 @@ still there. Before it records anything the callback asks `status` which
 renewal is in place. If the bridge names a different attempt, a later renewal
 has already replaced this one, recorded yet or not: nothing is recorded for
 it and the callback reports `superseded`. If `status` cannot be read, or
-names no renewal, the answer is taken at its word. That check and the answer
-are a moment apart, so `signed_in` means the grant was in place when the
-bridge was last asked.
+names no renewal, the installation is not confirmed to be the grant in place,
+and an unconfirmed answer is treated like one never read: nothing is recorded,
+the callback reports `failed`, and the sweep records the attempt once the
+bridge names it. `signed_in` is therefore reported only for the attempt the
+bridge itself says is in place. That check and the answer are a moment apart,
+so it means in place when the bridge was last asked.
 
 Because renewals are dated in strictly increasing order, an equal time is the
 same renewal. An answer that arrives after the sweep already recorded that

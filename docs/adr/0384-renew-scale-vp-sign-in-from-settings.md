@@ -118,12 +118,14 @@ renew the bridge's sign-in from Settings.
    While the receipt can be written, it therefore describes the grant that is
    there or reports nothing. It cannot describe a grant that was never
    installed, a renewal that stops before installing its grant erases nothing,
-   and a stop between the two writes loses no renewal. The guarantee has two
-   limits, set out under Consequences: a receipt that cannot be written at
-   all, and a rotation made by a release from before this decision. In both,
-   `status` reports no renewal; if the callback's answer was also lost, the
-   row keeps its earlier sign-in time and the owner is warned early, or, with
-   no earlier time, is not warned at all.
+   and a stop between the two writes loses no renewal. A renewal that cannot
+   write its receipt installs nothing, so every grant a renewal put in place
+   has one. The guarantee's limits, set out under Consequences, are about
+   rotation: one whose receipt cannot be written, and one made by a release
+   from before this decision. After either, `status` reports no renewal; if
+   that renewal had not been recorded yet, the row keeps its earlier sign-in
+   time and the owner is warned early, or, with no earlier time, is not
+   warned at all.
 
    The recorded sign-in only moves forward. The bridge's lock orders the
    grants, not the answers, so an older attempt's answer can reach the
@@ -132,7 +134,10 @@ renew the bridge's sign-in from Settings.
    which the app shows as another sign-in being the one in use. The callback
    also asks the bridge which renewal is in place before it records its own,
    so an attempt already replaced by one not yet recorded is `superseded` as
-   well and leaves no record. An answer for the renewal the sweep has already
+   well and leaves no record. `signed_in` is reported only for the attempt
+   the bridge itself names as in place; when the bridge cannot be read or
+   names none, the answer is treated like one never read, reports `failed`,
+   and is left to the sweep. An answer for the renewal the sweep has already
    recorded is that same renewal and reports `signed_in`. "Later" is the bridge's order, not the wall clock's:
    a renewal is dated after the one it replaces and after the sign-in the
    platform last recorded, which the platform passes with the code, even if
@@ -142,8 +147,9 @@ renew the bridge's sign-in from Settings.
    `python -m svp_mcp renew status` reports the receipt's renewal when it
    names the grant in place, and the lifetime. Each sweep asks it, once any
    attempt has had five minutes to finish, and the row follows the bridge. A
-   renewal newer than the recorded one is recorded whichever attempt made it,
-   so an installed renewal survives a later attempt that fails. A lifetime
+   renewal whose time differs from the recorded one is recorded whichever
+   attempt made it, since the bridge names the grant in use; so an installed
+   renewal survives a later attempt that fails. A lifetime
    that differs is corrected, which restores one an earlier release dropped
    when it rewrote the row. An attempt still marked as exchanging is cleared.
    A renewal recovered this way is signed in by the owner who authorized
@@ -221,14 +227,16 @@ bridge processes adopt the new grant at their next token read.
 
 The receipt is a second file beside the grant, not a member of it. An earlier
 release refuses a grant file with a member it does not know, so the grant's
-shape is unchanged and a rollback still reads it. Two limits remain. The first
-is a receipt that could not be written at all, a full disk for one: the
-renewal or rotation goes ahead, since the grant matters more, and `status`
-then reports no renewal. The callback's own answer still records a renewal in
-that case; only a lost answer on top of it leaves the row with its earlier
-sign-in time, or with none after a first renewal. The second is a release from
-before this decision, which rotates the grant without touching the receipt, so
-a renewal not yet acknowledged when a rollback began is not reported after it.
+shape is unchanged and a rollback still reads it. A renewal that cannot write
+its receipt fails and leaves the grant in place alone; the owner signs in
+again once the disk has room. Two limits remain, both about rotation, where
+the grant matters more than its description. The first is a rotation whose
+receipt could not be written, a full disk for one: it goes ahead, and `status`
+then reports no renewal. The second is a release from before this decision,
+which rotates the grant without touching the receipt. Either matters only for
+a renewal that neither its callback nor a sweep had recorded before the
+rotation, which leaves the row with its earlier sign-in time, or with none
+after a first renewal.
 Where the row already holds a sign-in time, the error is on the early side:
 the row shows an older sign-in than the grant in place, so the warning and the
 `sign_in_required` status come before the service ends the sign-in, never

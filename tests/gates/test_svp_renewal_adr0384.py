@@ -1115,22 +1115,65 @@ async def test_an_answer_is_a_sign_in_only_while_its_grant_is_the_one_in_place(
     assert len(events) == 1
 
 
-async def test_a_bridge_that_cannot_say_which_grant_is_in_place_is_taken_at_its_word(
-    tmp_path: Path,
+@pytest.mark.parametrize("unreadable", [True, False], ids=["status-unreadable", "names-none"])
+async def test_an_answer_the_bridge_does_not_confirm_is_left_to_the_sweep(
+    tmp_path: Path, unreadable: bool
 ) -> None:
-    """Without the confirmation, the answer the bridge gave is still the best evidence."""
+    """Installed is not the same as in place; without the second, nothing is claimed."""
+    clock = FixedClock(NOW)
     bridge = FakeBridge()
-    async with _svp(tmp_path, bridge) as (_, client):
+    async with _svp(tmp_path, bridge, clock=clock) as (composition, client):
+        service = composition.services.mcp_servers
+        assert service is not None
         state = await _begin(client)
-        bridge.status_error = MCPServerUnavailableError("unavailable")
+        installed: list[MCPBridgeRenewal | None] = []
+
+        async def the_bridge_cannot_confirm() -> None:
+            if unreadable:
+                bridge.status_error = MCPServerUnavailableError("unavailable")
+            else:
+                installed.append(bridge.renewal)
+                bridge.renewal = None
+
+        bridge.before_answer = the_bridge_cannot_confirm
         callback = await client.get(
             "/v1/mcp-oauth/callback", params={"state": state, "code": "code-1"}
         )
+        unconfirmed = await _row(client)
+
+        # Later the bridge can say that this attempt's grant is the one in place.
         bridge.status_error = None
+        if installed:
+            bridge.renewal = installed[0]
+        clock.advance(timedelta(minutes=6))
+        await service.sweep_sign_ins()
         row = await _row(client)
 
-    assert callback.headers["Location"].endswith("outcome=signed_in")
+    assert callback.headers["Location"].endswith("outcome=failed")
+    assert unconfirmed["signed_in_at"] is None
     assert row["signed_in_at"] == NOW.isoformat().replace("+00:00", "Z")
+
+
+async def test_the_row_follows_the_renewal_the_bridge_says_is_in_place(tmp_path: Path) -> None:
+    """Even one dated no later than the recorded sign-in: the bridge names the grant in use."""
+    clock = FixedClock(NOW)
+    bridge = FakeBridge()
+    async with _svp(tmp_path, bridge, clock=clock) as (composition, client):
+        service = composition.services.mcp_servers
+        assert service is not None
+        await _renewed(client)
+        bridge.renewal = MCPBridgeRenewal(attempt="b" * 64, renewed_at=NOW - timedelta(hours=1))
+        clock.advance(timedelta(hours=2))
+        await service.sweep_sign_ins()
+        await service.sweep_sign_ins()
+        async with composition.uow_factory() as uow:
+            authorization = await uow.mcp_servers.get_authorization(TENANT, "svp_read")
+            events = await uow.process_events.list("settings.mcp_servers.signed_in")
+
+    assert authorization is not None
+    assert authorization.signed_in_at == NOW - timedelta(hours=1)
+    # Once for the renewal, once for the correction, and not again.
+    assert len(events) == 2
 
 
 async def test_a_renewal_the_platform_heard_of_is_not_recorded_twice(tmp_path: Path) -> None:

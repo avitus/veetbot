@@ -595,14 +595,16 @@ class MCPServerSettingsService:
             # The answer says this attempt installed a grant. Whether that grant is
             # still the one in place is a second question, asked of the bridge
             # now: a later renewal may have replaced it before it is recorded.
-            in_place = True
             try:
                 held = (await bridge.status()).renewal
             except (MCPGrantRejectedError, MCPServerUnavailableError):
-                # Unconfirmed, the bridge's own answer is still the best evidence.
                 held = None
-            if held is not None and held.attempt != attempt:
-                in_place = False
+            if held is None:
+                # Installed is not the same as in place. An answer the bridge does
+                # not confirm is treated like one never read: nothing is recorded
+                # or claimed, and the sweep records it once the bridge names it.
+                return server_id, "failed"
+            in_place = held.attempt == attempt
             recorded = await self._record_renewal(
                 pending.tenant_id,
                 server_id,
@@ -772,9 +774,9 @@ class MCPServerSettingsService:
                         update={"sign_in_lifetime_seconds": status.sign_in_lifetime_seconds}
                     )
                 renewal = status.renewal
-                unrecorded = renewal is not None and (
-                    current.signed_in_at is None or renewal.renewed_at > current.signed_in_at
-                )
+                # The bridge names the grant authorized runs are using, so the row
+                # takes its time whenever the two differ, earlier or later.
+                unrecorded = renewal is not None and renewal.renewed_at != current.signed_in_at
                 signed_in_by = self._renewal_owner(current)
                 if unrecorded:
                     assert renewal is not None

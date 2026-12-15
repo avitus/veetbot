@@ -27,6 +27,7 @@ from svp_mcp.constants import (
 from svp_mcp.credential import (
     exclusive,
     grant_mark,
+    read_receipt,
     read_state,
     renewal_of,
     replacement,
@@ -186,12 +187,13 @@ def complete(
             kept = renewal_of(path, in_place)
             renewed_at = float(clock())
             # The lock orders the renewals even when the host clock was set back
-            # between them. A renewal is dated after the one it replaces and
-            # after the sign-in its caller last recorded, which covers a grant
-            # in place that has no receipt, so "later" means "installed later".
+            # between them. A renewal is dated after every renewal the receipt
+            # remembers, whether or not one of them still names the grant in
+            # place, and after the sign-in its caller last recorded, so "later"
+            # means "installed later".
             floors = [
                 float(floor)
-                for floor in (None if kept is None else kept["renewed_at"], not_before)
+                for floor in (*(entry["renewed_at"] for entry in read_receipt(path)), not_before)
                 if isinstance(floor, int | float)
             ]
             if floors and renewed_at <= max(floors):
@@ -200,6 +202,12 @@ def complete(
             # The receipt goes first and names the grant it is for. It keeps the
             # entry of the grant still in place beside the new one: stopped here,
             # that grant is reported as before and the new entry names nothing.
-            write_receipt(path, [*([] if kept is None else [kept]), {**renewed, "grants": [mark]}])
+            if not write_receipt(
+                path, [*([] if kept is None else [kept]), {**renewed, "grants": [mark]}]
+            ):
+                # Nothing could later say which renewal the grant in place is, so
+                # a renewal without its receipt is not installed. A rotation is
+                # different: the grant matters more there than its description.
+                raise SvpError("svp.credential_invalid")
             publish(state)
     return renewed
