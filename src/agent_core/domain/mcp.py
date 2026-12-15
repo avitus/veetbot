@@ -402,6 +402,15 @@ class MCPBridgeSignInStart(BaseModel):
     metadata: MCPAuthorizationMetadata
 
 
+class MCPBridgeRenewal(BaseModel):
+    """The latest renewal a bridge completed, named by the caller's attempt (ADR-0384)."""
+
+    model_config = ConfigDict(frozen=True)
+
+    attempt: str = Field(min_length=1, max_length=128)
+    renewed_at: datetime
+
+
 class MCPProbeResult(BaseModel):
     """What an unauthenticated probe found: an open server, or how to sign in."""
 

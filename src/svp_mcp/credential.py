@@ -158,6 +158,16 @@ def replacement(path: Path) -> Iterator[Callable[[Mapping[str, Any]], None]]:
                 os.unlink(temporary)
 
 
+def _generation(path: Path) -> tuple[int, int, int, int] | None:
+    """Identify the file now at the grant's path; a replacement is always a new file."""
+
+    try:
+        found = os.stat(path, follow_symlinks=False)
+    except OSError:
+        return None
+    return found.st_dev, found.st_ino, found.st_mtime_ns, found.st_size
+
+
 class CredentialStore:
     """Hand out a live access token, refreshing at use and keeping any rotation durable."""
 
@@ -177,6 +187,8 @@ class CredentialStore:
         self._guard = threading.Lock()
         self._token = ""
         self._expires_at = 0.0
+        # Which file the cached token was read from; a renewal replaces it (ADR-0384).
+        self._generation: tuple[int, int, int, int] | None = None
 
     def close(self) -> None:
         if self._owns_http:
@@ -209,11 +221,19 @@ class CredentialStore:
         """Return a token good for at least the skew, never the one just rejected."""
 
         with self._guard:
-            if not self._usable(self._token, self._expires_at, rejected):
+            # A live cached token is still dropped once its grant's file has been
+            # replaced: one `stat` per read, and no file read while nothing changed.
+            if (
+                not self._usable(self._token, self._expires_at, rejected)
+                or _generation(self._path) != self._generation
+            ):
                 with exclusive(self._path):
                     state = read_state(self._path)
                     if not self._usable(state["access_token"], state["expires_at"], rejected):
                         state = self._refreshed(state)
+                    # Read under the lock, where no other holder can replace the file.
+                    generation = _generation(self._path)
                 self._token = state["access_token"]
                 self._expires_at = float(state["expires_at"])
+                self._generation = generation
             return self._token

@@ -2539,7 +2539,9 @@ The service ends each sign-in thirty days after it was made (ADR-0384). With
 owner-added MCP servers enabled (the next section), renew it in the app:
 Settings → MCP servers → `svp_read` → Sign in again. The owner is alerted
 three days before the sign-in ends and again when it has. No file moves and
-no restart is needed. A call that returns `svp.credential_rejected` means the
+no restart is needed. A grant made by the sign-in ceremony has no recorded
+sign-in time, so it is never warned about: renew it once in Settings after
+enabling this, and the alerts start from that renewal. A call that returns `svp.credential_rejected` means the
 sign-in has ended; renew it the same way. Without owner-added servers, or if
 the file itself is lost, repeat steps 1 and 2 with a new file.
 

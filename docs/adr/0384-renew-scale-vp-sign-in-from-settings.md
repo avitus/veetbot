@@ -60,6 +60,13 @@ renew the bridge's sign-in from Settings.
    token, and no Scale VP endpoint, enters core; the import boundary of
    ADR-0153 is unchanged.
 
+   Only the bridge completes this sign-in. The callback refuses an operator
+   row's attempt when its process has no bridge for it, spending the state and
+   exchanging nothing. The verifier is sealed under its own context, so the
+   ordinary callback path cannot open it. That holds for a release from before
+   this decision too: after a code-only rollback, an attempt still pending
+   fails closed instead of putting a Scale VP grant into the platform's store.
+
 3. **Renewal replaces a grant; it never makes the first one.** Both commands
    refuse unless the state file already exists and is valid, so the data-use
    confirmation of the ceremony has always preceded an in-app sign-in. The
@@ -67,13 +74,26 @@ renew the bridge's sign-in from Settings.
    leaves the file as it was. The replacement file is reserved before the
    code is spent, as it is before a refresh.
 
+   A running bridge stops using the old grant at once. It notes which file its
+   cached token came from and checks that with one `stat` before each use, so
+   a token that is still live is dropped when the file has been replaced.
+
 4. **The row records when, not what.** A completed renewal stores
    `signed_in_at` and `signed_in_by` in `mcp_server_authorizations`, with the
    bridge's client id and the authorization server's description as the bridge
    reported it. The token columns stay null. That description carries one new
    optional member, `sign_in_lifetime_seconds`: the bridge reports thirty days
    from a package constant, and the platform does not assume one. A sign-in
-   ends at `signed_in_at` plus that lifetime. The description is the row's
+   ends at `signed_in_at` plus that lifetime.
+
+   The grant can be in place when the platform never read the bridge's answer:
+   the child timed out after replacing the file, or the API stopped before its
+   write. The platform names each attempt by its state's hash, and the bridge
+   writes that name and the time beside the grant as a receipt.
+   `python -m svp_mcp renew status` reports it. An attempt still unacknowledged
+   after five minutes is settled by the sweep: recorded from the receipt when
+   the receipt names it, forgotten otherwise. A completion that succeeds is
+   recorded even when a later attempt has begun, because its grant is in place. The description is the row's
    existing JSON document, so the schema revision does not move and a release
    without this change reads the same rows.
 
@@ -130,8 +150,14 @@ renew the bridge's sign-in from Settings.
 
 The owner renews once every thirty days, from the app, with one Google
 sign-in. A renewal made early simply starts the next thirty days. Running
-bridge processes adopt the new grant at their next token read, because every
-holder re-reads the file under the lock.
+bridge processes adopt the new grant at their next token read.
+
+The receipt is a second file beside the grant, not a member of it. An earlier
+release refuses a grant file with a member it does not know, so the grant's
+shape is unchanged and a rollback still reads it. One window stays open: a
+child stopped between renaming the grant and renaming the receipt leaves a
+renewal that nothing records, and the row then keeps its earlier sign-in time,
+which warns early instead of late.
 
 The grant in production today came from the ceremony and has no row, so it
 shows `ready` and no time until its first renewal from Settings. That renewal

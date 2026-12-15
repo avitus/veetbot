@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import sys
 import textwrap
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -32,6 +33,7 @@ COMPLETE: dict[str, Any] = {
     "client_id": "client-1",
     "code": "code-1",
     "verifier": "verifier-1",
+    "attempt": "attempt-1",
 }
 
 
@@ -94,6 +96,7 @@ async def test_completing_sends_the_code_and_brings_nothing_back(tmp_path: Path)
             "client_id": "client-1",
             "code": "code-1",
             "verifier": "verifier-1",
+            "attempt": "attempt-1",
         }}
         open({str(done)!r}, "w").close()
         print(json.dumps({{"status": "renewed", "access_token": "must-not-be-read"}}))
@@ -163,6 +166,45 @@ async def test_an_implausible_lifetime_is_an_outage(tmp_path: Path, seconds: str
 
     with pytest.raises(MCPServerUnavailableError):
         await bridge.start(**START)
+
+
+async def test_the_latest_renewal_is_read_from_the_bridge(tmp_path: Path) -> None:
+    renewed = _bridge(
+        tmp_path,
+        """
+        assert step == ["renew", "status"], step
+        assert received == {}
+        print(json.dumps({"attempt": "attempt-1", "renewed_at": 1800000000.5}))
+        """,
+    )
+
+    renewal = await renewed.last_renewal()
+
+    assert renewal is not None and renewal.attempt == "attempt-1"
+    assert renewal.renewed_at == datetime.fromtimestamp(1_800_000_000.5, UTC)
+    # Each stand-in replaces the one before it, so the empty case comes second.
+    never = _bridge(tmp_path, "print(json.dumps({'attempt': None, 'renewed_at': None}))\n")
+    assert await never.last_renewal() is None
+
+
+@pytest.mark.parametrize(
+    "receipt",
+    [
+        "{'attempt': 'attempt-1', 'renewed_at': None}",
+        "{'attempt': None, 'renewed_at': 1800000000}",
+        "{'attempt': 7, 'renewed_at': 1800000000}",
+        "{'attempt': 'attempt-1', 'renewed_at': 'today'}",
+        "{'attempt': 'attempt-1', 'renewed_at': True}",
+        "{'attempt': 'attempt-1', 'renewed_at': -1}",
+        "{'attempt': 'attempt-1', 'renewed_at': 1e30}",
+        "{'attempt': 'x' * 129, 'renewed_at': 1800000000}",
+    ],
+)
+async def test_a_receipt_the_platform_cannot_trust_is_an_outage(
+    tmp_path: Path, receipt: str
+) -> None:
+    with pytest.raises(MCPServerUnavailableError):
+        await _bridge(tmp_path, f"print(json.dumps({receipt}))\n").last_renewal()
 
 
 async def test_a_bridge_that_does_not_answer_is_stopped(tmp_path: Path) -> None:

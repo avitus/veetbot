@@ -14,12 +14,14 @@ from urllib.parse import parse_qs, urlsplit
 import httpx
 import pytest
 
-from agent_core.adapters.determinism import FixedClock
+from agent_core.adapters.determinism import FixedClock, SequenceIdFactory
+from agent_core.adapters.sealing import AESGCMSecretSealer
 from agent_core.application.mcp_servers import MCPServerSettingsService
 from agent_core.bootstrap import Composition
 from agent_core.domain.errors import MCPGrantRejectedError, MCPServerUnavailableError
 from agent_core.domain.mcp import (
     MCPAuthorizationMetadata,
+    MCPBridgeRenewal,
     MCPBridgeSignInStart,
     MCPDiscovery,
     ScriptedMCPServer,
@@ -27,6 +29,7 @@ from agent_core.domain.mcp import (
 from tests.gates.test_owner_mcp_servers_adr0255 import (
     CALLBACK,
     ENABLED,
+    KEY,
     NOW,
     TENANT,
     FakeGateway,
@@ -64,13 +67,20 @@ class FakeBridge:
         *,
         start_error: Exception | None = None,
         complete_error: Exception | None = None,
+        lost_answer: bool = False,
+        status_error: Exception | None = None,
         metadata: MCPAuthorizationMetadata = METADATA,
     ) -> None:
         self.start_error = start_error
         self.complete_error = complete_error
+        # The grant is installed and the platform never reads the answer.
+        self.lost_answer = lost_answer
+        self.status_error = status_error
         self.metadata = metadata
         self.started: list[dict[str, Any]] = []
         self.completed: list[dict[str, Any]] = []
+        self.renewal: MCPBridgeRenewal | None = None
+        self.renewed_at = NOW
 
     async def start(
         self, *, redirect_uri: str, client_id: str | None, state: str, challenge: str
@@ -92,7 +102,7 @@ class FakeBridge:
         )
 
     async def complete(
-        self, *, redirect_uri: str, client_id: str, code: str, verifier: str
+        self, *, redirect_uri: str, client_id: str, code: str, verifier: str, attempt: str
     ) -> None:
         self.completed.append(
             {
@@ -100,10 +110,19 @@ class FakeBridge:
                 "client_id": client_id,
                 "code": code,
                 "verifier": verifier,
+                "attempt": attempt,
             }
         )
         if self.complete_error is not None:
             raise self.complete_error
+        self.renewal = MCPBridgeRenewal(attempt=attempt, renewed_at=self.renewed_at)
+        if self.lost_answer:
+            raise MCPServerUnavailableError("the answer was lost")
+
+    async def last_renewal(self) -> MCPBridgeRenewal | None:
+        if self.status_error is not None:
+            raise self.status_error
+        return self.renewal
 
 
 @asynccontextmanager
@@ -213,6 +232,8 @@ async def test_the_callback_hands_the_code_to_the_bridge_and_records_only_the_ti
     (request,) = bridge.completed
     assert request["redirect_uri"] == CALLBACK
     assert request["client_id"] == "client-1" and request["code"] == "code-1"
+    # The platform names the attempt by its state's hash, never by the state.
+    assert request["attempt"] == hashlib.sha256(state.encode("ascii")).hexdigest()
     challenge = base64.urlsafe_b64encode(
         hashlib.sha256(request["verifier"].encode("ascii")).digest()
     )
@@ -406,3 +427,142 @@ async def test_a_refused_refresh_tells_the_owner_the_sign_in_ended() -> None:
         assert await service.sweep_sign_ins() == 0
 
     assert alerts == [("ops_alert", "mcp_sign_in", "ops.mcp_sign_in.ended.docs")]
+
+
+# Only the bridge completes its own sign-in
+
+
+def _settings_without_the_bridge(composition: Composition, gateway: FakeGateway) -> Any:
+    """Another API process over the same store, composed with no bridge at all."""
+    return MCPServerSettingsService(
+        uow_factory=composition.uow_factory,
+        clock=FixedClock(NOW),
+        ids=SequenceIdFactory(),
+        gateway=gateway,
+        sealer=AESGCMSecretSealer.from_text(KEY),
+        callback_url=CALLBACK,
+        tenant_id=TENANT,
+    )
+
+
+async def test_a_process_without_the_bridge_never_exchanges_its_code(tmp_path: Path) -> None:
+    gateway = FakeGateway()
+    async with _svp(tmp_path, FakeBridge()) as (composition, client):
+        state = await _begin(client)
+        outcome = await _settings_without_the_bridge(composition, gateway).complete_sign_in(
+            state, "code-1", None
+        )
+        replayed = await client.get(
+            "/v1/mcp-oauth/callback", params={"state": state, "code": "code-1"}
+        )
+        async with composition.uow_factory() as uow:
+            authorization = await uow.mcp_servers.get_authorization(TENANT, "svp_read")
+
+    assert outcome == ("svp_read", "failed")
+    assert [call for call in gateway.calls if call[0] == "exchange"] == []
+    # The attempt is spent, and no token reached the platform's store.
+    assert replayed.headers["Location"] == "veetbot://mcp-sign-in?outcome=expired"
+    assert authorization is not None
+    assert authorization.access_token_sealed is None
+    assert authorization.refresh_token_sealed is None
+    assert authorization.signed_in_at is None
+
+
+async def test_a_release_before_this_one_cannot_open_the_bridge_verifier(tmp_path: Path) -> None:
+    """ADR-0255's callback opens a verifier under the ordinary context before it exchanges."""
+    async with _svp(tmp_path, FakeBridge()) as (composition, client):
+        await _begin(client)
+        async with composition.uow_factory() as uow:
+            authorization = await uow.mcp_servers.get_authorization(TENANT, "svp_read")
+
+    assert authorization is not None and authorization.pending_verifier_sealed is not None
+    sealer = AESGCMSecretSealer.from_text(KEY)
+    with pytest.raises(PermissionError):
+        sealer.open(authorization.pending_verifier_sealed, f"{TENANT}|svp_read|verifier")
+
+
+# A renewal whose answer was lost is learned from the bridge
+
+
+async def test_a_renewal_the_platform_never_heard_of_is_recorded_by_the_sweep(
+    tmp_path: Path,
+) -> None:
+    clock = FixedClock(NOW)
+    bridge = FakeBridge(lost_answer=True)
+    async with _svp(tmp_path, bridge, clock=clock) as (composition, client):
+        service = composition.services.mcp_servers
+        assert service is not None
+        state = await _begin(client)
+        callback = await client.get(
+            "/v1/mcp-oauth/callback", params={"state": state, "code": "code-1"}
+        )
+        unheard = await _row(client)
+
+        # A completion may still be in flight: nothing is asked for five minutes.
+        clock.advance(timedelta(minutes=4))
+        await service.sweep_sign_ins()
+        early = await _row(client)
+
+        clock.advance(timedelta(minutes=2))
+        await service.sweep_sign_ins()
+        await service.sweep_sign_ins()
+        row = await _row(client)
+        async with composition.uow_factory() as uow:
+            authorization = await uow.mcp_servers.get_authorization(TENANT, "svp_read")
+            events = await uow.process_events.list("settings.mcp_servers.signed_in")
+
+    assert callback.headers["Location"].endswith("outcome=failed")
+    assert unheard["signed_in_at"] is None and early["signed_in_at"] is None
+    # The bridge says when the grant now in place was installed.
+    assert row["signed_in_at"] == NOW.isoformat().replace("+00:00", "Z")
+    assert authorization is not None
+    assert authorization.signed_in_by == "local-user"
+    assert authorization.sign_in_expires_at == NOW + timedelta(days=30)
+    assert authorization.exchanging_state_hash is None
+    assert authorization.pending_principal_id is None
+    assert len(events) == 1
+
+
+@pytest.mark.parametrize("installed_other", [False, True], ids=["nothing", "another-attempt"])
+async def test_an_attempt_the_bridge_did_not_install_is_forgotten(
+    tmp_path: Path, installed_other: bool
+) -> None:
+    clock = FixedClock(NOW)
+    bridge = FakeBridge(complete_error=MCPServerUnavailableError("unavailable"))
+    if installed_other:
+        bridge.renewal = MCPBridgeRenewal(attempt="a" * 64, renewed_at=NOW)
+    async with _svp(tmp_path, bridge, clock=clock) as (composition, client):
+        service = composition.services.mcp_servers
+        assert service is not None
+        state = await _begin(client)
+        await client.get("/v1/mcp-oauth/callback", params={"state": state, "code": "code-1"})
+        clock.advance(timedelta(minutes=6))
+        await service.sweep_sign_ins()
+        async with composition.uow_factory() as uow:
+            authorization = await uow.mcp_servers.get_authorization(TENANT, "svp_read")
+            events = await uow.process_events.list("settings.mcp_servers.signed_in")
+
+    assert authorization is not None
+    assert authorization.signed_in_at is None
+    assert authorization.exchanging_state_hash is None
+    assert authorization.pending_principal_id is None
+    assert events == []
+
+
+async def test_a_bridge_that_cannot_answer_is_asked_again(tmp_path: Path) -> None:
+    clock = FixedClock(NOW)
+    bridge = FakeBridge(lost_answer=True, status_error=MCPServerUnavailableError("unavailable"))
+    async with _svp(tmp_path, bridge, clock=clock) as (composition, client):
+        service = composition.services.mcp_servers
+        assert service is not None
+        state = await _begin(client)
+        await client.get("/v1/mcp-oauth/callback", params={"state": state, "code": "code-1"})
+        clock.advance(timedelta(minutes=6))
+        await service.sweep_sign_ins()
+        waiting = await _row(client)
+        bridge.status_error = None
+        await service.sweep_sign_ins()
+        row = await _row(client)
+
+    assert waiting["signed_in_at"] is None
+    assert row["signed_in_at"] == NOW.isoformat().replace("+00:00", "Z")

@@ -2460,8 +2460,8 @@ credentials refuses `SVP_CREDENTIAL_FILE`.
 for a confidential client registered before 2026-11-06. The package
 refuses a file that is linked, readable by group or other, larger than 64 KiB,
 or shaped differently, with `svp.credential_invalid`. Its directory must be
-writable by the service user, because the package creates a lock file and a
-replacement file beside it.
+writable by the service user, because the package creates a lock file, a
+replacement file and, after a renewal (ADR-0384), a receipt beside it.
 
 **Refresh at use, under a lock.** A token is used while it has more than
 sixty seconds left. Otherwise the package takes an exclusive advisory lock on
@@ -2567,7 +2567,8 @@ reads one JSON object from standard input:
 | Command | Takes | Does | Answers |
 | --- | --- | --- | --- |
 | `python -m svp_mcp renew start` | `redirect_uri`, `client_id` or null, `state`, `challenge` | registers a public client for the redirect unless one is kept | `client_id`, `authorization_url`, `authorization_server` |
-| `python -m svp_mcp renew complete` | `redirect_uri`, `client_id`, `code`, `verifier` | exchanges the code, fetches the document with the new token, replaces the state file | `status` (`renewed`) |
+| `python -m svp_mcp renew complete` | `redirect_uri`, `client_id`, `code`, `verifier`, `attempt` | exchanges the code, fetches the document with the new token, replaces the state file, writes the receipt | `attempt`, `renewed_at` |
+| `python -m svp_mcp renew status` | an empty object | reads the receipt under the lock | `attempt`, `renewed_at`, both null when there is none |
 
 `authorization_server` holds the resource, the issuer, the three endpoints and
 `sign_in_lifetime_seconds`, thirty days, from the package's constants. A
@@ -2585,16 +2586,39 @@ included, as an outage; the callback reports either as `outcome=failed`, and a
 start that fails is `502 mcp_server_unavailable`. The adapter also refuses an
 authorization URL that is not HTTPS at the reported authorization endpoint.
 
+Only the bridge completes this sign-in. The callback treats any row that is
+not owner-managed as its bridge's: a process composed without that bridge
+spends the state and answers `outcome=failed` without an exchange. The
+verifier of such an attempt is sealed under the context `bridge_verifier`, not
+`verifier`, so the ordinary path cannot open it. A release from before
+ADR-0384 opens verifiers only under `verifier`, so after a code-only rollback
+a pending attempt fails there before any token request.
+
+`attempt` is the hash of the attempt's state. After the new state file is in
+place, `complete` writes `<file>.renewal`, owner-only, holding that name and
+the time. If the platform never reads the answer, because the child ran past
+its ninety seconds after replacing the file or the API stopped before its
+write, the row still names the attempt as the one being exchanged. The sweep
+below asks `status` about a row left that way for five minutes. A receipt
+naming the attempt records the sign-in at the receipt's time for the owner who
+began it; any other answer forgets the attempt. A completion whose answer is
+read is recorded even if a later attempt has begun. The receipt is not part of
+the state file, whose members an earlier release checks exactly.
+
 The platform's row for `svp_read` holds the client id, `signed_in_at`,
 `signed_in_by` and, as its `metadata`, the description the bridge reported.
 Its token columns stay null. A sign-in ends at `signed_in_at` plus the
 metadata's `sign_in_lifetime_seconds`; a row without that member, which is
 every owner-added server's, has no known end. No column is added and the
 schema revision does not move. Processes already running adopt the new grant
-at their next token read.
+at their next token read: a holder remembers the device, inode, modification
+time and size of the file its cached token came from, checks them with one
+`stat` before each use, and reads the file again under the lock when they
+differ, or when the file is gone.
 
 **Telling the owner (ADR-0384).** The maintenance worker runs
-`sweep_sign_ins` hourly. A row whose sign-in ends within three days
+`sweep_sign_ins` hourly. It first settles any renewal left unacknowledged, as
+above. A row whose sign-in ends within three days
 enqueues one `ops_alert` for `signed_in_by`, signal `mcp_sign_in`, reason
 `ops.mcp_sign_in.ending.<server_id>`; at or after that time it enqueues
 `ops.mcp_sign_in.ended.<server_id>` and the bridge's row reads

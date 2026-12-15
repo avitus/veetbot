@@ -9,17 +9,21 @@ from __future__ import annotations
 
 import asyncio
 import json
+import math
 from collections.abc import Mapping, Sequence
 from contextlib import suppress
+from datetime import UTC, datetime
 from typing import Any
 from urllib.parse import urlsplit
 
 from pydantic import ValidationError
 
 from agent_core.domain.errors import MCPGrantRejectedError, MCPServerUnavailableError
-from agent_core.domain.mcp import MCPBridgeSignInStart
+from agent_core.domain.mcp import MCPBridgeRenewal, MCPBridgeSignInStart
 
 _MAXIMUM_OUTPUT_BYTES = 65_536
+# Later than any time a renewal could carry: the year 2286.
+_MAXIMUM_TIMESTAMP = 9_999_999_999
 # A bridge's own verdict on this attempt; every other failure is an outage.
 _REFUSALS = frozenset(
     {"arguments_invalid", "credential_rejected", "provider_rejected", "response_invalid"}
@@ -74,7 +78,7 @@ class SubprocessBridgeSignIn:
         return started
 
     async def complete(
-        self, *, redirect_uri: str, client_id: str, code: str, verifier: str
+        self, *, redirect_uri: str, client_id: str, code: str, verifier: str, attempt: str
     ) -> None:
         await self._run(
             "complete",
@@ -83,8 +87,29 @@ class SubprocessBridgeSignIn:
                 "client_id": client_id,
                 "code": code,
                 "verifier": verifier,
+                "attempt": attempt,
             },
         )
+
+    async def last_renewal(self) -> MCPBridgeRenewal | None:
+        answer = await self._run("status", {})
+        attempt, renewed_at = answer.get("attempt"), answer.get("renewed_at")
+        if attempt is None and renewed_at is None:
+            return None
+        if (
+            not isinstance(attempt, str)
+            or isinstance(renewed_at, bool)
+            or not isinstance(renewed_at, int | float)
+            or not math.isfinite(renewed_at)
+            or not 0 <= renewed_at <= _MAXIMUM_TIMESTAMP
+        ):
+            raise MCPServerUnavailableError("bridge sign-in is unavailable")
+        try:
+            return MCPBridgeRenewal(
+                attempt=attempt, renewed_at=datetime.fromtimestamp(renewed_at, UTC)
+            )
+        except ValidationError:
+            raise MCPServerUnavailableError("bridge sign-in is unavailable") from None
 
     async def _run(self, step: str, arguments: Mapping[str, object]) -> dict[str, Any]:
         try:

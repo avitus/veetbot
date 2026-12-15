@@ -143,7 +143,8 @@ def _confirm_disclosure(
 
 _RENEWAL_ARGUMENTS = {
     "start": frozenset({"redirect_uri", "client_id", "state", "challenge"}),
-    "complete": frozenset({"redirect_uri", "client_id", "code", "verifier"}),
+    "complete": frozenset({"redirect_uri", "client_id", "code", "verifier", "attempt"}),
+    "status": frozenset(),
 }
 
 
@@ -162,12 +163,15 @@ def _renew(step: str) -> None:
         path = Path(raw_path)
         if not raw_path or not path.is_absolute():
             raise SvpError("svp.credential_invalid")
-        with _http_client() as http:
-            result = (
-                renewal.start(http, path, **arguments)
-                if step == "start"
-                else renewal.complete(http, path, **arguments)
-            )
+        if step == "status":
+            result = renewal.status(path)
+        else:
+            with _http_client() as http:
+                result = (
+                    renewal.start(http, path, **arguments)
+                    if step == "start"
+                    else renewal.complete(http, path, **arguments)
+                )
     except SvpError as exc:
         raise SystemExit(exc.code) from None
     print(json.dumps(result, sort_keys=True))

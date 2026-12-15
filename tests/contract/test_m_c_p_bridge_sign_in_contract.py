@@ -27,6 +27,13 @@ SERVER = {
 }
 step = sys.argv[-1]
 received = json.loads(sys.stdin.read())
+receipt = __file__ + ".renewal"
+if step == "status":
+    try:
+        print(open(receipt).read())
+    except FileNotFoundError:
+        print(json.dumps({"attempt": None, "renewed_at": None}))
+    sys.exit(0)
 if MODE != "works":
     sys.exit("svp.credential_rejected" if MODE == "refuses" else "svp.provider_unavailable")
 if step == "start":
@@ -38,7 +45,9 @@ if step == "start":
         "authorization_server": SERVER,
     }))
 else:
-    print(json.dumps({"status": "renewed"}))
+    renewed = {"attempt": received["attempt"], "renewed_at": 1800000000.0}
+    open(receipt, "w").write(json.dumps(renewed))
+    print(json.dumps(renewed))
 """
 
 
@@ -63,9 +72,18 @@ async def assert_bridge_sign_in_contract(
     assert kept.client_id == "client-kept"
 
     # A completed renewal brings nothing back: the grant stays with the bridge.
+    assert await bridge.last_renewal() is None
     await bridge.complete(
-        redirect_uri=CALLBACK, client_id=started.client_id, code="code-1", verifier="verifier-1"
+        redirect_uri=CALLBACK,
+        client_id=started.client_id,
+        code="code-1",
+        verifier="verifier-1",
+        attempt="attempt-1",
     )
+    # A caller that never read that answer can still learn which attempt is in place.
+    renewal = await bridge.last_renewal()
+    assert renewal is not None and renewal.attempt == "attempt-1"
+    assert renewal.renewed_at.utcoffset() is not None
 
     for failing, error in (
         (refusing, MCPGrantRejectedError),
@@ -73,8 +91,14 @@ async def assert_bridge_sign_in_contract(
     ):
         with pytest.raises(error):
             await failing.complete(
-                redirect_uri=CALLBACK, client_id="client-1", code="code-1", verifier="verifier-1"
+                redirect_uri=CALLBACK,
+                client_id="client-1",
+                code="code-1",
+                verifier="verifier-1",
+                attempt="attempt-2",
             )
+        # A refused or failed attempt is never reported as the grant in place.
+        assert await failing.last_renewal() is None
 
 
 def _child(tmp_path: Path, mode: str) -> SubprocessBridgeSignIn:

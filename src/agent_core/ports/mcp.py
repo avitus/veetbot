@@ -8,6 +8,7 @@ from typing import Any, Protocol, Self
 from agent_core.domain.credentials import SecretValue
 from agent_core.domain.mcp import (
     MCPAuthorizationMetadata,
+    MCPBridgeRenewal,
     MCPBridgeSignInStart,
     MCPCallResult,
     MCPClientRegistration,
@@ -141,8 +142,14 @@ class MCPBridgeSignIn(Protocol):
     ) -> MCPBridgeSignInStart: ...
 
     async def complete(
-        self, *, redirect_uri: str, client_id: str, code: str, verifier: str
-    ) -> None: ...
+        self, *, redirect_uri: str, client_id: str, code: str, verifier: str, attempt: str
+    ) -> None:
+        """Renew under the caller's name for this attempt; nothing comes back."""
+        ...
+
+    async def last_renewal(self) -> MCPBridgeRenewal | None:
+        """The latest completed renewal, for a caller that never read its answer."""
+        ...
 
 
 class MCPAccessTokens(Protocol):

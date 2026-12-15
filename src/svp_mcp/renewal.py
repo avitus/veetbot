@@ -8,8 +8,14 @@ this package.
 
 from __future__ import annotations
 
+import json
+import math
+import os
+import secrets
+import stat
 import time
 from collections.abc import Callable
+from contextlib import suppress
 from pathlib import Path
 
 import httpx
@@ -26,9 +32,69 @@ from svp_mcp.constants import (
 from svp_mcp.credential import exclusive, read_state, replacement
 from svp_mcp.errors import SvpError
 
+_MAXIMUM_RECEIPT_BYTES = 4096
+_NO_RENEWAL: dict[str, object] = {"attempt": None, "renewed_at": None}
+
 
 def _token(value: object, maximum: int) -> bool:
     return oauth.opaque(value) and isinstance(value, str) and len(value) <= maximum
+
+
+def _receipt_path(path: Path) -> Path:
+    return path.with_name(path.name + ".renewal")
+
+
+def _write_receipt(path: Path, receipt: dict[str, object]) -> None:
+    """Record the renewal beside the grant; the grant itself is already in place."""
+
+    target = _receipt_path(path)
+    temporary = target.with_name(f"{target.name}.{secrets.token_hex(8)}.tmp")
+    try:
+        descriptor = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+        with os.fdopen(descriptor, "wb") as stream:
+            stream.write(json.dumps(receipt, sort_keys=True).encode("utf-8"))
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(temporary, target)
+    except OSError:
+        # A renewal that could not be recorded is still a renewal: the caller
+        # is answered directly, and only a later `status` goes without it.
+        with suppress(OSError):
+            os.unlink(temporary)
+
+
+def status(path: Path) -> dict[str, object]:
+    """Report the latest renewal completed here, for a caller that missed its answer."""
+
+    read_state(path)
+    # Waiting for the lock means a completion in flight has finished either way.
+    with exclusive(path):
+        try:
+            with os.fdopen(
+                os.open(_receipt_path(path), os.O_RDONLY | os.O_NOFOLLOW), "rb"
+            ) as stream:
+                metadata = os.fstat(stream.fileno())
+                if (
+                    not stat.S_ISREG(metadata.st_mode)
+                    or metadata.st_mode & 0o077
+                    or metadata.st_size > _MAXIMUM_RECEIPT_BYTES
+                ):
+                    return dict(_NO_RENEWAL)
+                receipt = json.loads(stream.read(_MAXIMUM_RECEIPT_BYTES + 1))
+        except (OSError, ValueError, UnicodeError):
+            return dict(_NO_RENEWAL)
+    if not isinstance(receipt, dict) or set(receipt) != {"attempt", "renewed_at"}:
+        return dict(_NO_RENEWAL)
+    attempt, renewed_at = receipt["attempt"], receipt["renewed_at"]
+    if (
+        not _token(attempt, 128)
+        or isinstance(renewed_at, bool)
+        or not isinstance(renewed_at, int | float)
+        or not math.isfinite(renewed_at)
+        or renewed_at < 0
+    ):
+        return dict(_NO_RENEWAL)
+    return {"attempt": attempt, "renewed_at": renewed_at}
 
 
 def start(
@@ -85,15 +151,22 @@ def complete(
     client_id: object,
     code: object,
     verifier: object,
+    attempt: object,
     clock: Callable[[], float] = time.time,
 ) -> dict[str, object]:
-    """Exchange the code and replace the grant once the API has accepted the new one."""
+    """Exchange the code and replace the grant once the API has accepted the new one.
+
+    ``attempt`` is the caller's own name for this renewal. It is written beside
+    the grant with the time, so a caller that never read this answer can ask
+    ``status`` whether its attempt is the grant now in place.
+    """
 
     if (
         not oauth.redirect_allowed(redirect_uri)
         or not _token(client_id, 1024)
         or not _token(code, 4096)
         or not _token(verifier, 512)
+        or not _token(attempt, 128)
     ):
         raise SvpError("svp.arguments_invalid")
     assert isinstance(redirect_uri, str) and isinstance(client_id, str)
@@ -124,4 +197,6 @@ def complete(
                     "expires_at": expires_at,
                 }
             )
-    return {"status": "renewed"}
+            renewed: dict[str, object] = {"attempt": attempt, "renewed_at": float(clock())}
+            _write_receipt(path, renewed)
+    return renewed

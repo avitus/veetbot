@@ -109,6 +109,7 @@ def _complete(service: Service, path: Path, **changes: Any) -> dict[str, Any]:
         "client_id": "client-new",
         "code": "code-1",
         "verifier": "verifier-1",
+        "attempt": "attempt-1",
     }
     arguments.update(changes)
     return renewal.complete(_http(service), path, clock=lambda: NOW, **arguments)
@@ -242,8 +243,15 @@ def test_completing_exchanges_the_code_and_replaces_the_grant(tmp_path: Path) ->
         "expires_at": NOW + 86_400,
     }
     assert stat.S_IMODE(path.stat().st_mode) == 0o600
-    assert sorted(entry.name for entry in tmp_path.iterdir()) == ["svp.json", "svp.json.lock"]
-    assert completed == {"status": "renewed"}
+    assert sorted(entry.name for entry in tmp_path.iterdir()) == [
+        "svp.json",
+        "svp.json.lock",
+        "svp.json.renewal",
+    ]
+    assert stat.S_IMODE((tmp_path / "svp.json.renewal").stat().st_mode) == 0o600
+    assert completed == {"attempt": "attempt-1", "renewed_at": NOW}
+    # The receipt lets the platform learn of a renewal whose answer it never read.
+    assert renewal.status(path) == {"attempt": "attempt-1", "renewed_at": NOW}
 
 
 @pytest.mark.parametrize(
@@ -268,12 +276,20 @@ def test_a_failed_renewal_leaves_the_grant_untouched(
     assert raised.value.code == code
     assert read_state(path) == ENDED
     assert sorted(entry.name for entry in tmp_path.iterdir()) == ["svp.json", "svp.json.lock"]
+    assert renewal.status(path) == {"attempt": None, "renewed_at": None}
 
 
 @pytest.mark.parametrize(
     "changes",
-    [{"code": ""}, {"code": "x" * 4097}, {"verifier": "two words"}, {"client_id": None}],
-    ids=["no-code", "long-code", "spaced-verifier", "no-client"],
+    [
+        {"code": ""},
+        {"code": "x" * 4097},
+        {"verifier": "two words"},
+        {"client_id": None},
+        {"attempt": ""},
+        {"attempt": "x" * 129},
+    ],
+    ids=["no-code", "long-code", "spaced-verifier", "no-client", "no-attempt", "long-attempt"],
 )
 def test_a_malformed_completion_is_refused_before_any_request(
     tmp_path: Path, changes: dict[str, Any]
@@ -301,6 +317,64 @@ def test_a_running_server_adopts_the_renewed_grant(tmp_path: Path) -> None:
     assert refused.urls == [TOKEN_ENDPOINT]
 
 
+def test_a_server_holding_a_live_token_stops_using_the_replaced_grant(tmp_path: Path) -> None:
+    """A renewal made before the old sign-in ends: its token is still good, and is dropped."""
+    live = {**ENDED, "access_token": "access-old", "expires_at": NOW + 3600}
+    path = _grant_file(tmp_path, live)
+    silent = Service()
+    store = CredentialStore(path, http=_http(silent), clock=lambda: NOW)
+    assert store.access_token() == "access-old"
+
+    _complete(Service(), path)
+
+    assert store.access_token() == "access-new"
+    assert silent.urls == []
+
+
+def test_only_the_latest_renewal_is_remembered(tmp_path: Path) -> None:
+    path = _grant_file(tmp_path)
+    assert renewal.status(path) == {"attempt": None, "renewed_at": None}
+
+    _complete(Service(), path, attempt="attempt-1")
+    _complete(Service(), path, attempt="attempt-2")
+
+    assert renewal.status(path) == {"attempt": "attempt-2", "renewed_at": NOW}
+
+
+@pytest.mark.parametrize(
+    "receipt",
+    ["not json", "[]", '{"attempt": "a"}', '{"attempt": 7, "renewed_at": 1}', "x" * 5000],
+    ids=["not-json", "not-an-object", "incomplete", "wrong-types", "oversized"],
+)
+def test_a_receipt_that_cannot_be_trusted_reports_no_renewal(tmp_path: Path, receipt: str) -> None:
+    path = _grant_file(tmp_path)
+    marker = tmp_path / "svp.json.renewal"
+    marker.write_text(receipt, encoding="utf-8")
+    os.chmod(marker, 0o600)
+
+    assert renewal.status(path) == {"attempt": None, "renewed_at": None}
+
+
+def test_a_receipt_others_can_read_or_a_link_reports_no_renewal(tmp_path: Path) -> None:
+    path = _grant_file(tmp_path)
+    marker = tmp_path / "svp.json.renewal"
+    marker.write_text('{"attempt": "attempt-1", "renewed_at": 1}', encoding="utf-8")
+    os.chmod(marker, 0o644)
+    assert renewal.status(path) == {"attempt": None, "renewed_at": None}
+
+    marker.unlink()
+    target = tmp_path / "elsewhere"
+    target.write_text('{"attempt": "attempt-1", "renewed_at": 1}', encoding="utf-8")
+    os.chmod(target, 0o600)
+    marker.symlink_to(target)
+    assert renewal.status(path) == {"attempt": None, "renewed_at": None}
+
+
+def test_status_needs_a_grant(tmp_path: Path) -> None:
+    with pytest.raises(SvpError, match=r"^svp\.credential_invalid$"):
+        renewal.status(tmp_path / "missing.json")
+
+
 def test_the_entry_point_reads_standard_input_and_prints_one_json_line(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
@@ -317,6 +391,7 @@ def test_the_entry_point_reads_standard_input_and_prints_one_json_line(
                     "client_id": "client-new",
                     "code": "code-1",
                     "verifier": "verifier-1",
+                    "attempt": "attempt-1",
                 }
             )
         ),
@@ -324,9 +399,16 @@ def test_the_entry_point_reads_standard_input_and_prints_one_json_line(
 
     svp_main.main(["renew", "complete"])
 
-    assert json.loads(capsys.readouterr().out) == {"status": "renewed"}
+    renewed = json.loads(capsys.readouterr().out)
+    assert renewed["attempt"] == "attempt-1" and isinstance(renewed["renewed_at"], float)
     assert read_state(path)["refresh_token"] == "refresh-new"
     assert CREDENTIAL_VARIABLE not in os.environ
+
+    monkeypatch.setenv(CREDENTIAL_VARIABLE, str(path))
+    monkeypatch.setattr("sys.stdin", io.StringIO("{}"))
+    svp_main.main(["renew", "status"])
+
+    assert json.loads(capsys.readouterr().out) == renewed
 
 
 @pytest.mark.parametrize(
