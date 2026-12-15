@@ -2669,6 +2669,15 @@ renewals therefore cannot make the successor look older than its predecessor
 or than the row; its recorded time is then ahead of the clock by at most that
 step, and so are the warnings counted from it.
 
+An answer says that its attempt installed a grant, not that the grant is
+still there. Before it records anything the callback asks `status` which
+renewal is in place. If the bridge names a different attempt, a later renewal
+has already replaced this one, recorded yet or not: nothing is recorded for
+it and the callback reports `superseded`. If `status` cannot be read, or
+names no renewal, the answer is taken at its word. That check and the answer
+are a moment apart, so `signed_in` means the grant was in place when the
+bridge was last asked.
+
 Because renewals are dated in strictly increasing order, an equal time is the
 same renewal. An answer that arrives after the sweep already recorded that
 attempt from its receipt is a repeat, not a replacement: it reports

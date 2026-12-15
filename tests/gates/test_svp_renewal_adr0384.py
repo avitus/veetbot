@@ -152,6 +152,43 @@ class FakeBridge:
         return MCPBridgeStatus(renewal=self.renewal, sign_in_lifetime_seconds=self.lifetime)
 
 
+class GatedBridge(FakeBridge):
+    """Two overlapping renewals, each held before it installs and before it answers."""
+
+    def __init__(self, *, lost: set[int] | None = None) -> None:
+        super().__init__()
+        self.lost = lost or set()
+        self.entered = [asyncio.Event(), asyncio.Event()]
+        self.installed = [asyncio.Event(), asyncio.Event()]
+        # Set to let attempt N install, and then to let its answer through.
+        self.release = [asyncio.Event(), asyncio.Event()]
+        self.answer = [asyncio.Event(), asyncio.Event()]
+        for gate in self.answer:
+            gate.set()
+
+    async def complete(
+        self,
+        *,
+        redirect_uri: str,
+        client_id: str,
+        code: str,
+        verifier: str,
+        attempt: str,
+        not_before: datetime | None,
+    ) -> MCPBridgeRenewal:
+        index = len(self.completed)
+        self.completed.append({"attempt": attempt, "code": code})
+        self.entered[index].set()
+        await self.release[index].wait()
+        installed = MCPBridgeRenewal(attempt=attempt, renewed_at=self.now())
+        self.renewal = installed
+        self.installed[index].set()
+        await self.answer[index].wait()
+        if index in self.lost:
+            raise MCPServerUnavailableError("the answer was lost")
+        return installed
+
+
 @asynccontextmanager
 async def _svp(
     tmp_path: Path,
@@ -754,34 +791,8 @@ async def test_an_older_answer_leaves_the_owner_of_an_attempt_still_exchanging(
 ) -> None:
     """A answers while B is exchanging; B then installs and loses its answer."""
 
-    class Gated(FakeBridge):
-        def __init__(self) -> None:
-            super().__init__()
-            self.entered = [asyncio.Event(), asyncio.Event()]
-            self.release = [asyncio.Event(), asyncio.Event()]
-
-        async def complete(
-            self,
-            *,
-            redirect_uri: str,
-            client_id: str,
-            code: str,
-            verifier: str,
-            attempt: str,
-            not_before: datetime | None,
-        ) -> MCPBridgeRenewal:
-            index = len(self.completed)
-            self.completed.append({"attempt": attempt, "code": code})
-            installed = MCPBridgeRenewal(attempt=attempt, renewed_at=self.now())
-            self.renewal = installed
-            self.entered[index].set()
-            await self.release[index].wait()
-            if index == 1:
-                raise MCPServerUnavailableError("the second answer was lost")
-            return installed
-
     clock = FixedClock(NOW)
-    bridge = Gated()
+    bridge = GatedBridge(lost={1})
     second_owner = Principal(
         tenant_id=TENANT,
         principal_id="second-user",
@@ -810,6 +821,7 @@ async def test_an_older_answer_leaves_the_owner_of_an_attempt_still_exchanging(
         await older
         async with composition.uow_factory() as uow:
             between = await uow.mcp_servers.get_authorization(TENANT, "svp_read")
+        clock.advance(timedelta(minutes=1))
         bridge.release[1].set()
         lost = await newer
 
@@ -820,11 +832,12 @@ async def test_an_older_answer_leaves_the_owner_of_an_attempt_still_exchanging(
 
     assert lost.headers["Location"].endswith("outcome=failed")
     assert between is not None
-    assert between.signed_in_at == NOW and between.signed_in_by == "local-user"
+    assert between.signed_in_at == NOW + timedelta(minutes=1)
+    assert between.signed_in_by == "local-user"
     # The attempt still exchanging keeps the owner who began it.
     assert between.pending_principal_id == "second-user"
     assert authorization is not None
-    assert authorization.signed_in_at == NOW + timedelta(minutes=1)
+    assert authorization.signed_in_at == NOW + timedelta(minutes=2)
     assert authorization.signed_in_by == "second-user"
     assert authorization.pending_principal_id is None
 
@@ -1051,6 +1064,73 @@ async def test_an_answer_that_arrives_after_the_sweep_recorded_it_is_still_a_sig
     assert authorization.signed_in_at == NOW
     assert authorization.exchanging_state_hash is None
     assert len(events) == 1
+
+
+async def test_an_answer_is_a_sign_in_only_while_its_grant_is_the_one_in_place(
+    tmp_path: Path,
+) -> None:
+    """A installs and its answer waits; B installs over it before either is recorded."""
+    clock = FixedClock(NOW)
+    bridge = GatedBridge()
+    bridge.answer[0].clear()
+    bridge.answer[1].clear()
+    async with _svp(tmp_path, bridge, clock=clock) as (composition, client):
+        first = await _begin(client)
+        older = asyncio.create_task(
+            client.get("/v1/mcp-oauth/callback", params={"state": first, "code": "code-1"})
+        )
+        bridge.release[0].set()
+        await asyncio.wait_for(bridge.installed[0].wait(), 10)
+
+        clock.advance(timedelta(minutes=1))
+        second = await _begin(client)
+        newer = asyncio.create_task(
+            client.get("/v1/mcp-oauth/callback", params={"state": second, "code": "code-2"})
+        )
+        bridge.release[1].set()
+        await asyncio.wait_for(bridge.installed[1].wait(), 10)
+
+        # The first answer arrives now: its grant was installed, and is already gone.
+        bridge.answer[0].set()
+        superseded = await older
+        async with composition.uow_factory() as uow:
+            between = await uow.mcp_servers.get_authorization(TENANT, "svp_read")
+        bridge.answer[1].set()
+        current = await newer
+        async with composition.uow_factory() as uow:
+            authorization = await uow.mcp_servers.get_authorization(TENANT, "svp_read")
+            events = await uow.process_events.list("settings.mcp_servers.signed_in")
+
+    assert superseded.headers["Location"] == (
+        "veetbot://mcp-sign-in?server_id=svp_read&outcome=superseded"
+    )
+    # Nothing is recorded for a grant that authorized runs are not using.
+    assert between is not None and between.signed_in_at is None
+    assert current.headers["Location"] == (
+        "veetbot://mcp-sign-in?server_id=svp_read&outcome=signed_in"
+    )
+    assert authorization is not None
+    assert authorization.signed_in_at == NOW + timedelta(minutes=1)
+    assert authorization.exchanging_state_hash is None
+    assert len(events) == 1
+
+
+async def test_a_bridge_that_cannot_say_which_grant_is_in_place_is_taken_at_its_word(
+    tmp_path: Path,
+) -> None:
+    """Without the confirmation, the answer the bridge gave is still the best evidence."""
+    bridge = FakeBridge()
+    async with _svp(tmp_path, bridge) as (_, client):
+        state = await _begin(client)
+        bridge.status_error = MCPServerUnavailableError("unavailable")
+        callback = await client.get(
+            "/v1/mcp-oauth/callback", params={"state": state, "code": "code-1"}
+        )
+        bridge.status_error = None
+        row = await _row(client)
+
+    assert callback.headers["Location"].endswith("outcome=signed_in")
+    assert row["signed_in_at"] == NOW.isoformat().replace("+00:00", "Z")
 
 
 async def test_a_renewal_the_platform_heard_of_is_not_recorded_twice(tmp_path: Path) -> None:

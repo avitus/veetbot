@@ -129,9 +129,11 @@ renew the bridge's sign-in from Settings.
    grants, not the answers, so an older attempt's answer can reach the
    platform after a newer renewal was recorded; it then changes nothing and
    appends no event, and its callback reports `superseded`, not `signed_in`,
-   which the app shows as another sign-in being the one in use. An answer
-   for the renewal the sweep has already recorded is that same renewal and
-   reports `signed_in`. "Later" is the bridge's order, not the wall clock's:
+   which the app shows as another sign-in being the one in use. The callback
+   also asks the bridge which renewal is in place before it records its own,
+   so an attempt already replaced by one not yet recorded is `superseded` as
+   well and leaves no record. An answer for the renewal the sweep has already
+   recorded is that same renewal and reports `signed_in`. "Later" is the bridge's order, not the wall clock's:
    a renewal is dated after the one it replaces and after the sign-in the
    platform last recorded, which the platform passes with the code, even if
    the host clock was set back between them, at the cost of a recorded time

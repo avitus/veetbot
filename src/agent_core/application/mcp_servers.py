@@ -592,6 +592,17 @@ class MCPServerSettingsService:
             except (MCPGrantRejectedError, MCPServerUnavailableError):
                 # The grant may be in place all the same; the sweep asks the bridge.
                 return server_id, "failed"
+            # The answer says this attempt installed a grant. Whether that grant is
+            # still the one in place is a second question, asked of the bridge
+            # now: a later renewal may have replaced it before it is recorded.
+            in_place = True
+            try:
+                held = (await bridge.status()).renewal
+            except (MCPGrantRejectedError, MCPServerUnavailableError):
+                # Unconfirmed, the bridge's own answer is still the best evidence.
+                held = None
+            if held is not None and held.attempt != attempt:
+                in_place = False
             recorded = await self._record_renewal(
                 pending.tenant_id,
                 server_id,
@@ -599,6 +610,7 @@ class MCPServerSettingsService:
                 # The bridge's own time, so its receipt and this row agree exactly.
                 renewal.renewed_at,
                 pending.pending_principal_id,
+                in_place=in_place,
             )
             if recorded is None:
                 return server_id, "failed"
@@ -669,12 +681,16 @@ class MCPServerSettingsService:
         attempt: str,
         renewed_at: datetime,
         principal_id: str | None,
+        *,
+        in_place: bool = True,
     ) -> bool | None:
         """Acknowledge a grant the bridge installed; the recorded sign-in only moves forward.
 
         True when this renewal is the recorded sign-in, whether this call made it
         so or the sweep already had from the bridge's receipt; False when a later
-        one is; None when the row is gone.
+        one is, or when the bridge says another grant is in place already
+        (``in_place`` false), in which case nothing is recorded for this one;
+        None when the row is gone.
 
         The bridge's lock orders the grants, not the answers: an older
         attempt's answer can arrive after a newer renewal was recorded. That
@@ -687,10 +703,10 @@ class MCPServerSettingsService:
             current = await uow.mcp_servers.get_authorization(tenant_id, server_id, for_update=True)
             if current is None:
                 return None
-            newer = current.signed_in_at is None or renewed_at > current.signed_in_at
+            newer = in_place and (current.signed_in_at is None or renewed_at > current.signed_in_at)
             # Renewals are dated in strictly increasing order, so an equal time is
             # this same renewal, already recorded: a repeat, not a replacement.
-            recorded = newer or current.signed_in_at == renewed_at
+            recorded = in_place and (newer or current.signed_in_at == renewed_at)
             signed_in_by = principal_id or self._renewal_owner(current)
             update: dict[str, object] = {}
             # The row's pending owner may belong to another attempt: one that has
