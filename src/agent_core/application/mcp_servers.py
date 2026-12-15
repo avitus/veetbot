@@ -692,7 +692,9 @@ class MCPServerSettingsService:
         so or the sweep already had from the bridge's receipt; False when a later
         one is, or when the bridge says another grant is in place already
         (``in_place`` false), in which case nothing is recorded for this one;
-        None when the row is gone.
+        None when nothing can be claimed: the row is gone, or another attempt's
+        code is being exchanged, so the bridge's confirmation may already be out
+        of date and the sweep is left to record whichever grant ends up in place.
 
         The bridge's lock orders the grants, not the answers: an older
         attempt's answer can arrive after a newer renewal was recorded. That
@@ -704,6 +706,13 @@ class MCPServerSettingsService:
         async with self._uow_factory() as uow:
             current = await uow.mcp_servers.get_authorization(tenant_id, server_id, for_update=True)
             if current is None:
+                return None
+            if in_place and current.exchanging_state_hash not in (None, attempt):
+                # The bridge named this attempt a moment ago, and another attempt's
+                # exchange has begun since it was asked or before. That one may
+                # have installed already, so this answer confirms nothing: under
+                # the row's lock, either no other exchange is in flight or no
+                # sign-in is claimed.
                 return None
             newer = in_place and (current.signed_in_at is None or renewed_at > current.signed_in_at)
             # Renewals are dated in strictly increasing order, so an equal time is

@@ -135,9 +135,11 @@ renew the bridge's sign-in from Settings.
    also asks the bridge which renewal is in place before it records its own,
    so an attempt already replaced by one not yet recorded is `superseded` as
    well and leaves no record. `signed_in` is reported only for the attempt
-   the bridge itself names as in place; when the bridge cannot be read or
-   names none, the answer is treated like one never read, reports `failed`,
-   and is left to the sweep. An answer for the renewal the sweep has already
+   the bridge itself names as in place, and only if no other attempt's
+   exchange is in flight when the row is written under its lock; when the
+   bridge cannot be read or names none, or another exchange is in flight, the
+   answer is treated like one never read, reports `failed`, and is left to
+   the sweep. An answer for the renewal the sweep has already
    recorded is that same renewal and reports `signed_in`. "Later" is the bridge's order, not the wall clock's:
    a renewal is dated after the one it replaces and after the sign-in the
    platform last recorded, which the platform passes with the code, even if

@@ -2688,8 +2688,17 @@ names no renewal, the installation is not confirmed to be the grant in place,
 and an unconfirmed answer is treated like one never read: nothing is recorded,
 the callback reports `failed`, and the sweep records the attempt once the
 bridge names it. `signed_in` is therefore reported only for the attempt the
-bridge itself says is in place. That check and the answer are a moment apart,
-so it means in place when the bridge was last asked.
+bridge itself says is in place.
+
+The bridge is asked a moment before the row is written, and another renewal
+could install in that moment. So the record is made under the row's lock and
+only if no other attempt's code is being exchanged then. If one is, it may
+have installed already: nothing is recorded or claimed for this attempt, the
+callback reports `failed`, and the sweep records whichever grant the bridge
+names once both are done. `signed_in` therefore means that the bridge named
+this attempt and that, when the row was written, no other renewal had begun
+its exchange. A renewal that begins after that is a later event, and its own
+callback reports it.
 
 Because renewals are dated in strictly increasing order, an equal time is the
 same renewal. An answer that arrives after the sweep already recorded that
@@ -2707,8 +2716,7 @@ and never finished it does not take the sign-in or its alerts.
 Where no such event exists, the row supplies someone to alert. The row of a
 bridge keeps the owner who last began a renewal, through a refused or failed
 callback, until a renewal is recorded for them, and recording an older attempt
-leaves that owner in place while a different attempt has begun or is
-exchanging; a refused callback also leaves an earlier
+leaves that owner in place while a different attempt has begun; a refused callback also leaves an earlier
 attempt's exchange mark in place. A renewal recorded by the sweep is signed in
 by that owner, else by whoever signed in before, else by the principal the
 process was composed for.

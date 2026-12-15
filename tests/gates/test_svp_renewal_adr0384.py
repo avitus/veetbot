@@ -795,7 +795,11 @@ async def test_a_delayed_answer_never_moves_the_sign_in_back(tmp_path: Path) -> 
 async def test_an_older_answer_leaves_the_owner_of_an_attempt_still_exchanging(
     tmp_path: Path,
 ) -> None:
-    """A answers while B is exchanging; B then installs and loses its answer."""
+    """A answers while B is exchanging; B then installs and loses its answer.
+
+    A's answer cannot be confirmed while B's exchange is in flight, so nothing is
+    recorded for A and B's owner stays on the row for the sweep.
+    """
 
     clock = FixedClock(NOW)
     bridge = GatedBridge(lost={1})
@@ -824,7 +828,7 @@ async def test_an_older_answer_leaves_the_owner_of_an_attempt_still_exchanging(
 
         # The older answer arrives while the newer attempt is still exchanging.
         bridge.release[0].set()
-        await older
+        unconfirmed = await older
         async with composition.uow_factory() as uow:
             between = await uow.mcp_servers.get_authorization(TENANT, "svp_read")
         clock.advance(timedelta(minutes=1))
@@ -837,9 +841,9 @@ async def test_an_older_answer_leaves_the_owner_of_an_attempt_still_exchanging(
             authorization = await uow.mcp_servers.get_authorization(TENANT, "svp_read")
 
     assert lost.headers["Location"].endswith("outcome=failed")
+    assert unconfirmed.headers["Location"].endswith("outcome=failed")
     assert between is not None
-    assert between.signed_in_at == NOW + timedelta(minutes=1)
-    assert between.signed_in_by == "local-user"
+    assert between.signed_in_at is None
     # The attempt still exchanging keeps the owner who began it.
     assert between.pending_principal_id == "second-user"
     assert authorization is not None
@@ -1216,6 +1220,51 @@ async def test_a_sweep_never_writes_an_answer_older_than_the_row_it_read(tmp_pat
     assert authorization.signed_in_at == NOW + timedelta(hours=2)
     assert len(events) == 2
     assert alerts == []
+
+
+async def test_a_renewal_replaced_between_its_confirmation_and_its_record_claims_nothing(
+    tmp_path: Path,
+) -> None:
+    """The bridge names A; B then installs before A reaches the row."""
+    clock = FixedClock(NOW)
+    bridge = GatedBridge()
+    bridge.answer[1].clear()
+    async with _svp(tmp_path, bridge, clock=clock) as (composition, client):
+        first = await _begin(client)
+        tasks: list[asyncio.Task[httpx.Response]] = []
+
+        async def another_renewal_installs() -> None:
+            clock.advance(timedelta(minutes=1))
+            second = await _begin(client)
+            tasks.append(
+                asyncio.create_task(
+                    client.get("/v1/mcp-oauth/callback", params={"state": second, "code": "code-2"})
+                )
+            )
+            bridge.release[1].set()
+            await asyncio.wait_for(bridge.installed[1].wait(), 10)
+
+        # Runs after the bridge has told A's callback that A is in place.
+        bridge.after_status_read = another_renewal_installs
+        bridge.release[0].set()
+        earlier = await client.get(
+            "/v1/mcp-oauth/callback", params={"state": first, "code": "code-1"}
+        )
+        async with composition.uow_factory() as uow:
+            between = await uow.mcp_servers.get_authorization(TENANT, "svp_read")
+        bridge.answer[1].set()
+        later = await tasks[0]
+        async with composition.uow_factory() as uow:
+            authorization = await uow.mcp_servers.get_authorization(TENANT, "svp_read")
+            events = await uow.process_events.list("settings.mcp_servers.signed_in")
+
+    # With another exchange in flight the earlier answer cannot be confirmed.
+    assert earlier.headers["Location"].endswith("outcome=failed")
+    assert between is not None and between.signed_in_at is None
+    assert later.headers["Location"].endswith("outcome=signed_in")
+    assert authorization is not None
+    assert authorization.signed_in_at == NOW + timedelta(minutes=1)
+    assert len(events) == 1
 
 
 async def test_a_renewal_the_platform_heard_of_is_not_recorded_twice(tmp_path: Path) -> None:
