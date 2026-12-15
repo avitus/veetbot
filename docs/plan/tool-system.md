@@ -2556,7 +2556,11 @@ owner renews it in Settings. Every other bridge failure is unchanged.
 renew the grant without the ceremony. When owner-added servers are also
 enabled, the row reports `authentication: sign_in` and the sign-in routes of
 *Owner-added servers* accept `svp_read`; access, removal and sign-out still
-answer `409`. The platform makes the state and the PKCE verifier and stores
+answer `409`. Starting a renewal needs the owner's data-use confirmation, as
+the ceremony does: the request must carry `data_use_confirmed: true`, or it
+is `409` before the bridge is asked for anything. An existing grant does not
+show which account the browser will sign in as, and a different one changes
+what every authorized run reads, so each renewal is confirmed. The platform makes the state and the PKCE verifier and stores
 the state's hash and the sealed verifier exactly as it does for an owner-added
 server. Composition gives the Settings service this bridge only when the
 `svp_read` row is composed and the grant's path is configured; a role without
@@ -2577,8 +2581,12 @@ with `svp.credential_invalid` unless the state file exists and is valid, so a
 renewal replaces a grant the ceremony made and never makes the first one.
 `complete` takes the lock, reserves the replacement file, spends the code,
 and renames the new state into place only if the service issued a refresh
-token and the API neither refused the token nor failed; otherwise the file is
-as it was. A registration that issues a secret is refused. A failure is the
+token and the API answered the document request made with the new token with
+`200`. A refused token is `svp.credential_rejected`, an outage
+`svp.provider_unavailable`, a `429` `svp.rate_limited` and any other answer
+`svp.provider_rejected`; in each the file is as it was. The ceremony saves a
+grant whose document is merely missing, but a renewal has a working grant to
+lose and replaces it only on evidence that the new one reads. A registration that issues a secret is refused. A failure is the
 stable code alone on standard error with a non-zero exit. The adapter treats
 `arguments_invalid`, `credential_rejected`, `provider_rejected` and
 `response_invalid` as a refused sign-in and everything else, a timeout

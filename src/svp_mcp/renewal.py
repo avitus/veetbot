@@ -146,7 +146,15 @@ def complete(
             if grant.refresh_token is None:
                 raise SvpError("svp.response_invalid")
             expires_at = clock() + grant.expires_in
-            probe(http, grant.access_token)
+            outcome = probe(http, grant.access_token)
+            if outcome.document_status != 200:
+                # Rate-limited, or no document where it should be: neither shows
+                # that the new grant can read, so the grant in place is kept.
+                raise SvpError(
+                    "svp.rate_limited"
+                    if outcome.document_status == 429
+                    else "svp.provider_rejected"
+                )
             state = {
                 "version": 1,
                 "client_id": client_id,

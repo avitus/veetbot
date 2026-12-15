@@ -179,8 +179,11 @@ async def _row(client: httpx.AsyncClient) -> dict[str, Any]:
     return dict(row)
 
 
+CONFIRMED = {"data_use_confirmed": True}
+
+
 async def _begin(client: httpx.AsyncClient) -> str:
-    started = await client.post("/v1/mcp-servers/svp_read/sign-in")
+    started = await client.post("/v1/mcp-servers/svp_read/sign-in", json=CONFIRMED)
     assert started.status_code == 200, started.text
     return str(parse_qs(urlsplit(started.json()["authorization_url"]).query)["state"][0])
 
@@ -198,10 +201,60 @@ async def test_the_bridge_row_offers_a_sign_in_and_stays_operator_managed(tmp_pa
         assert response.json()["error"]["code"] == "conflict"
 
 
+@pytest.mark.parametrize(
+    "body",
+    [None, {}, {"data_use_confirmed": False}],
+    ids=["no-body", "empty", "declined"],
+)
+async def test_a_renewal_needs_the_data_use_confirmation(
+    tmp_path: Path, body: dict[str, Any] | None
+) -> None:
+    """The browser may sign in as another account; the owner confirms before it opens."""
+    bridge = FakeBridge()
+    async with _svp(tmp_path, bridge) as (composition, client):
+        started = await client.post("/v1/mcp-servers/svp_read/sign-in", json=body)
+        async with composition.uow_factory() as uow:
+            authorization = await uow.mcp_servers.get_authorization(TENANT, "svp_read")
+
+    assert started.status_code == 409, started.text
+    assert started.json()["error"]["code"] == "conflict"
+    # Nothing was registered, stored or sent to the service.
+    assert bridge.started == []
+    assert authorization is None
+
+
+async def test_a_malformed_confirmation_is_refused(tmp_path: Path) -> None:
+    bridge = FakeBridge()
+    async with _svp(tmp_path, bridge) as (_, client):
+        extra = await client.post(
+            "/v1/mcp-servers/svp_read/sign-in", json={**CONFIRMED, "account": "other"}
+        )
+        wrong_type = await client.post(
+            "/v1/mcp-servers/svp_read/sign-in", json={"data_use_confirmed": "yes"}
+        )
+
+    assert extra.status_code == 400 and wrong_type.status_code == 400
+    assert bridge.started == []
+
+
+async def test_an_owner_added_server_needs_no_confirmation(tmp_path: Path) -> None:
+    """Adding the server was the owner's decision; its sign-in route is unchanged."""
+    async with _svp(tmp_path, FakeBridge()) as (_, client):
+        created = await client.post(
+            "/v1/mcp-servers",
+            json={"server_id": "docs", "url": "https://mcp.example.com/mcp", "access": "changes"},
+        )
+        bare = await client.post("/v1/mcp-servers/docs/sign-in")
+        confirmed = await client.post("/v1/mcp-servers/docs/sign-in", json=CONFIRMED)
+
+    assert created.status_code == 201, created.text
+    assert bare.status_code == 200 and confirmed.status_code == 200
+
+
 async def test_starting_asks_the_bridge_for_the_sign_in_page(tmp_path: Path) -> None:
     bridge = FakeBridge()
     async with _svp(tmp_path, bridge) as (composition, client):
-        started = await client.post("/v1/mcp-servers/svp_read/sign-in")
+        started = await client.post("/v1/mcp-servers/svp_read/sign-in", json=CONFIRMED)
         async with composition.uow_factory() as uow:
             authorization = await uow.mcp_servers.get_authorization(TENANT, "svp_read")
 
@@ -282,7 +335,7 @@ async def test_the_client_registered_for_the_callback_is_reused(tmp_path: Path) 
 async def test_a_bridge_that_cannot_start_reports_the_server_unavailable(tmp_path: Path) -> None:
     bridge = FakeBridge(start_error=MCPServerUnavailableError("bridge sign-in is unavailable"))
     async with _svp(tmp_path, bridge) as (composition, client):
-        started = await client.post("/v1/mcp-servers/svp_read/sign-in")
+        started = await client.post("/v1/mcp-servers/svp_read/sign-in", json=CONFIRMED)
         async with composition.uow_factory() as uow:
             authorization = await uow.mcp_servers.get_authorization(TENANT, "svp_read")
 
@@ -334,7 +387,7 @@ async def test_without_owner_server_settings_the_bridge_has_no_sign_in_route(
     tmp_path: Path,
 ) -> None:
     async with _svp(tmp_path, None, owner_settings=False) as (composition, client):
-        started = await client.post("/v1/mcp-servers/svp_read/sign-in")
+        started = await client.post("/v1/mcp-servers/svp_read/sign-in", json=CONFIRMED)
 
     assert started.status_code == 404
     assert composition.services.mcp_servers is None
@@ -722,7 +775,7 @@ async def test_an_older_answer_leaves_the_owner_of_an_attempt_still_exchanging(
         await bridge.entered[0].wait()
 
         clock.advance(timedelta(minutes=1))
-        started = await service.begin_sign_in(second_owner, "svp_read")
+        started = await service.begin_sign_in(second_owner, "svp_read", data_use_confirmed=True)
         second = parse_qs(urlsplit(started.authorization_url).query)["state"][0]
         newer = asyncio.create_task(
             client.get("/v1/mcp-oauth/callback", params={"state": second, "code": "code-2"})

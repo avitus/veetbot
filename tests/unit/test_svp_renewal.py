@@ -276,8 +276,19 @@ def test_completing_exchanges_the_code_and_replaces_the_grant(tmp_path: Path) ->
         (Service(refresh_token=None), "svp.response_invalid"),
         (Service(document_status=401), "svp.credential_rejected"),
         (Service(document_status=503), "svp.provider_unavailable"),
+        # Neither answer shows that the new grant can read anything.
+        (Service(document_status=429), "svp.rate_limited"),
+        (Service(document_status=404), "svp.provider_rejected"),
     ],
-    ids=["code-refused", "token-outage", "no-refresh-token", "api-refuses", "api-outage"],
+    ids=[
+        "code-refused",
+        "token-outage",
+        "no-refresh-token",
+        "api-refuses",
+        "api-outage",
+        "api-rate-limited",
+        "document-missing",
+    ],
 )
 def test_a_failed_renewal_leaves_the_grant_untouched(
     tmp_path: Path, service: Service, code: str

@@ -68,11 +68,28 @@ renew the bridge's sign-in from Settings.
    fails closed instead of putting a Scale VP grant into the platform's store.
 
 3. **Renewal replaces a grant; it never makes the first one.** Both commands
-   refuse unless the state file already exists and is valid, so the data-use
-   confirmation of the ceremony has always preceded an in-app sign-in. The
-   ceremony remains the only way to enable the integration. A failed renewal
-   leaves the file as it was. The replacement file is reserved before the
-   code is spent, as it is before a refresh.
+   refuse unless the state file already exists and is valid. The ceremony
+   remains the only way to enable the integration. A failed renewal leaves the
+   file as it was. The replacement file is reserved before the code is spent,
+   as it is before a refresh.
+
+   **Every renewal is confirmed, as the ceremony is.** An existing grant shows
+   that data use was confirmed once, not that the browser will sign in as the
+   same account: a different one would change what every authorized chat and
+   scheduled run reads. The platform cannot tell the accounts apart, since the
+   tokens are the bridge's and say nothing it may rely on. So a renewal is the
+   same explicit, confirmed operation as the ceremony, whichever account it
+   ends with. The sign-in route refuses a bridge's row with `409` unless the
+   request carries `data_use_confirmed: true`, before anything is registered
+   or sent, and the app shows the data-use notice and sends that only when the
+   owner continues. The notice says to use the same account unless a change is
+   meant.
+
+   **A renewal replaces the grant only on evidence that the new one reads.**
+   `complete` fetches the API document with the new token and requires `200`.
+   A refusal, an outage, a rate limit or a missing document all leave the
+   grant in place as it was; the ceremony's allowance for a document in the
+   wrong place does not apply, because here there is a working grant to lose.
 
    A running bridge stops using the old grant at once. It notes which file its
    cached token came from and checks that with one `stat` before each use, so
@@ -154,7 +171,8 @@ renew the bridge's sign-in from Settings.
 
 8. **The Apple client offers one action on that row.** A built-in row whose
    authentication is `sign_in` shows "Sign in again", or "Sign in" once it has
-   ended. It never shows access, removal or sign-out.
+   ended. Pressing it shows the data-use notice with Continue and Cancel; only
+   Continue starts the sign-in. It never shows access, removal or sign-out.
 
 ## Alternatives
 

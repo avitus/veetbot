@@ -261,6 +261,16 @@ struct UpdateMCPServerAccessBody: Encodable, Equatable {
     let access: MCPServerAccess
 }
 
+/// Sent only when the owner confirmed the data-use notice of a built-in
+/// server's renewal (ADR-0384).
+struct BeginMCPSignInBody: Encodable, Equatable {
+    let dataUseConfirmed: Bool
+
+    enum CodingKeys: String, CodingKey {
+        case dataUseConfirmed = "data_use_confirmed"
+    }
+}
+
 // MARK: - The sign-in callback
 
 public enum MCPSignInOutcome: Hashable, Sendable {

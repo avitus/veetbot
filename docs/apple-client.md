@@ -122,7 +122,9 @@ access (Read-only, Direct messages, or Asks before each call) through `POST /v1/
 or from a pasted configuration; signs in to it in the app through
 `POST /v1/mcp-servers/{id}/sign-in` and an authentication session that returns
 on the `veetbot://mcp-sign-in` callback; signs out; and removes it after a
-confirmation. New chats use a server once it is ready. The group needs
+confirmation. A Built in row that signs in, the Scale VP bridge (ADR-0384),
+offers only Sign in again: it shows a data-use notice, and Continue starts the
+same sign-in with `data_use_confirmed`. New chats use a server once it is ready. The group needs
 `settings.read` and `settings.write`; a server without the routes says the
 feature is not enabled. Integration keys (ADR-0275) lists each saved key by
 label, origin and authentication scheme, never its value, with Copy reference,

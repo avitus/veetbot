@@ -65,7 +65,9 @@ async def test_a_renewal_completes_in_another_process_and_its_end_is_announced(
         ) as app,
         api_client(app) as client,
     ):
-        started = await client.post("/v1/mcp-servers/svp_read/sign-in")
+        started = await client.post(
+            "/v1/mcp-servers/svp_read/sign-in", json={"data_use_confirmed": True}
+        )
         assert started.status_code == 200, started.text
         state = parse_qs(urlsplit(started.json()["authorization_url"]).query)["state"][0]
 

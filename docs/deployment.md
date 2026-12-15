@@ -2537,7 +2537,9 @@ with `tool.call`, and the production-roster gates include the flag
 
 The service ends each sign-in thirty days after it was made (ADR-0384). With
 owner-added MCP servers enabled (the next section), renew it in the app:
-Settings → MCP servers → `svp_read` → Sign in again. The owner is alerted
+Settings → MCP servers → `svp_read` → Sign in again, then Continue on the
+data-use notice. Sign in as the same Scale VP account unless you mean to
+change which account chats and scheduled runs read as. The owner is alerted
 three days before the sign-in ends and again when it has. No file moves and
 no restart is needed. A grant made by the sign-in ceremony has no recorded
 sign-in time, so it is never warned about: renew it once in Settings after

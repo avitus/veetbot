@@ -2588,7 +2588,11 @@ the sign-in routes.
 `expires_at`, ten minutes ahead; a server that needs no sign-in is `409`. One
 operator row is the exception to the rule above: with `AGENT_SVP_ENABLED` the
 `svp_read` row reports `authentication: sign_in`, and this route and the
-callback renew its sign-in (ADR-0384). Its other writes stay `409`, and its
+callback renew its sign-in (ADR-0384). The route takes an optional body with
+exactly `data_use_confirmed` (a boolean, default false); any other member or
+type is `400 malformed_request`. For that row the value must be true or the
+answer is `409 conflict`, and nothing is sent to the service. An owner-added
+server ignores it. Its other writes stay `409`, and its
 `status` is `sign_in_required` once its recorded sign-in has ended.
 `DELETE .../sign-in` is `204`, forgets the tokens, and withdraws a sign-in in
 progress, so a callback still exchanging its code stores nothing. The callback answers

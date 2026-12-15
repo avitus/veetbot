@@ -709,12 +709,41 @@ private final class FakeSignInPresenter: MCPSignInPresenting {
         await model.signOut(bridge)
         #expect(server.routes == ["GET veetbot.test /v1/mcp-servers"])
 
+        // Without the data-use confirmation nothing is sent: the browser decides
+        // which account every authorized run reads as (ADR-0384).
         await model.signIn(bridge)
+        #expect(server.routes == ["GET veetbot.test /v1/mcp-servers"])
+        #expect(presenter.requests.isEmpty)
 
-        #expect(server.routes.contains("POST veetbot.test /v1/mcp-servers/svp_read/sign-in"))
+        await model.signIn(bridge, dataUseConfirmed: true)
+
+        let route = "POST veetbot.test /v1/mcp-servers/svp_read/sign-in"
+        #expect(server.routes.contains(route))
+        let body = try #require(server.json(of: route) as? [String: Bool])
+        #expect(body == ["data_use_confirmed": true])
         #expect(presenter.requests.count == 1)
         #expect(model.errorMessage == nil)
         #expect(toasts.current?.text == "Signed in to svp_read.")
+    }
+
+    @Test
+    func testAnOwnerAddedSignInSendsNoConfirmation() async throws {
+        let presenter = FakeSignInPresenter(
+            result: .success(URL(string: "veetbot://mcp-sign-in?server_id=magicpath&outcome=signed_in")!)
+        )
+        let server = DeviceFlowServer { request in
+            request.httpMethod == "POST"
+                ? (200, MCPFixture.signInStart("magicpath"))
+                : (200, MCPFixture.list([MCPFixture.view("magicpath")]))
+        }
+        let (model, _) = try makeModel(server, presenter: presenter)
+        await model.load()
+
+        await model.signIn(try #require(model.servers.first))
+
+        let route = "POST veetbot.test /v1/mcp-servers/magicpath/sign-in"
+        #expect(server.routes.contains(route))
+        #expect(server.json(of: route) == nil)
     }
 
     @Test
@@ -954,9 +983,16 @@ private final class FakeSignInPresenter: MCPSignInPresenting {
         let end = try #require(card.range(of: ".padding(.horizontal, 14)", range: branch.upperBound..<card.endIndex))
         let renewal = card[branch.upperBound..<end.lowerBound]
         #expect(renewal.contains("server.status == .ready ? \"Sign in again\" : \"Sign in\""))
-        #expect(renewal.contains("await settings.signIn(server)"))
         #expect(renewal.contains(".accessibilityIdentifier(\"mcp-servers.sign-in.\\(server.id)\")"))
         #expect(!renewal.contains("rowActions"), "a built-in row never offers access, removal or sign-out")
+        // The first press only asks; the sign-in starts from the confirmation.
+        #expect(renewal.contains("confirmingRenewal = server.id"))
+        #expect(renewal.contains("MCPServerSettingsViewModel.renewalNotice"))
+        #expect(renewal.contains("await settings.signIn(server, dataUseConfirmed: true)"))
+        #expect(!renewal.contains("await settings.signIn(server)"))
+        #expect(renewal.contains(".accessibilityIdentifier(\"mcp-servers.renew.confirm.\\(server.id)\")"))
+        #expect(MCPServerSettingsViewModel.renewalNotice.contains("account"))
+        #expect(MCPServerSettingsViewModel.renewalNotice.contains("model provider"))
     }
 
     private func source(at relativePath: String) throws -> String {

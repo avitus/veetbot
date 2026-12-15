@@ -318,7 +318,9 @@ class MCPServerSettingsService:
 
     # Signing in
 
-    async def begin_sign_in(self, principal: Principal, server_id: str) -> MCPSignInStart:
+    async def begin_sign_in(
+        self, principal: Principal, server_id: str, *, data_use_confirmed: bool = False
+    ) -> MCPSignInStart:
         require_scope(principal, "settings.write")
         async with self._uow_factory() as uow:
             config = await uow.mcp_servers.get(principal.tenant_id, server_id)
@@ -329,6 +331,14 @@ class MCPServerSettingsService:
                 config = await self._owner_server(uow, principal, server_id)
             authorization = await uow.mcp_servers.get_authorization(principal.tenant_id, server_id)
         if bridge is not None:
+            if not data_use_confirmed:
+                # The browser decides which account the new grant is for, and every
+                # authorized run then reads as that account. The ceremony asked
+                # before any request; so does a renewal (ADR-0384).
+                raise ConflictError(
+                    "MCP sign-in needs the data-use confirmation",
+                    reason="mcp_data_use_unconfirmed",
+                )
             return await self._begin_bridge_sign_in(principal, server_id, authorization, bridge)
         assert config is not None
         if config.auth_scheme is not MCPAuthScheme.OAUTH2_AUTHORIZATION or authorization is None:
