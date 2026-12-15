@@ -765,8 +765,11 @@ class MCPServerSettingsService:
                 current = await uow.mcp_servers.get_authorization(
                     self._tenant_id, server_id, for_update=True
                 )
-                # A callback that moved the row meanwhile is settled by the next sweep.
-                if current is None or current.exchanging_state_hash != seen.exchanging_state_hash:
+                # The bridge was asked about the row as it was read. If anything
+                # about the row has changed since, a renewal begun, recorded or
+                # refused, that answer may describe a grant already replaced, so
+                # nothing is written and the next sweep asks again.
+                if current != seen:
                     continue
                 update: dict[str, object] = {}
                 if current.metadata.sign_in_lifetime_seconds != status.sign_in_lifetime_seconds:

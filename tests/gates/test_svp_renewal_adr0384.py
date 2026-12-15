@@ -91,6 +91,8 @@ class FakeBridge:
         self.now: Callable[[], datetime] = lambda: NOW
         # Runs once, after a completion has installed its grant and before it answers.
         self.before_answer: Callable[[], Awaitable[None]] | None = None
+        # Runs once, after `status` has read the grant in place and before it answers.
+        self.after_status_read: Callable[[], Awaitable[None]] | None = None
 
     async def start(
         self, *, redirect_uri: str, client_id: str | None, state: str, challenge: str
@@ -149,7 +151,11 @@ class FakeBridge:
     async def status(self) -> MCPBridgeStatus:
         if self.status_error is not None:
             raise self.status_error
-        return MCPBridgeStatus(renewal=self.renewal, sign_in_lifetime_seconds=self.lifetime)
+        read = MCPBridgeStatus(renewal=self.renewal, sign_in_lifetime_seconds=self.lifetime)
+        if self.after_status_read is not None:
+            delay, self.after_status_read = self.after_status_read, None
+            await delay()
+        return read
 
 
 class GatedBridge(FakeBridge):
@@ -1174,6 +1180,34 @@ async def test_the_row_follows_the_renewal_the_bridge_says_is_in_place(tmp_path:
     assert authorization.signed_in_at == NOW - timedelta(hours=1)
     # Once for the renewal, once for the correction, and not again.
     assert len(events) == 2
+
+
+async def test_a_sweep_never_writes_an_answer_older_than_the_row_it_read(tmp_path: Path) -> None:
+    """A renewal begins, installs and is recorded while the sweep waits on the bridge."""
+    clock = FixedClock(NOW)
+    bridge = FakeBridge()
+    async with _svp(tmp_path, bridge, clock=clock) as (composition, client):
+        service = composition.services.mcp_servers
+        assert service is not None
+        await _renewed(client)
+        clock.advance(timedelta(hours=2))
+
+        async def a_renewal_completes_meanwhile() -> None:
+            await _renewed(client)
+
+        bridge.after_status_read = a_renewal_completes_meanwhile
+        await service.sweep_sign_ins()
+        async with composition.uow_factory() as uow:
+            authorization = await uow.mcp_servers.get_authorization(TENANT, "svp_read")
+            events = await uow.process_events.list("settings.mcp_servers.signed_in")
+        alerts = await _alerts(composition)
+
+    assert len(bridge.completed) == 2
+    assert authorization is not None
+    # The sweep's answer described the first renewal; the row had moved on.
+    assert authorization.signed_in_at == NOW + timedelta(hours=2)
+    assert len(events) == 2
+    assert alerts == []
 
 
 async def test_a_renewal_the_platform_heard_of_is_not_recorded_twice(tmp_path: Path) -> None:

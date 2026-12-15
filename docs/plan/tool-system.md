@@ -2648,7 +2648,11 @@ If the platform never reads `complete`'s answer, because the child ran past
 its ninety seconds after replacing the file or the API stopped before its
 write, the row still names the attempt as the one being exchanged. The sweep
 below asks `status` once no attempt can still be running, five minutes after
-the row last changed, and the row follows the bridge. The renewal `status`
+the row last changed, and the row follows the bridge. The sweep reads the
+row, asks the bridge, and writes only if the row is still exactly as it was
+read: a renewal begun, recorded or refused in between leaves its answer
+possibly describing a grant already replaced, so it is dropped and the next
+sweep asks again. The renewal `status`
 reports is the grant authorized runs are using, so whenever its time differs
 from the row's `signed_in_at`, earlier or later, it is recorded at the
 receipt's time for the owner who began it, whichever attempt installed it. A lifetime that differs
