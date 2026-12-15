@@ -485,7 +485,7 @@ baseline report. `VEETBOT_BROWSER_ON_HOST=1` runs either on the Mac deliberately
 
 `make check` includes `test-browser`, which depends on `browser-install`.
 Hosted CI runs a separate browser job and packaging depends on
-it. The job runs on a four-CPU runner with `BROWSER_TEST_WORKERS=4` (ADR-0322);
+it. The job runs on a four-CPU gen 2 runner with `BROWSER_TEST_WORKERS=4` (ADR-0322, ADR-0385);
 the sidecar stays serial. The job publishes JUnit and a JSON runtime baseline with source revision,
 dirty status, observed browser builds, outcomes, counts, and durations. Case
 identities omit parameter values. This report contains no page text,
@@ -576,6 +576,11 @@ job           target invoked         needs     runs on
    image      image, x86_64 and arm64          when inputs changed
 11 browser    make test-browser      Chromium  main, on request
 ```
+
+Every job on a Docker or Linux VM executor requests a CircleCI gen 2 resource
+class (`small.gen2`, `medium.gen2`, `large.gen2` or `arm.medium.gen2`) of the
+size it had on the first generation (ADR-0385). The macOS jobs stay on
+`m4pro.medium`; CircleCI offers no gen 2 class for macOS.
 
 Jobs 1, 2, 9, and 11 partition `make check`, split so the cheap lanes fail
 first. The union of those jobs' `make` targets is exactly
@@ -671,8 +676,8 @@ files took about half a minute.
 Release packaging depends on all three additional gates.
 
 Job 10 measures what hosted Chromium asks for on its own (ADR-0152). Two
-instances run it, `browser-image-x86_64` on a `medium` machine executor, the
-architecture production runs, and `browser-image-arm64` on an `arm.medium`
+instances run it, `browser-image-x86_64` on a `medium.gen2` machine executor, the
+architecture production runs, and `browser-image-arm64` on an `arm.medium.gen2`
 one, because Playwright installs a different Chromium build there. Each builds
 the browser-profile service image and runs `make test-browser-image`: a probe
 in a container from that image, under the production compose limits and on an

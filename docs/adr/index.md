@@ -57,6 +57,7 @@ title: Architecture Decisions
 - [ADR-0382: Wait for readiness before reviewed browser extraction (Accepted)](0382-browser-workflow-extraction-readiness.md)
 - [ADR-0383: Recheck readiness in reviewed browser extraction results (Accepted)](0383-recheck-browser-extraction-readiness.md)
 - [ADR-0384: The Scale VP sign-in is renewed from Settings, and the owner is told before it ends (Proposed)](0384-renew-scale-vp-sign-in-from-settings.md)
+- [ADR-0385: Hosted Linux jobs run on CircleCI gen 2 resource classes (Proposed)](0385-hosted-linux-jobs-run-on-gen2-classes.md)
 
 ADRs record deliberate architectural decisions. They are canonical Markdown. A
 material architectural change requires a new ADR; requirements in the

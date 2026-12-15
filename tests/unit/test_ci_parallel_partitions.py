@@ -97,7 +97,32 @@ def test_the_longest_python_partitions_split_across_four_executors(name: str) ->
 
 def test_integration_nodes_stay_on_one_cpu() -> None:
     """ADR-0323: two CPUs a node measured no faster at twice the credits."""
-    assert _config()["jobs"]["integration"]["resource_class"] == "small"
+    assert _config()["jobs"]["integration"]["resource_class"] == "small.gen2"
+
+
+def test_every_hosted_linux_job_runs_on_a_gen2_class() -> None:
+    """ADR-0385: Linux jobs keep their size on gen 2; macOS has no gen 2 class."""
+    config = _config()
+    parameterized = "<< parameters.resource_class >>"
+    linux: dict[str, str] = {}
+    for name, job in config["jobs"].items():
+        if "macos" in job:
+            assert job["resource_class"] == "m4pro.medium", name
+            continue
+        assert "docker" in job or "machine" in job, name
+        linux[name] = job["resource_class"]
+    assert [name for name, value in linux.items() if value == parameterized] == ["browser-image"]
+    for workflow in config["workflows"].values():
+        for item in workflow["jobs"]:
+            if isinstance(item, dict) and "browser-image" in item:
+                settings = item["browser-image"]
+                linux[settings["name"]] = settings["resource_class"]
+    del linux["browser-image"]
+
+    assert {name: value for name, value in linux.items() if not value.endswith(".gen2")} == {}
+    assert linux["browser-image-x86_64"] == "medium.gen2"
+    assert linux["browser-image-arm64"] == "arm.medium.gen2"
+    assert {linux[name] for name in ("static", "sandbox")} == {"medium.gen2"}
 
 
 def test_static_spreads_its_non_test_checks_over_the_nodes() -> None:

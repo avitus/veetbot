@@ -1211,7 +1211,7 @@ def test_ci_has_the_required_partitions() -> None:
         }.get(name, "cimg/python:3.12")
         assert job["docker"][0]["image"] == expected_image
 
-    assert jobs["static"]["resource_class"] == "medium"
+    assert jobs["static"]["resource_class"] == "medium.gen2"
 
     postgres = jobs["integration"]["docker"][1]
     assert postgres == {
@@ -1369,8 +1369,8 @@ def test_ci_has_the_required_partitions() -> None:
     }
     assert verify["jobs"][9:12] == [
         "public-site",
-        {"browser-image": {"name": "browser-image-x86_64", "resource_class": "medium"}},
-        {"browser-image": {"name": "browser-image-arm64", "resource_class": "arm.medium"}},
+        {"browser-image": {"name": "browser-image-x86_64", "resource_class": "medium.gen2"}},
+        {"browser-image": {"name": "browser-image-arm64", "resource_class": "arm.medium.gen2"}},
     ]
     assert verify["jobs"][12] == "browser"
     delivery_jobs = {next(iter(job)): next(iter(job.values())) for job in verify["jobs"][13:]}

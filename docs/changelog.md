@@ -4,6 +4,14 @@ title: Changelog
 
 # Changelog
 
+## 2026-12-15 — Hosted Linux checks move to CircleCI's gen 2 machines (ADR-0385)
+
+- Not yet delivered, and no hosted run has used the new machines yet.
+- Every Linux job keeps its size and asks for the gen 2 machine of that size.
+  The Mac jobs are unchanged; CircleCI has no gen 2 Mac.
+- Gen 2 costs a fifth more a minute for most jobs and is claimed to be
+  faster. The first hosted run shows whether each job is cheaper or dearer.
+
 ## 2026-12-12 — Astra is now GPT-6.3 and Opus is 5.5 (ADR-0379)
 
 - Not yet delivered. New chats, scheduled runs, email work and incident repair
