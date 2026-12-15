@@ -127,6 +127,12 @@ renew the bridge's sign-in from Settings.
    time and the owner is warned early, or, with no earlier time, is not
    warned at all.
 
+   One renewal is exchanged at a time: while an attempt's exchange is in
+   flight, another attempt's callback is refused before the bridge is asked
+   for anything. Overlapping installs are therefore possible only beside an
+   exchange abandoned for more than five minutes, and the rules that follow
+   are for that case.
+
    The recorded sign-in only moves forward. The bridge's lock orders the
    grants, not the answers, so an older attempt's answer can reach the
    platform after a newer renewal was recorded; it then changes nothing and

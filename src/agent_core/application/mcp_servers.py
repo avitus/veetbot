@@ -524,6 +524,11 @@ class MCPServerSettingsService:
                 or not 1 <= len(code) <= 4096
                 # Only its bridge may complete an operator row's sign-in.
                 or (bridge_owned and bridge is None)
+                # One renewal is exchanged at a time: while another attempt's
+                # exchange is in flight this one is refused before the bridge is
+                # asked for anything, so two grants are never installed over
+                # each other and the row's one exchange mark is never contested.
+                or (bridge_owned and await self._exchange_in_flight(uow, pending, attempt, now))
             ):
                 refused = "failed"
             # Single use: the state is spent before anything else can fail, and
@@ -654,6 +659,28 @@ class MCPServerSettingsService:
                 uow, pending.tenant_id, server_id, pending.pending_principal_id, completed
             )
         return server_id, "signed_in"
+
+    async def _exchange_in_flight(
+        self,
+        uow: RepositoryUnitOfWork,
+        pending: MCPServerAuthorization,
+        attempt: str,
+        now: datetime,
+    ) -> bool:
+        """Whether another bridge attempt's exchange began recently enough to be running.
+
+        The row holds one exchange mark. The time it was set is the time of that
+        attempt's `renewal_started` event, since the row's own `updated_at` also
+        moves when a sign-in merely begins. A mark older than the bridge could
+        still be working on is abandoned, and no longer holds renewals back.
+        """
+        other = pending.exchanging_state_hash
+        if other is None or other == attempt:
+            return False
+        started = await uow.process_events.get_by_derivation(
+            _renewal_key(pending.tenant_id, pending.server_id, other)
+        )
+        return started is not None and now - started.created_at < RENEWAL_RECONCILE_AFTER
 
     async def _signed_in_event(
         self,
@@ -931,14 +958,24 @@ class MCPServerSettingsService:
                 if current is None or current.signed_in or ended.signed_in_at is None:
                     return
                 # A sign-in that completed since and was signed out again leaves the
-                # row signed out as well; its own event tells the two apart.
-                replaced = any(
+                # row signed out as well, and so does a server removed and added
+                # again under the same name. Their own events tell these apart
+                # from a server that is simply still signed out.
+                later = [
+                    event
+                    for event_type in (
+                        "settings.mcp_servers.signed_in",
+                        "settings.mcp_servers.removed",
+                    )
+                    for event in await uow.process_events.list(event_type)
+                ]
+                dealt_with = any(
                     event.created_at > ended.signed_in_at
                     and event.payload.get("tenant_id") == ended.tenant_id
                     and event.payload.get("server_id") == ended.server_id
-                    for event in await uow.process_events.list("settings.mcp_servers.signed_in")
+                    for event in later
                 )
-                if replaced:
+                if dealt_with:
                     return
                 await self._notify_sign_in(uow, ended, "ended", self._clock.now())
         except Exception:

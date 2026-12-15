@@ -2690,6 +2690,15 @@ the callback reports `failed`, and the sweep records the attempt once the
 bridge names it. `signed_in` is therefore reported only for the attempt the
 bridge itself says is in place.
 
+One renewal is exchanged at a time. While an attempt's exchange is in flight,
+which is from the moment its state is spent until its callback records it or
+five minutes have passed, the callback of any other attempt for that server
+is refused with `failed` before the bridge is asked for anything; its state
+is spent like any other. Two grants are therefore not installed over each
+other, and the row's single exchange mark is never contested. Only an
+exchange abandoned for longer than that lets a second one start beside it,
+which is the case the next rule is for.
+
 The bridge is asked a moment before the row is written, and another renewal
 could install in that moment. So the record is made under the row's lock and
 only if no other attempt's code is being exchanged then. If one is, it may
@@ -2750,7 +2759,9 @@ the outbox again. The fallback is the state itself, `sign_in_required` in
 Settings and `tool.auth_failed` on the next call. The alert is dropped once
 the refusal has been dealt with: the server was removed, or a later sign-in
 completed, which its `settings.mcp_servers.signed_in` event shows even when
-that sign-in has since been signed out. A sign-in merely begun, still pending
+that sign-in has since been signed out. A removal is read from its
+`settings.mcp_servers.removed` event in the same way, so a server added again
+under the same name does not inherit the alert. A sign-in merely begun, still pending
 or abandoned, has recovered nothing, so the alert still goes. The row is read under its lock, so a sign-in
 committing at that moment is either seen or made to wait.
 

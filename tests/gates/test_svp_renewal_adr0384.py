@@ -771,7 +771,8 @@ async def test_a_delayed_answer_never_moves_the_sign_in_back(tmp_path: Path) -> 
         first = await _begin(client)
 
         async def a_newer_renewal_finishes_first() -> None:
-            clock.advance(timedelta(minutes=1))
+            # Long enough that the first exchange no longer counts as in flight.
+            clock.advance(timedelta(minutes=6))
             await _renewed(client)
 
         bridge.before_answer = a_newer_renewal_finishes_first
@@ -787,7 +788,7 @@ async def test_a_delayed_answer_never_moves_the_sign_in_back(tmp_path: Path) -> 
     )
     assert len(bridge.completed) == 2
     assert authorization is not None
-    assert authorization.signed_in_at == NOW + timedelta(minutes=1)
+    assert authorization.signed_in_at == NOW + timedelta(minutes=6)
     assert authorization.exchanging_state_hash is None
     assert len(events) == 1
 
@@ -818,7 +819,8 @@ async def test_an_older_answer_leaves_the_owner_of_an_attempt_still_exchanging(
         )
         await asyncio.wait_for(bridge.entered[0].wait(), 10)
 
-        clock.advance(timedelta(minutes=1))
+        # The first exchange has hung long enough that a second may proceed.
+        clock.advance(timedelta(minutes=6))
         started = await service.begin_sign_in(second_owner, "svp_read", data_use_confirmed=True)
         second = parse_qs(urlsplit(started.authorization_url).query)["state"][0]
         newer = asyncio.create_task(
@@ -847,7 +849,7 @@ async def test_an_older_answer_leaves_the_owner_of_an_attempt_still_exchanging(
     # The attempt still exchanging keeps the owner who began it.
     assert between.pending_principal_id == "second-user"
     assert authorization is not None
-    assert authorization.signed_in_at == NOW + timedelta(minutes=2)
+    assert authorization.signed_in_at == NOW + timedelta(minutes=7)
     assert authorization.signed_in_by == "second-user"
     assert authorization.pending_principal_id is None
 
@@ -1100,7 +1102,8 @@ async def test_an_answer_is_a_sign_in_only_while_its_grant_is_the_one_in_place(
         bridge.release[0].set()
         await asyncio.wait_for(bridge.installed[0].wait(), 10)
 
-        clock.advance(timedelta(minutes=1))
+        # The first answer has been held long enough that a second may proceed.
+        clock.advance(timedelta(minutes=6))
         second = await _begin(client)
         newer = asyncio.create_task(
             client.get("/v1/mcp-oauth/callback", params={"state": second, "code": "code-2"})
@@ -1128,7 +1131,7 @@ async def test_an_answer_is_a_sign_in_only_while_its_grant_is_the_one_in_place(
         "veetbot://mcp-sign-in?server_id=svp_read&outcome=signed_in"
     )
     assert authorization is not None
-    assert authorization.signed_in_at == NOW + timedelta(minutes=1)
+    assert authorization.signed_in_at == NOW + timedelta(minutes=6)
     assert authorization.exchanging_state_hash is None
     assert len(events) == 1
 
@@ -1234,7 +1237,8 @@ async def test_a_renewal_replaced_between_its_confirmation_and_its_record_claims
         tasks: list[asyncio.Task[httpx.Response]] = []
 
         async def another_renewal_installs() -> None:
-            clock.advance(timedelta(minutes=1))
+            # The first callback has stalled long enough that a second may proceed.
+            clock.advance(timedelta(minutes=6))
             second = await _begin(client)
             tasks.append(
                 asyncio.create_task(
@@ -1263,8 +1267,70 @@ async def test_a_renewal_replaced_between_its_confirmation_and_its_record_claims
     assert between is not None and between.signed_in_at is None
     assert later.headers["Location"].endswith("outcome=signed_in")
     assert authorization is not None
-    assert authorization.signed_in_at == NOW + timedelta(minutes=1)
+    assert authorization.signed_in_at == NOW + timedelta(minutes=6)
     assert len(events) == 1
+
+
+async def test_only_one_renewal_is_exchanged_at_a_time(tmp_path: Path) -> None:
+    """A second callback while the first is exchanging never reaches the bridge."""
+    clock = FixedClock(NOW)
+    bridge = GatedBridge()
+    async with _svp(tmp_path, bridge, clock=clock) as (composition, client):
+        first = await _begin(client)
+        exchanging = asyncio.create_task(
+            client.get("/v1/mcp-oauth/callback", params={"state": first, "code": "code-1"})
+        )
+        await asyncio.wait_for(bridge.entered[0].wait(), 10)
+
+        clock.advance(timedelta(minutes=1))
+        second = await _begin(client)
+        # Bounded: a second callback that reached the bridge would wait on it forever.
+        refused = await asyncio.wait_for(
+            client.get("/v1/mcp-oauth/callback", params={"state": second, "code": "code-2"}), 10
+        )
+        replayed = await client.get(
+            "/v1/mcp-oauth/callback", params={"state": second, "code": "code-2"}
+        )
+        async with composition.uow_factory() as uow:
+            waiting = await uow.mcp_servers.get_authorization(TENANT, "svp_read")
+
+        bridge.release[0].set()
+        finished = await exchanging
+        async with composition.uow_factory() as uow:
+            authorization = await uow.mcp_servers.get_authorization(TENANT, "svp_read")
+
+    assert refused.headers["Location"].endswith("outcome=failed")
+    assert replayed.headers["Location"] == "veetbot://mcp-sign-in?outcome=expired"
+    # The bridge was asked to complete one renewal, and its exchange mark stood.
+    assert [request["code"] for request in bridge.completed] == ["code-1"]
+    assert waiting is not None
+    assert waiting.exchanging_state_hash == hashlib.sha256(first.encode("ascii")).hexdigest()
+    assert finished.headers["Location"].endswith("outcome=signed_in")
+    assert authorization is not None
+    assert authorization.signed_in_at == NOW + timedelta(minutes=1)
+    assert authorization.exchanging_state_hash is None
+
+
+async def test_an_ended_alert_is_dropped_once_the_server_was_removed() -> None:
+    """Even when a server of the same name has been added again since."""
+    clock = FixedClock(NOW)
+    async with (
+        _composition(gateway=FakeGateway(), clock=clock) as composition,
+        _client(composition) as client,
+    ):
+        service, ended = await _refused(composition, client)
+        clock.advance(timedelta(minutes=1))
+        removed = await client.delete("/v1/mcp-servers/docs")
+        added = await client.post(
+            "/v1/mcp-servers",
+            json={"server_id": "docs", "url": "https://mcp.example.com/mcp", "access": "changes"},
+        )
+        assert removed.status_code == 204 and added.status_code == 201, added.text
+
+        await service._alert_sign_in_ended(ended)
+        alerts = await _alerts(composition)
+
+    assert alerts == []
 
 
 async def test_a_renewal_the_platform_heard_of_is_not_recorded_twice(tmp_path: Path) -> None:
