@@ -68,8 +68,25 @@ job's nodes; credits are estimated from them at the list rates below.
   first-generation time to compare. On gen 2 the x86 instance took 5.1 minutes
   (about 92 credits) and the Arm instance 4.1 (about 25).
 
-This is one run. It does not separate gen 2 from run-to-run variation, and it
-does not show whether the start wait recurs.
+A control followed the same day: pipeline 2678, the requested run of the
+`dev` head that this change is based on, on first-generation classes. The two
+trees differ only by this change.
+
+| Job | Gen 1 node minutes (2678) | Gen 2 node minutes (2674) | Same tests, gen 2 against gen 1 |
+| --- | --- | --- | --- |
+| `static` | 40.4 | 24.9 | not compared |
+| `integration` | 36.6 | 47.3 | 1,288 tests, 37% longer |
+| `browser` | 9.4 | 6.7 | 639 cases, 19% less |
+| `contract` | 5.1 | 3.0 | 2,346 tests, 39% less |
+| `public-site` | 4.3 | 4.0 | not compared |
+| `sandbox` | 5.9 | 5.1 | not compared |
+
+At the list rates that is about 881 credits on gen 1 and 878 on gen 2. The
+first-generation Linux jobs started within two seconds. So the slower
+`integration` job is gen 2, not the newer commits.
+
+This is one gen 2 run. It does not separate gen 2 from run-to-run variation,
+and it does not show whether the start wait recurs.
 
 CircleCI's price list (updated 2026-10-08) gives these credits a minute:
 
