@@ -677,8 +677,17 @@ class MCPServerSettingsService:
         other = pending.exchanging_state_hash
         if other is None or other == attempt:
             return False
+        return await self._exchange_is_recent(uow, pending, now)
+
+    async def _exchange_is_recent(
+        self, uow: RepositoryUnitOfWork, authorization: MCPServerAuthorization, now: datetime
+    ) -> bool:
+        """Whether the exchange the row marks began too recently to have been abandoned."""
+        attempt = authorization.exchanging_state_hash
+        if attempt is None:
+            return False
         started = await uow.process_events.get_by_derivation(
-            _renewal_key(pending.tenant_id, pending.server_id, other)
+            _renewal_key(authorization.tenant_id, authorization.server_id, attempt)
         )
         return started is not None and now - started.created_at < RENEWAL_RECONCILE_AFTER
 
@@ -787,11 +796,11 @@ class MCPServerSettingsService:
         for server_id, bridge in self._bridges.items():
             async with self._uow_factory() as uow:
                 seen = await uow.mcp_servers.get_authorization(self._tenant_id, server_id)
-            if seen is None or (
-                seen.exchanging_state_hash is not None
-                # A completion may still be running; the bridge is asked once it cannot be.
-                and now - seen.updated_at < RENEWAL_RECONCILE_AFTER
-            ):
+                # A completion may still be running; the bridge is asked once it cannot
+                # be. The wait runs from the start of that exchange, not from the row's
+                # last change, which a sign-in begun since would keep moving.
+                running = seen is not None and await self._exchange_is_recent(uow, seen, now)
+            if seen is None or running:
                 continue
             try:
                 status = await bridge.status()
@@ -1047,8 +1056,10 @@ class MCPServerSettingsService:
         sent = 0
         async with self._uow_factory() as uow:
             for config in await uow.mcp_servers.list_enabled(self._tenant_id):
+                # Read under the row's lock and held until the alert is queued: a
+                # renewal recorded beside this scan is either seen here or waits.
                 authorization = await uow.mcp_servers.get_authorization(
-                    config.tenant_id, config.server_id
+                    config.tenant_id, config.server_id, for_update=True
                 )
                 if authorization is None or authorization.sign_in_expires_at is None:
                     continue

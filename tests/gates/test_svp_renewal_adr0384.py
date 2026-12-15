@@ -1333,6 +1333,55 @@ async def test_an_ended_alert_is_dropped_once_the_server_was_removed() -> None:
     assert alerts == []
 
 
+async def test_starting_another_sign_in_does_not_postpone_a_lost_renewal(tmp_path: Path) -> None:
+    """The wait is for the exchange that lost its answer, not for the row's last change."""
+    clock = FixedClock(NOW)
+    bridge = FakeBridge(lost_answer=True)
+    async with _svp(tmp_path, bridge, clock=clock) as (composition, client):
+        service = composition.services.mcp_servers
+        assert service is not None
+        state = await _begin(client)
+        await client.get("/v1/mcp-oauth/callback", params={"state": state, "code": "code-1"})
+
+        clock.advance(timedelta(minutes=5, seconds=59))
+        await _begin(client)
+        clock.advance(timedelta(seconds=1))
+        await service.sweep_sign_ins()
+        row = await _row(client)
+
+    assert row["signed_in_at"] == NOW.isoformat().replace("+00:00", "Z")
+
+
+async def test_the_warning_scan_reads_each_row_under_its_lock(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A renewal recorded beside the scan must be seen by it, or made to wait for it."""
+    clock = FixedClock(NOW)
+    reads: list[tuple[str, bool]] = []
+    read = InMemoryMCPServerRepository.get_authorization
+
+    async def recorded(
+        self: InMemoryMCPServerRepository,
+        tenant_id: str,
+        server_id: str,
+        *,
+        for_update: bool = False,
+    ) -> Any:
+        reads.append((server_id, for_update))
+        return await read(self, tenant_id, server_id, for_update=for_update)
+
+    async with _svp(tmp_path, FakeBridge(), clock=clock) as (composition, client):
+        service = composition.services.mcp_servers
+        assert service is not None
+        await _renewed(client)
+        clock.advance(timedelta(days=28))
+        monkeypatch.setattr(InMemoryMCPServerRepository, "get_authorization", recorded)
+        assert await service.sweep_sign_ins() == 1
+
+    # The last read of the row is the one the alert was decided from.
+    assert reads[-1] == ("svp_read", True)
+
+
 async def test_a_renewal_the_platform_heard_of_is_not_recorded_twice(tmp_path: Path) -> None:
     clock = FixedClock(NOW)
     async with _svp(tmp_path, FakeBridge(), clock=clock) as (composition, client):

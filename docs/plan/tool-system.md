@@ -2648,7 +2648,9 @@ If the platform never reads `complete`'s answer, because the child ran past
 its ninety seconds after replacing the file or the API stopped before its
 write, the row still names the attempt as the one being exchanged. The sweep
 below asks `status` once no attempt can still be running, five minutes after
-the row last changed, and the row follows the bridge. The sweep reads the
+that exchange began, and the row follows the bridge. The wait is measured
+from the attempt's `settings.mcp_servers.renewal_started` event, not from the
+row's last change, so a sign-in begun in the meantime does not postpone it. The sweep reads the
 row, asks the bridge, and writes only if the row is still exactly as it was
 read: a renewal begun, recorded or refused in between leaves its answer
 possibly describing a grant already replaced, so it is dropped and the next
@@ -2743,7 +2745,9 @@ differ, or when the file is gone.
 
 **Telling the owner (ADR-0384).** The maintenance worker runs
 `sweep_sign_ins` hourly. It first brings each bridge's row in line with its
-bridge, as above. A row whose sign-in ends within three days
+bridge, as above. It then reads each row under its lock and holds it until
+the alert is queued, so a renewal recorded beside the scan is either seen by
+it or waits for it. A row whose sign-in ends within three days
 enqueues one `ops_alert` for `signed_in_by`, signal `mcp_sign_in`, reason
 `ops.mcp_sign_in.ending.<server_id>`; at or after that time it enqueues
 `ops.mcp_sign_in.ended.<server_id>` and the bridge's row reads

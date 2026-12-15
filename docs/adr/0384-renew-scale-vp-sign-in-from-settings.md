@@ -154,7 +154,8 @@ renew the bridge's sign-in from Settings.
 
    `python -m svp_mcp renew status` reports the receipt's renewal when it
    names the grant in place, and the lifetime. Each sweep asks it, once any
-   attempt has had five minutes to finish, and the row follows the bridge. A
+   attempt has had five minutes from the start of its exchange to finish,
+   and the row follows the bridge. A
    renewal whose time differs from the recorded one is recorded whichever
    attempt made it, since the bridge names the grant in use; so an installed
    renewal survives a later attempt that fails. A lifetime
