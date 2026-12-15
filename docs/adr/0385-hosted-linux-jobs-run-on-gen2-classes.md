@@ -102,7 +102,10 @@ beta. The Arm gen 2 VM supports the `ubuntu-2404:current` image the
 - The macOS jobs, most of the hosted spend, are unaffected.
 - Returning `integration`, `sandbox`, `browser-image-x86_64` and `public-site`
   to their first-generation classes would keep the three jobs that gained. That
-  is a one-line edit a job and a matching change to the gate; it awaits the
-  owner's decision.
+  is a one-line edit a job and a matching change to the gate.
+- On 2026-12-15 the owner chose to keep every Linux job on gen 2 and to watch
+  a few more runs first, because the first run on a class may be a cold start.
+  Jobs skip a tree that already passed (ADR-0114), so only a requested run on a
+  new tree adds a sample. The decision above stands until those runs are read.
 - The exact-tree records are keyed by tree and job, not by class, so jobs
   whose tree already passed still skip.
