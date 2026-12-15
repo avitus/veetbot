@@ -820,19 +820,30 @@ class MCPServerSettingsService:
         # work would roll it back and leave a rejected token to be spent again.
         assert signed_out is not None
         if ended is not None:
-            # The alert has its own unit of work for the same reason: an outbox
-            # that cannot take it must not undo the sign-out. Settings shows the
-            # server as needing a sign-in either way, and the log says why no
-            # alert followed.
-            try:
-                async with self._uow_factory() as uow:
-                    await self._notify_sign_in(uow, ended, "ended", self._clock.now())
-            except Exception:
-                logger.exception(
-                    "MCP sign-in alert could not be queued",
-                    extra={"server_id": ended.server_id},
-                )
+            await self._alert_sign_in_ended(ended)
         raise PermissionError(signed_out)
+
+    async def _alert_sign_in_ended(self, ended: MCPServerAuthorization) -> None:
+        """Tell the owner of a sign-out already committed; best-effort by design.
+
+        The alert has its own unit of work: an outbox that cannot take it must
+        not undo the sign-out, and a refused token must never be offered again.
+        So the alert can be lost, to an outbox failure, which is logged, or to
+        a process that stops between the two steps. Settings shows the server
+        as needing a sign-in either way, and the next call fails with
+        `tool.auth_failed`.
+        """
+        try:
+            async with self._uow_factory() as uow:
+                current = await uow.mcp_servers.get_authorization(ended.tenant_id, ended.server_id)
+                if current is None or current.signed_in:
+                    # Removed, or signed in again already: there is nothing left to do.
+                    return
+                await self._notify_sign_in(uow, ended, "ended", self._clock.now())
+        except Exception:
+            logger.exception(
+                "MCP sign-in alert could not be queued", extra={"server_id": ended.server_id}
+            )
 
     # Helpers
 

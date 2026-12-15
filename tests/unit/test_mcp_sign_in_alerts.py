@@ -39,17 +39,20 @@ def _payload(reason_code: str) -> NotificationPayload:
         (
             "ops.mcp_sign_in.ending.svp_read",
             "Sign-in ends soon",
-            "The svp_read sign-in ends within three days. Renew it in Settings, under MCP servers.",
+            "A svp_read sign-in ends within three days. If you have not renewed it "
+            "since, renew it in Settings, under MCP servers.",
         ),
         (
             "ops.mcp_sign_in.ended.svp_read",
             "Sign-in ended",
-            "The svp_read sign-in has ended. Sign in again in Settings, under MCP servers.",
+            "A svp_read sign-in has ended. If you have not signed in again since, "
+            "do so in Settings, under MCP servers.",
         ),
         (
             "ops.mcp_sign_in.ended.magicpath",
             "Sign-in ended",
-            "The magicpath sign-in has ended. Sign in again in Settings, under MCP servers.",
+            "A magicpath sign-in has ended. If you have not signed in again since, "
+            "do so in Settings, under MCP servers.",
         ),
     ],
 )

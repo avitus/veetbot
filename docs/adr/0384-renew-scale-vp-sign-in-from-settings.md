@@ -133,13 +133,19 @@ renew the bridge's sign-in from Settings.
    lifetime is not known, so nothing is predicted for it: it alerts once, when
    its refresh is refused and the row signs out. That alert is queued after
    the sign-out has committed, so an outbox that cannot take it never undoes
-   the sign-out. Each alert is deduplicated by
+   the sign-out. It is best-effort by decision: a process that stops between
+   the two steps sends none, and no retry intent is kept, since that would tie
+   the sign-out to the outbox again. Settings and the next call's failure
+   still show the state. Each alert is deduplicated by
    the sign-in's own time, so a renewal is warned about afresh.
 
 6. **The alert is an `ops_alert`.** Signal `mcp_sign_in`, reason
    `ops.mcp_sign_in.ending.<server_id>` or `ops.mcp_sign_in.ended.<server_id>`.
-   The lock-screen text names the server and says where to renew it. No
-   notification kind, database constraint or client enumeration changes.
+   The lock-screen text names the server and says where to renew it. It is
+   conditional, "if you have not renewed it since", because an alert names one
+   sign-in and can arrive after the owner has replaced it, and the notify role
+   reads no MCP rows to withdraw it. No notification kind, database constraint
+   or client enumeration changes.
 
 7. **The model is told the truth about a refused grant.** A call the bridge
    fails with `svp.credential_rejected` reaches the model as

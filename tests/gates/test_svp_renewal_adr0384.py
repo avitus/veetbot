@@ -792,6 +792,36 @@ async def test_an_alert_that_cannot_be_queued_does_not_undo_the_sign_out(
     assert "the outbox is unavailable" not in caplog.text.split("MCP sign-in alert")[0]
 
 
+async def test_an_ended_alert_is_not_queued_once_the_owner_has_signed_in_again() -> None:
+    """The alert follows the sign-out in its own step; a replacement can land between them."""
+    gateway = FakeGateway()
+    async with (
+        _composition(gateway=gateway) as composition,
+        _client(composition) as client,
+    ):
+        service = composition.services.mcp_servers
+        assert isinstance(service, MCPServerSettingsService)
+        await client.post(
+            "/v1/mcp-servers",
+            json={"server_id": "docs", "url": "https://mcp.example.com/mcp", "access": "changes"},
+        )
+        await _signed_in(client)
+        async with composition.uow_factory() as uow:
+            ended = await uow.mcp_servers.get_authorization(TENANT, "docs")
+        assert ended is not None and ended.signed_in
+
+        # The row holds a sign-in when the alert's turn comes: the replacement.
+        await service._alert_sign_in_ended(ended)
+        replaced = await _alerts(composition)
+
+        await client.delete("/v1/mcp-servers/docs/sign-in")
+        await service._alert_sign_in_ended(ended)
+        signed_out = await _alerts(composition)
+
+    assert replaced == []
+    assert signed_out == [("ops_alert", "mcp_sign_in", "ops.mcp_sign_in.ended.docs")]
+
+
 async def test_a_renewal_the_platform_heard_of_is_not_recorded_twice(tmp_path: Path) -> None:
     clock = FixedClock(NOW)
     async with _svp(tmp_path, FakeBridge(), clock=clock) as (composition, client):

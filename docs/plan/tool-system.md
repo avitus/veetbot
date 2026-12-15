@@ -2679,7 +2679,18 @@ predicted: the refused refresh that signs it out enqueues the `ended` alert
 once the sign-out has committed, in a unit of work of its own. An outbox that
 cannot take the alert therefore never undoes the sign-out; the failure is
 logged as `MCP sign-in alert could not be queued` and Settings shows
-`sign_in_required` regardless. The deduplication key is
+`sign_in_required` regardless. That alert is best-effort by decision: a
+process that stops between the two steps sends none and logs nothing, and no
+intent is kept to retry from, because keeping one would tie the sign-out to
+the outbox again. The fallback is the state itself, `sign_in_required` in
+Settings and `tool.auth_failed` on the next call. The alert is skipped when
+the row already holds a sign-in again by the time it is queued.
+
+An alert names one sign-in and can reach a device after the owner has
+replaced that sign-in. The notify role reads no MCP rows, so it cannot
+withdraw one already queued. The lock-screen text is therefore conditional:
+it says a sign-in is ending or has ended and asks the owner to renew or sign
+in again only if they have not done so since. The deduplication key is
 `mcp.sign_in.<phase>:<tenant>:<server_id>:<signed_in_at>`.
 
 ## Reading a capture in sections (ADR-0261)

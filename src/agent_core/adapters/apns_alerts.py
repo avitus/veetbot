@@ -121,17 +121,19 @@ def apns_alert(payload: NotificationPayload) -> dict[str, str]:
                 sign_in := _SIGN_IN_REASON.fullmatch(payload.reason_code or "")
             ):
                 # The server's name is its Settings row, so the owner knows which to renew.
+                # The alert is about one sign-in and may be read after the owner has
+                # replaced it, so it asks for nothing the owner may already have done.
                 if sign_in["phase"] == "ending":
                     title = "Sign-in ends soon"
                     body = (
-                        f"The {sign_in['server']} sign-in ends within three days. "
-                        "Renew it in Settings, under MCP servers."
+                        f"A {sign_in['server']} sign-in ends within three days. If you have "
+                        "not renewed it since, renew it in Settings, under MCP servers."
                     )
                 else:
                     title = "Sign-in ended"
                     body = (
-                        f"The {sign_in['server']} sign-in has ended. "
-                        "Sign in again in Settings, under MCP servers."
+                        f"A {sign_in['server']} sign-in has ended. If you have not signed "
+                        "in again since, do so in Settings, under MCP servers."
                     )
             elif payload.signal == "release_rollback":
                 body = "The application was rolled back to a previous release."
