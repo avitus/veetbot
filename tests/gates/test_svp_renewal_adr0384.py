@@ -887,50 +887,69 @@ async def test_an_alert_that_cannot_be_queued_does_not_undo_the_sign_out(
     assert "the outbox is unavailable" not in caplog.text.split("MCP sign-in alert")[0]
 
 
-async def test_an_ended_alert_is_queued_only_for_the_sign_out_it_follows() -> None:
-    """The alert follows the sign-out in its own step; the row can move on between them."""
-    gateway = FakeGateway()
+async def _refused(
+    composition: Composition, client: httpx.AsyncClient
+) -> tuple[MCPServerSettingsService, Any]:
+    """Sign `docs` in, then leave its row as a refused refresh commits it: signed out."""
+    service = composition.services.mcp_servers
+    assert isinstance(service, MCPServerSettingsService)
+    await client.post(
+        "/v1/mcp-servers",
+        json={"server_id": "docs", "url": "https://mcp.example.com/mcp", "access": "changes"},
+    )
+    await _signed_in(client)
+    async with composition.uow_factory() as uow:
+        ended = await uow.mcp_servers.get_authorization(TENANT, "docs")
+        assert ended is not None and ended.signed_in
+        await uow.mcp_servers.put_authorization(service._signed_out(ended))
+    return service, ended
+
+
+async def test_an_ended_alert_is_dropped_once_a_replacement_sign_in_completed() -> None:
+    """The alert follows the sign-out in its own step; the owner can recover in between."""
     clock = FixedClock(NOW)
     async with (
-        _composition(gateway=gateway, clock=clock) as composition,
+        _composition(gateway=FakeGateway(), clock=clock) as composition,
         _client(composition) as client,
     ):
-        service = composition.services.mcp_servers
-        assert isinstance(service, MCPServerSettingsService)
-        await client.post(
-            "/v1/mcp-servers",
-            json={"server_id": "docs", "url": "https://mcp.example.com/mcp", "access": "changes"},
-        )
-        await _signed_in(client)
-        async with composition.uow_factory() as uow:
-            ended = await uow.mcp_servers.get_authorization(TENANT, "docs")
-            assert ended is not None and ended.signed_in
-            # What a refused refresh commits: the same row, signed out.
-            left = service._signed_out(ended)
-            await uow.mcp_servers.put_authorization(left)
+        service, ended = await _refused(composition, client)
 
         # The owner signs in again before the alert's turn comes.
         clock.advance(timedelta(minutes=1))
         await _signed_in(client)
-        await service._alert_sign_in_ended(ended, left)
+        await service._alert_sign_in_ended(ended)
         replaced = await _alerts(composition)
 
-        # And signs out of that replacement: the row is signed out again, but it
-        # is no longer the sign-out the alert was for.
+        # And signs out of that replacement. The server is signed out again, but
+        # the refusal the alert was for has been dealt with once already.
         clock.advance(timedelta(minutes=1))
         await client.delete("/v1/mcp-servers/docs/sign-in")
-        await service._alert_sign_in_ended(ended, left)
+        await service._alert_sign_in_ended(ended)
         replaced_and_signed_out = await _alerts(composition)
-
-        # Untouched since the refusal, the row still owes its alert.
-        async with composition.uow_factory() as uow:
-            await uow.mcp_servers.put_authorization(left)
-        await service._alert_sign_in_ended(ended, left)
-        untouched = await _alerts(composition)
 
     assert replaced == []
     assert replaced_and_signed_out == []
-    assert untouched == [("ops_alert", "mcp_sign_in", "ops.mcp_sign_in.ended.docs")]
+
+
+@pytest.mark.parametrize("abandoned", ["still-pending", "cancelled"])
+async def test_a_sign_in_merely_begun_does_not_cancel_the_ended_alert(abandoned: str) -> None:
+    """Opening the sign-in page is not recovering: the server is still signed out."""
+    clock = FixedClock(NOW)
+    async with (
+        _composition(gateway=FakeGateway(), clock=clock) as composition,
+        _client(composition) as client,
+    ):
+        service, ended = await _refused(composition, client)
+        clock.advance(timedelta(minutes=1))
+        started = await client.post("/v1/mcp-servers/docs/sign-in")
+        assert started.status_code == 200, started.text
+        if abandoned == "cancelled":
+            await client.delete("/v1/mcp-servers/docs/sign-in")
+
+        await service._alert_sign_in_ended(ended)
+        alerts = await _alerts(composition)
+
+    assert alerts == [("ops_alert", "mcp_sign_in", "ops.mcp_sign_in.ended.docs")]
 
 
 async def test_a_recovered_renewal_belongs_to_whoever_authorized_that_attempt(
@@ -998,21 +1017,10 @@ async def test_the_ended_alert_reads_the_row_under_its_lock(
         _composition(gateway=FakeGateway()) as composition,
         _client(composition) as client,
     ):
-        service = composition.services.mcp_servers
-        assert isinstance(service, MCPServerSettingsService)
-        await client.post(
-            "/v1/mcp-servers",
-            json={"server_id": "docs", "url": "https://mcp.example.com/mcp", "access": "changes"},
-        )
-        await _signed_in(client)
-        async with composition.uow_factory() as uow:
-            ended = await uow.mcp_servers.get_authorization(TENANT, "docs")
-            assert ended is not None
-            left = service._signed_out(ended)
-            await uow.mcp_servers.put_authorization(left)
+        service, ended = await _refused(composition, client)
         monkeypatch.setattr(InMemoryMCPServerRepository, "get_authorization", recorded)
 
-        await service._alert_sign_in_ended(ended, left)
+        await service._alert_sign_in_ended(ended)
 
     assert locked == [("docs", True)]
 

@@ -2739,10 +2739,11 @@ logged as `MCP sign-in alert could not be queued` and Settings shows
 process that stops between the two steps sends none and logs nothing, and no
 intent is kept to retry from, because keeping one would tie the sign-out to
 the outbox again. The fallback is the state itself, `sign_in_required` in
-Settings and `tool.auth_failed` on the next call. The alert is queued only
-while the row is exactly as that sign-out left it: a sign-in begun or made
-since, even one already signed out again, or a removal, means the owner has
-acted and the alert is skipped. The row is read under its lock, so a sign-in
+Settings and `tool.auth_failed` on the next call. The alert is dropped once
+the refusal has been dealt with: the server was removed, or a later sign-in
+completed, which its `settings.mcp_servers.signed_in` event shows even when
+that sign-in has since been signed out. A sign-in merely begun, still pending
+or abandoned, has recovered nothing, so the alert still goes. The row is read under its lock, so a sign-in
 committing at that moment is either seen or made to wait.
 
 An alert names one sign-in and can reach a device after the owner has
