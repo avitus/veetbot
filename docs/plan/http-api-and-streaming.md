@@ -2596,9 +2596,11 @@ server ignores it. Its other writes stay `409`, and its
 `status` is `sign_in_required` once its recorded sign-in has ended.
 `DELETE .../sign-in` is `204`, forgets the tokens, and withdraws a sign-in in
 progress, so a callback still exchanging its code stores nothing. The callback answers
-`303` to `veetbot://mcp-sign-in?server_id=…&outcome=signed_in|failed|expired`,
+`303` to `veetbot://mcp-sign-in?server_id=…&outcome=signed_in|failed|expired|superseded`,
 or to `veetbot://mcp-sign-in?outcome=expired` for an unknown state, with a
-fixed HTML body; it reflects nothing from the request. Every response carries
+fixed HTML body; it reflects nothing from the request. `superseded` is a
+bridge renewal that installed its grant after a later renewal had already
+replaced it (ADR-0384): the sign-in worked and is not the one in use. Every response carries
 `Cache-Control: private, no-store`. Each add, access change, removal, sign-in
 and sign-out, and each bridge renewal whose exchange begins, appends a
 content-free `settings.mcp_servers.*` process event

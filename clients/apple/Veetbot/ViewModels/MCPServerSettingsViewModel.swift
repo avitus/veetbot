@@ -303,6 +303,12 @@ public final class MCPServerSettingsViewModel: ObservableObject {
             toasts.show("Signed in to \(server.id).")
         case .expired:
             errorMessage = "The sign-in for \(server.id) expired. Try again."
+        case .superseded:
+            // The sign-in worked, but a later one replaced its grant before the
+            // server heard back: the other account is the one in use.
+            errorMessage =
+                "Another sign-in to \(server.id) finished after this one, and that one is in use. "
+                + "Sign in again to use this account."
         case .failed, .unknown:
             errorMessage = "Signing in to \(server.id) didn't finish. Try again."
         }

@@ -363,7 +363,12 @@ def test_only_the_latest_renewal_is_remembered(tmp_path: Path) -> None:
     _complete(Service(), path, attempt="attempt-1")
     _complete(Service(refresh_token=NEWER, access="access-newer"), path, attempt="attempt-2")
 
-    assert renewal.status(path) == {**NO_RENEWAL, "attempt": "attempt-2", "renewed_at": NOW}
+    # Made in the same instant, the second is still dated after the first.
+    assert renewal.status(path) == {
+        **NO_RENEWAL,
+        "attempt": "attempt-2",
+        "renewed_at": NOW + 0.001,
+    }
 
 
 @pytest.mark.parametrize(
@@ -524,6 +529,26 @@ def test_a_renewal_that_returns_the_grant_already_in_place_is_refused(tmp_path: 
         "svp.json.lock",
         "svp.json.renewal",
     ]
+
+
+def test_a_later_renewal_is_never_dated_before_the_one_it_replaces(tmp_path: Path) -> None:
+    """The host clock is set back between two renewals; the lock still orders them."""
+    path = _grant_file(tmp_path)
+    _complete(Service(), path, attempt="attempt-1", clock=lambda: NOW)
+
+    second = _complete(
+        Service(refresh_token=NEWER, access="access-newer"),
+        path,
+        attempt="attempt-2",
+        clock=lambda: NOW - 3600,
+    )
+
+    assert second["attempt"] == "attempt-2"
+    assert isinstance(second["renewed_at"], float) and second["renewed_at"] > NOW
+    assert second["renewed_at"] - NOW < 1
+    assert renewal.status(path) == {**NO_RENEWAL, **second}
+    # The grant's own expiry still follows the clock it was issued under.
+    assert read_state(path)["expires_at"] == NOW - 3600 + 86_400
 
 
 def test_a_rotation_stopped_before_its_grant_is_in_place_keeps_the_receipt(

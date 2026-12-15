@@ -2655,7 +2655,16 @@ receipt's time even if a later attempt has begun. The recorded sign-in only
 moves forward, in the callback as in the sweep: the lock orders the grants,
 not the answers, so the answer of an older attempt can arrive after a newer
 renewal was recorded. It then changes neither the time nor the signer and
-appends no event, and the callback still reports `signed_in`.
+appends no event, and the callback reports `superseded` instead of
+`signed_in`, so that owner is not told they are signed in while authorized
+runs use the other grant.
+
+"Later" is the bridge's ordering, not the wall clock's. Renewals are made one
+at a time under the lock, and `complete` dates a renewal at least a
+millisecond after the entry of the grant it replaces. A host clock set back
+between two renewals therefore cannot make the successor look older; its
+recorded time is then ahead of the clock by at most that step, and so are the
+warnings counted from it.
 
 A recorded renewal belongs to the owner who authorized that attempt. When a
 bridge attempt's state is spent and its exchange begins, the callback appends
@@ -2703,7 +2712,8 @@ the outbox again. The fallback is the state itself, `sign_in_required` in
 Settings and `tool.auth_failed` on the next call. The alert is queued only
 while the row is exactly as that sign-out left it: a sign-in begun or made
 since, even one already signed out again, or a removal, means the owner has
-acted and the alert is skipped.
+acted and the alert is skipped. The row is read under its lock, so a sign-in
+committing at that moment is either seen or made to wait.
 
 An alert names one sign-in and can reach a device after the owner has
 replaced that sign-in. The notify role reads no MCP rows, so it cannot

@@ -16,6 +16,7 @@ import httpx
 import pytest
 
 from agent_core.adapters.determinism import FixedClock, SequenceIdFactory
+from agent_core.adapters.mcp.memory import InMemoryMCPServerRepository
 from agent_core.adapters.persistence.notifications import InMemoryNotificationOutbox
 from agent_core.adapters.sealing import AESGCMSecretSealer
 from agent_core.application.mcp_servers import MCPServerSettingsService
@@ -724,8 +725,11 @@ async def test_a_delayed_answer_never_moves_the_sign_in_back(tmp_path: Path) -> 
             authorization = await uow.mcp_servers.get_authorization(TENANT, "svp_read")
             events = await uow.process_events.list("settings.mcp_servers.signed_in")
 
-    # The older attempt did install a grant; it is simply no longer the one in place.
-    assert late.headers["Location"].endswith("outcome=signed_in")
+    # The older attempt did install a grant, but it is not the one in place, and
+    # its owner is told so instead of being told they are signed in.
+    assert late.headers["Location"] == (
+        "veetbot://mcp-sign-in?server_id=svp_read&outcome=superseded"
+    )
     assert len(bridge.completed) == 2
     assert authorization is not None
     assert authorization.signed_in_at == NOW + timedelta(minutes=1)
@@ -933,6 +937,46 @@ async def test_a_recovered_renewal_belongs_to_whoever_authorized_that_attempt(
     ]
     assert first not in started[0].derivation_key
     assert hashlib.sha256(first.encode("ascii")).hexdigest() in started[0].derivation_key
+
+
+async def test_the_ended_alert_reads_the_row_under_its_lock(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A sign-in committing beside the alert must wait for it, or be seen by it."""
+    locked: list[tuple[str, bool]] = []
+    read = InMemoryMCPServerRepository.get_authorization
+
+    async def recorded(
+        self: InMemoryMCPServerRepository,
+        tenant_id: str,
+        server_id: str,
+        *,
+        for_update: bool = False,
+    ) -> Any:
+        locked.append((server_id, for_update))
+        return await read(self, tenant_id, server_id, for_update=for_update)
+
+    async with (
+        _composition(gateway=FakeGateway()) as composition,
+        _client(composition) as client,
+    ):
+        service = composition.services.mcp_servers
+        assert isinstance(service, MCPServerSettingsService)
+        await client.post(
+            "/v1/mcp-servers",
+            json={"server_id": "docs", "url": "https://mcp.example.com/mcp", "access": "changes"},
+        )
+        await _signed_in(client)
+        async with composition.uow_factory() as uow:
+            ended = await uow.mcp_servers.get_authorization(TENANT, "docs")
+            assert ended is not None
+            left = service._signed_out(ended)
+            await uow.mcp_servers.put_authorization(left)
+        monkeypatch.setattr(InMemoryMCPServerRepository, "get_authorization", recorded)
+
+        await service._alert_sign_in_ended(ended, left)
+
+    assert locked == [("docs", True)]
 
 
 async def test_a_renewal_the_platform_heard_of_is_not_recorded_twice(tmp_path: Path) -> None:

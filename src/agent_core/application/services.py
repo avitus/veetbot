@@ -847,7 +847,7 @@ class MCPServerSettings(Protocol):
 
     async def complete_sign_in(
         self, state: str | None, code: str | None, error: str | None
-    ) -> tuple[str | None, Literal["signed_in", "failed", "expired"]]: ...
+    ) -> tuple[str | None, Literal["signed_in", "failed", "expired", "superseded"]]: ...
 
     async def sweep_sign_ins(self) -> int:
         """Tell the owner of each sign-in that is about to end or has ended (ADR-0384)."""

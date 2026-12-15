@@ -33,6 +33,9 @@ from svp_mcp.credential import (
 )
 from svp_mcp.errors import SvpError
 
+# How far after its predecessor a renewal is dated when the clock went backwards.
+_SUCCESSOR_STEP_SECONDS = 0.001
+
 
 def _token(value: object, maximum: int) -> bool:
     return oauth.opaque(value) and isinstance(value, str) and len(value) <= maximum
@@ -167,11 +170,17 @@ def complete(
                 # The service returned the grant already in place. Nothing was
                 # renewed, so no later sign-in time may be recorded for it.
                 raise SvpError("svp.response_invalid")
-            renewed: dict[str, object] = {"attempt": attempt, "renewed_at": float(clock())}
+            kept = renewal_of(path, in_place)
+            renewed_at = float(clock())
+            if kept is not None and renewed_at <= kept["renewed_at"]:
+                # The lock orders the renewals even when the host clock was set
+                # back between them: a successor is always dated after the
+                # renewal it replaces, so "later" means "installed later".
+                renewed_at = float(kept["renewed_at"]) + _SUCCESSOR_STEP_SECONDS
+            renewed: dict[str, object] = {"attempt": attempt, "renewed_at": renewed_at}
             # The receipt goes first and names the grant it is for. It keeps the
             # entry of the grant still in place beside the new one: stopped here,
             # that grant is reported as before and the new entry names nothing.
-            kept = renewal_of(path, in_place)
             write_receipt(path, [*([] if kept is None else [kept]), {**renewed, "grants": [mark]}])
             publish(state)
     return renewed

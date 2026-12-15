@@ -71,7 +71,9 @@ RENEWAL_RECONCILE_AFTER = timedelta(minutes=5)
 # A token this close to expiry is refreshed before it is used (ADR-0255).
 REFRESH_SKEW = timedelta(seconds=60)
 CALLBACK_SCHEME: Literal["veetbot"] = "veetbot"
-type SignInOutcome = Literal["signed_in", "failed", "expired"]
+# `superseded`: a bridge's attempt installed a grant that a later renewal had
+# already replaced by the time its answer arrived (ADR-0384).
+type SignInOutcome = Literal["signed_in", "failed", "expired", "superseded"]
 
 
 def _state_hash(state: str) -> str:
@@ -595,7 +597,11 @@ class MCPServerSettingsService:
                 renewal.renewed_at,
                 pending.pending_principal_id,
             )
-            return server_id, "signed_in" if recorded else "failed"
+            if recorded is None:
+                return server_id, "failed"
+            # An attempt whose grant is no longer the one in place is not reported
+            # as a sign-in: authorized runs are using the other grant.
+            return server_id, "signed_in" if recorded else "superseded"
         verifier = self._sealer.open(
             pending.pending_verifier_sealed, self._context(pending, "verifier")
         )
@@ -660,8 +666,11 @@ class MCPServerSettingsService:
         attempt: str,
         renewed_at: datetime,
         principal_id: str | None,
-    ) -> bool:
+    ) -> bool | None:
         """Acknowledge a grant the bridge installed; the recorded sign-in only moves forward.
+
+        True when this renewal became the recorded sign-in, False when a later
+        one already was, None when the row is gone.
 
         The bridge's lock orders the grants, not the answers: an older
         attempt's answer can arrive after a newer renewal was recorded. That
@@ -673,7 +682,7 @@ class MCPServerSettingsService:
         async with self._uow_factory() as uow:
             current = await uow.mcp_servers.get_authorization(tenant_id, server_id, for_update=True)
             if current is None:
-                return False
+                return None
             newer = current.signed_in_at is None or renewed_at > current.signed_in_at
             signed_in_by = principal_id or self._renewal_owner(current)
             update: dict[str, object] = {}
@@ -695,7 +704,7 @@ class MCPServerSettingsService:
                 await uow.mcp_servers.put_authorization(current.model_copy(update=update))
             if newer:
                 await self._signed_in_event(uow, tenant_id, server_id, signed_in_by, now)
-        return True
+        return newer
 
     def _renewal_owner(self, authorization: MCPServerAuthorization) -> str | None:
         """Whom a bridge's sign-in belongs to: the owner who last began a renewal."""
@@ -880,7 +889,11 @@ class MCPServerSettingsService:
         """
         try:
             async with self._uow_factory() as uow:
-                current = await uow.mcp_servers.get_authorization(ended.tenant_id, ended.server_id)
+                # Under the row's lock: a sign-in committing beside this either
+                # waits for the alert or has already changed the row it reads.
+                current = await uow.mcp_servers.get_authorization(
+                    ended.tenant_id, ended.server_id, for_update=True
+                )
                 if current != left:
                     # The row is no longer the sign-out this alert follows: the server
                     # was removed, or a sign-in was begun or made since, whether or not

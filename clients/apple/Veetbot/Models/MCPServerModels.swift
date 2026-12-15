@@ -277,6 +277,8 @@ public enum MCPSignInOutcome: Hashable, Sendable {
     case signedIn
     case failed
     case expired
+    /// The sign-in installed a grant that a later one has already replaced (ADR-0384).
+    case superseded
     case unknown(String?)
 
     init(rawValue: String?) {
@@ -284,6 +286,7 @@ public enum MCPSignInOutcome: Hashable, Sendable {
         case "signed_in": self = .signedIn
         case "failed": self = .failed
         case "expired": self = .expired
+        case "superseded": self = .superseded
         default: self = .unknown(rawValue)
         }
     }

@@ -872,6 +872,11 @@ private final class FakeSignInPresenter: MCPSignInPresenting {
     @Test(arguments: [
         ("failed", "Signing in to magicpath didn't finish. Try again."),
         ("expired", "The sign-in for magicpath expired. Try again."),
+        (
+            "superseded",
+            "Another sign-in to magicpath finished after this one, and that one is in use. "
+                + "Sign in again to use this account."
+        ),
     ])
     func testAnUnfinishedSignInSaysSo(outcome: String, message: String) async throws {
         let presenter = FakeSignInPresenter(
@@ -889,6 +894,13 @@ private final class FakeSignInPresenter: MCPSignInPresenting {
 
         #expect(model.errorMessage == message)
         #expect(toasts.current == nil)
+    }
+
+    @Test
+    func testASupersededSignInIsItsOwnOutcome() {
+        #expect(MCPSignInOutcome(rawValue: "superseded") == .superseded)
+        #expect(MCPSignInOutcome(rawValue: "signed_in") == .signedIn)
+        #expect(MCPSignInOutcome(rawValue: "something_new") == .unknown("something_new"))
     }
 
     @Test

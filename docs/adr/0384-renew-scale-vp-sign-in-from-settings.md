@@ -128,7 +128,11 @@ renew the bridge's sign-in from Settings.
    The recorded sign-in only moves forward. The bridge's lock orders the
    grants, not the answers, so an older attempt's answer can reach the
    platform after a newer renewal was recorded; it then changes nothing and
-   appends no event.
+   appends no event, and its callback reports `superseded`, not `signed_in`,
+   which the app shows as another sign-in being the one in use. "Later" is
+   the bridge's order, not the wall clock's: a renewal is dated after the one
+   it replaces even if the host clock was set back between them, at the cost
+   of a recorded time ahead of the clock by that step.
 
    `python -m svp_mcp renew status` reports the receipt's renewal when it
    names the grant in place, and the lifetime. Each sweep asks it, once any
