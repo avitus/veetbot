@@ -331,30 +331,29 @@ Copy `deploy/veetbot.env.example` to `/etc/veetbot/veetbot.env`, replace every
 model-policy overlay may instead retarget `astra` to another configured
 provider.
 
-New production sessions default to `astra`, selecting OpenAI `gpt-6-astra`;
-`flagship` and `fable` select Anthropic `claude-fable-5-1`. Existing sessions
-retain their recorded agent version and model policy. `balanced` explicitly
-selects `gpt-5.6-sol` (`gpt-5.6` alias), and `claude-opus-5` (`opus` alias)
-remains registered for operator overlays.
-The new profiles use the standard prices verified on 2026-09-11 in the
-[OpenAI model documentation](https://developers.openai.com/api/docs/models/gpt-6-astra)
-and [Anthropic model documentation](https://platform.claude.com/docs/en/models/fable-5-1/overview):
-USD 10 input and USD 50 output per million tokens; cached input is USD 1
-for Astra and USD 0.25 for Fable. Cache writes are USD 12.50 with the
-Anthropic adapter's default five-minute TTL. Astra retains the 272,000-token
-window required by ADR-0039's single-tier pricing rule; Fable uses 1,000,000
-tokens, and both allow up to 128,000 output tokens.
+New production sessions default to `astra`, selecting OpenAI `gpt-6.3-astra`;
+`flagship` and `fable` select Anthropic `claude-fable-5-1`, and `opus` selects
+`claude-opus-5-5`. Existing sessions retain their recorded agent version and
+model policy. `astra-6-2` is a retired chat choice that also selects
+`gpt-6.3-astra`, so chats created on it continue (ADR-0379). `balanced`
+explicitly selects `gpt-5.6-sol` (`gpt-5.6` alias).
+The profiles use standard prices per million tokens. Astra and Opus were
+verified on 2026-12-12 in the
+[OpenAI model documentation](https://developers.openai.com/api/docs/models/gpt-6.3-astra)
+and [Anthropic model documentation](https://platform.claude.com/docs/en/about-claude/pricing),
+Fable on 2026-09-11 in its
+[model page](https://platform.claude.com/docs/en/models/fable-5-1/overview):
 
-The owner may also choose `astra-6-2`, OpenAI `gpt-6.2-astra`, for new app
-chats in Settings (ADR-0119); it needs the same `VEETBOT_OPENAI_KEY` and changes
-no default. Its standard prices were verified on 2026-11-20 in the
-[OpenAI model documentation](https://developers.openai.com/api/docs/models/gpt-6.2-astra):
-USD 8 input, USD 0.40 cached input, USD 10 cache write and USD 40 output per
-million tokens. It keeps the same 272,000-token window, because OpenAI prices a
-request above 272,000 input tokens at a higher tier, and allows up to 128,000
-output tokens. That page states only that reasoning effort `none` is rejected;
-the profile lists the five efforts `gpt-6-astra` accepts, which a live request
-has not yet confirmed.
+| Model | Input | Cached input | Cache write | Output |
+| --- | --- | --- | --- | --- |
+| GPT-6.3 Astra | USD 8 | USD 0.40 | USD 10 | USD 40 |
+| Claude Opus 5.5 | USD 4 | USD 0.20 | USD 5 | USD 20 |
+| Claude Fable 5.1 | USD 10 | USD 0.25 | USD 12.50 | USD 50 |
+
+Anthropic cache writes are priced at the adapter's default five-minute TTL.
+Astra retains the 272,000-token window required by ADR-0039's single-tier
+pricing rule, because OpenAI prices a larger request at a higher tier; Opus and
+Fable use 1,000,000 tokens. All three allow up to 128,000 output tokens.
 
 Changing these profiles changes the registry version. Drain active and
 suspended runs before deploying: existing provider pins fail closed when
@@ -2534,10 +2533,25 @@ New chats are then offered `mcp.svp_read.list_operations`,
 when its schedule names `svp_read`. On the
 production roster the three are entries in the deferred tool index, reached
 with `tool.call`, and the production-roster gates include the flag
-(ADR-0124). A call that returns `svp.credential_rejected` after the grant
-was working means the grant has ended: repeat steps 1 and 2 with a new file.
-A grant made before 2026-11-06 used a client secret, which the service no
-longer accepts, so it must be replaced the same way.
+(ADR-0124).
+
+The service ends each sign-in thirty days after it was made (ADR-0384). With
+owner-added MCP servers enabled (the next section), renew it in the app:
+Settings → MCP servers → `svp_read` → Sign in again, then Continue on the
+data-use notice. Sign in as the same Scale VP account unless you mean to
+change which account chats and scheduled runs read as. The owner is alerted
+three days before the sign-in ends and again when it has. No file moves and
+no restart is needed. A grant made by the sign-in ceremony has no recorded
+sign-in time, so it is never warned about: renew it once in Settings after
+enabling this, and the alerts start from that renewal. A call that returns `svp.credential_rejected` means the
+sign-in has ended; renew it the same way. Without owner-added servers, or if
+the file itself is lost, repeat steps 1 and 2 with a new file.
+
+The ceremony leaves no record of when its sign-in was made. If you replace the
+file that way after a renewal from Settings, Settings still counts from that
+earlier renewal: it warns, and then shows `sign_in_required`, on the old
+schedule while the new grant works. Renew once more in Settings after the
+restore, which records the sign-in actually in use and restarts the alerts.
 
 
 ## Optional owner-added MCP servers
@@ -3050,6 +3064,29 @@ The drop-in starts with publication disabled and reads the active release’s
 publisher settings only when present. Rolling back to an older release
 automatically disables its proposal sweep on restart, preserving queued and
 unconfirmed rows. Returning to a compatible release resumes their processing.
+
+That protection is for a release with no publisher settings. A release that has
+them but predates the reviewed exception paths of ADR-0372 keeps publishing
+after a code-only rollback, and it cannot publish a repair of the asyncpg
+termination replay. That incident has no application frame, so its receipt
+carries the reviewed target as `repair_path` and no location. The earlier
+publisher derives the target from the location alone and refuses the draft at
+its file-set check, before it publishes or looks for an outstanding write. The
+refusal writes nothing to `dev-veetbot`. It settles the draft as
+`ops.repair.branch_blocked` and returns it, and a later release does not
+publish it again by itself. So hold queued repairs with the pause drop-in
+described below for the entire rollback to such a release as well, and install
+it before the older release starts. Every draft then waits with its retry
+budget, including one prepared at any point before the rollback; the older
+release has no asyncpg replay and prepares none itself. Returning to a release
+with these paths and removing the pause resumes them.
+
+A draft the older publisher refused anyway is not prepared again: its case is
+closed, and an incident is detected once per release and fingerprint.
+`agent run review-repair CASE_UUID` shows its tested diff and any prepared
+commit. Recover a prepared commit as described below, after looking for it in
+the `dev-veetbot` history. Otherwise put the tested change through ordinary
+review.
 
 Allow the App to
 create and fast-forward the exact `dev-veetbot` ref. Apply a separate ruleset

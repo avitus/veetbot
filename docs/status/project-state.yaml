@@ -1,3 +1,17 @@
+# ADR-0384: On 2026-12-14 the owner asked that the Scale VP token refresh
+# whenever it fails. Production showed the service ends each sign-in after
+# thirty days, which no refresh extends. The owner chose a warning before the
+# end and renewal from Settings. Implemented offline; no renewal has run
+# against the real service. Proposed; no milestone or gate moves.
+# ADR-0383: Reviewed extractions can recheck readiness in the returned
+# observation before branching. No deployed recipe, authority or gate moves.
+# ADR-0382: Reviewed browser extractions can wait for readiness on the initial
+# and recovery reads. No deployed recipe, authority or gate moves.
+# ADR-0381: Reviewed browser extractions can require distinct keys across a
+# complete visible collection. No deployed recipe, authority or gate moves.
+# ADR-0380: Reviewed browser extractions can require an upper or exact visible
+# row count with complete coverage. No deployed recipe, authority or gate moves.
+# ADR-0379: On 2026-12-12 the owner moved Astra to GPT-6.3 and Opus to 5.5. No gate moves.
 # ADR-0377: Owner-authorized automatic footage catalog and editorial handoff on the paired Mac.
 # ADR-0374: The owner authorized agent-created PostgreSQL project tables.
 # ADR-0371: Owner-authorized W3 continuation enforces composed privacy across

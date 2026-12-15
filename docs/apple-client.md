@@ -122,7 +122,10 @@ access (Read-only, Direct messages, or Asks before each call) through `POST /v1/
 or from a pasted configuration; signs in to it in the app through
 `POST /v1/mcp-servers/{id}/sign-in` and an authentication session that returns
 on the `veetbot://mcp-sign-in` callback; signs out; and removes it after a
-confirmation. New chats use a server once it is ready. The group needs
+confirmation. A Built in row that signs in, the Scale VP bridge (ADR-0384),
+offers only Sign in again: it shows a data-use notice, and Continue starts the
+same sign-in with `data_use_confirmed`. A `superseded` outcome says that
+another sign-in finished later and is the one in use. New chats use a server once it is ready. The group needs
 `settings.read` and `settings.write`; a server without the routes says the
 feature is not enabled. Integration keys (ADR-0275) lists each saved key by
 label, origin and authentication scheme, never its value, with Copy reference,
@@ -1053,7 +1056,11 @@ Refine draft button shows a spinner and "Refining…", with the current
 preparation step beneath it, until the new draft arrives.
 The reading view keeps the reply choices, Reply and Draft with Veetbot
 (Continue reply and Use Veetbot draft once a draft exists), at the bottom edge,
-and Discuss in Chat below the conversation while no reply is open. The Email learning, Draft history, pending-approval review and unsubscribe sheets
+and Discuss in Chat below the conversation while no reply is open. If Email
+refreshes the same conversation while Draft with Veetbot looks for a saved
+reply, the original press continues. If new mail or a changed draft arrives
+during the lookup, the reader asks you to review the change before drafting.
+The Email learning, Draft history, pending-approval review and unsubscribe sheets
 share `EmailSheetHeader` (a display-face title and a quiet way out); the
 Subscriptions census takes the same row and capsule styles.
 A compact mailbox-status disclosure retains

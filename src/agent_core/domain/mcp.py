@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import re
-from datetime import datetime
+from datetime import datetime, timedelta
 from enum import StrEnum
 from typing import Any, Literal
 from urllib.parse import urlsplit
@@ -332,6 +332,8 @@ class MCPAuthorizationMetadata(BaseModel):
     registration_endpoint: str
     scopes: tuple[str, ...] = ()
     token_endpoint_auth_methods: tuple[str, ...] = ()
+    # How long the server lets one sign-in last, where a bridge reports it (ADR-0384).
+    sign_in_lifetime_seconds: int | None = Field(default=None, gt=0, le=10 * 365 * 86_400)
 
 
 class MCPClientRegistration(BaseModel):
@@ -380,6 +382,43 @@ class MCPServerAuthorization(BaseModel):
     @property
     def signed_in(self) -> bool:
         return self.refresh_token_sealed is not None or self.access_token_sealed is not None
+
+    @property
+    def sign_in_expires_at(self) -> datetime | None:
+        """When the server will end this sign-in, where its lifetime is known (ADR-0384)."""
+        lifetime = self.metadata.sign_in_lifetime_seconds
+        if self.signed_in_at is None or lifetime is None:
+            return None
+        return self.signed_in_at + timedelta(seconds=lifetime)
+
+
+class MCPBridgeSignInStart(BaseModel):
+    """What a first-party bridge returns for one sign-in attempt (ADR-0384)."""
+
+    model_config = ConfigDict(frozen=True)
+
+    client_id: str = Field(min_length=1, max_length=1024)
+    authorization_url: str = Field(min_length=1, max_length=8192)
+    metadata: MCPAuthorizationMetadata
+
+
+class MCPBridgeRenewal(BaseModel):
+    """The latest renewal a bridge completed, named by the caller's attempt (ADR-0384)."""
+
+    model_config = ConfigDict(frozen=True)
+
+    attempt: str = Field(min_length=1, max_length=128)
+    renewed_at: datetime
+
+
+class MCPBridgeStatus(BaseModel):
+    """What a bridge reports about the grant now in place (ADR-0384)."""
+
+    model_config = ConfigDict(frozen=True)
+
+    # The renewal that installed it, when one did and its receipt still names it.
+    renewal: MCPBridgeRenewal | None = None
+    sign_in_lifetime_seconds: int | None = Field(default=None, gt=0, le=10 * 365 * 86_400)
 
 
 class MCPProbeResult(BaseModel):

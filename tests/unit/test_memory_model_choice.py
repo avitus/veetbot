@@ -125,7 +125,7 @@ async def test_the_owner_can_move_formation_to_an_evaluated_alternative(tmp_path
     alternative = tmp_path / "astra-medium-formation9.json"
     artifact = json.loads(SOL_ARTIFACT.read_text(encoding="utf-8"))
     artifact.update(
-        schema_version=8, model_policy="astra", model="gpt-6-astra", reasoning_effort="medium"
+        schema_version=8, model_policy="astra", model="gpt-6.3-astra", reasoning_effort="medium"
     )
     alternative.write_text(json.dumps(artifact), encoding="utf-8")
     provider = _provider()

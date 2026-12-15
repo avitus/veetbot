@@ -99,6 +99,26 @@ def dispatch(
         return _dispatch_media(editor, request)
 
 
+def excerpt_failure(exc: Exception) -> tuple[bool, str]:
+    """Describe the failed tool without exposing paths, command arguments or stderr."""
+    cause = exc.__cause__ or exc
+    timed_out = str(exc) == media.EXCERPT_TIMEOUT or isinstance(cause, subprocess.TimeoutExpired)
+    step = "Excerpt review"
+    if isinstance(cause, (subprocess.CalledProcessError, subprocess.TimeoutExpired)):
+        args = cause.cmd
+        if isinstance(args, list):
+            if args[:3] == ["nice", "-n", "10"]:
+                args = args[3:]
+            if args:
+                step = {
+                    "ffmpeg": "Media decoding or rendering",
+                    "ffprobe": "Media inspection",
+                    "whisper": "Speech analysis",
+                    "mlx_vlm.generate": "Audiovisual model",
+                }.get(Path(args[0]).name, step)
+    return timed_out, f"{step} timed out." if timed_out else f"{step} failed."
+
+
 def _dispatch_media(
     editor: Editor,
     request: Inventory
@@ -200,8 +220,11 @@ def _dispatch_media(
                     ) or isinstance(exc.__cause__, (OSError, subprocess.SubprocessError))
                     if retryable and attempt < 3 and str(exc) != media.EXCERPT_TIMEOUT:
                         continue
+                    timed_out, reason = excerpt_failure(exc)
                     return {
                         "status": "excerpt_gap",
+                        "timed_out": timed_out,
+                        "reason": reason,
                         "clip": request.shot.clip,
                         "first": request.shot.first,
                         "end": request.shot.end,

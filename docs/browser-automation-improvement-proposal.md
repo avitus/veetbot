@@ -296,6 +296,26 @@ form labels and article links retain their visit bounds; editor descendants
 never become additional form rows. Content scopes and action authority stay
 unchanged. This is local construction, not live-site acceptance.
 
+The W6 continuation in [ADR-0380](adr/0380-browser-workflow-row-counts.md)
+lets reviewed recipes require an upper or exact visible row count. A maximum
+requires a complete extraction before a branch or later action can proceed.
+This leaves the deployed recipe catalog and ordinary approval rules unchanged.
+
+The W6 continuation in [ADR-0381](adr/0381-browser-workflow-distinct-rows.md)
+lets a reviewed extraction require distinct keys such as order IDs or
+account and order ID pairs. Duplicate keys or incomplete evidence stop the
+workflow before branching or proposing another action.
+
+The W4/W6 continuation in [ADR-0382](adr/0382-browser-workflow-extraction-readiness.md)
+lets a reviewed extraction wait for a report to finish loading on its existing
+preliminary read. Stale recovery repeats the wait. Only the fresh extraction
+can satisfy row requirements or choose a branch.
+
+The W4/W6 continuation in [ADR-0383](adr/0383-recheck-browser-extraction-readiness.md)
+lets a reviewed recipe check readiness again in the observation that returns
+the rows. If the ready marker disappears during a refresh, the workflow stops
+before choosing a branch or requesting approval. The check adds no browser calls.
+
 ### Production diagnosis — 2026-10-18
 
 A read-only inspection of retained October 11–18 production records found 12

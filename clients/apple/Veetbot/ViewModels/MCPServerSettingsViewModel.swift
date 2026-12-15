@@ -28,6 +28,12 @@ public final class MCPServerSettingsViewModel: ObservableObject {
     static let limitMessage = "You can add up to 16 MCP servers. Remove one to add another."
     static let rejectedMessage = "The server didn't accept that name or URL. Check both and try again."
     static let presenterFailedMessage = "Couldn't open the sign-in window. Try again."
+    /// Shown before a built-in server's sign-in is renewed (ADR-0384).
+    public static let renewalNotice =
+        "Signing in again chooses the account Veetbot reads this server as. Whatever that account "
+        + "can read, your chats and scheduled tasks can read, and relevant results are sent to the "
+        + "model provider to produce replies. Use the same account as before unless you mean to "
+        + "change it."
 
     @Published public private(set) var servers: [MCPServerView] = []
     @Published public private(set) var hasLoaded = false
@@ -252,8 +258,11 @@ public final class MCPServerSettingsViewModel: ObservableObject {
     /// Starts the sign-in on the server, opens the authorization page, reads
     /// the outcome the callback reports, and reloads the list. Closing the
     /// window is not an error.
-    public func signIn(_ server: MCPServerView) async {
-        guard server.isOwnerManaged, server.usesSignIn, pendingServerID == nil,
+    public func signIn(_ server: MCPServerView, dataUseConfirmed: Bool = false) async {
+        // A built-in server's renewal starts only from its confirmation: the
+        // browser decides which account every authorized run reads as.
+        guard server.isOwnerManaged || (server.renewsSignIn && dataUseConfirmed),
+            server.usesSignIn, pendingServerID == nil,
             let api = await makeAPIClient()
         else { return }
         pendingServerID = server.id
@@ -261,7 +270,9 @@ public final class MCPServerSettingsViewModel: ObservableObject {
         errorMessage = nil
         let start: MCPSignInStart
         do {
-            start = try await api.beginMCPServerSignIn(server.id)
+            start = try await api.beginMCPServerSignIn(
+                server.id, dataUseConfirmed: server.renewsSignIn && dataUseConfirmed
+            )
         } catch {
             await handleRowFailure(error, server: server, conflict: "\(server.id) doesn't need a sign-in.")
             return
@@ -292,6 +303,12 @@ public final class MCPServerSettingsViewModel: ObservableObject {
             toasts.show("Signed in to \(server.id).")
         case .expired:
             errorMessage = "The sign-in for \(server.id) expired. Try again."
+        case .superseded:
+            // The sign-in worked, but a later one replaced its grant before the
+            // server heard back: the other account is the one in use.
+            errorMessage =
+                "Another sign-in to \(server.id) finished after this one, and that one is in use. "
+                + "Sign in again to use this account."
         case .failed, .unknown:
             errorMessage = "Signing in to \(server.id) didn't finish. Try again."
         }

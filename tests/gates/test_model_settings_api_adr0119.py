@@ -96,7 +96,7 @@ async def test_composition_and_settings_view_agree_on_an_accepted_default_effort
     source = Path("src/agent_core/models/providers/openai.yaml")
     profile = yaml.safe_load(source.read_text())
     for model in profile["models"]:
-        if model["id"] == "gpt-6-astra":
+        if model["id"] == "gpt-6.3-astra":
             model["reasoning_efforts"] = efforts
     overlay = tmp_path / "models/providers/openai.yaml"
     overlay.parent.mkdir(parents=True)
@@ -137,24 +137,15 @@ async def test_unsaved_settings_show_the_deployment_defaults_and_every_choice() 
     assert view["memory"] == {"model_policy": "balanced", "reasoning_effort": None}
     assert [option["model_policy"] for option in view["chat_options"]] == [
         "astra",
-        "astra-6-2",
         "fable",
         "balanced",
     ]
-    assert view["chat_options"][1] == {
-        "model_policy": "astra-6-2",
-        "display_name": "GPT-6.2 Astra",
-        "provider": "openai",
-        "model": "gpt-6.2-astra",
-        "reasoning_efforts": EFFORTS,
-        "default_reasoning_effort": "high",
-    }
     astra = view["chat_options"][0]
     assert astra == {
         "model_policy": "astra",
-        "display_name": "GPT-6 Astra",
+        "display_name": "GPT-6.3 Astra",
         "provider": "openai",
-        "model": "gpt-6-astra",
+        "model": "gpt-6.3-astra",
         "reasoning_efforts": EFFORTS,
         "default_reasoning_effort": "high",
     }
@@ -178,7 +169,6 @@ async def test_a_model_whose_provider_has_no_credential_is_not_offered() -> None
 
     assert [option["model_policy"] for option in view["chat_options"]] == [
         "astra",
-        "astra-6-2",
         "balanced",
     ]
 

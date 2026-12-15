@@ -141,6 +141,55 @@ def test_a_rejected_current_token_forces_one_refresh(tmp_path: Path) -> None:
     assert len(server.forms) == 1
 
 
+def _replace(path: Path, state: dict[str, Any]) -> None:
+    """Publish a new grant the way a renewal does: a new file renamed over the old one."""
+    replacement = path.with_name("replacement.tmp")
+    replacement.write_text(json.dumps(state), encoding="utf-8")
+    os.chmod(replacement, 0o600)
+    os.replace(replacement, path)
+
+
+def test_a_warm_store_adopts_a_replaced_grant_at_its_next_read(tmp_path: Path) -> None:
+    server = Server()
+    path = _file(tmp_path, _state())
+    store = _store(path, server)
+    assert store.access_token() == "access-1"
+
+    _replace(path, _state(client_id="client-2", refresh_token="refresh-9", access_token="access-9"))
+
+    # The cached token is still live, and the grant it came from is gone.
+    assert store.access_token() == "access-9"
+    assert server.forms == []
+
+
+def test_an_unchanged_grant_is_read_once(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import svp_mcp.credential as credential
+
+    reads: list[Path] = []
+    read = credential.read_state
+
+    def counted(path: Path) -> dict[str, Any]:
+        reads.append(path)
+        return read(path)
+
+    monkeypatch.setattr(credential, "read_state", counted)
+    store = _store(_file(tmp_path, _state()), Server())
+
+    assert [store.access_token() for _ in range(3)] == ["access-1"] * 3
+    assert len(reads) == 1
+
+
+def test_a_grant_that_disappears_is_refused_not_served_from_memory(tmp_path: Path) -> None:
+    path = _file(tmp_path, _state())
+    store = _store(path, Server())
+    assert store.access_token() == "access-1"
+
+    path.unlink()
+
+    with pytest.raises(SvpError, match=r"^svp\.credential_invalid$"):
+        store.access_token()
+
+
 def test_concurrent_holders_share_one_rotation(tmp_path: Path) -> None:
     server = Server(delay=0.05)
     path = _file(tmp_path, _state(expires_at=NOW - 1))

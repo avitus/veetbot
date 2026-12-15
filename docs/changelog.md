@@ -4,6 +4,17 @@ title: Changelog
 
 # Changelog
 
+## 2026-12-12 — Astra is now GPT-6.3 and Opus is 5.5 (ADR-0379)
+
+- Not yet delivered. New chats, scheduled runs, email work and incident repair
+  use GPT-6.3 Astra. It costs less than GPT-6 Astra and the same as GPT-6.2.
+- The model list shows one Astra instead of two. If you had chosen GPT-6.2
+  Astra, new chats use GPT-6.3 Astra at high effort. Existing Astra chats
+  continue on it too.
+- Memory formation stays on GPT-5.6 Sol.
+- The research evaluation is judged by Claude Opus 5.5. Opus is not in the
+  chat model list.
+
 ## 2026-11-24 — The app shows and gives a schedule's script approval (ADR-0342)
 
 - Delivered on 2026-11-25. The server part is live; the app part is in the

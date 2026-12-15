@@ -1,0 +1,203 @@
+"""A reviewed extraction can require readiness in the returned capture."""
+
+from copy import deepcopy
+from typing import Any
+
+import pytest
+from pydantic import ValidationError
+
+import agent_core.bootstrap as bootstrap
+from agent_core.config import load_config_document, load_settings
+from agent_core.domain.browser import (
+    BrowserConditionResult,
+    BrowserObservation,
+    BrowserProviderError,
+    BrowserTextCoverage,
+)
+from agent_core.domain.browser_extraction import BrowserExtractionRequest
+from agent_core.domain.browser_workflows import BrowserWorkflowRecipe, BrowserWorkflowStep
+from agent_core.domain.messages import FakeModelScript, ScriptedTurn
+from agent_core.domain.runs import RunStatus
+from agent_core.runtime.browser_workflows import _definition
+from tests.unit.test_browser_composition import PROFILE_ID, seed_browser_authority
+from tests.unit.test_browser_workflow_expected_row import EXPECTED
+from tests.unit.test_browser_workflow_extraction import EXTRACT
+from tests.unit.test_browser_workflow_extraction_readiness import WAIT
+from tests.unit.test_browser_workflow_row_branches import RowProvider, row_branch_catalog
+from tests.unit.test_browser_workflows import CATALOG
+from tests.unit.test_config import base_environment
+
+
+def test_recheck_binds_only_when_enabled() -> None:
+    document = row_branch_catalog()["recipes"][0]
+    step = document["steps"][1]
+    step["wait_before_extract"] = WAIT
+    legacy = _definition(BrowserWorkflowRecipe.model_validate(document))
+    step["recheck_readiness"] = False
+    assert _definition(BrowserWorkflowRecipe.model_validate(document)) == legacy
+    step["recheck_readiness"] = True
+    assert _definition(BrowserWorkflowRecipe.model_validate(document)) != legacy
+
+
+@pytest.mark.parametrize("value", [None, 0, 1, "true", []])
+def test_recheck_is_a_strict_boolean(value: Any) -> None:
+    with pytest.raises(ValidationError):
+        BrowserWorkflowStep.model_validate(
+            {**EXTRACT, "wait_before_extract": WAIT, "recheck_readiness": value}
+        )
+
+
+@pytest.mark.parametrize(
+    "step",
+    [
+        EXTRACT,
+        {"kind": "observe"},
+        {"kind": "navigate", "url": "https://example.org/"},
+        CATALOG["recipes"][0]["steps"][1],
+        {"kind": "collect_feed", "role": "button", "name": "Account"},
+    ],
+)
+def test_recheck_requires_a_conditioned_extraction(step: dict[str, Any]) -> None:
+    with pytest.raises(ValidationError):
+        BrowserWorkflowStep.model_validate({**step, "recheck_readiness": True})
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"index": 1},
+        {"collection_kind": "list"},
+        {"row_limit": 1},
+        {"fields": [{"name": "item", "column": 1, "type": "string"}]},
+        {"fields": [{"name": "item", "column": 0, "type": "integer"}]},
+        {"fields": [{"name": "item", "column": 0, "type": "string", "required": False}]},
+        {"maximum_rows": 0},
+    ],
+)
+def test_row_recheck_requires_compatible_extraction(change: dict[str, Any]) -> None:
+    row = {"kind": "row", "collection_kind": "table", "fields": EXPECTED}
+    step = {**EXTRACT, "wait_before_extract": {"evidence": row}, "recheck_readiness": True}
+    BrowserWorkflowStep.model_validate(step)
+    BrowserWorkflowStep.model_validate({**step, **change, "recheck_readiness": False})
+    with pytest.raises(ValidationError):
+        BrowserWorkflowStep.model_validate({**step, **change})
+
+
+@pytest.mark.parametrize(
+    "mode,status",
+    [
+        ("ready", "verified"),
+        ("legacy", "verified"),
+        ("missing", "unverified"),
+        ("failed", "observed_failure"),
+        ("conflict", "unverified"),
+        ("clipped", "unverified"),
+        ("no_coverage", "unverified"),
+        ("forged_success", "unverified"),
+        ("forged_failure", "verified"),
+        ("recover_missing", "unverified"),
+        ("recover_failed", "observed_failure"),
+        ("recover_ready", "verified"),
+        ("location", "verified"),
+        ("moved", "unverified"),
+        ("disabled", "unverified"),
+        ("control", "verified"),
+        ("duplicate", "unverified"),
+        ("neither", "insufficient_evidence"),
+        ("invalid", "unverified"),
+    ],
+)
+async def test_only_current_evidence_permits_advancement(
+    monkeypatch: pytest.MonkeyPatch, mode: str, status: str
+) -> None:
+    catalog = row_branch_catalog()
+    if mode.startswith("forged_"):
+        steps = catalog["recipes"][0]["steps"]
+        steps[1:] = [deepcopy(EXTRACT)]
+    step = catalog["recipes"][0]["steps"][1]
+    wait: dict[str, Any] = deepcopy(WAIT)
+    if mode in {"location", "moved"}:
+        wait["evidence"] = {"kind": "location", "url": "https://example.org/account"}
+    if mode in {"disabled", "control", "duplicate"}:
+        wait = {"role": "link", "name": "Open activity", "disabled": False, "timeout_ms": 0}
+    step.update(wait_before_extract=wait, recheck_readiness=mode != "legacy", retry_stale=True)
+    monkeypatch.setattr(
+        bootstrap,
+        "load_config_document",
+        lambda settings, path: (
+            catalog
+            if path == "runtime/browser-workflows.yaml"
+            else load_config_document(settings, path)
+        ),
+    )
+    retry = mode.startswith("recover_")
+
+    class Provider(RowProvider):
+        async def observe(self) -> BrowserObservation:
+            self.observation_count += 1
+            return self._observation("https://example.org/account").model_copy(
+                update={"text": "Report loaded", "revision": f"read-{self.observation_count}"}
+            )
+
+        async def extract(self, request: BrowserExtractionRequest) -> BrowserObservation:
+            if retry and not self.requests:
+                self.requests.append(request)
+                raise BrowserProviderError("tool.browser.page_changed", retryable=False)
+            result = await super().extract(request)
+            text = {
+                "legacy": "Loading",
+                "missing": "Loading",
+                "failed": "Report unavailable",
+                "conflict": "Report loaded\nReport unavailable",
+                "forged_success": "Loading",
+            }.get(mode.removeprefix("recover_"), "Report loaded")
+            updates: dict[str, Any] = {
+                "text": text,
+                "text_coverage": None
+                if mode == "no_coverage"
+                else BrowserTextCoverage(
+                    scanned_nodes=1,
+                    scanned_text_characters=len(text),
+                    text_limit_reached=mode == "clipped",
+                ),
+            }
+            if mode == "moved":
+                updates["url"] = "https://example.org/other"
+            if mode == "disabled":
+                updates["elements"] = (result.elements[0].model_copy(update={"disabled": True}),)
+            if mode == "duplicate":
+                element = result.elements[0]
+                updates["elements"] = (element, element.model_copy(update={"ref": "second"}))
+            if mode.startswith("forged_"):
+                updates["condition"] = BrowserConditionResult(
+                    status="satisfied" if mode == "forged_success" else "failed",
+                    observations=1,
+                    elapsed_ms=0,
+                )
+            return result.model_copy(update=updates)
+
+    provider = Provider(mode if mode in {"neither", "invalid"} else "ready")
+    async with bootstrap.build(
+        settings=load_settings({**base_environment(), "SANDBOX_MECHANISM": "fake"}),
+        script=FakeModelScript(turns=[ScriptedTurn(text="Reported the observed result.")]),
+        enabled_tools=["browser.navigate", "browser.observe", "browser.act"],
+        browser_provider_override=provider,
+    ) as app:
+        await seed_browser_authority(app)
+        session = await app.services.sessions.create(
+            app.principal, "general", {}, browser_profile_id=PROFILE_ID
+        )
+        run_id = await app.runs.submit("Read my saved report.", session.id)
+        assert (await app.runs.wait_terminal(run_id)).status is RunStatus.COMPLETED
+        async with app.uow_factory() as uow:
+            saved = await uow.checkpoints.latest(run_id)
+        assert saved is not None
+        state = saved.working_state["browser_workflow"]
+        assert state["status"] == status
+        assert state["completed_steps"] == (2 if status == "verified" else 1)
+        assert ("last_branch" in state) == (status == "verified" and "branches" in step)
+        assert saved.working_state["browser_workflow_report_only"]
+        assert state["calls"] == (5 if retry else 3)
+        assert not await app.approvals.list_pending(run_id=run_id)
+    assert provider.observation_count == len(provider.requests) == (2 if retry else 1)
+    assert not provider.actions

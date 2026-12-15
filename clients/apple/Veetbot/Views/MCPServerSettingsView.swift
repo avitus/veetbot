@@ -20,6 +20,7 @@ struct MCPServerSettingsSection: View {
     @State private var configuration = ""
     @State private var showsConfiguration = false
     @State private var confirmingRemoval: String?
+    @State private var confirmingRenewal: String?
 
     var body: some View {
         content
@@ -122,6 +123,37 @@ struct MCPServerSettingsSection: View {
                 ViewThatFits(in: .horizontal) {
                     HStack(spacing: 8) { rowActions(server) }
                     VStack(alignment: .leading, spacing: 6) { rowActions(server) }
+                }
+            } else if server.renewsSignIn {
+                // A built-in server keeps its own grant: the owner renews it here
+                // and nothing else about the row can change (ADR-0384). The first
+                // press only asks, because the browser decides which account every
+                // chat and scheduled task then reads as.
+                if confirmingRenewal == server.id {
+                    Text(MCPServerSettingsViewModel.renewalNotice)
+                        .veetType(.meta)
+                        .foregroundColor(AppTheme.inkSoft)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .accessibilityIdentifier("mcp-servers.renew.notice.\(server.id)")
+                    HStack(spacing: 8) {
+                        Button("Continue") {
+                            confirmingRenewal = nil
+                            Task { await settings.signIn(server, dataUseConfirmed: true) }
+                        }
+                        .buttonStyle(SecondaryCapsuleButtonStyle())
+                        .disabled(settings.isBusy)
+                        .accessibilityIdentifier("mcp-servers.renew.confirm.\(server.id)")
+                        Button("Cancel") { confirmingRenewal = nil }
+                            .buttonStyle(QuietCapsuleButtonStyle())
+                            .accessibilityIdentifier("mcp-servers.renew.cancel.\(server.id)")
+                    }
+                } else {
+                    Button(server.status == .ready ? "Sign in again" : "Sign in") {
+                        confirmingRenewal = server.id
+                    }
+                    .buttonStyle(SecondaryCapsuleButtonStyle())
+                    .disabled(settings.isBusy)
+                    .accessibilityIdentifier("mcp-servers.sign-in.\(server.id)")
                 }
             }
         }

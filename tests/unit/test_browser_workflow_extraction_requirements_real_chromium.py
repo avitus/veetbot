@@ -29,6 +29,7 @@ from tests.unit.test_browser_workflows import CATALOG
 from tests.unit.test_config import base_environment
 
 
+@pytest.mark.parametrize("bounded", [False, True])
 @pytest.mark.parametrize(
     "mode",
     [
@@ -43,7 +44,7 @@ from tests.unit.test_config import base_environment
     ],
 )
 async def test_real_extraction_requirements_bound_workflow_completion(
-    monkeypatch: pytest.MonkeyPatch, mode: str
+    monkeypatch: pytest.MonkeyPatch, mode: str, bounded: bool
 ) -> None:
     effects: list[bool] = []
 
@@ -94,6 +95,16 @@ async def test_real_extraction_requirements_bound_workflow_completion(
             "minimum_rows": 1 if mode in {"omitted", "partial_allowed"} else 2,
             "require_complete": mode != "partial_allowed",
         }
+        if bounded:
+            # Two rows meet the exact count in the document but exceed the
+            # reviewed maximum of one in the shadow fixture. Never cap the read.
+            maximum = 2 if mode == "complete" else 0 if prior or mode == "empty" else 1
+            extraction.update(
+                minimum_rows=maximum if mode in {"complete", "empty"} else 0,
+                maximum_rows=maximum,
+                require_complete=False,
+            )
+            accepted = mode in {"complete", "empty", "short"}
         recipe["steps"].insert(2 if prior else 1, extraction)
         monkeypatch.setattr(
             bootstrap,
@@ -184,6 +195,7 @@ async def test_real_extraction_requirements_bound_workflow_completion(
         assert effects == [True] * int(prior or accepted)
         assert len(provider.actions) == int(prior or accepted)
         assert len(provider.requests) == 1
+        assert provider.requests[0].row_limit == extraction["row_limit"]
         assert provider.extracted is not None and provider.extracted.extraction is not None
         result = provider.extracted.extraction
         assert result.status == "extracted"

@@ -34,6 +34,10 @@ _ROLES = (
 _FILE = re.compile(
     r"(?:agent_core|gmail_mcp|svp_mcp)/(?:[A-Za-z_][A-Za-z_0-9]*/)*[A-Za-z_][A-Za-z_0-9]*\.py"
 )
+_REPLAY_EVENTS = {
+    "asyncpg_termination_cancelled": "Cancellation interrupted asyncpg connection termination.",
+    "mcp_session_unavailable": "An MCP tool lacked its session connection.",
+}
 _KNOWN_EVENTS = {
     "mcp_connection_close_failed": "Closing an MCP connection raised an exception.",
     "recall_preparation_failed": "Recall preparation failed and sparse recall continued.",
@@ -91,6 +95,38 @@ def _location(frame: object) -> str | None:
     return None
 
 
+def _event_name(row: dict[str, object]) -> str:
+    """Identify reviewed call paths before discarding free text and dependency frames."""
+    name = row.get("event")
+    if not isinstance(name, str):
+        return "service_error"
+    if (
+        row.get("logger") == "sqlalchemy.pool.impl.AsyncAdaptedQueuePool"
+        and row.get("error_class") == "CancelledError"
+        and re.fullmatch(
+            r"Exception terminating connection <AdaptedConnection "
+            r"<asyncpg\.connection\.Connection object at 0x[0-9a-fA-F]+>>",
+            name,
+        )
+    ):
+        return "asyncpg_termination_cancelled"
+    frames = row.get("error_frames")
+    if (
+        row.get("logger") == "agent_core.tools.executor"
+        and name == "tool_execution_failed"
+        and row.get("error_class") == "MCPUnavailableError"
+        and isinstance(frames, list)
+    ):
+        calls = [
+            frame.get("function")
+            for frame in frames[:12]
+            if isinstance(frame, dict) and frame.get("file") == "agent_core/mcp/runtime.py"
+        ]
+        if calls and calls[-1] == "_connection" and "call_tool" in calls:
+            return "mcp_session_unavailable"
+    return name if name in _KNOWN_EVENTS else "service_error"
+
+
 def journal_failure(line: bytes, tenant: str) -> JournalFailure | None:
     """Project a journal record onto identifiers, never retaining exception or message text."""
     try:
@@ -128,7 +164,7 @@ def journal_failure(line: bytes, tenant: str) -> JournalFailure | None:
         run_id,
         release,
         fingerprint,
-        name if isinstance(name, str) and name in _KNOWN_EVENTS else "service_error",
+        _event_name(row),
         kind
         if isinstance(kind, str) and re.fullmatch(r"[A-Za-z_][A-Za-z_0-9]{0,127}", kind)
         else "Exception",
@@ -233,7 +269,7 @@ def investigate(
                 mcp_transports=tuple(sorted({r.mcp_transport for r in group if r.mcp_transport})),
                 impact=impact,
                 outcome=outcome,
-                finding=_KNOWN_EVENTS.get(
+                finding=(_KNOWN_EVENTS | _REPLAY_EVENTS).get(
                     sample.event, "A service exception was observed at this code location."
                 ),
             )

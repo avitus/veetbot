@@ -23,7 +23,7 @@ tools:
   - web.fetch
   - delegate.run
 rubric: rubrics/research_quality.yaml
-judge: judge.v1
+judge: judge.v2
 repeats: 5
 ceiling:
   model_calls: 80

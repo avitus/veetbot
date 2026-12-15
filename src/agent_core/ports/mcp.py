@@ -2,12 +2,16 @@
 
 from __future__ import annotations
 
+from datetime import datetime
 from types import TracebackType
 from typing import Any, Protocol, Self
 
 from agent_core.domain.credentials import SecretValue
 from agent_core.domain.mcp import (
     MCPAuthorizationMetadata,
+    MCPBridgeRenewal,
+    MCPBridgeSignInStart,
+    MCPBridgeStatus,
     MCPCallResult,
     MCPClientRegistration,
     MCPDiscovery,
@@ -125,6 +129,40 @@ class MCPOAuthGateway(Protocol):
         *,
         refresh_token: str,
     ) -> MCPTokenGrant: ...
+
+
+class MCPBridgeSignIn(Protocol):
+    """A first-party bridge that renews its own grant (ADR-0384).
+
+    The platform holds the single-use state and the PKCE verifier and receives
+    the authorization code; the bridge exchanges it and keeps every token.
+    Failures are `MCPGrantRejectedError` or `MCPServerUnavailableError`.
+    """
+
+    async def start(
+        self, *, redirect_uri: str, client_id: str | None, state: str, challenge: str
+    ) -> MCPBridgeSignInStart: ...
+
+    async def complete(
+        self,
+        *,
+        redirect_uri: str,
+        client_id: str,
+        code: str,
+        verifier: str,
+        attempt: str,
+        not_before: datetime | None,
+    ) -> MCPBridgeRenewal:
+        """Renew under the caller's name for this attempt; only its receipt comes back.
+
+        The renewal is dated after ``not_before``, the sign-in the caller last
+        recorded, so that record only moves forward whatever the host clock says.
+        """
+        ...
+
+    async def status(self) -> MCPBridgeStatus:
+        """The renewal behind the grant in place, for a caller that missed an answer."""
+        ...
 
 
 class MCPAccessTokens(Protocol):

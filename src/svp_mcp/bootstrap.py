@@ -30,7 +30,7 @@ class Outcome:
     document_status: int
 
 
-def _probe(http: httpx.Client, access_token: str) -> Outcome:
+def probe(http: httpx.Client, access_token: str) -> Outcome:
     """Prove the API accepts the grant, and count the read operations it publishes."""
 
     try:
@@ -42,9 +42,9 @@ def _probe(http: httpx.Client, access_token: str) -> Outcome:
         ) as response:
             status = response.status_code
             if status in {401, 403}:
-                raise BootstrapError("the API did not accept the sign-in")
+                raise SvpError("svp.credential_rejected")
             if status >= 500:
-                raise BootstrapError("the API was unavailable")
+                raise SvpError("svp.provider_unavailable")
             if status != 200:
                 # The grant works; only the document is not where it was expected.
                 return Outcome(None, status)
@@ -54,11 +54,22 @@ def _probe(http: httpx.Client, access_token: str) -> Outcome:
                     return Outcome(None, status)
                 raw.extend(chunk)
     except httpx.HTTPError:
-        raise BootstrapError("the API was unavailable") from None
+        raise SvpError("svp.provider_unavailable") from None
     try:
         return Outcome(len(load_operations(json.loads(raw))), status)
     except (ValueError, UnicodeError, SvpError):
         return Outcome(None, status)
+
+
+def _probe(http: httpx.Client, access_token: str) -> Outcome:
+    try:
+        return probe(http, access_token)
+    except SvpError as exc:
+        raise BootstrapError(
+            "the API did not accept the sign-in"
+            if exc.code == "svp.credential_rejected"
+            else "the API was unavailable"
+        ) from None
 
 
 def bootstrap_credential(

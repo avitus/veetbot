@@ -26,6 +26,33 @@ evidence, mismatched failures, incomplete checks and an intervening release
 have explicit outcomes. The reviewed MCP transport replay remains available
 under ADR-0370. Do not use a speculative change as an incident fix.
 
+## Reviewed exception paths
+
+On 2026-12-12 the owner authorized MCP runtime and cancellation repair.
+Two reviewed replays extend the release-specific approach of ADR-0370.
+Veetbot generated the regression and replacement for each path in isolation.
+For a repeat, the worker uses the pinned pair on the matching release. A unique
+source match, the expected failing assertion or traceback, the unchanged
+regression passing, and a separate control suite are all required. Other
+exceptions in these components continue to require investigation.
+
+- A tool dispatch through `MCPRuntime.call_tool` can reach a missing session
+  entry after partial discovery. The test uses two local scripted servers and
+  checks for a structured failure without redispatching the call.
+- Asyncpg termination can propagate cancellation after a successful forced
+  close. The test exercises the SQLAlchemy adapter offline. Only a confirmed
+  close can lower the diagnostic to a warning. Both an unconfirmed close and a
+  genuine failure must still be errors. The original journal record has no
+  application frame. Its receipt records the reviewed logging target separately
+  from the observed stack location.
+
+The worker passes the same publication checks as ordinary repairs. The two
+paths do not grant a model general edits to the runtime or logging pipeline.
+
+A publisher from before these paths reads the target from the location only.
+After a code-only rollback to one, it refuses a queued repair of the asyncpg
+replay and writes nothing. `docs/deployment.md` states what the operator does.
+
 ## Verification
 
 In a disposable Linux release, one token-estimator exception caused Veetbot's

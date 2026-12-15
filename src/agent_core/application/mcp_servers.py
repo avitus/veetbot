@@ -9,7 +9,9 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import logging
 import secrets
+from collections.abc import Mapping
 from datetime import datetime, timedelta
 from typing import Literal
 from urllib.parse import urlencode, urlsplit
@@ -44,19 +46,43 @@ from agent_core.domain.mcp import (
     server_access,
     validate_owner_server_url,
 )
+from agent_core.domain.notifications import (
+    NOTIFICATION_TITLES,
+    NewNotification,
+    NotificationKind,
+    NotificationPayload,
+    NotificationSeverity,
+)
 from agent_core.ports.determinism import Clock, IdFactory
-from agent_core.ports.mcp import MCPOAuthGateway, SecretSealer
+from agent_core.ports.mcp import MCPBridgeSignIn, MCPOAuthGateway, SecretSealer
 from agent_core.ports.persistence import RepositoryUnitOfWork, UnitOfWorkFactory
 
+logger = logging.getLogger(__name__)
+
 SIGN_IN_WINDOW = timedelta(minutes=10)
+# How far ahead the owner is told that a sign-in will end (ADR-0384).
+SIGN_IN_WARNING = timedelta(days=3)
+type SignInPhase = Literal["ending", "ended"]
+# The sealing context of a bridge's PKCE verifier (ADR-0384).
+BRIDGE_VERIFIER = "bridge_verifier"
+# A bridge's completion is stopped well inside this, so an attempt still
+# unacknowledged after it will never be acknowledged by its own callback.
+RENEWAL_RECONCILE_AFTER = timedelta(minutes=5)
 # A token this close to expiry is refreshed before it is used (ADR-0255).
 REFRESH_SKEW = timedelta(seconds=60)
 CALLBACK_SCHEME: Literal["veetbot"] = "veetbot"
-type SignInOutcome = Literal["signed_in", "failed", "expired"]
+# `superseded`: a bridge's attempt installed a grant that a later renewal had
+# already replaced by the time its answer arrived (ADR-0384).
+type SignInOutcome = Literal["signed_in", "failed", "expired", "superseded"]
 
 
 def _state_hash(state: str) -> str:
     return hashlib.sha256(state.encode("ascii")).hexdigest()
+
+
+def _renewal_key(tenant_id: str, server_id: str, attempt: str) -> str:
+    """Name the record of who authorized one bridge renewal attempt (ADR-0384)."""
+    return f"settings.mcp_servers.renewal_started:{tenant_id}:{server_id}:{attempt}"
 
 
 def _pkce() -> tuple[str, str]:
@@ -78,6 +104,8 @@ class MCPServerSettingsService:
         sealer: SecretSealer,
         callback_url: str,
         tenant_id: str,
+        bridges: Mapping[str, MCPBridgeSignIn] | None = None,
+        owner_principal_id: str | None = None,
     ) -> None:
         self._uow_factory = uow_factory
         self._clock = clock
@@ -87,6 +115,10 @@ class MCPServerSettingsService:
         self._callback_url = callback_url
         # The callback carries no principal; the runtime's tenant scopes its lookup.
         self._tenant_id = tenant_id
+        # First-party bridges that renew their own grant (ADR-0384), by server id.
+        self._bridges = dict(bridges or {})
+        # Who is alerted about a bridge's sign-in when its row names no one.
+        self._owner_principal_id = owner_principal_id
 
     # Reading
 
@@ -107,6 +139,28 @@ class MCPServerSettingsService:
         self, config: MCPServerConfig, authorization: MCPServerAuthorization | None
     ) -> MCPServerView:
         if not config.owner_managed:
+            if config.server_id in self._bridges:
+                # The bridge keeps its grant; this row knows only when it was renewed.
+                return MCPServerView(
+                    server_id=config.server_id,
+                    url=None,
+                    managed_by="operator",
+                    access=server_access(config),
+                    authentication="sign_in",
+                    status=(
+                        MCPServerStatus.SIGN_IN_REQUIRED
+                        if authorization is not None
+                        and authorization.sign_in_expires_at is not None
+                        and authorization.sign_in_expires_at <= self._clock.now()
+                        else MCPServerStatus.READY
+                    ),
+                    sign_in_host=(
+                        None
+                        if authorization is None
+                        else urlsplit(authorization.metadata.authorization_endpoint).hostname
+                    ),
+                    signed_in_at=None if authorization is None else authorization.signed_in_at,
+                )
             return MCPServerView(
                 server_id=config.server_id,
                 url=None,
@@ -271,11 +325,29 @@ class MCPServerSettingsService:
 
     # Signing in
 
-    async def begin_sign_in(self, principal: Principal, server_id: str) -> MCPSignInStart:
+    async def begin_sign_in(
+        self, principal: Principal, server_id: str, *, data_use_confirmed: bool = False
+    ) -> MCPSignInStart:
         require_scope(principal, "settings.write")
         async with self._uow_factory() as uow:
-            config = await self._owner_server(uow, principal, server_id)
+            config = await uow.mcp_servers.get(principal.tenant_id, server_id)
+            bridge = (
+                None if config is None or config.owner_managed else self._bridges.get(server_id)
+            )
+            if bridge is None:
+                config = await self._owner_server(uow, principal, server_id)
             authorization = await uow.mcp_servers.get_authorization(principal.tenant_id, server_id)
+        if bridge is not None:
+            if not data_use_confirmed:
+                # The browser decides which account the new grant is for, and every
+                # authorized run then reads as that account. The ceremony asked
+                # before any request; so does a renewal (ADR-0384).
+                raise ConflictError(
+                    "MCP sign-in needs the data-use confirmation",
+                    reason="mcp_data_use_unconfirmed",
+                )
+            return await self._begin_bridge_sign_in(principal, server_id, authorization, bridge)
+        assert config is not None
         if config.auth_scheme is not MCPAuthScheme.OAUTH2_AUTHORIZATION or authorization is None:
             raise ConflictError("MCP server needs no sign-in", reason="mcp_sign_in_not_needed")
         if authorization.client_id is None or authorization.redirect_uri != self._callback_url:
@@ -357,6 +429,69 @@ class MCPServerSettingsService:
             expires_at=expires_at,
         )
 
+    async def _begin_bridge_sign_in(
+        self,
+        principal: Principal,
+        server_id: str,
+        authorization: MCPServerAuthorization | None,
+        bridge: MCPBridgeSignIn,
+    ) -> MCPSignInStart:
+        """Start a renewal whose code the bridge, not the platform, will exchange (ADR-0384)."""
+        state = secrets.token_urlsafe(32)
+        verifier, challenge = _pkce()
+        kept = authorization is not None and authorization.redirect_uri == self._callback_url
+        try:
+            # Network work, outside any transaction: the bridge may register a client.
+            started = await bridge.start(
+                redirect_uri=self._callback_url,
+                client_id=authorization.client_id if authorization is not None and kept else None,
+                state=state,
+                challenge=challenge,
+            )
+        except MCPGrantRejectedError:
+            raise MCPServerUnavailableError("MCP sign-in could not be started") from None
+        now = self._clock.now()
+        expires_at = now + SIGN_IN_WINDOW
+        async with self._uow_factory() as uow:
+            if await uow.mcp_servers.get(principal.tenant_id, server_id) is None:
+                raise NotFoundError("MCP server not found")
+            current = await uow.mcp_servers.get_authorization(
+                principal.tenant_id, server_id, for_update=True
+            )
+            if current is None:
+                current = MCPServerAuthorization(
+                    tenant_id=principal.tenant_id,
+                    server_id=server_id,
+                    metadata=started.metadata,
+                    updated_at=now,
+                )
+            await uow.mcp_servers.put_authorization(
+                current.model_copy(
+                    update={
+                        "metadata": started.metadata,
+                        "redirect_uri": self._callback_url,
+                        "client_id": started.client_id,
+                        "client_secret_sealed": None,
+                        "client_auth_method": "none",
+                        "pending_state_hash": _state_hash(state),
+                        # Sealed under its own context: the ordinary callback path,
+                        # in this release or an earlier one, cannot open it and so
+                        # cannot exchange a bridge's code itself.
+                        "pending_verifier_sealed": self._sealer.seal(
+                            verifier, self._context(current, BRIDGE_VERIFIER)
+                        ),
+                        "pending_expires_at": expires_at,
+                        "pending_principal_id": principal.principal_id,
+                        "updated_at": now,
+                    }
+                )
+            )
+        return MCPSignInStart(
+            authorization_url=started.authorization_url,
+            callback_scheme=CALLBACK_SCHEME,
+            expires_at=expires_at,
+        )
+
     async def complete_sign_in(
         self, state: str | None, code: str | None, error: str | None
     ) -> tuple[str | None, SignInOutcome]:
@@ -370,6 +505,11 @@ class MCPServerSettingsService:
             pending = await uow.mcp_servers.find_authorization_by_state(self._tenant_id, attempt)
             if pending is None:
                 return None, "expired"
+            config = await uow.mcp_servers.get(pending.tenant_id, pending.server_id)
+            # An operator row's sign-in belongs to its bridge: the platform never
+            # exchanges that code itself, whichever process serves the callback.
+            bridge_owned = config is not None and not config.owner_managed
+            bridge = self._bridges.get(pending.server_id) if bridge_owned else None
             if (
                 pending.pending_expires_at is None
                 or pending.pending_expires_at <= now
@@ -378,7 +518,18 @@ class MCPServerSettingsService:
                 or pending.redirect_uri is None
             ):
                 refused = "expired"
-            elif error is not None or code is None or not 1 <= len(code) <= 4096:
+            elif (
+                error is not None
+                or code is None
+                or not 1 <= len(code) <= 4096
+                # Only its bridge may complete an operator row's sign-in.
+                or (bridge_owned and bridge is None)
+                # One renewal is exchanged at a time: while another attempt's
+                # exchange is in flight this one is refused before the bridge is
+                # asked for anything, so two grants are never installed over
+                # each other and the row's one exchange mark is never contested.
+                or (bridge_owned and await self._exchange_in_flight(uow, pending, attempt, now))
+            ):
                 refused = "failed"
             # Single use: the state is spent before anything else can fail, and
             # an exchange that goes ahead is recorded so a sign-out can withdraw it.
@@ -388,17 +539,91 @@ class MCPServerSettingsService:
                         "pending_state_hash": None,
                         "pending_verifier_sealed": None,
                         "pending_expires_at": None,
-                        "pending_principal_id": None,
-                        "exchanging_state_hash": attempt if refused is None else None,
+                        # A bridge's row keeps the owner who last began a renewal, and
+                        # any earlier attempt still unacknowledged, even when this
+                        # attempt is refused: the sweep may yet record that earlier
+                        # renewal from the bridge's receipt and must know whom to alert.
+                        "pending_principal_id": (
+                            pending.pending_principal_id if bridge_owned else None
+                        ),
+                        "exchanging_state_hash": (
+                            attempt
+                            if refused is None
+                            else pending.exchanging_state_hash
+                            if bridge_owned
+                            else None
+                        ),
                         "updated_at": now,
                     }
                 )
             )
+            if bridge is not None and refused is None:
+                # Who authorized this attempt, kept apart from the row: a later
+                # begin replaces the row's pending owner, and the sweep may still
+                # have to record this attempt from the bridge's receipt.
+                await uow.process_events.append(
+                    ProcessEvent(
+                        id=self._ids.new_id(),
+                        event_type="settings.mcp_servers.renewal_started",
+                        actor_type="principal",
+                        actor_id=pending.pending_principal_id,
+                        payload={"tenant_id": pending.tenant_id, "server_id": pending.server_id},
+                        derivation_key=_renewal_key(pending.tenant_id, pending.server_id, attempt),
+                        created_at=now,
+                    )
+                )
         server_id = pending.server_id
         if refused is not None:
             return server_id, refused
         assert pending.pending_verifier_sealed is not None and pending.redirect_uri is not None
         assert code is not None
+        if bridge is not None:
+            assert pending.client_id is not None
+            verifier = self._sealer.open(
+                pending.pending_verifier_sealed, self._context(pending, BRIDGE_VERIFIER)
+            )
+            try:
+                # The bridge exchanges the code and keeps the grant (ADR-0384).
+                renewal = await bridge.complete(
+                    redirect_uri=pending.redirect_uri,
+                    client_id=pending.client_id,
+                    code=code,
+                    verifier=verifier.reveal(),
+                    attempt=attempt,
+                    # The sign-in on the row when this attempt's state was spent:
+                    # the bridge dates the renewal after it.
+                    not_before=pending.signed_in_at,
+                )
+            except (MCPGrantRejectedError, MCPServerUnavailableError):
+                # The grant may be in place all the same; the sweep asks the bridge.
+                return server_id, "failed"
+            # The answer says this attempt installed a grant. Whether that grant is
+            # still the one in place is a second question, asked of the bridge
+            # now: a later renewal may have replaced it before it is recorded.
+            try:
+                held = (await bridge.status()).renewal
+            except (MCPGrantRejectedError, MCPServerUnavailableError):
+                held = None
+            if held is None:
+                # Installed is not the same as in place. An answer the bridge does
+                # not confirm is treated like one never read: nothing is recorded
+                # or claimed, and the sweep records it once the bridge names it.
+                return server_id, "failed"
+            in_place = held.attempt == attempt
+            recorded = await self._record_renewal(
+                pending.tenant_id,
+                server_id,
+                attempt,
+                # The bridge's own time, so its receipt and this row agree exactly.
+                renewal.renewed_at,
+                pending.pending_principal_id,
+                in_place=in_place,
+            )
+            if recorded is None:
+                return server_id, "failed"
+            # An attempt whose grant is no longer the one in place is not reported
+            # as a sign-in: authorized runs are using the other grant.
+            return server_id, "signed_in" if recorded else "superseded"
         verifier = self._sealer.open(
             pending.pending_verifier_sealed, self._context(pending, "verifier")
         )
@@ -430,21 +655,200 @@ class MCPServerSettingsService:
                 }
             )
             await uow.mcp_servers.put_authorization(signed_in)
-            event_id = self._ids.new_id()
-            await uow.process_events.append(
-                ProcessEvent(
-                    id=event_id,
-                    event_type="settings.mcp_servers.signed_in",
-                    actor_type="principal",
-                    actor_id=pending.pending_principal_id,
-                    payload={"tenant_id": pending.tenant_id, "server_id": server_id},
-                    derivation_key=(
-                        f"settings.mcp_servers.signed_in:{pending.tenant_id}:{server_id}:{event_id}"
-                    ),
-                    created_at=completed,
-                )
+            await self._signed_in_event(
+                uow, pending.tenant_id, server_id, pending.pending_principal_id, completed
             )
         return server_id, "signed_in"
+
+    async def _exchange_in_flight(
+        self,
+        uow: RepositoryUnitOfWork,
+        pending: MCPServerAuthorization,
+        attempt: str,
+        now: datetime,
+    ) -> bool:
+        """Whether another bridge attempt's exchange began recently enough to be running.
+
+        The row holds one exchange mark. The time it was set is the time of that
+        attempt's `renewal_started` event, since the row's own `updated_at` also
+        moves when a sign-in merely begins. A mark older than the bridge could
+        still be working on is abandoned, and no longer holds renewals back.
+        """
+        other = pending.exchanging_state_hash
+        if other is None or other == attempt:
+            return False
+        return await self._exchange_is_recent(uow, pending, now)
+
+    async def _exchange_is_recent(
+        self, uow: RepositoryUnitOfWork, authorization: MCPServerAuthorization, now: datetime
+    ) -> bool:
+        """Whether the exchange the row marks began too recently to have been abandoned."""
+        attempt = authorization.exchanging_state_hash
+        if attempt is None:
+            return False
+        started = await uow.process_events.get_by_derivation(
+            _renewal_key(authorization.tenant_id, authorization.server_id, attempt)
+        )
+        return started is not None and now - started.created_at < RENEWAL_RECONCILE_AFTER
+
+    async def _signed_in_event(
+        self,
+        uow: RepositoryUnitOfWork,
+        tenant_id: str,
+        server_id: str,
+        principal_id: str | None,
+        at: datetime,
+    ) -> None:
+        event_id = self._ids.new_id()
+        await uow.process_events.append(
+            ProcessEvent(
+                id=event_id,
+                event_type="settings.mcp_servers.signed_in",
+                actor_type="principal",
+                actor_id=principal_id,
+                payload={"tenant_id": tenant_id, "server_id": server_id},
+                derivation_key=f"settings.mcp_servers.signed_in:{tenant_id}:{server_id}:{event_id}",
+                created_at=at,
+            )
+        )
+
+    async def _record_renewal(
+        self,
+        tenant_id: str,
+        server_id: str,
+        attempt: str,
+        renewed_at: datetime,
+        principal_id: str | None,
+        *,
+        in_place: bool = True,
+    ) -> bool | None:
+        """Acknowledge a grant the bridge installed; the recorded sign-in only moves forward.
+
+        True when this renewal is the recorded sign-in, whether this call made it
+        so or the sweep already had from the bridge's receipt; False when a later
+        one is, or when the bridge says another grant is in place already
+        (``in_place`` false), in which case nothing is recorded for this one;
+        None when nothing can be claimed: the row is gone, or another attempt's
+        code is being exchanged, so the bridge's confirmation may already be out
+        of date and the sweep is left to record whichever grant ends up in place.
+
+        The bridge's lock orders the grants, not the answers: an older
+        attempt's answer can arrive after a newer renewal was recorded. That
+        attempt did install a grant, but it is no longer the one in place, so
+        it changes neither the time nor the signer and appends no event. A
+        later attempt that has begun or is exchanging keeps its own state.
+        """
+        now = self._clock.now()
+        async with self._uow_factory() as uow:
+            current = await uow.mcp_servers.get_authorization(tenant_id, server_id, for_update=True)
+            if current is None:
+                return None
+            if in_place and current.exchanging_state_hash not in (None, attempt):
+                # The bridge named this attempt a moment ago, and another attempt's
+                # exchange has begun since it was asked or before. That one may
+                # have installed already, so this answer confirms nothing: under
+                # the row's lock, either no other exchange is in flight or no
+                # sign-in is claimed.
+                return None
+            newer = in_place and (current.signed_in_at is None or renewed_at > current.signed_in_at)
+            # Renewals are dated in strictly increasing order, so an equal time is
+            # this same renewal, already recorded: a repeat, not a replacement.
+            recorded = in_place and (newer or current.signed_in_at == renewed_at)
+            signed_in_by = principal_id or self._renewal_owner(current)
+            update: dict[str, object] = {}
+            # The row's pending owner may belong to another attempt: one that has
+            # begun, or one whose state is spent and whose code is being exchanged.
+            another_attempt = current.pending_state_hash is not None or (
+                current.exchanging_state_hash not in (None, attempt)
+            )
+            if newer:
+                update["signed_in_at"] = renewed_at
+                update["signed_in_by"] = signed_in_by
+                if not another_attempt:
+                    # The owner is recorded now; no attempt is waiting on this.
+                    update["pending_principal_id"] = None
+            if current.exchanging_state_hash == attempt:
+                update["exchanging_state_hash"] = None
+            if update:
+                update["updated_at"] = now
+                await uow.mcp_servers.put_authorization(current.model_copy(update=update))
+            if newer:
+                await self._signed_in_event(uow, tenant_id, server_id, signed_in_by, now)
+        return recorded
+
+    def _renewal_owner(self, authorization: MCPServerAuthorization) -> str | None:
+        """Whom a bridge's sign-in belongs to: the owner who last began a renewal."""
+        return (
+            authorization.pending_principal_id
+            or authorization.signed_in_by
+            or self._owner_principal_id
+        )
+
+    async def _reconcile_renewals(self, now: datetime) -> None:
+        """Bring each bridge's row back in line with the grant its bridge holds.
+
+        A callback can lose the bridge's answer to a timeout or a restart after
+        the grant was replaced, and a release from before ADR-0384 can rewrite
+        the row without the lifetime. The bridge's receipt names the renewal
+        behind the grant in place, so the row follows the bridge: a renewal
+        newer than the recorded one is recorded, whichever attempt made it.
+        """
+        for server_id, bridge in self._bridges.items():
+            async with self._uow_factory() as uow:
+                seen = await uow.mcp_servers.get_authorization(self._tenant_id, server_id)
+                # A completion may still be running; the bridge is asked once it cannot
+                # be. The wait runs from the start of that exchange, not from the row's
+                # last change, which a sign-in begun since would keep moving.
+                running = seen is not None and await self._exchange_is_recent(uow, seen, now)
+            if seen is None or running:
+                continue
+            try:
+                status = await bridge.status()
+            except (MCPGrantRejectedError, MCPServerUnavailableError):
+                continue
+            async with self._uow_factory() as uow:
+                current = await uow.mcp_servers.get_authorization(
+                    self._tenant_id, server_id, for_update=True
+                )
+                # The bridge was asked about the row as it was read. If anything
+                # about the row has changed since, a renewal begun, recorded or
+                # refused, that answer may describe a grant already replaced, so
+                # nothing is written and the next sweep asks again.
+                if current != seen:
+                    continue
+                update: dict[str, object] = {}
+                if current.metadata.sign_in_lifetime_seconds != status.sign_in_lifetime_seconds:
+                    update["metadata"] = current.metadata.model_copy(
+                        update={"sign_in_lifetime_seconds": status.sign_in_lifetime_seconds}
+                    )
+                renewal = status.renewal
+                # The bridge names the grant authorized runs are using, so the row
+                # takes its time whenever the two differ, earlier or later.
+                unrecorded = renewal is not None and renewal.renewed_at != current.signed_in_at
+                signed_in_by = self._renewal_owner(current)
+                if unrecorded:
+                    assert renewal is not None
+                    # The owner who authorized the attempt the receipt names, where
+                    # that was recorded; the row's own owner may be a later one.
+                    started = await uow.process_events.get_by_derivation(
+                        _renewal_key(self._tenant_id, server_id, renewal.attempt)
+                    )
+                    if started is not None and started.actor_id is not None:
+                        signed_in_by = started.actor_id
+                    update["signed_in_at"] = renewal.renewed_at
+                    update["signed_in_by"] = signed_in_by
+                    if current.pending_state_hash is None:
+                        update["pending_principal_id"] = None
+                if current.exchanging_state_hash is not None:
+                    # Installed or not, that attempt's own callback will never report.
+                    # Its owner stays on the row until a renewal is recorded for them.
+                    update["exchanging_state_hash"] = None
+                if not update:
+                    continue
+                update["updated_at"] = now
+                await uow.mcp_servers.put_authorization(current.model_copy(update=update))
+                if unrecorded:
+                    await self._signed_in_event(uow, self._tenant_id, server_id, signed_in_by, now)
 
     async def sign_out(self, principal: Principal, server_id: str) -> None:
         require_scope(principal, "settings.write")
@@ -482,6 +886,7 @@ class MCPServerSettingsService:
     ) -> SecretValue:
         """A current token; PermissionError when there is no sign-in to use."""
         signed_out: str | None = None
+        ended: MCPServerAuthorization | None = None
         async with self._uow_factory() as uow:
             authorization = await uow.mcp_servers.get_authorization(
                 tenant_id, server_id, for_update=True
@@ -517,6 +922,7 @@ class MCPServerSettingsService:
                     )
                 except MCPGrantRejectedError:
                     await uow.mcp_servers.put_authorization(self._signed_out(authorization))
+                    ended = authorization
                     signed_out = "MCP sign-in was rejected"
                 except MCPServerUnavailableError:
                     raise PermissionError("MCP authorization server is unavailable") from None
@@ -532,7 +938,59 @@ class MCPServerSettingsService:
         # Raised only once the sign-out has committed; raising inside the unit of
         # work would roll it back and leave a rejected token to be spent again.
         assert signed_out is not None
+        if ended is not None:
+            await self._alert_sign_in_ended(ended)
         raise PermissionError(signed_out)
+
+    async def _alert_sign_in_ended(self, ended: MCPServerAuthorization) -> None:
+        """Tell the owner of a sign-out already committed; best-effort by design.
+
+        The alert is dropped once the refusal has been dealt with: the server
+        was removed, or a later sign-in completed, whether or not that one still
+        stands. A sign-in merely begun, pending or abandoned, has recovered
+        nothing, and the alert still goes.
+
+        The alert has its own unit of work: an outbox that cannot take it must
+        not undo the sign-out, and a refused token must never be offered again.
+        So the alert can be lost, to an outbox failure, which is logged, or to
+        a process that stops between the two steps. Settings shows the server
+        as needing a sign-in either way, and the next call fails with
+        `tool.auth_failed`.
+        """
+        try:
+            async with self._uow_factory() as uow:
+                # Under the row's lock: a sign-in committing beside this either
+                # waits for the alert or has already changed the row it reads.
+                current = await uow.mcp_servers.get_authorization(
+                    ended.tenant_id, ended.server_id, for_update=True
+                )
+                if current is None or current.signed_in or ended.signed_in_at is None:
+                    return
+                # A sign-in that completed since and was signed out again leaves the
+                # row signed out as well, and so does a server removed and added
+                # again under the same name. Their own events tell these apart
+                # from a server that is simply still signed out.
+                later = [
+                    event
+                    for event_type in (
+                        "settings.mcp_servers.signed_in",
+                        "settings.mcp_servers.removed",
+                    )
+                    for event in await uow.process_events.list(event_type)
+                ]
+                dealt_with = any(
+                    event.created_at > ended.signed_in_at
+                    and event.payload.get("tenant_id") == ended.tenant_id
+                    and event.payload.get("server_id") == ended.server_id
+                    for event in later
+                )
+                if dealt_with:
+                    return
+                await self._notify_sign_in(uow, ended, "ended", self._clock.now())
+        except Exception:
+            logger.exception(
+                "MCP sign-in alert could not be queued", extra={"server_id": ended.server_id}
+            )
 
     # Helpers
 
@@ -588,6 +1046,67 @@ class MCPServerSettingsService:
                 "signed_in_by": None,
             }
         )
+
+    # Telling the owner (ADR-0384)
+
+    async def sweep_sign_ins(self) -> int:
+        """Warn of each sign-in about to end, and say when one has; returns how many were new."""
+        now = self._clock.now()
+        await self._reconcile_renewals(now)
+        sent = 0
+        async with self._uow_factory() as uow:
+            for config in await uow.mcp_servers.list_enabled(self._tenant_id):
+                # Read under the row's lock and held until the alert is queued: a
+                # renewal recorded beside this scan is either seen here or waits.
+                authorization = await uow.mcp_servers.get_authorization(
+                    config.tenant_id, config.server_id, for_update=True
+                )
+                if authorization is None or authorization.sign_in_expires_at is None:
+                    continue
+                remaining = authorization.sign_in_expires_at - now
+                if remaining > SIGN_IN_WARNING:
+                    continue
+                phase: SignInPhase = "ended" if remaining <= timedelta(0) else "ending"
+                sent += await self._notify_sign_in(uow, authorization, phase, now)
+        return sent
+
+    async def _notify_sign_in(
+        self,
+        uow: RepositoryUnitOfWork,
+        authorization: MCPServerAuthorization,
+        phase: SignInPhase,
+        now: datetime,
+    ) -> int:
+        """Queue one alert per sign-in and phase, for whoever signed in."""
+        if authorization.signed_in_at is None or authorization.signed_in_by is None:
+            return 0
+        notification_id = self._ids.new_id()
+        queued = await uow.notification_outbox.enqueue(
+            NewNotification(
+                id=notification_id,
+                tenant_id=authorization.tenant_id,
+                principal_id=authorization.signed_in_by,
+                kind=NotificationKind.OPS_ALERT,
+                # The sign-in's own time keys it, so a renewal is warned about afresh.
+                dedupe_key=(
+                    f"mcp.sign_in.{phase}:{authorization.tenant_id}:{authorization.server_id}:"
+                    f"{authorization.signed_in_at.isoformat()}"
+                ),
+                priority=10,
+                payload=NotificationPayload(
+                    kind=NotificationKind.OPS_ALERT,
+                    title=NOTIFICATION_TITLES[NotificationKind.OPS_ALERT],
+                    signal="mcp_sign_in",
+                    severity=NotificationSeverity.WARN,
+                    reason_code=f"ops.mcp_sign_in.{phase}.{authorization.server_id}",
+                    notification_id=notification_id,
+                ),
+                expires_at=now + SIGN_IN_WARNING,
+                next_attempt_at=now,
+                created_at=now,
+            )
+        )
+        return 0 if queued is None else 1
 
     async def _audit(
         self,

@@ -162,6 +162,9 @@ def make_preview(
     evidence: list[str] = []
     examined: list[Shot] = []
     eligible: list[Shot] = []
+    attempted: set[tuple[str, int, int]] = set()
+    gaps: list[dict[str, Any]] = []
+    retries = 0
     native = stability.NativeSession()
     methods: dict[str, int] = {}
     focus_methods: dict[str, int] = {}
@@ -250,24 +253,50 @@ def make_preview(
                 trimmed += 1
         if examined:
             completed("Screened candidates", f"{shot_counts(examined, 'range')} considered")
-        batch_target = min(64, len(evidence) + len(ready))
-        for shot in ready:
+        # Different nominations can screen down to the same excerpt.
+        batch = []
+        for piece in ready:
+            identity = (piece.clip, piece.first, piece.end)
+            if identity not in attempted:
+                attempted.add(identity)
+                batch.append(piece)
+        for index, shot in enumerate(batch):
             if stopping.is_set():
                 return None
             if len(evidence) == 64:
                 break
+            processed = len(evidence) + len(gaps)
+            batch_target = processed + min(64 - len(evidence), len(batch) - index)
+            position = f"excerpt {processed + 1} of {batch_target}"
             stage(
-                f"Reviewing excerpts · excerpt {len(evidence) + 1} of {batch_target}, "
+                f"Reviewing excerpts · {position}, "
                 f"{quantity(len({s.clip for s in eligible} | {shot.clip}), 'clip')} in review",
-                len(evidence),
+                processed,
                 batch_target,
             )
             cached = editor.excerpt_directory(grant, shot, analyze=True).exists()
-            item = execute(Excerpt(operation="excerpt", grant=grant, shot=shot), None)
+            review = Excerpt(operation="excerpt", grant=grant, shot=shot)
+            item = execute(review, None)
+            if item.get("status") == "excerpt_gap" and item.get("timed_out"):
+                if stopping.is_set():
+                    return None
+                editor.active(grant)
+                stage(f"Retrying {position} · {item['reason']}", processed, batch_target)
+                retries += 1
+                item = execute(review, None)
+                completed("Retried excerpt reviews", quantity(retries, "excerpt"))
+            if item.get("status") == "excerpt_gap":
+                reason = item["reason"]
+                gaps.append({**shot.model_dump(), "reason": reason})
+                completed(
+                    "Skipped unreviewed excerpts", f"{quantity(len(gaps), 'excerpt')} · {reason}"
+                )
+                stage(f"Skipped {position} · {reason}", processed + 1, batch_target)
+                continue
             if "evidence_id" not in item:
                 return {
-                    "stage": "An excerpt could not be reviewed. Check the footage and model.",
-                    "gaps": [shot.model_dump()],
+                    "stage": "Excerpt review was interrupted. Check the selected sources.",
+                    "gaps": gaps,
                 }
             evidence.append(item["evidence_id"])
             eligible.append(shot)
@@ -275,7 +304,7 @@ def make_preview(
                 work_checkpoint("excerpts", item["evidence_id"])
             stage(
                 f"Reviewing excerpts · {shot_counts(eligible, 'excerpt')} reviewed",
-                len(evidence),
+                processed + 1,
                 batch_target,
             )
         if stopping.is_set():
@@ -319,6 +348,7 @@ def make_preview(
     if stopping.is_set():
         return None
     report = {
+        "gaps": gaps,
         "stability_methods": methods,
         "focus_methods": focus_methods,
         "task_revisions": video_tasks.revisions(),
@@ -341,6 +371,8 @@ def make_preview(
             "stage": "Subject sharpness could not be measured. Check the source files and retry.",
             **report,
         }
+    if not eligible and gaps:
+        return {"stage": f"No excerpt could be reviewed. {gaps[-1]['reason']}", **report}
     if not eligible:
         return {
             "stage": "The screened footage contains no usable stable range after focus screening.",

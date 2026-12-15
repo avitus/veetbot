@@ -2368,6 +2368,30 @@ Generation changes restart the unfinished read through
 the existing workflow binding checks. Both calls spend the existing workflow and
 run budgets, and final reporting retains the extraction's bounded coverage.
 
+[ADR-0382](../adr/0382-browser-workflow-extraction-readiness.md) lets an
+extraction declare `wait_before_extract`. Its existing preliminary read uses
+the reviewed `wait_for` condition, including on a stale retry or restart after
+verified sign-in. Preflight checks the literal wait against the pinned tool.
+Only `satisfied` permits extraction at the final observed revision. A declared
+failure stops as `observed_failure`, and missing or conflicting evidence stops
+as `unverified`. The wait retains the five-second and 21-read bounds. Even a
+typed-row wait cannot complete the step or select a branch. The separate
+extraction must pass its own acceptance checks. No additional workflow call
+or retry allowance is introduced. Omission or null preserves existing recipe
+identity and behavior. Configured waits bind the definition.
+
+[ADR-0383](../adr/0383-recheck-browser-extraction-readiness.md) adds the
+extraction-only strict boolean `recheck_readiness`. True requires
+`wait_before_extract` and binds the recipe definition. Omission or false
+preserves existing behavior and identity. Before applying row requirements
+or branching, evaluate the same condition once against the bounded observation
+that returned the valid extraction, including on a stale retry. Ignore earlier
+evidence and any condition flag on the extraction. A declared failure alone
+stops as `observed_failure`. Missing, ambiguous or conflicting evidence stops
+as `unverified`. A typed-row recheck requires matching collection kind, index,
+ordered field definitions and row limit, and disallows a zero maximum.
+Use the extraction's validated scope. This adds no read, polling or retry.
+
 [ADR-0365](../adr/0365-bounded-stale-workflow-extraction-recovery.md) adds the
 extraction-only strict boolean `retry_stale`, default false. A failed extraction
 with `tool.browser.page_changed` may receive one fresh ordinary observation and
@@ -2396,6 +2420,27 @@ These are local acceptance checks, not tool arguments. Completeness covers only
 the selected visible collection in the pinned scope, not hidden/virtualized data,
 website truth or semantic row uniqueness. Empty collections may satisfy a zero
 minimum. No public tool schema or deployed recipe changes.
+
+[ADR-0380](../adr/0380-browser-workflow-row-counts.md) adds an optional
+extraction-only `maximum_rows`, a strict integer from `minimum_rows` through
+`row_limit`. Equal minimum and maximum require an exact visible count. A
+maximum of zero requires a complete empty collection and excludes positive
+row predicates. Any maximum requires complete coverage even with
+`require_complete: false`. Excess rows or incomplete coverage stop as
+`insufficient_evidence` before row matching, branching or later actions,
+including after stale-read recovery. The capture limit stays unchanged.
+Null or omitted maxima preserve legacy identities. Configured maxima bind
+the reviewed definition.
+
+[ADR-0381](../adr/0381-browser-workflow-distinct-rows.md) adds the optional
+extraction-only `distinct_by` list. Select one to eight distinct required
+fields by exact name. Each tuple of extracted typed values must be unique
+across the complete visible collection, even with `require_complete: false`.
+Strings compare exactly and equal numeric values match. After schema checks,
+duplicates or incomplete coverage stop as `insufficient_evidence` before row
+predicates, branches or later actions, including after stale-read recovery.
+No rows are removed. Empty results still follow the minimum count requirement.
+The list binds the reviewed recipe. Omission or null preserves its identity.
 
 [ADR-0354](../adr/0354-verify-expected-browser-extraction-rows.md) adds an optional
 extraction-only `expected_row`: one to eight required typed fields with values,

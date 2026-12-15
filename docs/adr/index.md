@@ -50,6 +50,13 @@ title: Architecture Decisions
 - [ADR-0375. An explicit call request can name a previously confirmed recipient (Proposed)](0375-explicit-call-to-confirmed-recipient.md)
 - [ADR-0376. An explicit highlight reel request covers the private draft and preview](0376-private-highlight-reel-request.md)
 - [ADR-0377. Catalog the selected footage before assembling the highlight reel](0377-automatic-footage-catalog.md)
+- [ADR-0378. Recover individual excerpt reviews within the reel job (Proposed)](0378-reel-excerpt-recovery.md)
+- [ADR-0379. Astra moves to GPT-6.3 and Opus to Claude Opus 5.5 (Accepted)](0379-astra-6-3-and-opus-5-5.md)
+- [ADR-0380: Bound visible row counts in reviewed browser workflows (Accepted)](0380-browser-workflow-row-counts.md)
+- [ADR-0381: Require distinct keys in reviewed browser extractions (Accepted)](0381-browser-workflow-distinct-rows.md)
+- [ADR-0382: Wait for readiness before reviewed browser extraction (Accepted)](0382-browser-workflow-extraction-readiness.md)
+- [ADR-0383: Recheck readiness in reviewed browser extraction results (Accepted)](0383-recheck-browser-extraction-readiness.md)
+- [ADR-0384: The Scale VP sign-in is renewed from Settings, and the owner is told before it ends (Proposed)](0384-renew-scale-vp-sign-in-from-settings.md)
 
 ADRs record deliberate architectural decisions. They are canonical Markdown. A
 material architectural change requires a new ADR; requirements in the

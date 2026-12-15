@@ -80,3 +80,48 @@ def test_first_observation_can_request_repair_without_a_recurring_alarm() -> Non
     (incident,) = investigate([record], {run_id: RunStatus.FAILED}, minimum_occurrences=1)
     assert incident.occurrences == 1 and incident.fingerprint == record.fingerprint
     assert not investigate([record], {}, minimum_occurrences=1)
+
+
+@pytest.mark.parametrize(
+    ("kind", "logger", "name", "frames", "expected"),
+    [
+        (
+            "CancelledError",
+            "sqlalchemy.pool.impl.AsyncAdaptedQueuePool",
+            "Exception terminating connection <AdaptedConnection "
+            "<asyncpg.connection.Connection object at 0x123>>",
+            [],
+            "asyncpg_termination_cancelled",
+        ),
+        (
+            "MCPUnavailableError",
+            "agent_core.tools.executor",
+            "tool_execution_failed",
+            [
+                {"file": "agent_core/mcp/runtime.py", "function": "call_tool", "line": 934},
+                {"file": "agent_core/mcp/runtime.py", "function": "_connection", "line": 921},
+            ],
+            "mcp_session_unavailable",
+        ),
+    ],
+)
+def test_replay_identifies_only_the_reviewed_failure_path(
+    kind: str, logger: str, name: str, frames: list[dict[str, object]], expected: str
+) -> None:
+    row = {
+        "tenant_id": "local",
+        "release_id": "20261210-160616-2d8462a",
+        "run_id": str(UUID(int=42)),
+        "event": name,
+        "logger": logger,
+        "error_class": kind,
+        "error_fingerprint": "b" * 64,
+        "error_frames": frames,
+        "level": "error",
+    }
+    record = journal_failure(json.dumps(row).encode(), "local")
+    assert record and record.event == expected
+    assert "0x123" not in repr(record)
+    for change in ({"logger": "other"}, {"event": "other"}, {"error_class": "OtherError"}):
+        other = journal_failure(json.dumps({**row, **change}).encode(), "local")
+        assert other and other.event == "service_error"

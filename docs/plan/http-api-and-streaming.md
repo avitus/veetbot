@@ -2585,14 +2585,25 @@ write to an operator row is `409`, and an unknown server is `404` for `PATCH` an
 the sign-in routes.
 
 `POST .../sign-in` returns `authorization_url`, `callback_scheme` (`veetbot`) and
-`expires_at`, ten minutes ahead; a server that needs no sign-in is `409`.
+`expires_at`, ten minutes ahead; a server that needs no sign-in is `409`. One
+operator row is the exception to the rule above: with `AGENT_SVP_ENABLED` the
+`svp_read` row reports `authentication: sign_in`, and this route and the
+callback renew its sign-in (ADR-0384). The route takes an optional body with
+exactly `data_use_confirmed` (a boolean, default false); any other member or
+type is `400 malformed_request`. For that row the value must be true or the
+answer is `409 conflict`, and nothing is sent to the service. An owner-added
+server ignores it. Its other writes stay `409`, and its
+`status` is `sign_in_required` once its recorded sign-in has ended.
 `DELETE .../sign-in` is `204`, forgets the tokens, and withdraws a sign-in in
 progress, so a callback still exchanging its code stores nothing. The callback answers
-`303` to `veetbot://mcp-sign-in?server_id=…&outcome=signed_in|failed|expired`,
+`303` to `veetbot://mcp-sign-in?server_id=…&outcome=signed_in|failed|expired|superseded`,
 or to `veetbot://mcp-sign-in?outcome=expired` for an unknown state, with a
-fixed HTML body; it reflects nothing from the request. Every response carries
+fixed HTML body; it reflects nothing from the request. `superseded` is a
+bridge renewal that installed its grant after a later renewal had already
+replaced it (ADR-0384): the sign-in worked and is not the one in use. Every response carries
 `Cache-Control: private, no-store`. Each add, access change, removal, sign-in
-and sign-out appends a content-free `settings.mcp_servers.*` process event
+and sign-out, and each bridge renewal whose exchange begins, appends a
+content-free `settings.mcp_servers.*` process event
 naming the server.
 
 

@@ -58,6 +58,8 @@ def test_retry_stale_is_extraction_only(index: int) -> None:
         ("once", "verified", 2, 2),
         ("act_after", "verified", 2, 3),
         ("closed", "observed_failure", 2, 2),
+        ("over_maximum", "insufficient_evidence", 2, 2),
+        ("repeated_key", "insufficient_evidence", 2, 2),
         ("both", "unverified", 2, 2),
         ("neither", "insufficient_evidence", 2, 2),
         ("invalid", "unverified", 2, 2),
@@ -76,12 +78,23 @@ def test_retry_stale_is_extraction_only(index: int) -> None:
         ("retry_cap", "bounded_stop", 1, 2),
         ("auth", "running", 1, 2),
         ("auth_resume", "running", 2, 3),
+        ("auth_wait_resume", "running", 1, 3),
     ],
 )
 async def test_stale_extraction_recovers_only_once_with_current_evidence(
     monkeypatch: pytest.MonkeyPatch, mode: str, status: str, attempts: int, reads: int
 ) -> None:
     catalog = recovery_catalog()
+    resume = mode in {"auth_resume", "auth_wait_resume"}
+    wait_args: dict[str, Any] = {}
+    if mode == "auth_wait_resume":
+        condition = {"evidence": {"kind": "text", "text": "Loaded"}, "timeout_ms": 0}
+        catalog["recipes"][0]["steps"][1]["wait_before_extract"] = condition
+        wait_args = {"wait_for": condition}
+    if mode == "repeated_key":
+        catalog["recipes"][0]["steps"][1]["distinct_by"] = ["item"]
+    if mode == "over_maximum":
+        catalog["recipes"][0]["steps"][1]["maximum_rows"] = 1
     if mode == "act_after":
         catalog["recipes"][0]["steps"][1]["branches"]["failed"] = 2
     if mode == "disabled":
@@ -103,7 +116,7 @@ async def test_stale_extraction_recovers_only_once_with_current_evidence(
                 persisted = await uow.checkpoints.latest(context.run.id)
             assert persisted is not None
             assert persisted.working_state["browser_workflow"]["extraction_retry_steps"] == [1]
-            assert persisted.pending_tool_calls[0]["arguments"] == {}
+            assert persisted.pending_tool_calls[0]["arguments"] == wait_args
         await original(self, context, state)
         if (
             mode == "retry_cap"
@@ -137,15 +150,18 @@ async def test_stale_extraction_recovers_only_once_with_current_evidence(
                     "recovery_stale": "page_changed",
                     "auth": "needs_user",
                 }.get(mode)
-                if mode == "auth_resume" and not self.auth_restored:
+                if resume and not self.auth_restored:
                     reason = "needs_user"
                 if reason:
                     raise BrowserProviderError(f"tool.browser.{reason}", retryable=False)
-            return self._observation(
+            observation = self._observation(
                 "https://foreign.example/account"
                 if self.attempts and mode == "recovery_foreign"
                 else "https://example.org/account"
             ).model_copy(update={"revision": f"read-{self.observation_count}"})
+            if mode == "auth_wait_resume" and not self.auth_restored:
+                return observation.model_copy(update={"text": "Loaded"})
+            return observation
 
         async def extract(self, request: BrowserExtractionRequest) -> BrowserObservation:
             self.attempts.append(request)
@@ -184,7 +200,7 @@ async def test_stale_extraction_recovers_only_once_with_current_evidence(
             assert not provider.actions
             await app.approvals.resolve(approvals[0].id, ApprovalResolutionType.APPROVE_ONCE)
         assert (await app.runs.get(run_id)).status is (
-            RunStatus.WAITING_FOR_USER if mode in {"auth", "auth_resume"} else RunStatus.COMPLETED
+            RunStatus.WAITING_FOR_USER if mode == "auth" or resume else RunStatus.COMPLETED
         )
         async with app.uow_factory() as uow:
             saved = await uow.checkpoints.latest(run_id)
@@ -194,7 +210,7 @@ async def test_stale_extraction_recovers_only_once_with_current_evidence(
         assert state["completed_steps"] == (
             3 if mode == "act_after" else 2 if status in {"verified", "observed_failure"} else 1
         )
-        if attempts == 2 or mode == "auth":
+        if attempts == 2 or mode == "auth" or resume:
             assert state["extraction_retry_steps"] == [1]
             assert saved.working_state["browser_recovery_reads"] == 1
         if attempts == 2 and mode != "auth_resume":
@@ -206,7 +222,7 @@ async def test_stale_extraction_recovers_only_once_with_current_evidence(
             ] == ["read-1", "read-2"]
             assert state["calls"] == (7 if mode == "act_after" else 5)
         assert not await app.approvals.list_pending(run_id=run_id)
-        if mode == "auth_resume":
+        if resume:
             from agent_core.application.browser_continuation import VerifiedBrowserRunResumer
             from agent_core.domain.browser import (
                 BrowserAuthenticationRecord,

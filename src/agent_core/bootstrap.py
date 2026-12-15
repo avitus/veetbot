@@ -9,6 +9,7 @@ import logging
 import os
 import signal
 import socket
+import sys
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterable, Mapping, Sequence
 from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass, field, replace
@@ -96,6 +97,7 @@ from agent_core.adapters.live_events import (
     InMemoryLiveEventBroadcaster,
     PostgresLiveEventBroadcaster,
 )
+from agent_core.adapters.mcp.bridge_sign_in import SubprocessBridgeSignIn
 from agent_core.adapters.mcp.calls import BlandCallProvider
 from agent_core.adapters.mcp.memory import InMemoryMCPServerRepository
 from agent_core.adapters.mcp.oauth import HTTPMCPOAuthGateway
@@ -784,7 +786,12 @@ from agent_core.ports.embeddings import LocalEmbeddingProvider as LocalEmbedding
 from agent_core.ports.jobs import JobRunner, JobScreen
 from agent_core.ports.judgment import JudgmentProvider
 from agent_core.ports.live_events import LiveEventBroadcaster
-from agent_core.ports.mcp import MCPClientFactory, MCPOAuthGateway, MCPServerRepository
+from agent_core.ports.mcp import (
+    MCPBridgeSignIn,
+    MCPClientFactory,
+    MCPOAuthGateway,
+    MCPServerRepository,
+)
 from agent_core.ports.media import MediaGenerationProvider
 from agent_core.ports.memory import MemoryCandidateExtractor
 from agent_core.ports.models import ModelProvider
@@ -1923,7 +1930,7 @@ async def operator_incident_repair() -> str:
                     PACKAGE_ROOT / "models", adapters=ADAPTER_DEFINITIONS
                 )
                 resolved = await StaticModelRouter(registry, clock).resolve(
-                    "astra-6-2", tenant_id=principal.tenant_id
+                    PRODUCTION_MODEL_POLICY, tenant_id=principal.tenant_id
                 )
                 provider = OpenAIResponsesProvider(api_key=key, max_internal_attempts=1)
                 step += 1
@@ -3679,6 +3686,7 @@ async def _compose(
     job_runner_override: JobRunner | None = None,
     job_screen_override: JobScreen | None = None,
     mcp_oauth_gateway: MCPOAuthGateway | None = None,
+    mcp_bridge_sign_ins: Mapping[str, MCPBridgeSignIn] | None = None,
 ) -> tuple[Composition, list[ModelProvider]]:
     """Assemble the complete runtime graph for one selected storage backend."""
 
@@ -5275,6 +5283,12 @@ async def _compose(
                 ),
                 callback_url=settings.mcp_oauth_callback_url,
                 tenant_id=principal.tenant_id,
+                bridges=(
+                    _bridge_sign_ins(settings, effective_mcp_configs)
+                    if mcp_bridge_sign_ins is None
+                    else mcp_bridge_sign_ins
+                ),
+                owner_principal_id=principal.principal_id,
             )
         call_service = (
             None
@@ -6980,6 +6994,9 @@ async def _compose(
                     sweep_folder_proposals=(
                         folder_proposal_pass.run_once if folder_proposal_pass is not None else None
                     ),
+                    sweep_mcp_sign_ins=(
+                        owner_mcp_servers.sweep_sign_ins if owner_mcp_servers is not None else None
+                    ),
                     sweep_conversation_titles=(
                         title_pass.run_once if title_pass is not None else None
                     ),
@@ -7090,6 +7107,25 @@ async def _compose(
             with suppress(BaseException):
                 await provider.close()
         raise
+
+
+def _bridge_sign_ins(
+    settings: Settings, configs: Iterable[MCPServerConfig]
+) -> dict[str, MCPBridgeSignIn]:
+    """The first-party bridges whose sign-in Settings can renew (ADR-0384)."""
+
+    grant_file = settings.credentials.get("svp_read")
+    if grant_file is None or not any(
+        config.server_id == "svp_read" and config.operator_configured for config in configs
+    ):
+        return {}
+    return {
+        "svp_read": SubprocessBridgeSignIn(
+            command=(sys.executable, "-m", "svp_mcp"),
+            # The child is told where its grant is and inherits nothing else.
+            environment={"SVP_MCP_CREDENTIAL_FILE": grant_file.get_secret_value()},
+        )
+    }
 
 
 def _sdk_mcp_clients(
@@ -7465,6 +7501,7 @@ async def build(
     mcp_client_factory: MCPClientFactory | None = None,
     mcp_scripts: Mapping[str, ScriptedMCPServer] | None = None,
     mcp_oauth_gateway: MCPOAuthGateway | None = None,
+    mcp_bridge_sign_ins: Mapping[str, MCPBridgeSignIn] | None = None,
     credential_resolver: CredentialResolver | None = None,
     principal: Principal | None = None,
     policy_profile: str = "default",
@@ -8323,6 +8360,7 @@ async def build(
             mcp_clients=mcp_client_factory,
             mcp_scripts=mcp_scripts,
             mcp_oauth_gateway=mcp_oauth_gateway,
+            mcp_bridge_sign_ins=mcp_bridge_sign_ins,
             credential_resolver=effective_credential_resolver,
             mcp_server_configs=effective_mcp_servers,
             web_search_provider=web_search_provider,

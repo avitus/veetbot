@@ -6,7 +6,7 @@ from urllib.parse import urlencode
 
 from fastapi import APIRouter, Path, Query, Response
 from fastapi.responses import HTMLResponse
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, StrictBool
 
 from agent_core.application.services import MCPServerSettings
 from agent_core.domain.agents import Principal
@@ -34,6 +34,16 @@ class AddMCPServerRequest(BaseModel):
     server_id: str = Field(min_length=1, max_length=32)
     url: str = Field(min_length=1, max_length=MAXIMUM_OWNER_MCP_URL_LENGTH)
     access: MCPServerAccess = MCPServerAccess.CHANGES
+
+
+class BeginMCPSignInRequest(BaseModel):
+    """What the owner confirmed before the sign-in page opens (ADR-0384)."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    # Required true for a built-in server, whose sign-in decides which account's
+    # data every authorized run may read. An owner-added server ignores it.
+    data_use_confirmed: StrictBool = False
 
 
 class UpdateMCPServerRequest(BaseModel):
@@ -102,9 +112,14 @@ def mcp_servers_router(service: MCPServerSettings, secured: Callable[[str], obje
         server_id: Annotated[str, _SERVER_ID],
         response: Response,
         authenticated: Annotated[Principal, secured("settings.write")],
+        body: BeginMCPSignInRequest | None = None,
     ) -> MCPSignInStart:
         response.headers["Cache-Control"] = _PRIVATE
-        return await service.begin_sign_in(authenticated, server_id)
+        return await service.begin_sign_in(
+            authenticated,
+            server_id,
+            data_use_confirmed=body is not None and body.data_use_confirmed,
+        )
 
     @router.delete(
         "/v1/mcp-servers/{server_id}/sign-in",
