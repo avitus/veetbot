@@ -78,7 +78,14 @@ class SubprocessBridgeSignIn:
         return started
 
     async def complete(
-        self, *, redirect_uri: str, client_id: str, code: str, verifier: str, attempt: str
+        self,
+        *,
+        redirect_uri: str,
+        client_id: str,
+        code: str,
+        verifier: str,
+        attempt: str,
+        not_before: datetime | None,
     ) -> MCPBridgeRenewal:
         answer = await self._run(
             "complete",
@@ -88,6 +95,7 @@ class SubprocessBridgeSignIn:
                 "code": code,
                 "verifier": verifier,
                 "attempt": attempt,
+                "not_before": None if not_before is None else not_before.timestamp(),
             },
         )
         renewal = self._renewal(answer)

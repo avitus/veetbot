@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import sys
+from datetime import timedelta
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
@@ -46,7 +47,11 @@ if step == "start":
         "authorization_server": SERVER,
     }))
 else:
-    renewed = {"attempt": received["attempt"], "renewed_at": 1800000000.0}
+    floor = received["not_before"]
+    renewed = {
+        "attempt": received["attempt"],
+        "renewed_at": 1800000000.0 if floor is None or floor < 1800000000.0 else floor + 0.001,
+    }
     open(receipt, "w").write(json.dumps(renewed))
     print(json.dumps(renewed))
 """
@@ -81,6 +86,7 @@ async def assert_bridge_sign_in_contract(
         code="code-1",
         verifier="verifier-1",
         attempt="attempt-1",
+        not_before=None,
     )
     assert completed.attempt == "attempt-1" and completed.renewed_at.utcoffset() is not None
     # A caller that never read that answer can still learn which attempt is in place.
@@ -97,9 +103,22 @@ async def assert_bridge_sign_in_contract(
                 code="code-1",
                 verifier="verifier-1",
                 attempt="attempt-2",
+                not_before=None,
             )
         # A refused or failed attempt is never reported as the grant in place.
         assert (await failing.status()).renewal is None
+
+    # A renewal is dated after the sign-in its caller last recorded, whatever the clock says.
+    floor = completed.renewed_at + timedelta(days=1)
+    after = await bridge.complete(
+        redirect_uri=CALLBACK,
+        client_id=started.client_id,
+        code="code-3",
+        verifier="verifier-3",
+        attempt="attempt-3",
+        not_before=floor,
+    )
+    assert after.renewed_at > floor
 
 
 def _child(tmp_path: Path, mode: str) -> SubprocessBridgeSignIn:

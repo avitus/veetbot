@@ -8,6 +8,7 @@ this package.
 
 from __future__ import annotations
 
+import math
 import time
 from collections.abc import Callable
 from pathlib import Path
@@ -114,13 +115,16 @@ def complete(
     code: object,
     verifier: object,
     attempt: object,
+    not_before: object,
     clock: Callable[[], float] = time.time,
 ) -> dict[str, object]:
     """Exchange the code and replace the grant once the API has accepted the new one.
 
     ``attempt`` is the caller's own name for this renewal. It is written beside
     the grant with the time, so a caller that never read this answer can ask
-    ``status`` whether its attempt is the grant now in place.
+    ``status`` whether its attempt is the grant now in place. ``not_before`` is
+    the time of the sign-in the caller last recorded, or nothing: the renewal is
+    dated after it, so the caller's record moves forward whatever the clock says.
     """
 
     if (
@@ -129,6 +133,15 @@ def complete(
         or not _token(code, 4096)
         or not _token(verifier, 512)
         or not _token(attempt, 128)
+        or not (
+            not_before is None
+            or (
+                not isinstance(not_before, bool)
+                and isinstance(not_before, int | float)
+                and math.isfinite(not_before)
+                and not_before >= 0
+            )
+        )
     ):
         raise SvpError("svp.arguments_invalid")
     assert isinstance(redirect_uri, str) and isinstance(client_id, str)
@@ -172,11 +185,17 @@ def complete(
                 raise SvpError("svp.response_invalid")
             kept = renewal_of(path, in_place)
             renewed_at = float(clock())
-            if kept is not None and renewed_at <= kept["renewed_at"]:
-                # The lock orders the renewals even when the host clock was set
-                # back between them: a successor is always dated after the
-                # renewal it replaces, so "later" means "installed later".
-                renewed_at = float(kept["renewed_at"]) + _SUCCESSOR_STEP_SECONDS
+            # The lock orders the renewals even when the host clock was set back
+            # between them. A renewal is dated after the one it replaces and
+            # after the sign-in its caller last recorded, which covers a grant
+            # in place that has no receipt, so "later" means "installed later".
+            floors = [
+                float(floor)
+                for floor in (None if kept is None else kept["renewed_at"], not_before)
+                if isinstance(floor, int | float)
+            ]
+            if floors and renewed_at <= max(floors):
+                renewed_at = max(floors) + _SUCCESSOR_STEP_SECONDS
             renewed: dict[str, object] = {"attempt": attempt, "renewed_at": renewed_at}
             # The receipt goes first and names the grant it is for. It keeps the
             # entry of the grant still in place beside the new one: stopped here,

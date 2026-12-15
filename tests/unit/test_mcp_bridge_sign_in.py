@@ -34,6 +34,7 @@ COMPLETE: dict[str, Any] = {
     "code": "code-1",
     "verifier": "verifier-1",
     "attempt": "attempt-1",
+    "not_before": datetime.fromtimestamp(1_800_000_000.25, UTC),
 }
 
 
@@ -97,6 +98,7 @@ async def test_completing_sends_the_code_and_brings_back_only_the_receipt(tmp_pa
             "code": "code-1",
             "verifier": "verifier-1",
             "attempt": "attempt-1",
+            "not_before": 1800000000.25,
         }}
         open({str(done)!r}, "w").close()
         print(json.dumps({{

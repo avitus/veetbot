@@ -143,7 +143,9 @@ def _confirm_disclosure(
 
 _RENEWAL_ARGUMENTS = {
     "start": frozenset({"redirect_uri", "client_id", "state", "challenge"}),
-    "complete": frozenset({"redirect_uri", "client_id", "code", "verifier", "attempt"}),
+    "complete": frozenset(
+        {"redirect_uri", "client_id", "code", "verifier", "attempt", "not_before"}
+    ),
     "status": frozenset(),
 }
 

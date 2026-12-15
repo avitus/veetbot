@@ -585,6 +585,9 @@ class MCPServerSettingsService:
                     code=code,
                     verifier=verifier.reveal(),
                     attempt=attempt,
+                    # The sign-in on the row when this attempt's state was spent:
+                    # the bridge dates the renewal after it.
+                    not_before=pending.signed_in_at,
                 )
             except (MCPGrantRejectedError, MCPServerUnavailableError):
                 # The grant may be in place all the same; the sweep asks the bridge.
@@ -669,8 +672,9 @@ class MCPServerSettingsService:
     ) -> bool | None:
         """Acknowledge a grant the bridge installed; the recorded sign-in only moves forward.
 
-        True when this renewal became the recorded sign-in, False when a later
-        one already was, None when the row is gone.
+        True when this renewal is the recorded sign-in, whether this call made it
+        so or the sweep already had from the bridge's receipt; False when a later
+        one is; None when the row is gone.
 
         The bridge's lock orders the grants, not the answers: an older
         attempt's answer can arrive after a newer renewal was recorded. That
@@ -684,6 +688,9 @@ class MCPServerSettingsService:
             if current is None:
                 return None
             newer = current.signed_in_at is None or renewed_at > current.signed_in_at
+            # Renewals are dated in strictly increasing order, so an equal time is
+            # this same renewal, already recorded: a repeat, not a replacement.
+            recorded = newer or current.signed_in_at == renewed_at
             signed_in_by = principal_id or self._renewal_owner(current)
             update: dict[str, object] = {}
             # The row's pending owner may belong to another attempt: one that has
@@ -704,7 +711,7 @@ class MCPServerSettingsService:
                 await uow.mcp_servers.put_authorization(current.model_copy(update=update))
             if newer:
                 await self._signed_in_event(uow, tenant_id, server_id, signed_in_by, now)
-        return newer
+        return recorded
 
     def _renewal_owner(self, authorization: MCPServerAuthorization) -> str | None:
         """Whom a bridge's sign-in belongs to: the owner who last began a renewal."""

@@ -112,7 +112,14 @@ class FakeBridge:
         )
 
     async def complete(
-        self, *, redirect_uri: str, client_id: str, code: str, verifier: str, attempt: str
+        self,
+        *,
+        redirect_uri: str,
+        client_id: str,
+        code: str,
+        verifier: str,
+        attempt: str,
+        not_before: datetime | None,
     ) -> MCPBridgeRenewal:
         self.completed.append(
             {
@@ -121,11 +128,16 @@ class FakeBridge:
                 "code": code,
                 "verifier": verifier,
                 "attempt": attempt,
+                "not_before": not_before,
             }
         )
         if self.complete_error is not None:
             raise self.complete_error
-        installed = MCPBridgeRenewal(attempt=attempt, renewed_at=self.now())
+        # As the bridge does: a renewal is dated after the sign-in it follows.
+        renewed_at = self.now()
+        if not_before is not None and renewed_at <= not_before:
+            renewed_at = not_before + timedelta(milliseconds=1)
+        installed = MCPBridgeRenewal(attempt=attempt, renewed_at=renewed_at)
         self.renewal = installed
         if self.before_answer is not None:
             delay, self.before_answer = self.before_answer, None
@@ -749,7 +761,14 @@ async def test_an_older_answer_leaves_the_owner_of_an_attempt_still_exchanging(
             self.release = [asyncio.Event(), asyncio.Event()]
 
         async def complete(
-            self, *, redirect_uri: str, client_id: str, code: str, verifier: str, attempt: str
+            self,
+            *,
+            redirect_uri: str,
+            client_id: str,
+            code: str,
+            verifier: str,
+            attempt: str,
+            not_before: datetime | None,
         ) -> MCPBridgeRenewal:
             index = len(self.completed)
             self.completed.append({"attempt": attempt, "code": code})
@@ -776,7 +795,7 @@ async def test_an_older_answer_leaves_the_owner_of_an_attempt_still_exchanging(
         older = asyncio.create_task(
             client.get("/v1/mcp-oauth/callback", params={"state": first, "code": "code-1"})
         )
-        await bridge.entered[0].wait()
+        await asyncio.wait_for(bridge.entered[0].wait(), 10)
 
         clock.advance(timedelta(minutes=1))
         started = await service.begin_sign_in(second_owner, "svp_read", data_use_confirmed=True)
@@ -784,7 +803,7 @@ async def test_an_older_answer_leaves_the_owner_of_an_attempt_still_exchanging(
         newer = asyncio.create_task(
             client.get("/v1/mcp-oauth/callback", params={"state": second, "code": "code-2"})
         )
-        await bridge.entered[1].wait()
+        await asyncio.wait_for(bridge.entered[1].wait(), 10)
 
         # The older answer arrives while the newer attempt is still exchanging.
         bridge.release[0].set()
@@ -977,6 +996,61 @@ async def test_the_ended_alert_reads_the_row_under_its_lock(
         await service._alert_sign_in_ended(ended, left)
 
     assert locked == [("docs", True)]
+
+
+async def test_a_renewal_after_the_clock_went_back_still_restarts_the_tracking(
+    tmp_path: Path,
+) -> None:
+    """The ceremony restored the grant, so the bridge has no receipt to order by."""
+    clock = FixedClock(NOW)
+    bridge = FakeBridge()
+    async with _svp(tmp_path, bridge, clock=clock) as (composition, client):
+        await _renewed(client)
+        bridge.renewal = None
+        clock.advance(timedelta(hours=-1))
+
+        await _renewed(client)
+        row = await _row(client)
+        async with composition.uow_factory() as uow:
+            authorization = await uow.mcp_servers.get_authorization(TENANT, "svp_read")
+            events = await uow.process_events.list("settings.mcp_servers.signed_in")
+
+    # The platform tells the bridge what it last recorded, and the bridge dates after it.
+    assert [request["not_before"] for request in bridge.completed] == [None, NOW]
+    assert authorization is not None
+    assert authorization.signed_in_at == NOW + timedelta(milliseconds=1)
+    assert row["status"] == "ready"
+    assert len(events) == 2
+
+
+async def test_an_answer_that_arrives_after_the_sweep_recorded_it_is_still_a_sign_in(
+    tmp_path: Path,
+) -> None:
+    """The same attempt acknowledged twice is not a superseded one."""
+    clock = FixedClock(NOW)
+    bridge = FakeBridge()
+    async with _svp(tmp_path, bridge, clock=clock) as (composition, client):
+        service = composition.services.mcp_servers
+        assert service is not None
+        state = await _begin(client)
+
+        async def the_sweep_gets_there_first() -> None:
+            clock.advance(timedelta(minutes=6))
+            await service.sweep_sign_ins()
+
+        bridge.before_answer = the_sweep_gets_there_first
+        late = await client.get("/v1/mcp-oauth/callback", params={"state": state, "code": "code-1"})
+        async with composition.uow_factory() as uow:
+            authorization = await uow.mcp_servers.get_authorization(TENANT, "svp_read")
+            events = await uow.process_events.list("settings.mcp_servers.signed_in")
+
+    assert late.headers["Location"] == (
+        "veetbot://mcp-sign-in?server_id=svp_read&outcome=signed_in"
+    )
+    assert authorization is not None
+    assert authorization.signed_in_at == NOW
+    assert authorization.exchanging_state_hash is None
+    assert len(events) == 1
 
 
 async def test_a_renewal_the_platform_heard_of_is_not_recorded_twice(tmp_path: Path) -> None:

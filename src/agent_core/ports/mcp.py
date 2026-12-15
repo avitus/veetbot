@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from datetime import datetime
 from types import TracebackType
 from typing import Any, Protocol, Self
 
@@ -143,9 +144,20 @@ class MCPBridgeSignIn(Protocol):
     ) -> MCPBridgeSignInStart: ...
 
     async def complete(
-        self, *, redirect_uri: str, client_id: str, code: str, verifier: str, attempt: str
+        self,
+        *,
+        redirect_uri: str,
+        client_id: str,
+        code: str,
+        verifier: str,
+        attempt: str,
+        not_before: datetime | None,
     ) -> MCPBridgeRenewal:
-        """Renew under the caller's name for this attempt; only its receipt comes back."""
+        """Renew under the caller's name for this attempt; only its receipt comes back.
+
+        The renewal is dated after ``not_before``, the sign-in the caller last
+        recorded, so that record only moves forward whatever the host clock says.
+        """
         ...
 
     async def status(self) -> MCPBridgeStatus:

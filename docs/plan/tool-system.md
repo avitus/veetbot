@@ -2571,7 +2571,7 @@ reads one JSON object from standard input:
 | Command | Takes | Does | Answers |
 | --- | --- | --- | --- |
 | `python -m svp_mcp renew start` | `redirect_uri`, `client_id` or null, `state`, `challenge` | registers a public client for the redirect unless one is kept | `client_id`, `authorization_url`, `authorization_server` |
-| `python -m svp_mcp renew complete` | `redirect_uri`, `client_id`, `code`, `verifier`, `attempt` | exchanges the code, fetches the document with the new token, writes the receipt, replaces the state file | `attempt`, `renewed_at` |
+| `python -m svp_mcp renew complete` | `redirect_uri`, `client_id`, `code`, `verifier`, `attempt`, `not_before` | exchanges the code, fetches the document with the new token, writes the receipt, replaces the state file | `attempt`, `renewed_at` |
 | `python -m svp_mcp renew status` | an empty object | reads the receipt and the state file under the lock | `attempt`, `renewed_at` (both null when no receipt names the grant in place), `sign_in_lifetime_seconds` |
 
 `authorization_server` holds the resource, the issuer, the three endpoints and
@@ -2661,10 +2661,18 @@ runs use the other grant.
 
 "Later" is the bridge's ordering, not the wall clock's. Renewals are made one
 at a time under the lock, and `complete` dates a renewal at least a
-millisecond after the entry of the grant it replaces. A host clock set back
-between two renewals therefore cannot make the successor look older; its
-recorded time is then ahead of the clock by at most that step, and so are the
-warnings counted from it.
+millisecond after two things: the entry of the grant it replaces, and
+`not_before`, the sign-in time on the platform's row when the attempt's state
+was spent, or null when the row has none. The second covers a grant in place
+that has no receipt, as after the ceremony. A host clock set back between two
+renewals therefore cannot make the successor look older than its predecessor
+or than the row; its recorded time is then ahead of the clock by at most that
+step, and so are the warnings counted from it.
+
+Because renewals are dated in strictly increasing order, an equal time is the
+same renewal. An answer that arrives after the sweep already recorded that
+attempt from its receipt is a repeat, not a replacement: it reports
+`signed_in`, changes nothing and appends no event.
 
 A recorded renewal belongs to the owner who authorized that attempt. When a
 bridge attempt's state is spent and its exchange begins, the callback appends

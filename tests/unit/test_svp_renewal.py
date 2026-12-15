@@ -123,6 +123,7 @@ def _complete(service: Service, path: Path, **changes: Any) -> dict[str, Any]:
         "code": "code-1",
         "verifier": "verifier-1",
         "attempt": "attempt-1",
+        "not_before": None,
     }
     arguments.update(changes)
     arguments.setdefault("clock", lambda: NOW)
@@ -313,8 +314,23 @@ def test_a_failed_renewal_leaves_the_grant_untouched(
         {"client_id": None},
         {"attempt": ""},
         {"attempt": "x" * 129},
+        {"not_before": "yesterday"},
+        {"not_before": True},
+        {"not_before": -1},
+        {"not_before": float("inf")},
     ],
-    ids=["no-code", "long-code", "spaced-verifier", "no-client", "no-attempt", "long-attempt"],
+    ids=[
+        "no-code",
+        "long-code",
+        "spaced-verifier",
+        "no-client",
+        "no-attempt",
+        "long-attempt",
+        "floor-not-a-number",
+        "floor-a-boolean",
+        "floor-negative",
+        "floor-not-finite",
+    ],
 )
 def test_a_malformed_completion_is_refused_before_any_request(
     tmp_path: Path, changes: dict[str, Any]
@@ -551,6 +567,27 @@ def test_a_later_renewal_is_never_dated_before_the_one_it_replaces(tmp_path: Pat
     assert read_state(path)["expires_at"] == NOW - 3600 + 86_400
 
 
+def test_a_renewal_is_dated_after_the_sign_in_the_caller_last_recorded(tmp_path: Path) -> None:
+    """The grant in place came from the ceremony, so no receipt gives the order; the caller does."""
+    path = _grant_file(tmp_path)
+
+    renewed = _complete(Service(), path, clock=lambda: NOW - 3600, not_before=NOW)
+
+    assert isinstance(renewed["renewed_at"], float) and renewed["renewed_at"] > NOW
+    assert renewed["renewed_at"] - NOW < 1
+    assert renewal.status(path) == {**NO_RENEWAL, **renewed}
+
+    # A floor in the past changes nothing: the clock is already later.
+    later = _complete(
+        Service(refresh_token=NEWER, access="access-newer"),
+        path,
+        attempt="attempt-2",
+        clock=lambda: NOW + 60,
+        not_before=NOW - 86_400,
+    )
+    assert later["renewed_at"] == NOW + 60
+
+
 def test_a_rotation_stopped_before_its_grant_is_in_place_keeps_the_receipt(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -600,6 +637,7 @@ def test_the_entry_point_reads_standard_input_and_prints_one_json_line(
                     "code": "code-1",
                     "verifier": "verifier-1",
                     "attempt": "attempt-1",
+                    "not_before": None,
                 }
             )
         ),
