@@ -42,7 +42,7 @@ On 2026-12-15 the owner asked that hosted CI switch to gen 2.
 One hosted run has used these classes: pipeline 2674 on 2026-12-15, on this
 change's own branch. CircleCI accepted every class and every job passed. It is
 compared with pipeline 2632 of 2026-12-10, the last requested run on the first
-generation, whose tree is 35 commits older. Node minutes are summed over a
+generation, whose tree is 34 commits older. Node minutes are summed over a
 job's nodes; credits are estimated from them at the list rates below.
 
 | Job | Gen 1 node minutes | Gen 2 node minutes | Gen 1 credits (est.) | Gen 2 credits (est.) |
