@@ -628,29 +628,35 @@ class MCPServerSettingsService:
         renewed_at: datetime,
         principal_id: str | None,
     ) -> bool:
-        """Record a grant the bridge has installed; it is in place whatever else changed.
+        """Acknowledge a grant the bridge installed; the recorded sign-in only moves forward.
 
-        A later attempt may have begun or be exchanging. Its own state is left
-        alone, and it records itself when it completes.
+        The bridge's lock orders the grants, not the answers: an older
+        attempt's answer can arrive after a newer renewal was recorded. That
+        attempt did install a grant, but it is no longer the one in place, so
+        it changes neither the time nor the signer and appends no event. A
+        later attempt that has begun or is exchanging keeps its own state.
         """
         now = self._clock.now()
         async with self._uow_factory() as uow:
             current = await uow.mcp_servers.get_authorization(tenant_id, server_id, for_update=True)
             if current is None:
                 return False
+            newer = current.signed_in_at is None or renewed_at > current.signed_in_at
             signed_in_by = principal_id or self._renewal_owner(current)
-            update: dict[str, object] = {
-                "signed_in_at": renewed_at,
-                "signed_in_by": signed_in_by,
-                "updated_at": now,
-            }
+            update: dict[str, object] = {}
+            if newer:
+                update["signed_in_at"] = renewed_at
+                update["signed_in_by"] = signed_in_by
+                if current.pending_state_hash is None:
+                    # The owner is recorded now; no attempt is waiting on this.
+                    update["pending_principal_id"] = None
             if current.exchanging_state_hash == attempt:
                 update["exchanging_state_hash"] = None
-            if current.pending_state_hash is None:
-                # The owner is recorded now; no attempt is waiting on this.
-                update["pending_principal_id"] = None
-            await uow.mcp_servers.put_authorization(current.model_copy(update=update))
-            await self._signed_in_event(uow, tenant_id, server_id, signed_in_by, now)
+            if update:
+                update["updated_at"] = now
+                await uow.mcp_servers.put_authorization(current.model_copy(update=update))
+            if newer:
+                await self._signed_in_event(uow, tenant_id, server_id, signed_in_by, now)
         return True
 
     def _renewal_owner(self, authorization: MCPServerAuthorization) -> str | None:

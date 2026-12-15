@@ -2618,9 +2618,13 @@ That holds only while the receipt can be written. A receipt that cannot be,
 on a full disk for one, does not stop a renewal or a rotation, and a release
 from before ADR-0384 rotates the grant without the receipt. Either leaves the
 grant in place undescribed, so `status` reports no renewal. The callback's
-own answer still records the renewal; if that was lost as well, the row keeps
-its earlier sign-in time, and the owner is warned and shown
-`sign_in_required` early, never late. The receipt is not part of the state
+own answer still records the renewal. If that was lost as well, what happens
+depends on the row. A row with an earlier sign-in time keeps it, and the owner
+is warned and shown `sign_in_required` early, never late. A row with no
+sign-in time, which is a first renewal from Settings, has nothing to count
+from: no warning is sent, the status stays `ready`, and the owner learns that
+the sign-in ended only from the failed call. A renewal from Settings that is
+recorded ends either state. The receipt is not part of the state
 file, whose members an earlier release checks exactly.
 
 If the platform never reads `complete`'s answer, because the child ran past
@@ -2633,7 +2637,11 @@ owner who began it, whichever attempt installed it. A lifetime that differs
 from the row's replaces it, which restores the member after a release from
 before ADR-0384 rewrote the row without it. An attempt still marked as
 exchanging is cleared. A completion whose answer is read is recorded at the
-receipt's time even if a later attempt has begun.
+receipt's time even if a later attempt has begun. The recorded sign-in only
+moves forward, in the callback as in the sweep: the lock orders the grants,
+not the answers, so the answer of an older attempt can arrive after a newer
+renewal was recorded. It then changes neither the time nor the signer and
+appends no event, and the callback still reports `signed_in`.
 
 A recorded renewal needs someone to alert. The row of a bridge keeps the
 owner who last began a renewal, through a refused or failed callback, until a

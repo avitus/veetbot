@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import base64
 import hashlib
-from collections.abc import AsyncIterator, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -85,6 +85,8 @@ class FakeBridge:
         self.renewal: MCPBridgeRenewal | None = None
         # The bridge's own clock; a test that moves time points this at its clock.
         self.now: Callable[[], datetime] = lambda: NOW
+        # Runs once, after a completion has installed its grant and before it answers.
+        self.before_answer: Callable[[], Awaitable[None]] | None = None
 
     async def start(
         self, *, redirect_uri: str, client_id: str | None, state: str, challenge: str
@@ -119,10 +121,14 @@ class FakeBridge:
         )
         if self.complete_error is not None:
             raise self.complete_error
-        self.renewal = MCPBridgeRenewal(attempt=attempt, renewed_at=self.now())
+        installed = MCPBridgeRenewal(attempt=attempt, renewed_at=self.now())
+        self.renewal = installed
+        if self.before_answer is not None:
+            delay, self.before_answer = self.before_answer, None
+            await delay()
         if self.lost_answer:
             raise MCPServerUnavailableError("the answer was lost")
-        return self.renewal
+        return installed
 
     async def status(self) -> MCPBridgeStatus:
         if self.status_error is not None:
@@ -643,6 +649,32 @@ async def test_a_renewal_with_no_recorded_owner_alerts_the_composed_owner(tmp_pa
     assert authorization is not None
     assert authorization.signed_in_at == NOW
     assert authorization.signed_in_by == composition.principal.principal_id
+
+
+async def test_a_delayed_answer_never_moves_the_sign_in_back(tmp_path: Path) -> None:
+    """Both renewals install and both answers arrive, the older one last."""
+    clock = FixedClock(NOW)
+    bridge = FakeBridge()
+    async with _svp(tmp_path, bridge, clock=clock) as (composition, client):
+        first = await _begin(client)
+
+        async def a_newer_renewal_finishes_first() -> None:
+            clock.advance(timedelta(minutes=1))
+            await _renewed(client)
+
+        bridge.before_answer = a_newer_renewal_finishes_first
+        late = await client.get("/v1/mcp-oauth/callback", params={"state": first, "code": "code-1"})
+        async with composition.uow_factory() as uow:
+            authorization = await uow.mcp_servers.get_authorization(TENANT, "svp_read")
+            events = await uow.process_events.list("settings.mcp_servers.signed_in")
+
+    # The older attempt did install a grant; it is simply no longer the one in place.
+    assert late.headers["Location"].endswith("outcome=signed_in")
+    assert len(bridge.completed) == 2
+    assert authorization is not None
+    assert authorization.signed_in_at == NOW + timedelta(minutes=1)
+    assert authorization.exchanging_state_hash is None
+    assert len(events) == 1
 
 
 async def test_a_renewal_the_platform_heard_of_is_not_recorded_twice(tmp_path: Path) -> None:

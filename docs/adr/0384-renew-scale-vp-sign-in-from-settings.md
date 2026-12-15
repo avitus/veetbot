@@ -105,7 +105,13 @@ renew the bridge's sign-in from Settings.
    limits, set out under Consequences: a receipt that cannot be written at
    all, and a rotation made by a release from before this decision. In both,
    `status` reports no renewal; if the callback's answer was also lost, the
-   row keeps its earlier sign-in time and the owner is warned early.
+   row keeps its earlier sign-in time and the owner is warned early, or, with
+   no earlier time, is not warned at all.
+
+   The recorded sign-in only moves forward. The bridge's lock orders the
+   grants, not the answers, so an older attempt's answer can reach the
+   platform after a newer renewal was recorded; it then changes nothing and
+   appends no event.
 
    `python -m svp_mcp renew status` reports the receipt's renewal when it
    names the grant in place, and the lifetime. Each sweep asks it, once any
@@ -185,10 +191,14 @@ that case; only a lost answer on top of it leaves the row with its earlier
 sign-in time, or with none after a first renewal. The second is a release from
 before this decision, which rotates the grant without touching the receipt, so
 a renewal not yet acknowledged when a rollback began is not reported after it.
-In both the error is on the early side: the row shows an older sign-in than
-the grant in place, so the warning and the `sign_in_required` status come
-before the service ends the sign-in, never after, and the next renewal from
-Settings records itself and corrects the row.
+Where the row already holds a sign-in time, the error is on the early side:
+the row shows an older sign-in than the grant in place, so the warning and the
+`sign_in_required` status come before the service ends the sign-in, never
+after. Where it holds none, which is a first renewal from Settings whose
+receipt and answer were both lost, there is nothing to count from: no warning
+is sent, the status stays `ready`, and the owner learns that the sign-in ended
+only from the failed call, as before this decision. The next renewal from
+Settings that is recorded corrects the row in either case.
 
 The grant in production today came from the ceremony and has no row, so it
 shows `ready` and no time until its first renewal from Settings. That renewal
