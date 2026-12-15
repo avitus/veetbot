@@ -2545,6 +2545,12 @@ enabling this, and the alerts start from that renewal. A call that returns `svp.
 sign-in has ended; renew it the same way. Without owner-added servers, or if
 the file itself is lost, repeat steps 1 and 2 with a new file.
 
+The ceremony leaves no record of when its sign-in was made. If you replace the
+file that way after a renewal from Settings, Settings still counts from that
+earlier renewal: it warns, and then shows `sign_in_required`, on the old
+schedule while the new grant works. Renew once more in Settings after the
+restore, which records the sign-in actually in use and restarts the alerts.
+
 
 ## Optional owner-added MCP servers
 

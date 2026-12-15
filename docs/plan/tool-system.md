@@ -2624,7 +2624,13 @@ is warned and shown `sign_in_required` early, never late. A row with no
 sign-in time, which is a first renewal from Settings, has nothing to count
 from: no warning is sent, the status stays `ready`, and the owner learns that
 the sign-in ended only from the failed call. A renewal from Settings that is
-recorded ends either state. The receipt is not part of the state
+recorded ends either state.
+
+A grant put in place by the ceremony is the third undescribed case, and the
+row is deliberately left alone: the sweep cannot tell it from the two above,
+where the earlier time is the safe one to keep. After a ceremony that follows
+a Settings renewal, Settings therefore counts from the earlier renewal until
+the owner renews once more there ([deployment.md](../deployment.md)). The receipt is not part of the state
 file, whose members an earlier release checks exactly.
 
 If the platform never reads `complete`'s answer, because the child ran past
@@ -2645,7 +2651,8 @@ appends no event, and the callback still reports `signed_in`.
 
 A recorded renewal needs someone to alert. The row of a bridge keeps the
 owner who last began a renewal, through a refused or failed callback, until a
-renewal is recorded for them; a refused callback also leaves an earlier
+renewal is recorded for them, and recording an older attempt leaves that owner
+in place while a different attempt has begun or is exchanging; a refused callback also leaves an earlier
 attempt's exchange mark in place. A renewal recorded by the sweep is signed in
 by that owner, else by whoever signed in before, else by the principal the
 process was composed for.
@@ -2668,8 +2675,11 @@ enqueues one `ops_alert` for `signed_in_by`, signal `mcp_sign_in`, reason
 `ops.mcp_sign_in.ending.<server_id>`; at or after that time it enqueues
 `ops.mcp_sign_in.ended.<server_id>` and the bridge's row reads
 `sign_in_required`. An owner-added server has no known lifetime and is never
-predicted: the refused refresh that signs it out enqueues the `ended` alert in
-the same transaction. The deduplication key is
+predicted: the refused refresh that signs it out enqueues the `ended` alert
+once the sign-out has committed, in a unit of work of its own. An outbox that
+cannot take the alert therefore never undoes the sign-out; the failure is
+logged as `MCP sign-in alert could not be queued` and Settings shows
+`sign_in_required` regardless. The deduplication key is
 `mcp.sign_in.<phase>:<tenant>:<server_id>:<signed_in_at>`.
 
 ## Reading a capture in sections (ADR-0261)

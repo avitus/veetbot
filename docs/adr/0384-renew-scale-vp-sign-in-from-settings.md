@@ -131,7 +131,9 @@ renew the bridge's sign-in from Settings.
    of it the owner who signed in gets one alert, and at or after it one more;
    the bridge's row then reads `sign_in_required`. An owner-added server's
    lifetime is not known, so nothing is predicted for it: it alerts once, when
-   its refresh is refused and the row signs out. Each alert is deduplicated by
+   its refresh is refused and the row signs out. That alert is queued after
+   the sign-out has committed, so an outbox that cannot take it never undoes
+   the sign-out. Each alert is deduplicated by
    the sign-in's own time, so a renewal is warned about afresh.
 
 6. **The alert is an `ops_alert`.** Signal `mcp_sign_in`, reason
@@ -202,7 +204,10 @@ Settings that is recorded corrects the row in either case.
 
 The grant in production today came from the ceremony and has no row, so it
 shows `ready` and no time until its first renewal from Settings. That renewal
-is also its recovery.
+is also its recovery. The ceremony records nothing in general: a file restored
+that way after a Settings renewal leaves Settings counting from the earlier
+renewal, early, until the owner renews there once more, and the deployment
+guide says so.
 
 The thirty-day figure is an observation, not a published contract. If the
 service shortens it, the bridge still fails closed and the model now says why;

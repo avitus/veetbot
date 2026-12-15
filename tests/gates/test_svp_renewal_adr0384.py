@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import hashlib
 from collections.abc import AsyncIterator, Awaitable, Callable
@@ -15,9 +16,11 @@ import httpx
 import pytest
 
 from agent_core.adapters.determinism import FixedClock, SequenceIdFactory
+from agent_core.adapters.persistence.notifications import InMemoryNotificationOutbox
 from agent_core.adapters.sealing import AESGCMSecretSealer
 from agent_core.application.mcp_servers import MCPServerSettingsService
 from agent_core.bootstrap import Composition
+from agent_core.domain.agents import Principal
 from agent_core.domain.errors import MCPGrantRejectedError, MCPServerUnavailableError
 from agent_core.domain.mcp import (
     MCPAuthorizationMetadata,
@@ -675,6 +678,118 @@ async def test_a_delayed_answer_never_moves_the_sign_in_back(tmp_path: Path) -> 
     assert authorization.signed_in_at == NOW + timedelta(minutes=1)
     assert authorization.exchanging_state_hash is None
     assert len(events) == 1
+
+
+async def test_an_older_answer_leaves_the_owner_of_an_attempt_still_exchanging(
+    tmp_path: Path,
+) -> None:
+    """A answers while B is exchanging; B then installs and loses its answer."""
+
+    class Gated(FakeBridge):
+        def __init__(self) -> None:
+            super().__init__()
+            self.entered = [asyncio.Event(), asyncio.Event()]
+            self.release = [asyncio.Event(), asyncio.Event()]
+
+        async def complete(
+            self, *, redirect_uri: str, client_id: str, code: str, verifier: str, attempt: str
+        ) -> MCPBridgeRenewal:
+            index = len(self.completed)
+            self.completed.append({"attempt": attempt, "code": code})
+            installed = MCPBridgeRenewal(attempt=attempt, renewed_at=self.now())
+            self.renewal = installed
+            self.entered[index].set()
+            await self.release[index].wait()
+            if index == 1:
+                raise MCPServerUnavailableError("the second answer was lost")
+            return installed
+
+    clock = FixedClock(NOW)
+    bridge = Gated()
+    second_owner = Principal(
+        tenant_id=TENANT,
+        principal_id="second-user",
+        roles={"user"},
+        scopes={"settings.read", "settings.write"},
+    )
+    async with _svp(tmp_path, bridge, clock=clock) as (composition, client):
+        service = composition.services.mcp_servers
+        assert service is not None
+        first = await _begin(client)
+        older = asyncio.create_task(
+            client.get("/v1/mcp-oauth/callback", params={"state": first, "code": "code-1"})
+        )
+        await bridge.entered[0].wait()
+
+        clock.advance(timedelta(minutes=1))
+        started = await service.begin_sign_in(second_owner, "svp_read")
+        second = parse_qs(urlsplit(started.authorization_url).query)["state"][0]
+        newer = asyncio.create_task(
+            client.get("/v1/mcp-oauth/callback", params={"state": second, "code": "code-2"})
+        )
+        await bridge.entered[1].wait()
+
+        # The older answer arrives while the newer attempt is still exchanging.
+        bridge.release[0].set()
+        await older
+        async with composition.uow_factory() as uow:
+            between = await uow.mcp_servers.get_authorization(TENANT, "svp_read")
+        bridge.release[1].set()
+        lost = await newer
+
+        clock.advance(timedelta(minutes=6))
+        await service.sweep_sign_ins()
+        async with composition.uow_factory() as uow:
+            authorization = await uow.mcp_servers.get_authorization(TENANT, "svp_read")
+
+    assert lost.headers["Location"].endswith("outcome=failed")
+    assert between is not None
+    assert between.signed_in_at == NOW and between.signed_in_by == "local-user"
+    # The attempt still exchanging keeps the owner who began it.
+    assert between.pending_principal_id == "second-user"
+    assert authorization is not None
+    assert authorization.signed_in_at == NOW + timedelta(minutes=1)
+    assert authorization.signed_in_by == "second-user"
+    assert authorization.pending_principal_id is None
+
+
+async def test_an_alert_that_cannot_be_queued_does_not_undo_the_sign_out(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """The provider refused the grant: it stays refused whatever the outbox does."""
+    gateway = FakeGateway()
+    async with (
+        _composition(gateway=gateway) as composition,
+        _client(composition) as client,
+    ):
+        service = composition.services.mcp_servers
+        assert isinstance(service, MCPServerSettingsService)
+        await client.post(
+            "/v1/mcp-servers",
+            json={"server_id": "docs", "url": "https://mcp.example.com/mcp", "access": "changes"},
+        )
+        await _signed_in(client)
+        gateway.refresh_error = MCPGrantRejectedError()
+
+        async def unavailable(self: object, notification: object) -> None:
+            raise RuntimeError("the outbox is unavailable")
+
+        monkeypatch.setattr(InMemoryNotificationOutbox, "enqueue", unavailable)
+        with pytest.raises(PermissionError, match="rejected"):
+            await service.access_token(TENANT, "docs", force_refresh=True)
+        refreshes = [call for call in gateway.calls if call[0] == "refresh"]
+        with pytest.raises(PermissionError, match="not signed in"):
+            await service.access_token(TENANT, "docs")
+        async with composition.uow_factory() as uow:
+            authorization = await uow.mcp_servers.get_authorization(TENANT, "docs")
+
+    assert authorization is not None and not authorization.signed_in
+    assert authorization.signed_in_at is None
+    # The refused token was spent once and never offered again.
+    assert [call for call in gateway.calls if call[0] == "refresh"] == refreshes
+    assert len(refreshes) == 1
+    assert "MCP sign-in alert could not be queued" in caplog.text
+    assert "the outbox is unavailable" not in caplog.text.split("MCP sign-in alert")[0]
 
 
 async def test_a_renewal_the_platform_heard_of_is_not_recorded_twice(tmp_path: Path) -> None:

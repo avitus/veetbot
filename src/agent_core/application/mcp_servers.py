@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import logging
 import secrets
 from collections.abc import Mapping
 from datetime import datetime, timedelta
@@ -55,6 +56,8 @@ from agent_core.domain.notifications import (
 from agent_core.ports.determinism import Clock, IdFactory
 from agent_core.ports.mcp import MCPBridgeSignIn, MCPOAuthGateway, SecretSealer
 from agent_core.ports.persistence import RepositoryUnitOfWork, UnitOfWorkFactory
+
+logger = logging.getLogger(__name__)
 
 SIGN_IN_WINDOW = timedelta(minutes=10)
 # How far ahead the owner is told that a sign-in will end (ADR-0384).
@@ -644,10 +647,15 @@ class MCPServerSettingsService:
             newer = current.signed_in_at is None or renewed_at > current.signed_in_at
             signed_in_by = principal_id or self._renewal_owner(current)
             update: dict[str, object] = {}
+            # The row's pending owner may belong to another attempt: one that has
+            # begun, or one whose state is spent and whose code is being exchanged.
+            another_attempt = current.pending_state_hash is not None or (
+                current.exchanging_state_hash not in (None, attempt)
+            )
             if newer:
                 update["signed_in_at"] = renewed_at
                 update["signed_in_by"] = signed_in_by
-                if current.pending_state_hash is None:
+                if not another_attempt:
                     # The owner is recorded now; no attempt is waiting on this.
                     update["pending_principal_id"] = None
             if current.exchanging_state_hash == attempt:
@@ -759,6 +767,7 @@ class MCPServerSettingsService:
     ) -> SecretValue:
         """A current token; PermissionError when there is no sign-in to use."""
         signed_out: str | None = None
+        ended: MCPServerAuthorization | None = None
         async with self._uow_factory() as uow:
             authorization = await uow.mcp_servers.get_authorization(
                 tenant_id, server_id, for_update=True
@@ -794,7 +803,7 @@ class MCPServerSettingsService:
                     )
                 except MCPGrantRejectedError:
                     await uow.mcp_servers.put_authorization(self._signed_out(authorization))
-                    await self._notify_sign_in(uow, authorization, "ended", self._clock.now())
+                    ended = authorization
                     signed_out = "MCP sign-in was rejected"
                 except MCPServerUnavailableError:
                     raise PermissionError("MCP authorization server is unavailable") from None
@@ -810,6 +819,19 @@ class MCPServerSettingsService:
         # Raised only once the sign-out has committed; raising inside the unit of
         # work would roll it back and leave a rejected token to be spent again.
         assert signed_out is not None
+        if ended is not None:
+            # The alert has its own unit of work for the same reason: an outbox
+            # that cannot take it must not undo the sign-out. Settings shows the
+            # server as needing a sign-in either way, and the log says why no
+            # alert followed.
+            try:
+                async with self._uow_factory() as uow:
+                    await self._notify_sign_in(uow, ended, "ended", self._clock.now())
+            except Exception:
+                logger.exception(
+                    "MCP sign-in alert could not be queued",
+                    extra={"server_id": ended.server_id},
+                )
         raise PermissionError(signed_out)
 
     # Helpers
