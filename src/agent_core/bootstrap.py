@@ -5288,6 +5288,7 @@ async def _compose(
                     if mcp_bridge_sign_ins is None
                     else mcp_bridge_sign_ins
                 ),
+                owner_principal_id=principal.principal_id,
             )
         call_service = (
             None

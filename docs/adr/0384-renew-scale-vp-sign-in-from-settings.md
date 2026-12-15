@@ -102,7 +102,10 @@ renew the bridge's sign-in from Settings.
    renewal newer than the recorded one is recorded whichever attempt made it,
    so an installed renewal survives a later attempt that fails. A lifetime
    that differs is corrected, which restores one an earlier release dropped
-   when it rewrote the row. An attempt still marked as exchanging is cleared. The description is the row's
+   when it rewrote the row. An attempt still marked as exchanging is cleared.
+   The row keeps the owner who last began a renewal until one is recorded for
+   them, so a renewal recovered this way still has someone to alert; failing
+   that it is the previous signer, then the principal the process serves. The description is the row's
    existing JSON document, so the schema revision does not move and a release
    without this change reads the same rows.
 

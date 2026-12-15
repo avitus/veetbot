@@ -549,7 +549,8 @@ async def test_an_attempt_the_bridge_did_not_install_is_forgotten(tmp_path: Path
     assert authorization is not None
     assert authorization.signed_in_at is None
     assert authorization.exchanging_state_hash is None
-    assert authorization.pending_principal_id is None
+    # The owner who began it stays on the row until a renewal is recorded for them.
+    assert authorization.pending_principal_id == "local-user"
     assert events == []
 
 
@@ -585,6 +586,63 @@ async def test_an_installed_renewal_survives_a_later_attempt_that_fails(tmp_path
     assert authorization.signed_in_by == "local-user"
     assert authorization.exchanging_state_hash is None
     assert len(events) == 1
+
+
+async def test_a_recovered_renewal_still_knows_who_to_alert(tmp_path: Path) -> None:
+    """The first renewal's answer is lost, then a second attempt is refused before exchange."""
+    clock = FixedClock(NOW)
+    bridge = FakeBridge(lost_answer=True)
+    async with _svp(tmp_path, bridge, clock=clock) as (composition, client):
+        service = composition.services.mcp_servers
+        assert service is not None
+        first = await _begin(client)
+        await client.get("/v1/mcp-oauth/callback", params={"state": first, "code": "code-1"})
+        clock.advance(timedelta(minutes=1))
+        second = await _begin(client)
+        refused = await client.get(
+            "/v1/mcp-oauth/callback", params={"state": second, "error": "access_denied"}
+        )
+
+        clock.advance(timedelta(minutes=6))
+        await service.sweep_sign_ins()
+        async with composition.uow_factory() as uow:
+            authorization = await uow.mcp_servers.get_authorization(TENANT, "svp_read")
+        clock.advance(timedelta(days=28))
+        warned = await service.sweep_sign_ins()
+        alerts = await _alerts(composition)
+
+    assert refused.headers["Location"].endswith("outcome=failed")
+    assert len(bridge.completed) == 1
+    assert authorization is not None
+    assert authorization.signed_in_at == NOW
+    assert authorization.signed_in_by == "local-user"
+    assert warned == 1
+    assert alerts == [("ops_alert", "mcp_sign_in", "ops.mcp_sign_in.ending.svp_read")]
+
+
+async def test_a_renewal_with_no_recorded_owner_alerts_the_composed_owner(tmp_path: Path) -> None:
+    """A release from before ADR-0384 clears the owner when it spends a pending state."""
+    clock = FixedClock(NOW)
+    bridge = FakeBridge(lost_answer=True)
+    async with _svp(tmp_path, bridge, clock=clock) as (composition, client):
+        service = composition.services.mcp_servers
+        assert service is not None
+        state = await _begin(client)
+        await client.get("/v1/mcp-oauth/callback", params={"state": state, "code": "code-1"})
+        async with composition.uow_factory() as uow:
+            stored = await uow.mcp_servers.get_authorization(TENANT, "svp_read")
+            assert stored is not None
+            await uow.mcp_servers.put_authorization(
+                stored.model_copy(update={"pending_principal_id": None})
+            )
+        clock.advance(timedelta(minutes=6))
+        await service.sweep_sign_ins()
+        async with composition.uow_factory() as uow:
+            authorization = await uow.mcp_servers.get_authorization(TENANT, "svp_read")
+
+    assert authorization is not None
+    assert authorization.signed_in_at == NOW
+    assert authorization.signed_in_by == composition.principal.principal_id
 
 
 async def test_a_renewal_the_platform_heard_of_is_not_recorded_twice(tmp_path: Path) -> None:

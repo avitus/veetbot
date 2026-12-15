@@ -2619,6 +2619,13 @@ before ADR-0384 rewrote the row without it. An attempt still marked as
 exchanging is cleared. A completion whose answer is read is recorded at the
 receipt's time even if a later attempt has begun.
 
+A recorded renewal needs someone to alert. The row of a bridge keeps the
+owner who last began a renewal, through a refused or failed callback, until a
+renewal is recorded for them; a refused callback also leaves an earlier
+attempt's exchange mark in place. A renewal recorded by the sweep is signed in
+by that owner, else by whoever signed in before, else by the principal the
+process was composed for.
+
 The platform's row for `svp_read` holds the client id, `signed_in_at`,
 `signed_in_by` and, as its `metadata`, the description the bridge reported.
 Its token columns stay null. A sign-in ends at `signed_in_at` plus the

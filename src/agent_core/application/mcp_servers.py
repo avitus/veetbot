@@ -95,6 +95,7 @@ class MCPServerSettingsService:
         callback_url: str,
         tenant_id: str,
         bridges: Mapping[str, MCPBridgeSignIn] | None = None,
+        owner_principal_id: str | None = None,
     ) -> None:
         self._uow_factory = uow_factory
         self._clock = clock
@@ -106,6 +107,8 @@ class MCPServerSettingsService:
         self._tenant_id = tenant_id
         # First-party bridges that renew their own grant (ADR-0384), by server id.
         self._bridges = dict(bridges or {})
+        # Who is alerted about a bridge's sign-in when its row names no one.
+        self._owner_principal_id = owner_principal_id
 
     # Reading
 
@@ -511,14 +514,20 @@ class MCPServerSettingsService:
                         "pending_state_hash": None,
                         "pending_verifier_sealed": None,
                         "pending_expires_at": None,
-                        # A bridge's attempt keeps its owner until it is acknowledged:
-                        # the sweep may have to record it from the bridge's receipt.
+                        # A bridge's row keeps the owner who last began a renewal, and
+                        # any earlier attempt still unacknowledged, even when this
+                        # attempt is refused: the sweep may yet record that earlier
+                        # renewal from the bridge's receipt and must know whom to alert.
                         "pending_principal_id": (
-                            pending.pending_principal_id
-                            if bridge is not None and refused is None
+                            pending.pending_principal_id if bridge_owned else None
+                        ),
+                        "exchanging_state_hash": (
+                            attempt
+                            if refused is None
+                            else pending.exchanging_state_hash
+                            if bridge_owned
                             else None
                         ),
-                        "exchanging_state_hash": attempt if refused is None else None,
                         "updated_at": now,
                     }
                 )
@@ -629,7 +638,7 @@ class MCPServerSettingsService:
             current = await uow.mcp_servers.get_authorization(tenant_id, server_id, for_update=True)
             if current is None:
                 return False
-            signed_in_by = principal_id or current.pending_principal_id or current.signed_in_by
+            signed_in_by = principal_id or self._renewal_owner(current)
             update: dict[str, object] = {
                 "signed_in_at": renewed_at,
                 "signed_in_by": signed_in_by,
@@ -637,11 +646,20 @@ class MCPServerSettingsService:
             }
             if current.exchanging_state_hash == attempt:
                 update["exchanging_state_hash"] = None
-                if current.pending_state_hash is None:
-                    update["pending_principal_id"] = None
+            if current.pending_state_hash is None:
+                # The owner is recorded now; no attempt is waiting on this.
+                update["pending_principal_id"] = None
             await uow.mcp_servers.put_authorization(current.model_copy(update=update))
             await self._signed_in_event(uow, tenant_id, server_id, signed_in_by, now)
         return True
+
+    def _renewal_owner(self, authorization: MCPServerAuthorization) -> str | None:
+        """Whom a bridge's sign-in belongs to: the owner who last began a renewal."""
+        return (
+            authorization.pending_principal_id
+            or authorization.signed_in_by
+            or self._owner_principal_id
+        )
 
     async def _reconcile_renewals(self, now: datetime) -> None:
         """Bring each bridge's row back in line with the grant its bridge holds.
@@ -681,16 +699,17 @@ class MCPServerSettingsService:
                 unrecorded = renewal is not None and (
                     current.signed_in_at is None or renewal.renewed_at > current.signed_in_at
                 )
-                signed_in_by = current.pending_principal_id or current.signed_in_by
+                signed_in_by = self._renewal_owner(current)
                 if unrecorded:
                     assert renewal is not None
                     update["signed_in_at"] = renewal.renewed_at
                     update["signed_in_by"] = signed_in_by
-                if current.exchanging_state_hash is not None:
-                    # Installed or not, that attempt's own callback will never report.
-                    update["exchanging_state_hash"] = None
                     if current.pending_state_hash is None:
                         update["pending_principal_id"] = None
+                if current.exchanging_state_hash is not None:
+                    # Installed or not, that attempt's own callback will never report.
+                    # Its owner stays on the row until a renewal is recorded for them.
+                    update["exchanging_state_hash"] = None
                 if not update:
                     continue
                 update["updated_at"] = now
