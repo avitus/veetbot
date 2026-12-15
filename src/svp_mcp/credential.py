@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import fcntl
+import hashlib
 import json
 import math
 import os
@@ -158,6 +159,75 @@ def replacement(path: Path) -> Iterator[Callable[[Mapping[str, Any]], None]]:
                 os.unlink(temporary)
 
 
+_MAXIMUM_RECEIPT_BYTES = 4096
+_DIGEST = frozenset("0123456789abcdef")
+
+
+def grant_mark(state: Mapping[str, Any]) -> str:
+    """Name a grant without holding it: the digest of its refresh token."""
+
+    return hashlib.sha256(str(state["refresh_token"]).encode("utf-8")).hexdigest()
+
+
+def _receipt_path(path: Path) -> Path:
+    return path.with_name(path.name + ".renewal")
+
+
+def read_receipt(path: Path) -> dict[str, Any] | None:
+    """Read the renewal receipt beside the grant, or nothing if it cannot be trusted."""
+
+    try:
+        with os.fdopen(os.open(_receipt_path(path), os.O_RDONLY | os.O_NOFOLLOW), "rb") as stream:
+            metadata = os.fstat(stream.fileno())
+            if (
+                not stat.S_ISREG(metadata.st_mode)
+                or metadata.st_mode & 0o077
+                or metadata.st_size > _MAXIMUM_RECEIPT_BYTES
+            ):
+                return None
+            receipt = json.loads(stream.read(_MAXIMUM_RECEIPT_BYTES + 1))
+    except (OSError, ValueError, UnicodeError):
+        return None
+    if not isinstance(receipt, dict) or set(receipt) != {"attempt", "renewed_at", "grants"}:
+        return None
+    attempt, renewed_at, grants = receipt["attempt"], receipt["renewed_at"], receipt["grants"]
+    if (
+        not isinstance(attempt, str)
+        or not 1 <= len(attempt) <= 128
+        or not attempt.isascii()
+        or not attempt.isprintable()
+        or " " in attempt
+        or isinstance(renewed_at, bool)
+        or not isinstance(renewed_at, int | float)
+        or not math.isfinite(renewed_at)
+        or renewed_at < 0
+        or not isinstance(grants, list)
+        or not 1 <= len(grants) <= 2
+        or any(
+            not isinstance(mark, str) or len(mark) != 64 or not set(mark) <= _DIGEST
+            for mark in grants
+        )
+    ):
+        return None
+    return {"attempt": attempt, "renewed_at": renewed_at, "grants": list(grants)}
+
+
+def write_receipt(path: Path, receipt: Mapping[str, Any]) -> bool:
+    """Replace the receipt atomically; a receipt that cannot be written is only missing."""
+
+    target = _receipt_path(path)
+    temporary = target.with_name(f"{target.name}.{secrets.token_hex(8)}.tmp")
+    try:
+        descriptor = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+        _write(descriptor, receipt)
+        os.replace(temporary, target)
+    except OSError:
+        with suppress(OSError):
+            os.unlink(temporary)
+        return False
+    return True
+
+
 def _generation(path: Path) -> tuple[int, int, int, int] | None:
     """Identify the file now at the grant's path; a replacement is always a new file."""
 
@@ -214,6 +284,15 @@ class CredentialStore:
                 "expires_at": self._clock() + grant.expires_in,
                 "refresh_token": grant.refresh_token or state["refresh_token"],
             }
+            # A renewal's receipt names its grant by the refresh token, which has
+            # just rotated. The receipt learns the new name before the new grant
+            # is in place, so it describes whichever of the two is there.
+            receipt = read_receipt(self._path)
+            if receipt is not None and grant_mark(state) in receipt["grants"]:
+                write_receipt(
+                    self._path,
+                    {**receipt, "grants": [grant_mark(state), grant_mark(updated)]},
+                )
             publish(updated)
         return updated
 

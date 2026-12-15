@@ -2567,8 +2567,8 @@ reads one JSON object from standard input:
 | Command | Takes | Does | Answers |
 | --- | --- | --- | --- |
 | `python -m svp_mcp renew start` | `redirect_uri`, `client_id` or null, `state`, `challenge` | registers a public client for the redirect unless one is kept | `client_id`, `authorization_url`, `authorization_server` |
-| `python -m svp_mcp renew complete` | `redirect_uri`, `client_id`, `code`, `verifier`, `attempt` | exchanges the code, fetches the document with the new token, replaces the state file, writes the receipt | `attempt`, `renewed_at` |
-| `python -m svp_mcp renew status` | an empty object | reads the receipt under the lock | `attempt`, `renewed_at`, both null when there is none |
+| `python -m svp_mcp renew complete` | `redirect_uri`, `client_id`, `code`, `verifier`, `attempt` | exchanges the code, fetches the document with the new token, writes the receipt, replaces the state file | `attempt`, `renewed_at` |
+| `python -m svp_mcp renew status` | an empty object | reads the receipt and the state file under the lock | `attempt`, `renewed_at` (both null when no receipt names the grant in place), `sign_in_lifetime_seconds` |
 
 `authorization_server` holds the resource, the issuer, the three endpoints and
 `sign_in_lifetime_seconds`, thirty days, from the package's constants. A
@@ -2594,16 +2594,30 @@ verifier of such an attempt is sealed under the context `bridge_verifier`, not
 ADR-0384 opens verifiers only under `verifier`, so after a code-only rollback
 a pending attempt fails there before any token request.
 
-`attempt` is the hash of the attempt's state. After the new state file is in
-place, `complete` writes `<file>.renewal`, owner-only, holding that name and
-the time. If the platform never reads the answer, because the child ran past
+`attempt` is the hash of the attempt's state. The receipt, `<file>.renewal`,
+is owner-only and holds exactly `attempt`, `renewed_at` and `grants`: one or
+two SHA-256 digests of a refresh token. `complete` writes it with the new
+grant's digest before it renames the new state file into place. A refresh
+that finds its own grant named there rewrites the receipt with the old and
+the new digest before it renames the rotated state. `status` reports the
+receipt's renewal only when the digest of the refresh token now in the state
+file is one of `grants`. A stop between the two writes of either operation
+therefore leaves a receipt that is still right or that reports nothing, and a
+grant installed any other way has no renewal. A receipt that cannot be
+written does not stop a renewal or a rotation. The receipt is not part of the
+state file, whose members an earlier release checks exactly.
+
+If the platform never reads `complete`'s answer, because the child ran past
 its ninety seconds after replacing the file or the API stopped before its
 write, the row still names the attempt as the one being exchanged. The sweep
-below asks `status` about a row left that way for five minutes. A receipt
-naming the attempt records the sign-in at the receipt's time for the owner who
-began it; any other answer forgets the attempt. A completion whose answer is
-read is recorded even if a later attempt has begun. The receipt is not part of
-the state file, whose members an earlier release checks exactly.
+below asks `status` once no attempt can still be running, five minutes after
+the row last changed, and the row follows the bridge. A reported renewal
+later than the row's `signed_in_at` is recorded at the receipt's time for the
+owner who began it, whichever attempt installed it. A lifetime that differs
+from the row's replaces it, which restores the member after a release from
+before ADR-0384 rewrote the row without it. An attempt still marked as
+exchanging is cleared. A completion whose answer is read is recorded at the
+receipt's time even if a later attempt has begun.
 
 The platform's row for `svp_read` holds the client id, `signed_in_at`,
 `signed_in_by` and, as its `metadata`, the description the bridge reported.
@@ -2617,8 +2631,8 @@ time and size of the file its cached token came from, checks them with one
 differ, or when the file is gone.
 
 **Telling the owner (ADR-0384).** The maintenance worker runs
-`sweep_sign_ins` hourly. It first settles any renewal left unacknowledged, as
-above. A row whose sign-in ends within three days
+`sweep_sign_ins` hourly. It first brings each bridge's row in line with its
+bridge, as above. A row whose sign-in ends within three days
 enqueues one `ops_alert` for `signed_in_by`, signal `mcp_sign_in`, reason
 `ops.mcp_sign_in.ending.<server_id>`; at or after that time it enqueues
 `ops.mcp_sign_in.ended.<server_id>` and the bridge's row reads

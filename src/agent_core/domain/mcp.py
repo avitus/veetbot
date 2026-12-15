@@ -411,6 +411,16 @@ class MCPBridgeRenewal(BaseModel):
     renewed_at: datetime
 
 
+class MCPBridgeStatus(BaseModel):
+    """What a bridge reports about the grant now in place (ADR-0384)."""
+
+    model_config = ConfigDict(frozen=True)
+
+    # The renewal that installed it, when one did and its receipt still names it.
+    renewal: MCPBridgeRenewal | None = None
+    sign_in_lifetime_seconds: int | None = Field(default=None, gt=0, le=10 * 365 * 86_400)
+
+
 class MCPProbeResult(BaseModel):
     """What an unauthenticated probe found: an open server, or how to sign in."""
 

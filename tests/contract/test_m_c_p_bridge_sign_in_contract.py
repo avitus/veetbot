@@ -30,9 +30,10 @@ received = json.loads(sys.stdin.read())
 receipt = __file__ + ".renewal"
 if step == "status":
     try:
-        print(open(receipt).read())
+        answer = json.loads(open(receipt).read())
     except FileNotFoundError:
-        print(json.dumps({"attempt": None, "renewed_at": None}))
+        answer = {"attempt": None, "renewed_at": None}
+    print(json.dumps({**answer, "sign_in_lifetime_seconds": 2592000}))
     sys.exit(0)
 if MODE != "works":
     sys.exit("svp.credential_rejected" if MODE == "refuses" else "svp.provider_unavailable")
@@ -71,19 +72,19 @@ async def assert_bridge_sign_in_contract(
     )
     assert kept.client_id == "client-kept"
 
-    # A completed renewal brings nothing back: the grant stays with the bridge.
-    assert await bridge.last_renewal() is None
-    await bridge.complete(
+    # A completed renewal brings back its name and time, and never a token.
+    before = await bridge.status()
+    assert before.renewal is None and before.sign_in_lifetime_seconds == 30 * 86_400
+    completed = await bridge.complete(
         redirect_uri=CALLBACK,
         client_id=started.client_id,
         code="code-1",
         verifier="verifier-1",
         attempt="attempt-1",
     )
+    assert completed.attempt == "attempt-1" and completed.renewed_at.utcoffset() is not None
     # A caller that never read that answer can still learn which attempt is in place.
-    renewal = await bridge.last_renewal()
-    assert renewal is not None and renewal.attempt == "attempt-1"
-    assert renewal.renewed_at.utcoffset() is not None
+    assert (await bridge.status()).renewal == completed
 
     for failing, error in (
         (refusing, MCPGrantRejectedError),
@@ -98,7 +99,7 @@ async def assert_bridge_sign_in_contract(
                 attempt="attempt-2",
             )
         # A refused or failed attempt is never reported as the grant in place.
-        assert await failing.last_renewal() is None
+        assert (await failing.status()).renewal is None
 
 
 def _child(tmp_path: Path, mode: str) -> SubprocessBridgeSignIn:

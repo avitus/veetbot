@@ -535,7 +535,7 @@ class MCPServerSettingsService:
             )
             try:
                 # The bridge exchanges the code and keeps the grant (ADR-0384).
-                await bridge.complete(
+                renewal = await bridge.complete(
                     redirect_uri=pending.redirect_uri,
                     client_id=pending.client_id,
                     code=code,
@@ -549,7 +549,8 @@ class MCPServerSettingsService:
                 pending.tenant_id,
                 server_id,
                 attempt,
-                self._clock.now(),
+                # The bridge's own time, so its receipt and this row agree exactly.
+                renewal.renewed_at,
                 pending.pending_principal_id,
             )
             return server_id, "signed_in" if recorded else "failed"
@@ -643,42 +644,59 @@ class MCPServerSettingsService:
         return True
 
     async def _reconcile_renewals(self, now: datetime) -> None:
-        """Learn from each bridge whether an attempt left unacknowledged was installed.
+        """Bring each bridge's row back in line with the grant its bridge holds.
 
         A callback can lose the bridge's answer to a timeout or a restart after
-        the grant was already replaced. The bridge keeps a receipt naming the
-        attempt, so the row is brought back in line with the grant in place.
+        the grant was replaced, and a release from before ADR-0384 can rewrite
+        the row without the lifetime. The bridge's receipt names the renewal
+        behind the grant in place, so the row follows the bridge: a renewal
+        newer than the recorded one is recorded, whichever attempt made it.
         """
         for server_id, bridge in self._bridges.items():
             async with self._uow_factory() as uow:
-                stale = await uow.mcp_servers.get_authorization(self._tenant_id, server_id)
-            if (
-                stale is None
-                or stale.exchanging_state_hash is None
+                seen = await uow.mcp_servers.get_authorization(self._tenant_id, server_id)
+            if seen is None or (
+                seen.exchanging_state_hash is not None
                 # A completion may still be running; the bridge is asked once it cannot be.
-                or now - stale.updated_at < RENEWAL_RECONCILE_AFTER
+                and now - seen.updated_at < RENEWAL_RECONCILE_AFTER
             ):
                 continue
-            attempt = stale.exchanging_state_hash
             try:
-                renewal = await bridge.last_renewal()
+                status = await bridge.status()
             except (MCPGrantRejectedError, MCPServerUnavailableError):
-                continue
-            if renewal is not None and renewal.attempt == attempt:
-                await self._record_renewal(
-                    self._tenant_id, server_id, attempt, renewal.renewed_at, None
-                )
                 continue
             async with self._uow_factory() as uow:
                 current = await uow.mcp_servers.get_authorization(
                     self._tenant_id, server_id, for_update=True
                 )
-                if current is None or current.exchanging_state_hash != attempt:
+                # A callback that moved the row meanwhile is settled by the next sweep.
+                if current is None or current.exchanging_state_hash != seen.exchanging_state_hash:
                     continue
-                forgotten: dict[str, object] = {"exchanging_state_hash": None, "updated_at": now}
-                if current.pending_state_hash is None:
-                    forgotten["pending_principal_id"] = None
-                await uow.mcp_servers.put_authorization(current.model_copy(update=forgotten))
+                update: dict[str, object] = {}
+                if current.metadata.sign_in_lifetime_seconds != status.sign_in_lifetime_seconds:
+                    update["metadata"] = current.metadata.model_copy(
+                        update={"sign_in_lifetime_seconds": status.sign_in_lifetime_seconds}
+                    )
+                renewal = status.renewal
+                unrecorded = renewal is not None and (
+                    current.signed_in_at is None or renewal.renewed_at > current.signed_in_at
+                )
+                signed_in_by = current.pending_principal_id or current.signed_in_by
+                if unrecorded:
+                    assert renewal is not None
+                    update["signed_in_at"] = renewal.renewed_at
+                    update["signed_in_by"] = signed_in_by
+                if current.exchanging_state_hash is not None:
+                    # Installed or not, that attempt's own callback will never report.
+                    update["exchanging_state_hash"] = None
+                    if current.pending_state_hash is None:
+                        update["pending_principal_id"] = None
+                if not update:
+                    continue
+                update["updated_at"] = now
+                await uow.mcp_servers.put_authorization(current.model_copy(update=update))
+                if unrecorded:
+                    await self._signed_in_event(uow, self._tenant_id, server_id, signed_in_by, now)
 
     async def sign_out(self, principal: Principal, server_id: str) -> None:
         require_scope(principal, "settings.write")

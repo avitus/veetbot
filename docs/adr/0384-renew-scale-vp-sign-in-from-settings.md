@@ -89,11 +89,20 @@ renew the bridge's sign-in from Settings.
    The grant can be in place when the platform never read the bridge's answer:
    the child timed out after replacing the file, or the API stopped before its
    write. The platform names each attempt by its state's hash, and the bridge
-   writes that name and the time beside the grant as a receipt.
-   `python -m svp_mcp renew status` reports it. An attempt still unacknowledged
-   after five minutes is settled by the sweep: recorded from the receipt when
-   the receipt names it, forgotten otherwise. A completion that succeeds is
-   recorded even when a later attempt has begun, because its grant is in place. The description is the row's
+   keeps a receipt beside the grant: that name, the time, and the digest of
+   the grant's refresh token. The receipt is written before the grant is
+   renamed into place, and each token rotation adds the new digest before the
+   rotated grant is in place. A receipt therefore describes the grant that is
+   there or reports nothing; it cannot describe a grant that was never
+   installed, and a stop between the two writes loses no renewal.
+
+   `python -m svp_mcp renew status` reports the receipt's renewal when it
+   names the grant in place, and the lifetime. Each sweep asks it, once any
+   attempt has had five minutes to finish, and the row follows the bridge. A
+   renewal newer than the recorded one is recorded whichever attempt made it,
+   so an installed renewal survives a later attempt that fails. A lifetime
+   that differs is corrected, which restores one an earlier release dropped
+   when it rewrote the row. An attempt still marked as exchanging is cleared. The description is the row's
    existing JSON document, so the schema revision does not move and a release
    without this change reads the same rows.
 
@@ -154,10 +163,14 @@ bridge processes adopt the new grant at their next token read.
 
 The receipt is a second file beside the grant, not a member of it. An earlier
 release refuses a grant file with a member it does not know, so the grant's
-shape is unchanged and a rollback still reads it. One window stays open: a
-child stopped between renaming the grant and renaming the receipt leaves a
-renewal that nothing records, and the row then keeps its earlier sign-in time,
-which warns early instead of late.
+shape is unchanged and a rollback still reads it. What remains is a receipt
+that could not be written at all, a full disk for one: the renewal or rotation
+goes ahead, since the grant matters more, and `status` then reports no
+renewal. The callback's own answer still records a renewal in that case; only
+a lost answer on top of it leaves the row with its earlier sign-in time, which
+warns early instead of late. An earlier release also rotates the grant without
+touching the receipt, so a renewal not yet acknowledged when a rollback began
+is not reported after it.
 
 The grant in production today came from the ceremony and has no row, so it
 shows `ready` and no time until its first renewal from Settings. That renewal

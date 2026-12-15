@@ -85,7 +85,7 @@ async def test_starting_sends_the_attempt_on_standard_input_and_reads_one_answer
     assert started.metadata.sign_in_lifetime_seconds == 30 * 86_400
 
 
-async def test_completing_sends_the_code_and_brings_nothing_back(tmp_path: Path) -> None:
+async def test_completing_sends_the_code_and_brings_back_only_the_receipt(tmp_path: Path) -> None:
     done = tmp_path / "done"
     bridge = _bridge(
         tmp_path,
@@ -99,13 +99,21 @@ async def test_completing_sends_the_code_and_brings_nothing_back(tmp_path: Path)
             "attempt": "attempt-1",
         }}
         open({str(done)!r}, "w").close()
-        print(json.dumps({{"status": "renewed", "access_token": "must-not-be-read"}}))
+        print(json.dumps({{
+            "attempt": received["attempt"],
+            "renewed_at": 1800000000.5,
+            "access_token": "must-not-be-read",
+        }}))
         """,
     )
 
-    await bridge.complete(**COMPLETE)
+    renewal = await bridge.complete(**COMPLETE)
 
     assert done.exists()
+    assert renewal.model_dump() == {
+        "attempt": "attempt-1",
+        "renewed_at": datetime.fromtimestamp(1_800_000_000.5, UTC),
+    }
 
 
 @pytest.mark.parametrize(
@@ -174,17 +182,25 @@ async def test_the_latest_renewal_is_read_from_the_bridge(tmp_path: Path) -> Non
         """
         assert step == ["renew", "status"], step
         assert received == {}
-        print(json.dumps({"attempt": "attempt-1", "renewed_at": 1800000000.5}))
+        print(json.dumps({
+            "attempt": "attempt-1",
+            "renewed_at": 1800000000.5,
+            "sign_in_lifetime_seconds": 2592000,
+        }))
         """,
     )
 
-    renewal = await renewed.last_renewal()
+    status = await renewed.status()
 
-    assert renewal is not None and renewal.attempt == "attempt-1"
-    assert renewal.renewed_at == datetime.fromtimestamp(1_800_000_000.5, UTC)
+    assert status.renewal is not None and status.renewal.attempt == "attempt-1"
+    assert status.renewal.renewed_at == datetime.fromtimestamp(1_800_000_000.5, UTC)
+    assert status.sign_in_lifetime_seconds == 30 * 86_400
     # Each stand-in replaces the one before it, so the empty case comes second.
     never = _bridge(tmp_path, "print(json.dumps({'attempt': None, 'renewed_at': None}))\n")
-    assert await never.last_renewal() is None
+    assert (await never.status()).model_dump() == {
+        "renewal": None,
+        "sign_in_lifetime_seconds": None,
+    }
 
 
 @pytest.mark.parametrize(
@@ -198,13 +214,21 @@ async def test_the_latest_renewal_is_read_from_the_bridge(tmp_path: Path) -> Non
         "{'attempt': 'attempt-1', 'renewed_at': -1}",
         "{'attempt': 'attempt-1', 'renewed_at': 1e30}",
         "{'attempt': 'x' * 129, 'renewed_at': 1800000000}",
+        "{'attempt': None, 'renewed_at': None, 'sign_in_lifetime_seconds': 0}",
+        "{'attempt': None, 'renewed_at': None, 'sign_in_lifetime_seconds': 'long'}",
     ],
 )
 async def test_a_receipt_the_platform_cannot_trust_is_an_outage(
     tmp_path: Path, receipt: str
 ) -> None:
     with pytest.raises(MCPServerUnavailableError):
-        await _bridge(tmp_path, f"print(json.dumps({receipt}))\n").last_renewal()
+        await _bridge(tmp_path, f"print(json.dumps({receipt}))\n").status()
+
+
+async def test_a_completion_that_answers_without_its_receipt_is_an_outage(tmp_path: Path) -> None:
+    """The sweep will ask the bridge instead; the callback does not guess the time."""
+    with pytest.raises(MCPServerUnavailableError):
+        await _bridge(tmp_path, "print(json.dumps({'status': 'renewed'}))\n").complete(**COMPLETE)
 
 
 async def test_a_bridge_that_does_not_answer_is_stopped(tmp_path: Path) -> None:

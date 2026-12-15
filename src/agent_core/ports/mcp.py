@@ -10,6 +10,7 @@ from agent_core.domain.mcp import (
     MCPAuthorizationMetadata,
     MCPBridgeRenewal,
     MCPBridgeSignInStart,
+    MCPBridgeStatus,
     MCPCallResult,
     MCPClientRegistration,
     MCPDiscovery,
@@ -143,12 +144,12 @@ class MCPBridgeSignIn(Protocol):
 
     async def complete(
         self, *, redirect_uri: str, client_id: str, code: str, verifier: str, attempt: str
-    ) -> None:
-        """Renew under the caller's name for this attempt; nothing comes back."""
+    ) -> MCPBridgeRenewal:
+        """Renew under the caller's name for this attempt; only its receipt comes back."""
         ...
 
-    async def last_renewal(self) -> MCPBridgeRenewal | None:
-        """The latest completed renewal, for a caller that never read its answer."""
+    async def status(self) -> MCPBridgeStatus:
+        """The renewal behind the grant in place, for a caller that missed an answer."""
         ...
 
 

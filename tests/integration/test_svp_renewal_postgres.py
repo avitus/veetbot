@@ -56,6 +56,7 @@ async def test_a_renewal_completes_in_another_process_and_its_end_is_announced(
     settings = _settings(tmp_path / "credential.json")
     clock = FixedClock(NOW)
     bridge = FakeBridge()
+    bridge.now = clock.now
     bridges = {"svp_read": bridge}
 
     async with (

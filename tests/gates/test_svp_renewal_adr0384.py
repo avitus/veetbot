@@ -4,9 +4,9 @@ from __future__ import annotations
 
 import base64
 import hashlib
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
-from datetime import timedelta
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qs, urlsplit
@@ -23,6 +23,7 @@ from agent_core.domain.mcp import (
     MCPAuthorizationMetadata,
     MCPBridgeRenewal,
     MCPBridgeSignInStart,
+    MCPBridgeStatus,
     MCPDiscovery,
     ScriptedMCPServer,
 )
@@ -70,6 +71,7 @@ class FakeBridge:
         lost_answer: bool = False,
         status_error: Exception | None = None,
         metadata: MCPAuthorizationMetadata = METADATA,
+        lifetime: int | None = 30 * 86_400,
     ) -> None:
         self.start_error = start_error
         self.complete_error = complete_error
@@ -77,10 +79,12 @@ class FakeBridge:
         self.lost_answer = lost_answer
         self.status_error = status_error
         self.metadata = metadata
+        self.lifetime = lifetime
         self.started: list[dict[str, Any]] = []
         self.completed: list[dict[str, Any]] = []
         self.renewal: MCPBridgeRenewal | None = None
-        self.renewed_at = NOW
+        # The bridge's own clock; a test that moves time points this at its clock.
+        self.now: Callable[[], datetime] = lambda: NOW
 
     async def start(
         self, *, redirect_uri: str, client_id: str | None, state: str, challenge: str
@@ -103,7 +107,7 @@ class FakeBridge:
 
     async def complete(
         self, *, redirect_uri: str, client_id: str, code: str, verifier: str, attempt: str
-    ) -> None:
+    ) -> MCPBridgeRenewal:
         self.completed.append(
             {
                 "redirect_uri": redirect_uri,
@@ -115,14 +119,15 @@ class FakeBridge:
         )
         if self.complete_error is not None:
             raise self.complete_error
-        self.renewal = MCPBridgeRenewal(attempt=attempt, renewed_at=self.renewed_at)
+        self.renewal = MCPBridgeRenewal(attempt=attempt, renewed_at=self.now())
         if self.lost_answer:
             raise MCPServerUnavailableError("the answer was lost")
+        return self.renewal
 
-    async def last_renewal(self) -> MCPBridgeRenewal | None:
+    async def status(self) -> MCPBridgeStatus:
         if self.status_error is not None:
             raise self.status_error
-        return self.renewal
+        return MCPBridgeStatus(renewal=self.renewal, sign_in_lifetime_seconds=self.lifetime)
 
 
 @asynccontextmanager
@@ -141,6 +146,8 @@ async def _svp(
         options["mcp_bridge_sign_ins"] = {"svp_read": bridge}
     if clock is not None:
         options["clock"] = clock
+        if bridge is not None:
+            bridge.now = clock.now
     async with (
         _composition(
             environment={
@@ -388,7 +395,9 @@ async def test_the_owner_is_warned_three_days_ahead_and_told_when_it_ends(
 
 
 async def test_a_bridge_that_reports_no_lifetime_is_never_predicted(tmp_path: Path) -> None:
-    unbounded = FakeBridge(metadata=METADATA.model_copy(update={"sign_in_lifetime_seconds": None}))
+    unbounded = FakeBridge(
+        metadata=METADATA.model_copy(update={"sign_in_lifetime_seconds": None}), lifetime=None
+    )
     clock = FixedClock(NOW)
     async with _svp(tmp_path, unbounded, clock=clock) as (composition, client):
         service = composition.services.mcp_servers
@@ -523,14 +532,9 @@ async def test_a_renewal_the_platform_never_heard_of_is_recorded_by_the_sweep(
     assert len(events) == 1
 
 
-@pytest.mark.parametrize("installed_other", [False, True], ids=["nothing", "another-attempt"])
-async def test_an_attempt_the_bridge_did_not_install_is_forgotten(
-    tmp_path: Path, installed_other: bool
-) -> None:
+async def test_an_attempt_the_bridge_did_not_install_is_forgotten(tmp_path: Path) -> None:
     clock = FixedClock(NOW)
     bridge = FakeBridge(complete_error=MCPServerUnavailableError("unavailable"))
-    if installed_other:
-        bridge.renewal = MCPBridgeRenewal(attempt="a" * 64, renewed_at=NOW)
     async with _svp(tmp_path, bridge, clock=clock) as (composition, client):
         service = composition.services.mcp_servers
         assert service is not None
@@ -547,6 +551,92 @@ async def test_an_attempt_the_bridge_did_not_install_is_forgotten(
     assert authorization.exchanging_state_hash is None
     assert authorization.pending_principal_id is None
     assert events == []
+
+
+async def test_an_installed_renewal_survives_a_later_attempt_that_fails(tmp_path: Path) -> None:
+    """The first answer is lost; a second attempt then fails before installing anything."""
+    clock = FixedClock(NOW)
+    bridge = FakeBridge(lost_answer=True)
+    async with _svp(tmp_path, bridge, clock=clock) as (composition, client):
+        service = composition.services.mcp_servers
+        assert service is not None
+        first = await _begin(client)
+        await client.get("/v1/mcp-oauth/callback", params={"state": first, "code": "code-1"})
+
+        clock.advance(timedelta(minutes=1))
+        bridge.lost_answer = False
+        bridge.complete_error = MCPGrantRejectedError("refused")
+        second = await _begin(client)
+        failed = await client.get(
+            "/v1/mcp-oauth/callback", params={"state": second, "code": "code-2"}
+        )
+
+        clock.advance(timedelta(minutes=6))
+        await service.sweep_sign_ins()
+        await service.sweep_sign_ins()
+        async with composition.uow_factory() as uow:
+            authorization = await uow.mcp_servers.get_authorization(TENANT, "svp_read")
+            events = await uow.process_events.list("settings.mcp_servers.signed_in")
+
+    assert failed.headers["Location"].endswith("outcome=failed")
+    assert authorization is not None
+    # The grant in place is the first attempt's, and its time is the one recorded.
+    assert authorization.signed_in_at == NOW
+    assert authorization.signed_in_by == "local-user"
+    assert authorization.exchanging_state_hash is None
+    assert len(events) == 1
+
+
+async def test_a_renewal_the_platform_heard_of_is_not_recorded_twice(tmp_path: Path) -> None:
+    clock = FixedClock(NOW)
+    async with _svp(tmp_path, FakeBridge(), clock=clock) as (composition, client):
+        service = composition.services.mcp_servers
+        assert service is not None
+        await _renewed(client)
+        clock.advance(timedelta(hours=1))
+        await service.sweep_sign_ins()
+        async with composition.uow_factory() as uow:
+            events = await uow.process_events.list("settings.mcp_servers.signed_in")
+
+    assert len(events) == 1
+
+
+async def test_the_sweep_restores_a_lifetime_an_earlier_release_dropped(tmp_path: Path) -> None:
+    """A release from before ADR-0384 rewrites the row's metadata without the member."""
+    clock = FixedClock(NOW)
+    bridge = FakeBridge()
+    async with _svp(tmp_path, bridge, clock=clock) as (composition, client):
+        service = composition.services.mcp_servers
+        assert service is not None
+        await _renewed(client)
+        async with composition.uow_factory() as uow:
+            stored = await uow.mcp_servers.get_authorization(TENANT, "svp_read")
+            assert stored is not None
+            await uow.mcp_servers.put_authorization(
+                stored.model_copy(
+                    update={
+                        "metadata": stored.metadata.model_copy(
+                            update={"sign_in_lifetime_seconds": None}
+                        )
+                    }
+                )
+            )
+        clock.advance(timedelta(days=28))
+        sent = await service.sweep_sign_ins()
+        async with composition.uow_factory() as uow:
+            restored = await uow.mcp_servers.get_authorization(TENANT, "svp_read")
+
+        # The bridge later learns the service allows longer; the next sweep follows it.
+        bridge.lifetime = 60 * 86_400
+        await service.sweep_sign_ins()
+        async with composition.uow_factory() as uow:
+            extended = await uow.mcp_servers.get_authorization(TENANT, "svp_read")
+
+    assert restored is not None and extended is not None
+    assert restored.sign_in_expires_at == NOW + timedelta(days=30)
+    assert sent == 1
+    assert extended.sign_in_expires_at == NOW + timedelta(days=60)
+    assert extended.signed_in_at == NOW
 
 
 async def test_a_bridge_that_cannot_answer_is_asked_again(tmp_path: Path) -> None:

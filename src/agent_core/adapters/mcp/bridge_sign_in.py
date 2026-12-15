@@ -19,7 +19,7 @@ from urllib.parse import urlsplit
 from pydantic import ValidationError
 
 from agent_core.domain.errors import MCPGrantRejectedError, MCPServerUnavailableError
-from agent_core.domain.mcp import MCPBridgeRenewal, MCPBridgeSignInStart
+from agent_core.domain.mcp import MCPBridgeRenewal, MCPBridgeSignInStart, MCPBridgeStatus
 
 _MAXIMUM_OUTPUT_BYTES = 65_536
 # Later than any time a renewal could carry: the year 2286.
@@ -79,8 +79,8 @@ class SubprocessBridgeSignIn:
 
     async def complete(
         self, *, redirect_uri: str, client_id: str, code: str, verifier: str, attempt: str
-    ) -> None:
-        await self._run(
+    ) -> MCPBridgeRenewal:
+        answer = await self._run(
             "complete",
             {
                 "redirect_uri": redirect_uri,
@@ -90,9 +90,27 @@ class SubprocessBridgeSignIn:
                 "attempt": attempt,
             },
         )
+        renewal = self._renewal(answer)
+        if renewal is None or renewal.attempt != attempt:
+            raise MCPServerUnavailableError("bridge sign-in is unavailable")
+        return renewal
 
-    async def last_renewal(self) -> MCPBridgeRenewal | None:
+    async def status(self) -> MCPBridgeStatus:
         answer = await self._run("status", {})
+        try:
+            return MCPBridgeStatus.model_validate(
+                {
+                    "renewal": self._renewal(answer),
+                    "sign_in_lifetime_seconds": answer.get("sign_in_lifetime_seconds"),
+                },
+                strict=True,
+            )
+        except ValidationError:
+            raise MCPServerUnavailableError("bridge sign-in is unavailable") from None
+
+    @staticmethod
+    def _renewal(answer: Mapping[str, Any]) -> MCPBridgeRenewal | None:
+        """Read a receipt: both members, or neither."""
         attempt, renewed_at = answer.get("attempt"), answer.get("renewed_at")
         if attempt is None and renewed_at is None:
             return None
