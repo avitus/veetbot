@@ -39,8 +39,37 @@ On 2026-12-15 the owner asked that hosted CI switch to gen 2.
 
 ## Evidence
 
-No hosted run has used these classes yet. Until one does, it is unverified
-that the organization's plan accepts each class and how long each job takes.
+One hosted run has used these classes: pipeline 2674 on 2026-12-15, on this
+change's own branch. CircleCI accepted every class and every job passed. It is
+compared with pipeline 2632 of 2026-12-10, the last requested run on the first
+generation, whose tree is 35 commits older. Node minutes are summed over a
+job's nodes; credits are estimated from them at the list rates below.
+
+| Job | Gen 1 node minutes | Gen 2 node minutes | Gen 1 credits (est.) | Gen 2 credits (est.) |
+| --- | --- | --- | --- | --- |
+| `static` | 42.9 | 24.9 | about 429 | about 299 |
+| `integration` | 40.8 | 47.3 | about 204 | about 284 |
+| `browser` | 8.5 | 6.7 | about 170 | about 161 |
+| `contract` | 4.9 | 3.0 | about 25 | about 18 |
+| `public-site` | 4.0 | 4.0 | about 20 | about 24 |
+| `sandbox` | 5.5 | 5.1 | about 55 | about 92 |
+| Total | | | about 903 | about 878 |
+
+- **Same tests, both runs.** The 1,287 integration tests in both runs took
+  2,085 seconds on gen 1 and 2,546 on gen 2, 22% longer. The 2,344 shared
+  contract tests took 39% less time and the 603 shared browser cases 19% less.
+- **Job length.** `static` fell from 11.0 to 7.3 minutes and `browser` from 8.5
+  to 6.7. `integration` rose from 11.8 to 15.3 minutes.
+- **Start wait.** Every gen 2 Linux job waited 171 to 209 seconds before it
+  started. The same jobs waited 1 to 30 seconds in four first-generation runs
+  between 2026-12-08 and 2026-12-10. The macOS jobs started within ten seconds
+  in pipeline 2674.
+- **`browser-image`.** Its inputs had not changed in pipeline 2632, so it has no
+  first-generation time to compare. On gen 2 the x86 instance took 5.1 minutes
+  (about 92 credits) and the Arm instance 4.1 (about 25).
+
+This is one run. It does not separate gen 2 from run-to-run variation, and it
+does not show whether the start wait recurs.
 
 CircleCI's price list (updated 2026-10-08) gives these credits a minute:
 
@@ -61,15 +90,19 @@ beta. The Arm gen 2 VM supports the `ubuntu-2404:current` image the
 ## Consequences
 
 - A Docker job costs the same credits once it runs one sixth faster, and less
-  beyond that. At no speedup, the estimates in ADR-0322 and ADR-0323 rise by a
-  fifth: about 135 more credits a verify run across `static`, `integration`
-  and `browser`.
+  beyond that. `static`, `browser` and `contract` cleared that in the measured
+  run; `integration` ran slower and `public-site` no faster, so both cost more.
 - The two x86 Linux VM jobs break even only if they run 44% faster, beyond
-  CircleCI's own claim, so `sandbox` and `browser-image-x86_64` are expected to
-  cost more a run. `browser-image` runs only when its inputs change.
+  CircleCI's own claim. `sandbox` ran 7% faster and cost about two thirds more.
+  `browser-image` runs only when its inputs change.
+- Across the Linux jobs the measured run cost about the same credits as the
+  first generation. With the macOS jobs skipped, the verify workflow would be
+  longer, not shorter: `integration` sets its length, and the start wait adds
+  about three minutes.
 - The macOS jobs, most of the hosted spend, are unaffected.
-- The first hosted run after this change is the measurement. If a class is
-  refused or a job is slower for its credits, that job returns to its first
-  generation class by a one-line edit and a matching change to the gate.
+- Returning `integration`, `sandbox`, `browser-image-x86_64` and `public-site`
+  to their first-generation classes would keep the three jobs that gained. That
+  is a one-line edit a job and a matching change to the gate; it awaits the
+  owner's decision.
 - The exact-tree records are keyed by tree and job, not by class, so jobs
   whose tree already passed still skip.
