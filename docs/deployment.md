@@ -3074,9 +3074,19 @@ publisher derives the target from the location alone and refuses the draft at
 its file-set check, before it publishes or looks for an outstanding write. The
 refusal writes nothing to `dev-veetbot`. It settles the draft as
 `ops.repair.branch_blocked` and returns it, and a later release does not
-publish it again by itself. Before such a rollback, let a queued repair of
-that replay publish. After one, if a refused draft had a ref update
-outstanding, look for its commit in the `dev-veetbot` history.
+publish it again by itself. So hold queued repairs with the pause drop-in
+described below for the entire rollback to such a release as well, and install
+it before the older release starts. Every draft then waits with its retry
+budget, including one prepared at any point before the rollback; the older
+release has no asyncpg replay and prepares none itself. Returning to a release
+with these paths and removing the pause resumes them.
+
+A draft the older publisher refused anyway is not prepared again: its case is
+closed, and an incident is detected once per release and fingerprint.
+`agent run review-repair CASE_UUID` shows its tested diff and any prepared
+commit. Recover a prepared commit as described below, after looking for it in
+the `dev-veetbot` history. Otherwise put the tested change through ordinary
+review.
 
 Allow the App to
 create and fast-forward the exact `dev-veetbot` ref. Apply a separate ruleset
