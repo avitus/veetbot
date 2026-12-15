@@ -164,9 +164,13 @@ _DIGEST = frozenset("0123456789abcdef")
 
 
 def grant_mark(state: Mapping[str, Any]) -> str:
-    """Name a grant without holding it: the digest of its refresh token."""
+    """Name a grant without holding it: one digest of its refresh and access tokens.
 
-    return hashlib.sha256(str(state["refresh_token"]).encode("utf-8")).hexdigest()
+    Both, because a service may hand back a refresh token it issued before; a
+    new sign-in or a rotation still brings a new access token.
+    """
+
+    return hashlib.sha256(f"{state['refresh_token']}\n{state['access_token']}".encode()).hexdigest()
 
 
 def _receipt_path(path: Path) -> Path:

@@ -2597,18 +2597,31 @@ a pending attempt fails there before any token request.
 `attempt` is the hash of the attempt's state. The receipt, `<file>.renewal`,
 is owner-only and holds `renewals`: one or two entries, each exactly
 `attempt`, `renewed_at` and `grants`, where `grants` is one or two SHA-256
-digests of a refresh token. `complete` writes the receipt before it renames
-the new state file into place: the entry that names the grant still in
-place, if there is one, and a new entry with the new grant's digest. A
-refresh that finds its own grant named there rewrites the receipt as that one
-entry with the old and the new digest before it renames the rotated state.
-`status` reports the entry whose `grants` include the digest of the refresh
-token now in the state file. A stop between the two writes of either
-operation therefore leaves the grant in place still described: a renewal
-that never installed its grant erases nothing, and a grant installed any
-other way has no renewal. A receipt that cannot be
-written does not stop a renewal or a rotation. The receipt is not part of the
-state file, whose members an earlier release checks exactly.
+digests, each of one grant's refresh and access tokens together. The service
+may return a refresh token it issued before, and a new sign-in or a rotation
+still brings a new access token, so the pair names a grant where the refresh
+token alone would not. A `complete` whose new grant is the one already in
+place is refused with `svp.response_invalid` before anything is written.
+
+`complete` writes the receipt before it renames the new state file into
+place: the entry that names the grant still in place, if there is one, and a
+new entry with the new grant's digest. A refresh that finds its own grant
+named there rewrites the receipt as that one entry with the old and the new
+digest before it renames the rotated state. `status` reports the entry whose
+`grants` include the digest of the tokens now in the state file. While the
+receipt can be written, a stop between the two writes of either operation
+therefore leaves the grant in place still described: a renewal that never
+installed its grant erases nothing and is never reported, and a grant
+installed any other way has no renewal.
+
+That holds only while the receipt can be written. A receipt that cannot be,
+on a full disk for one, does not stop a renewal or a rotation, and a release
+from before ADR-0384 rotates the grant without the receipt. Either leaves the
+grant in place undescribed, so `status` reports no renewal. The callback's
+own answer still records the renewal; if that was lost as well, the row keeps
+its earlier sign-in time, and the owner is warned and shown
+`sign_in_required` early, never late. The receipt is not part of the state
+file, whose members an earlier release checks exactly.
 
 If the platform never reads `complete`'s answer, because the child ran past
 its ninety seconds after replacing the file or the API stopped before its

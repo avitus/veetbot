@@ -89,14 +89,23 @@ renew the bridge's sign-in from Settings.
    The grant can be in place when the platform never read the bridge's answer:
    the child timed out after replacing the file, or the API stopped before its
    write. The platform names each attempt by its state's hash, and the bridge
-   keeps a receipt beside the grant: that name, the time, and the digest of
-   the grant's refresh token. The receipt is written before the grant is
-   renamed into place and keeps, beside the new entry, the entry of the grant
-   still there; each token rotation adds the new digest before the rotated
-   grant is in place. A receipt therefore describes the grant that is there
-   or reports nothing. It cannot describe a grant that was never installed, a
-   renewal that stops before installing its grant erases nothing, and a stop
-   between the two writes loses no renewal.
+   keeps a receipt beside the grant: that name, the time, and one digest of
+   the grant's refresh and access tokens. Both tokens are in it because a
+   service may hand back a refresh token it issued before, while a new sign-in
+   always brings a new access token; a renewal that returns the very grant
+   already in place is refused, since nothing was renewed. The receipt is
+   written before the grant is renamed into place and keeps, beside the new
+   entry, the entry of the grant still there; each token rotation adds the new
+   digest before the rotated grant is in place.
+
+   While the receipt can be written, it therefore describes the grant that is
+   there or reports nothing. It cannot describe a grant that was never
+   installed, a renewal that stops before installing its grant erases nothing,
+   and a stop between the two writes loses no renewal. The guarantee has two
+   limits, set out under Consequences: a receipt that cannot be written at
+   all, and a rotation made by a release from before this decision. In both,
+   `status` reports no renewal; if the callback's answer was also lost, the
+   row keeps its earlier sign-in time and the owner is warned early.
 
    `python -m svp_mcp renew status` reports the receipt's renewal when it
    names the grant in place, and the lifetime. Each sweep asks it, once any
@@ -168,14 +177,18 @@ bridge processes adopt the new grant at their next token read.
 
 The receipt is a second file beside the grant, not a member of it. An earlier
 release refuses a grant file with a member it does not know, so the grant's
-shape is unchanged and a rollback still reads it. What remains is a receipt
-that could not be written at all, a full disk for one: the renewal or rotation
-goes ahead, since the grant matters more, and `status` then reports no
-renewal. The callback's own answer still records a renewal in that case; only
-a lost answer on top of it leaves the row with its earlier sign-in time, which
-warns early instead of late. An earlier release also rotates the grant without
-touching the receipt, so a renewal not yet acknowledged when a rollback began
-is not reported after it.
+shape is unchanged and a rollback still reads it. Two limits remain. The first
+is a receipt that could not be written at all, a full disk for one: the
+renewal or rotation goes ahead, since the grant matters more, and `status`
+then reports no renewal. The callback's own answer still records a renewal in
+that case; only a lost answer on top of it leaves the row with its earlier
+sign-in time, or with none after a first renewal. The second is a release from
+before this decision, which rotates the grant without touching the receipt, so
+a renewal not yet acknowledged when a rollback began is not reported after it.
+In both the error is on the early side: the row shows an older sign-in than
+the grant in place, so the warning and the `sign_in_required` status come
+before the service ends the sign-in, never after, and the next renewal from
+Settings records itself and corrects the row.
 
 The grant in production today came from the ceremony and has no row, so it
 shows `ready` and no time until its first renewal from Settings. That renewal

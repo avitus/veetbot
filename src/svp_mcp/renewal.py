@@ -154,15 +154,16 @@ def complete(
                 "access_token": grant.access_token,
                 "expires_at": expires_at,
             }
+            mark = grant_mark(state)
+            if mark == grant_mark(in_place):
+                # The service returned the grant already in place. Nothing was
+                # renewed, so no later sign-in time may be recorded for it.
+                raise SvpError("svp.response_invalid")
             renewed: dict[str, object] = {"attempt": attempt, "renewed_at": float(clock())}
             # The receipt goes first and names the grant it is for. It keeps the
             # entry of the grant still in place beside the new one: stopped here,
             # that grant is reported as before and the new entry names nothing.
-            mark = grant_mark(state)
             kept = renewal_of(path, in_place)
-            if kept is not None and mark in kept["grants"]:
-                # The same grant issued again: one entry can name it, the newer.
-                kept = None
             write_receipt(path, [*([] if kept is None else [kept]), {**renewed, "grants": [mark]}])
             publish(state)
     return renewed

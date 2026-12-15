@@ -56,12 +56,14 @@ class Service:
         registration: dict[str, object] | None = None,
         token_status: int = 200,
         refresh_token: str | None = "refresh-new",
+        access: str = "access-new",
         document_status: int = 200,
     ) -> None:
         self.requests: list[httpx.Request] = []
         self.registration = registration or {"client_id": "client-new"}
         self.token_status = token_status
         self.refresh_token = refresh_token
+        self.access = access
         self.document_status = document_status
 
     def __call__(self, request: httpx.Request) -> httpx.Response:
@@ -73,7 +75,7 @@ class Service:
             if self.token_status != 200:
                 return httpx.Response(self.token_status, json={"error": "private diagnostic"})
             grant: dict[str, object] = {
-                "access_token": "access-new",
+                "access_token": self.access,
                 "token_type": "Bearer",
                 "expires_in": 86_400,
             }
@@ -123,7 +125,8 @@ def _complete(service: Service, path: Path, **changes: Any) -> dict[str, Any]:
         "attempt": "attempt-1",
     }
     arguments.update(changes)
-    return renewal.complete(_http(service), path, clock=lambda: NOW, **arguments)
+    arguments.setdefault("clock", lambda: NOW)
+    return renewal.complete(_http(service), path, **arguments)
 
 
 def test_starting_registers_a_public_client_for_the_platform_callback(tmp_path: Path) -> None:
@@ -347,7 +350,7 @@ def test_only_the_latest_renewal_is_remembered(tmp_path: Path) -> None:
     assert renewal.status(path) == NO_RENEWAL
 
     _complete(Service(), path, attempt="attempt-1")
-    _complete(Service(), path, attempt="attempt-2")
+    _complete(Service(refresh_token=NEWER, access="access-newer"), path, attempt="attempt-2")
 
     assert renewal.status(path) == {**NO_RENEWAL, "attempt": "attempt-2", "renewed_at": NOW}
 
@@ -471,6 +474,45 @@ def test_a_stopped_renewal_does_not_erase_the_one_still_in_place(
     _complete(Service(refresh_token=THIRD), path, attempt="attempt-3")
     assert renewal.status(path)["attempt"] == "attempt-3"
     assert len(json.loads((tmp_path / "svp.json.renewal").read_text())["renewals"]) <= 2
+
+
+def test_a_reissued_refresh_token_does_not_make_a_stopped_renewal_look_installed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A service that hands back the refresh token already on file still issues a new grant."""
+    path = _grant_file(tmp_path)
+    _complete(Service(), path, attempt="attempt-1")
+    replace = _stop_before_the_grant_is_renamed(monkeypatch, path)
+    with pytest.raises(SvpError, match=r"^svp\.credential_invalid$"):
+        _complete(
+            Service(access="access-newer"),
+            path,
+            attempt="attempt-2",
+            clock=lambda: NOW + 3600,
+        )
+    monkeypatch.setattr(os, "replace", replace)
+
+    # The grant in place is the first renewal's, and so is the time reported.
+    assert read_state(path)["access_token"] == "access-new"
+    assert renewal.status(path) == {**NO_RENEWAL, "attempt": "attempt-1", "renewed_at": NOW}
+
+
+def test_a_renewal_that_returns_the_grant_already_in_place_is_refused(tmp_path: Path) -> None:
+    """Nothing was renewed, so nothing may record a later sign-in time for it."""
+    path = _grant_file(tmp_path)
+    _complete(Service(), path, attempt="attempt-1")
+    before = (tmp_path / "svp.json.renewal").read_bytes()
+
+    with pytest.raises(SvpError, match=r"^svp\.response_invalid$"):
+        _complete(Service(), path, attempt="attempt-2", clock=lambda: NOW + 3600)
+
+    assert (tmp_path / "svp.json.renewal").read_bytes() == before
+    assert renewal.status(path) == {**NO_RENEWAL, "attempt": "attempt-1", "renewed_at": NOW}
+    assert sorted(entry.name for entry in tmp_path.iterdir()) == [
+        "svp.json",
+        "svp.json.lock",
+        "svp.json.renewal",
+    ]
 
 
 def test_a_rotation_stopped_before_its_grant_is_in_place_keeps_the_receipt(
