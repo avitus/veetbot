@@ -26,7 +26,7 @@ def test_browser_verification_blocks_packaging_and_runs_required_chromium() -> N
 
 
 def test_hosted_browser_job_spreads_the_partition_over_four_workers() -> None:
-    """ADR-0322: four xdist workers on a four-CPU runner, not one serial worker."""
+    """ADR-0322, ADR-0385: four xdist workers on a four-CPU gen 2 runner."""
     job = yaml.safe_load((ROOT / ".circleci/config.yml").read_text())["jobs"]["browser"]
-    assert job["resource_class"] == "large"
+    assert job["resource_class"] == "large.gen2"
     assert job["environment"]["BROWSER_TEST_WORKERS"] == "4"

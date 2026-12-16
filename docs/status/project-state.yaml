@@ -1,3 +1,9 @@
+# ADR-0385: On 2026-12-15 the owner asked that hosted CI switch to CircleCI
+# gen 2. Every Linux job keeps its size on a gen 2 class; macOS has none. One
+# hosted run passed on them on 2026-12-15: static, browser and contract ran
+# faster and cheaper, integration and sandbox dearer. The owner chose to
+# watch more runs before deciding. On dev since 2026-12-15, not on main.
+# Proposed; no milestone or gate moves.
 # ADR-0384: On 2026-12-14 the owner asked that the Scale VP token refresh
 # whenever it fails. Production showed the service ends each sign-in after
 # thirty days, which no refresh extends. The owner chose a warning before the
