@@ -238,3 +238,68 @@ async def test_research_permission_boundaries(problem: str | None) -> None:
             ("https://secure.chase.com",) if problem == "dashboard_bookkeeping" else (ORIGIN,)
         )
         assert result.authorization_ref is not None
+
+
+@pytest.mark.parametrize("origin", ["https://library.example.org", "https://reports.example.com"])
+async def test_owner_script_and_table_read_keep_navigation_for_a_whole_collection(
+    origin: str,
+) -> None:
+    from unittest.mock import Mock
+
+    from agent_core.tools.executor import _active_turn_facts
+    from agent_core.tools.project_tables import ProjectTableTool
+    from agent_core.tools.sandbox_run_code import SandboxRunCodeTool
+    from tests.unit.test_active_turn_facts import call, checkpoint, user
+
+    source = checkpoint(
+        user("Read the entire collection."),
+        call("tool.call", {"name": "records.read_table", "arguments": {}}, 0),
+        call("sandbox.run_code", {}, 1),
+    )
+    source.pinned_tool_specs["records.read_table"] = ProjectTableTool(
+        Mock(), Mock(), owner(), write=False
+    ).spec
+    source.pinned_tool_specs["sandbox.run_code"] = SandboxRunCodeTool.spec
+    turn = _active_turn_facts(source)
+    h = await harness(profile_update={"allowed_origins": (origin,)}, with_grant=False)
+    principal = owner().model_copy(update={"scopes": {"browser.profile.read", "approval.resolve"}})
+    current = run()
+    async with h.uow_factory() as uow:
+        await uow.runs.create(current)
+        seed = await uow.events.append(
+            NewEvent(
+                session_id=SESSION,
+                run_id=RUN,
+                event_type="user.message.created",
+                actor_type="principal",
+                actor_id=principal.principal_id,
+                payload={"content": "Read the collection."},
+            )
+        )
+    current = current.model_copy(update={"seed_event_sequence": seed.sequence})
+    authorizer = BrowserResearchAuthorizer(
+        bookkeeping_owner=owner(),
+        provider=h.provider,
+        uow_factory=h.uow_factory,
+        policy=h.policy,
+        now=lambda: WHEN,
+    )
+    for index in range(63):
+        h.provider.snapshots[SESSION] = snapshot(
+            url=f"{origin}/collection/{index}", role="link", name=f"Volume {index}"
+        )
+        result = await authorizer.authorize(
+            action=proposed(),
+            decision=decision(),
+            principal=principal,
+            run=current,
+            agent_version=current.agent_version,
+            action_deadline=WHEN + timedelta(seconds=30),
+            turn=turn,
+        )
+        assert result.allowed, result.reason_code
+        assert result.dispatch_constraint is not None
+        assert result.dispatch_constraint.navigation_only
+        assert result.dispatch_constraint.origins == (origin,)
+        assert result.authorization_view is not None
+        assert result.authorization_view["element_name"] == f"Volume {index}"

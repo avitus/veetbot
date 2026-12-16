@@ -649,6 +649,46 @@ def _activity_control(action: BrowserAction, role: str, labels: Sequence[str]) -
     return True
 
 
+_PAGE_BUTTONS = frozenset(
+    {
+        "next",
+        "previous",
+        "back",
+        "first",
+        "last",
+        "next page",
+        "previous page",
+        "load more",
+        "show more",
+        "see more",
+        "view more",
+        "show all",
+        "view all",
+    }
+)
+
+
+def _read_navigation(
+    kind: BrowserActionKind, role: str, *, label_texts: Sequence[str], facts: BrowserElementFacts
+) -> bool:
+    """A page-selected destination with no supplied text or form submission."""
+    if (
+        kind is not BrowserActionKind.CLICK
+        or facts.field_kind is not BrowserFieldKind.NONE
+        or facts.form_target is not None
+        or facts.download
+    ):
+        return False
+    if role in {"link", "tab"}:
+        return True
+    if role != "button":
+        return False
+    names = {normalize_text(label) for label in label_texts} - {""}
+    return bool(names) and all(
+        name in _PAGE_BUTTONS or re.fullmatch(r"(?:page )?[0-9]{1,6}", name) for name in names
+    )
+
+
 def task_grant_coverage(
     *,
     action: BrowserAction,
@@ -661,6 +701,7 @@ def task_grant_coverage(
     path_prefix: str | None,
     disabled: bool,
     card_activity: bool = False,
+    navigation_only: bool = False,
 ) -> BrowserCoverage:
     """Whether a task grant for ``origin`` and ``path_prefix`` covers ``action``.
 
@@ -706,6 +747,10 @@ def task_grant_coverage(
         return _refused(consequence, f"excluded.{consequence.value}")
     if disabled:
         return _refused(consequence, "element_disabled")
+    if navigation_only and not _read_navigation(
+        kind, role, label_texts=_label_texts(labels, facts), facts=facts
+    ):
+        return _refused(consequence, "not_navigation")
     field = facts.field_kind
     field_covered = (
         (kind is BrowserActionKind.TYPE and field in _TYPED_FIELDS)
@@ -728,6 +773,7 @@ def task_grant_coverage(
         and link is not None
         and not (
             _target_inside(link, path_prefix)
+            or (navigation_only and path_prefix is None and role == "link" and facts.inert_link)
             or (activity and link.same_origin and link.same_document_activity_link)
         )
     ):
@@ -853,6 +899,7 @@ def dispatch_constraint_coverage(
             path_prefix=constraint.path_prefix,
             disabled=disabled,
             card_activity=constraint.card_activity_only,
+            navigation_only=constraint.navigation_only,
         )
     if constraint.grant_kind == "request":
         return request_grant_coverage(

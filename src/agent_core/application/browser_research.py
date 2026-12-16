@@ -115,15 +115,18 @@ class BrowserResearchAuthorizer:
             return _refused("ineligible_run")
         if turn is None or turn.newest_user_trust is not TrustLevel.USER:
             return _refused("untrusted_turn")
-        # ADR-0129 G5: a turn that called any non-browser tool (mail, memory,
-        # search) could type what it read, so it keeps ordinary approval.
+        # ADR-0386: a read or a separately authorized script can precede
+        # navigation, never typing what it read into the page.
         bookkeeping = not turn_is_browser_only(turn)
-        # Clock and working-state bookkeeping carry no outside result. The
-        # owner path admits them; scheduler and distinct-resolver rules follow.
-        if bookkeeping and not turn.tool_names <= BROWSER_TOOL_NAMES | {
-            "context.update_working_state",
-            "system.current_time",
-        }:
+        other = (
+            turn.tool_names
+            - BROWSER_TOOL_NAMES
+            - {
+                "context.update_working_state",
+                "system.current_time",
+            }
+        )
+        if other - turn.read_only_tools - {"sandbox.run_code"}:
             return _refused("turn_not_browser_only")
         if self._now() >= action_deadline:
             return _refused("deadline_passed")
@@ -175,16 +178,13 @@ class BrowserResearchAuthorizer:
         card_activity = chase_card_activity(view.observation.url)
         if card_activity and seed.actor_type != "principal":
             return _refused("not_owner_seed")
-        if (
-            bookkeeping
-            and not card_activity
-            and not (
-                self._bookkeeping_owner is not None
-                and owned_by(self._bookkeeping_owner, principal)
-                and "approval.resolve" in principal.scopes
-                and seed.actor_type == "principal"
-                and session_is_owner_chat(session.metadata)
-            )
+        navigation_only = bool(other) or (view.facts is not None and view.facts.inert_link)
+        if (navigation_only or (bookkeeping and not card_activity)) and not (
+            self._bookkeeping_owner is not None
+            and owned_by(self._bookkeeping_owner, principal)
+            and "approval.resolve" in principal.scopes
+            and seed.actor_type == "principal"
+            and session_is_owner_chat(session.metadata)
         ):
             return _refused("turn_not_browser_only")
         covered = task_grant_coverage(
@@ -198,6 +198,7 @@ class BrowserResearchAuthorizer:
             path_prefix=None,
             disabled=view.element.disabled,
             card_activity=card_activity,
+            navigation_only=navigation_only,
         )
         if not covered.covered:
             return _refused(covered.reason or "facts_unavailable")
@@ -218,6 +219,7 @@ class BrowserResearchAuthorizer:
             dispatch_constraint=BrowserDispatchConstraint(
                 grant_kind="research",
                 card_activity_only=card_activity,
+                navigation_only=navigation_only,
                 origins=(origin,),
                 not_after=action_deadline,
                 consequence_ceiling="unknown",

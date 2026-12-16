@@ -549,6 +549,7 @@ class PythonPlaywrightRuntime:
         # While a task-grant act runs and settles, the origin and path prefix
         # every document load and ping must stay inside, and whether the fence
         # refused the page's own document (ADR-0129).
+        self._navigation_only = False
         self._card_activity_fence = False
         # The origins and path prefix a grant-authorized act may load documents
         # in; a prefix of None (ADR-0302 request grant) allows any path.
@@ -667,7 +668,9 @@ class PythonPlaywrightRuntime:
         url = str(event.get("request", {}).get("url", ""))
         frame_id = event.get("frameId")
         main_frame = frame_id == self._main_frame_id
-        fenced_out = not self._inside_document_fence(url)
+        fenced_out = not self._inside_document_fence(url) or (
+            self._navigation_only and event.get("request", {}).get("method") not in {"GET", "HEAD"}
+        )
         allowed = (
             bool(frame_id)
             and is_public_https_url(url)
@@ -740,6 +743,15 @@ class PythonPlaywrightRuntime:
         fenced = self._document_fence is not None and (
             navigation or request.resource_type == "ping"
         )
+        if self._navigation_only and (
+            request.method not in {"GET", "HEAD"}
+            or request.resource_type == "ping"
+            or (
+                request.resource_type in {"xhr", "fetch"}
+                and not self._inside_document_fence(request.url)
+            )
+        ):
+            allowed = False
         if fenced and not self._inside_document_fence(request.url):
             allowed = False
             if own_page:
@@ -1592,6 +1604,7 @@ class PythonPlaywrightRuntime:
             self._document_fence = (frozenset({constraint.origins[0]}), "/")
         elif constraint is not None and constraint.grant_kind == "request":
             self._document_fence = (frozenset(constraint.origins), None)
+        self._navigation_only = constraint is not None and constraint.navigation_only
         self._card_activity_fence = constraint is not None and constraint.card_activity_only
         draft_binding = None
         if approved_editable:
@@ -1651,6 +1664,7 @@ class PythonPlaywrightRuntime:
                 with suppress(PlaywrightError):
                     await draft_binding.dispose()
             self._document_fence = None
+            self._navigation_only = False
             self._card_activity_fence = False
             refused_page = self._fence_refused_page
             self._fence_refused_page = False
@@ -2089,6 +2103,7 @@ class PythonPlaywrightRuntime:
             self._main_frame_navigations = 0
             self._readiness_requests.reset()
             self._document_fence = None
+            self._navigation_only = False
             self._card_activity_fence = False
             self._fence_refused_page = False
             self._download_window = None
@@ -2860,6 +2875,27 @@ def _live_labels(metadata: dict[str, Any]) -> dict[BrowserLabelSource, str]:
     }
 
 
+def _inert_anchor(metadata: dict[str, Any]) -> bool:
+    """Only a single literal no-op href on an ordinary anchor (ADR-0386)."""
+    links = metadata.get("links")
+    if (
+        metadata.get("tag") != "a"
+        or metadata.get("opaque") is not False
+        or metadata.get("externalUsesOverflow") is not False
+        or not isinstance(links, list)
+        or len(links) != 1
+        or not isinstance(links[0], dict)
+    ):
+        return False
+    link = links[0]
+    raw = link.get("linkHref")
+    return (
+        isinstance(raw, str)
+        and raw == link.get("link")
+        and raw in {"javascript:void(0)", "javascript:void(0);", "javascript:;"}
+    )
+
+
 def _element_facts(metadata: dict[str, Any], *, name: str, page_url: str) -> BrowserElementFacts:
     """Derive one element's facts from its live attributes (ADR-0129 section 4.5)."""
 
@@ -2905,6 +2941,7 @@ def _element_facts(metadata: dict[str, Any], *, name: str, page_url: str) -> Bro
         ),
         labels=labels,
         labels_truncated=truncated,
+        inert_link=_inert_anchor(metadata),
         link_target=_meet(link_targets),
         form_target=_meet(form_targets),
         download=metadata.get("download") is True,

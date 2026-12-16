@@ -831,3 +831,35 @@ async def test_owner_follow_constraint_rechecks_live_x_target(changed: bool) -> 
             assert await runtime._current_page().evaluate("window.effects") == (0 if changed else 1)
         finally:
             await runtime.close()
+
+
+async def test_read_navigation_opens_an_in_page_selector_without_sending_a_write() -> None:
+    html = """<!doctype html><title>Index</title>
+    <a href="javascript:void(0);"
+       onclick="document.title='Chapter';fetch('/write',{method:'POST'})">Chapter one</a>
+    <a href="javascript:void(0);location='/write'">Chapter two</a>
+    <a href="/lesson/2">Chapter three</a>"""
+    async with lesson_pages({"/lesson/1": html, "/lesson/2": "<title>Third</title>"}) as (
+        runtime,
+        visit,
+        left,
+    ):
+        page = await visit("/lesson/1")
+        constraint = lesson_constraint(
+            grant_kind="research", path_prefix=None, navigation_only=True
+        )
+        opened = await runtime.act(
+            _click_named(page, "Chapter one"), constraint=constraint, now=GRANT_NOW
+        )
+        assert opened.title == "Chapter"
+        with pytest.raises(BrowserProviderError) as failure:
+            await runtime.act(
+                _click_named(opened, "Chapter two"), constraint=constraint, now=GRANT_NOW
+            )
+        assert failure.value.reason_code == GRANT_NOT_APPLICABLE
+        page = await runtime.observe()
+        third = await runtime.act(
+            _click_named(page, "Chapter three"), constraint=constraint, now=GRANT_NOW
+        )
+        assert third.title == "Third"
+        assert left == []

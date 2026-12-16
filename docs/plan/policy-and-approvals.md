@@ -700,6 +700,11 @@ constraint. The isolated browser repeats ordinary-interaction checks before
 sending an effect. Named consequences, untrusted inputs and denials remain
 excluded. The authorization receipt is independent of compiled policy, like
 existing standing grants; setting the flag to `0` restores ordinary approvals.
+[ADR-0386](../adr/0386-owner-read-navigation.md) preserves navigation in
+owner research after reads. The pinned tool must have `READ_ONLY` idempotency
+and a `NONE`, `WORKSPACE_READ` or `NETWORK_READ` effect. A separately
+authorized code-mode wrapper also qualifies. The browser rechecks the
+narrower click restriction live. Other actions keep their own approvals.
 ADR-0300 scopes the Chase activity-view exception to known read controls and valid
 filter dates on that exact view; bookkeeping does not grant general browser access.
 
@@ -1313,7 +1318,9 @@ waiting to be discovered. Responses carry `action_summary`, `tool_name`,
 for `browser.act` the optional `task_grant_offer`, `task_grant_id`, and
 `task_grant_not_covered` (ADR-0129); they do not carry the rule that fired.
 The stored record also keeps `research_not_covered`, the closed reason that
-research authorization refused the action (ADR-0263), which responses omit.
+research authorization refused the action (ADR-0263), and
+`request_offer_refused`, the reason the browser card could not offer a
+request approval (ADR-0386). Responses omit both codes.
 
 **What the card says (ADR-0260).** `action_summary` is a plain-English
 headline. A tool's presenter writes it, and a tool without one, or whose

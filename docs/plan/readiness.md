@@ -493,8 +493,8 @@ readiness constraint that a probe must not call a provider.
 What did not exist was any expansion of that section. No
 detailed-design specification covered the API layer. The only HTTP
 routes designed outside the plan were three: the two approvals reads
-at `policy-and-approvals.md:1305-1306` and the resolve at
-`policy-and-approvals.md:1358`, and one reference in
+at `policy-and-approvals.md:1310-1311` and the resolve at
+`policy-and-approvals.md:1365`, and one reference in
 `runtime-loop.md:1347` to `POST /runs/{id}/input` that routed to an
 endpoint it did not design.
 

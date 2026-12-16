@@ -137,7 +137,7 @@ def request_grant_offer(
     principal_id: str,
     turn: AuthorizationTurn | None,
     context: TaskGrantSessionContext,
-) -> BrowserRequestGrantOffer | None:
+) -> tuple[BrowserRequestGrantOffer | None, str | None]:
     """The card's offer, or none: an owner-driven run of a chat bound to a
     READY login, and an action the grant would itself cover (ADR-0302)."""
 
@@ -161,18 +161,18 @@ def request_grant_offer(
             turn=turn,
         )
     ):
-        return None
+        return None, "ineligible"
     origins = tuple(dict.fromkeys(profile.allowed_origins))[:MAXIMUM_REQUEST_GRANT_ORIGINS]
     if not origins:
-        return None
+        return None, "outside_origin"
     coverage = request_grant_view_coverage(
         view, action, origins=origins, free_text=not turn_reads_outside(turn)
     )
     if not coverage.covered:
-        return None
+        return None, coverage.reason
     return BrowserRequestGrantOffer(
         profile_id=profile.id,
         profile_generation=profile.generation,
         origins=origins,
         summary=request_grant_summary(origins),
-    )
+    ), None

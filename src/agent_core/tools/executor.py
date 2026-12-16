@@ -435,6 +435,15 @@ def _active_turn_facts(checkpoint: RunCheckpoint) -> AuthorizationTurn:
     return AuthorizationTurn(
         newest_user_trust=newest_user_trust,
         tool_names=frozenset(names),
+        read_only_tools=frozenset(
+            name
+            for name in names
+            if (pinned := checkpoint.pinned_tool_specs.get(name)) is not None
+            and pinned.name == name
+            and pinned.idempotency is IdempotencyClass.READ_ONLY
+            and pinned.side_effect
+            in {SideEffectClass.NONE, SideEffectClass.WORKSPACE_READ, SideEffectClass.NETWORK_READ}
+        ),
         owner_texts=owner_texts,
         conversation_untrusted=conversation_untrusted,
         review_effects=frozenset(review_effects),
@@ -2599,6 +2608,7 @@ class ToolPipeline:
         approval_arguments = dict(invocation.normalized_arguments)
         offer: BrowserTaskGrantOffer | None = None
         request_offer: BrowserRequestGrantOffer | None = None
+        request_offer_refused: str | None = None
         job_request_offer: JobRequestGrantOffer | None = None
         not_covered = _task_grant_not_covered(standing)
         in_session = getattr(tool, "approval_view_in_session", None)
@@ -2619,6 +2629,7 @@ class ToolPipeline:
                 approval_arguments = dict(presentation.arguments)
                 offer = presentation.task_grant_offer
                 request_offer = presentation.request_grant_offer
+                request_offer_refused = presentation.request_offer_refused
                 job_request_offer = presentation.job_request_grant_offer
             elif approval_view is not None:
                 action_summary, approval_arguments = await approval_view(
@@ -2672,6 +2683,7 @@ class ToolPipeline:
             created_at=now,
             task_grant_offer=offer,
             request_grant_offer=request_offer,
+            request_offer_refused=request_offer_refused,
             job_request_grant_offer=job_request_offer,
             script_request_grant_offer=script_request_offer,
             task_grant_not_covered=not_covered,
