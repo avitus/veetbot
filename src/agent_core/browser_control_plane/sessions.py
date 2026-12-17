@@ -1385,7 +1385,7 @@ def _bounded_facts(facts: BrowserObservationFacts | None) -> BrowserObservationF
     """
     if facts is None:
         return None
-    used = len(BrowserObservationFacts(revision=facts.revision).model_dump_json().encode())
+    used = len(facts.model_copy(update={"elements": {}}).model_dump_json().encode())
     kept: dict[str, BrowserElementFacts] = {}
     for ref, element in facts.elements.items():
         # The key, its quotes and colon, the value, and a separating comma.
@@ -1394,7 +1394,7 @@ def _bounded_facts(facts: BrowserObservationFacts | None) -> BrowserObservationF
             break
         kept[ref] = element
         used += size
-    return BrowserObservationFacts(revision=facts.revision, elements=kept)
+    return facts.model_copy(update={"elements": kept})
 
 
 @asynccontextmanager

@@ -238,3 +238,141 @@ async def test_research_permission_boundaries(problem: str | None) -> None:
             ("https://secure.chase.com",) if problem == "dashboard_bookkeeping" else (ORIGIN,)
         )
         assert result.authorization_ref is not None
+
+
+@pytest.mark.parametrize("origin", ["https://library.example.org", "https://reports.example.com"])
+async def test_owner_script_and_table_read_keep_navigation_for_a_whole_collection(
+    origin: str,
+) -> None:
+    from unittest.mock import Mock
+
+    from agent_core.tools.executor import _active_turn_facts
+    from agent_core.tools.project_tables import ProjectTableTool
+    from agent_core.tools.sandbox_run_code import SandboxRunCodeTool
+    from tests.unit.test_active_turn_facts import call, checkpoint, user
+
+    source = checkpoint(
+        user("Read the entire collection."),
+        call("tool.call", {"name": "records.read_table", "arguments": {}}, 0),
+        call("sandbox.run_code", {}, 1),
+    )
+    source.pinned_tool_specs["records.read_table"] = ProjectTableTool(
+        Mock(), Mock(), owner(), write=False
+    ).spec
+    source.pinned_tool_specs["sandbox.run_code"] = SandboxRunCodeTool.spec
+    turn = _active_turn_facts(source)
+    h = await harness(profile_update={"allowed_origins": (origin,)}, with_grant=False)
+    principal = owner().model_copy(update={"scopes": {"browser.profile.read", "approval.resolve"}})
+    current = run()
+    async with h.uow_factory() as uow:
+        await uow.runs.create(current)
+        seed = await uow.events.append(
+            NewEvent(
+                session_id=SESSION,
+                run_id=RUN,
+                event_type="user.message.created",
+                actor_type="principal",
+                actor_id=principal.principal_id,
+                payload={"content": "Read the collection."},
+            )
+        )
+    current = current.model_copy(update={"seed_event_sequence": seed.sequence})
+    authorizer = BrowserResearchAuthorizer(
+        bookkeeping_owner=owner(),
+        provider=h.provider,
+        uow_factory=h.uow_factory,
+        policy=h.policy,
+        now=lambda: WHEN,
+    )
+    for index in range(63):
+        h.provider.snapshots[SESSION] = snapshot(
+            url=f"{origin}/collection/{index}", role="link", name=f"Volume {index}"
+        )
+        result = await authorizer.authorize(
+            action=proposed(),
+            decision=decision(),
+            principal=principal,
+            run=current,
+            agent_version=current.agent_version,
+            action_deadline=WHEN + timedelta(seconds=30),
+            turn=turn,
+        )
+        assert result.allowed, result.reason_code
+        assert result.dispatch_constraint is not None
+        assert result.dispatch_constraint.navigation_only
+        assert result.dispatch_constraint.origins == (origin,)
+        assert result.authorization_view is not None
+        assert result.authorization_view["element_name"] == f"Volume {index}"
+
+
+@pytest.mark.parametrize("page_kind", ["unknown_button", "card", "older_service"])
+@pytest.mark.parametrize("mixed_read", [True, False])
+async def test_a_navigation_refusal_is_stored_in_words_an_earlier_release_reads(
+    mixed_read: bool, page_kind: str
+) -> None:
+    """A rollback reads pending approvals with the earlier closed list, so a
+    refusal ADR-0386 adds keeps the code that release gave the same action. Card
+    activity stays closed after an outside read (ADR-0300), and a browser service
+    that does not announce the rule would reject the act instead of checking it."""
+    from agent_core.domain.browser_task_grants import RESEARCH_NOT_COVERED_REASONS
+
+    card_page = page_kind == "card"
+    link = BrowserTargetFacts(same_origin=False)
+    page = snapshot(
+        url="https://secure.chase.com/web/auth/dashboard#/dashboard/transactions/123/CARD/BAC"
+        if card_page
+        else ORIGIN + "/lesson",
+        role="button" if page_kind == "unknown_button" else "link",
+        name="Reveal answer" if page_kind == "unknown_button" else "See all transactions",
+        facts=None
+        if mixed_read
+        else BrowserElementFacts(
+            field_kind=BrowserFieldKind.NONE, inert_link=True, link_target=link
+        ),
+    )
+    if page_kind == "older_service":
+        assert page.facts is not None
+        page = page.model_copy(
+            update={"facts": page.facts.model_copy(update={"read_navigation": False})}
+        )
+    origin = "https://secure.chase.com" if card_page else ORIGIN
+    h = await harness(profile_update={"allowed_origins": (origin,)}, with_grant=False)
+    h.provider.snapshots[SESSION] = page
+    principal = owner().model_copy(update={"scopes": {"browser.profile.read", "approval.resolve"}})
+    current = run()
+    async with h.uow_factory() as uow:
+        await uow.runs.create(current)
+        seed = await uow.events.append(
+            NewEvent(
+                session_id=SESSION,
+                run_id=RUN,
+                event_type="user.message.created",
+                actor_type="principal",
+                actor_id=principal.principal_id,
+                payload={"content": "Read the collection."},
+            )
+        )
+    names = {"browser.act", "records.read"} if mixed_read else {"browser.act"}
+    result = await BrowserResearchAuthorizer(
+        bookkeeping_owner=owner(),
+        provider=h.provider,
+        uow_factory=h.uow_factory,
+        policy=h.policy,
+        now=lambda: WHEN,
+    ).authorize(
+        action=proposed(),
+        decision=decision(),
+        principal=principal,
+        run=current.model_copy(update={"seed_event_sequence": seed.sequence}),
+        agent_version=current.agent_version,
+        action_deadline=WHEN + timedelta(seconds=30),
+        turn=AuthorizationTurn(
+            newest_user_trust=TrustLevel.USER,
+            tool_names=frozenset(names),
+            read_only_tools=frozenset({"records.read"}),
+        ),
+    )
+    expected = "turn_not_browser_only" if mixed_read else "link_outside_prefix"
+    assert not result.allowed
+    assert result.reason_code == f"browser.research.{expected}"
+    assert "not_navigation" not in RESEARCH_NOT_COVERED_REASONS

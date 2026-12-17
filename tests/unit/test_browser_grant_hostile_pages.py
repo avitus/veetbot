@@ -13,6 +13,10 @@ from collections.abc import Callable
 from typing import Any
 
 import pytest
+from starlette.applications import Starlette
+from starlette.requests import Request
+from starlette.responses import HTMLResponse, RedirectResponse, Response
+from starlette.routing import Route
 
 from agent_core.domain.browser import (
     BrowserAction,
@@ -26,6 +30,7 @@ from agent_core.domain.browser import (
     browser_origin,
 )
 from agent_core.domain.browser_act_views import describe_browser_action, task_grant_view_coverage
+from tests.real_browser_support import RealBrowserRuntime, local_https_site, require_real_browser
 from tests.unit.test_browser_playwright import (
     GRANT_NOW,
     _click_named,
@@ -774,11 +779,6 @@ async def test_the_worker_selects_only_in_a_select_and_checks_only_a_check_box()
 async def test_owner_follow_constraint_rechecks_live_x_target(changed: bool) -> None:
     from datetime import timedelta
 
-    from starlette.applications import Starlette
-    from starlette.requests import Request
-    from starlette.responses import HTMLResponse
-    from starlette.routing import Route
-
     from agent_core.domain.browser import BrowserDispatchConstraint
     from tests.real_browser_support import (
         RealBrowserRuntime,
@@ -830,4 +830,238 @@ async def test_owner_follow_constraint_rechecks_live_x_target(changed: bool) -> 
                 assert any(element.name == "Following @mitsuhiko" for element in result.elements)
             assert await runtime._current_page().evaluate("window.effects") == (0 if changed else 1)
         finally:
+            await runtime.close()
+
+
+async def test_read_navigation_opens_an_in_page_selector_without_sending_a_write() -> None:
+    html = """<!doctype html><title>Index</title>
+    <a href="javascript:void(0);"
+       onclick="document.title='Chapter';fetch('/write',{method:'POST'})">Chapter one</a>
+    <a href="javascript:void(0);location='/write'">Chapter two</a>
+    <a href="/lesson/2">Chapter three</a>"""
+    async with lesson_pages({"/lesson/1": html, "/lesson/2": "<title>Third</title>"}) as (
+        runtime,
+        visit,
+        left,
+    ):
+        page = await visit("/lesson/1")
+        constraint = lesson_constraint(
+            grant_kind="research", path_prefix=None, navigation_only=True
+        )
+        opened = await runtime.act(
+            _click_named(page, "Chapter one"), constraint=constraint, now=GRANT_NOW
+        )
+        assert opened.title == "Chapter"
+        with pytest.raises(BrowserProviderError) as failure:
+            await runtime.act(
+                _click_named(opened, "Chapter two"), constraint=constraint, now=GRANT_NOW
+            )
+        assert failure.value.reason_code == GRANT_NOT_APPLICABLE
+        page = await runtime.observe()
+        third = await runtime.act(
+            _click_named(page, "Chapter three"), constraint=constraint, now=GRANT_NOW
+        )
+        assert third.title == "Third"
+        assert left == []
+
+
+@pytest.mark.parametrize("headed", [False, True])
+@pytest.mark.parametrize("sender", ["fetch", "xhr", "frame", "frame-worker", "sandbox", "worker"])
+async def test_read_navigation_checks_each_script_request_redirect(
+    sender: str, headed: bool
+) -> None:
+    """ADR-0386: the script-request fence holds at every hop, not only the first URL."""
+    require_real_browser()
+    reached: list[str] = []
+
+    async def hop(request: Request) -> Response:
+        return RedirectResponse(request.query_params["to"], status_code=302)
+
+    async def record(request: Request) -> Response:
+        reached.append(request.url.path)
+        return Response("read")
+
+    async def widget(request: Request) -> Response:
+        del request
+        return HTMLResponse(
+            """<!doctype html><title>Widget</title><script>
+            const read = async event => {
+              for (const to of event.data)
+                await fetch('https://site.test/hop?to=' + encodeURIComponent(to),
+                  {mode: 'no-cors'}).catch(() => null);
+              postMessage('done');
+            };
+            const inWorker = location.search === '?worker';
+            const worker = inWorker && new Worker(URL.createObjectURL(
+              new Blob(['onmessage = ' + read])));
+            if (worker) worker.onmessage = () => parent.postMessage('done', '*');
+            addEventListener('message', event => {
+              if (event.data === 'done') parent.postMessage('done', '*');
+              else if (worker) worker.postMessage(event.data);
+              else read(event);
+            });</script>"""
+        )
+
+    async def worker(request: Request) -> Response:
+        del request
+        return Response(
+            """onmessage = async event => {
+              for (const to of event.data)
+                await fetch('/hop?to=' + encodeURIComponent(to)).catch(() => null);
+              postMessage('done');
+            };""",
+            media_type="text/javascript",
+        )
+
+    async def index(request: Request) -> Response:
+        del request
+        return HTMLResponse(
+            """<!doctype html><title>Index</title>
+            <a href="javascript:void(0);" onclick="read()">Chapter one</a>
+            <iframe src="https://widget.test/widget"></iframe>
+            <iframe src="/widget" sandbox="allow-scripts"></iframe>
+            <iframe src="https://widget.test/widget?worker"></iframe>
+            <script>
+            const targets = ['/inbox', 'https://outside.test/leak', '/chapter'];
+            const send = {
+              fetch: to => fetch('/hop?to=' + encodeURIComponent(to)).catch(() => null),
+              xhr: to => new Promise(done => {
+                const request = new XMLHttpRequest();
+                request.onloadend = done;
+                request.open('GET', '/hop?to=' + encodeURIComponent(to));
+                request.send();
+              }),
+            };
+            addEventListener('message', () => { document.title = 'Read'; });
+            async function read() {
+              const sender = '"""
+            + sender
+            + """';
+              const embedded = ['frame', 'sandbox', 'frame-worker'].indexOf(sender);
+              if (embedded >= 0) {
+                frames[embedded].postMessage(targets, '*');
+                return;
+              }
+              if (sender === 'worker') {
+                const worker = new Worker('/worker.js');
+                worker.onmessage = () => { document.title = 'Read'; };
+                worker.postMessage(targets);
+                return;
+              }
+              for (const to of targets) await send[sender](to);
+              document.title = 'Read';
+            }
+            </script>"""
+        )
+
+    app = Starlette(
+        routes=[
+            Route("/lesson/1", index),
+            Route("/widget", widget),
+            Route("/worker.js", worker),
+            Route("/hop", hop),
+            Route("/inbox", record),
+            Route("/chapter", record),
+        ]
+    )
+    async with local_https_site(app) as site:
+        site.relay.targets["widget.test:443"] = site.relay.targets["site.test:443"]
+        runtime = RealBrowserRuntime()
+        await runtime.start(site.proxy_url, (site.origin,), headed=headed)
+        try:
+            page = await runtime.navigate(site.url("/lesson/1"))
+            # Outside a navigation-only act the page's own requests are untouched.
+            await runtime._current_page().evaluate("fetch('/hop?to=/inbox').then(() => null)")
+            assert reached == ["/inbox"]
+            reached.clear()
+            await runtime.act(
+                _click_named(page, "Chapter one"),
+                constraint=lesson_constraint(
+                    grant_kind="research", path_prefix=None, navigation_only=True
+                ),
+                now=GRANT_NOW,
+            )
+            await runtime._current_page().wait_for_function("document.title === 'Read'")
+            # A frame can run in a process the page guard cannot see, so its
+            # script requests are refused during the act.
+            embedded = sender in {"frame", "frame-worker", "sandbox"}
+            assert reached == ([] if embedded else ["/chapter"])
+            assert "outside.test:443" not in site.relay.refused
+        finally:
+            await runtime.close()
+
+
+@pytest.mark.parametrize("headed", [False, True])
+async def test_a_script_request_keeps_the_fence_it_started_under(headed: bool) -> None:
+    """ADR-0386: a redirect answered after the click is still that click's, and
+    one from before it was never the click's to refuse."""
+    require_real_browser()
+    reached: list[str] = []
+    answer_earlier, answer_later = asyncio.Event(), asyncio.Event()
+    earlier_sent = asyncio.Event()
+
+    async def slow(request: Request) -> Response:
+        started = request.query_params["started"]
+        if started == "earlier":
+            earlier_sent.set()
+        await (answer_earlier if started == "earlier" else answer_later).wait()
+        return RedirectResponse(f"/inbox/{started}", status_code=302)
+
+    async def release(request: Request) -> Response:
+        del request
+        answer_earlier.set()
+        return Response("released")
+
+    async def record(request: Request) -> Response:
+        reached.append(request.url.path)
+        return Response("read")
+
+    async def index(request: Request) -> Response:
+        del request
+        return HTMLResponse(
+            """<!doctype html><title>Index</title>
+            <a href="javascript:void(0);" onclick="read()">Chapter one</a>
+            <script>
+            const start = when => fetch('/slow?started=' + when).catch(() => null);
+            async function read() {
+              window.later = start('later');
+              await fetch('/release');
+              await window.earlier;
+              document.title = 'Read';
+            }
+            </script>"""
+        )
+
+    app = Starlette(
+        routes=[
+            Route("/lesson/1", index),
+            Route("/slow", slow),
+            Route("/release", release),
+            Route("/inbox/{started}", record),
+        ]
+    )
+    async with local_https_site(app) as site:
+        runtime = RealBrowserRuntime()
+        await runtime.start(site.proxy_url, (site.origin,), headed=headed)
+        try:
+            page = await runtime.navigate(site.url("/lesson/1"))
+            await runtime._current_page().evaluate("() => { window.earlier = start('earlier'); }")
+            # Only a request already past the guard belongs to the time before the act.
+            async with asyncio.timeout(30):
+                await earlier_sent.wait()
+            await runtime.act(
+                _click_named(page, "Chapter one"),
+                constraint=lesson_constraint(
+                    grant_kind="research", path_prefix=None, navigation_only=True
+                ),
+                now=GRANT_NOW,
+            )
+            await runtime._current_page().wait_for_function("document.title === 'Read'")
+            assert reached == ["/inbox/earlier"]
+            answer_later.set()
+            await runtime._current_page().evaluate("window.later")
+            assert reached == ["/inbox/earlier"]
+        finally:
+            answer_earlier.set()
+            answer_later.set()
             await runtime.close()

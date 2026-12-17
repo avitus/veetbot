@@ -155,6 +155,7 @@ class BrowserActApprovalPresenter:
         view = describe_browser_action(action, snapshot)
         offer = None
         request_offer = None
+        refusal: str | None = "unavailable" if self._request_enabled else "disabled"
         context = None
         if (
             (self._enabled or self._request_enabled)
@@ -164,7 +165,7 @@ class BrowserActApprovalPresenter:
             context = await self._context_reader(run.session_id, principal)
         if self._request_enabled and context is not None:
             # ADR-0302: one approval for the rest of the request.
-            request_offer = request_grant_offer(
+            request_offer, refusal = request_grant_offer(
                 view=view,
                 action=action,
                 run=run,
@@ -200,6 +201,7 @@ class BrowserActApprovalPresenter:
             arguments=view.arguments,
             task_grant_offer=offer,
             request_grant_offer=request_offer,
+            request_offer_refused=refusal,
         )
 
 

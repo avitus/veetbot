@@ -205,6 +205,8 @@ class AuthorizationTurn(BaseModel):
 
     newest_user_trust: TrustLevel
     tool_names: frozenset[str] = frozenset()
+    # ADR-0386: only the executor's pinned read classifications count.
+    read_only_tools: frozenset[str] = frozenset()
     # ADR-0213: the owner's own words anywhere in the conversation, and whether
     # any earlier or current item came from outside the owner.
     owner_texts: tuple[str, ...] = ()

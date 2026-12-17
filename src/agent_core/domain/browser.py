@@ -829,6 +829,8 @@ class BrowserElementFacts(BaseModel):
         BrowserLabelSource, Annotated[str, Field(max_length=MAXIMUM_FACT_LABEL_CHARACTERS)]
     ] = Field(default_factory=dict, max_length=len(BrowserLabelSource))
     labels_truncated: bool = False
+    # Exact, inert anchor placeholder. Its target remains outside every grant origin.
+    inert_link: bool = Field(default=False, exclude_if=lambda value: not value)
     link_target: BrowserTargetFacts | None = None
     form_target: BrowserTargetFacts | None = None
     download: bool = False
@@ -841,6 +843,9 @@ class BrowserObservationFacts(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
 
     revision: str = Field(min_length=1, max_length=128)
+    # Whether the runtime enforces navigation-only acts (ADR-0386); an older one
+    # rejects the constraint, so a worker must not send it there.
+    read_navigation: bool = Field(default=False, exclude_if=lambda value: not value)
     elements: dict[Annotated[str, Field(min_length=1, max_length=128)], BrowserElementFacts] = (
         Field(default_factory=dict, max_length=256)
     )
@@ -871,6 +876,7 @@ class BrowserDispatchConstraint(BaseModel):
 
     model_config = ConfigDict(extra="forbid", frozen=True)
 
+    navigation_only: bool = Field(default=False, exclude_if=lambda value: not value)
     card_activity_only: bool = Field(default=False, exclude_if=lambda value: not value)
     grant_kind: Literal["task", "standing", "follow", "research", "request"]
     origins: tuple[str, ...] = Field(min_length=1, max_length=64)
@@ -938,6 +944,8 @@ class BrowserDispatchConstraint(BaseModel):
         if self.card_activity_only and (
             self.grant_kind != "research" or self.origins != ("https://secure.chase.com",)
         ):
+            valid = False
+        if self.navigation_only and (self.grant_kind != "research" or self.card_activity_only):
             valid = False
         if self.free_text and self.grant_kind != "request":
             valid = False

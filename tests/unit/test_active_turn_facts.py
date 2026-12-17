@@ -223,3 +223,27 @@ def test_reel_draft_needs_a_successful_catalog_read_in_the_owner_turn() -> None:
     assert not _project_table_sources_only(
         checkpoint(request, ToolCallItem.model_validate(legacy), rows)
     )
+
+
+def test_read_navigation_requires_both_pinned_read_classifications() -> None:
+    from agent_core.domain.policies import IdempotencyClass, SideEffectClass
+    from agent_core.tools.calculator import CalculatorTool
+
+    state = checkpoint(
+        user("Read the collection."),
+        call("mail.lookup", {}, 0),
+        call("workspace.lookup", {}, 1),
+        call("unknown.lookup", {}, 2),
+        call("unsafe.lookup", {}, 3),
+        call("retryable.lookup", {}, 4),
+    )
+    for name, effect, retry in (
+        ("mail.lookup", SideEffectClass.NETWORK_READ, IdempotencyClass.READ_ONLY),
+        ("workspace.lookup", SideEffectClass.WORKSPACE_READ, IdempotencyClass.READ_ONLY),
+        ("unsafe.lookup", SideEffectClass.EXTERNAL_WRITE, IdempotencyClass.READ_ONLY),
+        ("retryable.lookup", SideEffectClass.NETWORK_READ, IdempotencyClass.IDEMPOTENT),
+    ):
+        state.pinned_tool_specs[name] = CalculatorTool.spec.model_copy(
+            update={"name": name, "side_effect": effect, "idempotency": retry}
+        )
+    assert _active_turn_facts(state).read_only_tools == {"mail.lookup", "workspace.lookup"}

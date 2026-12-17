@@ -8,6 +8,7 @@ from types import SimpleNamespace
 import pytest
 
 from agent_core.adapters.browser.playwright import PythonPlaywrightRuntime
+from agent_core.domain.browser import BrowserProviderError
 
 
 @dataclass
@@ -56,6 +57,47 @@ async def test_each_document_hop_is_checked_before_dispatch(
         ("Fetch.continueRequest" if allowed else "Fetch.failRequest", parameters)
     ]
     assert runtime._disallowed_navigation is (not allowed and frame_id == "main")
+
+
+@pytest.mark.parametrize("kind", ["Fetch", "XHR"])
+@pytest.mark.parametrize(
+    ("navigation_only", "method", "url", "allowed"),
+    [
+        (True, "GET", "https://site.example/chapter/2", True),
+        (True, "GET", "https://site.example/inbox", False),
+        (True, "GET", "https://outside.example/leak", False),
+        (True, "POST", "https://site.example/chapter/2", False),
+        (False, "POST", "https://outside.example/inbox", True),
+    ],
+)
+async def test_script_request_hops_stay_inside_a_navigation_only_act(
+    kind: str, navigation_only: bool, method: str, url: str, allowed: bool
+) -> None:
+    """ADR-0386: a refused script request is not a refused page navigation."""
+    runtime = PythonPlaywrightRuntime()
+    runtime._allowed_origins = ("https://site.example",)
+    runtime._main_frame_id = "main"
+    session = DocumentSession()
+    runtime._document_session = session  # type: ignore[assignment]
+    runtime._navigation_only = navigation_only
+    if navigation_only:
+        runtime._document_fence = (frozenset({"https://site.example"}), "/")
+
+    await runtime._guard_document_request(
+        {
+            "requestId": "hop",
+            "networkId": "request",
+            "frameId": "main",
+            "resourceType": kind,
+            "request": {"url": url, "method": method},
+        }
+    )
+
+    assert [name for name, _ in session.commands] == [
+        "Fetch.continueRequest" if allowed else "Fetch.failRequest"
+    ]
+    assert not runtime._disallowed_navigation
+    assert not runtime._fence_refused_page
 
 
 @dataclass
@@ -125,3 +167,37 @@ def test_embedded_verification_is_not_a_refused_top_level_redirect() -> None:
     runtime._track_navigation(route.request)  # type: ignore[arg-type]
 
     assert runtime._disallowed_navigation is False
+
+
+async def test_script_requests_are_paused_only_once_a_read_navigation_needs_it() -> None:
+    """ADR-0386: ordinary browsing never depends on this guard answering, and a
+    click whose guard cannot start is refused before it is sent."""
+    runtime = PythonPlaywrightRuntime()
+    session = DocumentSession()
+    runtime._document_session = session  # type: ignore[assignment]
+
+    await runtime._guard_script_requests()
+    await runtime._guard_script_requests()
+
+    assert len(session.commands) == 1, "the guard starts once and then stays for late redirects"
+    [(method, parameters)] = session.commands
+    assert method == "Fetch.enable"
+    assert {pattern["resourceType"] for pattern in parameters["patterns"]} == {  # type: ignore[index]
+        "Document",
+        "Fetch",
+        "XHR",
+    }
+
+    runtime._script_request_fences["request"] = (frozenset({"https://site.example"}), "/")
+    await runtime.close()
+    assert not runtime._script_request_fences
+    runtime._document_session = session  # type: ignore[assignment]
+    await runtime._guard_script_requests()
+    assert len(session.commands) == 2, "a restarted browser starts its own guard"
+
+
+async def test_a_click_is_refused_when_the_script_guard_cannot_start() -> None:
+    runtime = PythonPlaywrightRuntime()
+    with pytest.raises(BrowserProviderError) as failure:
+        await runtime._guard_script_requests()
+    assert failure.value.reason_code == "tool.browser.grant_not_applicable"

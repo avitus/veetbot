@@ -1199,10 +1199,11 @@ that origin and nonsensitive paths. Unknown ordinary controls are permitted;
 named consequences still need approval. Each action records `browser_research`
 authority and a profile/generation/source reference, with a deadline-bound
 `research` dispatch constraint. No grant is created. Child runs and untrusted
-inputs cannot use this permission, nor can a turn that called a non-browser tool
-since the owner's message (ADR-0129 G5); profile, revision, effect and budget checks
-remain. Composition requires the default bounded-scroll rule with approval
-otherwise; custom unconditional approval or deny rules retain their behavior.
+inputs cannot use this permission. ADR-0129 G5 restricts turns that called
+a non-browser tool since the owner's message, subject to the exceptions
+below. Profile, revision, effect and budget checks remain. Composition
+requires the default bounded-scroll rule with approval otherwise. Custom
+unconditional approval or deny rules retain their behavior.
 ADR-0263 narrows G5's non-browser tools. Two calls do not count:
 `conversation.ask_user` once its result has `user` or `platform` trust (the
 owner's answer, or the server-authored sign-in resumption), and `artifact.export`,
@@ -1212,6 +1213,20 @@ dashboard has a narrower permission for named navigation, date filters and searc
 after run bookkeeping; the isolated browser checks the same view and controls
 again and disallows document navigation and pings during that action. Other site
 paths, named consequences and other non-browser tools remain excluded.
+[ADR-0386](../adr/0386-owner-read-navigation.md) permits navigation after
+pinned reads and separately checked `sandbox.run_code` calls in the
+configured owner's interactive chat. Both the worker and the browser apply
+`navigation_only` to clicks on links, tabs and paging or expansion buttons.
+They exclude forms, typing, downloads and named consequences. Only this
+constraint admits the exact inert anchor placeholders listed in the ADR.
+The runtime also limits routed requests to GET and HEAD, blocks pings and
+checks fetch and XHR against the document fence during the action, at the
+first URL and at every redirect hop. Fetch and XHR from embedded frames
+are refused until the action ends, because a frame in its own process escapes
+the hop check. A request keeps the fence it started under, so a redirect
+answered after the action is still checked against that action. The guard
+starts with a browser's first such action. The card
+activity permission stays closed after an outside read.
 A refusal names a closed,
 content-free reason, `browser.research.<reason>`. The approval record keeps it
 as `research_not_covered`.
@@ -1936,6 +1951,11 @@ shadow coverage as version 1. Version-1 providers remain unchanged. Canonical
 snapshots, ordinary page text, controls and action facts remain intact. This
 keeps older workers compatible while the browser service is upgraded first,
 including when application promotion fails and older workers continue running.
+Workers likewise advertise `X-Veetbot-Browser-Read-Navigation: 1` to receive
+the `inert_link` and `read_navigation` facts (ADR-0386), which the service
+otherwise omits. A worker sends `navigation_only` only after a page's facts
+carry `read_navigation`; with an older service the click keeps its ordinary
+approval.
 
 ### Deterministic collection extraction (ADR-0161)
 

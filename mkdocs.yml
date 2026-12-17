@@ -525,4 +525,5 @@ nav:
       - "ADR-0383 — Recheck readiness in reviewed browser extraction results": adr/0383-recheck-browser-extraction-readiness.md
       - "ADR-0384 — The Scale VP sign-in is renewed from Settings, and the owner is told before it ends": adr/0384-renew-scale-vp-sign-in-from-settings.md
       - "ADR-0385 — Hosted Linux jobs run on CircleCI gen 2 resource classes": adr/0385-hosted-linux-jobs-run-on-gen2-classes.md
+      - "ADR-0386 — Keep navigation available during an owner’s read-only request": adr/0386-owner-read-navigation.md
   - Changelog: changelog.md

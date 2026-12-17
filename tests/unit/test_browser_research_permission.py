@@ -96,3 +96,113 @@ async def test_an_answered_question_or_an_export_keeps_research_permission(
         assert result.status is RunStatus.COMPLETED, result.failure
         [authorization] = await harness.authorizations(run_id)
         assert authorization["authorization_kind"] == "browser_research"
+
+
+def _calculation() -> ScriptedTurn:
+    return ScriptedTurn(
+        tool_calls=[
+            ScriptedToolCall(
+                name="math.calculate", arguments={"expression": "1+1"}, call_id="count"
+            )
+        ],
+        stop_reason=StopReason.TOOL_USE,
+    )
+
+
+async def test_read_between_pages_keeps_owner_navigation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from tests.integration import test_browser_task_grant_pipeline as pages
+
+    monkeypatch.setattr(
+        pages,
+        "LESSON_ELEMENTS",
+        (("Chapter one", "link", pages.LESSON_ELEMENTS[0][2]), *pages.LESSON_ELEMENTS[1:]),
+    )
+    turns = [navigate(), _calculation(), act(1, CONTINUE), act(2, CONTINUE), FINAL]
+    async with pipeline(tmp_path, turns, research=True, tools=("math.calculate",)) as harness:
+        run_id = await harness.submit("Count the pages and read both chapters.")
+        result = await harness.settled(run_id)
+        assert result.status is RunStatus.COMPLETED, result.failure
+        assert await harness.composition.approvals.list_pending(run_id=run_id) == []
+        assert len(harness.runtimes[0].performed) == 2
+        assert len(await harness.authorizations(run_id)) == 2
+
+
+async def test_record_explains_why_the_card_cannot_cover_the_request(tmp_path: Path) -> None:
+    async with pipeline(tmp_path, [navigate(), act(1, DELETE)], research=True) as harness:
+        run_id = await harness.submit("Review the account.")
+        assert (await harness.settled(run_id)).status is RunStatus.WAITING_FOR_APPROVAL
+        [card] = await harness.composition.approvals.list_pending(run_id=run_id)
+        assert card.request_grant_offer is None
+        assert card.request_offer_refused == "excluded.destructive"
+
+
+@pytest.mark.parametrize("element,value", [(ANSWER, "private notes"), (DELETE, None)])
+async def test_a_read_does_not_authorize_typing_or_deletion(
+    tmp_path: Path, element: int, value: str | None
+) -> None:
+    turns = [navigate(), _calculation(), act(1, element, value=value), FINAL]
+    async with pipeline(tmp_path, turns, research=True, tools=("math.calculate",)) as harness:
+        run_id = await harness.submit("Read the account.")
+        result = await harness.settled(run_id)
+        assert result.status is RunStatus.WAITING_FOR_APPROVAL
+        assert not harness.runtimes[0].performed
+
+
+async def test_script_bridge_dispatches_successive_reads_without_another_card(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Keep the tool pipeline and profile service real, substituting the script body."""
+    from dataclasses import replace
+    from typing import cast
+
+    from agent_core.domain.messages import TextPart
+    from agent_core.domain.tools import ToolExecutionContext, ToolResult
+    from agent_core.tools.bridge import BridgeDispatch
+    from agent_core.tools.registry import RegisteredTool, StaticToolRegistry
+    from agent_core.tools.sandbox_run_code import SandboxRunCodeTool
+    from tests.integration import test_browser_task_grant_pipeline as pages
+    from tests.unit.test_code_mode_budget import _turn
+
+    class ReadCollection:
+        spec = SandboxRunCodeTool.spec
+
+        async def execute(
+            self, arguments: dict[str, Any], context: ToolExecutionContext
+        ) -> ToolResult:
+            dispatch = cast(BridgeDispatch, context.bridge_dispatch)
+            for index, step in enumerate([navigate(), act(1, 0), act(2, 1), act(3, 2)]):
+                call = step.tool_calls[0]
+                assert isinstance(call.arguments, dict)
+                result = await dispatch(call.name, call.arguments, f"bridge:read-{index}")
+                assert result["status"] == "succeeded", result
+            return ToolResult(
+                ok=True,
+                content=[TextPart(text="Read all three.")],
+                structured={},
+                output_trust=self.spec.output_trust,
+            )
+
+    links = tuple(
+        (title, "link", pages.LESSON_ELEMENTS[0][2]) for title in ("Alpha", "Beta", "Gamma")
+    )
+    monkeypatch.setattr(pages, "LESSON_ELEMENTS", links)
+    name = SandboxRunCodeTool.spec.name
+    settings = replace(pages.task_grant_settings(), code_mode_enabled=True)
+    async with pipeline(
+        tmp_path,
+        [_turn((name, "collection")), FINAL],
+        research=True,
+        tools=(name,),
+        settings=settings,
+    ) as harness:
+        registry = cast(StaticToolRegistry, harness.composition.tool_pipeline._registry)
+        registered = cast(RegisteredTool, registry.get(name))
+        registered.implementation = ReadCollection()
+        run_id = await harness.submit("Read all three entries.")
+        result = await harness.settled(run_id)
+        assert result.status is RunStatus.COMPLETED, result.failure
+        assert await harness.composition.approvals.list_pending(run_id=run_id) == []
+        assert [row[0] for row in harness.runtimes[0].performed] == ["Alpha", "Beta", "Gamma"]
+        assert len(await harness.authorizations(run_id)) == 3

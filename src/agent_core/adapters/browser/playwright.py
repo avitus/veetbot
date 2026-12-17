@@ -192,6 +192,12 @@ ACTION_TIMEOUT_MILLISECONDS = 30_000
 _CHALLENGE_POLL_SECONDS = 0.25
 # Leave the outer tool budget for validation, settling, and observation.
 CLICK_TIMEOUT_MILLISECONDS = 5_000
+# What Chromium calls a page script's own requests at its request guard.
+_SCRIPT_REQUEST_TYPES = ("Fetch", "XHR")
+# Script requests one browser may start during navigation-only acts. Each is
+# remembered, since its redirect can arrive at any later time; past this count
+# a new one is refused rather than let an unchecked redirect through.
+MAXIMUM_FENCED_SCRIPT_REQUESTS = 4_096
 # Headed Chromium lacks headless shell's new-window switch. A response policy
 # denies auxiliary browsing contexts while retaining normal sign-in capabilities.
 _POPUP_DENIAL_POLICY = (
@@ -549,6 +555,11 @@ class PythonPlaywrightRuntime:
         # While a task-grant act runs and settles, the origin and path prefix
         # every document load and ping must stay inside, and whether the fence
         # refused the page's own document (ADR-0129).
+        self._navigation_only = False
+        # The fence each script request started under, by Chromium's network id,
+        # which its redirect hops share (ADR-0386).
+        self._script_request_fences: dict[str, tuple[frozenset[str], str | None]] = {}
+        self._script_requests_guarded = False
         self._card_activity_fence = False
         # The origins and path prefix a grant-authorized act may load documents
         # in; a prefix of None (ADR-0302 request grant) allows any path.
@@ -659,15 +670,51 @@ class PythonPlaywrightRuntime:
         self._virtual_display = display
         return display_name
 
+    async def _guard_script_requests(self) -> None:
+        """Pause script requests too, from the first navigation-only act on.
+
+        A route handler sees only a request's first URL; this guard sees every
+        redirect hop (ADR-0386). It stays on afterwards because a redirect can
+        outlive its act, and never starts in a browser that needs no such act,
+        whose script requests then do not depend on it answering.
+        """
+        if self._script_requests_guarded:
+            return
+        session = self._document_session
+        if session is None:
+            await self._refuse_grant()
+        try:
+            await session.send(
+                "Fetch.enable",
+                {
+                    "patterns": [
+                        {"urlPattern": "*", "resourceType": kind, "requestStage": "Request"}
+                        for kind in ("Document", *_SCRIPT_REQUEST_TYPES)
+                    ]
+                },
+            )
+        except PlaywrightError:
+            await self._refuse_grant()
+        self._script_requests_guarded = True
+
     async def _guard_document_request(self, event: dict[str, Any]) -> None:
-        """Check document redirects before dispatch, even when a CDN tunnel exists."""
+        """Check each redirect hop before dispatch, even when a CDN tunnel exists."""
         session = self._document_session
         if session is None:
             return
         url = str(event.get("request", {}).get("url", ""))
+        if event.get("resourceType") in _SCRIPT_REQUEST_TYPES:
+            # A refused script request leaves the page where it is, so it never
+            # counts as a refused navigation.
+            await self._answer_paused_request(
+                session, event, allowed=self._script_hop_allowed(event, url)
+            )
+            return
         frame_id = event.get("frameId")
         main_frame = frame_id == self._main_frame_id
-        fenced_out = not self._inside_document_fence(url)
+        fenced_out = not self._inside_document_fence(url) or (
+            self._navigation_only and event.get("request", {}).get("method") not in {"GET", "HEAD"}
+        )
         allowed = (
             bool(frame_id)
             and is_public_https_url(url)
@@ -677,6 +724,32 @@ class PythonPlaywrightRuntime:
         if not allowed and main_frame:
             self._disallowed_navigation = True
             self._fence_refused_page = self._fence_refused_page or fenced_out
+        await self._answer_paused_request(session, event, allowed=allowed)
+
+    def _script_hop_allowed(self, event: dict[str, Any], url: str) -> bool:
+        """Judge one hop by the act its request started in, not the act now running.
+
+        A request outlives its act, so a later hop keeps the fence the first hop
+        met, and a request that met none is never held to a later act's fence.
+        """
+        network_id = str(event.get("networkId", ""))
+        if not event.get("redirectedRequestId") and self._navigation_only:
+            if (
+                not network_id
+                or self._document_fence is None
+                or len(self._script_request_fences) >= MAXIMUM_FENCED_SCRIPT_REQUESTS
+            ):
+                return False
+            self._script_request_fences[network_id] = self._document_fence
+        fence = self._script_request_fences.get(network_id)
+        return fence is None or (
+            event.get("request", {}).get("method") in {"GET", "HEAD"} and _inside_fence(url, fence)
+        )
+
+    async def _answer_paused_request(
+        self, session: CDPSession, event: dict[str, Any], *, allowed: bool
+    ) -> None:
+        """Continue or refuse one request Chromium paused before dispatch."""
         parameters = {"requestId": event["requestId"]}
         if not allowed:
             parameters["errorReason"] = "BlockedByClient"
@@ -740,6 +813,17 @@ class PythonPlaywrightRuntime:
         fenced = self._document_fence is not None and (
             navigation or request.resource_type == "ping"
         )
+        if self._navigation_only and (
+            request.method not in {"GET", "HEAD"}
+            or request.resource_type == "ping"
+            or (
+                request.resource_type in {"xhr", "fetch"}
+                and (
+                    not self._inside_document_fence(request.url) or not _from_top_document(request)
+                )
+            )
+        ):
+            allowed = False
         if fenced and not self._inside_document_fence(request.url):
             allowed = False
             if own_page:
@@ -786,19 +870,7 @@ class PythonPlaywrightRuntime:
             # These controls operate inside the current SPA document. Neither
             # a document navigation nor a hyperlink ping is covered.
             return False
-        fence = self._document_fence
-        if fence is None:
-            return True
-        origins, path_prefix = fence
-        if _origin_or_none(url) not in origins:
-            return False
-        if path_prefix is None:
-            # ADR-0302: a request grant covers the login's sites, any path.
-            return True
-        path = urlsplit(url).path
-        return (
-            path_prefix == "/" or path_is_within_prefix(path, path_prefix)
-        ) and not path_is_sensitive(path)
+        return self._document_fence is None or _inside_fence(url, self._document_fence)
 
     async def _dismiss_dialog(self, dialog: Dialog) -> None:
         """Dismiss browser dialogs while recording unsaved-draft navigation cancellation."""
@@ -1392,7 +1464,9 @@ class PythonPlaywrightRuntime:
                     scan_limit_reached=scan_limit,
                 ),
             )
-            observation_facts = BrowserObservationFacts(revision=revision, elements=facts)
+            observation_facts = BrowserObservationFacts(
+                revision=revision, read_navigation=True, elements=facts
+            )
             regions = {f"{revision}:region:{i}": h for i, h in enumerate(region_handles)}
             if root is not None:
                 regions[f"{revision}:focus"] = root
@@ -1551,6 +1625,8 @@ class PythonPlaywrightRuntime:
         relied_copies: list[str] = []
         if constraint is not None:
             assert now is not None
+            if constraint.navigation_only:
+                await self._guard_script_requests()
             guard, relied_copies = await self._require_live_coverage(
                 page, handle, action, constraint, now=now
             )
@@ -1592,6 +1668,7 @@ class PythonPlaywrightRuntime:
             self._document_fence = (frozenset({constraint.origins[0]}), "/")
         elif constraint is not None and constraint.grant_kind == "request":
             self._document_fence = (frozenset(constraint.origins), None)
+        self._navigation_only = constraint is not None and constraint.navigation_only
         self._card_activity_fence = constraint is not None and constraint.card_activity_only
         draft_binding = None
         if approved_editable:
@@ -1651,6 +1728,7 @@ class PythonPlaywrightRuntime:
                 with suppress(PlaywrightError):
                     await draft_binding.dispose()
             self._document_fence = None
+            self._navigation_only = False
             self._card_activity_fence = False
             refused_page = self._fence_refused_page
             self._fence_refused_page = False
@@ -2088,7 +2166,10 @@ class PythonPlaywrightRuntime:
             self._sign_in_entered = False
             self._main_frame_navigations = 0
             self._readiness_requests.reset()
+            self._script_request_fences = {}
+            self._script_requests_guarded = False
             self._document_fence = None
+            self._navigation_only = False
             self._card_activity_fence = False
             self._fence_refused_page = False
             self._download_window = None
@@ -2178,6 +2259,33 @@ def _request_frame(request: Request) -> Frame | None:
         return request.frame
     except PlaywrightError:
         return None
+
+
+def _inside_fence(url: str, fence: tuple[frozenset[str], str | None]) -> bool:
+    """Whether ``url`` is on a fence's origins, inside its prefix and not sensitive."""
+
+    origins, path_prefix = fence
+    if _origin_or_none(url) not in origins:
+        return False
+    if path_prefix is None:
+        # ADR-0302: a request grant covers the login's sites, any path.
+        return True
+    path = urlsplit(url).path
+    return (
+        path_prefix == "/" or path_is_within_prefix(path, path_prefix)
+    ) and not path_is_sensitive(path)
+
+
+def _from_top_document(request: Request) -> bool:
+    """Whether the page's own document, or its worker, sent a script request.
+
+    A cross-site or sandboxed frame runs in a process the page's CDP session
+    cannot pause, so nothing would check where its request is redirected
+    (ADR-0386).
+    """
+
+    frame = _request_frame(request)
+    return frame is not None and frame.parent_frame is None
 
 
 async def _release_guards(guards: list[JSHandle]) -> bool:
@@ -2860,6 +2968,27 @@ def _live_labels(metadata: dict[str, Any]) -> dict[BrowserLabelSource, str]:
     }
 
 
+def _inert_anchor(metadata: dict[str, Any]) -> bool:
+    """Only a single literal no-op href on an ordinary anchor (ADR-0386)."""
+    links = metadata.get("links")
+    if (
+        metadata.get("tag") != "a"
+        or metadata.get("opaque") is not False
+        or metadata.get("externalUsesOverflow") is not False
+        or not isinstance(links, list)
+        or len(links) != 1
+        or not isinstance(links[0], dict)
+    ):
+        return False
+    link = links[0]
+    raw = link.get("linkHref")
+    return (
+        isinstance(raw, str)
+        and raw == link.get("link")
+        and raw in {"javascript:void(0)", "javascript:void(0);", "javascript:;"}
+    )
+
+
 def _element_facts(metadata: dict[str, Any], *, name: str, page_url: str) -> BrowserElementFacts:
     """Derive one element's facts from its live attributes (ADR-0129 section 4.5)."""
 
@@ -2905,6 +3034,7 @@ def _element_facts(metadata: dict[str, Any], *, name: str, page_url: str) -> Bro
         ),
         labels=labels,
         labels_truncated=truncated,
+        inert_link=_inert_anchor(metadata),
         link_target=_meet(link_targets),
         form_target=_meet(form_targets),
         download=metadata.get("download") is True,
