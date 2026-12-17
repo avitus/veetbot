@@ -74,6 +74,12 @@ public struct ConnectionSettingsView: View {
     @State private var baseURL = ""
     @State private var token = ""
     @State private var isSaving = false
+    @StateObject private var mcpSettings: MCPServerSettingsViewModel
+    @State private var addingWebsite = false
+    @State private var pendingSignIn: BrowserAuthenticationMode?
+    @State private var websiteDetails: UUID?
+    @State private var removingWebsite: BrowserProfileView?
+    @State private var confirmingForget = false
     @State private var websiteURL = ""
     @State private var taskScopeURL = ""
     @State private var confirmingTaskScope = false
@@ -95,6 +101,9 @@ public struct ConnectionSettingsView: View {
         self.forChat = forChat
         closeAction = onClose
         self.onConnecting = onConnecting
+        _mcpSettings = StateObject(wrappedValue: MCPServerSettingsViewModel(
+            makeAPIClient: { [weak model] in model?.currentAPIClient }
+        ))
         _notificationSettings = StateObject(wrappedValue: NotificationSettingsViewModel(
             makeAPIClient: { [weak model] in model?.currentAPIClient },
             installationID: { try? await KeychainInstallationIdentityStore().readOrCreateInstallationID() }
@@ -134,6 +143,9 @@ public struct ConnectionSettingsView: View {
                 }
             }
         }
+        .task(id: model.connectionGeneration) {
+            if model.isConfigured && !embedded { await mcpSettings.load() }
+        }
         .deviceSignInPresentation(model: model)
     }
 
@@ -158,25 +170,24 @@ public struct ConnectionSettingsView: View {
                 Rectangle().fill(AppTheme.hairline).frame(width: 1).accessibilityHidden(true)
                 VStack(spacing: 0) {
                     groupPage(selectedSection)
+                        .id(selectedSection)
                     HairlineDivider()
                     actionBar
                 }
             }
         } else {
-            VStack(spacing: 0) {
-                NavigationStack {
-                    groupList
-                        .navigationDestination(for: ConnectionSettingsSection.self) { section in
-                            groupPage(section)
-                                .background(AppTheme.paper)
-                                .navigationTitle(section.title)
-                                #if os(iOS)
-                                .navigationBarTitleDisplayMode(.inline)
-                                #endif
-                        }
-                }
-                HairlineDivider()
-                actionBar
+            NavigationStack {
+                groupList
+                    .navigationDestination(for: ConnectionSettingsSection.self) { section in
+                        groupPage(section)
+                            .background(AppTheme.paper)
+                            #if os(iOS)
+                            .navigationBarTitleDisplayMode(.inline)
+                            .toolbar {
+                                ToolbarItem(placement: .topBarTrailing) { Button("Close") { close() } }
+                            }
+                            #endif
+                    }
             }
         }
     }
@@ -190,12 +201,28 @@ public struct ConnectionSettingsView: View {
         #endif
     }
 
-    /// A website login that waits for the owner marks its group with amber.
-    private var websiteAccessNeedsAttention: Bool {
-        model.browserProfiles.contains { $0.status == .needsUser || $0.status == .authenticationRequired }
+    private var websiteAccessNeedsAttention: Int {
+        model.browserProfiles.filter { SettingsReadiness($0.status) == .attention }.count
+    }
+
+    private func attentionCount(for section: ConnectionSettingsSection) -> Int {
+        if section == .websiteAccess { return websiteAccessNeedsAttention }
+        if section == .mcpServers { return mcpSettings.servers.filter { SettingsReadiness($0.status) == .attention }.count }
+        if section == .connection && model.requiresReauthentication { return 1 }
+        return 0
     }
 
     private var groupSidebar: some View {
+        ViewThatFits(in: .vertical) {
+            sidebarGroups.fixedSize(horizontal: false, vertical: true)
+            ScrollView { sidebarGroups }
+        }
+        .frame(width: VeetType.Platform.current == .mac ? 260 : 300)
+        .frame(maxHeight: .infinity, alignment: .top)
+        .background(AppTheme.paperDeep)
+    }
+
+    private var sidebarGroups: some View {
         VStack(alignment: .leading, spacing: 2) {
             VStack(alignment: .leading, spacing: 2) {
                 Text("Settings").veetType(.title)
@@ -221,10 +248,9 @@ public struct ConnectionSettingsView: View {
                             .accessibilityHidden(true)
                         Text(section.title).foregroundColor(AppTheme.ink)
                         Spacer(minLength: 6)
-                        if section == .websiteAccess && websiteAccessNeedsAttention {
-                            Circle().fill(AppTheme.amber).frame(width: 7, height: 7)
-                                .accessibilityLabel("Needs sign-in")
-                        }
+                        let count = attentionCount(for: section)
+                        SettingsCountBadge(count: count)
+                            .accessibilityLabel("Needs attention, \(count)")
                     }
                     .veetType(.ui)
                     .padding(.horizontal, 8)
@@ -239,12 +265,9 @@ public struct ConnectionSettingsView: View {
                 .accessibilityAddTraits(selectedSection == section ? .isSelected : [])
                 .accessibilityIdentifier("settings.group.\(section.rawValue)")
             }
-            Spacer(minLength: 0)
         }
-        .padding(12)
-        .frame(width: 232, alignment: .topLeading)
-        .frame(maxHeight: .infinity, alignment: .top)
-        .background(AppTheme.paperDeep)
+        .padding(VeetSpace.s3)
+        .frame(maxWidth: .infinity, alignment: .topLeading)
     }
 
     private var groupList: some View {
@@ -262,12 +285,15 @@ public struct ConnectionSettingsView: View {
                                     .accessibilityHidden(true)
                                 Text(section.title).foregroundColor(AppTheme.ink)
                                 Spacer(minLength: 8)
-                                Text(groupSummary(section))
-                                    .foregroundColor(AppTheme.inkSoft)
-                                    .lineLimit(1)
-                                if section == .websiteAccess && websiteAccessNeedsAttention {
-                                    Circle().fill(AppTheme.amber).frame(width: 7, height: 7)
-                                        .accessibilityLabel("Needs sign-in")
+                                let count = attentionCount(for: section)
+                                if count > 0 {
+                                    SettingsCountBadge(count: count)
+                                        .accessibilityLabel("Needs attention, \(count)")
+                                } else {
+                                    Text(groupSummary(section))
+                                        .veetType(.meta)
+                                        .foregroundColor(AppTheme.inkSoft)
+                                        .lineLimit(1)
                                 }
                                 Image(systemName: "chevron.right")
                                     .veetType(.meta, weight: .semibold)
@@ -275,8 +301,8 @@ public struct ConnectionSettingsView: View {
                                     .accessibilityHidden(true)
                             }
                             .veetType(.ui)
-                            .padding(.horizontal, 14)
-                            .frame(minHeight: A2Metrics.rowHeight)
+                            .padding(.horizontal, VeetSpace.s3)
+                            .frame(minHeight: A2Metrics.rowHeight + VeetSpace.s3)
                             .contentShape(Rectangle())
                         }
                         .buttonStyle(.plain)
@@ -285,7 +311,7 @@ public struct ConnectionSettingsView: View {
                 }
                 .a2Card()
                 .padding(.horizontal, 16)
-                Text("Models, website access and MCP servers are saved on the server; everything else stays on this \(deviceName).")
+                Text("Models, website access and MCP servers are saved on the server and shared across your devices.")
                     .veetType(.meta)
                     .foregroundColor(AppTheme.inkSoft)
                     .padding(.horizontal, 20)
@@ -313,12 +339,13 @@ public struct ConnectionSettingsView: View {
 
     private func groupPage(_ section: ConnectionSettingsSection) -> some View {
         ScrollView {
-            VStack(alignment: .leading, spacing: 18) { sectionView(section) }
-                .frame(maxWidth: 680, alignment: .leading)
-                .padding(24)
+            VStack(alignment: .leading, spacing: VeetSpace.s5) { sectionView(section) }
+                .frame(maxWidth: 850, alignment: .leading)
+                .padding(usesGroupSidebar ? VeetSpace.s5 : VeetSpace.s4)
                 .frame(maxWidth: .infinity, alignment: .topLeading)
         }
         .background(AppTheme.paper)
+        .accessibilityIdentifier("settings.detail")
     }
 
     private var taskApprovalWebsites: some View {
@@ -404,6 +431,10 @@ public struct ConnectionSettingsView: View {
                     .tracking(0.8)
                     .foregroundColor(AppTheme.inkSoft)
                 Spacer(minLength: 12)
+                if !embedded {
+                    Button("Close") { close() }
+                        .buttonStyle(QuietCapsuleButtonStyle(tint: AppTheme.tealText))
+                }
             }
             if embedded {
                 Text("Connect this \(deviceName) to your Veetbot.")
@@ -435,73 +466,86 @@ public struct ConnectionSettingsView: View {
         case .connection:
             SettingsCard(
                 title: "Connection",
-                summary: "The server Veetbot uses and the credential for this device.",
-                systemImage: "network",
-                tint: AppTheme.tealText
+                summary: "The server Veetbot uses and the credential for this device."
             ) {
                 VStack(alignment: .leading, spacing: 16) {
-                    if model.isConfigured { connectionStatusRows }
-                    settingsField(
-                        title: "Server address",
-                        help:
-                            "HTTPS is required. Queries, fragments, and embedded credentials are not allowed."
-                    ) {
-                        TextField("Server address", text: $baseURL, prompt: .a2Prompt("https://agent.example.com"))
-                            .textFieldStyle(.plain)
-                            .veetMono()
-                            .a2Field(radius: 12)
-                            #if os(iOS)
-                        .textContentType(.URL)
-                        .textInputAutocapitalization(.never)
-                        .keyboardType(.URL)
-                            #endif
-                    }
-
-                    settingsField(
-                        title: "Bearer token",
-                        help: "Stored only in Keychain; it is never written to preferences."
-                    ) {
-                        HStack(spacing: 6) {
-                            Group {
-                                if showsToken {
-                                    TextField("Static bearer token", text: $token, prompt: .a2Prompt("Static bearer token"))
-                                        .veetMono()
-                                        .autocorrectionDisabled()
-                                        #if os(iOS)
-                                        .textInputAutocapitalization(.never)
-                                        #endif
-                                } else {
-                                    SecureField("Static bearer token", text: $token, prompt: .a2Prompt("Static bearer token"))
-                                }
-                            }
-                            .textContentType(.password)
-                            .textFieldStyle(.plain)
-                            Button { showsToken.toggle() } label: {
-                                Image(systemName: showsToken ? "eye.slash" : "eye")
-                            }
-                            .buttonStyle(QuietIconButtonStyle())
-                            .accessibilityLabel(showsToken ? "Hide token" : "Show token")
-                            .accessibilityIdentifier("settings.token.visibility")
-                        }
-                        .a2Field(radius: 12)
-                    }
-
-                    if model.requiresReauthentication {
-                        Label(
-                            "The server rejected the saved credential. Enter a valid token.",
-                            systemImage: "exclamationmark.triangle.fill"
+                    if model.isConfigured {
+                        SettingsGroupTitle(
+                            title: model.requiresReauthentication ? "Needs attention" : "Connected",
+                            icon: model.requiresReauthentication ? "exclamationmark.triangle" : "checkmark.circle",
+                            tint: model.requiresReauthentication ? AppTheme.amberText : AppTheme.tealText
                         )
-                        .veetType(.ui, weight: .medium)
-                        .foregroundColor(AppTheme.red)
-                        .padding(12)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .background(AppTheme.red.opacity(0.08))
-                        .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                        connectionStatusRows
+                        SettingsGroupTitle(title: "Connection details", icon: "globe")
                     }
+                    A2Group {
+                        VStack(alignment: .leading, spacing: VeetSpace.s4) {
+                            SettingsField(
+                                title: "Server address",
+                                help:
+                                    "HTTPS is required. Queries, fragments, and embedded credentials are not allowed."
+                            ) {
+                                TextField("Server address", text: $baseURL, prompt: .a2Prompt("https://agent.example.com"))
+                                    .textFieldStyle(.plain)
+                                    .veetMono()
+                                    .a2Field(radius: 12)
+                                    #if os(iOS)
+                                    .textContentType(.URL)
+                                    .textInputAutocapitalization(.never)
+                                    .keyboardType(.URL)
+                                    #endif
+                            }
 
-                    HStack {
-                        Spacer()
-                        connectionAction
+                            SettingsField(
+                                title: "Bearer token",
+                                help: model.isConfigured
+                                    ? "Leave blank to keep the saved token in Keychain."
+                                    : "Stored only in Keychain on this device."
+                            ) {
+                                HStack(spacing: 6) {
+                                    Group {
+                                        if showsToken {
+                                            TextField("Static bearer token", text: $token, prompt: .a2Prompt("Static bearer token"))
+                                                .veetMono()
+                                                .autocorrectionDisabled()
+                                                #if os(iOS)
+                                                .textInputAutocapitalization(.never)
+                                                #endif
+                                        } else {
+                                            SecureField("Static bearer token", text: $token, prompt: .a2Prompt("Static bearer token"))
+                                        }
+                                    }
+                                    .textContentType(.password)
+                                    .textFieldStyle(.plain)
+                                    Button { showsToken.toggle() } label: {
+                                        Image(systemName: showsToken ? "eye.slash" : "eye")
+                                    }
+                                    .buttonStyle(QuietIconButtonStyle())
+                                    .accessibilityLabel(showsToken ? "Hide token" : "Show token")
+                                    .accessibilityIdentifier("settings.token.visibility")
+                                }
+                                .a2Field(radius: 12)
+                            }
+
+                            if model.requiresReauthentication {
+                                Label(
+                                    "The server rejected the saved credential. Enter a valid token.",
+                                    systemImage: "exclamationmark.triangle.fill"
+                                )
+                                .veetType(.ui, weight: .medium)
+                                .foregroundColor(AppTheme.red)
+                                .padding(12)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .background(AppTheme.red.opacity(0.08))
+                                .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                            }
+
+                            HStack {
+                                Spacer()
+                                connectionAction
+                            }
+                        }
+                        .padding(VeetSpace.s4)
                     }
                 }
             }
@@ -510,38 +554,40 @@ public struct ConnectionSettingsView: View {
             ModelSettingsCard(isConfigured: model.isConfigured)
 
         case .websiteAccess:
-            SettingsCard(
-                title: "Website Access",
-                summary: "Create a dedicated login profile for sites Veetbot may use.",
-                systemImage: "globe.badge.chevron.backward",
-                tint: AppTheme.amberText
-            ) {
-                if model.isConfigured {
-                    VStack(alignment: .leading, spacing: 16) {
-                        taskApprovalWebsites
-                        settingsField(
+            if model.isConfigured {
+                SettingsPageHeader(
+                    title: "Website access",
+                    summary: "\(model.browserProfiles.count) saved · Veetbot reuses your sessions without storing passwords.",
+                    actionTitle: "Add website",
+                    actionIdentifier: "website-access.add",
+                    disabled: model.isManagingWebsiteAccess
+                ) { addingWebsite = true }
+                .sheet(isPresented: $addingWebsite, onDismiss: continueWebsiteSignIn) {
+                    SettingsSheet(title: "Add website") {
+                        SettingsField(
                             title: "Website URL",
                             help:
-                                "Enter the website’s home page or login page. Sign in on this device opens it in a private window here; Veetbot's remote browser opens it in an isolated browser instead. HTTPS is added if omitted."
+                                "Enter the home or login page. HTTPS is added if omitted. Sign in here in a private window or use Veetbot’s isolated browser."
                         ) {
                             TextField("Website URL", text: $websiteURL, prompt: .a2Prompt("example.com or https://example.com/login"))
                                 .textFieldStyle(.plain)
                                 .a2Field(radius: 12)
                                 .accessibilityIdentifier("website-access.url")
                                 #if os(iOS)
-                            .textContentType(.URL)
-                            .textInputAutocapitalization(.never)
-                            .keyboardType(.URL)
+                                .textContentType(.URL)
+                                .textInputAutocapitalization(.never)
+                                .keyboardType(.URL)
                                 #endif
                         }
                         Text(
-                            "Veetbot reuses your saved browser session. Sign in again when the website requires it; Veetbot does not save your password for automatic login."
+                            "Veetbot reuses your saved browser session. Sign in again when the website requires it. Veetbot does not save your password for automatic login."
                         )
                         .veetType(.meta)
                         .foregroundColor(AppTheme.inkSoft)
                         .fixedSize(horizontal: false, vertical: true)
                         Button {
-                            model.beginDeviceSignIn(websiteURL: websiteURL)
+                            pendingSignIn = .device
+                            addingWebsite = false
                         } label: {
                             Label("Sign in on this device", systemImage: "person.badge.key.fill")
                         }
@@ -549,119 +595,83 @@ public struct ConnectionSettingsView: View {
                         .disabled(websiteAccessBlocked)
                         .accessibilityIdentifier("website-access.sign-in-on-device")
                         Button {
-                            addWebsiteAccess()
+                            pendingSignIn = .remote
+                            addingWebsite = false
                         } label: {
                             Label("Use Veetbot's remote browser", systemImage: "globe")
                         }
                         .buttonStyle(SecondaryCapsuleButtonStyle())
                         .disabled(websiteAccessBlocked)
                         .accessibilityIdentifier("website-access.remote-browser")
-
-                        if let authenticationLaunchURL = model.websiteAuthenticationLaunchURL {
-                            VStack(alignment: .leading, spacing: 10) {
-                                Label("Secure login ready", systemImage: "lock.shield.fill")
-                                    .veetType(.ui, weight: .semibold)
-                                    .foregroundColor(AppTheme.tealText)
-                                Text(
-                                    "Continue in your web browser, then use the remote-browser image to sign in. Keep that page open—reloading or copying its one-time link requires starting over."
-                                )
-                                .veetType(.meta)
-                                .foregroundColor(AppTheme.inkSoft)
-                                .fixedSize(horizontal: false, vertical: true)
-                                Button {
-                                    openWebsiteAuthentication(authenticationLaunchURL)
-                                } label: {
-                                    Label("Continue in web browser", systemImage: "safari")
-                                }
-                                .primaryCapsule()
-                            }
-                            .padding(14)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                            .background(
-                                RoundedRectangle(cornerRadius: 12, style: .continuous).fill(AppTheme.paperDeep)
-                            )
-                        }
-
-                        if let authentication = model.browserAuthentication {
-                            HairlineDivider()
-                            HStack(spacing: 10) {
-                                Label(
-                                    authentication.status.displayName,
-                                    systemImage: authentication.status.systemImage
-                                )
-                                .veetType(.meta, weight: .semibold)
-                                .foregroundColor(AppTheme.inkSoft)
-                                Spacer()
-                                if !authentication.status.isTerminal {
-                                    Button("Check login status") {
-                                        Task { await model.refreshBrowserAuthentication() }
+                    }
+                }
+                .onChange(of: model.connectionGeneration) {
+                    pendingSignIn = nil
+                    addingWebsite = false
+                }
+                websiteHandoff
+                ForEach(SettingsReadiness.allCases, id: \.self) { state in
+                    let count = model.browserProfiles.filter { SettingsReadiness($0.status) == state }.count
+                    if count > 0 {
+                        VStack(alignment: .leading, spacing: VeetSpace.s2) {
+                            SettingsGroupTitle(title: state.title, icon: state.icon, count: count, tint: state.tint)
+                            VStack(spacing: 0) {
+                                ForEach(model.browserProfiles) { profile in
+                                    if SettingsReadiness(profile.status) == state {
+                                        websiteProfileRow(profile)
                                     }
-                                    .buttonStyle(SecondaryCapsuleButtonStyle())
-                                    .disabled(model.isManagingWebsiteAccess)
-                                }
-                                if authentication.status != .ready {
-                                    Button("Start over") {
-                                        Task { await model.cancelWebsiteAccessSetup() }
-                                    }
-                                    .buttonStyle(QuietCapsuleButtonStyle())
-                                    .disabled(model.isManagingWebsiteAccess)
                                 }
                             }
-                            if !authentication.status.isTerminal {
-                                Text(
-                                    "Finish signing in on the secure browser page, return here, and check the status. Start over if the page was closed, reloaded, or expired."
-                                )
-                                .veetType(.meta)
-                                .foregroundColor(AppTheme.inkSoft)
-                                .fixedSize(horizontal: false, vertical: true)
-                            }
-                        }
-
-                        HairlineDivider()
-                        if model.browserProfiles.isEmpty {
-                            Text("No website logins have been added yet.")
-                                .veetType(.meta)
-                                .foregroundColor(AppTheme.inkSoft)
-                        } else {
-                            ForEach(model.browserProfiles) { profile in
-                                websiteProfileRow(profile)
-                            }
-                        }
-                        // ADR-0129: a compact row, not a List section, so no
-                        // row the UI tests assert moves (CS13).
-                        if !model.activeTaskGrants.isEmpty {
-                            HStack(spacing: 10) {
-                                Image(systemName: "checkmark.shield.fill")
-                                    .foregroundColor(AppTheme.tealText)
-                                Text("Task permissions")
-                                    .veetType(.ui, weight: .semibold)
-                                    .foregroundColor(AppTheme.ink)
-                                Spacer(minLength: 8)
-                                Menu {
-                                    ForEach(model.activeTaskGrants) { grant in
-                                        Button(role: .destructive) {
-                                            Task { await model.stopTaskGrant(grant.id) }
-                                        } label: {
-                                            Text("Stop: \(grant.bannerText(now: Date()))")
-                                        }
-                                    }
-                                } label: {
-                                    Text("\(model.activeTaskGrants.count) active")
-                                }
-                                .fixedSize()
-                            }
-                            .padding(12)
-                            .background(
-                                RoundedRectangle(cornerRadius: 12, style: .continuous).fill(AppTheme.paperDeep)
-                            )
-                            .accessibilityIdentifier("website-access.task-permissions")
+                            .a2Card(border: state == SettingsReadiness.attention ? AppTheme.amberLine : AppTheme.hairline)
                         }
                     }
-                } else {
-                    Text("Connect this app to Veetbot before adding a website login.")
-                        .veetType(.ui)
-                        .foregroundColor(AppTheme.inkSoft)
                 }
+                if model.browserProfiles.isEmpty {
+                    Text("No website logins have been added yet.").veetType(.ui).foregroundStyle(AppTheme.inkSoft)
+                }
+                SettingsGroup(title: "Task approvals", icon: "checkmark.shield") {
+                    taskApprovalWebsites.settingsInset()
+                    if !model.activeTaskGrants.isEmpty {
+                        HStack(spacing: 10) {
+                            Image(systemName: "checkmark.shield.fill")
+                                .foregroundColor(AppTheme.tealText)
+                            Text("Task permissions")
+                                .veetType(.ui, weight: .semibold)
+                                .foregroundColor(AppTheme.ink)
+                            Spacer(minLength: 8)
+                            Menu {
+                                ForEach(model.activeTaskGrants) { grant in
+                                    Button(role: .destructive) {
+                                        Task { await model.stopTaskGrant(grant.id) }
+                                    } label: {
+                                        Text("Stop: \(grant.bannerText(now: Date()))")
+                                    }
+                                }
+                            } label: {
+                                Text("\(model.activeTaskGrants.count) active")
+                            }
+                            .fixedSize()
+                        }
+                        .padding(12)
+                        .background(
+                            RoundedRectangle(cornerRadius: 12, style: .continuous).fill(AppTheme.paperDeep)
+                        )
+                        .accessibilityIdentifier("website-access.task-permissions")
+                    }
+                }
+                .confirmationDialog("Remove saved login?", isPresented: Binding(
+                    get: { removingWebsite != nil }, set: { if !$0 { removingWebsite = nil } }
+                )) {
+                    if let profile = removingWebsite {
+                        Button("Remove", role: .destructive) {
+                            Task { await model.removeBrowserProfile(profile.id) }
+                        }
+                    }
+                } message: {
+                    Text("Veetbot will lose access to the saved session for this website.")
+                }
+            } else {
+                Text("Connect this app to Veetbot before adding a website login.")
             }
 
         case .smsIntegration:
@@ -670,12 +680,10 @@ public struct ConnectionSettingsView: View {
         case .folderAccess:
             #if os(macOS)
             SettingsCard(title: "Folder access",
-                         summary: "Let Veetbot create and replace files in one folder on this Mac without asking each time.",
-                         systemImage: "folder", tint: AppTheme.tealText) {
-                VStack(alignment: .leading, spacing: 12) {
-                    Text(model.writableFolder?.path ?? "No folder selected")
-                        .textSelection(.enabled)
-                    HStack {
+                         summary: "Let Veetbot create and replace files in one folder on this Mac without asking each time.") {
+                SettingsGroup(title: "Shared folder", icon: "folder") {
+                    SettingsRow(icon: "folder", title: model.writableFolder?.path ?? "No folder selected",
+                                detail: model.writableFolder == nil ? "Choose where Veetbot can save files." : nil) {
                         Button(model.writableFolder == nil ? "Choose folder…" : "Change folder…") {
                             let panel = NSOpenPanel()
                             panel.canChooseDirectories = true
@@ -690,21 +698,32 @@ public struct ConnectionSettingsView: View {
                                 model.chooseWritableFolder(url)
                             }
                         }
+                        .primaryCapsule()
                         .disabled(!model.isConfigured)
-                        if model.writableFolder != nil {
+                    }
+                    .textSelection(.enabled)
+                    if model.writableFolder != nil {
+                        HairlineDivider()
+                        SettingsRow(icon: "lock", title: "Manage access", detail: "Saved files stay on this Mac.") {
                             Button("Remove access", role: .destructive) { model.removeWritableFolder() }
+                                .buttonStyle(QuietCapsuleButtonStyle())
                         }
                     }
-                    if let grant = model.writableFolder, grant.capability != model.registeredFolderCapability {
-                        Button("Retry device registration") { model.requestDeviceCapabilityRegistration() }
-                        Text("Waiting for this Mac to register folder access with Veetbot.").veetType(.meta)
+                }
+                if let grant = model.writableFolder, grant.capability != model.registeredFolderCapability {
+                    SettingsGroup(title: "Needs attention", icon: "exclamationmark.triangle", tint: AppTheme.amberText) {
+                        SettingsRow(icon: "clock", title: "Waiting for this Mac to register folder access with Veetbot.") {
+                            Button("Retry device registration") { model.requestDeviceCapabilityRegistration() }
+                                .buttonStyle(SecondaryCapsuleButtonStyle())
+                        }
                     }
-                    if !model.isConfigured {
-                        Text("Connect this Mac to Veetbot to choose a folder.")
-                    } else {
-                        Text("Keep Veetbot open and allow notifications on this Mac to receive files.")
-                            .veetType(.meta)
-                    }
+                }
+                SettingsGroup(title: "Receiving files", icon: "desktopcomputer") {
+                    SettingsRow(icon: "laptopcomputer", title: "Keep Veetbot open",
+                                detail: model.isConfigured ? "Keep this Mac connected to receive files." : "Connect this Mac to Veetbot to choose a folder.") {}
+                    HairlineDivider()
+                    SettingsRow(icon: "bell", title: "Allow notifications",
+                                detail: "Veetbot uses notifications to receive files on this Mac.") {}
                 }
             }
             #else
@@ -712,41 +731,24 @@ public struct ConnectionSettingsView: View {
             #endif
 
         case .mcpServers:
-            SettingsCard(
-                title: "MCP Servers",
-                summary: "Connect Veetbot to the tools other services offer over MCP.",
-                systemImage: "puzzlepiece.extension",
-                tint: AppTheme.tealText
-            ) {
-                if model.isConfigured {
-                    MCPServerSettingsSection()
-                } else {
-                    Text("Connect this app to Veetbot before adding MCP servers.")
-                        .veetType(.ui)
-                        .foregroundColor(AppTheme.inkSoft)
-                }
+            if model.isConfigured {
+                MCPServerSettingsSection()
+                    .environmentObject(mcpSettings)
+            } else {
+                Text("Connect this app to Veetbot before adding MCP servers.")
             }
 
         case .integrationKeys:
-            SettingsCard(
-                title: "Integration keys",
-                summary: "Store keys securely for approved integrations.",
-                systemImage: "key.fill",
-                tint: AppTheme.tealText
-            ) {
-                if model.isConfigured {
-                    IntegrationKeysSettingsSection(api: model.currentAPIClient)
-                } else {
-                    Text("Connect this app to Veetbot before managing integration keys.")
-                }
+            if model.isConfigured {
+                IntegrationKeysSettingsSection(api: model.currentAPIClient)
+            } else {
+                Text("Connect this app to Veetbot before managing integration keys.")
             }
 
         case .notifications:
             SettingsCard(
                 title: "Notifications",
-                summary: "The devices your Veetbot notifies when an approval, a question or a report is waiting.",
-                systemImage: "bell",
-                tint: AppTheme.tealText
+                summary: "Get notified when an approval, question or report is waiting."
             ) {
                 if model.isConfigured {
                     NotificationDevicesSection(model: notificationSettings, chat: model)
@@ -760,15 +762,19 @@ public struct ConnectionSettingsView: View {
         case .appearance:
             SettingsCard(
                 title: "Appearance",
-                summary: "Saved on this device and applied at once.",
-                systemImage: "textformat",
-                tint: AppTheme.amberText
+                summary: "Saved on this device and applied at once."
             ) {
-                VStack(alignment: .leading, spacing: 16) {
-                    settingsField(
-                        title: "Theme",
-                        help: "System follows this device's light or dark setting."
-                    ) {
+                SettingsGroup(title: "Theme", icon: "paintpalette") {
+                    VStack(spacing: VeetSpace.s3) {
+                        HStack(spacing: VeetSpace.s3) {
+                            ForEach(AppThemePreference.allCases) { theme in
+                                Button { appearance.theme = theme } label: {
+                                    ThemeSample(theme: theme, selected: appearance.theme == theme)
+                                }
+                                .buttonStyle(.plain)
+                                .accessibilityHidden(true)
+                            }
+                        }
                         Picker("Theme", selection: $appearance.theme) {
                             ForEach(AppThemePreference.allCases) { theme in
                                 Text(theme.label).tag(theme)
@@ -776,99 +782,77 @@ public struct ConnectionSettingsView: View {
                         }
                         .labelsHidden()
                         .pickerStyle(.segmented)
-                        .frame(maxWidth: 320)
                         .accessibilityIdentifier("settings.appearance.theme")
+                        Text("System follows this device's light or dark setting.")
+                            .veetType(.meta).foregroundStyle(AppTheme.inkSoft)
                     }
-
-                    settingsField(
-                        title: "Text size",
-                        help: VeetType.Platform.current == .mac
-                            ? "Sizes conversation text and both panels. System uses the design's standard sizes."
-                            : "System follows the device accessibility setting."
-                    ) {
+                    .settingsInset()
+                }
+                SettingsGroup(title: "Conversation text", icon: "textformat") {
+                    SettingsRow(icon: "textformat.size", title: "Text size") {
                         Picker("Text size", selection: $appearance.textSize) {
-                            ForEach(AppTextSize.allCases) { size in
-                                Text(size.label).tag(size)
-                            }
+                            ForEach(AppTextSize.allCases) { size in Text(size.label).tag(size) }
                         }
-                        .labelsHidden()
-                        .settingsPickerStyle()
+                        .labelsHidden().pickerStyle(.menu)
                     }
-
-                    settingsField(
-                        title: "Typeface",
-                        help: "Changes conversation text. Panels keep the system face; code remains monospaced."
-                    ) {
+                    HairlineDivider()
+                    SettingsRow(icon: "textformat", title: "Typeface") {
                         Picker("Typeface", selection: $appearance.fontStyle) {
-                            ForEach(AppFontStyle.allCases) { style in
-                                Text(style.label).tag(style)
-                            }
+                            ForEach(AppFontStyle.allCases) { style in Text(style.label).tag(style) }
                         }
-                        .labelsHidden()
-                        .settingsPickerStyle()
+                        .labelsHidden().pickerStyle(.menu)
                     }
-
-                    VStack(alignment: .leading, spacing: 6) {
-                        Text("Preview")
-                            .veetType(.meta, weight: .semibold)
-                            .foregroundColor(AppTheme.inkSoft)
-                        Text("The quick brown fox meets a helpful bot.")
-                            .veetType(.ui)
-                            .foregroundColor(AppTheme.ink)
-                        Text("Clear, comfortable, and ready to work.")
-                            .veetType(.meta)
-                            .foregroundColor(AppTheme.inkSoft)
+                }
+                SettingsGroup(title: "Preview", icon: "message") {
+                    VStack(alignment: .leading, spacing: VeetSpace.s2) {
+                        Text("The quick brown fox meets a helpful bot.").transcriptBody()
+                        Text("Panels keep the system face. Code stays monospaced.")
+                            .veetType(.meta).foregroundStyle(AppTheme.inkSoft)
+                        Text(VeetType.Platform.current == .mac
+                            ? "Text size also scales both panels on this Mac."
+                            : "System follows the device accessibility setting.")
+                            .veetType(.meta).foregroundStyle(AppTheme.inkSoft)
                     }
-                    .padding(14)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .background(
-                        RoundedRectangle(cornerRadius: 12, style: .continuous).fill(AppTheme.paperDeep)
-                    )
+                    .settingsInset()
                 }
             }
 
         case .dataAndPrivacy:
             SettingsCard(
-                title: "Data & Privacy",
-                summary: "A quick view of what this client keeps on the device.",
-                systemImage: "lock.shield",
-                tint: AppTheme.tealText
+                title: "Data & privacy",
+                summary: "A quick view of what this client keeps on the device."
             ) {
-                VStack(alignment: .leading, spacing: 14) {
-                    SettingsInfoRow(
-                        icon: "key.fill",
-                        title: "Credential",
-                        detail: "The bearer token is device-local and protected by Keychain."
-                    )
-                    SettingsInfoRow(
-                        icon: "textformat.size",
-                        title: "Preferences",
-                        detail: "Text size, typeface, and the server address stay on this device."
-                    )
-                    SettingsInfoRow(
-                        icon: "info.circle.fill",
-                        title: "Client build",
-                        detail: ClientBuildIdentity.current.displayName
-                    )
-
-                    SettingsInfoRow(
-                        icon: "clock.arrow.circlepath",
-                        title: "Local history",
-                        detail: "A cache of the server's chats, reconciled when this app connects."
-                    )
-
-                    if model.isConfigured {
+                SettingsGroup(title: "Stored on this device", icon: "internaldrive") {
+                    SettingsRow(icon: "key", title: "Credential", detail: "Keychain protects the bearer token on this device.") {}
+                    HairlineDivider()
+                    SettingsRow(icon: "textformat.size", title: "Preferences",
+                                detail: "Text size, typeface and the server address stay on this device.") {}
+                    HairlineDivider()
+                    SettingsRow(icon: "clock.arrow.circlepath", title: "Local history",
+                                detail: "Cached chats sync with the server when Veetbot connects.") {}
+                }
+                if model.isConfigured {
+                    SettingsGroup(title: "Manage data", icon: "checkmark.shield") {
+                        clearCacheControl.settingsInset()
                         HairlineDivider()
-                        clearCacheControl
-                        Button(role: .destructive) {
-                            forgetConnection()
-                        } label: {
+                        Button { confirmingForget = true } label: {
                             Label("Forget saved connection", systemImage: "trash")
                         }
-                        .buttonStyle(QuietCapsuleButtonStyle(tint: AppTheme.red))
+                        .buttonStyle(QuietCapsuleButtonStyle())
+                        .settingsInset()
                         .disabled(isSaving)
+                        .confirmationDialog("Forget saved connection?", isPresented: $confirmingForget) {
+                            Button("Forget connection", role: .destructive) { forgetConnection() }
+                        } message: {
+                            Text("Remove the saved address and token from this device. You’ll need to connect again.")
+                        }
                     }
                 }
+                HStack {
+                    Text("Client build")
+                    Text(ClientBuildIdentity.current.displayName)
+                }
+                .veetType(.meta).foregroundStyle(AppTheme.inkSoft)
             }
         }
     }
@@ -880,19 +864,14 @@ public struct ConnectionSettingsView: View {
     private var smsIntegrationSection: some View {
         #if os(iOS)
         SettingsCard(
-            title: "SMS Integration",
-            summary: "Let Veetbot prepare texts you send from this iPhone.",
-            systemImage: "message",
-            tint: AppTheme.tealText
+            title: "SMS integration",
+            summary: "Let Veetbot prepare texts you send from this \(deviceName)."
         ) {
-            VStack(alignment: .leading, spacing: 16) {
-                settingsField(
-                    title: "Send texts from this iPhone",
-                    help:
-                        "Veetbot opens the Messages compose sheet with the text prepared. Nothing is sent until you tap Send."
-                ) {
+            SettingsGroup(title: "Messages", icon: "message") {
+                SettingsRow(icon: deviceName.lowercased(), title: "Send texts from this \(deviceName)",
+                            detail: smsIntegration.integrationEnabled ? "On · Open a prepared draft in Messages." : "Off · Veetbot can’t prepare texts on this device.") {
                     Toggle(
-                        "Send texts from this iPhone",
+                        "Send texts from this \(deviceName)",
                         isOn: $smsIntegration.integrationEnabled
                     )
                     .labelsHidden()
@@ -901,12 +880,13 @@ public struct ConnectionSettingsView: View {
                         model.requestDeviceCapabilityRegistration()
                     }
                 }
-                SettingsInfoRow(
-                    icon: "hand.tap.fill",
-                    title: "You approve every message",
-                    detail:
-                        "The recipient and the text appear in the system compose sheet before anything is sent."
-                )
+            }
+            SettingsGroup(title: "Your approval", icon: "checkmark.shield") {
+                SettingsRow(icon: "person.crop.circle", title: "Review the recipient and message",
+                            detail: "Check or edit the draft in Messages before sending it.") {}
+                HairlineDivider()
+                SettingsRow(icon: "paperplane", title: "You send every message",
+                            detail: "Nothing is sent until you tap Send on your \(deviceName).") {}
             }
         }
         #else
@@ -916,38 +896,21 @@ public struct ConnectionSettingsView: View {
 
     /// Where this device talks to, and when the token last worked.
     private var connectionStatusRows: some View {
-        VStack(alignment: .leading, spacing: 0) {
-            statusRow("Server") {
-                Text(model.baseURL?.absoluteString ?? "").veetMono().textSelection(.enabled)
-            }
-            HairlineDivider()
-            statusRow("Token") {
-                Text(["Saved in Keychain", ConnectionVerification.phrase(for: model.lastVerifiedAt, now: Date())]
-                    .compactMap { $0 }.joined(separator: " · "))
-            }
-            HairlineDivider()
-            statusRow("Status") {
+        A2Group {
+            SettingsRow(icon: "network", title: "Server", detail: model.baseURL?.absoluteString, tint: AppTheme.tealText) {
                 if model.requiresReauthentication {
                     Label("The server rejected the token", systemImage: "exclamationmark.triangle")
-                        .foregroundColor(AppTheme.red)
-                } else {
-                    Label("Connected", systemImage: "checkmark").foregroundColor(AppTheme.ink)
+                        .veetType(.meta).foregroundColor(AppTheme.red)
+                } else if let phrase = ConnectionVerification.phrase(for: model.lastVerifiedAt, now: Date()) {
+                    Label(phrase, systemImage: "checkmark.circle")
+                        .veetType(.meta).foregroundColor(AppTheme.tealText)
                 }
             }
+            .textSelection(.enabled)
+            HairlineDivider()
+            SettingsRow(icon: "key", title: "Bearer token", detail: "Saved in Keychain on this device.") {}
         }
-        .a2Card()
-        .accessibilityElement(children: .contain)
         .accessibilityIdentifier("settings.connection.status")
-    }
-
-    private func statusRow<Value: View>(_ key: String, @ViewBuilder value: () -> Value) -> some View {
-        HStack(alignment: .firstTextBaseline, spacing: 12) {
-            Text(key).foregroundColor(AppTheme.inkSoft).frame(width: 72, alignment: .leading)
-            value().frame(maxWidth: .infinity, alignment: .leading)
-        }
-        .veetType(.ui)
-        .padding(.horizontal, 14)
-        .padding(.vertical, 10)
     }
 
     /// Clearing asks first, in place: Clear in red, Keep beside it.
@@ -981,93 +944,182 @@ public struct ConnectionSettingsView: View {
         }
     }
 
-    private func settingsField<Content: View>(
-        title: String,
-        help: String,
-        @ViewBuilder content: () -> Content
-    ) -> some View {
-        VStack(alignment: .leading, spacing: 7) {
-            Text(title)
-                .veetType(.meta, weight: .semibold)
-                .foregroundColor(AppTheme.inkSoft)
-            content()
-                .frame(maxWidth: .infinity, alignment: .leading)
-            Text(help)
-                .veetType(.meta)
-                .foregroundColor(AppTheme.inkSoft)
-                .fixedSize(horizontal: false, vertical: true)
+    private func continueWebsiteSignIn() {
+        defer { pendingSignIn = nil }
+        guard !websiteAccessBlocked, let pendingSignIn else { return }
+        switch pendingSignIn {
+        case .device: model.beginDeviceSignIn(websiteURL: websiteURL)
+        case .remote: addWebsiteAccess()
         }
     }
 
-    private func websiteProfileRow(_ profile: BrowserProfileView) -> some View {
-        HStack(alignment: .center, spacing: 12) {
-            Image(systemName: "globe")
+    @ViewBuilder private var websiteHandoff: some View {
+        if let authenticationLaunchURL = model.websiteAuthenticationLaunchURL {
+            VStack(alignment: .leading, spacing: 10) {
+                Label("Secure login ready", systemImage: "lock.shield.fill")
+                    .veetType(.ui, weight: .semibold)
+                    .foregroundColor(AppTheme.tealText)
+                Text(
+                    "Continue in your web browser, then use the remote-browser image to sign in. Keep that page open—reloading or copying its one-time link requires starting over."
+                )
+                .veetType(.meta)
                 .foregroundColor(AppTheme.inkSoft)
-                .accessibilityHidden(true)
-            VStack(alignment: .leading, spacing: 4) {
-                Text(profile.allowedOrigins.joined(separator: ", "))
-                    .veetMono()
-                    .foregroundColor(AppTheme.ink)
-                Text(profile.status.displayName)
-                    .veetType(.meta)
-                    .foregroundColor(profile.status == .needsUser ? AppTheme.amberText : AppTheme.inkSoft)
-                // ADR-0251 decision 6: connecting this chat is its own action;
-                // the device default for new chats stays a separate control.
-                if forChat, model.selectedSessionID != nil, profile.status == .ready {
-                    if model.connectedWebsiteProfileID == profile.id {
-                        Label("Connected to this chat", systemImage: "link")
-                            .veetType(.meta, weight: .semibold)
-                            .foregroundColor(AppTheme.tealText)
-                    } else {
-                        Button("Use in this chat") {
-                            Task { await model.connectWebsiteToSelectedChat(profile.id) }
-                        }
-                        .buttonStyle(SecondaryCapsuleButtonStyle())
-                        .disabled(model.isManagingWebsiteAccess)
-                        .accessibilityIdentifier("website-access.use-in-chat.\(profile.id.uuidString)")
+                .fixedSize(horizontal: false, vertical: true)
+                Button {
+                    openWebsiteAuthentication(authenticationLaunchURL)
+                } label: {
+                    Label("Continue in web browser", systemImage: "safari")
+                }
+                .primaryCapsule()
+            }
+            .padding(14)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(
+                RoundedRectangle(cornerRadius: 12, style: .continuous).fill(AppTheme.paperDeep)
+            )
+        }
+
+        if let authentication = model.browserAuthentication {
+            HairlineDivider()
+            let controls = Group {
+                Label(
+                    authentication.status.displayName,
+                    systemImage: authentication.status.systemImage
+                )
+                .veetType(.meta, weight: .semibold)
+                .foregroundColor(AppTheme.inkSoft)
+                if !authentication.status.isTerminal {
+                    Button("Check login status") {
+                        Task { await model.refreshBrowserAuthentication() }
                     }
+                    .buttonStyle(SecondaryCapsuleButtonStyle())
+                    .disabled(model.isManagingWebsiteAccess)
                 }
-            }
-            Spacer(minLength: 8)
-            if WebsiteAccessActions.offersSignInAgain(profile.status) {
-                Button("Sign in again") {
-                    Task { await model.beginSignIn(profile: profile) }
-                }
-                .buttonStyle(SecondaryCapsuleButtonStyle())
-                .disabled(model.isManagingWebsiteAccess)
-                .accessibilityIdentifier("website-access.sign-in-again.\(profile.id.uuidString)")
-            }
-            if WebsiteAccessActions.offersDeviceSignIn(profile) {
-                Button("Use this device") {
-                    model.beginDeviceSignIn(profile: profile)
-                }
-                .buttonStyle(QuietCapsuleButtonStyle())
-                .disabled(model.isManagingWebsiteAccess)
-                .accessibilityIdentifier("website-access.sign-in-device.\(profile.id.uuidString)")
-            }
-            if profile.status == .ready {
-                if model.selectedBrowserProfileID == profile.id {
-                    Label("Used for new chats", systemImage: "checkmark.circle.fill")
-                        .veetType(.meta, weight: .semibold)
-                        .foregroundColor(AppTheme.tealText)
-                } else {
-                    Button("Use for new chats") {
-                        Task { await model.selectBrowserProfile(profile.id) }
+                if authentication.status != .ready {
+                    Button("Start over") {
+                        Task { await model.cancelWebsiteAccessSetup() }
                     }
                     .buttonStyle(QuietCapsuleButtonStyle())
                     .disabled(model.isManagingWebsiteAccess)
                 }
             }
-            Button(role: .destructive) {
-                Task { await model.removeBrowserProfile(profile.id) }
-            } label: {
-                Image(systemName: "trash")
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: VeetSpace.s3) { controls }.fixedSize()
+                VStack(alignment: .leading, spacing: VeetSpace.s2) { controls }
             }
-            .buttonStyle(QuietIconButtonStyle())
-            .accessibilityLabel("Remove")
-            .disabled(model.isManagingWebsiteAccess)
+            if !authentication.status.isTerminal {
+                Text(
+                    "Finish signing in on the secure browser page, return here, and check the status. Start over if the page was closed, reloaded, or expired."
+                )
+                .veetType(.meta)
+                .foregroundColor(AppTheme.inkSoft)
+                .fixedSize(horizontal: false, vertical: true)
+            }
         }
-        .padding(.vertical, 6)
+    }
+
+    private func websiteProfileRow(_ profile: BrowserProfileView) -> some View {
+        let attention = SettingsReadiness(profile.status) == .attention
+        let expanded = websiteDetails == profile.id
+        let origins = profile.allowedOrigins.joined(separator: ", ")
+        return VStack(alignment: .leading, spacing: VeetSpace.s2) {
+            HStack(spacing: VeetSpace.s2) {
+                Button {
+                    websiteDetails = expanded ? nil : profile.id
+                } label: {
+                    HStack(spacing: VeetSpace.s3) {
+                        SettingsMark(icon: "globe")
+                        VStack(alignment: .leading, spacing: VeetSpace.s1) {
+                            Text(origins).veetType(.dense, weight: .medium)
+                                .fixedSize(horizontal: false, vertical: true)
+                            if let mode = profile.lastSignInMode {
+                                Label(mode == .device ? "This device" : "Remote browser",
+                                      systemImage: mode == .device ? "desktopcomputer" : "globe")
+                                    .veetType(.meta).foregroundStyle(AppTheme.inkSoft)
+                            }
+                            if attention {
+                                Text(profile.status.settingsReason)
+                                    .veetType(.meta).foregroundStyle(AppTheme.amberText)
+                                    .fixedSize(horizontal: false, vertical: true)
+                            }
+                        }
+                        Spacer(minLength: 0)
+                        Image(systemName: expanded ? "chevron.down" : "chevron.right")
+                            .veetIcon(.small).foregroundStyle(AppTheme.inkFaint)
+                    }
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityIdentifier("website-access.details.\(profile.id.uuidString)")
+                if usesGroupSidebar && profile.status == .ready { websiteDefault(profile) }
+            }
+            if !usesGroupSidebar && profile.status == .ready { websiteDefault(profile) }
+            // ADR-0251 decision 6: connecting this chat is its own action;
+            // the device default for new chats stays a separate control.
+            if forChat, model.selectedSessionID != nil, profile.status == .ready {
+                if model.connectedWebsiteProfileID == profile.id {
+                    Label("Connected to this chat", systemImage: "link")
+                        .veetType(.meta, weight: .semibold)
+                        .foregroundColor(AppTheme.tealText)
+                } else {
+                    Button("Use in this chat") {
+                        Task { await model.connectWebsiteToSelectedChat(profile.id) }
+                    }
+                    .buttonStyle(SecondaryCapsuleButtonStyle())
+                    .disabled(model.isManagingWebsiteAccess)
+                    .accessibilityIdentifier("website-access.use-in-chat.\(profile.id.uuidString)")
+                }
+            }
+            if attention || expanded {
+                ViewThatFits(in: .horizontal) {
+                    HStack(spacing: VeetSpace.s2) { websiteActions(profile) }.fixedSize()
+                    VStack(alignment: .leading, spacing: VeetSpace.s2) { websiteActions(profile) }
+                }
+            }
+        }
+        .settingsInset()
+        .background(attention ? AppTheme.amberWash : Color.clear)
+        .overlay(alignment: .bottom) { HairlineDivider().accessibilityHidden(true) }
+    }
+
+    @ViewBuilder private func websiteDefault(_ profile: BrowserProfileView) -> some View {
+        if profile.status == .ready {
+            if model.selectedBrowserProfileID == profile.id {
+                Label("Default for new chats", systemImage: "checkmark.circle.fill")
+                    .veetType(.meta, weight: .semibold)
+                    .foregroundColor(AppTheme.tealText)
+            } else {
+                Button("Use for new chats") {
+                    Task { await model.selectBrowserProfile(profile.id) }
+                }
+                .buttonStyle(QuietCapsuleButtonStyle(tint: AppTheme.tealText))
+                .disabled(model.isManagingWebsiteAccess)
+            }
+        }
+    }
+
+    @ViewBuilder private func websiteActions(_ profile: BrowserProfileView) -> some View {
+        if WebsiteAccessActions.offersSignInAgain(profile.status) {
+            Button("Sign in again") {
+                Task { await model.beginSignIn(profile: profile) }
+            }
+            .buttonStyle(SecondaryCapsuleButtonStyle())
+            .disabled(model.isManagingWebsiteAccess)
+            .accessibilityIdentifier("website-access.sign-in-again.\(profile.id.uuidString)")
+        }
+        if WebsiteAccessActions.offersDeviceSignIn(profile) {
+            Button("Use this device") {
+                model.beginDeviceSignIn(profile: profile)
+            }
+            .buttonStyle(QuietCapsuleButtonStyle())
+            .disabled(model.isManagingWebsiteAccess)
+            .accessibilityIdentifier("website-access.sign-in-device.\(profile.id.uuidString)")
+        }
+        if websiteDetails == profile.id || profile.status == .revoked {
+            Button("Remove") { removingWebsite = profile }
+                .buttonStyle(QuietCapsuleButtonStyle())
+                .disabled(model.isManagingWebsiteAccess)
+        }
     }
 
     private var connectionAction: some View {
@@ -1169,6 +1221,15 @@ extension View {
 }
 
 extension BrowserProfileStatus {
+    var settingsReason: String {
+        switch self {
+        case .authenticationRequired: return "Sign in to restore access to this website."
+        case .needsUser: return "The website needs you to finish signing in or verify your identity."
+        case .revoked: return "Access was revoked. Remove this login and add the website again."
+        case .provisioning, .ready: return displayName
+        }
+    }
+
     var displayName: String {
         switch self {
         case .provisioning: return "Provisioning"
@@ -1212,9 +1273,7 @@ private struct ModelSettingsCard: View {
     var body: some View {
         SettingsCard(
             title: "Models",
-            summary: "Choose the models Veetbot uses to chat and to form memories.",
-            systemImage: "cpu",
-            tint: AppTheme.tealText
+            summary: "Choose how Veetbot responds in chat and forms memories."
         ) {
             if isConfigured {
                 VStack(alignment: .leading, spacing: 16) {
@@ -1237,6 +1296,7 @@ private struct ModelSettingsCard: View {
                                 .disabled(!modelSettings.isEditable)
                                 .accessibilityIdentifier("settings.models.chat.model")
                             }
+                            HairlineDivider()
                             modelRow("Reasoning") {
                                 Picker("Chat reasoning", selection: chatEffortSelection) {
                                     ForEach(modelSettings.chatEffortPickerValues, id: \.self) { effort in
@@ -1271,6 +1331,7 @@ private struct ModelSettingsCard: View {
                                 .disabled(!modelSettings.isEditable)
                                 .accessibilityIdentifier("settings.models.memory.model")
                             }
+                            HairlineDivider()
                             modelRow("Reasoning") {
                                 Picker("Memory reasoning", selection: memoryEffortSelection) {
                                     ForEach(modelSettings.memoryEffortPickerValues, id: \.self) { effort in
@@ -1343,11 +1404,12 @@ private struct ModelSettingsCard: View {
     private func modelGroup<Content: View>(
         title: String,
         footnote: String,
-        @ViewBuilder content: () -> Content
+        @ViewBuilder content: @escaping () -> Content
     ) -> some View {
-        VStack(alignment: .leading, spacing: 10) {
-            A2SectionHeading(title: title)
-            content()
+        VStack(alignment: .leading, spacing: VeetSpace.s2) {
+            SettingsGroup(title: title, icon: title == "Chat" ? "message" : "clock.arrow.circlepath") {
+                content()
+            }
             Text(footnote)
                 .veetType(.meta)
                 .foregroundColor(AppTheme.inkSoft)
@@ -1359,13 +1421,9 @@ private struct ModelSettingsCard: View {
         _ label: String,
         @ViewBuilder content: () -> Content
     ) -> some View {
-        HStack(spacing: 12) {
-            Text(label)
-                .veetType(.ui)
-                .foregroundColor(AppTheme.inkSoft)
-                .frame(width: 96, alignment: .leading)
-            content()
-                .frame(maxWidth: .infinity, alignment: .leading)
+        let control = content()
+        return SettingsRow(icon: label == "Model" ? "cpu" : "wand.and.stars", title: label) {
+            control
         }
     }
 }
@@ -1373,79 +1431,44 @@ private struct ModelSettingsCard: View {
 private struct SettingsCard<Content: View>: View {
     let title: String
     let summary: String
-    let systemImage: String
-    let tint: Color
-    let content: Content
-
-    init(
-        title: String,
-        summary: String,
-        systemImage: String,
-        tint: Color,
-        @ViewBuilder content: () -> Content
-    ) {
-        self.title = title
-        self.summary = summary
-        self.systemImage = systemImage
-        self.tint = tint
-        self.content = content()
-    }
+    @ViewBuilder let content: () -> Content
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 18) {
-            HStack(alignment: .firstTextBaseline, spacing: 10) {
-                Image(systemName: systemImage)
-                    .foregroundColor(tint)
-                    .accessibilityHidden(true)
-                VStack(alignment: .leading, spacing: 3) {
-                    Text(title)
-                        .veetType(.title)
-                        .foregroundColor(AppTheme.ink)
-                    Text(summary)
-                        .veetType(.meta)
-                        .foregroundColor(AppTheme.inkSoft)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
-            }
-            content
+        VStack(alignment: .leading, spacing: VeetSpace.s5) {
+            SettingsPageHeader(title: title, summary: summary)
+            content()
         }
-        .padding(20)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .a2Card()
     }
 }
 
-private struct SettingsInfoRow: View {
-    let icon: String
-    let title: String
-    let detail: String
+private struct ThemeSample: View {
+    let theme: AppThemePreference
+    let selected: Bool
 
     var body: some View {
-        HStack(alignment: .top, spacing: 11) {
-            Image(systemName: icon)
-                .foregroundColor(AppTheme.inkSoft)
-                .frame(width: 20)
-                .accessibilityHidden(true)
-            VStack(alignment: .leading, spacing: 2) {
-                Text(title)
-                    .veetType(.ui, weight: .semibold)
-                    .foregroundColor(AppTheme.ink)
-                Text(detail)
-                    .veetType(.meta)
-                    .foregroundColor(AppTheme.inkSoft)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
+        HStack(spacing: 0) {
+            if theme != .dark { sample.environment(\.colorScheme, .light) }
+            if theme != .light { sample.environment(\.colorScheme, .dark) }
         }
+        .frame(height: 72)
+        .clipShape(RoundedRectangle(cornerRadius: 8))
+        .overlay(RoundedRectangle(cornerRadius: 8).stroke(selected ? AppTheme.teal : AppTheme.hairline, lineWidth: selected ? 2 : 1))
     }
-}
 
-extension View {
-    @ViewBuilder
-    fileprivate func settingsPickerStyle() -> some View {
-        #if os(macOS)
-        pickerStyle(.segmented)
-        #else
-        pickerStyle(.menu)
-        #endif
+    private var sample: some View {
+        HStack(spacing: 0) {
+            AppTheme.tealWash.frame(width: 12)
+            VStack(alignment: .trailing, spacing: VeetSpace.s1) {
+                Capsule().fill(AppTheme.tealText).frame(height: 3)
+                Capsule().fill(AppTheme.hairlineStrong).frame(height: 3)
+                Capsule().fill(AppTheme.tealFill).frame(width: 12, height: 6)
+            }
+            .padding(VeetSpace.s2)
+        }
+        .background(AppTheme.surface)
+        .clipShape(RoundedRectangle(cornerRadius: 4))
+        .padding(VeetSpace.s2)
+        .background(AppTheme.paperDeep)
     }
 }
