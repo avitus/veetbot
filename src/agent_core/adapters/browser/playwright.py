@@ -192,6 +192,8 @@ ACTION_TIMEOUT_MILLISECONDS = 30_000
 _CHALLENGE_POLL_SECONDS = 0.25
 # Leave the outer tool budget for validation, settling, and observation.
 CLICK_TIMEOUT_MILLISECONDS = 5_000
+# What Chromium calls a page script's own requests at its request guard.
+_SCRIPT_REQUEST_TYPES = ("Fetch", "XHR")
 # Headed Chromium lacks headless shell's new-window switch. A response policy
 # denies auxiliary browsing contexts while retaining normal sign-in capabilities.
 _POPUP_DENIAL_POLICY = (
@@ -620,8 +622,12 @@ class PythonPlaywrightRuntime:
         await self._document_session.send(
             "Fetch.enable",
             {
+                # A route handler sees only a request's first URL; this sees every
+                # redirect hop. Script requests are judged only during a
+                # navigation-only act (ADR-0386).
                 "patterns": [
-                    {"urlPattern": "*", "resourceType": "Document", "requestStage": "Request"}
+                    {"urlPattern": "*", "resourceType": kind, "requestStage": "Request"}
+                    for kind in ("Document", *_SCRIPT_REQUEST_TYPES)
                 ]
             },
         )
@@ -661,11 +667,24 @@ class PythonPlaywrightRuntime:
         return display_name
 
     async def _guard_document_request(self, event: dict[str, Any]) -> None:
-        """Check document redirects before dispatch, even when a CDN tunnel exists."""
+        """Check each redirect hop before dispatch, even when a CDN tunnel exists."""
         session = self._document_session
         if session is None:
             return
         url = str(event.get("request", {}).get("url", ""))
+        if event.get("resourceType") in _SCRIPT_REQUEST_TYPES:
+            # A refused script request leaves the page where it is, so it never
+            # counts as a refused navigation.
+            await self._answer_paused_request(
+                session,
+                event,
+                allowed=not self._navigation_only
+                or (
+                    event.get("request", {}).get("method") in {"GET", "HEAD"}
+                    and self._inside_document_fence(url)
+                ),
+            )
+            return
         frame_id = event.get("frameId")
         main_frame = frame_id == self._main_frame_id
         fenced_out = not self._inside_document_fence(url) or (
@@ -680,6 +699,12 @@ class PythonPlaywrightRuntime:
         if not allowed and main_frame:
             self._disallowed_navigation = True
             self._fence_refused_page = self._fence_refused_page or fenced_out
+        await self._answer_paused_request(session, event, allowed=allowed)
+
+    async def _answer_paused_request(
+        self, session: CDPSession, event: dict[str, Any], *, allowed: bool
+    ) -> None:
+        """Continue or refuse one request Chromium paused before dispatch."""
         parameters = {"requestId": event["requestId"]}
         if not allowed:
             parameters["errorReason"] = "BlockedByClient"
@@ -748,7 +773,9 @@ class PythonPlaywrightRuntime:
             or request.resource_type == "ping"
             or (
                 request.resource_type in {"xhr", "fetch"}
-                and not self._inside_document_fence(request.url)
+                and (
+                    not self._inside_document_fence(request.url) or not _from_top_document(request)
+                )
             )
         ):
             allowed = False
@@ -2193,6 +2220,18 @@ def _request_frame(request: Request) -> Frame | None:
         return request.frame
     except PlaywrightError:
         return None
+
+
+def _from_top_document(request: Request) -> bool:
+    """Whether the page's own document, or its worker, sent a script request.
+
+    A cross-site or sandboxed frame runs in a process the page's CDP session
+    cannot pause, so nothing would check where its request is redirected
+    (ADR-0386).
+    """
+
+    frame = _request_frame(request)
+    return frame is not None and frame.parent_frame is None
 
 
 async def _release_guards(guards: list[JSHandle]) -> bool:

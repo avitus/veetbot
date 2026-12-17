@@ -58,6 +58,46 @@ async def test_each_document_hop_is_checked_before_dispatch(
     assert runtime._disallowed_navigation is (not allowed and frame_id == "main")
 
 
+@pytest.mark.parametrize("kind", ["Fetch", "XHR"])
+@pytest.mark.parametrize(
+    ("navigation_only", "method", "url", "allowed"),
+    [
+        (True, "GET", "https://site.example/chapter/2", True),
+        (True, "GET", "https://site.example/inbox", False),
+        (True, "GET", "https://outside.example/leak", False),
+        (True, "POST", "https://site.example/chapter/2", False),
+        (False, "POST", "https://outside.example/inbox", True),
+    ],
+)
+async def test_script_request_hops_stay_inside_a_navigation_only_act(
+    kind: str, navigation_only: bool, method: str, url: str, allowed: bool
+) -> None:
+    """ADR-0386: a refused script request is not a refused page navigation."""
+    runtime = PythonPlaywrightRuntime()
+    runtime._allowed_origins = ("https://site.example",)
+    runtime._main_frame_id = "main"
+    session = DocumentSession()
+    runtime._document_session = session  # type: ignore[assignment]
+    runtime._navigation_only = navigation_only
+    if navigation_only:
+        runtime._document_fence = (frozenset({"https://site.example"}), "/")
+
+    await runtime._guard_document_request(
+        {
+            "requestId": "hop",
+            "frameId": "main",
+            "resourceType": kind,
+            "request": {"url": url, "method": method},
+        }
+    )
+
+    assert [name for name, _ in session.commands] == [
+        "Fetch.continueRequest" if allowed else "Fetch.failRequest"
+    ]
+    assert not runtime._disallowed_navigation
+    assert not runtime._fence_refused_page
+
+
 @dataclass
 class ResourceRoute:
     """Capture a browser request decision without performing network I/O."""

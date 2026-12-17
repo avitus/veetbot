@@ -255,7 +255,6 @@ RESEARCH_NOT_COVERED_REASONS: frozenset[str] = frozenset(
         "profile_unavailable",
         "observation_unavailable",
         "outside_profile_origin",
-        "not_navigation",
         "policy_changed",
         "facts_unavailable",
         "outside_origin",

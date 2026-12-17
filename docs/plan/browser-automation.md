@@ -1220,7 +1220,10 @@ configured owner's interactive chat. Both the worker and the browser apply
 They exclude forms, typing, downloads and named consequences. Only this
 constraint admits the exact inert anchor placeholders listed in the ADR.
 The runtime also limits routed requests to GET and HEAD, blocks pings and
-checks fetch and XHR against the document fence during the action.
+checks fetch and XHR against the document fence during the action, at the
+first URL and at every redirect hop. Fetch and XHR from embedded frames
+are refused until the action ends, because a frame in its own process escapes the
+hop check.
 A refusal names a closed,
 content-free reason, `browser.research.<reason>`. The approval record keeps it
 as `research_not_covered`.

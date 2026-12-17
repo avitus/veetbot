@@ -13,6 +13,10 @@ from collections.abc import Callable
 from typing import Any
 
 import pytest
+from starlette.applications import Starlette
+from starlette.requests import Request
+from starlette.responses import HTMLResponse, RedirectResponse, Response
+from starlette.routing import Route
 
 from agent_core.domain.browser import (
     BrowserAction,
@@ -26,6 +30,7 @@ from agent_core.domain.browser import (
     browser_origin,
 )
 from agent_core.domain.browser_act_views import describe_browser_action, task_grant_view_coverage
+from tests.real_browser_support import RealBrowserRuntime, local_https_site, require_real_browser
 from tests.unit.test_browser_playwright import (
     GRANT_NOW,
     _click_named,
@@ -774,11 +779,6 @@ async def test_the_worker_selects_only_in_a_select_and_checks_only_a_check_box()
 async def test_owner_follow_constraint_rechecks_live_x_target(changed: bool) -> None:
     from datetime import timedelta
 
-    from starlette.applications import Starlette
-    from starlette.requests import Request
-    from starlette.responses import HTMLResponse
-    from starlette.routing import Route
-
     from agent_core.domain.browser import BrowserDispatchConstraint
     from tests.real_browser_support import (
         RealBrowserRuntime,
@@ -863,3 +863,117 @@ async def test_read_navigation_opens_an_in_page_selector_without_sending_a_write
         )
         assert third.title == "Third"
         assert left == []
+
+
+@pytest.mark.parametrize("headed", [False, True])
+@pytest.mark.parametrize("sender", ["fetch", "xhr", "frame", "sandbox", "worker"])
+async def test_read_navigation_checks_each_script_request_redirect(
+    sender: str, headed: bool
+) -> None:
+    """ADR-0386: the script-request fence holds at every hop, not only the first URL."""
+    require_real_browser()
+    reached: list[str] = []
+
+    async def hop(request: Request) -> Response:
+        return RedirectResponse(request.query_params["to"], status_code=302)
+
+    async def record(request: Request) -> Response:
+        reached.append(request.url.path)
+        return Response("read")
+
+    async def widget(request: Request) -> Response:
+        del request
+        return HTMLResponse(
+            """<!doctype html><title>Widget</title><script>
+            addEventListener('message', async event => {
+              for (const to of event.data)
+                await fetch('https://site.test/hop?to=' + encodeURIComponent(to),
+                  {mode: 'no-cors'}).catch(() => null);
+              parent.postMessage('done', '*');
+            });</script>"""
+        )
+
+    async def worker(request: Request) -> Response:
+        del request
+        return Response(
+            """onmessage = async event => {
+              for (const to of event.data)
+                await fetch('/hop?to=' + encodeURIComponent(to)).catch(() => null);
+              postMessage('done');
+            };""",
+            media_type="text/javascript",
+        )
+
+    async def index(request: Request) -> Response:
+        del request
+        return HTMLResponse(
+            """<!doctype html><title>Index</title>
+            <a href="javascript:void(0);" onclick="read()">Chapter one</a>
+            <iframe src="https://widget.test/widget"></iframe>
+            <iframe src="/widget" sandbox="allow-scripts"></iframe>
+            <script>
+            const targets = ['/inbox', 'https://outside.test/leak', '/chapter'];
+            const send = {
+              fetch: to => fetch('/hop?to=' + encodeURIComponent(to)).catch(() => null),
+              xhr: to => new Promise(done => {
+                const request = new XMLHttpRequest();
+                request.onloadend = done;
+                request.open('GET', '/hop?to=' + encodeURIComponent(to));
+                request.send();
+              }),
+            };
+            addEventListener('message', () => { document.title = 'Read'; });
+            async function read() {
+              const sender = '"""
+            + sender
+            + """';
+              if (sender === 'frame' || sender === 'sandbox') {
+                frames[sender === 'frame' ? 0 : 1].postMessage(targets, '*');
+                return;
+              }
+              if (sender === 'worker') {
+                const worker = new Worker('/worker.js');
+                worker.onmessage = () => { document.title = 'Read'; };
+                worker.postMessage(targets);
+                return;
+              }
+              for (const to of targets) await send[sender](to);
+              document.title = 'Read';
+            }
+            </script>"""
+        )
+
+    app = Starlette(
+        routes=[
+            Route("/lesson/1", index),
+            Route("/widget", widget),
+            Route("/worker.js", worker),
+            Route("/hop", hop),
+            Route("/inbox", record),
+            Route("/chapter", record),
+        ]
+    )
+    async with local_https_site(app) as site:
+        site.relay.targets["widget.test:443"] = site.relay.targets["site.test:443"]
+        runtime = RealBrowserRuntime()
+        await runtime.start(site.proxy_url, (site.origin,), headed=headed)
+        try:
+            page = await runtime.navigate(site.url("/lesson/1"))
+            # Outside a navigation-only act the page's own requests are untouched.
+            await runtime._current_page().evaluate("fetch('/hop?to=/inbox').then(() => null)")
+            assert reached == ["/inbox"]
+            reached.clear()
+            await runtime.act(
+                _click_named(page, "Chapter one"),
+                constraint=lesson_constraint(
+                    grant_kind="research", path_prefix=None, navigation_only=True
+                ),
+                now=GRANT_NOW,
+            )
+            await runtime._current_page().wait_for_function("document.title === 'Read'")
+            # A frame can run in a process the page guard cannot see, so its
+            # script requests are refused during the act.
+            assert reached == ([] if sender in {"frame", "sandbox"} else ["/chapter"])
+            assert "outside.test:443" not in site.relay.refused
+        finally:
+            await runtime.close()

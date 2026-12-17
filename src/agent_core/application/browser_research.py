@@ -200,6 +200,11 @@ class BrowserResearchAuthorizer:
             card_activity=card_activity,
             navigation_only=navigation_only,
         )
+        if covered.reason == "not_navigation":
+            # An earlier release rejects a whole approval record whose reason it
+            # does not know, so a rollback could neither show, resolve nor expire
+            # it. Keep the code that release gave the same action (ADR-0386).
+            return _refused("turn_not_browser_only" if other else "link_outside_prefix")
         if not covered.covered:
             return _refused(covered.reason or "facts_unavailable")
         current = await self._policy.evaluate(

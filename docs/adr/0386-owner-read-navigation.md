@@ -32,8 +32,13 @@ Opaque or compound targets and executable destinations get no exception.
 
 Both worker and isolated browser check the control. The runtime additionally
 blocks non-GET/HEAD routed requests, hyperlink pings and off-site or sensitive
-fetch and XHR requests while the click runs and settles. Keep the document
-fence and download refusal. No new authority covers typing, forms, sensitive
+fetch and XHR requests while the click runs and settles. It checks fetch and
+XHR at the first URL and again at every redirect hop, because a route handler
+never sees a hop: a hop inside the fence continues and any other is refused.
+A cross-site or sandboxed frame can run in a process that check cannot reach,
+so fetch and XHR from every embedded frame are refused during the click. An
+embedded viewer that loads its content by script may stay empty after one.
+Keep the document fence and download refusal. No new authority covers typing, forms, sensitive
 paths, uploads, payments or other identified consequences. Existing browser
 request approvals keep their original scope and lifetime.
 
@@ -41,13 +46,19 @@ This is a conservative classification. A site can assign side effects to a
 GET or schedule work after a click settles. No page signal proves server
 behavior. Unknown buttons, incomplete evidence and unsupported targets keep
 their approval checks. Preserve the reason a website request offer was
-unavailable as a closed code on the private approval record.
+unavailable as a closed code on the private approval record. A research
+refusal under the navigation-only rule keeps the code the previous release
+gave the same action, `turn_not_browser_only` after a mixed read and
+`link_outside_prefix` for an inert placeholder. That release rejects a record
+whose reason it does not know, so a new code would leave pending approvals
+unreadable and unexpired after a rollback. It ignores the new field.
 
 ## Verification and rollback
 
 Exercise a 63-item collection, a tool read between pages, actual dispatch
 counts and refusals for writes, private input and unsafe destinations. Check
-the live browser against a selector with a POST handler and an executable
-link. Setting `BROWSER_RESEARCH_ENABLED=0` disables research permission
+the live browser against a selector with a POST handler, an executable link
+and fetch, XHR and embedded-frame requests that redirect to a sensitive path
+or another site. Setting `BROWSER_RESEARCH_ENABLED=0` disables research permission
 and website request offers. Reverting this change restores the previous
 browser-only rule.

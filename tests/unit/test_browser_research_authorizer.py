@@ -303,3 +303,62 @@ async def test_owner_script_and_table_read_keep_navigation_for_a_whole_collectio
         assert result.dispatch_constraint.origins == (origin,)
         assert result.authorization_view is not None
         assert result.authorization_view["element_name"] == f"Volume {index}"
+
+
+@pytest.mark.parametrize("mixed_read", [True, False])
+async def test_a_navigation_refusal_is_stored_in_words_an_earlier_release_reads(
+    mixed_read: bool,
+) -> None:
+    """A rollback reads pending approvals with the earlier closed list, so a
+    refusal ADR-0386 adds keeps the code that release gave the same action."""
+    from agent_core.domain.browser_task_grants import RESEARCH_NOT_COVERED_REASONS
+
+    link = BrowserTargetFacts(same_origin=False)
+    page = snapshot(
+        name="Reveal answer",
+        facts=None
+        if mixed_read
+        else BrowserElementFacts(
+            field_kind=BrowserFieldKind.NONE, inert_link=True, link_target=link
+        ),
+    )
+    h = await harness(with_grant=False)
+    h.provider.snapshots[SESSION] = page
+    principal = owner().model_copy(update={"scopes": {"browser.profile.read", "approval.resolve"}})
+    current = run()
+    async with h.uow_factory() as uow:
+        await uow.runs.create(current)
+        seed = await uow.events.append(
+            NewEvent(
+                session_id=SESSION,
+                run_id=RUN,
+                event_type="user.message.created",
+                actor_type="principal",
+                actor_id=principal.principal_id,
+                payload={"content": "Read the collection."},
+            )
+        )
+    names = {"browser.act", "records.read"} if mixed_read else {"browser.act"}
+    result = await BrowserResearchAuthorizer(
+        bookkeeping_owner=owner(),
+        provider=h.provider,
+        uow_factory=h.uow_factory,
+        policy=h.policy,
+        now=lambda: WHEN,
+    ).authorize(
+        action=proposed(),
+        decision=decision(),
+        principal=principal,
+        run=current.model_copy(update={"seed_event_sequence": seed.sequence}),
+        agent_version=current.agent_version,
+        action_deadline=WHEN + timedelta(seconds=30),
+        turn=AuthorizationTurn(
+            newest_user_trust=TrustLevel.USER,
+            tool_names=frozenset(names),
+            read_only_tools=frozenset({"records.read"}),
+        ),
+    )
+    expected = "turn_not_browser_only" if mixed_read else "link_outside_prefix"
+    assert not result.allowed
+    assert result.reason_code == f"browser.research.{expected}"
+    assert "not_navigation" not in RESEARCH_NOT_COVERED_REASONS
