@@ -588,7 +588,12 @@ run cannot take a live lease whose run still needs it and is refused as
 `tool.browser.profile_unavailable`. Later calls of the attempt, including one
 resumed after its approval, reuse the lease while it outlives the call; the
 provider drops a lease the service no longer honours or does not answer for,
-and an expired lease is replaced.
+and an expired lease is replaced. The acquisition is the attempt's as well
+(ADR-0387): a call that ends while it is in flight, as its timeout ends it,
+leaves the request running, and the attempt's next call waits for that request
+instead of sending another. The provider ends it when the run ends, when
+another attempt needs the profile, and sixty seconds after it started; a lease
+that arrives unclaimed is closed with the run.
 
 Every hosted browser is headed and shares one container, so the service
 admits at most three at once (ADR-0145): each lease and each remote ceremony
@@ -1492,7 +1497,8 @@ profile, provider reference, run, attempt and requested lease expiry; a lost
 response reattaches to the existing lease. Exponential backoff with jitter waits
 0.25–0.5 seconds, then 0.5–1 second. All attempts and sleeps share the original
 tool/run deadlines and cancellation; no exhausted deadline permits another
-attempt. Authentication, profile contention/revocation, invalid responses and
+attempt. A started attempt is not cut at the call deadline: the provider keeps
+it for the run attempt within its own bounds (ADR-0387). Authentication, profile contention/revocation, invalid responses and
 permanent failures stop immediately. Content-free acquisition diagnostics retain
 each attempt. This policy wraps only acquisition and never replays navigation,
 observation, actions, uploads, renewal or closure. Existing invocation accounting
@@ -2591,7 +2597,8 @@ URL structure are mandatory; post IDs deduplicate evidence. Up to six empty or
 stale-read retries wait one second and recheck bounds before dispatch. A home
 navigation that only timed out is repeated at most twice, likewise bounded: the
 first call also acquires and verifies the signed-in browser, which can leave the
-page load too little of its allowance. Exhausted startup recovery stays final.
+page load too little of its allowance. A repeat joins the browser the call
+before it was starting (ADR-0387). Exhausted startup recovery stays final.
 The empty home shell cannot complete collection. A window of only unseen unlinked articles
 (an ad, or an incomplete or ambiguous link walk) is scrolled past, never reread;
 excerpt digests recognize it. Repeated content ends with an explicit

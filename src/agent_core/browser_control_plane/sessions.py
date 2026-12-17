@@ -336,25 +336,38 @@ class HostedProfileSessionService:
                     raise BrowserProviderError(
                         "tool.browser.authentication_required", retryable=False
                     )
-                async with asyncio.timeout(
-                    min(
-                        self._verification_seconds,
-                        max(0.0, (expires_at - self._now()).total_seconds()),
-                    )
-                ):
-                    evidence = await runtime.load_page_evidence(
-                        definition.origin + definition.protected_path,
-                        on_stage=_VerificationLoad("with_session").enter,
-                    )
-                    if (
-                        not evidence.on_allowed_origin
-                        or evidence.challenge_visible
-                        or evidence.security_challenge_seen
-                        or not await self._confirms_site(definition, runtime)
-                    ):
-                        raise BrowserProviderError(
-                            "tool.browser.authentication_required", retryable=False
+                load = _VerificationLoad("with_session")
+                began = asyncio.get_running_loop().time()
+                try:
+                    async with asyncio.timeout(
+                        min(
+                            self._verification_seconds,
+                            max(0.0, (expires_at - self._now()).total_seconds()),
                         )
+                    ):
+                        evidence = await runtime.load_page_evidence(
+                            definition.origin + definition.protected_path,
+                            on_stage=load.enter,
+                        )
+                        load.enter(BrowserVerificationStage.CAPTURE)
+                        if (
+                            not evidence.on_allowed_origin
+                            or evidence.challenge_visible
+                            or evidence.security_challenge_seen
+                            or not await self._confirms_site(definition, runtime)
+                        ):
+                            raise BrowserProviderError(
+                                "tool.browser.authentication_required", retryable=False
+                            )
+                except (TimeoutError, asyncio.CancelledError):
+                    # Its budget or its caller ended the check: a stage name and
+                    # a number are the whole record, as for a device (ADR-0387).
+                    _LOGGER.warning(
+                        "lease verification did not finish (%s) after %.1f s",
+                        load.stage.value,
+                        asyncio.get_running_loop().time() - began,
+                    )
+                    raise
             async with self._lock:
                 current = await self._owned_metadata(profile_id, principal, provider_ref)
                 if (

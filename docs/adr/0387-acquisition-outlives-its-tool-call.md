@@ -1,0 +1,63 @@
+# ADR-0387. A started browser acquisition outlives the tool call that began it
+
+- Status: Proposed. The owner authorized implementation on 2026-12-17.
+- Amends ADR-0177. ADRs 0127, 0128, 0147 and 0175 keep their rules: no
+  verification, admission, lease, tool or policy rule changes. No gate moves.
+
+## Context
+
+A lease belongs to the run attempt, never to one tool call. Its acquisition
+did not: the first browser call's thirty-second timeout also covered the
+browser launch and the isolated service's account check, and ADR-0177 cut a
+started attempt at that deadline. The page load then had whatever was left.
+
+Production records for the scheduled X briefing show the first call taking
+about 8 seconds in early October, 16 after the account check arrived, 20 in
+November and 24 to 29 in early December. It timed out on 2026-11-12, 11-13
+and 12-03 with the acquisition complete and the page load starved. On
+2026-12-17 the acquisition alone outlasted the call three times. Each repeat
+closed the starting browser and began again under the same limit, so the
+bounded repeats of a timed-out home navigation could not succeed.
+
+## Decision
+
+The hosted provider owns one acquisition per run attempt. A call that ends
+while it is in flight, as a timeout ends it, leaves it running. The same
+attempt's next call waits for that request and sends no second one. The
+request is unchanged, so the service sees one acquire and one browser.
+
+The provider ends the kept acquisition when the run ends, when another
+attempt or an ended run's successor needs the profile, when it closes, and
+at 60 seconds from its start: a launch and the service's thirty-second
+check, twice over. Ending it cancels the request, and the service then
+closes the browser as it does today. A lease that arrives unclaimed is
+closed with the run. While a live run's browser is starting, another run is
+refused as `tool.browser.profile_unavailable`, as for a live lease. A kept
+acquisition that failed is discarded and the next call starts a new one.
+
+ADR-0177's policy still starts at most three attempts, none after the call
+or run deadline, with the same backoff and cancellation checks. It no longer
+cuts a started attempt at the call deadline; the provider's bounds above do.
+The call that timed out still reports `tool.timeout`. No tool timeout,
+version, budget or model-visible result changes.
+
+A lease check that its budget or caller ends logs the stage it reached and
+its seconds, the vocabulary ADR-0128 allows a device verification.
+
+## Consequences
+
+The account check can use its own thirty seconds instead of what the first
+page load leaves it, and a repeat spends its time on the page. A page that
+never passes the check within the service's budget still fails; the stage
+record says where. The slowdown itself is not explained by this change: the
+browser launch more than doubled across every site over the same weeks,
+which points at the host and is investigated separately.
+
+## Verification
+
+Unit tests cancel a call during acquisition and require one request, the
+lease on the next call, cancellation when the run ends or another attempt
+arrives, closure of an unclaimed lease, refusal of another live run, and a
+fresh start after a failed kept acquisition. The policy tests require no
+attempt after the deadline and no cut of a started one. A service test
+requires the stage record. No production run has exercised this yet.

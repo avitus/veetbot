@@ -428,6 +428,160 @@ async def test_cancelled_navigation_does_not_retire_the_hosted_lease() -> None:
     assert sessions.sequence == [1]
 
 
+@dataclass
+class SlowAcquisitionSessions(FakeSessions):
+    """Hold acquisition open, as a slow browser start and account check do."""
+
+    started: asyncio.Event = field(default_factory=asyncio.Event)
+    gate: asyncio.Event = field(default_factory=asyncio.Event)
+    calls: int = 0
+    cancelled: int = 0
+    failures: list[BrowserProviderError] = field(default_factory=list)
+
+    async def acquire(
+        self,
+        profile_id: UUID,
+        owner: Principal,
+        provider_ref: str,
+        *,
+        run_id: UUID,
+        attempt_number: int,
+        deadline_at: datetime,
+    ) -> BrowserLease:
+        self.calls += 1
+        self.started.set()
+        try:
+            await self.gate.wait()
+        except asyncio.CancelledError:
+            self.cancelled += 1
+            raise
+        if self.failures:
+            raise self.failures.pop(0)
+        return await super().acquire(
+            profile_id,
+            owner,
+            provider_ref,
+            run_id=run_id,
+            attempt_number=attempt_number,
+            deadline_at=deadline_at,
+        )
+
+
+async def _time_out_the_first_call(
+    provider: HostedBrowserProvider, sessions: SlowAcquisitionSessions
+) -> None:
+    """Start an acquisition and cancel its tool call, as the call's timeout does."""
+
+    call = asyncio.create_task(provider.bind_execution(call_at(NOW)))
+    await sessions.started.wait()
+    call.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await call
+
+
+async def _settled(sessions: SlowAcquisitionSessions) -> None:
+    """Let the acquisition no call is waiting for finish."""
+
+    sessions.gate.set()
+    for _ in range(10):
+        await asyncio.sleep(0)
+
+
+async def test_an_acquisition_outlives_the_tool_call_that_started_it() -> None:
+    """ADR-0387: the lease is the run attempt's, so a call's timeout keeps its start."""
+
+    sessions = SlowAcquisitionSessions()
+    provider = ready_provider(sessions)
+
+    await _time_out_the_first_call(provider, sessions)
+    assert sessions.cancelled == 0
+    assert provider.holds_lease
+
+    retry = asyncio.create_task(provider.bind_execution(call_at(NOW + timedelta(seconds=31))))
+    await asyncio.sleep(0)
+    sessions.gate.set()
+    await retry
+    await provider.navigate("https://example.org/lesson")
+
+    # The repeated call joined the browser already starting; it began no second one.
+    assert sessions.calls == 1
+    assert sessions.acquisitions == [(PROFILE_ID, RUN_ID, 1)]
+    assert sessions.closes == []
+
+
+async def test_a_run_that_ends_stops_the_acquisition_no_call_is_waiting_for() -> None:
+    sessions = SlowAcquisitionSessions()
+    provider = ready_provider(sessions)
+    await _time_out_the_first_call(provider, sessions)
+
+    await provider.release_run(RUN_ID)
+
+    assert sessions.cancelled == 1
+    assert not provider.holds_lease
+
+
+async def test_lease_upkeep_closes_a_lease_acquired_after_its_run_ended() -> None:
+    sessions = SlowAcquisitionSessions()
+    states = {RUN_ID: BrowserRunState.RUNNING}
+    provider = ready_provider(sessions, run_state=run_states(states))
+    await _time_out_the_first_call(provider, sessions)
+    await _settled(sessions)
+
+    await provider.maintain_leases()
+    assert sessions.closes == []
+    states[RUN_ID] = BrowserRunState.ENDED
+    await provider.maintain_leases()
+
+    assert sessions.closes == [lease_ref(1)]
+    assert not provider.holds_lease
+
+
+async def test_a_failed_unattended_acquisition_does_not_fail_the_next_call() -> None:
+    sessions = SlowAcquisitionSessions(
+        failures=[BrowserProviderError("tool.browser.provider_unavailable", retryable=True)]
+    )
+    provider = ready_provider(sessions)
+    await _time_out_the_first_call(provider, sessions)
+    await _settled(sessions)
+
+    await provider.bind_execution(call_at(NOW + timedelta(seconds=31)))
+
+    assert sessions.calls == 2
+    assert sessions.acquisitions == [(PROFILE_ID, RUN_ID, 1)]
+
+
+async def test_a_new_run_attempt_replaces_the_acquisition_of_the_attempt_before() -> None:
+    sessions = SlowAcquisitionSessions()
+    provider = ready_provider(sessions)
+    await _time_out_the_first_call(provider, sessions)
+
+    sessions.gate.set()
+    await provider.bind_execution(replace(call_at(NOW), attempt_number=2))
+
+    assert sessions.cancelled == 1
+    assert sessions.acquisitions == [(PROFILE_ID, RUN_ID, 2)]
+
+
+async def test_another_run_waits_for_a_run_whose_browser_is_still_starting() -> None:
+    other = UUID("00000000-0000-0000-0000-0000000000e9")
+    sessions = SlowAcquisitionSessions()
+    states = {RUN_ID: BrowserRunState.RUNNING, other: BrowserRunState.RUNNING}
+    provider = ready_provider(sessions, run_state=run_states(states))
+    await _time_out_the_first_call(provider, sessions)
+
+    with pytest.raises(BrowserProviderError) as refused:
+        await provider.bind_execution(call_at(NOW, run_id=other))
+    assert refused.value.reason_code == "tool.browser.profile_unavailable"
+    assert sessions.cancelled == 0
+
+    states[RUN_ID] = BrowserRunState.ENDED
+    sessions.gate.set()
+    await provider.bind_execution(call_at(NOW, run_id=other))
+
+    assert sessions.cancelled == 1
+    assert sessions.acquisitions == [(PROFILE_ID, other, 1)]
+
+
 async def test_navigation_required_keeps_the_ready_profile_lease_for_navigation() -> None:
     """Navigate after a blank-page read without reacquiring or closing the lease."""
 
