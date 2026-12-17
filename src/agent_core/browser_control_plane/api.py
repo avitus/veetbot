@@ -773,6 +773,11 @@ def _snapshot_response(
         response["region_coverage"] = None
     if snapshot.facts is not None:
         response["facts"] = snapshot.facts.model_dump(mode="json")
+        if request is None or request.headers.get("X-Veetbot-Browser-Inert-Links") != "1":
+            # An older worker drops every fact on the page over one field it does
+            # not know, and with them the grants it could still honor (ADR-0386).
+            for element in response["facts"]["elements"].values():
+                element.pop("inert_link", None)
     return response
 
 

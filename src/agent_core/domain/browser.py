@@ -942,7 +942,7 @@ class BrowserDispatchConstraint(BaseModel):
             self.grant_kind != "research" or self.origins != ("https://secure.chase.com",)
         ):
             valid = False
-        if self.navigation_only and self.grant_kind != "research":
+        if self.navigation_only and (self.grant_kind != "research" or self.card_activity_only):
             valid = False
         if self.free_text and self.grant_kind != "request":
             valid = False

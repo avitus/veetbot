@@ -38,6 +38,11 @@ never sees a hop: a hop inside the fence continues and any other is refused.
 A cross-site or sandboxed frame can run in a process that check cannot reach,
 so fetch and XHR from every embedded frame are refused during the click. An
 embedded viewer that loads its content by script may stay empty after one.
+A request keeps the fence it started under for all its hops, including one
+answered after the click, and a request from before the click never meets that
+click's fence. One browser remembers up to 4,096 such requests and refuses new
+ones past that. ADR-0300 card activity stays closed after an outside read and
+never combines with this rule.
 Keep the document fence and download refusal. No new authority covers typing, forms, sensitive
 paths, uploads, payments or other identified consequences. Existing browser
 request approvals keep their original scope and lifetime.
@@ -52,6 +57,9 @@ gave the same action, `turn_not_browser_only` after a mixed read and
 `link_outside_prefix` for an inert placeholder. That release rejects a record
 whose reason it does not know, so a new code would leave pending approvals
 unreadable and unexpired after a rollback. It ignores the new field.
+The browser service sends the inert-placeholder fact only to a worker that
+advertises it, since an older worker discards every fact on a page that names
+one it does not know.
 
 ## Verification and rollback
 

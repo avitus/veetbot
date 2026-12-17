@@ -85,6 +85,7 @@ async def test_script_request_hops_stay_inside_a_navigation_only_act(
     await runtime._guard_document_request(
         {
             "requestId": "hop",
+            "networkId": "request",
             "frameId": "main",
             "resourceType": kind,
             "request": {"url": url, "method": method},

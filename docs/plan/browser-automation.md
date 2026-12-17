@@ -1222,8 +1222,10 @@ constraint admits the exact inert anchor placeholders listed in the ADR.
 The runtime also limits routed requests to GET and HEAD, blocks pings and
 checks fetch and XHR against the document fence during the action, at the
 first URL and at every redirect hop. Fetch and XHR from embedded frames
-are refused until the action ends, because a frame in its own process escapes the
-hop check.
+are refused until the action ends, because a frame in its own process escapes
+the hop check. A request keeps the fence it started under, so a redirect
+answered after the action is still checked against that action. The card
+activity permission stays closed after an outside read.
 A refusal names a closed,
 content-free reason, `browser.research.<reason>`. The approval record keeps it
 as `research_not_covered`.
@@ -1948,6 +1950,8 @@ shadow coverage as version 1. Version-1 providers remain unchanged. Canonical
 snapshots, ordinary page text, controls and action facts remain intact. This
 keeps older workers compatible while the browser service is upgraded first,
 including when application promotion fails and older workers continue running.
+Workers likewise advertise `X-Veetbot-Browser-Inert-Links: 1` to receive the
+`inert_link` fact (ADR-0386), which the service otherwise omits.
 
 ### Deterministic collection extraction (ADR-0161)
 

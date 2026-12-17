@@ -178,7 +178,13 @@ class BrowserResearchAuthorizer:
         card_activity = chase_card_activity(view.observation.url)
         if card_activity and seed.actor_type != "principal":
             return _refused("not_owner_seed")
-        navigation_only = bool(other) or (view.facts is not None and view.facts.inert_link)
+        if card_activity and other:
+            # ADR-0300: card activity is never covered after an outside read. Its
+            # data requests are not plain reads the navigation rule could admit.
+            return _refused("turn_not_browser_only")
+        navigation_only = not card_activity and (
+            bool(other) or (view.facts is not None and view.facts.inert_link)
+        )
         if (navigation_only or (bookkeeping and not card_activity)) and not (
             self._bookkeeping_owner is not None
             and owned_by(self._bookkeeping_owner, principal)

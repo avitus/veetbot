@@ -194,6 +194,10 @@ _CHALLENGE_POLL_SECONDS = 0.25
 CLICK_TIMEOUT_MILLISECONDS = 5_000
 # What Chromium calls a page script's own requests at its request guard.
 _SCRIPT_REQUEST_TYPES = ("Fetch", "XHR")
+# Script requests one browser may start during navigation-only acts. Each is
+# remembered, since its redirect can arrive at any later time; past this count
+# a new one is refused rather than let an unchecked redirect through.
+MAXIMUM_FENCED_SCRIPT_REQUESTS = 4_096
 # Headed Chromium lacks headless shell's new-window switch. A response policy
 # denies auxiliary browsing contexts while retaining normal sign-in capabilities.
 _POPUP_DENIAL_POLICY = (
@@ -552,6 +556,9 @@ class PythonPlaywrightRuntime:
         # every document load and ping must stay inside, and whether the fence
         # refused the page's own document (ADR-0129).
         self._navigation_only = False
+        # The fence each script request started under, by Chromium's network id,
+        # which its redirect hops share (ADR-0386).
+        self._script_request_fences: dict[str, tuple[frozenset[str], str | None]] = {}
         self._card_activity_fence = False
         # The origins and path prefix a grant-authorized act may load documents
         # in; a prefix of None (ADR-0302 request grant) allows any path.
@@ -676,13 +683,7 @@ class PythonPlaywrightRuntime:
             # A refused script request leaves the page where it is, so it never
             # counts as a refused navigation.
             await self._answer_paused_request(
-                session,
-                event,
-                allowed=not self._navigation_only
-                or (
-                    event.get("request", {}).get("method") in {"GET", "HEAD"}
-                    and self._inside_document_fence(url)
-                ),
+                session, event, allowed=self._script_hop_allowed(event, url)
             )
             return
         frame_id = event.get("frameId")
@@ -700,6 +701,26 @@ class PythonPlaywrightRuntime:
             self._disallowed_navigation = True
             self._fence_refused_page = self._fence_refused_page or fenced_out
         await self._answer_paused_request(session, event, allowed=allowed)
+
+    def _script_hop_allowed(self, event: dict[str, Any], url: str) -> bool:
+        """Judge one hop by the act its request started in, not the act now running.
+
+        A request outlives its act, so a later hop keeps the fence the first hop
+        met, and a request that met none is never held to a later act's fence.
+        """
+        network_id = str(event.get("networkId", ""))
+        if not event.get("redirectedRequestId") and self._navigation_only:
+            if (
+                not network_id
+                or self._document_fence is None
+                or len(self._script_request_fences) >= MAXIMUM_FENCED_SCRIPT_REQUESTS
+            ):
+                return False
+            self._script_request_fences[network_id] = self._document_fence
+        fence = self._script_request_fences.get(network_id)
+        return fence is None or (
+            event.get("request", {}).get("method") in {"GET", "HEAD"} and _inside_fence(url, fence)
+        )
 
     async def _answer_paused_request(
         self, session: CDPSession, event: dict[str, Any], *, allowed: bool
@@ -825,19 +846,7 @@ class PythonPlaywrightRuntime:
             # These controls operate inside the current SPA document. Neither
             # a document navigation nor a hyperlink ping is covered.
             return False
-        fence = self._document_fence
-        if fence is None:
-            return True
-        origins, path_prefix = fence
-        if _origin_or_none(url) not in origins:
-            return False
-        if path_prefix is None:
-            # ADR-0302: a request grant covers the login's sites, any path.
-            return True
-        path = urlsplit(url).path
-        return (
-            path_prefix == "/" or path_is_within_prefix(path, path_prefix)
-        ) and not path_is_sensitive(path)
+        return self._document_fence is None or _inside_fence(url, self._document_fence)
 
     async def _dismiss_dialog(self, dialog: Dialog) -> None:
         """Dismiss browser dialogs while recording unsaved-draft navigation cancellation."""
@@ -2220,6 +2229,21 @@ def _request_frame(request: Request) -> Frame | None:
         return request.frame
     except PlaywrightError:
         return None
+
+
+def _inside_fence(url: str, fence: tuple[frozenset[str], str | None]) -> bool:
+    """Whether ``url`` is on a fence's origins, inside its prefix and not sensitive."""
+
+    origins, path_prefix = fence
+    if _origin_or_none(url) not in origins:
+        return False
+    if path_prefix is None:
+        # ADR-0302: a request grant covers the login's sites, any path.
+        return True
+    path = urlsplit(url).path
+    return (
+        path_prefix == "/" or path_is_within_prefix(path, path_prefix)
+    ) and not path_is_sensitive(path)
 
 
 def _from_top_document(request: Request) -> bool:
