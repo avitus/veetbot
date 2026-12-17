@@ -7,6 +7,7 @@ import base64
 import hashlib
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
+from dataclasses import replace
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -28,9 +29,15 @@ from agent_core.domain.mcp import (
     MCPBridgeRenewal,
     MCPBridgeSignInStart,
     MCPBridgeStatus,
+    MCPCallResult,
     MCPDiscovery,
+    MCPRemoteTool,
+    ScriptedMCPResponse,
     ScriptedMCPServer,
 )
+from agent_core.mcp.mapping import map_discovered_tools
+from agent_core.tools.messages import message_for
+from tests.contract.support import tool_context
 from tests.gates.test_owner_mcp_servers_adr0255 import (
     CALLBACK,
     ENABLED,
@@ -41,6 +48,7 @@ from tests.gates.test_owner_mcp_servers_adr0255 import (
     _client,
     _composition,
     _signed_in,
+    _stored,
 )
 
 ORIGIN = "https://scalevp-mcp.com"
@@ -202,6 +210,7 @@ async def _svp(
     *,
     owner_settings: bool = True,
     clock: FixedClock | None = None,
+    script: ScriptedMCPServer | None = None,
 ) -> AsyncIterator[tuple[Composition, httpx.AsyncClient]]:
     grant = tmp_path / "credential.json"
     grant.write_text("{}", encoding="utf-8")
@@ -220,7 +229,9 @@ async def _svp(
                 "AGENT_SVP_ENABLED": "1",
                 "SVP_CREDENTIAL_FILE": str(grant),
             },
-            mcp_scripts={"svp_read": ScriptedMCPServer(name="svp_read", discovery=MCPDiscovery())},
+            mcp_scripts={
+                "svp_read": script or ScriptedMCPServer(name="svp_read", discovery=MCPDiscovery())
+            },
             **options,
         ) as composition,
         _client(composition) as client,
@@ -1451,3 +1462,164 @@ async def test_a_bridge_that_cannot_answer_is_asked_again(tmp_path: Path) -> Non
 
     assert waiting["signed_in_at"] is None
     assert row["signed_in_at"] == NOW.isoformat().replace("+00:00", "Z")
+
+
+# A refused grant is said, and shown, for what it is
+
+CALL = MCPRemoteTool(
+    name="call_operation",
+    description="Call one operation.",
+    input_schema={"type": "object", "properties": {}, "additionalProperties": False},
+)
+REFUSED_EVENT = "settings.mcp_servers.sign_in_refused"
+
+
+def _answering(*codes: str | None) -> ScriptedMCPServer:
+    """A bridge whose calls fail with these codes in turn; `None` is an answer."""
+    return ScriptedMCPServer(
+        name="svp_read",
+        discovery=MCPDiscovery(tools=(CALL,)),
+        responses=tuple(
+            ScriptedMCPResponse(
+                name="call_operation",
+                result=(
+                    MCPCallResult(content=("{}",))
+                    if code is None
+                    else MCPCallResult(
+                        is_error=True, content=(code,), structured={"effect_status": "not_applied"}
+                    )
+                ),
+            )
+            for code in codes
+        ),
+    )
+
+
+async def _caller(composition: Composition) -> Callable[[], Awaitable[Any]]:
+    """One prepared session's way to call the bridge through the runtime."""
+    session_id = await composition.sessions.create()
+    await composition.mcp.prepare(session_id, composition.principal)
+    stored = await _stored(composition, "svp_read")
+    assert stored is not None
+    spec = map_discovered_tools(stored, (CALL,)).accepted[0].spec
+    context = replace(tool_context(), session_id=session_id, tenant_id=TENANT)
+
+    async def call() -> Any:
+        return await composition.mcp.call_tool(context, spec, "call_operation", {})
+
+    return call
+
+
+async def _refusals(composition: Composition) -> int:
+    async with composition.uow_factory() as uow:
+        return len(await uow.process_events.list(REFUSED_EVENT))
+
+
+async def test_a_refused_grant_is_reported_as_an_ended_sign_in_and_shown_as_one(
+    tmp_path: Path,
+) -> None:
+    """Production, 2026-12-17: the grant had ended, the row said Ready, and the
+    model was told only that a credential was rejected."""
+    script = _answering("svp.sign_in_ended")
+    async with _svp(tmp_path, FakeBridge(), script=script) as (composition, client):
+        before = await _row(client)
+        result = await (await _caller(composition))()
+        after = await _row(client)
+
+    assert before == SVP_VIEW
+    assert result.failure is not None
+    assert result.failure.reason_code == "svp.sign_in_ended"
+    assert result.failure.retryable is False
+    told = message_for(result.failure.reason_code)
+    assert "Scale VP sign-in has ended" in told and "Settings" in told
+    assert after == {**SVP_VIEW, "status": "sign_in_required"}
+
+
+@pytest.mark.parametrize("code", ["svp.credential_rejected", "svp.provider_unavailable", None])
+async def test_only_an_ended_sign_in_marks_the_row(tmp_path: Path, code: str | None) -> None:
+    async with _svp(tmp_path, FakeBridge(), script=_answering(code)) as (composition, client):
+        await (await _caller(composition))()
+        row = await _row(client)
+        recorded = await _refusals(composition)
+
+    assert row == SVP_VIEW
+    assert recorded == 0
+
+
+async def test_a_renewal_clears_a_refusal_until_the_new_grant_is_refused(tmp_path: Path) -> None:
+    clock = FixedClock(NOW)
+    script = _answering("svp.sign_in_ended", "svp.sign_in_ended")
+    async with _svp(tmp_path, FakeBridge(), script=script, clock=clock) as (composition, client):
+        call = await _caller(composition)
+        await call()
+        clock.advance(timedelta(minutes=5))
+        await _renewed(client)
+        renewed = await _row(client)
+        clock.advance(timedelta(days=1))
+        await call()
+        refused_again = await _row(client)
+
+    assert renewed["status"] == "ready"
+    assert renewed["signed_in_at"] is not None
+    assert refused_again["status"] == "sign_in_required"
+
+
+async def test_a_refusal_is_recorded_once_for_a_sign_in(tmp_path: Path) -> None:
+    script = _answering("svp.sign_in_ended", "svp.sign_in_ended")
+    async with _svp(tmp_path, FakeBridge(), script=script) as (composition, client):
+        call = await _caller(composition)
+        await call()
+        await call()
+        recorded = await _refusals(composition)
+        row = await _row(client)
+
+    assert recorded == 1
+    assert row["status"] == "sign_in_required"
+
+
+async def test_a_call_that_began_before_a_renewal_is_not_held_against_it(tmp_path: Path) -> None:
+    clock = FixedClock(NOW)
+    async with _svp(tmp_path, FakeBridge(), clock=clock) as (composition, client):
+        service = composition.services.mcp_servers
+        assert isinstance(service, MCPServerSettingsService)
+        began = clock.now()
+        clock.advance(timedelta(seconds=30))
+        await _renewed(client)
+        # The old grant's refusal arrives after the renewal that replaced it.
+        await service.sign_in_refused(TENANT, "svp_read", called_at=began)
+        row = await _row(client)
+        recorded = await _refusals(composition)
+
+    assert row["status"] == "ready"
+    assert recorded == 0
+
+
+async def test_a_refusal_is_recorded_only_for_a_bridge(tmp_path: Path) -> None:
+    async with _svp(tmp_path, FakeBridge()) as (composition, client):
+        service = composition.services.mcp_servers
+        assert isinstance(service, MCPServerSettingsService)
+        created = await client.post(
+            "/v1/mcp-servers",
+            json={"server_id": "docs", "url": "https://mcp.example.com/mcp", "access": "changes"},
+        )
+        assert created.status_code == 201, created.text
+        await service.sign_in_refused(TENANT, "docs", called_at=NOW)
+        await service.sign_in_refused(TENANT, "unknown", called_at=NOW)
+        recorded = await _refusals(composition)
+
+    assert recorded == 0
+
+
+async def test_a_refusal_that_cannot_be_recorded_still_reaches_the_model(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async def broken(*_args: object, **_kwargs: object) -> None:
+        raise RuntimeError("the event log is down")
+
+    script = _answering("svp.sign_in_ended")
+    async with _svp(tmp_path, FakeBridge(), script=script) as (composition, _):
+        monkeypatch.setattr(composition.services.mcp_servers, "sign_in_refused", broken)
+        result = await (await _caller(composition))()
+
+    assert result.failure is not None
+    assert result.failure.reason_code == "svp.sign_in_ended"

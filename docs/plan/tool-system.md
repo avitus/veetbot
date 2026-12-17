@@ -2514,7 +2514,7 @@ hundred operations. A failure the model cannot correct crosses the pipe as an
 error result holding one fixed code and `effect_status: not_applied`:
 `svp.credential_invalid`, `svp.credential_rejected`, `svp.rate_limited`,
 `svp.provider_rejected`, `svp.provider_unavailable`, `svp.response_invalid`,
-`svp.response_too_large` and `svp.specification_invalid`. Tokens and the
+`svp.response_too_large`, `svp.sign_in_ended` and `svp.specification_invalid`. Tokens and the
 client secret are never included, and request lines are kept out of the
 child's standard error.
 
@@ -2546,10 +2546,23 @@ status after the grant is saved.
 
 **A sign-in lasts thirty days (ADR-0384).** The service ends a sign-in thirty
 days after it was made, however often the refresh token rotates. Three
-sign-ins ended on that day. A refresh after it is refused, the bridge fails
-with `svp.credential_rejected`, and the runtime gives the model
-`tool.server_unauthorized` with a fixed detail: the sign-in has ended and the
-owner renews it in Settings. Every other bridge failure is unchanged.
+sign-ins ended on that day. A refresh after it is refused, and the bridge
+fails with `svp.sign_in_ended`, a code a refused refresh alone produces. The
+model receives that code, whose fixed platform message says the sign-in has
+ended and that the owner renews it in Settings, on the `svp_read` row. The
+model reads the message for a failure's code, never the failure's detail, so
+the instruction has a code of its own. One request the service refuses with
+`401` or `403` is still `svp.credential_rejected`, which reaches the model as
+`tool.server_unauthorized`. Every other bridge failure is unchanged.
+
+The runtime reports each `svp.sign_in_ended` to the Settings service, which
+appends a content-free `settings.mcp_servers.sign_in_refused` process event
+keyed by tenant, server and the recorded sign-in time, or `unrecorded` for a
+grant the ceremony made. The row reads `sign_in_required` while that event
+exists for the sign-in recorded. A renewal recorded later has a new time and
+so no refusal; a refusal whose call began at or before a recorded sign-in
+time is dropped, because that renewal replaced the grant refused. The report
+is best-effort and never changes the call's result.
 
 **Renewal from Settings (ADR-0384).**
 [ADR-0384](../adr/0384-renew-scale-vp-sign-in-from-settings.md) lets the owner

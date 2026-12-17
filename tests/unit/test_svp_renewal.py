@@ -349,7 +349,7 @@ def test_a_running_server_adopts_the_renewed_grant(tmp_path: Path) -> None:
     path = _grant_file(tmp_path)
     refused = Service(token_status=400)
     store = CredentialStore(path, http=_http(refused), clock=lambda: NOW)
-    with pytest.raises(SvpError, match=r"^svp\.credential_rejected$"):
+    with pytest.raises(SvpError, match=r"^svp\.sign_in_ended$"):
         store.access_token()
 
     _complete(Service(), path)

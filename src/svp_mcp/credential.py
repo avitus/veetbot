@@ -297,11 +297,18 @@ class CredentialStore:
         # The replacement file is reserved before the refresh is spent: a
         # rotated token that could not be saved would end the grant.
         with replacement(self._path) as publish:
-            grant = oauth.refresh(
-                self._http,
-                oauth.Client(state["client_id"], state.get("client_secret")),
-                state["refresh_token"],
-            )
+            try:
+                grant = oauth.refresh(
+                    self._http,
+                    oauth.Client(state["client_id"], state.get("client_secret")),
+                    state["refresh_token"],
+                )
+            except SvpError as exc:
+                if exc.code != "svp.credential_rejected":
+                    raise
+                # The service refused the grant itself, not one request: no retry
+                # reads again, only a new sign-in does (ADR-0384).
+                raise SvpError("svp.sign_in_ended") from None
             updated = {
                 **state,
                 "access_token": grant.access_token,

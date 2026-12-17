@@ -210,7 +210,13 @@ def test_concurrent_holders_share_one_rotation(tmp_path: Path) -> None:
 
 @pytest.mark.parametrize(
     ("status", "code"),
-    [(400, "svp.credential_rejected"), (503, "svp.provider_unavailable")],
+    [
+        # A refused refresh ends the sign-in, which no retry or other request mends (ADR-0384).
+        (400, "svp.sign_in_ended"),
+        (401, "svp.sign_in_ended"),
+        (403, "svp.sign_in_ended"),
+        (503, "svp.provider_unavailable"),
+    ],
 )
 def test_a_failed_refresh_leaves_the_grant_untouched(
     tmp_path: Path, status: int, code: str

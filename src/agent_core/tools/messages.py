@@ -61,6 +61,10 @@ TOOL_MESSAGES: dict[str, str] = {
     "tool.outcome_unknown": "The outcome of this call is unknown. Do not repeat it.",
     "tool.server_unreachable": "The tool server is unavailable. Continue without this call.",
     "tool.server_unauthorized": "The tool server rejected its credential and is unavailable.",
+    "svp.sign_in_ended": (
+        "The Scale VP sign-in has ended, so Scale VP data cannot be read. Tell the owner to "
+        "renew it in Settings, under MCP servers, with Sign in on the svp_read row."
+    ),
     "final_cut.worker_update_required": (
         "The connected Mac worker and hosted editing connector need matching background-job "
         "support. Update and restart the Mac editing worker. The edit was not submitted."

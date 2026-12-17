@@ -165,6 +165,14 @@ class MCPBridgeSignIn(Protocol):
         ...
 
 
+class MCPSignInRefusals(Protocol):
+    """Where the runtime reports a first-party bridge whose grant was refused (ADR-0384)."""
+
+    async def sign_in_refused(self, tenant_id: str, server_id: str, *, called_at: datetime) -> None:
+        """Record an ended sign-in; `called_at` is when the refused call began."""
+        ...
+
+
 class MCPAccessTokens(Protocol):
     """The runtime's source of a current access token for a signed-in server."""
 

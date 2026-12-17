@@ -1,24 +1,33 @@
-"""The one Scale VP bridge failure the owner can act on (ADR-0384)."""
+"""The Scale VP bridge failures the platform tells apart (ADR-0384)."""
 
 from __future__ import annotations
 
 from agent_core.domain.mcp import MCPCallResult
 from agent_core.domain.tools import ToolFailure, ToolFailureKind, ToolSpec
 
+# The bridge's refresh was refused: the sign-in is over until the owner renews it.
+SIGN_IN_ENDED = "svp.sign_in_ended"
+
 
 def svp_failure(result: MCPCallResult, spec: ToolSpec) -> ToolFailure | None:
-    """Report a refused grant as an ended sign-in instead of a server error."""
-    if (
-        not result.is_error
-        or not spec.name.startswith("mcp.svp_read.")
-        or tuple(result.content) != ("svp.credential_rejected",)
-    ):
+    """Report an ended sign-in, or one refused request, instead of a server error."""
+    if not result.is_error or not spec.name.startswith("mcp.svp_read."):
         return None
-    return ToolFailure(
-        kind=ToolFailureKind.TRANSPORT,
-        reason_code="tool.server_unauthorized",
-        detail=(
-            "The Scale VP sign-in has ended. The owner renews it in Settings, under MCP servers."
-        ),
-        retryable=False,
-    )
+    code = tuple(result.content)
+    if code == (SIGN_IN_ENDED,):
+        # The model reads the platform's message for this code; it says where to renew.
+        return ToolFailure(
+            kind=ToolFailureKind.TRANSPORT,
+            reason_code=SIGN_IN_ENDED,
+            detail="The Scale VP service refused the bridge's grant; the sign-in has ended.",
+            retryable=False,
+        )
+    if code == ("svp.credential_rejected",):
+        # The service refused this request's token; the grant itself was not refused.
+        return ToolFailure(
+            kind=ToolFailureKind.TRANSPORT,
+            reason_code="tool.server_unauthorized",
+            detail="The Scale VP service refused the request's credential.",
+            retryable=False,
+        )
+    return None

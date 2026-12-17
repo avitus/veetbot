@@ -2543,8 +2543,9 @@ change which account chats and scheduled runs read as. The owner is alerted
 three days before the sign-in ends and again when it has. No file moves and
 no restart is needed. A grant made by the sign-in ceremony has no recorded
 sign-in time, so it is never warned about: renew it once in Settings after
-enabling this, and the alerts start from that renewal. A call that returns `svp.credential_rejected` means the
-sign-in has ended; renew it the same way. Without owner-added servers, or if
+enabling this, and the alerts start from that renewal. A call that fails with `svp.sign_in_ended` means the
+service has ended the sign-in: the row then reads Sign-in required, and renewing it the same way clears that.
+A ceremony run instead restores the grant but leaves the row reading Sign-in required until one renewal from Settings. Without owner-added servers, or if
 the file itself is lost, repeat steps 1 and 2 with a new file.
 
 The ceremony leaves no record of when its sign-in was made. If you replace the
