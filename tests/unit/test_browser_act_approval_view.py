@@ -94,6 +94,7 @@ def snapshot(
         ),
         facts=BrowserObservationFacts(
             revision="revision-7",
+            read_navigation=True,
             elements={
                 "revision-7:0": facts or BrowserElementFacts(field_kind=BrowserFieldKind.NONE)
             },

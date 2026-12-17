@@ -559,6 +559,7 @@ class PythonPlaywrightRuntime:
         # The fence each script request started under, by Chromium's network id,
         # which its redirect hops share (ADR-0386).
         self._script_request_fences: dict[str, tuple[frozenset[str], str | None]] = {}
+        self._script_requests_guarded = False
         self._card_activity_fence = False
         # The origins and path prefix a grant-authorized act may load documents
         # in; a prefix of None (ADR-0302 request grant) allows any path.
@@ -629,12 +630,8 @@ class PythonPlaywrightRuntime:
         await self._document_session.send(
             "Fetch.enable",
             {
-                # A route handler sees only a request's first URL; this sees every
-                # redirect hop. Script requests are judged only during a
-                # navigation-only act (ADR-0386).
                 "patterns": [
-                    {"urlPattern": "*", "resourceType": kind, "requestStage": "Request"}
-                    for kind in ("Document", *_SCRIPT_REQUEST_TYPES)
+                    {"urlPattern": "*", "resourceType": "Document", "requestStage": "Request"}
                 ]
             },
         )
@@ -672,6 +669,33 @@ class PythonPlaywrightRuntime:
             ) from exc
         self._virtual_display = display
         return display_name
+
+    async def _guard_script_requests(self) -> None:
+        """Pause script requests too, from the first navigation-only act on.
+
+        A route handler sees only a request's first URL; this guard sees every
+        redirect hop (ADR-0386). It stays on afterwards because a redirect can
+        outlive its act, and never starts in a browser that needs no such act,
+        whose script requests then do not depend on it answering.
+        """
+        if self._script_requests_guarded:
+            return
+        session = self._document_session
+        if session is None:
+            await self._refuse_grant()
+        try:
+            await session.send(
+                "Fetch.enable",
+                {
+                    "patterns": [
+                        {"urlPattern": "*", "resourceType": kind, "requestStage": "Request"}
+                        for kind in ("Document", *_SCRIPT_REQUEST_TYPES)
+                    ]
+                },
+            )
+        except PlaywrightError:
+            await self._refuse_grant()
+        self._script_requests_guarded = True
 
     async def _guard_document_request(self, event: dict[str, Any]) -> None:
         """Check each redirect hop before dispatch, even when a CDN tunnel exists."""
@@ -1440,7 +1464,9 @@ class PythonPlaywrightRuntime:
                     scan_limit_reached=scan_limit,
                 ),
             )
-            observation_facts = BrowserObservationFacts(revision=revision, elements=facts)
+            observation_facts = BrowserObservationFacts(
+                revision=revision, read_navigation=True, elements=facts
+            )
             regions = {f"{revision}:region:{i}": h for i, h in enumerate(region_handles)}
             if root is not None:
                 regions[f"{revision}:focus"] = root
@@ -1599,6 +1625,8 @@ class PythonPlaywrightRuntime:
         relied_copies: list[str] = []
         if constraint is not None:
             assert now is not None
+            if constraint.navigation_only:
+                await self._guard_script_requests()
             guard, relied_copies = await self._require_live_coverage(
                 page, handle, action, constraint, now=now
             )
@@ -2138,6 +2166,8 @@ class PythonPlaywrightRuntime:
             self._sign_in_entered = False
             self._main_frame_navigations = 0
             self._readiness_requests.reset()
+            self._script_request_fences = {}
+            self._script_requests_guarded = False
             self._document_fence = None
             self._navigation_only = False
             self._card_activity_fence = False

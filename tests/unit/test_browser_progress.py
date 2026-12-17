@@ -77,7 +77,7 @@ async def test_region_coverage_is_negotiated_for_older_workers(
 
 
 @pytest.mark.parametrize("capability", [None, "1", "unknown"])
-async def test_inert_link_facts_are_negotiated_for_older_workers(
+async def test_read_navigation_facts_are_negotiated_for_older_workers(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capability: str | None
 ) -> None:
     """ADR-0386: an older worker drops every fact on a page that names a fact it
@@ -92,14 +92,16 @@ async def test_inert_link_facts_are_negotiated_for_older_workers(
 
     sessions, runtime, lease = await leased(tmp_path)
     outside = BrowserTargetFacts(same_origin=False)
-    facts = BrowserObservationFacts(
-        revision="revision-1",
-        elements={
+    facts = BrowserObservationFacts.model_validate(
+        {"revision": "revision-1", "read_navigation": True, "elements": {}}
+    )
+    facts.elements.update(
+        {
             "revision-1:0": BrowserElementFacts(
                 field_kind=BrowserFieldKind.NONE, inert_link=True, link_target=outside
             ),
             "revision-1:1": BrowserElementFacts(field_kind=BrowserFieldKind.SEARCH),
-        },
+        }
     )
 
     async def observe() -> BrowserObservation:
@@ -111,13 +113,14 @@ async def test_inert_link_facts_are_negotiated_for_older_workers(
     monkeypatch.setattr(runtime, "facts", lambda revision: facts)
     headers = {"Authorization": f"Bearer {SERVICE_AUTH}"}
     if capability is not None:
-        headers["X-Veetbot-Browser-Inert-Links"] = capability
+        headers["X-Veetbot-Browser-Read-Navigation"] = capability
     async with _app(sessions) as client:
         response = await client.post(
             "/v1/browser-sessions:observe", headers=headers, json={"lease_ref": lease}
         )
     elements = response.json()["facts"]["elements"]
     assert ("inert_link" in elements["revision-1:0"]) is (capability == "1")
+    assert ("read_navigation" in response.json()["facts"]) is (capability == "1")
     # Without the fact the placeholder is what it always was: a link elsewhere.
     assert elements["revision-1:0"]["link_target"]["same_origin"] is False
     assert elements["revision-1:1"]["field_kind"] == "search"

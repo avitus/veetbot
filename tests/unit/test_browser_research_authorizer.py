@@ -305,29 +305,36 @@ async def test_owner_script_and_table_read_keep_navigation_for_a_whole_collectio
         assert result.authorization_view["element_name"] == f"Volume {index}"
 
 
-@pytest.mark.parametrize("card_page", [False, True])
+@pytest.mark.parametrize("page_kind", ["unknown_button", "card", "older_service"])
 @pytest.mark.parametrize("mixed_read", [True, False])
 async def test_a_navigation_refusal_is_stored_in_words_an_earlier_release_reads(
-    mixed_read: bool, card_page: bool
+    mixed_read: bool, page_kind: str
 ) -> None:
     """A rollback reads pending approvals with the earlier closed list, so a
     refusal ADR-0386 adds keeps the code that release gave the same action. Card
-    activity stays closed after an outside read (ADR-0300)."""
+    activity stays closed after an outside read (ADR-0300), and a browser service
+    that does not announce the rule would reject the act instead of checking it."""
     from agent_core.domain.browser_task_grants import RESEARCH_NOT_COVERED_REASONS
 
+    card_page = page_kind == "card"
     link = BrowserTargetFacts(same_origin=False)
     page = snapshot(
         url="https://secure.chase.com/web/auth/dashboard#/dashboard/transactions/123/CARD/BAC"
         if card_page
         else ORIGIN + "/lesson",
-        role="link" if card_page else "button",
-        name="See all transactions" if card_page else "Reveal answer",
+        role="button" if page_kind == "unknown_button" else "link",
+        name="Reveal answer" if page_kind == "unknown_button" else "See all transactions",
         facts=None
         if mixed_read
         else BrowserElementFacts(
             field_kind=BrowserFieldKind.NONE, inert_link=True, link_target=link
         ),
     )
+    if page_kind == "older_service":
+        assert page.facts is not None
+        page = page.model_copy(
+            update={"facts": page.facts.model_copy(update={"read_navigation": False})}
+        )
     origin = "https://secure.chase.com" if card_page else ORIGIN
     h = await harness(profile_update={"allowed_origins": (origin,)}, with_grant=False)
     h.provider.snapshots[SESSION] = page

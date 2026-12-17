@@ -167,9 +167,8 @@ class BrowserResearchAuthorizer:
                     return _refused("profile_unavailable")
         except (ValueError, NotFoundError):
             return _refused("profile_unavailable")
-        view = describe_browser_action(
-            browser_action, await browser_snapshot_in_session(self._provider, run.session_id)
-        )
+        page = await browser_snapshot_in_session(self._provider, run.session_id)
+        view = describe_browser_action(browser_action, page)
         if not view.described or view.observation is None or view.element is None:
             return _refused("observation_unavailable")
         origin = browser_origin(view.observation.url)
@@ -206,7 +205,10 @@ class BrowserResearchAuthorizer:
             card_activity=card_activity,
             navigation_only=navigation_only,
         )
-        if covered.reason == "not_navigation":
+        enforced = page is not None and page.facts is not None and page.facts.read_navigation
+        if covered.reason == "not_navigation" or (
+            covered.covered and navigation_only and not enforced
+        ):
             # An earlier release rejects a whole approval record whose reason it
             # does not know, so a rollback could neither show, resolve nor expire
             # it. Keep the code that release gave the same action (ADR-0386).

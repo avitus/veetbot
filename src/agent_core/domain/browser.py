@@ -843,6 +843,9 @@ class BrowserObservationFacts(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
 
     revision: str = Field(min_length=1, max_length=128)
+    # Whether the runtime enforces navigation-only acts (ADR-0386); an older one
+    # rejects the constraint, so a worker must not send it there.
+    read_navigation: bool = Field(default=False, exclude_if=lambda value: not value)
     elements: dict[Annotated[str, Field(min_length=1, max_length=128)], BrowserElementFacts] = (
         Field(default_factory=dict, max_length=256)
     )

@@ -41,7 +41,8 @@ embedded viewer that loads its content by script may stay empty after one.
 A request keeps the fence it started under for all its hops, including one
 answered after the click, and a request from before the click never meets that
 click's fence. One browser remembers up to 4,096 such requests and refuses new
-ones past that. ADR-0300 card activity stays closed after an outside read and
+ones past that. The hop check starts with a browser's first such click, so
+other browsing never depends on it; a click is refused if it cannot start. ADR-0300 card activity stays closed after an outside read and
 never combines with this rule.
 Keep the document fence and download refusal. No new authority covers typing, forms, sensitive
 paths, uploads, payments or other identified consequences. Existing browser
@@ -57,9 +58,11 @@ gave the same action, `turn_not_browser_only` after a mixed read and
 `link_outside_prefix` for an inert placeholder. That release rejects a record
 whose reason it does not know, so a new code would leave pending approvals
 unreadable and unexpired after a rollback. It ignores the new field.
-The browser service sends the inert-placeholder fact only to a worker that
-advertises it, since an older worker discards every fact on a page that names
-one it does not know.
+The browser service sends the two new facts only to a worker that advertises
+them, since an older worker discards every fact on a page that names one it
+does not know. One of them says that the browser enforces this rule. Without it
+the worker never sends the navigation-only constraint, which an older service
+would reject, and the click keeps its ordinary approval.
 
 ## Verification and rollback
 

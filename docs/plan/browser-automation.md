@@ -1224,7 +1224,8 @@ checks fetch and XHR against the document fence during the action, at the
 first URL and at every redirect hop. Fetch and XHR from embedded frames
 are refused until the action ends, because a frame in its own process escapes
 the hop check. A request keeps the fence it started under, so a redirect
-answered after the action is still checked against that action. The card
+answered after the action is still checked against that action. The guard
+starts with a browser's first such action. The card
 activity permission stays closed after an outside read.
 A refusal names a closed,
 content-free reason, `browser.research.<reason>`. The approval record keeps it
@@ -1950,8 +1951,11 @@ shadow coverage as version 1. Version-1 providers remain unchanged. Canonical
 snapshots, ordinary page text, controls and action facts remain intact. This
 keeps older workers compatible while the browser service is upgraded first,
 including when application promotion fails and older workers continue running.
-Workers likewise advertise `X-Veetbot-Browser-Inert-Links: 1` to receive the
-`inert_link` fact (ADR-0386), which the service otherwise omits.
+Workers likewise advertise `X-Veetbot-Browser-Read-Navigation: 1` to receive
+the `inert_link` and `read_navigation` facts (ADR-0386), which the service
+otherwise omits. A worker sends `navigation_only` only after a page's facts
+carry `read_navigation`; with an older service the click keeps its ordinary
+approval.
 
 ### Deterministic collection extraction (ADR-0161)
 

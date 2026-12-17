@@ -187,6 +187,7 @@ class LessonRuntime(FakeSessionRuntime):
             return None
         return BrowserObservationFacts(
             revision=revision,
+            read_navigation=True,
             elements={
                 f"{revision}:{index}": facts
                 for index, (_name, _role, facts) in enumerate(LESSON_ELEMENTS)
