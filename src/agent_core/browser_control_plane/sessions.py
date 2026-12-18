@@ -296,6 +296,9 @@ class HostedProfileSessionService:
         # Closes in progress, by lease key, owned by the service rather than by
         # the request that began them, so no cancellation can cut one short.
         self._closing: dict[bytes, tuple[_LeaseState, asyncio.Task[bool], object]] = {}
+        # Acquisitions still starting a browser, by profile, each set once its
+        # browser is published or has stopped: revocation waits for them.
+        self._starting: dict[UUID, set[asyncio.Event]] = {}
         # Closes whose save failed, for the close and a retry of it to report:
         # the browser has stopped, but its state was not kept (ADR-0387).
         self._unsaved: OrderedDict[bytes, tuple[datetime, frozenset[bytes]]] = OrderedDict()
@@ -397,6 +400,8 @@ class HostedProfileSessionService:
             marker = object()
             self._pending_acquisitions[profile_id] = marker
             self._verification_browsers += 1
+            started = asyncio.Event()
+            self._starting.setdefault(profile_id, set()).add(started)
         identity = metadata.identity()
         runtime: BrowserSessionRuntime | None = None
         published = False
@@ -490,6 +495,12 @@ class HostedProfileSessionService:
                         self._verification_browsers -= 1
                         if self._pending_acquisitions.get(profile_id) is marker:
                             self._pending_acquisitions.pop(profile_id)
+            async with self._lock:
+                waiting = self._starting.get(profile_id, set())
+                waiting.discard(started)
+                if not waiting:
+                    self._starting.pop(profile_id, None)
+            started.set()
         return BrowserLease(lease_ref=lease_ref, expires_at=expires_at)
 
     async def navigate(self, lease_ref: str, url: str) -> BrowserObservation:
@@ -852,6 +863,9 @@ class HostedProfileSessionService:
         closes: list[asyncio.Task[bool]] = []
         async with self._lock:
             closing_markers = {sealing for _state, _task, sealing in self._closing.values()}
+            # A browser still starting has loaded the session; with its marker
+            # gone it can publish no lease, and this waits until it has stopped.
+            starting = tuple(self._starting.get(profile_id, ()))
             # A close already running for this profile still holds its signed-in
             # browser: revocation and deletion answer only once it has stopped.
             closes.extend(
@@ -877,6 +891,8 @@ class HostedProfileSessionService:
                     await self._finish_ceremony_locked(ceremony_state)
         if closes:
             await asyncio.shield(asyncio.gather(*closes))
+        for started in starting:
+            await started.wait()
 
     async def begin_authentication(
         self,

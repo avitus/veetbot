@@ -92,11 +92,12 @@ under the same hold of the service's lock, so no acquisition can join and take
 it over in between. A close writes the profile only if some operation used
 the lease: one that passed its own refusals and began to reach the page, which
 it marks under the lease's lock, the lock the seal reads it under. Renewal and
-refused calls do not count. A browser that finished starting after its tool call gave up, or
-whose answer was lost, was never handed a page to use, so it has nothing to
-save and no write under the store's lock, which every profile shares, is begun
-for it. A release of a lease its name joined still saves it when an earlier
-holder used it. Expiry and revocation close without saving, as before, but
+refused calls do not count. So a lease no operation has used, such as one
+whose browser finished starting after its tool call gave up or whose answer
+was lost, has nothing to save, and no write under the store's lock, which every
+profile shares, is begun for it. Once a later call joins that lease and uses the
+page, its close saves it like any other, and so does a release of a lease its
+name joined when an earlier holder used it. Expiry and revocation close without saving, as before, but
 through the same tracked close, so a browser they stop counts against capacity,
 and a release waits for it, until it has stopped; a profile invalidated meanwhile
 keeps that close's reservation. A close or release whose save failed, or whose
@@ -112,7 +113,13 @@ never closed by reference, since a later binding that joins it would hold the
 same reference. Revocation and deletion also wait for a close already running
 on the profile, so neither answers while its signed-in browser is up. A
 failure worth retrying, such as a browser that never started, is answered
-`503` rather than `409` in both response modes, so the worker retries it. A browser service from before names
+`503` rather than `409` in both response modes, so the worker retries it. Revocation and deletion also wait for a browser still starting on the
+profile: it has loaded the session, and with its reservation gone it publishes
+no lease and stops. Before a binding acquires a profile, any retired binding of
+that profile must land the close it owes, since that close is by reference and
+the new binding would join the same lease; while it cannot, the bind is refused
+as retryable. A session close keeps every binding it has not finished closing,
+including after a cancellation, for the next pass. A browser service from before names
 refuses the field with `400`; the worker then asks that request again unnamed,
 and treats a `404` for the release route as nothing held. Every request asks
 named first, so a restored image is named again with no restart, and an image

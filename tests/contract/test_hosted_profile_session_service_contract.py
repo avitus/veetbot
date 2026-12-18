@@ -3196,3 +3196,36 @@ async def test_a_failed_save_is_remembered_from_when_the_browser_stopped(
     with pytest.raises(BrowserProviderError) as retried:
         await sessions.close(lease.lease_ref)
     assert retried.value.reason_code == "tool.browser.profile_not_saved"
+
+
+async def test_revocation_waits_for_a_browser_still_starting(tmp_path: Path) -> None:
+    """A starting browser has loaded the session: revocation answers once it has stopped."""
+    lifecycle, sessions, runtimes, _times = services(tmp_path)
+    await provision(lifecycle)
+    original_factory = sessions._runtime_factory
+    starting, proceed = asyncio.Event(), asyncio.Event()
+
+    def slow_factory(tenant_id: str) -> Any:
+        runtime = original_factory(tenant_id)
+        original_start = runtime.start
+
+        async def slow_start(*args: Any, **kwargs: Any) -> None:
+            await original_start(*args, **kwargs)
+            starting.set()
+            await proceed.wait()
+
+        runtime.start = slow_start  # type: ignore[method-assign]
+        return runtime
+
+    sessions._runtime_factory = slow_factory
+    acquiring = asyncio.create_task(_acquire_named(sessions, NAME_A))
+    await starting.wait()
+    revoking = asyncio.create_task(sessions.invalidate_profile(PROFILE_ID))
+    await asyncio.sleep(0.05)
+
+    assert not revoking.done()
+    proceed.set()
+    await asyncio.wait_for(revoking, timeout=2)
+    assert runtimes[0].closed
+    with pytest.raises(BrowserProviderError):
+        await acquiring

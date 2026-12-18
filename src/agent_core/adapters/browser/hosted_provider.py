@@ -989,8 +989,39 @@ class SessionBoundHostedBrowserProvider:
         # session the profile, or a later login, until it expired.
         for other in others:
             await self._release_if_ended(other, now)
+        await self._settle_retired_profile(profile_id, binding.provider)
         await binding.provider.bind_execution(context)
         self._current.set(binding.provider)
+
+    async def _settle_retired_profile(
+        self, profile_id: UUID, current: HostedBrowserProvider
+    ) -> None:
+        """Land a retired binding's owed close of this profile before acquiring it.
+
+        Its close is by lease reference, and a binding of the same run attempt
+        acquiring the profile would join that very lease: retried afterwards,
+        the old close would stop the page the new binding uses (ADR-0387).
+        """
+
+        async with self._lock:
+            owed = [
+                provider
+                for provider in self._retiring
+                if provider is not current and provider.profile_id == profile_id
+            ]
+        for provider in owed:
+            try:
+                await provider.close()
+            except BrowserProviderError as error:
+                if error.reason_code != PROFILE_NOT_SAVED:
+                    raise BrowserProviderError(
+                        "tool.browser.provider_unavailable", retryable=True
+                    ) from error
+            except Exception as exc:
+                raise BrowserProviderError(
+                    "tool.browser.provider_unavailable", retryable=True
+                ) from exc
+            await self._forget_retired(provider)
 
     def allows(self, url: str) -> bool:
         provider = self._current.get()
@@ -1081,21 +1112,18 @@ class SessionBoundHostedBrowserProvider:
         async with self._lock:
             providers = [binding.provider for binding in self._bindings.values()]
             providers.extend(p for p in self._retiring if p not in providers)
+            # Each stays retiring until its own cleanup finishes, so a close
+            # cancelled midway leaves every unfinished one for the next pass.
+            self._retiring.extend(p for p in providers if p not in self._retiring)
             self._bindings.clear()
             self._current.set(None)
         failure: Exception | None = None
         for provider in providers:
-            # Every binding is closed whatever another's close reported; one
-            # whose cleanup is still owed stays retiring for the next pass.
+            # Every binding is closed whatever another's close reported.
             try:
                 await provider.close()
             except Exception as exc:
                 failure = failure or exc
-                if provider.holds_lease:
-                    async with self._lock:
-                        if provider not in self._retiring:
-                            self._retiring.append(provider)
-                    continue
             await self._forget_retired(provider)
         if failure is not None:
             raise failure

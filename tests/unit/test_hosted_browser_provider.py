@@ -1901,3 +1901,110 @@ async def test_a_late_acquisition_no_call_adopted_is_released_by_name(tmp_path: 
     assert closes == []
     assert len(hosted.sessions.releases) == 1
     assert hosted.runtimes[0].closed
+
+
+@dataclass
+class FlakyCloseSessions(FakeSessions):
+    """A close that fails before reaching the service, while it is down."""
+
+    close_down: bool = False
+    calls: list[str] = field(default_factory=list)
+
+    async def acquire(self, profile_id: UUID, *args: Any, **kwargs: Any) -> BrowserLease:
+        self.calls.append(f"acquire:{profile_id}")
+        return await super().acquire(profile_id, *args, **kwargs)
+
+    async def close(self, lease_ref: str) -> None:
+        if self.close_down:
+            raise BrowserProviderError("tool.browser.provider_unavailable", retryable=True)
+        self.calls.append(f"close:{lease_ref}")
+        await super().close(lease_ref)
+
+
+async def test_switching_back_never_acquires_before_the_old_bindings_close_lands() -> None:
+    """A retired binding's owed close would close the lease a replacement joins."""
+    second_profile = UUID("00000000-0000-0000-0000-0000000000e6")
+    sessions = FlakyCloseSessions()
+    selected = [PROFILE_ID]
+
+    async def load(owner: Principal, profile_id: UUID) -> BrowserProfile:
+        del owner
+        return profile().model_copy(update={"id": profile_id})
+
+    async def select(context: ToolExecutionContext) -> UUID:
+        del context
+        return selected[0]
+
+    provider = SessionBoundHostedBrowserProvider(
+        principal=principal(),
+        profiles=load,
+        profile_selector=select,
+        sessions=sessions,
+        now=lambda: NOW,
+    )
+    await provider.bind_execution(call_at(NOW))
+    await provider.navigate("https://example.org/lesson")
+    first_lease = lease_ref(1)
+    sessions.close_down = True
+    selected[0] = second_profile
+    with pytest.raises(BrowserProviderError):
+        await provider.bind_execution(call_at(NOW))
+
+    selected[0] = PROFILE_ID
+    with pytest.raises(BrowserProviderError) as refused:
+        await provider.bind_execution(call_at(NOW))
+    assert refused.value.retryable
+    assert sessions.calls.count(f"acquire:{PROFILE_ID}") == 1
+
+    sessions.close_down = False
+    await provider.bind_execution(call_at(NOW))
+    landed = sessions.calls.index(f"close:{first_lease}")
+    assert landed < len(sessions.calls) - 1
+    assert sessions.calls[-1] == f"acquire:{PROFILE_ID}"
+
+
+async def test_a_cancelled_session_close_keeps_every_unfinished_binding() -> None:
+    """Cleanup interrupted midway still owns what it did not finish."""
+    from agent_core.adapters.browser.hosted_provider import _SessionBinding
+
+    blocked = asyncio.Event()
+
+    @dataclass
+    class Binding:
+        name: str
+        block: bool = False
+        holds_lease: bool = True
+
+        async def close(self) -> None:
+            if self.block:
+                blocked.set()
+                await asyncio.Event().wait()
+            self.holds_lease = False
+
+    async def load(owner: Principal, profile_id: UUID) -> BrowserProfile:
+        del owner
+        return profile().model_copy(update={"id": profile_id})
+
+    async def select(context: ToolExecutionContext) -> UUID:
+        del context
+        return PROFILE_ID
+
+    provider = SessionBoundHostedBrowserProvider(
+        principal=principal(),
+        profiles=load,
+        profile_selector=select,
+        sessions=FakeSessions(),
+        now=lambda: NOW,
+    )
+    first, second = Binding("a", block=True), Binding("b")
+    provider._bindings = {
+        UUID(int=1): _SessionBinding(PROFILE_ID, first, NOW),  # type: ignore[arg-type]
+        UUID(int=2): _SessionBinding(PROFILE_ID, second, NOW),  # type: ignore[arg-type]
+    }
+    closing = asyncio.create_task(provider.close())
+    await blocked.wait()
+    closing.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await closing
+
+    assert provider._retiring == [first, second]  # type: ignore[comparison-overlap]
