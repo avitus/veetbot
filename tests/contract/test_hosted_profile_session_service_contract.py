@@ -8,7 +8,7 @@ import json
 import logging
 import re
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Coroutine
 from contextlib import suppress
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
@@ -3120,8 +3120,9 @@ async def test_a_failed_save_is_reported_by_the_close_and_its_retry(tmp_path: Pa
     assert runtimes[0].closed
 
 
+@pytest.mark.parametrize("operation", ["navigate", "observe", "renew"])
 async def test_a_teardown_found_by_a_lease_check_never_holds_the_service_lock(
-    tmp_path: Path,
+    tmp_path: Path, operation: str
 ) -> None:
     """Other profiles proceed while a lease the check rejected is still stopping."""
     lifecycle, sessions, runtimes, _times = services(tmp_path)
@@ -3140,7 +3141,12 @@ async def test_a_teardown_found_by_a_lease_check_never_holds_the_service_lock(
     metadata = await sessions._store.find_by_profile(PROFILE_ID)
     assert metadata is not None
     await sessions._store.revoke(metadata.identity())
-    checked = asyncio.create_task(sessions.navigate(lease.lease_ref, "https://example.org/x"))
+    checks: dict[str, Callable[[], Coroutine[Any, Any, object]]] = {
+        "navigate": lambda: sessions.navigate(lease.lease_ref, "https://example.org/x"),
+        "observe": lambda: sessions.observe(lease.lease_ref),
+        "renew": lambda: sessions.renew(lease.lease_ref, deadline_at=NOW + timedelta(minutes=9)),
+    }
+    checked = asyncio.create_task(checks[operation]())
     await stopping.wait()
 
     assert not sessions._lock.locked()
@@ -3261,15 +3267,73 @@ async def test_a_start_that_publishes_nothing_never_strands_revocation(
 
     sessions._runtime_factory = failing_factory
     acquiring = asyncio.create_task(_acquire_named(sessions, NAME_A))
-    await closing.wait()
+    try:
+        await asyncio.wait_for(closing.wait(), timeout=2)
+    except TimeoutError:
+        finish.set()
+        acquiring.cancel()
+        await asyncio.gather(acquiring, return_exceptions=True)
+        pytest.fail("the unpublished browser was never shut down")
     if teardown == "cancelled":
         acquiring.cancel()
         await asyncio.sleep(0)
+    revoking = asyncio.create_task(sessions.invalidate_profile(PROFILE_ID))
+    await asyncio.sleep(0.05)
+
+    # Revocation passes only once the browser has stopped.
+    assert not revoking.done()
     finish.set()
     with pytest.raises((BrowserProviderError, asyncio.CancelledError)):
         await acquiring
-
-    await asyncio.wait_for(sessions.invalidate_profile(PROFILE_ID), timeout=2)
+    await asyncio.wait_for(revoking, timeout=2)
     assert runtimes[0].closed
     assert sessions._starting == {}
     assert PROFILE_ID not in sessions._pending_acquisitions
+
+
+async def test_an_unnamed_join_takes_the_lease_from_the_name_before_it(tmp_path: Path) -> None:
+    """Releasing the earlier name never closes a lease an unnamed acquisition joined."""
+    lifecycle, sessions, runtimes, _times = services(tmp_path)
+    await provision(lifecycle)
+    first = await _acquire_named(sessions, NAME_A)
+    joined = await sessions.acquire(
+        PROFILE_ID,
+        principal(),
+        PROVIDER_REF,
+        run_id=RELEASED_RUN,
+        attempt_number=1,
+        deadline_at=NOW + timedelta(minutes=5),
+    )
+    assert joined.lease_ref == first.lease_ref
+    assert not joined.acquired_by_name
+
+    await sessions.release_acquisition(NAME_A)
+
+    assert not runtimes[0].closed
+    await sessions.navigate(joined.lease_ref, "https://example.org/x")
+
+
+async def test_deletion_admits_no_new_browser_before_the_material_is_gone(tmp_path: Path) -> None:
+    """A browser started while deletion waits would load material about to be removed."""
+    lifecycle, sessions, runtimes, _times = services(tmp_path)
+    await provision(lifecycle)
+    store = sessions._store
+    original_delete = store.delete
+    deleting, proceed = asyncio.Event(), asyncio.Event()
+
+    async def slow_delete(identity: Any) -> None:
+        deleting.set()
+        await proceed.wait()
+        await original_delete(identity)
+
+    store.delete = slow_delete  # type: ignore[method-assign]
+    removing = asyncio.create_task(lifecycle.delete(PROFILE_ID, principal(), PROVIDER_REF))
+    await asyncio.wait_for(deleting.wait(), timeout=2)
+    try:
+        with pytest.raises(BrowserProviderError) as refused:
+            await _acquire_named(sessions, NAME_A)
+        assert refused.value.reason_code == "tool.browser.profile_unavailable"
+        assert runtimes == []
+    finally:
+        proceed.set()
+        await asyncio.wait_for(removing, timeout=2)

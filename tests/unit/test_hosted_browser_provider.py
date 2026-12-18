@@ -17,6 +17,7 @@ import httpx
 import pytest
 
 from agent_core.adapters.browser.hosted_provider import (
+    ACQUISITION_CEILING_SECONDS,
     HostedBrowserProvider,
     RunStateReader,
     SessionBoundHostedBrowserProvider,
@@ -1907,7 +1908,7 @@ async def test_a_late_unnamed_answer_from_a_rolled_back_service_is_closed_by_ref
     """An image that took no name holds no lease by it: the answer's reference is the authority."""
     paths: list[str] = []
     bodies: list[dict[str, object]] = []
-    answer = asyncio.Event()
+    answer, retried = asyncio.Event(), asyncio.Event()
     lease_ref = "lease-reference-" + "r" * 32
 
     async def service(request: httpx.Request) -> httpx.Response:
@@ -1919,6 +1920,7 @@ async def test_a_late_unnamed_answer_from_a_rolled_back_service_is_closed_by_ref
                 return httpx.Response(
                     400, json={"error": {"code": "invalid_request", "message": "x"}}
                 )
+            retried.set()
             await answer.wait()
             return httpx.Response(
                 200,
@@ -1941,8 +1943,9 @@ async def test_a_late_unnamed_answer_from_a_rolled_back_service_is_closed_by_ref
             now=lambda: NOW,
         )
         call = asyncio.create_task(provider.bind_execution(call_at(NOW)))
-        while paths.count("acquire") < 2:
-            await asyncio.sleep(0.01)
+        waiting = asyncio.create_task(retried.wait())
+        done, _ = await asyncio.wait({waiting, call}, timeout=2)
+        assert waiting in done, "the unnamed retry was never sent"
         call.cancel()
         with pytest.raises(asyncio.CancelledError):
             await call
@@ -2063,3 +2066,41 @@ async def test_a_cancelled_session_close_keeps_every_unfinished_binding() -> Non
         await closing
 
     assert provider._retiring == [first, second]  # type: ignore[comparison-overlap]
+
+
+async def test_an_acquisition_may_be_answered_for_as_long_as_the_worker_waits() -> None:
+    """A browser start outlasts the client's ordinary read timeout (ADR-0387)."""
+    reads: dict[str, float | None] = {}
+
+    async def service(request: httpx.Request) -> httpx.Response:
+        timeout = request.extensions["timeout"]
+        reads[request.url.path.rsplit(":", 1)[1]] = timeout["read"]
+        if request.url.path.endswith(":acquire"):
+            return httpx.Response(
+                200,
+                json={
+                    "lease_ref": "lease-reference-" + "r" * 32,
+                    "expires_at": (NOW + timedelta(minutes=5)).isoformat(),
+                },
+            )
+        page = {"url": "https://example.org/lesson", "revision": "revision-1", "elements": []}
+        return httpx.Response(200, json=page)
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(service), timeout=httpx.Timeout(30.0, connect=5.0)
+    ) as client:
+        provider = ready_provider(
+            HostedBrowserSessionControlPlane(
+                base_url="https://browser.example.test",
+                credentials=MappingCredentialResolver({"browser_profile_control_plane": "test"}),
+                client=client,
+            ),
+            now=lambda: NOW,
+        )
+        await provider.bind_execution(call_at(NOW))
+        await provider.navigate("https://example.org/lesson")
+
+    acquire_read = reads["acquire"]
+    assert acquire_read is not None
+    assert acquire_read >= ACQUISITION_CEILING_SECONDS
+    assert reads["navigate"] == 30.0

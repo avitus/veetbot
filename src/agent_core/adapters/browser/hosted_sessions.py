@@ -93,6 +93,12 @@ class _RequestNotTakenError(BrowserProviderError):
         self.status = status
 
 
+# An acquisition may take as long as the worker waits for it, a browser start
+# of up to sixty seconds and its verification included, so its read timeout
+# outlasts the client's ordinary one; the worker's own ceiling ends it first.
+ACQUISITION_READ_SECONDS = 65.0
+
+
 class HostedBrowserSessionControlPlane:
     def __init__(
         self,
@@ -122,6 +128,7 @@ class HostedBrowserSessionControlPlane:
         payload: Mapping[str, object],
         response_model: type[BaseModel] | None,
         idempotency_key: str | None = None,
+        read_seconds: float | None = None,
     ) -> BaseModel | None:
         """Send once, admit bounded diagnostics, and preserve JSON or streamed result semantics."""
         try:
@@ -141,12 +148,21 @@ class HostedBrowserSessionControlPlane:
             headers["Accept"] = PROGRESS_MEDIA_TYPE
         if idempotency_key is not None:
             headers["Idempotency-Key"] = idempotency_key
+        timeout = self._client.timeout
+        if read_seconds is not None:
+            timeout = httpx.Timeout(
+                connect=timeout.connect,
+                read=read_seconds,
+                write=timeout.write,
+                pool=timeout.pool,
+            )
         try:
             async with self._client.stream(
                 "POST",
                 self._base_url + path,
                 headers=headers,
                 json=dict(payload),
+                timeout=timeout,
             ) as response:
                 status = response.status_code
                 if status in {401, 403}:
@@ -214,6 +230,7 @@ class HostedBrowserSessionControlPlane:
                     payload={**payload, "acquisition_id": acquisition_id},
                     response_model=BrowserLease,
                     idempotency_key=key,
+                    read_seconds=ACQUISITION_READ_SECONDS,
                 )
             except _RequestNotTakenError as refused:
                 if refused.status != 400:
@@ -229,6 +246,7 @@ class HostedBrowserSessionControlPlane:
             payload=payload,
             response_model=BrowserLease,
             idempotency_key=key,
+            read_seconds=ACQUISITION_READ_SECONDS,
         )
         assert isinstance(result, BrowserLease)
         return result

@@ -385,10 +385,10 @@ class HostedProfileSessionService:
                 # been lost, is that attempt's lease whatever horizon it asks for.
                 if replace(existing.scope, expires_at=expires_at) != scope:
                     raise ConflictError("browser profile already has an active lease")
-                if named is not None:
-                    # The newest acquisition holds the lease: releasing an
-                    # earlier name, perhaps a retired binding's, spares it.
-                    existing.acquisitions = {named}
+                # The newest acquisition holds the lease: releasing an earlier
+                # name, perhaps a retired binding's, spares it. An unnamed one
+                # leaves no name holding it at all.
+                existing.acquisitions = set() if named is None else {named}
                 return BrowserLease(
                     lease_ref=existing.lease_ref,
                     expires_at=existing.expires_at,

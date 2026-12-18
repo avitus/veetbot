@@ -68,8 +68,11 @@ on the provider's side. So each acquisition carries a name: a random value
 the provider makes and sends with it, as `acquisition_id`, that only it holds.
 The service records the name on the lease that acquisition is answered with.
 A repeat that joins a live lease takes it over: the lease answers to the
-newest name alone, so a retired binding's release of an earlier name spares
-the binding that joined. A later call of the same attempt still
+newest name alone, or to no name when the joining request carried none, so a
+retired binding's release of an earlier name spares the binding that joined.
+An acquisition's request may be read for sixty-five seconds, past the
+client's ordinary thirty, so a browser start that takes its full minute is
+still answered before the worker's own sixty-second ceiling ends it. A later call of the same attempt still
 reattaches to it (ADR-0177). Otherwise, once the attempt is over (its run is
 released or ends, another attempt or run takes the provider, or the session
 switches providers), the provider releases every name the attempt's

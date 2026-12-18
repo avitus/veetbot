@@ -642,7 +642,8 @@ random `acquisition_id` that only its caller holds, which the service records on
 the lease it answers with. A caller whose acquisition answer never arrived holds
 no reference; once that attempt's run has ended or given the provider up, it
 releases the acquisition by its name. The service closes only the lease that name
-holds (an acquisition that joins a live lease takes it over) and answers once
+holds (an acquisition that joins a live lease takes it over, and an unnamed one
+leaves no name holding it) and answers once
 that close has finished. A close saves the profile only if some operation used
 the lease, and answers `409 tool.browser.profile_not_saved`, as does a retry of
 it for an hour from the stop, when that save failed or missed its deadline. A
@@ -658,7 +659,8 @@ never upload, download, or name a filesystem path for profile material.
 Revocation first persists the encrypted revocation fence and then synchronously
 closes every live runtime for that profile. New operations fail from the fence
 even if a stale process retains a lease reference. Deletion requires that fence,
-closes any residual runtime, deletes encrypted material, and invalidates any
+persisting it first when the profile was not yet revoked so that no browser or
+sign-in starts while deletion waits, closes any residual runtime, deletes encrypted material, and invalidates any
 authentication ceremony. Lease references are stored only as keyed hashes in
 service memory, compared in constant time, bounded to 128 characters, and never
 logged.
