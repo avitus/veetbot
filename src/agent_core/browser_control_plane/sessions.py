@@ -630,23 +630,27 @@ class HostedProfileSessionService:
             key, state = self._find_lease(lease_ref)
             if key is None:
                 key = self._lookup_digest(lease_ref)
-            entry = self._closing.get(key)
-            closing = None if entry is None else entry[1]
-            if closing is None:
-                if state is None:
-                    return
-                self._leases.pop(key)
-                sealing = object()
-                profile_id = state.scope.profile_id
-                expired = state.expires_at <= self._now()
-                # Until the browser has stopped the profile stays reserved, so no
-                # lease or sign-in admitted meanwhile meets this one's write.
-                self._pending_acquisitions.setdefault(profile_id, sealing)
-                closing = asyncio.create_task(
-                    self._close_owned(key, state, sealing, seal=not expired)
-                )
-                self._closing[key] = (state, closing)
-        await asyncio.shield(closing)
+            closing = self._close_locked(key, state)
+        if closing is not None:
+            await asyncio.shield(closing)
+
+    def _close_locked(self, key: bytes, state: _LeaseState | None) -> asyncio.Task[None] | None:
+        """Begin the lease's close, or find the one running; under the service lock."""
+
+        entry = self._closing.get(key)
+        if entry is not None:
+            return entry[1]
+        if state is None:
+            return None
+        self._leases.pop(key)
+        sealing = object()
+        expired = state.expires_at <= self._now()
+        # Until the browser has stopped the profile stays reserved, so no lease
+        # or sign-in admitted meanwhile meets this one's write.
+        self._pending_acquisitions.setdefault(state.scope.profile_id, sealing)
+        closing = asyncio.create_task(self._close_owned(key, state, sealing, seal=not expired))
+        self._closing[key] = (state, closing)
+        return closing
 
     async def _close_owned(
         self, key: bytes, state: _LeaseState, sealing: object, *, seal: bool
@@ -725,17 +729,24 @@ class HostedProfileSessionService:
                 # Never forgotten while it runs, whatever the bound below drops.
                 self._fenced.add(named)
             self._remember_release_locked(named)
-            lease_ref = next(
-                (state.lease_ref for state in self._leases.values() if named in state.acquisitions),
+            # Found and closed under one hold of the lock, so no acquisition can
+            # join the lease, and take it over, between the two.
+            held = next(
+                (
+                    (key, state)
+                    for key, state in self._leases.items()
+                    if named in state.acquisitions
+                ),
                 None,
             )
-            closing = next(
-                (task for state, task in self._closing.values() if named in state.acquisitions),
-                None,
-            )
-        if lease_ref is not None:
-            await self.close(lease_ref)
-        elif closing is not None:
+            if held is not None:
+                closing = self._close_locked(*held)
+            else:
+                closing = next(
+                    (task for state, task in self._closing.values() if named in state.acquisitions),
+                    None,
+                )
+        if closing is not None:
             await asyncio.shield(closing)
 
     def _acquisition_digest(self, acquisition_id: str) -> bytes:

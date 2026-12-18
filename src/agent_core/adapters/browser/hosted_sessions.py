@@ -85,6 +85,14 @@ class BrowserSessionObservation(BrowserObservation):
         return BrowserSnapshot(observation=observation, facts=self.facts)
 
 
+class _RequestNotTakenError(BrowserProviderError):
+    """The service answered 400 or 404: it did nothing with the request."""
+
+    def __init__(self, status: int) -> None:
+        super().__init__("tool.browser.provider_unavailable", retryable=False)
+        self.status = status
+
+
 class HostedBrowserSessionControlPlane:
     def __init__(
         self,
@@ -99,6 +107,8 @@ class HostedBrowserSessionControlPlane:
         )
         self._credentials = credentials
         self._client = client
+        # Whether the service refused an acquisition name: one from before them.
+        self._names_refused = False
 
     @staticmethod
     def _principal_payload(principal: Principal) -> dict[str, str]:
@@ -156,6 +166,8 @@ class HostedBrowserSessionControlPlane:
                 if status in {408, 425, 429} or status >= 500:
                     _admit_diagnostics(body)
                     raise BrowserProviderError("tool.browser.provider_unavailable", retryable=True)
+                if status in {400, 404}:
+                    raise _RequestNotTakenError(status)
                 if not 200 <= status < 300:
                     raise BrowserProviderError("tool.browser.provider_unavailable", retryable=False)
                 if response_model is None:
@@ -188,19 +200,37 @@ class HostedBrowserSessionControlPlane:
         deadline_at: datetime,
         acquisition_id: str | None = None,
     ) -> BrowserLease:
+        payload: dict[str, object] = {
+            "profile_id": str(profile_id),
+            "provider_ref": provider_ref,
+            "run_id": str(run_id),
+            "attempt_number": attempt_number,
+            "deadline_at": deadline_at.isoformat(),
+            **self._principal_payload(principal),
+        }
+        key = f"browser-session:{profile_id}:{run_id}:{attempt_number}:acquire"
+        if acquisition_id is not None and not self._names_refused:
+            try:
+                result = await self._post(
+                    "/v1/browser-sessions:acquire",
+                    payload={**payload, "acquisition_id": acquisition_id},
+                    response_model=BrowserLease,
+                    idempotency_key=key,
+                )
+            except _RequestNotTakenError as refused:
+                if refused.status != 400:
+                    raise
+                # A service from before named acquisitions refuses the field and
+                # acquired nothing: ask again unnamed, as it expects (ADR-0387).
+                self._names_refused = True
+            else:
+                assert isinstance(result, BrowserLease)
+                return result
         result = await self._post(
             "/v1/browser-sessions:acquire",
-            payload={
-                "profile_id": str(profile_id),
-                "provider_ref": provider_ref,
-                "run_id": str(run_id),
-                "attempt_number": attempt_number,
-                "deadline_at": deadline_at.isoformat(),
-                **self._principal_payload(principal),
-                **({} if acquisition_id is None else {"acquisition_id": acquisition_id}),
-            },
+            payload=payload,
             response_model=BrowserLease,
-            idempotency_key=(f"browser-session:{profile_id}:{run_id}:{attempt_number}:acquire"),
+            idempotency_key=key,
         )
         assert isinstance(result, BrowserLease)
         return result
@@ -323,12 +353,18 @@ class HostedBrowserSessionControlPlane:
     @browser_phase_call("cleanup", "orchestrator")
     async def release_acquisition(self, acquisition_id: str) -> None:
         digest = _private_ref_digest(acquisition_id)
-        await self._post(
-            "/v1/browser-sessions:release-acquisition",
-            payload={"acquisition_id": acquisition_id},
-            response_model=None,
-            idempotency_key=f"browser-session:{digest}:release",
-        )
+        try:
+            await self._post(
+                "/v1/browser-sessions:release-acquisition",
+                payload={"acquisition_id": acquisition_id},
+                response_model=None,
+                idempotency_key=f"browser-session:{digest}:release",
+            )
+        except _RequestNotTakenError as refused:
+            if refused.status != 404:
+                raise
+            # A service without the route holds no lease by name, so there is
+            # nothing to release: its leases end by expiry, as before ADR-0387.
 
     async def begin_authentication(
         self,

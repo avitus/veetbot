@@ -1707,3 +1707,43 @@ async def test_extraction_caches_new_facts_without_advancing_the_action_sequence
     snapshot = provider.snapshot()
     assert snapshot is not None and snapshot.facts is not None
     assert snapshot.facts.revision == "expanded"
+
+
+async def test_a_service_that_takes_no_acquisition_name_still_serves_the_worker() -> None:
+    """A browser-service image rolled back alone answers the name with 400 (ADR-0387)."""
+    paths: list[str] = []
+
+    async def service(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content)
+        paths.append(request.url.path)
+        if request.url.path.endswith(":acquire"):
+            if "acquisition_id" in body:
+                return httpx.Response(
+                    400, json={"error": {"code": "invalid_request", "message": "x"}}
+                )
+            return httpx.Response(
+                200,
+                json={"lease_ref": "lease-reference-" + "r" * 32, "expires_at": NOW.isoformat()},
+            )
+        if request.url.path.endswith(":release-acquisition"):
+            return httpx.Response(404, json={"error": {"code": "not_found", "message": "x"}})
+        page = {"url": "https://example.org/lesson", "revision": "revision-1", "elements": []}
+        return httpx.Response(200, json=page)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(service)) as client:
+        provider = ready_provider(
+            HostedBrowserSessionControlPlane(
+                base_url="https://browser.example.test",
+                credentials=MappingCredentialResolver({"browser_profile_control_plane": "test"}),
+                client=client,
+            ),
+            now=lambda: NOW - timedelta(minutes=1),
+        )
+        await provider.bind_execution(call_at(NOW - timedelta(minutes=1)))
+        observation = await provider.navigate("https://example.org/lesson")
+        sessions = provider._sessions
+        assert isinstance(sessions, HostedBrowserSessionControlPlane)
+        await sessions.release_acquisition("acquisition-" + "z" * 32)
+
+    assert observation.url == "https://example.org/lesson"
+    assert [path.rsplit(":", 1)[1] for path in paths[:2]] == ["acquire", "acquire"]

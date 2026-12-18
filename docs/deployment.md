@@ -784,7 +784,11 @@ Changing a bind-mounted file or this setting requires container recreation.
 Preserve the same overlay when manually recreating a configured service. Rolling
 application units back does not replace the browser-service container; an explicit
 browser-image rollback must preserve a catalog supported by that image or disable
-the catalog deliberately before recreation.
+the catalog deliberately before recreation. Workers name each browser acquisition
+(ADR-0387); a browser image from before that refuses the name, and the worker asks
+again unnamed, so such a rollback keeps browsing working. Until the next release,
+a lease whose acquisition answer was lost then waits for its expiry, at most an
+hour, instead of being released.
 
 The reviewed morning X briefing has a separate default-off application switch,
 `BROWSER_FEED_WORKFLOW_ENABLED=1` (ADR-0176). Before enabling it in the application

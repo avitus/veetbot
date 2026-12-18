@@ -2951,3 +2951,26 @@ async def test_remembered_releases_are_bounded_but_an_in_flight_fence_is_kept(
     with pytest.raises(BrowserProviderError):
         await acquiring
     assert all(runtime.closed for runtime in runtimes)
+
+
+async def test_a_release_never_closes_a_lease_taken_over_after_it_chose(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A join waiting on the lock between choosing the lease and closing it."""
+    lifecycle, sessions, _runtimes, _times = services(tmp_path)
+    await provision(lifecycle)
+    await _acquire_named(sessions, NAME_A)
+    joined: list[BrowserLease] = []
+    original_close = sessions.close
+
+    async def close_after_a_join(lease_ref: str) -> None:
+        joined.append(await _acquire_named(sessions, NAME_B))
+        await original_close(lease_ref)
+
+    monkeypatch.setattr(sessions, "close", close_after_a_join)
+    await sessions.release_acquisition(NAME_A)
+    if not joined:
+        joined.append(await _acquire_named(sessions, NAME_B))
+
+    observation = await sessions.navigate(joined[0].lease_ref, "https://example.org/lesson")
+    assert observation.url == "https://example.org/lesson"
