@@ -261,6 +261,8 @@ async def test_service_checks_control_evidence_on_every_entry_path(
                 attempt_number=1,
                 deadline_at=NOW + timedelta(minutes=1),
             )
+            # A lease some operation used is resealed on close (ADR-0387).
+            await sessions.observe(lease.lease_ref)
             await sessions.close(lease.lease_ref)
 
         if valid:

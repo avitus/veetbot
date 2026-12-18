@@ -632,7 +632,11 @@ logged as stalled, and the profile stays reserved, its browser counted against
 capacity, until the browser has stopped (ADR-0387). A close, release or
 revocation still waiting after twenty-five seconds is answered `503
 tool.browser.provider_unavailable` while its close runs on, and a retry waits
-for the same close. A seal that fails, as when
+for the same close; waiting for the service lock counts against that bound. A
+sign-in's browser stops as the service's own task, outside the lock, with its
+profile reserved until it has stopped. Every teardown, expiry included, lets an
+operation already admitted on the lease finish first. Revocation ends a
+browser start at once. A seal that fails, as when
 the store refuses the write of a profile revoked meanwhile, still stops the
 browser. A failed or
 expired lease is closed without sealing its state or accepting client-supplied

@@ -118,8 +118,8 @@ name holds nothing by it, so such a lease is closed by its answered reference. R
 on the profile, so neither answers while its signed-in browser is up. A
 failure worth retrying, such as a browser that never started, is answered
 `503` rather than `409` in both response modes, so the worker retries it. Revocation and deletion also wait for a browser still starting on the
-profile: it has loaded the session, and with its reservation gone it publishes
-no lease and stops. The service owns the end of each start, as it owns a close,
+profile: it has loaded the session, so revocation ends that start at once,
+and with its reservation gone it publishes no lease and stops. The service owns the end of each start, as it owns a close,
 so a cancelled acquisition cannot cut that browser's shutdown short, and a
 shutdown that raises is logged and still lets revocation pass. Before a binding acquires a profile, any retired binding of
 that profile must land the close it owes, since that close is by reference and
@@ -164,7 +164,12 @@ and the browser counts against the service's capacity. A close, release or
 revocation that has waited twenty-five seconds, inside the worker's own
 thirty-second read, answers as retryable while the close runs on; a retry
 waits for the same close, so each request ends in bounded time and none
-confirms a stop that has not happened. A write that never
+confirms a stop that has not happened. Waiting for the service lock counts
+against the same bound. A sign-in's browser stops the same way, as the
+service's own task outside the lock, counted against capacity with its profile
+reserved until it has stopped. Every teardown, expiry included, waits for an
+operation already admitted on the lease, so work that reached the site is
+answered rather than cut off; later operations are refused. A write that never
 returns holds the store's own lock, so no later lease of the profile could
 load it anyway; restarting the service, which drops every lease and
 reservation, recovers from it.
