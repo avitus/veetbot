@@ -578,7 +578,10 @@ async def test_closing_an_expired_lease_does_not_seal_its_state(tmp_path: Path) 
     times[0] = NOW + timedelta(seconds=2)
 
     # A queued close retried after expiry reaches the service before any sweep.
-    await sessions.close(lease.lease_ref)
+    # The browser stops unsaved, which the close reports rather than confirms.
+    with pytest.raises(BrowserProviderError) as unsaved:
+        await sessions.close(lease.lease_ref)
+    assert unsaved.value.reason_code == "tool.browser.profile_not_saved"
     await sessions.acquire(
         PROFILE_ID,
         principal(),
@@ -3773,3 +3776,34 @@ async def test_a_close_retried_after_a_restart_never_reports_a_save_it_cannot_co
     assert retried.value.reason_code == "tool.browser.profile_not_saved"
     # A worker from before ADR-0387 never asked for the outcome: closed, as it was.
     await restarted.close(lease.lease_ref, repeat_unsaved=False)
+
+
+@pytest.mark.parametrize("stop", ["expiry", "revocation"])
+@pytest.mark.parametrize("used", [True, False])
+async def test_a_browser_stopped_without_saving_is_never_reported_as_saved(
+    tmp_path: Path,
+    stop: str,
+    used: bool,
+) -> None:
+    """Expiry and revocation stop a browser unsaved: a used one's changes are not confirmed."""
+    lifecycle, sessions, _runtimes, times = services(tmp_path)
+    await provision(lifecycle)
+    lease = await _acquire_named(sessions, NAME_A)
+    if used:
+        await sessions.navigate(lease.lease_ref, "https://example.org/x")
+    if stop == "expiry":
+        times[0] = NOW + timedelta(minutes=10)
+        await sessions._expire()
+    else:
+        await lifecycle.revoke(PROFILE_ID, principal(), PROVIDER_REF)
+    assert sessions._find_lease(lease.lease_ref) == (None, None)
+
+    if used:
+        with pytest.raises(BrowserProviderError) as retried:
+            await sessions.close(lease.lease_ref)
+        assert retried.value.reason_code == "tool.browser.profile_not_saved"
+    else:
+        # Nothing reached the page, so there was nothing to save.
+        await sessions.close(lease.lease_ref)
+    # A worker from before ADR-0387 never asked for the outcome: closed, as it was.
+    await sessions.close(lease.lease_ref, repeat_unsaved=False)

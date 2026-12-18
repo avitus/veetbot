@@ -739,8 +739,8 @@ class HostedProfileSessionService:
                 repeat_unsaved
                 and (
                     self._unsaved_locked(key)
-                    # No close of it is on record: its save cannot be confirmed.
-                    or (closing is None and key not in self._saved)
+                    # No kept save of it is on record: none can be confirmed.
+                    or key not in self._saved
                 )
             )
         if unsaved:
@@ -832,7 +832,10 @@ class HostedProfileSessionService:
             async with self._lock:
                 self._closing.pop(key, None)
                 self._end_seal(profile_id, sealing)
-                if saved:
+                if saved and (seal or not state.used):
+                    # Only a kept save, or a lease nothing used, confirms one: a
+                    # used browser stopped unsaved by expiry or revocation is an
+                    # intentional stop, never a save (ADR-0387).
                     self._saved[key] = self._now() + timedelta(
                         seconds=MAXIMUM_LEASE_LIFETIME_SECONDS
                     )
