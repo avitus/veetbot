@@ -786,7 +786,8 @@ application units back does not replace the browser-service container; an explic
 browser-image rollback must preserve a catalog supported by that image or disable
 the catalog deliberately before recreation. Workers name each browser acquisition
 (ADR-0387); a browser image from before that refuses the name, and the worker asks
-again unnamed, so such a rollback keeps browsing working. Until the next release,
+that request again unnamed, so such a rollback keeps browsing working, and naming
+resumes without a worker restart once a newer image is back. Until the next release,
 a lease whose acquisition answer was lost then waits for its expiry, at most an
 hour, instead of being released.
 

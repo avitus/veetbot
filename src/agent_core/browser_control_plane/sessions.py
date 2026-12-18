@@ -634,8 +634,15 @@ class HostedProfileSessionService:
         if closing is not None:
             await asyncio.shield(closing)
 
-    def _close_locked(self, key: bytes, state: _LeaseState | None) -> asyncio.Task[None] | None:
-        """Begin the lease's close, or find the one running; under the service lock."""
+    def _close_locked(
+        self, key: bytes, state: _LeaseState | None, *, seal: bool = True
+    ) -> asyncio.Task[None] | None:
+        """Begin the lease's close, or find the one running; under the service lock.
+
+        Every teardown is one of these closes, so a browser counts against
+        capacity, and a release waits for it, until it has stopped. Only a
+        close its holder asked for, of a lease still live, writes the profile.
+        """
 
         entry = self._closing.get(key)
         if entry is not None:
@@ -648,7 +655,9 @@ class HostedProfileSessionService:
         # Until the browser has stopped the profile stays reserved, so no lease
         # or sign-in admitted meanwhile meets this one's write.
         self._pending_acquisitions.setdefault(state.scope.profile_id, sealing)
-        closing = asyncio.create_task(self._close_owned(key, state, sealing, seal=not expired))
+        closing = asyncio.create_task(
+            self._close_owned(key, state, sealing, seal=seal and not expired)
+        )
         self._closing[key] = (state, closing)
         return closing
 
@@ -740,7 +749,9 @@ class HostedProfileSessionService:
                 None,
             )
             if held is not None:
-                closing = self._close_locked(*held)
+                # Its caller never read the answer, so never used the page:
+                # there is nothing to save, and no store write to stall on.
+                closing = self._close_locked(*held, seal=False)
             else:
                 closing = next(
                     (task for state, task in self._closing.values() if named in state.acquisitions),
@@ -783,13 +794,14 @@ class HostedProfileSessionService:
             self._released_acquisitions.popitem(last=False)
 
     async def invalidate_profile(self, profile_id: UUID) -> None:
-        leases: list[_LeaseState] = []
+        closes: list[asyncio.Task[None]] = []
         async with self._lock:
             self._pending_acquisitions.pop(profile_id, None)
             for key, lease_state in tuple(self._leases.items()):
                 if lease_state.scope.profile_id == profile_id:
-                    self._leases.pop(key)
-                    leases.append(lease_state)
+                    closing = self._close_locked(key, lease_state, seal=False)
+                    if closing is not None:
+                        closes.append(closing)
             for _ceremony_id, ceremony_state in tuple(self._ceremonies.items()):
                 if (
                     ceremony_state.profile_id == profile_id
@@ -798,11 +810,8 @@ class HostedProfileSessionService:
                     ceremony_state.status = BrowserAuthenticationStatus.CANCELLED
                     await _close_ceremony_runtime(ceremony_state)
                     await self._finish_ceremony_locked(ceremony_state)
-        for lease_state in leases:
-            async with lease_state.lock:
-                with suppress(Exception):
-                    await lease_state.runtime.close()
-                lease_state.closed = True
+        if closes:
+            await asyncio.shield(asyncio.gather(*closes))
 
     async def begin_authentication(
         self,
@@ -1466,29 +1475,27 @@ class HostedProfileSessionService:
 
     async def _require_lease(self, lease_ref: str) -> _LeaseState:
         await self._expire()
-        invalid: _LeaseState | None = None
         async with self._lock:
             key, state = self._find_lease(lease_ref)
             if state is None or key is None:
                 raise BrowserProviderError("tool.browser.profile_unavailable", retryable=False)
             metadata = await self._store.find_by_profile(state.scope.profile_id)
-            if state.expires_at <= self._now() or metadata is None or metadata.revoked:
-                self._leases.pop(key)
-                invalid = state
-            else:
+            if state.expires_at > self._now() and metadata is not None and not metadata.revoked:
                 return state
-        assert invalid is not None
-        await self._close_lease_state(invalid)
+            closing = self._close_locked(key, state, seal=False)
+        if closing is not None:
+            await asyncio.shield(closing)
         raise BrowserProviderError("tool.browser.profile_unavailable", retryable=False)
 
     async def _expire(self) -> None:
-        expired_leases: list[_LeaseState] = []
+        closes: list[asyncio.Task[None]] = []
         async with self._lock:
             now = self._now()
             for key, lease_state in tuple(self._leases.items()):
                 if lease_state.expires_at <= now:
-                    self._leases.pop(key)
-                    expired_leases.append(lease_state)
+                    closing = self._close_locked(key, lease_state, seal=False)
+                    if closing is not None:
+                        closes.append(closing)
             for _ceremony_id, ceremony_state in tuple(self._ceremonies.items()):
                 # A verification is ended by its own budget, never by time.
                 if (
@@ -1506,15 +1513,8 @@ class HostedProfileSessionService:
             for ceremony_id, terminal_state in tuple(self._terminal_ceremonies.items()):
                 if terminal_state.retained_until <= now:
                     self._terminal_ceremonies.pop(ceremony_id, None)
-        for lease_state in expired_leases:
-            await self._close_lease_state(lease_state)
-
-    @staticmethod
-    async def _close_lease_state(state: _LeaseState) -> None:
-        async with state.lock:
-            state.closed = True
-            with suppress(Exception):
-                await state.runtime.close()
+        if closes:
+            await asyncio.shield(asyncio.gather(*closes))
 
     def _lease_for_profile(self, profile_id: UUID) -> _LeaseState | None:
         return next(

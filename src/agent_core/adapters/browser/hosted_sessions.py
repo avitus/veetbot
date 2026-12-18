@@ -107,8 +107,6 @@ class HostedBrowserSessionControlPlane:
         )
         self._credentials = credentials
         self._client = client
-        # Whether the service refused an acquisition name: one from before them.
-        self._names_refused = False
 
     @staticmethod
     def _principal_payload(principal: Principal) -> dict[str, str]:
@@ -209,7 +207,7 @@ class HostedBrowserSessionControlPlane:
             **self._principal_payload(principal),
         }
         key = f"browser-session:{profile_id}:{run_id}:{attempt_number}:acquire"
-        if acquisition_id is not None and not self._names_refused:
+        if acquisition_id is not None:
             try:
                 result = await self._post(
                     "/v1/browser-sessions:acquire",
@@ -221,8 +219,8 @@ class HostedBrowserSessionControlPlane:
                 if refused.status != 400:
                     raise
                 # A service from before named acquisitions refuses the field and
-                # acquired nothing: ask again unnamed, as it expects (ADR-0387).
-                self._names_refused = True
+                # acquired nothing: ask again unnamed, as it expects. Each request
+                # asks named first, so a restored image is named again (ADR-0387).
             else:
                 assert isinstance(result, BrowserLease)
                 return result

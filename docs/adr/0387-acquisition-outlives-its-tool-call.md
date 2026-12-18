@@ -89,10 +89,15 @@ bearer holder can make the service keep is fixed, and finding a name costs a
 look-up, not a scan. An unknown name is answered as released, so a profile
 removed since never leaves a release owed. The lease a release finds is closed
 under the same hold of the service's lock, so no acquisition can join and take
-it over in between. A browser service from before names refuses the field with
-`400`; the worker then asks again unnamed and stops naming, and treats a `404`
-for the release route as nothing held. An image rolled back alone thus keeps
-serving, with lost leases ending at expiry as before. A browser that has not started in
+it over in between. A release closes without writing the profile: its caller
+never read the answer, so it never used the page, and the store's lock, which
+every profile shares, is never held for it. Expiry and revocation are closes of
+the same kind, so a browser they stop counts against capacity, and a release
+waits for it, until it has stopped. A browser service from before names
+refuses the field with `400`; the worker then asks that request again unnamed,
+and treats a `404` for the release route as nothing held. Every request asks
+named first, so a restored image is named again with no restart, and an image
+rolled back alone keeps serving, with lost leases ending at expiry as before. A browser that has not started in
 sixty seconds is stopped and the acquisition fails as retryable, so a hung
 launch frees the profile and its capacity. A new
 acquisition has a new name and is admitted, so a session that switches away

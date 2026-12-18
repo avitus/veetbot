@@ -2974,3 +2974,58 @@ async def test_a_release_never_closes_a_lease_taken_over_after_it_chose(
 
     observation = await sessions.navigate(joined[0].lease_ref, "https://example.org/lesson")
     assert observation.url == "https://example.org/lesson"
+
+
+@pytest.mark.parametrize("teardown", ["expiry", "revocation"])
+async def test_an_automatic_teardown_is_a_close_a_release_waits_for(
+    tmp_path: Path, teardown: str
+) -> None:
+    """An expired or revoked lease's browser stays counted until it has stopped."""
+    lifecycle, sessions, runtimes, times = services(tmp_path)
+    await provision(lifecycle)
+    await _acquire_named(sessions, NAME_A)
+    stopping, stop = asyncio.Event(), asyncio.Event()
+    original_close = runtimes[0].close
+
+    async def slow_close() -> None:
+        stopping.set()
+        await stop.wait()
+        await original_close()
+
+    runtimes[0].close = slow_close  # type: ignore[method-assign]
+    if teardown == "expiry":
+        times[0] = NOW + timedelta(minutes=6)
+        tearing = asyncio.create_task(sessions._expire())
+    else:
+        tearing = asyncio.create_task(sessions.invalidate_profile(PROFILE_ID))
+    await stopping.wait()
+    released = asyncio.create_task(sessions.release_acquisition(NAME_A))
+    await asyncio.sleep(0.05)
+
+    assert not released.done()
+    assert len(sessions._closing) == 1
+    stop.set()
+    await asyncio.wait_for(asyncio.gather(tearing, released), timeout=2)
+    assert runtimes[0].closed
+    assert not sessions._closing
+
+
+async def test_releasing_an_acquisition_closes_without_writing_the_profile(
+    tmp_path: Path,
+) -> None:
+    """Its caller never read the answer, so the page was never used: nothing to save."""
+    lifecycle, sessions, runtimes, _times = services(tmp_path)
+    await provision(lifecycle)
+    await _acquire_named(sessions, NAME_A)
+    writes: list[object] = []
+    original_write = sessions._store.write
+
+    async def counted_write(*args: Any, **kwargs: Any) -> Any:
+        writes.append(args)
+        return await original_write(*args, **kwargs)
+
+    sessions._store.write = counted_write  # type: ignore[method-assign]
+    await sessions.release_acquisition(NAME_A)
+
+    assert writes == []
+    assert runtimes[0].closed

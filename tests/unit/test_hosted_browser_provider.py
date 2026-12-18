@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
+import secrets
 from collections.abc import Callable
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta
@@ -1747,3 +1748,43 @@ async def test_a_service_that_takes_no_acquisition_name_still_serves_the_worker(
 
     assert observation.url == "https://example.org/lesson"
     assert [path.rsplit(":", 1)[1] for path in paths[:2]] == ["acquire", "acquire"]
+
+
+async def test_a_restored_service_gets_named_acquisitions_again() -> None:
+    """The fallback is per request, so a name-capable image is named once it is back."""
+    legacy = [True]
+    named: list[bool] = []
+
+    async def service(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content)
+        if "acquisition_id" in body and legacy[0]:
+            return httpx.Response(400, json={"error": {"code": "invalid_request", "message": "x"}})
+        named.append("acquisition_id" in body)
+        return httpx.Response(
+            200,
+            json={"lease_ref": "lease-reference-" + "r" * 32, "expires_at": NOW.isoformat()},
+        )
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(service)) as client:
+        sessions = HostedBrowserSessionControlPlane(
+            base_url="https://browser.example.test",
+            credentials=MappingCredentialResolver({"browser_profile_control_plane": "test"}),
+            client=client,
+        )
+
+        async def acquire() -> None:
+            await sessions.acquire(
+                PROFILE_ID,
+                principal(),
+                "provider-reference-" + "p" * 32,
+                run_id=RUN_ID,
+                attempt_number=1,
+                deadline_at=NOW + timedelta(minutes=5),
+                acquisition_id=secrets.token_urlsafe(32),
+            )
+
+        await acquire()
+        legacy[0] = False
+        await acquire()
+
+    assert named == [False, True]
