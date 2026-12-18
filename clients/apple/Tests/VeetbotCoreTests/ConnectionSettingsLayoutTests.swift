@@ -103,6 +103,15 @@ import Testing
     }
 
     @Test
+    func testMCPRowsComeOnlyFromTheInstalledConnection() throws {
+        let source = try settingsSource()
+
+        #expect(source.contains("makeAPIClient: { [weak model] in model?.settledAPIClient }"))
+        #expect(source.contains(".task(id: SettledConnection(generation: model.connectionGeneration, settled: !model.isReconfiguring))"))
+        #expect(source.contains("if model.isConfigured && !embedded && !model.isReconfiguring { await mcpSettings.load() }"))
+    }
+
+    @Test
     func testTheNotReadyGuardAppliesToBothSignInModes() throws {
         let source = try settingsSource()
         let section = try websiteAccessSection()

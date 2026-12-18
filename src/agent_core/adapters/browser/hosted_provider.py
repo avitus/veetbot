@@ -752,9 +752,7 @@ class SessionBoundHostedBrowserProvider:
                     others.append(other)
             binding = self._bindings.get(context.session_id)
             if binding is None or binding.profile_id != profile_id:
-                if binding is not None:
-                    providers_to_close.append(binding.provider)
-                    self._retiring.append(binding.provider)
+                previous = binding
                 try:
                     profile = await self._profiles(self._principal, profile_id)
                 except (AgentCoreError, OSError) as exc:
@@ -776,7 +774,12 @@ class SessionBoundHostedBrowserProvider:
                     ),
                     deadline_at=_run_attempt_horizon(context, now),
                 )
+                # Retired only with its successor installed, in one step, so a
+                # switch that fails leaves the old provider bound and in use.
                 self._bindings[context.session_id] = binding
+                if previous is not None:
+                    providers_to_close.append(previous.provider)
+                    self._retiring.append(previous.provider)
             else:
                 binding.deadline_at = max(binding.deadline_at, _run_attempt_horizon(context, now))
 

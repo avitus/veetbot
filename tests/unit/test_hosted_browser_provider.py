@@ -707,6 +707,46 @@ async def test_a_session_switch_interrupted_in_cleanup_still_closes_the_old_leas
     assert sessions.closes == [lease_ref(1)]
 
 
+async def test_a_session_switch_that_fails_keeps_the_old_provider_in_use() -> None:
+    """Only a switch whose replacement is installed retires the provider it leaves."""
+
+    second_profile = UUID("00000000-0000-0000-0000-0000000000e6")
+    sessions = FakeSessions()
+    selected = [PROFILE_ID]
+
+    async def load(owner: Principal, profile_id: UUID) -> BrowserProfile:
+        del owner
+        if profile_id == second_profile:
+            raise NotFoundError("browser profile not found")
+        return profile()
+
+    async def select(context: ToolExecutionContext) -> UUID:
+        del context
+        return selected[0]
+
+    states = {RUN_ID: BrowserRunState.RUNNING}
+    provider = SessionBoundHostedBrowserProvider(
+        principal=principal(),
+        profiles=load,
+        profile_selector=select,
+        sessions=sessions,
+        now=lambda: NOW,
+        run_state=run_states(states),
+    )
+    await provider.bind_execution(call_at(NOW))
+    await provider.navigate("https://example.org/lesson")
+
+    selected[0] = second_profile
+    with pytest.raises(BrowserProviderError):
+        await provider.bind_execution(call_at(NOW))
+    await provider.maintain_leases()
+
+    assert sessions.closes == []
+    selected[0] = PROFILE_ID
+    await provider.bind_execution(call_at(NOW))
+    assert sessions.acquisitions == [(PROFILE_ID, RUN_ID, 1)]
+
+
 async def test_navigation_required_keeps_the_ready_profile_lease_for_navigation() -> None:
     """Navigate after a blank-page read without reacquiring or closing the lease."""
 

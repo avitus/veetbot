@@ -102,7 +102,8 @@ public struct ConnectionSettingsView: View {
         closeAction = onClose
         self.onConnecting = onConnecting
         _mcpSettings = StateObject(wrappedValue: MCPServerSettingsViewModel(
-            makeAPIClient: { [weak model] in model?.currentAPIClient }
+            // Rows and their actions only ever use the installed connection's client.
+            makeAPIClient: { [weak model] in model?.settledAPIClient }
         ))
         _notificationSettings = StateObject(wrappedValue: NotificationSettingsViewModel(
             makeAPIClient: { [weak model] in model?.currentAPIClient },
@@ -143,9 +144,10 @@ public struct ConnectionSettingsView: View {
                 }
             }
         }
-        .task(id: model.connectionGeneration) {
+        // Runs again once a reconfiguration finishes installing its client.
+        .task(id: SettledConnection(generation: model.connectionGeneration, settled: !model.isReconfiguring)) {
             mcpSettings.connectionChanged(to: model.connectionGeneration)
-            if model.isConfigured && !embedded { await mcpSettings.load() }
+            if model.isConfigured && !embedded && !model.isReconfiguring { await mcpSettings.load() }
         }
         .deviceSignInPresentation(model: model)
     }
@@ -1491,4 +1493,10 @@ enum WebsiteSignInGate {
     static func blocksNewSignIn(_ authentication: BrowserAuthenticationView?) -> Bool {
         authentication.map { $0.status != .ready } ?? false
     }
+}
+
+/// A connection generation and whether its client is installed yet.
+struct SettledConnection: Hashable {
+    let generation: UUID
+    let settled: Bool
 }

@@ -62,6 +62,15 @@ record says where. The slowdown itself is not explained by this change: the
 browser launch more than doubled across every site over the same weeks,
 which points at the host and is investigated separately.
 
+The provider can close only a lease whose reference it received. If the
+service publishes a lease and its answer is then lost, or the kept request is
+cancelled after publication, a later call of the same attempt reattaches to
+it (ADR-0177), but run release, another attempt and a sign-in cannot: the
+lease holds the profile until the service expires it, at most fifteen
+minutes. The window existed before; keeping a started acquisition lets more
+of them reach it. Closing it needs the service to release a run attempt's
+lease by its scope, which this decision does not add.
+
 ## Verification
 
 Unit tests cancel a call during acquisition and require one request, the
@@ -70,7 +79,8 @@ arrives, closure of an unclaimed lease, refusal of another live run, and a
 fresh start after a failed kept acquisition. Others require that a failed
 acquisition refuses no other run, the bound's retryable failure, replacement
 of a claimed lease that expired, closure after an interrupted cleanup, no
-reservation by an expired unclaimed lease, and closure of the lease a session
-switch interrupted in cleanup left behind. The policy tests require no
+reservation by an expired unclaimed lease, closure of the lease a session
+switch interrupted in cleanup left behind, and no retirement of a provider
+whose replacement failed to load. The policy tests require no
 attempt after the deadline and no cut of a started one. A service test
 requires the stage record. No production run has exercised this yet.
