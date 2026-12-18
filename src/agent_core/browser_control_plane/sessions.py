@@ -566,9 +566,10 @@ class HostedProfileSessionService:
                         await state.runtime.close()
                     state.closed = True
         finally:
-            async with self._lock:
-                if self._pending_acquisitions.get(profile_id) is sealing:
-                    self._pending_acquisitions.pop(profile_id)
+            # Synchronous, so no cancellation can leave the reservation behind;
+            # only the marker this close set is removed.
+            if self._pending_acquisitions.get(profile_id) is sealing:
+                self._pending_acquisitions.pop(profile_id)
 
     async def invalidate_profile(self, profile_id: UUID) -> None:
         leases: list[_LeaseState] = []

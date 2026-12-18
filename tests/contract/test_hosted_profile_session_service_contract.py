@@ -2569,3 +2569,40 @@ async def test_a_closing_lease_keeps_the_profile_until_its_seal_is_written(
         PROFILE_ID, principal(), PROVIDER_REF, login_url="https://example.org/login"
     )
     assert ceremony.profile_id == PROFILE_ID
+
+
+async def test_a_cancelled_close_leaves_its_profile_free(tmp_path: Path) -> None:
+    lifecycle, sessions, runtimes, _times = services(tmp_path)
+    await provision(lifecycle)
+    lease = await sessions.acquire(
+        PROFILE_ID,
+        principal(),
+        PROVIDER_REF,
+        run_id=UUID("00000000-0000-0000-0000-0000000000a1"),
+        attempt_number=1,
+        deadline_at=NOW + timedelta(minutes=5),
+    )
+    sealing = asyncio.Event()
+
+    async def stalled_storage_state() -> bytes:
+        sealing.set()
+        await asyncio.Event().wait()
+        return b""
+
+    runtimes[0].storage_state = stalled_storage_state  # type: ignore[method-assign]
+    closing = asyncio.create_task(sessions.close(lease.lease_ref))
+    await sealing.wait()
+    # Its cleanup then waits behind another holder of the service lock, and is
+    # cancelled again there.
+    async with sessions._lock:
+        closing.cancel()
+        for _ in range(5):
+            await asyncio.sleep(0)
+        closing.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await closing
+
+    ceremony = await sessions.begin_authentication(
+        PROFILE_ID, principal(), PROVIDER_REF, login_url="https://example.org/login"
+    )
+    assert ceremony.profile_id == PROFILE_ID
