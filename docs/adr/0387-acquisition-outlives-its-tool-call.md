@@ -72,7 +72,10 @@ newest name alone, or to no name when the joining request carried none, so a
 retired binding's release of an earlier name spares the binding that joined.
 An acquisition's request may be read for sixty-five seconds, past the
 client's ordinary thirty, so a browser start that takes its full minute is
-still answered before the worker's own sixty-second ceiling ends it. A later call of the same attempt still
+still answered before the worker's own sixty-second ceiling ends it. The
+production proxy in front of the service waits seventy-five seconds on that
+route alone (`nginx/veetbot.conf`), so it never cuts off an acquisition the
+worker is still reading; every other route keeps its forty-five. A later call of the same attempt still
 reattaches to it (ADR-0177). Otherwise, once the attempt is over (its run is
 released or ends, another attempt or run takes the provider, or the session
 switches providers), the provider releases every name the attempt's

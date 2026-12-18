@@ -2160,3 +2160,24 @@ async def test_releasing_an_earlier_name_never_closes_the_page_a_retry_adopted(
     observation = await provider.navigate("https://example.org/lesson")
     assert observation.url == "https://example.org/lesson"
     assert hosted.sessions.releases
+
+
+def test_the_browser_proxy_waits_for_an_acquisition_as_long_as_the_worker() -> None:
+    """The proxy in front of the service must not end a start the worker still awaits."""
+    import re
+
+    from agent_core.adapters.browser.hosted_sessions import ACQUISITION_READ_SECONDS
+
+    nginx = (Path(__file__).resolve().parents[2] / "nginx/veetbot.conf").read_text()
+    browser = nginx.split("live/browser.veetbot.com/fullchain.pem;", 1)[1].split("\nserver {", 1)[0]
+    assert "location = /v1/browser-sessions:acquire {" in browser
+    acquire = browser.split("location = /v1/browser-sessions:acquire {", 1)[1].split("\n    }", 1)[
+        0
+    ]
+    read = re.search(r"proxy_read_timeout (\d+)s;", acquire)
+    assert read is not None
+    assert int(read.group(1)) > ACQUISITION_READ_SECONDS
+    assert "proxy_pass http://127.0.0.1:8081;" in acquire
+    assert "proxy_buffering off;" in acquire
+    catch_all = browser.split("    location / {", 1)[1]
+    assert "proxy_read_timeout 45s;" in catch_all
