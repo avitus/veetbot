@@ -313,6 +313,10 @@ class HostedProfileSessionService:
         # Closes whose save failed, for the close and a retry of it to report:
         # the browser has stopped, but its state was not kept (ADR-0387).
         self._unsaved: OrderedDict[bytes, tuple[datetime, frozenset[bytes]]] = OrderedDict()
+        # Closes whose save was kept, for the same hour: only these confirm a
+        # save to a retry. A close this process has no record of, as after a
+        # restart, confirms none (ADR-0387).
+        self._saved: OrderedDict[bytes, datetime] = OrderedDict()
 
     @browser_phase_call("acquisition", "hosted")
     async def acquire(
@@ -731,7 +735,14 @@ class HostedProfileSessionService:
             await self._answer_once_stopped((closing,), answer_by)
             saved = closing.result()
         async with self._locked_by(answer_by):
-            unsaved = not saved or (repeat_unsaved and self._unsaved_locked(key))
+            unsaved = not saved or (
+                repeat_unsaved
+                and (
+                    self._unsaved_locked(key)
+                    # No close of it is on record: its save cannot be confirmed.
+                    or (closing is None and key not in self._saved)
+                )
+            )
         if unsaved:
             raise BrowserProviderError("tool.browser.profile_not_saved", retryable=False)
 
@@ -741,6 +752,11 @@ class HostedProfileSessionService:
 
     def _forget_old_unsaved_locked(self) -> None:
         now = self._now()
+        while self._saved:
+            _key, until = next(iter(self._saved.items()))
+            if until > now:
+                break
+            self._saved.popitem(last=False)
         while self._unsaved:
             _key, (until, _names) = next(iter(self._unsaved.items()))
             if until > now:
@@ -816,7 +832,12 @@ class HostedProfileSessionService:
             async with self._lock:
                 self._closing.pop(key, None)
                 self._end_seal(profile_id, sealing)
-                if not saved:
+                if saved:
+                    self._saved[key] = self._now() + timedelta(
+                        seconds=MAXIMUM_LEASE_LIFETIME_SECONDS
+                    )
+                    self._forget_old_unsaved_locked()
+                else:
                     self._unsaved[key] = (
                         self._now() + timedelta(seconds=MAXIMUM_LEASE_LIFETIME_SECONDS),
                         frozenset(state.acquisitions),

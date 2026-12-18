@@ -120,7 +120,10 @@ once its browser has stopped, and so does a retry of it for an hour counted
 from that stop, however many other saves fail meanwhile, for a worker that
 says, with `X-Veetbot-Browser-Close-Outcome: 1`, that it reports it once (a
 worker from before this decision has its retry answered as closed, as it
-was, so its cleanup queue settles); the worker reports it once and does not retry, since
+was, so its cleanup queue settles). Only a close on record as kept confirms
+a save to that worker's retry: a close the service has no record of, as one
+retried after a restart, is answered `profile_not_saved` too, since the browser
+is gone but its save cannot be confirmed; the worker reports it once and does not retry, since
 the discarded state cannot be recovered, and the next acquisition's session
 verification decides whether the saved material still signs in. A session
 close closes every binding whatever one reports, and raises the first failure

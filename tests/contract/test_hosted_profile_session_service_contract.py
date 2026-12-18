@@ -3734,3 +3734,42 @@ async def test_releasing_a_name_still_starting_answers_once_its_browser_stopped(
         await asyncio.wait_for(acquiring, timeout=2)
     sessions._runtime_factory = original_factory
     await _acquire_named(sessions, NAME_B)
+
+
+@pytest.mark.parametrize("save", ["failed", "kept"])
+async def test_a_close_retried_after_a_restart_never_reports_a_save_it_cannot_confirm(
+    tmp_path: Path,
+    save: str,
+) -> None:
+    """A restarted service has no record of the close, so it confirms no save."""
+    lifecycle, sessions, _runtimes, _times = services(tmp_path)
+    await provision(lifecycle)
+    if save == "failed":
+
+        async def refused_write(*_args: object, **_kwargs: object) -> None:
+            raise OSError("disk full")
+
+        sessions._store.write = refused_write  # type: ignore[method-assign, assignment]
+    lease = await _acquire_named(sessions, NAME_A)
+    await sessions.navigate(lease.lease_ref, "https://example.org/x")
+    if save == "failed":
+        with pytest.raises(BrowserProviderError):
+            await sessions.close(lease.lease_ref)
+    else:
+        await sessions.close(lease.lease_ref)
+        # The same service still knows the save it kept.
+        await sessions.close(lease.lease_ref)
+    restarted = HostedProfileSessionService(
+        sessions._store,
+        runtime_factory=sessions._runtime_factory,
+        now=sessions._now,
+        process_secret=b"synthetic-process-secret-with-32-bytes",
+        ceremony_base_url="https://browser-login.example.test",
+        sweep_sample_seconds=0,
+    )
+
+    with pytest.raises(BrowserProviderError) as retried:
+        await restarted.close(lease.lease_ref)
+    assert retried.value.reason_code == "tool.browser.profile_not_saved"
+    # A worker from before ADR-0387 never asked for the outcome: closed, as it was.
+    await restarted.close(lease.lease_ref, repeat_unsaved=False)
