@@ -620,7 +620,9 @@ Every navigate, observe, and act request authenticates the service caller and
 revalidates the complete lease tuple, expiry, revocation fence, allowed origins,
 and operation sequence before browser dispatch. Action also revalidates the
 page revision. Closing a healthy lease seals the browser runtime's storage state
-back into the encrypted profile before releasing exclusivity. A failed or
+back into the encrypted profile before releasing exclusivity: until that write
+completes, a new lease or sign-in ceremony for the profile is refused as for a
+pending lease, so none can be overwritten by it. A failed or
 expired lease is closed without sealing its state or accepting client-supplied
 profile bytes, however late the close arrives. The orchestration caller can
 never upload, download, or name a filesystem path for profile material.

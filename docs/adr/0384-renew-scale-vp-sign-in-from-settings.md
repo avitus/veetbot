@@ -217,6 +217,14 @@ renew the bridge's sign-in from Settings.
    is not held against that renewal. The record is best-effort: a call that
    cannot write it fails the same way, and the next refused call writes it.
 
+   The refusal is keyed by the sign-in Settings has recorded, not by the
+   grant the bridge used. While a renewal is installed but not yet
+   acknowledged, a refusal can be counted against the predecessor, or dropped
+   as older than the renewal, until a later refused call corrects the row;
+   the call's own failure is unaffected. Keying by the grant actually used
+   needs the bridge to report a non-secret grant identity with the failure,
+   which is left to a later decision.
+
 8. **The Apple client offers one action on that row.** A built-in row whose
    authentication is `sign_in` shows "Sign in again", or "Sign in" once it has
    ended. Pressing it shows the data-use notice with Continue and Cancel; only

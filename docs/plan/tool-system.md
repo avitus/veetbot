@@ -2566,7 +2566,13 @@ grant the ceremony made. The row reads `sign_in_required` while that event
 exists for the sign-in recorded. A renewal recorded later has a new time and
 so no refusal; a refusal whose call began at or before a recorded sign-in
 time is dropped, because that renewal replaced the grant refused. The report
-is best-effort and never changes the call's result.
+is best-effort and never changes the call's result. The refusal is keyed by
+the sign-in Settings has recorded, not by the grant the bridge used: while a
+renewal is installed but not yet acknowledged, a refusal can be counted
+against the predecessor, or dropped as older than the renewal, until the next
+refused call after reconciliation corrects the row. Keying by the bridge's
+own grant would need the bridge to report a non-secret grant identity with
+the failure, which ADR-0384 does not yet define.
 
 **Renewal from Settings (ADR-0384).**
 [ADR-0384](../adr/0384-renew-scale-vp-sign-in-from-settings.md) lets the owner

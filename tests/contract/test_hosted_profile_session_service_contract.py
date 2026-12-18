@@ -2520,3 +2520,52 @@ async def test_facts_beyond_64_kib_are_dropped_in_element_order(tmp_path: Path) 
     assert kept == list(everything.elements)[: len(kept)]
     assert all(snapshot.facts.elements[ref] == everything.elements[ref] for ref in kept)
     assert len(snapshot.facts.model_dump_json().encode()) <= 64 * 1024
+
+
+async def test_a_closing_lease_keeps_the_profile_until_its_seal_is_written(
+    tmp_path: Path,
+) -> None:
+    """A sign-in admitted while a closing lease still owes its write would be overwritten."""
+    lifecycle, sessions, runtimes, _times = services(tmp_path)
+    await provision(lifecycle)
+    lease = await sessions.acquire(
+        PROFILE_ID,
+        principal(),
+        PROVIDER_REF,
+        run_id=UUID("00000000-0000-0000-0000-0000000000a1"),
+        attempt_number=1,
+        deadline_at=NOW + timedelta(minutes=5),
+    )
+    sealing, release = asyncio.Event(), asyncio.Event()
+    runtime = runtimes[0]
+    sealed = runtime.sealed_material
+
+    async def slow_storage_state() -> bytes:
+        sealing.set()
+        await release.wait()
+        return sealed
+
+    runtime.storage_state = slow_storage_state  # type: ignore[method-assign]
+    closing = asyncio.create_task(sessions.close(lease.lease_ref))
+    await sealing.wait()
+
+    with pytest.raises(ConflictError):
+        await sessions.begin_authentication(
+            PROFILE_ID, principal(), PROVIDER_REF, login_url="https://example.org/login"
+        )
+    with pytest.raises(ConflictError):
+        await sessions.acquire(
+            PROFILE_ID,
+            principal(),
+            PROVIDER_REF,
+            run_id=UUID("00000000-0000-0000-0000-0000000000a2"),
+            attempt_number=1,
+            deadline_at=NOW + timedelta(minutes=5),
+        )
+
+    release.set()
+    await closing
+    ceremony = await sessions.begin_authentication(
+        PROFILE_ID, principal(), PROVIDER_REF, login_url="https://example.org/login"
+    )
+    assert ceremony.profile_id == PROFILE_ID

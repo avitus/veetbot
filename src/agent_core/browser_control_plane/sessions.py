@@ -540,24 +540,35 @@ class HostedProfileSessionService:
             )
 
     async def close(self, lease_ref: str) -> None:
+        sealing = object()
         async with self._lock:
             key, state = self._find_lease(lease_ref)
             if state is None or key is None:
                 return
             self._leases.pop(key)
             expired = state.expires_at <= self._now()
+            profile_id = state.scope.profile_id
+            if not expired:
+                # The profile stays reserved until the seal is written, so no
+                # sign-in admitted meanwhile can be overwritten by this write.
+                self._pending_acquisitions.setdefault(profile_id, sealing)
         if expired:
             # An expired lease closes without sealing, whoever asks and when.
             await self._close_lease_state(state)
             return
-        async with state.lock:
-            try:
-                material = await state.runtime.storage_state()
-                await self._store.write(state.identity, material)
-            finally:
-                with suppress(Exception):
-                    await state.runtime.close()
-                state.closed = True
+        try:
+            async with state.lock:
+                try:
+                    material = await state.runtime.storage_state()
+                    await self._store.write(state.identity, material)
+                finally:
+                    with suppress(Exception):
+                        await state.runtime.close()
+                    state.closed = True
+        finally:
+            async with self._lock:
+                if self._pending_acquisitions.get(profile_id) is sealing:
+                    self._pending_acquisitions.pop(profile_id)
 
     async def invalidate_profile(self, profile_id: UUID) -> None:
         leases: list[_LeaseState] = []
