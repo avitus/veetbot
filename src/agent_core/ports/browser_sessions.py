@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Awaitable, Callable
 from datetime import datetime
-from typing import Protocol, cast
+from typing import Protocol, cast, runtime_checkable
 from uuid import UUID
 
 from agent_core.domain.agents import Principal
@@ -110,3 +110,30 @@ class BrowserAuthenticationControlPlane(Protocol):
         ceremony_id: UUID,
         principal: Principal,
     ) -> BrowserAuthenticationView: ...
+
+
+@runtime_checkable
+class BrowserAcquisitionReleaser(Protocol):
+    """Optional: name each acquisition, and release one by that name (ADR-0387).
+
+    The caller makes `acquisition_id`, a random value only it holds, for each
+    acquisition. Releasing it closes the lease that acquisition was answered
+    with, if any, and keeps an acquisition of that name still in flight from
+    publishing one. An unknown name is answered as released.
+    """
+
+    async def acquire(
+        self,
+        profile_id: UUID,
+        principal: Principal,
+        provider_ref: str,
+        *,
+        run_id: UUID,
+        attempt_number: int,
+        deadline_at: datetime,
+        acquisition_id: str | None = None,
+    ) -> BrowserLease: ...
+
+    async def release_acquisition(
+        self, acquisition_id: str, *, keep_lease_ref: str | None = None
+    ) -> None: ...

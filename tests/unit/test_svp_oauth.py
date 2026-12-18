@@ -182,6 +182,51 @@ def test_token_failures_are_fixed_codes_without_upstream_text(status: int, code:
     assert str(caught.value) == code
 
 
+@pytest.mark.parametrize(
+    ("status", "body", "code"),
+    [
+        (400, {"error": "invalid_grant"}, "svp.credential_rejected"),
+        (401, {"error": "invalid_client"}, "svp.credential_rejected"),
+        (400, {"error": "invalid_request"}, "svp.provider_rejected"),
+        (400, {"error": "invalid_scope"}, "svp.provider_rejected"),
+        (403, {"error": "access_denied"}, "svp.provider_rejected"),
+        (401, None, "svp.provider_rejected"),
+        (400, {"error": ["invalid_grant"]}, "svp.provider_rejected"),
+    ],
+    ids=[
+        "grant-revoked",
+        "client-gone",
+        "malformed-request",
+        "scope",
+        "forbidden",
+        "no-body",
+        "not-a-code",
+    ],
+)
+def test_only_a_grant_ending_error_reports_a_refresh_refused(
+    status: int, body: object, code: str
+) -> None:
+    """Any other refusal would mark the sign-in ended and send the owner to renew it."""
+
+    def handle(_request: httpx.Request) -> httpx.Response:
+        if body is None:
+            return httpx.Response(status, content=b"<html>refused</html>")
+        return httpx.Response(status, json=body)
+
+    with pytest.raises(SvpError) as caught:
+        oauth.refresh(_http(handle), CLIENT, "refresh-1")
+
+    assert caught.value.code == code
+
+
+def test_an_oversized_refusal_body_is_not_a_grant_ending_error() -> None:
+    def handle(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(400, json={"error": "invalid_grant", "padding": "x" * 8192})
+
+    with pytest.raises(SvpError, match=r"^svp\.provider_rejected$"):
+        oauth.refresh(_http(handle), CLIENT, "refresh-1")
+
+
 def test_an_unreachable_token_endpoint_is_reported_as_unavailable() -> None:
     def handle(request: httpx.Request) -> httpx.Response:
         raise httpx.ConnectError("private diagnostic", request=request)

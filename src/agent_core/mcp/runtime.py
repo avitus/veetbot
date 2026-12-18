@@ -64,10 +64,20 @@ from agent_core.mcp.configuration import (
     is_paired_final_cut,
 )
 from agent_core.mcp.mapping import MCPMappingReport, map_discovered_tools
-from agent_core.mcp.svp_failures import svp_failure
+from agent_core.mcp.svp_failures import (
+    SIGN_IN_ENDED,
+    SIGN_IN_ENDED_CEREMONY,
+    refused_sign_in,
+    svp_failure,
+)
 from agent_core.ports.credentials import CredentialResolver
 from agent_core.ports.determinism import Clock, IdFactory
-from agent_core.ports.mcp import MCPAccessTokens, MCPClient, MCPClientFactory
+from agent_core.ports.mcp import (
+    MCPAccessTokens,
+    MCPClient,
+    MCPClientFactory,
+    MCPSignInRefusals,
+)
 from agent_core.ports.persistence import RepositoryUnitOfWork, UnitOfWorkFactory
 from agent_core.ports.tools import ToolRegistry
 
@@ -227,6 +237,7 @@ class MCPRuntime:
         access_tokens: MCPAccessTokens | None = None,
         owner_servers_enabled: bool = False,
         final_cut_socket: str | None = None,
+        sign_in_refusals: MCPSignInRefusals | None = None,
     ) -> None:
         """Share bounded preparation capacity across this runtime's sessions."""
         if not isfinite(idle_timeout_seconds) or idle_timeout_seconds <= 0:
@@ -269,6 +280,8 @@ class MCPRuntime:
         self._email_draft_interceptor = email_draft_interceptor
         # ADR-0255: owner-added rows, and the sealed sign-ins their tokens come from.
         self._access_tokens = access_tokens
+        # ADR-0384: who is told that a first-party bridge's sign-in has ended.
+        self._sign_in_refusals = sign_in_refusals
         self._owner_servers_enabled = owner_servers_enabled
         self._final_cut_socket = final_cut_socket
         self._sessions: dict[UUID, dict[str, _Connection]] = {}
@@ -1164,6 +1177,7 @@ class MCPRuntime:
     ) -> ToolResult:
         if connection.unavailable_reason is not None:
             return self._unavailable(connection.unavailable_reason)
+        called_at = self._clock.now()
         try:
             result = await operation()
         except MCPUnauthorizedError:
@@ -1197,7 +1211,41 @@ class MCPRuntime:
                     and is_email_server_id(connection.config.server_id)
                 ),
             )
-        return self._result(result, spec)
+        outcome = self._result(result, spec)
+        if outcome.failure is not None and outcome.failure.reason_code == SIGN_IN_ENDED:
+            await self._report_sign_in_refused(
+                connection.config, called_at, refused_sign_in(result)
+            )
+            if self._sign_in_refusals is None or not self._sign_in_refusals.renews_in_settings(
+                connection.config.server_id
+            ):
+                # Settings cannot renew it here, so the model must not send the owner there.
+                outcome = outcome.model_copy(
+                    update={
+                        "failure": outcome.failure.model_copy(
+                            update={"reason_code": SIGN_IN_ENDED_CEREMONY}
+                        )
+                    }
+                )
+        return outcome
+
+    async def _report_sign_in_refused(
+        self, config: MCPServerConfig, called_at: datetime, grant_signed_in_at: datetime | None
+    ) -> None:
+        """Have Settings show the ended sign-in; the call fails the same way if it cannot."""
+        if self._sign_in_refusals is None:
+            return
+        try:
+            await self._sign_in_refusals.sign_in_refused(
+                config.tenant_id,
+                config.server_id,
+                called_at=called_at,
+                grant_signed_in_at=grant_signed_in_at,
+            )
+        except Exception:
+            logger.exception(
+                "MCP sign-in refusal could not be recorded", extra={"server_id": config.server_id}
+            )
 
     @staticmethod
     def _non_idempotent_effect(spec: ToolSpec) -> bool:

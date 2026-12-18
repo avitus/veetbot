@@ -110,18 +110,57 @@ def authorization_url(
     }"
 
 
-def _post(http: httpx.Client, url: str, *, grant: bool, **body: Any) -> dict[str, Any]:
+# The token endpoint's error codes that end a grant itself (RFC 6749 section
+# 5.2): the refresh token is expired or revoked, or the client registration
+# behind it is gone. Every other refusal is about this one request.
+GRANT_ENDING_ERRORS = frozenset({"invalid_grant", "invalid_client"})
+_MAXIMUM_ERROR_BYTES = 4096
+
+
+def _token_error(response: httpx.Response) -> str | None:
+    """The OAuth error code of a refusal, read within a small bound; never its text."""
+
+    raw = bytearray()
+    for chunk in response.iter_bytes():
+        if len(raw) + len(chunk) > _MAXIMUM_ERROR_BYTES:
+            return None
+        raw.extend(chunk)
+    try:
+        payload: object = json.loads(raw)
+    except (ValueError, UnicodeError):
+        return None
+    error = payload.get("error") if isinstance(payload, dict) else None
+    return error if isinstance(error, str) else None
+
+
+def _post(
+    http: httpx.Client,
+    url: str,
+    *,
+    grant: bool,
+    ended_by: frozenset[str] | None = None,
+    **body: Any,
+) -> dict[str, Any]:
+    """POST to the authorization server.
+
+    With `ended_by`, a refused grant request is `svp.credential_rejected` only
+    when the server names one of those error codes; otherwise any 400, 401 or
+    403 to a grant request is.
+    """
     try:
         with http.stream("POST", url, follow_redirects=False, **body) as response:
             status = response.status_code
             if not 200 <= status < 300:
+                refused = grant and status in {400, 401, 403}
+                if refused and ended_by is not None:
+                    refused = _token_error(response) in ended_by
                 raise SvpError(
                     "svp.rate_limited"
                     if status == 429
                     else "svp.provider_unavailable"
                     if status >= 500
                     else "svp.credential_rejected"
-                    if grant and status in {400, 401, 403}
+                    if refused
                     else "svp.provider_rejected"
                 )
             raw = bytearray()
@@ -165,11 +204,18 @@ def register(http: httpx.Client, redirect_uri: str = LOOPBACK_REDIRECT_URI) -> C
     return Client(str(client_id), None if client_secret is None else str(client_secret))
 
 
-def _grant(http: httpx.Client, client: Client, form: dict[str, str]) -> Grant:
+def _grant(
+    http: httpx.Client,
+    client: Client,
+    form: dict[str, str],
+    *,
+    ended_by: frozenset[str] | None = None,
+) -> Grant:
     payload = _post(
         http,
         TOKEN_ENDPOINT,
         grant=True,
+        ended_by=ended_by,
         data={
             **form,
             "client_id": client.client_id,
@@ -218,4 +264,11 @@ def exchange(
 
 
 def refresh(http: httpx.Client, client: Client, refresh_token: str) -> Grant:
-    return _grant(http, client, {"grant_type": "refresh_token", "refresh_token": refresh_token})
+    """Refresh a grant; only a grant-ending error code reports it refused (ADR-0384)."""
+
+    return _grant(
+        http,
+        client,
+        {"grant_type": "refresh_token", "refresh_token": refresh_token},
+        ended_by=GRANT_ENDING_ERRORS,
+    )

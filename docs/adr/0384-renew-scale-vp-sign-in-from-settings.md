@@ -2,6 +2,9 @@
 
 - Status: Proposed (drafted at the repository owner's request, 2026-12-14)
 - Date: 2026-12-14
+- Amended: 2026-12-17 (decision 7: an ended sign-in has its own failure code and marks
+  the row; production showed `ready` for an ended ceremony grant, and the model
+  was told nothing about renewing it)
 - Related: ADR-0071, ADR-0124, ADR-0291
 - Amends: ADR-0153 (the grant can be renewed without the terminal ceremony) and
   ADR-0255 (one operator row offers the sign-in routes; a refused refresh
@@ -191,10 +194,47 @@ renew the bridge's sign-in from Settings.
    reads no MCP rows to withdraw it. No notification kind, database constraint
    or client enumeration changes.
 
-7. **The model is told the truth about a refused grant.** A call the bridge
-   fails with `svp.credential_rejected` reaches the model as
-   `tool.server_unauthorized` with a fixed detail saying the sign-in has ended
-   and that the owner renews it in Settings. It was `tool.server_error`.
+7. **The model and Settings are told the truth about a refused grant.** When
+   the service refuses the bridge's refresh, the bridge fails with a code of
+   its own, `svp.sign_in_ended`. One request the service answers with `401` or
+   `403` stays `svp.credential_rejected`: a refused request does not end the
+   sign-in. `svp.sign_in_ended` reaches the model under the same code, and the
+   platform's fixed message for that code says the sign-in has ended and that
+   the owner renews it in Settings, on the `svp_read` row. The model reads the
+   platform's message for a failure's code and never the failure's detail, so
+   the instruction needs a code of its own. Where this deployment offers no
+   Settings renewal for the row, as when owner-added servers are disabled,
+   the code reaches the model as `svp.sign_in_ended_ceremony` instead, whose
+   message says the operator's sign-in ceremony renews it.
+   `svp.credential_rejected` reaches the model as `tool.server_unauthorized`.
+   Both were `tool.server_error`.
+
+   The runtime also records the refusal, as a content-free
+   `settings.mcp_servers.sign_in_refused` process event written once for each
+   recorded sign-in, and the row reads `sign_in_required` while the sign-in
+   that event names is the one recorded. A renewal recorded later starts with
+   no refusal against it. A refused call that began before a recorded renewal
+   is not held against that renewal. The record is best-effort: a call that
+   cannot write it fails the same way, and the next refused call writes it.
+
+   The refusal is held against the grant the bridge used. With
+   `svp.sign_in_ended` the bridge reports, as `signed_in_at` in the failure's
+   structured content, the time its receipt records for the renewal that
+   installed the refused grant: the same time Settings records as that
+   sign-in's. It is a time, never the grant. The platform keys the refusal by
+   that sign-in, whichever sign-in it has recorded so far, so a refusal of a
+   renewal installed but not yet acknowledged shows once that renewal is
+   recorded, and a refusal of the grant a renewal replaced never counts
+   against the renewal. A grant no renewal made, the ceremony's, or one whose
+   receipt could not be written, carries no time, and its refusal falls back
+   to the recorded sign-in and the call-time rule above.
+
+   A refresh is refused only when the token endpoint names a grant-ending
+   error (RFC 6749 section 5.2): `invalid_grant`, an expired or revoked
+   refresh token, or `invalid_client`, a client registration that is gone.
+   Any other `400`, `401` or `403`, or one with no readable error code within
+   4 KiB, is `svp.provider_rejected`: that request failed, the sign-in still
+   stands, and Settings is not told to renew it.
 
 8. **The Apple client offers one action on that row.** A built-in row whose
    authentication is `sign_in` shows "Sign in again", or "Sign in" once it has
@@ -251,16 +291,18 @@ the row shows an older sign-in than the grant in place, so the warning and the
 `sign_in_required` status come before the service ends the sign-in, never
 after. Where it holds none, which is a first renewal from Settings whose
 receipt and answer were both lost, there is nothing to count from: no warning
-is sent, the status stays `ready`, and the owner learns that the sign-in ended
-only from the failed call, as before this decision. The next renewal from
-Settings that is recorded corrects the row in either case.
+is sent, and the status stays `ready` until the service refuses a call. That
+call marks the row `sign_in_required` and tells the model to have the sign-in
+renewed (decision 7). The next renewal from Settings that is recorded corrects
+the row in either case.
 
 The grant in production today came from the ceremony and has no row, so it
-shows `ready` and no time until its first renewal from Settings. That renewal
-is also its recovery. The ceremony records nothing in general: a file restored
-that way after a Settings renewal leaves Settings counting from the earlier
-renewal, early, until the owner renews there once more, and the deployment
-guide says so.
+shows no time until its first renewal from Settings, and `ready` until the
+service refuses it. That renewal is also its recovery. The ceremony records
+nothing in general: a file restored that way after a Settings renewal leaves
+Settings counting from the earlier renewal, early, and one restored after a
+refusal leaves the row reading `sign_in_required`, until the owner renews
+there once more. The deployment guide says so.
 
 The thirty-day figure is an observation, not a published contract. If the
 service shortens it, the bridge still fails closed and the model now says why;

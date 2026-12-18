@@ -189,6 +189,28 @@ import Testing
         #expect(server.entry(of: cancelRoute)?.authorization == "Bearer test-token")
     }
 
+    /// Settings reads rows only through the installed connection's client: none
+    /// while a reconfiguration is still installing the generation it published.
+    @Test func noSettledClientIsOfferedWhileAConnectionIsBeingInstalled() async throws {
+        let server = DeviceFlowServer { request in
+            Self.route(request).hasSuffix("/v1/sessions") ? (200, Self.emptyPage) : nil
+        }
+        let model = try await configuredModel(server)
+        let before = model.connectionGeneration
+        #expect(model.settledAPIClient != nil)
+        let history = server.hold("GET replacement.test /v1/sessions")
+        let changing = Task { await model.configure(baseURLString: "https://replacement.test", token: "replacement-token") }
+        #expect(await server.arrival(of: "GET replacement.test /v1/sessions"))
+
+        #expect(model.connectionGeneration != before)
+        #expect(model.isReconfiguring)
+        #expect(model.settledAPIClient == nil)
+        history.open()
+        #expect(await changing.value)
+        #expect(!model.isReconfiguring)
+        #expect(model.settledAPIClient != nil)
+    }
+
     @Test func cancellingAnEarlierAttemptPreservesTheClosedNewWindow() async throws {
         let firstProfile = UUID(), secondProfile = UUID(), firstCeremony = UUID(), secondCeremony = UUID()
         let server = DeviceFlowServer { request in

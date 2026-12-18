@@ -8,7 +8,7 @@ import json
 import logging
 import re
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Coroutine
 from contextlib import suppress
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
@@ -33,6 +33,7 @@ from agent_core.browser_control_plane.ports import StaticProfileKeyring
 from agent_core.browser_control_plane.service import HostedProfileLifecycleService
 from agent_core.browser_control_plane.sessions import (
     MAXIMUM_LIVE_BROWSERS,
+    MAXIMUM_REMEMBERED_RELEASES,
     CeremonyCapabilityRejected,
     DeviceHandoffInvalid,
     DeviceSessionRejected,
@@ -572,6 +573,8 @@ async def test_closing_an_expired_lease_does_not_seal_its_state(tmp_path: Path) 
         attempt_number=1,
         deadline_at=NOW + timedelta(seconds=1),
     )
+    # A used lease, whose close saves the browser state (ADR-0387).
+    await sessions.navigate(lease.lease_ref, "https://example.org/lesson")
     times[0] = NOW + timedelta(seconds=2)
 
     # A queued close retried after expiry reaches the service before any sweep.
@@ -2520,3 +2523,1214 @@ async def test_facts_beyond_64_kib_are_dropped_in_element_order(tmp_path: Path) 
     assert kept == list(everything.elements)[: len(kept)]
     assert all(snapshot.facts.elements[ref] == everything.elements[ref] for ref in kept)
     assert len(snapshot.facts.model_dump_json().encode()) <= 64 * 1024
+
+
+async def test_a_closing_lease_keeps_the_profile_until_its_seal_is_written(
+    tmp_path: Path,
+) -> None:
+    """A sign-in admitted while a closing lease still owes its write would be overwritten."""
+    lifecycle, sessions, runtimes, _times = services(tmp_path)
+    await provision(lifecycle)
+    lease = await sessions.acquire(
+        PROFILE_ID,
+        principal(),
+        PROVIDER_REF,
+        run_id=UUID("00000000-0000-0000-0000-0000000000a1"),
+        attempt_number=1,
+        deadline_at=NOW + timedelta(minutes=5),
+    )
+    # A used lease, whose close saves the browser state (ADR-0387).
+    await sessions.navigate(lease.lease_ref, "https://example.org/lesson")
+    sealing, release = asyncio.Event(), asyncio.Event()
+    runtime = runtimes[0]
+    sealed = runtime.sealed_material
+
+    async def slow_storage_state() -> bytes:
+        sealing.set()
+        await release.wait()
+        return sealed
+
+    runtime.storage_state = slow_storage_state  # type: ignore[method-assign]
+    closing = asyncio.create_task(sessions.close(lease.lease_ref))
+    await sealing.wait()
+
+    with pytest.raises(ConflictError):
+        await sessions.begin_authentication(
+            PROFILE_ID, principal(), PROVIDER_REF, login_url="https://example.org/login"
+        )
+    with pytest.raises(ConflictError):
+        await sessions.acquire(
+            PROFILE_ID,
+            principal(),
+            PROVIDER_REF,
+            run_id=UUID("00000000-0000-0000-0000-0000000000a2"),
+            attempt_number=1,
+            deadline_at=NOW + timedelta(minutes=5),
+        )
+
+    release.set()
+    await closing
+    ceremony = await sessions.begin_authentication(
+        PROFILE_ID, principal(), PROVIDER_REF, login_url="https://example.org/login"
+    )
+    assert ceremony.profile_id == PROFILE_ID
+
+
+async def test_a_cancelled_close_still_finishes_and_frees_its_profile(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The service owns the close; the request that began it can be cancelled."""
+    monkeypatch.setattr("agent_core.browser_control_plane.sessions.LEASE_SEAL_SECONDS", 0.05)
+    lifecycle, sessions, runtimes, _times = services(tmp_path)
+    await provision(lifecycle)
+    lease = await sessions.acquire(
+        PROFILE_ID,
+        principal(),
+        PROVIDER_REF,
+        run_id=UUID("00000000-0000-0000-0000-0000000000a1"),
+        attempt_number=1,
+        deadline_at=NOW + timedelta(minutes=5),
+    )
+    # A used lease, whose close saves the browser state (ADR-0387).
+    await sessions.navigate(lease.lease_ref, "https://example.org/lesson")
+    sealing = asyncio.Event()
+
+    async def stalled_storage_state() -> bytes:
+        sealing.set()
+        await asyncio.Event().wait()
+        return b""
+
+    runtimes[0].storage_state = stalled_storage_state  # type: ignore[method-assign]
+    closing = asyncio.create_task(sessions.close(lease.lease_ref))
+    await sealing.wait()
+    closing.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await closing
+    # A retried close waits for the same close rather than acknowledging early.
+    with pytest.raises(BrowserProviderError) as unsaved:
+        await asyncio.wait_for(sessions.close(lease.lease_ref), timeout=2)
+    # The state read never finished, so nothing was kept, and the close says so.
+    assert unsaved.value.reason_code == "tool.browser.profile_not_saved"
+
+    assert runtimes[0].closed
+    ceremony = await sessions.begin_authentication(
+        PROFILE_ID, principal(), PROVIDER_REF, login_url="https://example.org/login"
+    )
+    assert ceremony.profile_id == PROFILE_ID
+
+
+async def test_a_slow_browser_shutdown_is_never_cut_short(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Cutting it short would drop handles to a browser still running."""
+    monkeypatch.setattr("agent_core.browser_control_plane.sessions.LEASE_SEAL_SECONDS", 0.05)
+    sessions, runtimes, lease = await _leased(tmp_path)
+    stopping, stop = asyncio.Event(), asyncio.Event()
+    original_close = runtimes[0].close
+
+    async def slow_close() -> None:
+        stopping.set()
+        await stop.wait()
+        await original_close()
+
+    runtimes[0].close = slow_close  # type: ignore[method-assign]
+    closing = asyncio.create_task(sessions.close(lease.lease_ref))
+    await stopping.wait()
+    await asyncio.sleep(0.2)
+
+    assert not closing.done()
+    with pytest.raises(ConflictError):
+        await sessions.begin_authentication(
+            PROFILE_ID, principal(), PROVIDER_REF, login_url="https://example.org/login"
+        )
+    stop.set()
+    await asyncio.wait_for(closing, timeout=2)
+    assert runtimes[0].closed
+    ceremony = await sessions.begin_authentication(
+        PROFILE_ID, principal(), PROVIDER_REF, login_url="https://example.org/login"
+    )
+    assert ceremony.profile_id == PROFILE_ID
+
+
+async def _leased(
+    tmp_path: Path,
+) -> tuple[HostedProfileSessionService, list[FakeSessionRuntime], BrowserLease]:
+    lifecycle, sessions, runtimes, _times = services(tmp_path)
+    await provision(lifecycle)
+    lease = await sessions.acquire(
+        PROFILE_ID,
+        principal(),
+        PROVIDER_REF,
+        run_id=UUID("00000000-0000-0000-0000-0000000000a1"),
+        attempt_number=1,
+        deadline_at=NOW + timedelta(minutes=5),
+    )
+    # A used lease, whose close saves the browser state (ADR-0387).
+    await sessions.navigate(lease.lease_ref, "https://example.org/lesson")
+    return sessions, runtimes, lease
+
+
+async def test_a_close_whose_browser_hangs_is_bounded_and_frees_the_profile(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("agent_core.browser_control_plane.sessions.LEASE_SEAL_SECONDS", 0.05)
+    sessions, runtimes, lease = await _leased(tmp_path)
+
+    async def hung_storage_state() -> bytes:
+        await asyncio.Event().wait()
+        return b""
+
+    runtimes[0].storage_state = hung_storage_state  # type: ignore[method-assign]
+
+    with pytest.raises(BrowserProviderError) as unsaved:
+        await asyncio.wait_for(sessions.close(lease.lease_ref), timeout=2)
+    # The state read never finished, so nothing was kept, and the close says so.
+    assert unsaved.value.reason_code == "tool.browser.profile_not_saved"
+
+    assert runtimes[0].closed
+    ceremony = await sessions.begin_authentication(
+        PROFILE_ID, principal(), PROVIDER_REF, login_url="https://example.org/login"
+    )
+    assert ceremony.profile_id == PROFILE_ID
+
+
+async def test_a_started_seal_write_keeps_the_profile_until_it_lands(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A write no cancellation can stop is fenced by keeping the profile reserved."""
+    sessions, _runtimes, lease = await _leased(tmp_path)
+    store = sessions._store
+    writing, landed = asyncio.Event(), asyncio.Event()
+    original = store.write
+
+    async def slow_write(identity: Any, material: bytes) -> Any:
+        writing.set()
+        await landed.wait()
+        return await original(identity, material)
+
+    monkeypatch.setattr(store, "write", slow_write)
+    closing = asyncio.create_task(sessions.close(lease.lease_ref))
+    await writing.wait()
+    closing.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await closing
+
+    with pytest.raises(ConflictError):
+        await sessions.begin_authentication(
+            PROFILE_ID, principal(), PROVIDER_REF, login_url="https://example.org/login"
+        )
+    landed.set()
+    for _ in range(20):
+        await asyncio.sleep(0)
+    ceremony = await sessions.begin_authentication(
+        PROFILE_ID, principal(), PROVIDER_REF, login_url="https://example.org/login"
+    )
+    assert ceremony.profile_id == PROFILE_ID
+
+
+async def test_a_retried_close_never_closes_a_later_lease_of_the_same_attempt(
+    tmp_path: Path,
+) -> None:
+    """Its acknowledgement was lost, so the close is retried after a replacement."""
+    sessions, runtimes, first = await _leased(tmp_path)
+    await sessions.close(first.lease_ref)
+    replacement = await sessions.acquire(
+        PROFILE_ID,
+        principal(),
+        PROVIDER_REF,
+        run_id=UUID("00000000-0000-0000-0000-0000000000a1"),
+        attempt_number=1,
+        deadline_at=NOW + timedelta(minutes=5),
+    )
+
+    await sessions.close(first.lease_ref)
+
+    assert replacement.lease_ref != first.lease_ref
+    assert not runtimes[1].closed
+    observation = await sessions.navigate(replacement.lease_ref, "https://example.org/lesson")
+    assert observation.url == "https://example.org/lesson"
+
+
+NAME_A = "acquisition-a-" + "a" * 32
+NAME_B = "acquisition-b-" + "b" * 32
+RELEASED_RUN = UUID("00000000-0000-0000-0000-0000000000a1")
+
+
+async def _acquire_named(sessions: HostedProfileSessionService, name: str) -> BrowserLease:
+    return await sessions.acquire(
+        PROFILE_ID,
+        principal(),
+        PROVIDER_REF,
+        run_id=RELEASED_RUN,
+        attempt_number=1,
+        deadline_at=NOW + timedelta(minutes=5),
+        acquisition_id=name,
+    )
+
+
+async def test_releasing_an_acquisition_closes_its_lease_and_admits_a_new_one(
+    tmp_path: Path,
+) -> None:
+    """The same attempt may select the profile again under a new name."""
+    lifecycle, sessions, runtimes, _times = services(tmp_path)
+    await provision(lifecycle)
+    first = await _acquire_named(sessions, NAME_A)
+
+    await sessions.release_acquisition(NAME_A)
+    again = await _acquire_named(sessions, NAME_B)
+
+    assert runtimes[0].closed
+    assert again.lease_ref != first.lease_ref
+    assert not runtimes[1].closed
+
+
+async def test_a_retried_release_never_closes_a_later_lease_of_the_attempt(
+    tmp_path: Path,
+) -> None:
+    lifecycle, sessions, runtimes, _times = services(tmp_path)
+    await provision(lifecycle)
+    await _acquire_named(sessions, NAME_A)
+    await sessions.release_acquisition(NAME_A)
+    replacement = await _acquire_named(sessions, NAME_B)
+
+    await sessions.release_acquisition(NAME_A)
+
+    assert not runtimes[1].closed
+    observation = await sessions.navigate(replacement.lease_ref, "https://example.org/lesson")
+    assert observation.url == "https://example.org/lesson"
+
+
+async def test_releasing_a_joining_acquisition_closes_the_lease_it_joined(
+    tmp_path: Path,
+) -> None:
+    lifecycle, sessions, runtimes, _times = services(tmp_path)
+    await provision(lifecycle)
+    await _acquire_named(sessions, NAME_A)
+    joined = await _acquire_named(sessions, NAME_B)
+
+    await sessions.release_acquisition(NAME_B)
+
+    assert runtimes[0].closed
+    with pytest.raises(BrowserProviderError):
+        await sessions.navigate(joined.lease_ref, "https://example.org/lesson")
+
+
+async def test_an_unknown_acquisition_is_released_without_effect(tmp_path: Path) -> None:
+    sessions, runtimes, _lease = await _leased(tmp_path)
+
+    await sessions.release_acquisition(NAME_A)
+
+    assert not runtimes[0].closed
+
+
+async def test_releasing_an_acquisition_fences_it_while_in_flight(tmp_path: Path) -> None:
+    """Released before, or while, the acquisition reads the profile: it publishes none."""
+    lifecycle, sessions, runtimes, _times = services(tmp_path)
+    await provision(lifecycle)
+    started, proceed = asyncio.Event(), asyncio.Event()
+    original_load = sessions._store.load
+
+    async def slow_load(identity: Any) -> bytes:
+        started.set()
+        await proceed.wait()
+        return await original_load(identity)
+
+    sessions._store.load = slow_load  # type: ignore[method-assign]
+    acquiring = asyncio.create_task(_acquire_named(sessions, NAME_A))
+    await started.wait()
+    await sessions.release_acquisition(NAME_A)
+    proceed.set()
+
+    with pytest.raises(BrowserProviderError):
+        await acquiring
+    assert all(runtime.closed for runtime in runtimes)
+    with pytest.raises(BrowserProviderError):
+        await _acquire_named(sessions, NAME_A)
+
+
+@pytest.mark.parametrize("failing", ["storage_state", "write"])
+async def test_a_failed_seal_still_stops_the_browser(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failing: str
+) -> None:
+    """A browser no lease tracks would hold sign-in material and capacity unseen."""
+    sessions, runtimes, lease = await _leased(tmp_path)
+
+    async def refused(*_args: object) -> Any:
+        raise ConflictError("browser profile material is revoked")
+
+    if failing == "storage_state":
+        runtimes[0].storage_state = refused  # type: ignore[method-assign]
+    else:
+        monkeypatch.setattr(sessions._store, "write", refused)
+
+    with pytest.raises(BrowserProviderError) as failed:
+        await sessions.close(lease.lease_ref)
+    assert failed.value.reason_code == "tool.browser.profile_not_saved"
+
+    assert runtimes[0].closed
+
+
+async def test_a_browser_that_never_starts_is_stopped_and_frees_its_profile(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("agent_core.browser_control_plane.sessions.BROWSER_START_SECONDS", 0.05)
+    lifecycle, sessions, runtimes, _times = services(tmp_path)
+    await provision(lifecycle)
+    original_factory = sessions._runtime_factory
+
+    def hanging_factory(tenant_id: str) -> Any:
+        runtime = original_factory(tenant_id)
+
+        async def never_starts(*_args: object, **_kwargs: object) -> None:
+            await asyncio.Event().wait()
+
+        runtime.start = never_starts  # type: ignore[method-assign]
+        return runtime
+
+    sessions._runtime_factory = hanging_factory
+
+    with pytest.raises(BrowserProviderError) as failed:
+        await asyncio.wait_for(_acquire_named(sessions, NAME_A), timeout=2)
+
+    assert failed.value.retryable
+    assert runtimes[0].closed
+    sessions._runtime_factory = original_factory
+    ceremony = await sessions.begin_authentication(
+        PROFILE_ID, principal(), PROVIDER_REF, login_url="https://example.org/login"
+    )
+    assert ceremony.profile_id == PROFILE_ID
+
+
+async def test_a_joining_acquisition_takes_the_lease_from_the_name_it_joined(
+    tmp_path: Path,
+) -> None:
+    """A retired binding's release of the earlier name spares the binding that joined."""
+    lifecycle, sessions, runtimes, _times = services(tmp_path)
+    await provision(lifecycle)
+    await _acquire_named(sessions, NAME_A)
+    joined = await _acquire_named(sessions, NAME_B)
+
+    await sessions.release_acquisition(NAME_A)
+
+    assert not runtimes[0].closed
+    observation = await sessions.navigate(joined.lease_ref, "https://example.org/lesson")
+    assert observation.url == "https://example.org/lesson"
+
+
+async def test_a_retried_release_waits_for_the_close_it_began(tmp_path: Path) -> None:
+    lifecycle, sessions, runtimes, _times = services(tmp_path)
+    await provision(lifecycle)
+    await _acquire_named(sessions, NAME_A)
+    stopping, stop = asyncio.Event(), asyncio.Event()
+    original_close = runtimes[0].close
+
+    async def slow_close() -> None:
+        stopping.set()
+        await stop.wait()
+        await original_close()
+
+    runtimes[0].close = slow_close  # type: ignore[method-assign]
+    first = asyncio.create_task(sessions.release_acquisition(NAME_A))
+    await stopping.wait()
+    first.cancel()  # its acknowledgement is lost
+    retried = asyncio.create_task(sessions.release_acquisition(NAME_A))
+    await asyncio.sleep(0.05)
+
+    assert not retried.done()
+    stop.set()
+    await asyncio.wait_for(retried, timeout=2)
+    assert runtimes[0].closed
+
+
+async def test_remembered_releases_are_bounded_but_an_in_flight_fence_is_kept(
+    tmp_path: Path,
+) -> None:
+    lifecycle, sessions, runtimes, _times = services(tmp_path)
+    await provision(lifecycle)
+    started, proceed = asyncio.Event(), asyncio.Event()
+    original_load = sessions._store.load
+
+    async def slow_load(identity: Any) -> bytes:
+        started.set()
+        await proceed.wait()
+        return await original_load(identity)
+
+    sessions._store.load = slow_load  # type: ignore[method-assign]
+    acquiring = asyncio.create_task(_acquire_named(sessions, NAME_A))
+    await started.wait()
+    await sessions.release_acquisition(NAME_A)
+    for index in range(MAXIMUM_REMEMBERED_RELEASES + 50):
+        await sessions.release_acquisition(f"unknown-acquisition-{index:032d}")
+    proceed.set()
+
+    assert len(sessions._released_acquisitions) == MAXIMUM_REMEMBERED_RELEASES
+    with pytest.raises(BrowserProviderError):
+        await acquiring
+    assert all(runtime.closed for runtime in runtimes)
+
+
+async def test_a_release_never_closes_a_lease_taken_over_after_it_chose(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A join waiting on the lock between choosing the lease and closing it."""
+    lifecycle, sessions, _runtimes, _times = services(tmp_path)
+    await provision(lifecycle)
+    await _acquire_named(sessions, NAME_A)
+    joined: list[BrowserLease] = []
+    original_close = sessions.close
+
+    async def close_after_a_join(lease_ref: str) -> None:
+        joined.append(await _acquire_named(sessions, NAME_B))
+        await original_close(lease_ref)
+
+    monkeypatch.setattr(sessions, "close", close_after_a_join)
+    await sessions.release_acquisition(NAME_A)
+    if not joined:
+        joined.append(await _acquire_named(sessions, NAME_B))
+
+    observation = await sessions.navigate(joined[0].lease_ref, "https://example.org/lesson")
+    assert observation.url == "https://example.org/lesson"
+
+
+@pytest.mark.parametrize("teardown", ["expiry", "revocation"])
+async def test_an_automatic_teardown_is_a_close_a_release_waits_for(
+    tmp_path: Path, teardown: str
+) -> None:
+    """An expired or revoked lease's browser stays counted until it has stopped."""
+    lifecycle, sessions, runtimes, times = services(tmp_path)
+    await provision(lifecycle)
+    await _acquire_named(sessions, NAME_A)
+    stopping, stop = asyncio.Event(), asyncio.Event()
+    original_close = runtimes[0].close
+
+    async def slow_close() -> None:
+        stopping.set()
+        await stop.wait()
+        await original_close()
+
+    runtimes[0].close = slow_close  # type: ignore[method-assign]
+    if teardown == "expiry":
+        times[0] = NOW + timedelta(minutes=6)
+        tearing = asyncio.create_task(sessions._expire())
+    else:
+        tearing = asyncio.create_task(sessions.invalidate_profile(PROFILE_ID))
+    await stopping.wait()
+    released = asyncio.create_task(sessions.release_acquisition(NAME_A))
+    await asyncio.sleep(0.05)
+
+    assert not released.done()
+    assert len(sessions._closing) == 1
+    stop.set()
+    await asyncio.wait_for(asyncio.gather(tearing, released), timeout=2)
+    assert runtimes[0].closed
+    assert not sessions._closing
+
+
+async def test_releasing_an_acquisition_closes_without_writing_the_profile(
+    tmp_path: Path,
+) -> None:
+    """Its caller never read the answer, so the page was never used: nothing to save."""
+    lifecycle, sessions, runtimes, _times = services(tmp_path)
+    await provision(lifecycle)
+    await _acquire_named(sessions, NAME_A)
+    writes: list[object] = []
+    original_write = sessions._store.write
+
+    async def counted_write(*args: Any, **kwargs: Any) -> Any:
+        writes.append(args)
+        return await original_write(*args, **kwargs)
+
+    sessions._store.write = counted_write  # type: ignore[method-assign]
+    await sessions.release_acquisition(NAME_A)
+
+    assert writes == []
+    assert runtimes[0].closed
+
+
+async def test_releasing_a_used_lease_it_joined_still_saves_the_profile(tmp_path: Path) -> None:
+    """The joining caller never saw the page, but the earlier holder used it."""
+    lifecycle, sessions, _runtimes, _times = services(tmp_path)
+    await provision(lifecycle)
+    first = await _acquire_named(sessions, NAME_A)
+    await sessions.navigate(first.lease_ref, "https://example.org/lesson")
+    await _acquire_named(sessions, NAME_B)
+    writes = record_writes(sessions)
+
+    await sessions.release_acquisition(NAME_B)
+
+    assert len(writes) == 1
+
+
+async def test_closing_a_lease_no_one_used_writes_nothing(tmp_path: Path) -> None:
+    """A browser that finished starting after its tool call gave up was never used."""
+    lifecycle, sessions, runtimes, _times = services(tmp_path)
+    await provision(lifecycle)
+    lease = await _acquire_named(sessions, NAME_A)
+    writes = record_writes(sessions)
+
+    await sessions.close(lease.lease_ref)
+
+    assert writes == []
+    assert runtimes[0].closed
+
+
+async def test_invalidating_a_profile_keeps_a_running_closes_reservation(
+    tmp_path: Path,
+) -> None:
+    lifecycle, sessions, runtimes, _times = services(tmp_path)
+    await provision(lifecycle)
+    lease = await _acquire_named(sessions, NAME_A)
+    stopping, stop = asyncio.Event(), asyncio.Event()
+    original_close = runtimes[0].close
+
+    async def slow_close() -> None:
+        stopping.set()
+        await stop.wait()
+        await original_close()
+
+    runtimes[0].close = slow_close  # type: ignore[method-assign]
+    closing = asyncio.create_task(sessions.close(lease.lease_ref))
+    await stopping.wait()
+    invalidating = asyncio.create_task(sessions.invalidate_profile(PROFILE_ID))
+    await asyncio.sleep(0.05)
+
+    with pytest.raises(ConflictError):
+        await _acquire_named(sessions, NAME_B)
+    # Revocation and deletion answer only once the signed-in browser has stopped.
+    assert not invalidating.done()
+    stop.set()
+    await asyncio.wait_for(asyncio.gather(closing, invalidating), timeout=2)
+
+
+async def test_a_failed_save_is_reported_by_the_close_and_its_retry(tmp_path: Path) -> None:
+    lifecycle, sessions, runtimes, _times = services(tmp_path)
+    await provision(lifecycle)
+    lease = await _acquire_named(sessions, NAME_A)
+    await sessions.navigate(lease.lease_ref, "https://example.org/lesson")
+
+    async def refused_write(*_args: object, **_kwargs: object) -> None:
+        raise OSError("disk full")
+
+    sessions._store.write = refused_write  # type: ignore[method-assign, assignment]
+    for _ in range(2):
+        with pytest.raises(BrowserProviderError) as failed:
+            await sessions.close(lease.lease_ref)
+        assert failed.value.reason_code == "tool.browser.profile_not_saved"
+        assert not failed.value.retryable
+    assert runtimes[0].closed
+
+
+@pytest.mark.parametrize("operation", ["navigate", "observe", "renew"])
+async def test_a_teardown_found_by_a_lease_check_never_holds_the_service_lock(
+    tmp_path: Path, operation: str
+) -> None:
+    """Other profiles proceed while a lease the check rejected is still stopping."""
+    lifecycle, sessions, runtimes, _times = services(tmp_path)
+    await provision(lifecycle)
+    lease = await _acquire_named(sessions, NAME_A)
+    stopping, stop = asyncio.Event(), asyncio.Event()
+    original_close = runtimes[0].close
+
+    async def slow_close() -> None:
+        stopping.set()
+        await stop.wait()
+        await original_close()
+
+    runtimes[0].close = slow_close  # type: ignore[method-assign]
+    # Revoked in the store only, so the lease check is what finds it.
+    metadata = await sessions._store.find_by_profile(PROFILE_ID)
+    assert metadata is not None
+    await sessions._store.revoke(metadata.identity())
+    checks: dict[str, Callable[[], Coroutine[Any, Any, object]]] = {
+        "navigate": lambda: sessions.navigate(lease.lease_ref, "https://example.org/x"),
+        "observe": lambda: sessions.observe(lease.lease_ref),
+        "renew": lambda: sessions.renew(lease.lease_ref, deadline_at=NOW + timedelta(minutes=9)),
+    }
+    checked = asyncio.create_task(checks[operation]())
+    await stopping.wait()
+
+    assert not sessions._lock.locked()
+    stop.set()
+    # A prompt shutdown ends the wait at once: its close can take the lock to finish.
+    with pytest.raises(BrowserProviderError):
+        await asyncio.wait_for(checked, timeout=1)
+    assert sessions._closing == {}
+
+
+async def test_renewal_and_refused_actions_never_mark_a_lease_used(tmp_path: Path) -> None:
+    """Only an operation that reaches the page gives a close something to save."""
+    lifecycle, sessions, _runtimes, _times = services(tmp_path)
+    await provision(lifecycle)
+    lease = await _acquire_named(sessions, NAME_A)
+    await sessions.renew(lease.lease_ref, deadline_at=NOW + timedelta(minutes=10))
+    with pytest.raises(ConflictError):
+        await sessions.act(
+            lease.lease_ref,
+            BrowserAction(
+                kind=BrowserActionKind.CLICK, expected_revision="revision-1", ref="revision-1:0"
+            ),
+            sequence=7,
+        )
+    with pytest.raises(BrowserProviderError):
+        await sessions.navigate(lease.lease_ref, "https://elsewhere.example/")
+    writes = record_writes(sessions)
+
+    await sessions.close(lease.lease_ref)
+
+    assert writes == []
+
+
+async def test_a_failed_save_is_remembered_from_when_the_browser_stopped(
+    tmp_path: Path,
+) -> None:
+    """A shutdown that takes most of an hour still leaves its retry the full hour."""
+    lifecycle, sessions, runtimes, times = services(tmp_path)
+    await provision(lifecycle)
+    lease = await _acquire_named(sessions, NAME_A)
+    await sessions.navigate(lease.lease_ref, "https://example.org/lesson")
+
+    async def refused_write(*_args: object, **_kwargs: object) -> None:
+        raise OSError("disk full")
+
+    async def slow_close() -> None:
+        times[0] = NOW + timedelta(minutes=59)
+
+    sessions._store.write = refused_write  # type: ignore[method-assign, assignment]
+    runtimes[0].close = slow_close  # type: ignore[method-assign]
+    with pytest.raises(BrowserProviderError):
+        await sessions.close(lease.lease_ref)
+    times[0] = NOW + timedelta(minutes=118)
+
+    with pytest.raises(BrowserProviderError) as retried:
+        await sessions.close(lease.lease_ref)
+    assert retried.value.reason_code == "tool.browser.profile_not_saved"
+
+
+async def test_revocation_waits_for_a_browser_still_starting(tmp_path: Path) -> None:
+    """A starting browser has loaded the session: revocation ends the start at once
+    and answers once that browser has stopped."""
+    lifecycle, sessions, runtimes, _times = services(tmp_path)
+    await provision(lifecycle)
+    original_factory = sessions._runtime_factory
+    starting, stopped = asyncio.Event(), asyncio.Event()
+
+    def slow_factory(tenant_id: str) -> Any:
+        runtime = original_factory(tenant_id)
+        original_start, original_close = runtime.start, runtime.close
+
+        async def hung_start(*args: Any, **kwargs: Any) -> None:
+            await original_start(*args, **kwargs)
+            starting.set()
+            await asyncio.Event().wait()
+
+        async def slow_close() -> None:
+            await stopped.wait()
+            await original_close()
+
+        runtime.start = hung_start  # type: ignore[method-assign]
+        runtime.close = slow_close  # type: ignore[method-assign]
+        return runtime
+
+    sessions._runtime_factory = slow_factory
+    acquiring = asyncio.create_task(_acquire_named(sessions, NAME_A))
+    await asyncio.wait_for(starting.wait(), timeout=2)
+    revoking = asyncio.create_task(sessions.invalidate_profile(PROFILE_ID))
+    await asyncio.sleep(0.05)
+
+    # The start is over, but its browser has not stopped yet.
+    assert not revoking.done()
+    stopped.set()
+    await asyncio.wait_for(revoking, timeout=2)
+    assert runtimes[0].closed
+    with pytest.raises(BrowserProviderError) as refused:
+        await asyncio.wait_for(acquiring, timeout=2)
+    assert refused.value.reason_code == "tool.browser.profile_unavailable"
+
+
+@pytest.mark.parametrize("teardown", ["raises", "cancelled"])
+async def test_a_start_that_publishes_nothing_never_strands_revocation(
+    tmp_path: Path, teardown: str
+) -> None:
+    """However the unpublished browser's shutdown ends, it stops and revocation passes."""
+    lifecycle, sessions, runtimes, _times = services(tmp_path)
+    await provision(lifecycle)
+    original_factory = sessions._runtime_factory
+    closing, finish = asyncio.Event(), asyncio.Event()
+
+    def failing_factory(tenant_id: str) -> Any:
+        runtime = original_factory(tenant_id)
+        original_close = runtime.close
+
+        async def refused_start(*_args: Any, **_kwargs: Any) -> None:
+            raise BrowserProviderError("tool.browser.provider_unavailable", retryable=True)
+
+        async def slow_close() -> None:
+            closing.set()
+            await finish.wait()
+            await original_close()
+            if teardown == "raises":
+                raise RuntimeError("shutdown failed")
+
+        runtime.start = refused_start  # type: ignore[method-assign]
+        runtime.close = slow_close  # type: ignore[method-assign]
+        return runtime
+
+    sessions._runtime_factory = failing_factory
+    acquiring = asyncio.create_task(_acquire_named(sessions, NAME_A))
+    try:
+        await asyncio.wait_for(closing.wait(), timeout=2)
+    except TimeoutError:
+        finish.set()
+        acquiring.cancel()
+        await asyncio.gather(acquiring, return_exceptions=True)
+        pytest.fail("the unpublished browser was never shut down")
+    if teardown == "cancelled":
+        acquiring.cancel()
+        await asyncio.sleep(0)
+    revoking = asyncio.create_task(sessions.invalidate_profile(PROFILE_ID))
+    await asyncio.sleep(0.05)
+
+    # Revocation passes only once the browser has stopped.
+    assert not revoking.done()
+    finish.set()
+    with pytest.raises((BrowserProviderError, asyncio.CancelledError)):
+        await acquiring
+    await asyncio.wait_for(revoking, timeout=2)
+    assert runtimes[0].closed
+    assert sessions._starting == {}
+    assert PROFILE_ID not in sessions._pending_acquisitions
+
+
+async def test_an_unnamed_join_takes_the_lease_from_the_name_before_it(tmp_path: Path) -> None:
+    """Releasing the earlier name never closes a lease an unnamed acquisition joined."""
+    lifecycle, sessions, runtimes, _times = services(tmp_path)
+    await provision(lifecycle)
+    first = await _acquire_named(sessions, NAME_A)
+    joined = await sessions.acquire(
+        PROFILE_ID,
+        principal(),
+        PROVIDER_REF,
+        run_id=RELEASED_RUN,
+        attempt_number=1,
+        deadline_at=NOW + timedelta(minutes=5),
+    )
+    assert joined.lease_ref == first.lease_ref
+    assert not joined.acquired_by_name
+
+    await sessions.release_acquisition(NAME_A)
+
+    assert not runtimes[0].closed
+    await sessions.navigate(joined.lease_ref, "https://example.org/x")
+
+
+async def test_deletion_admits_no_new_browser_before_the_material_is_gone(tmp_path: Path) -> None:
+    """A browser started while deletion waits would load material about to be removed."""
+    lifecycle, sessions, runtimes, _times = services(tmp_path)
+    await provision(lifecycle)
+    store = sessions._store
+    original_delete = store.delete
+    deleting, proceed = asyncio.Event(), asyncio.Event()
+
+    async def slow_delete(identity: Any) -> None:
+        deleting.set()
+        await proceed.wait()
+        await original_delete(identity)
+
+    store.delete = slow_delete  # type: ignore[method-assign]
+    removing = asyncio.create_task(lifecycle.delete(PROFILE_ID, principal(), PROVIDER_REF))
+    await asyncio.wait_for(deleting.wait(), timeout=2)
+    try:
+        with pytest.raises(BrowserProviderError) as refused:
+            await _acquire_named(sessions, NAME_A)
+        assert refused.value.reason_code == "tool.browser.profile_unavailable"
+        assert runtimes == []
+    finally:
+        proceed.set()
+        await asyncio.wait_for(removing, timeout=2)
+
+
+@pytest.mark.parametrize("asker", ["close", "release", "revoke"])
+async def test_a_stalled_shutdown_is_answered_as_retryable_and_keeps_the_profile(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, asker: str
+) -> None:
+    """A close whose browser will not stop answers in bounded time; a retry joins it."""
+    monkeypatch.setattr(
+        "agent_core.browser_control_plane.sessions.CLOSE_ANSWER_SECONDS", 0.1, raising=False
+    )
+    lifecycle, sessions, runtimes, _times = services(tmp_path)
+    await provision(lifecycle)
+    lease = await _acquire_named(sessions, NAME_A)
+    await sessions.navigate(lease.lease_ref, "https://example.org/x")
+    stop = asyncio.Event()
+    original_close = runtimes[0].close
+
+    async def stalled_close() -> None:
+        await stop.wait()
+        await original_close()
+
+    runtimes[0].close = stalled_close  # type: ignore[method-assign]
+    asks: dict[str, Callable[[], Coroutine[Any, Any, None]]] = {
+        "close": lambda: sessions.close(lease.lease_ref),
+        "release": lambda: sessions.release_acquisition(NAME_A),
+        "revoke": lambda: sessions.invalidate_profile(PROFILE_ID),
+    }
+
+    with pytest.raises(BrowserProviderError) as unfinished:
+        await asyncio.wait_for(asks[asker](), timeout=2)
+    assert unfinished.value.reason_code == "tool.browser.provider_unavailable"
+    assert unfinished.value.retryable
+    # The browser has not stopped: the profile stays reserved and the close runs on.
+    with pytest.raises(ConflictError):
+        await _acquire_named(sessions, NAME_B)
+    assert len(sessions._closing) == 1
+
+    stop.set()
+    await asyncio.wait_for(asks[asker](), timeout=2)
+    assert runtimes[0].closed
+    assert sessions._closing == {}
+
+
+async def test_expiry_lets_an_admitted_operation_finish_before_the_browser_stops(
+    tmp_path: Path,
+) -> None:
+    """Refusing new work on an expired lease never cuts off work already under way."""
+    lifecycle, sessions, runtimes, times = services(tmp_path)
+    await provision(lifecycle)
+    lease = await _acquire_named(sessions, NAME_A)
+    reached, finish = asyncio.Event(), asyncio.Event()
+    original_navigate = runtimes[0].navigate
+
+    async def slow_navigate(url: str) -> BrowserObservation:
+        reached.set()
+        await finish.wait()
+        return await original_navigate(url)
+
+    runtimes[0].navigate = slow_navigate  # type: ignore[method-assign]
+    navigating = asyncio.create_task(sessions.navigate(lease.lease_ref, "https://example.org/x"))
+    await asyncio.wait_for(reached.wait(), timeout=2)
+    times[0] = lease.expires_at + timedelta(seconds=1)
+    expiring = asyncio.create_task(sessions._expire())
+    await asyncio.sleep(0.05)
+
+    assert not runtimes[0].closed
+    finish.set()
+    observation = await asyncio.wait_for(navigating, timeout=2)
+    await asyncio.wait_for(expiring, timeout=2)
+    assert observation.url == "https://example.org/x"
+    await asyncio.wait_for(
+        asyncio.gather(*(task for _s, task, _m in sessions._closing.values())), 2
+    )
+    assert runtimes[0].closed
+
+
+async def test_a_sign_in_browser_stops_outside_the_service_lock_and_keeps_the_profile(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Revocation answers in bounded time while a cancelled sign-in's browser stops."""
+    monkeypatch.setattr(
+        "agent_core.browser_control_plane.sessions.CLOSE_ANSWER_SECONDS", 0.1, raising=False
+    )
+    lifecycle, sessions, runtimes, _times = services(tmp_path)
+    await provision(lifecycle)
+    await sessions.begin_authentication(
+        PROFILE_ID, principal(), PROVIDER_REF, login_url="https://example.org/login"
+    )
+    stopping, stop = asyncio.Event(), asyncio.Event()
+    original_close = runtimes[-1].close
+
+    async def stalled_close() -> None:
+        stopping.set()
+        await stop.wait()
+        await original_close()
+
+    runtimes[-1].close = stalled_close  # type: ignore[method-assign]
+    revoking = asyncio.create_task(sessions.invalidate_profile(PROFILE_ID))
+    await asyncio.wait_for(stopping.wait(), timeout=2)
+
+    assert not sessions._lock.locked()
+    with pytest.raises(BrowserProviderError) as unfinished:
+        await asyncio.wait_for(revoking, timeout=2)
+    assert unfinished.value.retryable
+    # Until the sign-in's browser stops, the profile admits no lease.
+    with pytest.raises(ConflictError):
+        await _acquire_named(sessions, NAME_B)
+
+    stop.set()
+    await asyncio.wait_for(sessions.invalidate_profile(PROFILE_ID), timeout=2)
+    assert runtimes[-1].closed
+    await _acquire_named(sessions, NAME_B)
+
+
+@pytest.mark.parametrize("asker", ["close", "release", "revoke"])
+async def test_waiting_for_the_service_lock_counts_against_the_answer_bound(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, asker: str
+) -> None:
+    """A request held behind the service lock still answers within its bound."""
+    monkeypatch.setattr(
+        "agent_core.browser_control_plane.sessions.CLOSE_ANSWER_SECONDS", 0.1, raising=False
+    )
+    lifecycle, sessions, _runtimes, _times = services(tmp_path)
+    await provision(lifecycle)
+    lease = await _acquire_named(sessions, NAME_A)
+    asks: dict[str, Callable[[], Coroutine[Any, Any, None]]] = {
+        "close": lambda: sessions.close(lease.lease_ref),
+        "release": lambda: sessions.release_acquisition(NAME_A),
+        "revoke": lambda: sessions.invalidate_profile(PROFILE_ID),
+    }
+    await sessions._lock.acquire()
+    try:
+        with pytest.raises(BrowserProviderError) as unfinished:
+            await asyncio.wait_for(asks[asker](), timeout=2)
+    finally:
+        sessions._lock.release()
+    assert unfinished.value.reason_code == "tool.browser.provider_unavailable"
+    assert unfinished.value.retryable
+    await asyncio.wait_for(asks[asker](), timeout=2)
+
+
+async def test_a_failed_save_is_reported_for_its_hour_however_many_follow(
+    tmp_path: Path,
+) -> None:
+    """A retry never hears success for a save that failed, within its hour."""
+    lifecycle, sessions, _runtimes, _times = services(tmp_path)
+    await provision(lifecycle)
+
+    async def refused_write(*_args: object, **_kwargs: object) -> None:
+        raise OSError("disk full")
+
+    sessions._store.write = refused_write  # type: ignore[method-assign, assignment]
+    first: BrowserLease | None = None
+    for attempt in range(1, MAXIMUM_REMEMBERED_RELEASES + 3):
+        lease = await sessions.acquire(
+            PROFILE_ID,
+            principal(),
+            PROVIDER_REF,
+            run_id=RELEASED_RUN,
+            attempt_number=attempt,
+            deadline_at=NOW + timedelta(minutes=5),
+            acquisition_id=f"acquisition-{attempt:04d}-" + "n" * 32,
+        )
+        first = first or lease
+        await sessions.navigate(lease.lease_ref, "https://example.org/x")
+        with pytest.raises(BrowserProviderError):
+            await sessions.close(lease.lease_ref)
+
+    assert first is not None
+    with pytest.raises(BrowserProviderError) as retried:
+        await sessions.close(first.lease_ref)
+    assert retried.value.reason_code == "tool.browser.profile_not_saved"
+    with pytest.raises(BrowserProviderError) as released:
+        await sessions.release_acquisition("acquisition-0001-" + "n" * 32)
+    assert released.value.reason_code == "tool.browser.profile_not_saved"
+
+
+async def test_a_lease_being_closed_refuses_an_operation_still_queued_for_it(
+    tmp_path: Path,
+) -> None:
+    """Once its close is asked for, only the operation already running finishes."""
+    lifecycle, sessions, runtimes, _times = services(tmp_path)
+    await provision(lifecycle)
+    lease = await _acquire_named(sessions, NAME_A)
+    _key, state = sessions._find_lease(lease.lease_ref)
+    assert state is not None
+    navigations: list[str] = []
+    original_navigate = runtimes[0].navigate
+
+    async def counted_navigate(url: str) -> BrowserObservation:
+        navigations.append(url)
+        return await original_navigate(url)
+
+    runtimes[0].navigate = counted_navigate  # type: ignore[method-assign]
+    validated, marked = asyncio.Event(), asyncio.Event()
+    original_require, original_close_locked = sessions._require_lease, sessions._close_locked
+
+    async def checked_require(lease_ref: str) -> Any:
+        found = await original_require(lease_ref)
+        validated.set()
+        return found
+
+    def checked_close_locked(*args: Any, **kwargs: Any) -> Any:
+        closing_task = original_close_locked(*args, **kwargs)
+        marked.set()
+        return closing_task
+
+    sessions._require_lease = checked_require  # type: ignore[method-assign]
+    sessions._close_locked = checked_close_locked  # type: ignore[method-assign]
+    # An operation already running holds the lease lock.
+    await state.lock.acquire()
+    try:
+        queued = asyncio.create_task(sessions.navigate(lease.lease_ref, "https://example.org/x"))
+        await asyncio.wait_for(validated.wait(), timeout=2)
+        closing = asyncio.create_task(sessions.close(lease.lease_ref))
+        await asyncio.wait_for(marked.wait(), timeout=2)
+        assert state.closed
+    finally:
+        state.lock.release()
+
+    with pytest.raises(BrowserProviderError) as refused:
+        await asyncio.wait_for(queued, timeout=2)
+    assert refused.value.reason_code == "tool.browser.profile_unavailable"
+    await asyncio.wait_for(closing, timeout=2)
+    assert navigations == []
+
+
+async def test_revocation_leaves_no_waiter_behind_when_it_answers(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Its wait for a starting browser is its own, and ends with the request."""
+    monkeypatch.setattr("agent_core.browser_control_plane.sessions.CLOSE_ANSWER_SECONDS", 0.1)
+    lifecycle, sessions, _runtimes, _times = services(tmp_path)
+    await provision(lifecycle)
+    original_factory = sessions._runtime_factory
+    starting, stopped = asyncio.Event(), asyncio.Event()
+
+    def slow_factory(tenant_id: str) -> Any:
+        runtime = original_factory(tenant_id)
+        original_start, original_close = runtime.start, runtime.close
+
+        async def hung_start(*args: Any, **kwargs: Any) -> None:
+            await original_start(*args, **kwargs)
+            starting.set()
+            await asyncio.Event().wait()
+
+        async def slow_close() -> None:
+            await stopped.wait()
+            await original_close()
+
+        runtime.start = hung_start  # type: ignore[method-assign]
+        runtime.close = slow_close  # type: ignore[method-assign]
+        return runtime
+
+    sessions._runtime_factory = slow_factory
+    acquiring = asyncio.create_task(_acquire_named(sessions, NAME_A))
+    await asyncio.wait_for(starting.wait(), timeout=2)
+
+    def event_waiters() -> list[asyncio.Task[Any]]:
+        return [
+            task
+            for task in asyncio.all_tasks()
+            if not task.done() and "Event.wait" in repr(task.get_coro())
+        ]
+
+    try:
+        with pytest.raises(BrowserProviderError):
+            await sessions.invalidate_profile(PROFILE_ID)
+        await asyncio.sleep(0)
+        assert event_waiters() == []
+    finally:
+        stopped.set()
+        with suppress(BrowserProviderError):
+            await asyncio.wait_for(acquiring, timeout=2)
+
+
+async def test_a_repeat_of_a_name_in_flight_is_answered_as_retryable(tmp_path: Path) -> None:
+    """Its first request may still publish: the repeat must not read as a refusal."""
+    lifecycle, sessions, runtimes, _times = services(tmp_path)
+    await provision(lifecycle)
+    original_factory = sessions._runtime_factory
+    starting, proceed = asyncio.Event(), asyncio.Event()
+
+    def slow_factory(tenant_id: str) -> Any:
+        runtime = original_factory(tenant_id)
+        original_start = runtime.start
+
+        async def slow_start(*args: Any, **kwargs: Any) -> None:
+            await original_start(*args, **kwargs)
+            starting.set()
+            await proceed.wait()
+
+        runtime.start = slow_start  # type: ignore[method-assign]
+        return runtime
+
+    sessions._runtime_factory = slow_factory
+    first = asyncio.create_task(_acquire_named(sessions, NAME_A))
+    await asyncio.wait_for(starting.wait(), timeout=2)
+    try:
+        with pytest.raises(BrowserProviderError) as repeated:
+            await _acquire_named(sessions, NAME_A)
+        assert repeated.value.reason_code == "tool.browser.provider_unavailable"
+        assert repeated.value.retryable
+    finally:
+        proceed.set()
+    lease = await asyncio.wait_for(first, timeout=2)
+    # Retried once the first has answered, the name joins the lease it published.
+    again = await _acquire_named(sessions, NAME_A)
+    assert again.lease_ref == lease.lease_ref
+    assert len(runtimes) == 1
+
+
+async def test_a_cancel_shares_one_answer_bound_with_the_expiry_it_runs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Stalled expiry and a stalled sign-in stop never add up past the bound."""
+    bound = 0.5
+    monkeypatch.setattr("agent_core.browser_control_plane.sessions.CLOSE_ANSWER_SECONDS", bound)
+    lifecycle, sessions, runtimes, times = services(tmp_path)
+    await provision(lifecycle)
+    other = UUID(int=99552)
+    lifecycle._reference_factory = lambda: "opaque-other-session-reference-0000003"
+    provisioned = await lifecycle.provision(other, principal(), ("https://example.org",))
+    lease = await sessions.acquire(
+        other,
+        principal(),
+        provisioned.provider_ref,
+        run_id=RUN_ID,
+        attempt_number=1,
+        deadline_at=NOW + timedelta(minutes=1),
+    )
+    ceremony = await sessions.begin_authentication(
+        PROFILE_ID, principal(), PROVIDER_REF, login_url="https://example.org/login"
+    )
+    stop = asyncio.Event()
+    for runtime in runtimes:
+        original_close = runtime.close
+
+        async def stalled_close(original: Any = original_close) -> None:
+            await stop.wait()
+            await original()
+
+        runtime.close = stalled_close  # type: ignore[method-assign]
+    times[0] = lease.expires_at + timedelta(seconds=1)
+    began = asyncio.get_running_loop().time()
+    try:
+        with pytest.raises(BrowserProviderError) as unfinished:
+            await asyncio.wait_for(sessions.cancel_authentication(ceremony.id, principal()), 5)
+        elapsed = asyncio.get_running_loop().time() - began
+        assert unfinished.value.retryable
+        assert elapsed < bound * 1.6
+    finally:
+        stop.set()
+
+
+async def test_releasing_a_name_still_starting_answers_once_its_browser_stopped(
+    tmp_path: Path,
+) -> None:
+    """The release ends the start, and a successor finds the profile free."""
+    lifecycle, sessions, runtimes, _times = services(tmp_path)
+    await provision(lifecycle)
+    original_factory = sessions._runtime_factory
+    starting = asyncio.Event()
+
+    def slow_factory(tenant_id: str) -> Any:
+        runtime = original_factory(tenant_id)
+        original_start = runtime.start
+
+        async def hung_start(*args: Any, **kwargs: Any) -> None:
+            await original_start(*args, **kwargs)
+            starting.set()
+            await asyncio.Event().wait()
+
+        runtime.start = hung_start  # type: ignore[method-assign]
+        return runtime
+
+    sessions._runtime_factory = slow_factory
+    acquiring = asyncio.create_task(_acquire_named(sessions, NAME_A))
+    await asyncio.wait_for(starting.wait(), timeout=2)
+
+    await asyncio.wait_for(sessions.release_acquisition(NAME_A), timeout=2)
+
+    assert runtimes[0].closed
+    with pytest.raises(BrowserProviderError):
+        await asyncio.wait_for(acquiring, timeout=2)
+    sessions._runtime_factory = original_factory
+    await _acquire_named(sessions, NAME_B)

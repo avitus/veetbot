@@ -11,6 +11,7 @@ from mcp.types import CallToolResult, TextContent
 
 from svp_mcp.client import SvpClient
 from svp_mcp.constants import API_ROOT, DOCUMENT_URL
+from svp_mcp.errors import SvpSignInEndedError
 from svp_mcp.server import create_server
 
 DOCUMENT = {
@@ -238,3 +239,31 @@ async def test_a_body_is_refused_where_it_is_not_declared() -> None:
     assert {(request.method, str(request.url)) for request in service.requests} == {
         ("GET", DOCUMENT_URL)
     }
+
+
+@pytest.mark.parametrize("renewed_at", [1_790_000_000.25, None])
+async def test_an_ended_sign_in_names_the_refused_grants_renewal_and_nothing_else(
+    renewed_at: float | None,
+) -> None:
+    class EndedTokens:
+        def access_token(self, *, rejected: str | None = None) -> str:
+            raise SvpSignInEndedError(renewed_at)
+
+    server = create_server(
+        SvpClient(
+            EndedTokens(),
+            http_client=httpx.AsyncClient(transport=httpx.MockTransport(Service())),
+        )
+    )
+
+    failed = await server.call_tool(
+        "call_operation", {"operation_id": "list_companies", "query": {"limit": 5}}
+    )
+
+    assert isinstance(failed, CallToolResult)
+    assert failed.is_error is True
+    assert _text(failed) == "svp.sign_in_ended"
+    expected: dict[str, object] = {"effect_status": "not_applied"}
+    if renewed_at is not None:
+        expected["signed_in_at"] = renewed_at
+    assert failed.structured_content == expected
