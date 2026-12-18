@@ -3700,3 +3700,37 @@ async def test_a_cancel_shares_one_answer_bound_with_the_expiry_it_runs(
         assert elapsed < bound * 1.6
     finally:
         stop.set()
+
+
+async def test_releasing_a_name_still_starting_answers_once_its_browser_stopped(
+    tmp_path: Path,
+) -> None:
+    """The release ends the start, and a successor finds the profile free."""
+    lifecycle, sessions, runtimes, _times = services(tmp_path)
+    await provision(lifecycle)
+    original_factory = sessions._runtime_factory
+    starting = asyncio.Event()
+
+    def slow_factory(tenant_id: str) -> Any:
+        runtime = original_factory(tenant_id)
+        original_start = runtime.start
+
+        async def hung_start(*args: Any, **kwargs: Any) -> None:
+            await original_start(*args, **kwargs)
+            starting.set()
+            await asyncio.Event().wait()
+
+        runtime.start = hung_start  # type: ignore[method-assign]
+        return runtime
+
+    sessions._runtime_factory = slow_factory
+    acquiring = asyncio.create_task(_acquire_named(sessions, NAME_A))
+    await asyncio.wait_for(starting.wait(), timeout=2)
+
+    await asyncio.wait_for(sessions.release_acquisition(NAME_A), timeout=2)
+
+    assert runtimes[0].closed
+    with pytest.raises(BrowserProviderError):
+        await asyncio.wait_for(acquiring, timeout=2)
+    sessions._runtime_factory = original_factory
+    await _acquire_named(sessions, NAME_B)

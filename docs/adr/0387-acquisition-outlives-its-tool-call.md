@@ -77,7 +77,12 @@ reattaches to it (ADR-0177). Otherwise, once the attempt is over (its run is
 released or ends, another attempt or run takes the provider, or the session
 switches providers), the provider releases every name the attempt's
 unanswered acquisitions were sent under:
-`/v1/browser-sessions:release-acquisition`, with the name alone.
+`/v1/browser-sessions:release-acquisition`, with the name alone. A call that
+reattaches under a new name does not settle the earlier ones, since one may
+still be on its way and publish later; they are released all the same, which
+spares the lease the newest name took over. Releasing a name whose browser is
+still starting ends that start, and the release answers once that browser has
+stopped, so a successor finds the profile free.
 
 The name is the release's authority, as the reference is a close's: no holder
 of the control-plane bearer can stop a browser whose acquisition it did not

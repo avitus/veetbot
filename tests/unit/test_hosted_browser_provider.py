@@ -2104,3 +2104,23 @@ async def test_an_acquisition_may_be_answered_for_as_long_as_the_worker_waits() 
     assert acquire_read is not None
     assert acquire_read >= ACQUISITION_CEILING_SECONDS
     assert reads["navigate"] == 30.0
+
+
+async def test_a_reattached_attempt_still_releases_the_names_that_went_unanswered(
+    tmp_path: Path,
+) -> None:
+    """A later name winning proves nothing of an earlier request still on its way."""
+    hosted = await hosted_service(tmp_path)
+    provider = ready_provider(hosted.sessions, now=hosted.now)
+    hosted.sessions.lose.add("acquire")
+    with pytest.raises(BrowserProviderError):
+        await provider.bind_execution(call_at(NOW))
+    unanswered = provider._uncertain
+    assert unanswered is not None
+    earlier = unanswered.acquisition_ids
+
+    await provider.bind_execution(call_at(NOW))
+    await provider.release_run(RUN_ID)
+
+    assert set(earlier) <= set(hosted.sessions.releases)
+    assert not provider.holds_lease

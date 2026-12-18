@@ -306,6 +306,8 @@ class HostedProfileSessionService:
         self._starting: dict[UUID, dict[asyncio.Event, asyncio.Event]] = {}
         # The service-owned ends of those starts, kept until each has finished.
         self._ending_starts: set[asyncio.Task[None]] = set()
+        # The starts named acquisitions are making: a release ends its own.
+        self._starts_by_name: dict[bytes, tuple[asyncio.Event, asyncio.Event]] = {}
         # Sign-in browsers still stopping, by ceremony, with their profile.
         self._ceremony_stops: dict[UUID, tuple[UUID, asyncio.Task[None]]] = {}
         # Closes whose save failed, for the close and a retry of it to report:
@@ -415,6 +417,9 @@ class HostedProfileSessionService:
             self._verification_browsers += 1
             started, revoked = asyncio.Event(), asyncio.Event()
             self._starting.setdefault(profile_id, {})[started] = revoked
+            if named is not None:
+                # Its release ends the start, as revocation does.
+                self._starts_by_name[named] = (started, revoked)
         identity = metadata.identity()
         runtime: BrowserSessionRuntime | None = None
         published = False
@@ -515,6 +520,7 @@ class HostedProfileSessionService:
                     profile_id,
                     marker,
                     started,
+                    named=named,
                     published=published,
                     runtime=None if published else runtime,
                 )
@@ -532,6 +538,7 @@ class HostedProfileSessionService:
         marker: object,
         started: asyncio.Event,
         *,
+        named: bytes | None,
         published: bool,
         runtime: BrowserSessionRuntime | None,
     ) -> None:
@@ -560,6 +567,8 @@ class HostedProfileSessionService:
                             self._pending_acquisitions.pop(profile_id)
                     waiting = self._starting.get(profile_id, {})
                     waiting.pop(started, None)
+                    if named is not None and self._starts_by_name.get(named, (None,))[0] is started:
+                        self._starts_by_name.pop(named)
                     if not waiting:
                         self._starting.pop(profile_id, None)
             finally:
@@ -877,6 +886,11 @@ class HostedProfileSessionService:
                 # Never forgotten while it runs, whatever the bound below drops.
                 self._fenced.add(named)
             self._remember_release_locked(named)
+            # A browser this name is still starting has loaded the session: the
+            # release ends that start and answers once its browser has stopped.
+            start = self._starts_by_name.get(named)
+            if start is not None:
+                start[1].set()
             # Found and closed under one hold of the lock, so no acquisition can
             # join the lease, and take it over, between the two.
             held = next(
@@ -900,6 +914,13 @@ class HostedProfileSessionService:
                     ),
                     None,
                 )
+        if start is not None:
+            waiter = asyncio.ensure_future(start[0].wait())
+            try:
+                await self._answer_once_stopped((waiter,), answer_by)
+            finally:
+                waiter.cancel()
+                await asyncio.gather(waiter, return_exceptions=True)
         saved = True
         if closing is not None:
             await self._answer_once_stopped((closing,), answer_by)

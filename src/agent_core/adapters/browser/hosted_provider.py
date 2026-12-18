@@ -120,8 +120,9 @@ class _PendingAcquisition:
 class _Unanswered:
     """An attempt's acquisitions that ended with no answer; the service may hold a lease.
 
-    All are kept until the attempt is over: a later one may have joined the
-    lease an earlier one started, so none is released while the attempt lives.
+    A later one may have joined the lease an earlier one started, and the
+    newest name holds a lease it joined, so releasing earlier names spares it;
+    a reattached attempt hands its earlier names on to be released.
     """
 
     run_id: UUID
@@ -304,8 +305,11 @@ class HostedBrowserProvider:
                 lease = await self._lease_of(pending)
             assert lease is not None
             if self._uncertain is not None and self._attempt_of(self._uncertain) == scope:
-                # The attempt reattached: its lease is known again.
-                self._uncertain = None
+                # The attempt reattached: its lease is known again. Its earlier
+                # names are still released, since one may yet be on its way and
+                # publish later; the newest name holds the lease it joined, so
+                # releasing an earlier one spares it (ADR-0387).
+                self._retire_uncertain_locked()
             self._lease = lease
             self._lease_scope = scope
             self._lease_acquired_at = pending.started_at
