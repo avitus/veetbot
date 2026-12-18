@@ -584,7 +584,7 @@ class HostedBrowserProvider:
         if (
             pending is not None
             and pending.scope[0] != context.run_id
-            and not _ended_without_lease(pending)
+            and _reserves_profile(pending, self._now())
             and self._run_state is not None
             and await self._run_state(pending.scope[0]) is not BrowserRunState.ENDED
         ):
@@ -661,6 +661,17 @@ class HostedBrowserProvider:
         await self._settle_locked(strict=strict)
 
 
+def _reserves_profile(pending: _PendingAcquisition, now: datetime) -> bool:
+    """An acquisition still in flight, or the unexpired lease it won, is its run's."""
+
+    task = pending.task
+    if not task.done():
+        return True
+    if task.cancelled() or task.exception() is not None:
+        return False
+    return task.result().expires_at > now
+
+
 def _ended_without_lease(pending: _PendingAcquisition) -> bool:
     task = pending.task
     return task.done() and (task.cancelled() or task.exception() is not None)
@@ -709,6 +720,8 @@ class SessionBoundHostedBrowserProvider:
         self._run_state = run_state
         self._acquire_session = acquire_session
         self._bindings: dict[UUID, _SessionBinding] = {}
+        # Providers a session switched away from, until their release completes.
+        self._retiring: list[HostedBrowserProvider] = []
         self._current: ContextVar[HostedBrowserProvider | None] = ContextVar(
             "session_bound_hosted_browser_provider",
             default=None,
@@ -741,6 +754,7 @@ class SessionBoundHostedBrowserProvider:
             if binding is None or binding.profile_id != profile_id:
                 if binding is not None:
                     providers_to_close.append(binding.provider)
+                    self._retiring.append(binding.provider)
                 try:
                     profile = await self._profiles(self._principal, profile_id)
                 except (AgentCoreError, OSError) as exc:
@@ -768,6 +782,7 @@ class SessionBoundHostedBrowserProvider:
 
         for provider in providers_to_close:
             await provider.close()
+            await self._forget_retired(provider)
         # A lease another session's ended run still holds would refuse this
         # session the profile, or a later login, until it expired.
         for other in others:
@@ -823,6 +838,7 @@ class SessionBoundHostedBrowserProvider:
         return await binding.provider.action_context(action)
 
     async def release_run(self, run_id: UUID) -> None:
+        await self._retire_pending()
         async with self._lock:
             providers = [binding.provider for binding in self._bindings.values()]
         failure: Exception | None = None
@@ -837,6 +853,7 @@ class SessionBoundHostedBrowserProvider:
     async def maintain_leases(self) -> None:
         """Release or renew every session's lease as its run requires."""
 
+        await self._retire_pending()
         async with self._lock:
             now = self._now()
             bindings = tuple(self._bindings.items())
@@ -861,10 +878,33 @@ class SessionBoundHostedBrowserProvider:
     async def close(self) -> None:
         async with self._lock:
             providers = [binding.provider for binding in self._bindings.values()]
+            providers.extend(p for p in self._retiring if p not in providers)
             self._bindings.clear()
             self._current.set(None)
         for provider in providers:
             await provider.close()
+            await self._forget_retired(provider)
+
+    async def _retire_pending(self) -> None:
+        """Finish closing providers a session switch could not finish closing."""
+
+        async with self._lock:
+            retiring = tuple(self._retiring)
+        for provider in retiring:
+            try:
+                await provider.close()
+            except Exception as exc:
+                logger.warning(
+                    "browser_lease_release_failed",
+                    extra={"error_class": type(exc).__name__},
+                )
+                continue
+            await self._forget_retired(provider)
+
+    async def _forget_retired(self, provider: HostedBrowserProvider) -> None:
+        async with self._lock:
+            if not provider.holds_lease and provider in self._retiring:
+                self._retiring.remove(provider)
 
     async def _release_if_ended(self, binding: _SessionBinding, now: datetime) -> None:
         run_id = binding.provider.lease_run_id

@@ -487,6 +487,78 @@ private final class FakeSignInPresenter: MCPSignInPresenting {
         #expect(model.errorMessage != nil)
     }
 
+    /// Connection A's server answers only after the owner switched to B, whose list is `beta`.
+    private func switchedMidAction(
+        holding route: String
+    ) throws -> (MCPServerSettingsViewModel, ToastCenter, DeviceFlowServer, Gate, Box<VeetbotAPIClient>, DeviceFlowServer) {
+        let before = DeviceFlowServer { request in
+            switch request.httpMethod {
+            case "PATCH": return (200, MCPFixture.view("alpha", access: "read_only"))
+            case "POST": return (201, MCPFixture.view("gamma"))
+            default: return (200, MCPFixture.list([MCPFixture.view("alpha")]))
+            }
+        }
+        let after = DeviceFlowServer { _ in (200, MCPFixture.list([MCPFixture.view("beta")])) }
+        let gate = before.hold(route)
+        let current = Box(try MCPFixture.client(before))
+        let toasts = ToastCenter(sleep: { _ in try await Task.sleep(nanoseconds: .max) })
+        let model = MCPServerSettingsViewModel(
+            makeAPIClient: { current.value },
+            presenter: FakeSignInPresenter(result: .failure(MCPSignInPresentationError.cancelled)),
+            toasts: toasts
+        )
+        return (model, toasts, before, gate, current, after)
+    }
+
+    @Test
+    func testARowActionBegunBeforeASwitchNeitherPublishesNorBlocks() async throws {
+        let route = "PATCH veetbot.test /v1/mcp-servers/alpha"
+        let (model, toasts, before, gate, current, after) = try switchedMidAction(holding: route)
+        model.connectionChanged(to: UUID())
+        await model.load()
+        let alpha = try #require(model.servers.first)
+        let changing = Task { await model.setAccess(.readOnly, for: alpha) }
+        #expect(await before.arrival(of: route))
+        #expect(model.pendingServerID == "alpha")
+
+        current.value = try MCPFixture.client(after)
+        model.connectionChanged(to: UUID())
+        #expect(model.pendingServerID == nil)
+        #expect(!model.isBusy)
+        await model.load()
+        gate.open()
+        await changing.value
+
+        #expect(model.servers.map(\.id) == ["beta"])
+        #expect(model.pendingServerID == nil)
+        #expect(model.errorMessage == nil)
+        #expect(toasts.current == nil)
+    }
+
+    @Test
+    func testAnAdditionBegunBeforeASwitchNeitherPublishesNorBlocks() async throws {
+        let route = "POST veetbot.test /v1/mcp-servers"
+        let (model, toasts, before, gate, current, after) = try switchedMidAction(holding: route)
+        model.connectionChanged(to: UUID())
+        await model.load()
+        let adding = Task { await model.add(name: "gamma", url: MCPFixture.magicURL, access: .changes) }
+        #expect(await before.arrival(of: route))
+        #expect(model.isAdding)
+
+        current.value = try MCPFixture.client(after)
+        model.connectionChanged(to: UUID())
+        #expect(!model.isAdding)
+        await model.load()
+        gate.open()
+        let added = await adding.value
+
+        #expect(!added)
+        #expect(model.servers.map(\.id) == ["beta"])
+        #expect(!model.isAdding)
+        #expect(model.addErrorMessage == nil)
+        #expect(toasts.current == nil)
+    }
+
     @Test
     func testLoadingListsOwnerServersFirstThenBuiltInOnes() async throws {
         let server = DeviceFlowServer { _ in

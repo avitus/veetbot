@@ -650,6 +650,63 @@ async def test_a_cancelled_cleanup_leaves_a_won_lease_for_the_next_cleanup() -> 
     assert not provider.holds_lease
 
 
+async def test_a_won_lease_that_expired_unclaimed_does_not_hold_the_profile() -> None:
+    other = UUID("00000000-0000-0000-0000-0000000000e9")
+    sessions = SlowAcquisitionSessions()
+    clock = [NOW]
+    states = {RUN_ID: BrowserRunState.RUNNING, other: BrowserRunState.RUNNING}
+    provider = ready_provider(sessions, now=lambda: clock[0], run_state=run_states(states))
+    await _time_out_the_first_call(provider, sessions)
+    await _settled(sessions)
+
+    clock[0] = NOW + LEASE_CAP + timedelta(minutes=1)
+    await provider.bind_execution(call_at(clock[0], run_id=other))
+
+    assert sessions.acquisitions == [(PROFILE_ID, RUN_ID, 1), (PROFILE_ID, other, 1)]
+
+
+async def test_a_session_switch_interrupted_in_cleanup_still_closes_the_old_lease() -> None:
+    """The retired provider stays reachable until its release is complete."""
+
+    second_profile = UUID("00000000-0000-0000-0000-0000000000e6")
+    sessions = SlowAcquisitionSessions()
+    selected = [PROFILE_ID]
+
+    async def load(owner: Principal, profile_id: UUID) -> BrowserProfile:
+        del owner
+        return profile().model_copy(update={"id": profile_id})
+
+    async def select(context: ToolExecutionContext) -> UUID:
+        del context
+        return selected[0]
+
+    provider = SessionBoundHostedBrowserProvider(
+        principal=principal(),
+        profiles=load,
+        profile_selector=select,
+        sessions=sessions,
+        now=lambda: NOW,
+    )
+    first = asyncio.create_task(provider.bind_execution(call_at(NOW)))
+    await sessions.started.wait()
+    first.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await first
+    await _settled(sessions)
+
+    selected[0] = second_profile
+    switching = asyncio.create_task(provider.bind_execution(call_at(NOW)))
+    await asyncio.sleep(0)
+    switching.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await switching
+    assert sessions.closes == []
+
+    await provider.maintain_leases()
+
+    assert sessions.closes == [lease_ref(1)]
+
+
 async def test_navigation_required_keeps_the_ready_profile_lease_for_navigation() -> None:
     """Navigate after a blank-page read without reacquiring or closing the lease."""
 

@@ -595,7 +595,10 @@ instead of sending another. The provider ends it when the run ends, when
 another attempt needs the profile, and sixty seconds after it started, which
 fails as retryable `tool.browser.provider_unavailable`; a lease that arrives
 unclaimed is closed with the run, and one that would expire within the call
-that claims it is replaced. A kept acquisition that failed holds nothing.
+that claims it is replaced. A kept acquisition that failed, or whose lease
+expired unclaimed, holds nothing. A session that switches profiles keeps the
+provider it left reachable by upkeep, run release and close until that
+provider has closed its lease.
 
 Every hosted browser is headed and shares one container, so the service
 admits at most three at once (ADR-0145): each lease and each remote ceremony

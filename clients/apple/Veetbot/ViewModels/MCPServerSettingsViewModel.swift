@@ -80,6 +80,9 @@ public final class MCPServerSettingsViewModel: ObservableObject {
         servers = []
         hasLoaded = false
         isLoading = false
+        // The previous connection's work no longer holds this page's controls.
+        isAdding = false
+        pendingServerID = nil
         notEnabled = false
         errorMessage = nil
         addErrorMessage = nil
@@ -117,6 +120,7 @@ public final class MCPServerSettingsViewModel: ObservableObject {
     @discardableResult
     public func add(name rawName: String, url rawURL: String, access: MCPServerAccess) async -> Bool {
         guard !isBusy else { return false }
+        let started = connection
         addErrorMessage = nil
         let draft = MCPServerDraft(
             name: MCPServerInput.normalizedName(rawName),
@@ -126,13 +130,15 @@ public final class MCPServerSettingsViewModel: ObservableObject {
             addErrorMessage = problem.message
             return false
         }
-        guard let api = await makeAPIClient() else {
-            addErrorMessage = HTTPTransportError.notConfigured.errorDescription
+        guard let api = await makeAPIClient(), started == connection else {
+            if started == connection { addErrorMessage = HTTPTransportError.notConfigured.errorDescription }
             return false
         }
         isAdding = true
-        defer { isAdding = false }
-        switch await send(draft, access: access, api: api) {
+        defer { if started == connection { isAdding = false } }
+        let outcome = await send(draft, access: access, api: api, connection: started)
+        guard started == connection else { return false }
+        switch outcome {
         case .success(let result):
             toasts.show(Self.addedToast(result))
             return true
@@ -147,6 +153,7 @@ public final class MCPServerSettingsViewModel: ObservableObject {
     @discardableResult
     public func addConfiguration(_ text: String, access: MCPServerAccess) async -> Bool {
         guard !isBusy else { return false }
+        let started = connection
         addErrorMessage = nil
         let drafts: [MCPServerDraft]
         switch MCPServerConfiguration.parse(text) {
@@ -155,20 +162,22 @@ public final class MCPServerSettingsViewModel: ObservableObject {
             addErrorMessage = problem.message
             return false
         }
-        guard let api = await makeAPIClient() else {
-            addErrorMessage = HTTPTransportError.notConfigured.errorDescription
+        guard let api = await makeAPIClient(), started == connection else {
+            if started == connection { addErrorMessage = HTTPTransportError.notConfigured.errorDescription }
             return false
         }
         isAdding = true
-        defer { isAdding = false }
+        defer { if started == connection { isAdding = false } }
         var added: [String] = []
         var failures: [String] = []
         batch: for draft in drafts {
+            // An obsolete batch sends nothing more to the server it began on.
+            guard started == connection else { return false }
             if let problem = MCPServerInput.validateName(draft.name) ?? MCPServerInput.validateURL(draft.url) {
                 failures.append("\(draft.name.isEmpty ? draft.url : draft.name): \(problem.message)")
                 continue
             }
-            switch await send(draft, access: access, api: api) {
+            switch await send(draft, access: access, api: api, connection: started) {
             case .success(let result):
                 added.append(result.server.id)
             case .failure(let failure):
@@ -177,6 +186,7 @@ public final class MCPServerSettingsViewModel: ObservableObject {
             }
             if notEnabled { break batch }
         }
+        guard started == connection else { return false }
         if !added.isEmpty { toasts.show("Added \(Self.joined(added)).") }
         if !failures.isEmpty { addErrorMessage = failures.joined(separator: "\n") }
         return failures.isEmpty && !notEnabled
@@ -188,12 +198,15 @@ public final class MCPServerSettingsViewModel: ObservableObject {
     }
 
     private func send(
-        _ draft: MCPServerDraft, access: MCPServerAccess, api: VeetbotAPIClient
+        _ draft: MCPServerDraft, access: MCPServerAccess, api: VeetbotAPIClient, connection started: UUID?
     ) async -> Result<MCPServerAddResult, AddFailure> {
         do {
             let result = try await api.addMCPServer(serverID: draft.name, url: draft.url, access: access)
+            guard started == connection else { return .failure(AddFailure(message: "", stopsTheBatch: true)) }
             upsert(result.server)
             return .success(result)
+        } catch where started != connection {
+            return .failure(AddFailure(message: "", stopsTheBatch: true))
         } catch MCPServerClientError.unavailable {
             markNotEnabled()
             return .failure(AddFailure(message: Self.notEnabledMessage, stopsTheBatch: true))
@@ -225,53 +238,61 @@ public final class MCPServerSettingsViewModel: ObservableObject {
     // MARK: Row actions
 
     public func setAccess(_ access: MCPServerAccess, for server: MCPServerView) async {
+        let started = connection
         guard server.isOwnerManaged, access != server.access, pendingServerID == nil,
-            let api = await makeAPIClient()
+            let api = await makeAPIClient(), started == connection
         else { return }
         pendingServerID = server.id
-        defer { pendingServerID = nil }
+        defer { releaseRow(server.id, startedOn: started) }
         errorMessage = nil
         do {
             let updated = try await api.updateMCPServerAccess(server.id, access: access)
+            guard started == connection else { return }
             upsert(updated)
             toasts.show(
                 updated.access == .readOnly
                     ? "\(server.id) now runs read-only."
                     : "\(server.id) now asks before each call."
             )
-        } catch {
+        } catch where started == connection {
             await handleRowFailure(error, server: server)
-        }
+        } catch {}
     }
 
     public func remove(_ server: MCPServerView) async {
-        guard server.isOwnerManaged, pendingServerID == nil, let api = await makeAPIClient() else { return }
+        let started = connection
+        guard server.isOwnerManaged, pendingServerID == nil, let api = await makeAPIClient(),
+            started == connection
+        else { return }
         pendingServerID = server.id
-        defer { pendingServerID = nil }
+        defer { releaseRow(server.id, startedOn: started) }
         errorMessage = nil
         do {
             try await api.removeMCPServer(server.id)
+            guard started == connection else { return }
             servers.removeAll { $0.id == server.id }
             toasts.show("Removed \(server.id).")
-        } catch {
+        } catch where started == connection {
             await handleRowFailure(error, server: server)
-        }
+        } catch {}
     }
 
     public func signOut(_ server: MCPServerView) async {
+        let started = connection
         guard server.isOwnerManaged, server.usesSignIn, pendingServerID == nil,
-            let api = await makeAPIClient()
+            let api = await makeAPIClient(), started == connection
         else { return }
         pendingServerID = server.id
-        defer { pendingServerID = nil }
+        defer { releaseRow(server.id, startedOn: started) }
         errorMessage = nil
         do {
             try await api.signOutOfMCPServer(server.id)
+            guard started == connection else { return }
             await load()
-            if !notEnabled { toasts.show("Signed out of \(server.id).") }
-        } catch {
+            if started == connection, !notEnabled { toasts.show("Signed out of \(server.id).") }
+        } catch where started == connection {
             await handleRowFailure(error, server: server)
-        }
+        } catch {}
     }
 
     /// Starts the sign-in on the server, opens the authorization page, reads
@@ -280,12 +301,13 @@ public final class MCPServerSettingsViewModel: ObservableObject {
     public func signIn(_ server: MCPServerView, dataUseConfirmed: Bool = false) async {
         // A built-in server's renewal starts only from its confirmation: the
         // browser decides which account every authorized run reads as.
+        let started = connection
         guard server.isOwnerManaged || (server.renewsSignIn && dataUseConfirmed),
             server.usesSignIn, pendingServerID == nil,
-            let api = await makeAPIClient()
+            let api = await makeAPIClient(), started == connection
         else { return }
         pendingServerID = server.id
-        defer { pendingServerID = nil }
+        defer { releaseRow(server.id, startedOn: started) }
         errorMessage = nil
         let start: MCPSignInStart
         do {
@@ -293,9 +315,12 @@ public final class MCPServerSettingsViewModel: ObservableObject {
                 server.id, dataUseConfirmed: server.renewsSignIn && dataUseConfirmed
             )
         } catch {
-            await handleRowFailure(error, server: server, conflict: "\(server.id) doesn't need a sign-in.")
+            if started == connection {
+                await handleRowFailure(error, server: server, conflict: "\(server.id) doesn't need a sign-in.")
+            }
             return
         }
+        guard started == connection else { return }
         let outcome: MCPSignInOutcome?
         do {
             let callbackURL = try await presenter.authenticate(
@@ -310,11 +335,13 @@ public final class MCPServerSettingsViewModel: ObservableObject {
         } catch MCPSignInPresentationError.cancelled {
             outcome = nil
         } catch {
-            errorMessage = Self.presenterFailedMessage
+            if started == connection { errorMessage = Self.presenterFailedMessage }
             return
         }
+        // The sign-in belonged to the server this page showed when it began.
+        guard started == connection else { return }
         await load()
-        guard !notEnabled else { return }
+        guard started == connection, !notEnabled else { return }
         switch outcome {
         case nil:
             break
@@ -338,6 +365,7 @@ public final class MCPServerSettingsViewModel: ObservableObject {
     private func handleRowFailure(
         _ error: Error, server: MCPServerView, conflict: String? = nil
     ) async {
+        let started = connection
         switch error {
         case is CancellationError:
             return
@@ -347,10 +375,10 @@ public final class MCPServerSettingsViewModel: ObservableObject {
             errorMessage = Self.scopeMessage
         case HTTPTransportError.api(let apiError) where apiError.statusCode == 404:
             await load()
-            if !notEnabled, errorMessage == nil { errorMessage = "\(server.id) was already removed." }
+            if started == connection, !notEnabled, errorMessage == nil { errorMessage = "\(server.id) was already removed." }
         case HTTPTransportError.api(let apiError) where apiError.statusCode == 409:
             await load()
-            if !notEnabled, errorMessage == nil {
+            if started == connection, !notEnabled, errorMessage == nil {
                 errorMessage = conflict ?? "\(server.id) is built in and can't be changed here."
             }
         case HTTPTransportError.api(let apiError) where Self.isUnreachable(apiError):
@@ -361,6 +389,12 @@ public final class MCPServerSettingsViewModel: ObservableObject {
     }
 
     // MARK: Helpers
+
+    /// A row action frees its row only on the connection it began on: after a
+    /// switch the page's controls are the new connection's.
+    private func releaseRow(_ serverID: String, startedOn started: UUID?) {
+        if started == connection, pendingServerID == serverID { pendingServerID = nil }
+    }
 
     private func markNotEnabled() {
         notEnabled = true

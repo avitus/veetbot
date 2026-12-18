@@ -34,7 +34,10 @@ closes the browser as it does today. A lease that arrives unclaimed is
 closed with the run. While a live run's browser is starting, another run is
 refused as `tool.browser.profile_unavailable`, as for a live lease. A kept
 acquisition that failed is discarded and the next call starts a new one; it
-holds nothing, so no other run is refused on its account. Reaching the
+holds nothing, and neither does a won lease that expired unclaimed, so no
+other run is refused on their account. A session that switches profiles
+keeps the provider it left reachable by upkeep, run release and close until
+that provider's lease is closed, so an interrupted switch strands nothing. Reaching the
 60-second bound fails the waiting call as retryable
 `tool.browser.provider_unavailable`. A claimed lease that would expire
 within the claiming call is closed and replaced, as a held lease is. A
@@ -66,6 +69,8 @@ lease on the next call, cancellation when the run ends or another attempt
 arrives, closure of an unclaimed lease, refusal of another live run, and a
 fresh start after a failed kept acquisition. Others require that a failed
 acquisition refuses no other run, the bound's retryable failure, replacement
-of a claimed lease that expired, and closure after an interrupted cleanup. The policy tests require no
+of a claimed lease that expired, closure after an interrupted cleanup, no
+reservation by an expired unclaimed lease, and closure of the lease a session
+switch interrupted in cleanup left behind. The policy tests require no
 attempt after the deadline and no cut of a started one. A service test
 requires the stage record. No production run has exercised this yet.
