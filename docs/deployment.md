@@ -789,7 +789,8 @@ the catalog deliberately before recreation. Workers name each browser acquisitio
 that request again unnamed, so such a rollback keeps browsing working, and naming
 resumes without a worker restart once a newer image is back. Until the next release,
 a lease whose acquisition answer was lost then waits for its expiry, at most an
-hour, instead of being released.
+hour, instead of being released; one whose answer arrived after its tool call gave
+up is closed by its reference.
 
 The reviewed morning X briefing has a separate default-off application switch,
 `BROWSER_FEED_WORKFLOW_ENABLED=1` (ADR-0176). Before enabling it in the application

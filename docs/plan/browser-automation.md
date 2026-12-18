@@ -594,8 +594,9 @@ leaves the request running, and the attempt's next call waits for that request
 instead of sending another. The provider ends it when the run ends, when
 another attempt needs the profile, and sixty seconds after it started, which
 fails as retryable `tool.browser.provider_unavailable`; a lease that arrives
-unclaimed is closed with the run, and one that would expire within the call
-that claims it is replaced. A kept acquisition that failed, or whose lease
+unclaimed is released with the run by its acquisition's name, or closed by its
+reference when the service took no name, and one that would expire within the
+call that claims it is replaced. A kept acquisition that failed, or whose lease
 expired unclaimed, holds nothing. A session that switches profiles keeps the
 provider it left reachable by upkeep, run release and close until that
 provider has closed its lease.
@@ -649,7 +650,9 @@ refusal worth retrying, such as a browser that never started, is answered `503`.
 a browser, unsaved, through the same tracked close; an acquisition of that name still in flight publishes
 none, and an unknown name is answered as released. At most 256 releases are
 remembered, for an hour. A browser that has not started in sixty seconds is
-stopped and its acquisition fails as retryable (ADR-0387). The orchestration caller can
+stopped and its acquisition fails as retryable (ADR-0387). The service owns
+the shutdown of a browser that published no lease, so a cancelled acquisition
+never cuts it short, and revocation waits for it. The orchestration caller can
 never upload, download, or name a filesystem path for profile material.
 
 Revocation first persists the encrypted revocation fence and then synchronously

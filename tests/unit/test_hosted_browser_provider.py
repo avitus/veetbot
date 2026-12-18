@@ -1903,6 +1903,61 @@ async def test_a_late_acquisition_no_call_adopted_is_released_by_name(tmp_path: 
     assert hosted.runtimes[0].closed
 
 
+async def test_a_late_unnamed_answer_from_a_rolled_back_service_is_closed_by_reference() -> None:
+    """An image that took no name holds no lease by it: the answer's reference is the authority."""
+    paths: list[str] = []
+    bodies: list[dict[str, object]] = []
+    answer = asyncio.Event()
+    lease_ref = "lease-reference-" + "r" * 32
+
+    async def service(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content)
+        paths.append(request.url.path.rsplit(":", 1)[1])
+        bodies.append(body)
+        if request.url.path.endswith(":acquire"):
+            if "acquisition_id" in body:
+                return httpx.Response(
+                    400, json={"error": {"code": "invalid_request", "message": "x"}}
+                )
+            await answer.wait()
+            return httpx.Response(
+                200,
+                json={
+                    "lease_ref": lease_ref,
+                    "expires_at": (NOW + timedelta(minutes=5)).isoformat(),
+                },
+            )
+        if request.url.path.endswith(":release-acquisition"):
+            return httpx.Response(404, json={"error": {"code": "not_found", "message": "x"}})
+        return httpx.Response(204)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(service)) as client:
+        provider = ready_provider(
+            HostedBrowserSessionControlPlane(
+                base_url="https://browser.example.test",
+                credentials=MappingCredentialResolver({"browser_profile_control_plane": "test"}),
+                client=client,
+            ),
+            now=lambda: NOW,
+        )
+        call = asyncio.create_task(provider.bind_execution(call_at(NOW)))
+        while paths.count("acquire") < 2:
+            await asyncio.sleep(0.01)
+        call.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await call
+        kept = provider._pending
+        assert kept is not None
+        answer.set()
+        await asyncio.wait({kept.task})
+        assert kept.task.exception() is None
+
+        await provider.release_run(RUN_ID)
+
+    assert "close" in paths
+    assert bodies[paths.index("close")] == {"lease_ref": lease_ref}
+
+
 @dataclass
 class FlakyCloseSessions(FakeSessions):
     """A close that fails before reaching the service, while it is down."""

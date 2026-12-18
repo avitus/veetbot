@@ -3229,3 +3229,47 @@ async def test_revocation_waits_for_a_browser_still_starting(tmp_path: Path) -> 
     assert runtimes[0].closed
     with pytest.raises(BrowserProviderError):
         await acquiring
+
+
+@pytest.mark.parametrize("teardown", ["raises", "cancelled"])
+async def test_a_start_that_publishes_nothing_never_strands_revocation(
+    tmp_path: Path, teardown: str
+) -> None:
+    """However the unpublished browser's shutdown ends, it stops and revocation passes."""
+    lifecycle, sessions, runtimes, _times = services(tmp_path)
+    await provision(lifecycle)
+    original_factory = sessions._runtime_factory
+    closing, finish = asyncio.Event(), asyncio.Event()
+
+    def failing_factory(tenant_id: str) -> Any:
+        runtime = original_factory(tenant_id)
+        original_close = runtime.close
+
+        async def refused_start(*_args: Any, **_kwargs: Any) -> None:
+            raise BrowserProviderError("tool.browser.provider_unavailable", retryable=True)
+
+        async def slow_close() -> None:
+            closing.set()
+            await finish.wait()
+            await original_close()
+            if teardown == "raises":
+                raise RuntimeError("shutdown failed")
+
+        runtime.start = refused_start  # type: ignore[method-assign]
+        runtime.close = slow_close  # type: ignore[method-assign]
+        return runtime
+
+    sessions._runtime_factory = failing_factory
+    acquiring = asyncio.create_task(_acquire_named(sessions, NAME_A))
+    await closing.wait()
+    if teardown == "cancelled":
+        acquiring.cancel()
+        await asyncio.sleep(0)
+    finish.set()
+    with pytest.raises((BrowserProviderError, asyncio.CancelledError)):
+        await acquiring
+
+    await asyncio.wait_for(sessions.invalidate_profile(PROFILE_ID), timeout=2)
+    assert runtimes[0].closed
+    assert sessions._starting == {}
+    assert PROFILE_ID not in sessions._pending_acquisitions

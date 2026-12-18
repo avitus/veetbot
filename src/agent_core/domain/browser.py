@@ -350,6 +350,10 @@ class BrowserLease(BaseModel):
     # The last action sequence the service applied on this lease; a caller
     # that reattaches continues from it.
     sequence: int = Field(default=0, ge=0)
+    # Whether the service took the acquisition's name, so that name holds the
+    # lease. Never sent: a client learns it from which request was answered,
+    # and a service that took no name is released by reference (ADR-0387).
+    acquired_by_name: bool = Field(default=False, exclude=True)
 
 
 class BrowserAuthenticationView(BaseModel):

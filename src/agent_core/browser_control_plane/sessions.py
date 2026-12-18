@@ -299,6 +299,8 @@ class HostedProfileSessionService:
         # Acquisitions still starting a browser, by profile, each set once its
         # browser is published or has stopped: revocation waits for them.
         self._starting: dict[UUID, set[asyncio.Event]] = {}
+        # The service-owned ends of those starts, kept until each has finished.
+        self._ending_starts: set[asyncio.Task[None]] = set()
         # Closes whose save failed, for the close and a retry of it to report:
         # the browser has stopped, but its state was not kept (ADR-0387).
         self._unsaved: OrderedDict[bytes, tuple[datetime, frozenset[bytes]]] = OrderedDict()
@@ -391,6 +393,7 @@ class HostedProfileSessionService:
                     lease_ref=existing.lease_ref,
                     expires_at=existing.expires_at,
                     sequence=existing.sequence,
+                    acquired_by_name=named is not None,
                 )
             if self._active_ceremony_for_profile(profile_id) is not None:
                 raise ConflictError("browser profile has an active authentication ceremony")
@@ -485,23 +488,63 @@ class HostedProfileSessionService:
                 self._verification_browsers -= 1
                 self._pending_acquisitions.pop(profile_id)
         finally:
-            if not published:
+            # The service owns the end of a start, as it owns a close: a
+            # cancelled caller cannot cut the browser's shutdown short, nor
+            # leave a revocation waiting on a start no task will finish.
+            ending = asyncio.create_task(
+                self._end_start(
+                    profile_id,
+                    marker,
+                    started,
+                    published=published,
+                    runtime=None if published else runtime,
+                )
+            )
+            self._ending_starts.add(ending)
+            ending.add_done_callback(self._ending_starts.discard)
+            await asyncio.shield(ending)
+        return BrowserLease(
+            lease_ref=lease_ref, expires_at=expires_at, acquired_by_name=named is not None
+        )
+
+    async def _end_start(
+        self,
+        profile_id: UUID,
+        marker: object,
+        started: asyncio.Event,
+        *,
+        published: bool,
+        runtime: BrowserSessionRuntime | None,
+    ) -> None:
+        """Stop a browser that published no lease, then let revocation pass.
+
+        A shutdown that raises is logged and counted as stopped, as a lease's
+        close is: the runtime tears down each of its parts on its own, so no
+        later owner could stop more of it (ADR-0387).
+        """
+
+        try:
+            if runtime is not None:
                 try:
-                    if runtime is not None:
-                        await runtime.close()
-                finally:
-                    # Capacity remains reserved until the browser has stopped.
-                    async with self._lock:
+                    await self._watched(runtime.close(), "shutdown")
+                except Exception as exc:
+                    _LOGGER.warning(
+                        "browser_start_close_failed", extra={"error_class": type(exc).__name__}
+                    )
+        finally:
+            try:
+                async with self._lock:
+                    if not published:
+                        # Capacity remains reserved until the browser has stopped.
                         self._verification_browsers -= 1
                         if self._pending_acquisitions.get(profile_id) is marker:
                             self._pending_acquisitions.pop(profile_id)
-            async with self._lock:
-                waiting = self._starting.get(profile_id, set())
-                waiting.discard(started)
-                if not waiting:
-                    self._starting.pop(profile_id, None)
-            started.set()
-        return BrowserLease(lease_ref=lease_ref, expires_at=expires_at)
+                    waiting = self._starting.get(profile_id, set())
+                    waiting.discard(started)
+                    if not waiting:
+                        self._starting.pop(profile_id, None)
+            finally:
+                started.set()
 
     async def navigate(self, lease_ref: str, url: str) -> BrowserObservation:
         return (await self.navigate_snapshot(lease_ref, url)).observation

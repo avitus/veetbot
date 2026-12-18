@@ -223,7 +223,7 @@ class HostedBrowserSessionControlPlane:
                 # asks named first, so a restored image is named again (ADR-0387).
             else:
                 assert isinstance(result, BrowserLease)
-                return result
+                return result.model_copy(update={"acquired_by_name": True})
         result = await self._post(
             "/v1/browser-sessions:acquire",
             payload=payload,

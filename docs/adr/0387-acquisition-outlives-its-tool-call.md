@@ -108,14 +108,17 @@ the discarded state cannot be recovered, and the next acquisition's session
 verification decides whether the saved material still signs in. A session
 close closes every binding whatever one reports, and raises the first failure
 after the pass. A lease no call was ever handed, such as one whose acquisition
-finished after its tool call gave up, is released by its acquisition's name,
-never closed by reference, since a later binding that joins it would hold the
-same reference. Revocation and deletion also wait for a close already running
+finished after its tool call gave up, is released by its acquisition's name
+when the service took that name, never closed by reference, since a later
+binding that joins it would hold the same reference. A service that took no
+name holds nothing by it, so such a lease is closed by its answered reference. Revocation and deletion also wait for a close already running
 on the profile, so neither answers while its signed-in browser is up. A
 failure worth retrying, such as a browser that never started, is answered
 `503` rather than `409` in both response modes, so the worker retries it. Revocation and deletion also wait for a browser still starting on the
 profile: it has loaded the session, and with its reservation gone it publishes
-no lease and stops. Before a binding acquires a profile, any retired binding of
+no lease and stops. The service owns the end of each start, as it owns a close,
+so a cancelled acquisition cannot cut that browser's shutdown short, and a
+shutdown that raises is logged and still lets revocation pass. Before a binding acquires a profile, any retired binding of
 that profile must land the close it owes, since that close is by reference and
 the new binding would join the same lease; while it cannot, the bind is refused
 as retryable. A session close keeps every binding it has not finished closing,
@@ -123,7 +126,8 @@ including after a cancellation, for the next pass. A browser service from before
 refuses the field with `400`; the worker then asks that request again unnamed,
 and treats a `404` for the release route as nothing held. Every request asks
 named first, so a restored image is named again with no restart, and an image
-rolled back alone keeps serving, with lost leases ending at expiry as before. A browser that has not started in
+rolled back alone keeps serving, with leases whose answer was lost ending at
+expiry as before. A browser that has not started in
 sixty seconds is stopped and the acquisition fails as retryable, so a hung
 launch frees the profile and its capacity. A new
 acquisition has a new name and is admitted, so a session that switches away

@@ -379,14 +379,15 @@ class HostedBrowserProvider:
     def _owe_unadopted_locked(self, pending: _PendingAcquisition, lease: BrowserLease) -> None:
         """Owe the close of a lease no call was ever handed (ADR-0387).
 
-        It is released by its acquisition's name, never by its reference: a
-        later binding of the same attempt may join that lease and take it over,
-        and then the name no longer holds it while the reference still would.
+        A lease the service took by name is released by that name, never by
+        its reference: a later binding of the same attempt may join that lease
+        and take it over, and then the name no longer holds it while the
+        reference still would. A service that took no name, as an image rolled
+        back to before named acquisitions, holds nothing by it, so the
+        answered reference is closed instead.
         """
 
-        if pending.acquisition_id is not None and isinstance(
-            self._sessions, BrowserAcquisitionReleaser
-        ):
+        if pending.acquisition_id is not None and lease.acquired_by_name:
             self._unreleased.append(
                 _Unanswered(
                     pending.scope[0],
