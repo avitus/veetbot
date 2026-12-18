@@ -2606,3 +2606,179 @@ async def test_a_cancelled_close_leaves_its_profile_free(tmp_path: Path) -> None
         PROFILE_ID, principal(), PROVIDER_REF, login_url="https://example.org/login"
     )
     assert ceremony.profile_id == PROFILE_ID
+
+
+async def _leased(
+    tmp_path: Path,
+) -> tuple[HostedProfileSessionService, list[FakeSessionRuntime], BrowserLease]:
+    lifecycle, sessions, runtimes, _times = services(tmp_path)
+    await provision(lifecycle)
+    lease = await sessions.acquire(
+        PROFILE_ID,
+        principal(),
+        PROVIDER_REF,
+        run_id=UUID("00000000-0000-0000-0000-0000000000a1"),
+        attempt_number=1,
+        deadline_at=NOW + timedelta(minutes=5),
+    )
+    return sessions, runtimes, lease
+
+
+async def test_a_close_whose_browser_hangs_is_bounded_and_frees_the_profile(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("agent_core.browser_control_plane.sessions.LEASE_SEAL_SECONDS", 0.05)
+    sessions, runtimes, lease = await _leased(tmp_path)
+
+    async def hung_storage_state() -> bytes:
+        await asyncio.Event().wait()
+        return b""
+
+    runtimes[0].storage_state = hung_storage_state  # type: ignore[method-assign]
+
+    await asyncio.wait_for(sessions.close(lease.lease_ref), timeout=2)
+
+    assert runtimes[0].closed
+    ceremony = await sessions.begin_authentication(
+        PROFILE_ID, principal(), PROVIDER_REF, login_url="https://example.org/login"
+    )
+    assert ceremony.profile_id == PROFILE_ID
+
+
+async def test_a_started_seal_write_keeps_the_profile_until_it_lands(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A write no cancellation can stop is fenced by keeping the profile reserved."""
+    sessions, _runtimes, lease = await _leased(tmp_path)
+    store = sessions._store
+    writing, landed = asyncio.Event(), asyncio.Event()
+    original = store.write
+
+    async def slow_write(identity: Any, material: bytes) -> Any:
+        writing.set()
+        await landed.wait()
+        return await original(identity, material)
+
+    monkeypatch.setattr(store, "write", slow_write)
+    closing = asyncio.create_task(sessions.close(lease.lease_ref))
+    await writing.wait()
+    closing.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await closing
+
+    with pytest.raises(ConflictError):
+        await sessions.begin_authentication(
+            PROFILE_ID, principal(), PROVIDER_REF, login_url="https://example.org/login"
+        )
+    landed.set()
+    for _ in range(20):
+        await asyncio.sleep(0)
+    ceremony = await sessions.begin_authentication(
+        PROFILE_ID, principal(), PROVIDER_REF, login_url="https://example.org/login"
+    )
+    assert ceremony.profile_id == PROFILE_ID
+
+
+async def test_a_retried_close_never_closes_a_later_lease_of_the_same_attempt(
+    tmp_path: Path,
+) -> None:
+    """Its acknowledgement was lost, so the close is retried after a replacement."""
+    sessions, runtimes, first = await _leased(tmp_path)
+    await sessions.close(first.lease_ref)
+    replacement = await sessions.acquire(
+        PROFILE_ID,
+        principal(),
+        PROVIDER_REF,
+        run_id=UUID("00000000-0000-0000-0000-0000000000a1"),
+        attempt_number=1,
+        deadline_at=NOW + timedelta(minutes=5),
+    )
+
+    await sessions.close(first.lease_ref)
+
+    assert replacement.lease_ref != first.lease_ref
+    assert not runtimes[1].closed
+    observation = await sessions.navigate(replacement.lease_ref, "https://example.org/lesson")
+    assert observation.url == "https://example.org/lesson"
+
+
+async def test_releasing_an_attempt_closes_its_lease_and_admits_no_later_one(
+    tmp_path: Path,
+) -> None:
+    sessions, runtimes, _lease = await _leased(tmp_path)
+    run_id = UUID("00000000-0000-0000-0000-0000000000a1")
+
+    await sessions.release_attempt(
+        PROFILE_ID, principal(), PROVIDER_REF, run_id=run_id, attempt_number=1
+    )
+
+    assert runtimes[0].closed
+    with pytest.raises(BrowserProviderError):
+        await sessions.acquire(
+            PROFILE_ID,
+            principal(),
+            PROVIDER_REF,
+            run_id=run_id,
+            attempt_number=1,
+            deadline_at=NOW + timedelta(minutes=5),
+        )
+    later = await sessions.acquire(
+        PROFILE_ID,
+        principal(),
+        PROVIDER_REF,
+        run_id=run_id,
+        attempt_number=2,
+        deadline_at=NOW + timedelta(minutes=5),
+    )
+    assert later.lease_ref
+
+
+async def test_releasing_an_attempt_fences_its_acquisition_still_in_flight(
+    tmp_path: Path,
+) -> None:
+    lifecycle, sessions, runtimes, _times = services(tmp_path)
+    await provision(lifecycle)
+    run_id = UUID("00000000-0000-0000-0000-0000000000a1")
+    started, proceed = asyncio.Event(), asyncio.Event()
+    original_load = sessions._store.load
+
+    async def slow_load(identity: Any) -> bytes:
+        started.set()
+        await proceed.wait()
+        return await original_load(identity)
+
+    sessions._store.load = slow_load  # type: ignore[method-assign]
+    acquiring = asyncio.create_task(
+        sessions.acquire(
+            PROFILE_ID,
+            principal(),
+            PROVIDER_REF,
+            run_id=run_id,
+            attempt_number=1,
+            deadline_at=NOW + timedelta(minutes=5),
+        )
+    )
+    await started.wait()
+    await sessions.release_attempt(
+        PROFILE_ID, principal(), PROVIDER_REF, run_id=run_id, attempt_number=1
+    )
+    proceed.set()
+
+    with pytest.raises(BrowserProviderError):
+        await acquiring
+    assert all(runtime.closed for runtime in runtimes)
+
+
+async def test_only_the_profiles_owner_can_release_an_attempt(tmp_path: Path) -> None:
+    sessions, runtimes, _lease = await _leased(tmp_path)
+    stranger = principal().model_copy(update={"principal_id": "someone-else"})
+
+    with pytest.raises(ConflictError):
+        await sessions.release_attempt(
+            PROFILE_ID,
+            stranger,
+            PROVIDER_REF,
+            run_id=UUID("00000000-0000-0000-0000-0000000000a1"),
+            attempt_number=1,
+        )
+    assert not runtimes[0].closed

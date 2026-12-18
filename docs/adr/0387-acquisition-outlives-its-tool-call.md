@@ -62,14 +62,35 @@ record says where. The slowdown itself is not explained by this change: the
 browser launch more than doubled across every site over the same weeks,
 which points at the host and is investigated separately.
 
-The provider can close only a lease whose reference it received. If the
-service publishes a lease and its answer is then lost, or the kept request is
-cancelled after publication, a later call of the same attempt reattaches to
-it (ADR-0177), but run release, another attempt and a sign-in cannot: the
-lease holds the profile until the service expires it, at most fifteen
-minutes. The window existed before; keeping a started acquisition lets more
-of them reach it. Closing it needs the service to release a run attempt's
-lease by its scope, which this decision does not add.
+A lease whose acquisition answer never arrived, because it was lost or the
+kept request was cancelled after the service published it, has no reference
+on the provider's side. A later call of the same attempt still reattaches to
+it (ADR-0177). Otherwise, once the attempt is over (its run is released or
+ends, another attempt or run takes the provider, or the session switches
+providers), the provider asks the service to release that run attempt:
+`/v1/browser-sessions:release-attempt`, with the profile, owner, provider
+reference, run and attempt number, and no lease reference. The service checks
+that the caller owns the profile, closes the attempt's lease as `close` closes
+one, and fences the attempt for the longest lease lifetime, so an acquisition
+of it still in flight publishes no lease and a late repeat is refused. A
+refusal the service answered published no lease, so it owes no release. A
+release that fails is retried at the next cleanup, and the provider holds the
+profile while one is owed.
+
+Each lease has its own reference. The reference digests a random value with
+the lease's scope, so a later lease of the same run attempt never shares it,
+and a close retried after its acknowledgement was lost cannot close that
+later lease. A repeat acquisition that joins the live lease gets that lease's
+own reference.
+
+Closing a healthy lease seals the browser's storage state into the profile
+before the profile is free again. The seal is bounded: thirty seconds to
+finish the lease's in-flight action and read the state, thirty more for the
+browser to shut down. A close that cannot read the state in time closes the
+lease unsealed, as for an expired one, and logs only the phase. The write of
+state already read runs in a thread that no cancellation stops, so the
+profile stays reserved until that write has finished, even when the close
+itself was cancelled.
 
 ## Verification
 
@@ -80,7 +101,14 @@ fresh start after a failed kept acquisition. Others require that a failed
 acquisition refuses no other run, the bound's retryable failure, replacement
 of a claimed lease that expired, closure after an interrupted cleanup, no
 reservation by an expired unclaimed lease, closure of the lease a session
-switch interrupted in cleanup left behind, and no retirement of a provider
-whose replacement failed to load. The policy tests require no
+switch interrupted in cleanup left behind, no retirement of a provider
+whose replacement failed to load, and release of a lease whose acquisition
+answer was lost when its run is released, ends, or gives way to the next run.
+Service contract tests require a hung storage read to be bounded and free
+the profile, a started write to keep the profile until it lands, a retried
+close to spare a later lease of the same attempt, and an attempt release to
+close the lease, fence an acquisition still in flight, and refuse a caller
+that does not own the profile. An HTTP contract test covers the release route
+and its idempotency key. The policy tests require no
 attempt after the deadline and no cut of a started one. A service test
 requires the stage record. No production run has exercised this yet.

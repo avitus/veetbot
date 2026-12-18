@@ -73,7 +73,10 @@ class Service:
             return httpx.Response(201, json=self.registration)
         if url == TOKEN_ENDPOINT:
             if self.token_status != 200:
-                return httpx.Response(self.token_status, json={"error": "private diagnostic"})
+                return httpx.Response(
+                    self.token_status,
+                    json={"error": "invalid_grant", "error_description": "private diagnostic"},
+                )
             grant: dict[str, object] = {
                 "access_token": self.access,
                 "token_type": "Bearer",

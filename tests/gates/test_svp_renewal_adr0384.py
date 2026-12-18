@@ -1594,6 +1594,94 @@ async def test_a_call_that_began_before_a_renewal_is_not_held_against_it(tmp_pat
     assert recorded == 0
 
 
+async def _signed_in_at(composition: Composition) -> datetime:
+    async with composition.uow_factory() as uow:
+        authorization = await uow.mcp_servers.get_authorization(TENANT, "svp_read")
+    assert authorization is not None and authorization.signed_in_at is not None
+    return authorization.signed_in_at
+
+
+async def test_a_refusal_naming_the_replaced_grant_is_not_held_against_its_renewal(
+    tmp_path: Path,
+) -> None:
+    """The refused call began after the renewal, but spent the grant it replaced."""
+    clock = FixedClock(NOW)
+    async with _svp(tmp_path, FakeBridge(), clock=clock) as (composition, client):
+        service = composition.services.mcp_servers
+        assert isinstance(service, MCPServerSettingsService)
+        await _renewed(client)
+        replaced = await _signed_in_at(composition) - timedelta(days=1)
+        clock.advance(timedelta(seconds=30))
+        await service.sign_in_refused(
+            TENANT, "svp_read", called_at=clock.now(), grant_signed_in_at=replaced
+        )
+        row = await _row(client)
+
+    assert row["status"] == "ready"
+
+
+async def test_a_refusal_of_a_renewal_not_yet_recorded_shows_once_it_is(
+    tmp_path: Path,
+) -> None:
+    """The bridge installed a renewal whose answer the platform has not yet read."""
+    clock = FixedClock(NOW)
+    bridge = FakeBridge(lost_answer=True)
+    async with _svp(tmp_path, bridge, clock=clock) as (composition, client):
+        service = composition.services.mcp_servers
+        assert isinstance(service, MCPServerSettingsService)
+        state = await _begin(client)
+        await client.get("/v1/mcp-oauth/callback", params={"state": state, "code": "c"})
+        assert bridge.renewal is not None
+        installed = bridge.renewal.renewed_at
+        await service.sign_in_refused(
+            TENANT, "svp_read", called_at=clock.now(), grant_signed_in_at=installed
+        )
+        before = await _row(client)
+        # The sweep asks the bridge once no completion can still be in flight.
+        clock.advance(timedelta(minutes=6))
+        await service.sweep_sign_ins()
+        after = await _row(client)
+        recorded = await _signed_in_at(composition)
+
+    assert before["status"] != "sign_in_required"
+    assert recorded == installed
+    assert after["status"] == "sign_in_required"
+
+
+async def test_the_runtime_holds_a_refusal_against_the_sign_in_the_bridge_names(
+    tmp_path: Path,
+) -> None:
+    replaced = NOW - timedelta(days=1)
+    script = ScriptedMCPServer(
+        name="svp_read",
+        discovery=MCPDiscovery(tools=(CALL,)),
+        responses=(
+            ScriptedMCPResponse(
+                name="call_operation",
+                result=MCPCallResult(
+                    is_error=True,
+                    content=("svp.sign_in_ended",),
+                    structured={
+                        "effect_status": "not_applied",
+                        "signed_in_at": replaced.timestamp(),
+                    },
+                ),
+            ),
+        ),
+    )
+    clock = FixedClock(NOW)
+    async with _svp(tmp_path, FakeBridge(), script=script, clock=clock) as (composition, client):
+        await _renewed(client)
+        # The call begins after the renewal, so only the name it carries spares it.
+        clock.advance(timedelta(seconds=30))
+        result = await (await _caller(composition))()
+        row = await _row(client)
+
+    assert result.failure is not None
+    assert result.failure.reason_code == "svp.sign_in_ended"
+    assert row["status"] == "ready"
+
+
 async def test_a_refusal_is_recorded_only_for_a_bridge(tmp_path: Path) -> None:
     async with _svp(tmp_path, FakeBridge()) as (composition, client):
         service = composition.services.mcp_servers

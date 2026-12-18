@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import math
+from datetime import UTC, datetime
+
 from agent_core.domain.mcp import MCPCallResult
 from agent_core.domain.tools import ToolFailure, ToolFailureKind, ToolSpec
 
@@ -34,3 +37,21 @@ def svp_failure(result: MCPCallResult, spec: ToolSpec) -> ToolFailure | None:
             retryable=False,
         )
     return None
+
+
+# The bridge's own bound on a renewal time; anything else names no sign-in.
+_MAXIMUM_TIMESTAMP = 9_999_999_999
+
+
+def refused_sign_in(result: MCPCallResult) -> datetime | None:
+    """The sign-in whose grant an ended-sign-in failure names, when it names one."""
+    value = None if result.structured is None else result.structured.get("signed_in_at")
+    if (
+        isinstance(value, bool)
+        or not isinstance(value, int | float)
+        or not math.isfinite(value)
+        or not 0 <= value <= _MAXIMUM_TIMESTAMP
+    ):
+        return None
+    # As the bridge's renewal answer is read, so the two name a sign-in alike.
+    return datetime.fromtimestamp(value, UTC)

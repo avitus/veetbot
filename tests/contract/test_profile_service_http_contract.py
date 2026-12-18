@@ -536,6 +536,61 @@ async def test_profile_service_data_plane_and_authentication_are_wire_compatible
     assert cancelled.status is BrowserAuthenticationStatus.CANCELLED
 
 
+async def test_profile_service_releases_a_run_attempt_over_the_wire(tmp_path: Path) -> None:
+    transport = httpx.ASGITransport(app=full_app(tmp_path / "profiles"))
+    async with httpx.AsyncClient(
+        transport=transport,
+        base_url="https://profiles.internal.example",
+    ) as http:
+        credentials = MappingCredentialResolver(
+            {"browser_profile_control_plane": OPAQUE_AUTH_VALUE}
+        )
+        provisioned = await HostedBrowserProfileControlPlane(
+            base_url="https://profiles.internal.example", credentials=credentials, client=http
+        ).provision(PROFILE_ID, principal(), ("https://example.org",))
+        sessions = HostedBrowserSessionControlPlane(
+            base_url="https://profiles.internal.example", credentials=credentials, client=http
+        )
+        await sessions.acquire(
+            PROFILE_ID,
+            principal(),
+            provisioned.provider_ref,
+            run_id=RUN_ID,
+            attempt_number=1,
+            deadline_at=NOW + timedelta(minutes=5),
+        )
+        await sessions.release_attempt(
+            PROFILE_ID, principal(), provisioned.provider_ref, run_id=RUN_ID, attempt_number=1
+        )
+        foreign = await http.post(
+            "/v1/browser-sessions:release-attempt",
+            headers={
+                "Authorization": f"Bearer {OPAQUE_AUTH_VALUE}",
+                "Idempotency-Key": f"browser-session:{PROFILE_ID}:{RUN_ID}:2:release",
+            },
+            json={
+                "profile_id": str(PROFILE_ID),
+                "tenant_id": principal().tenant_id,
+                "principal_id": principal().principal_id,
+                "provider_ref": provisioned.provider_ref,
+                "run_id": str(RUN_ID),
+                "attempt_number": 1,
+            },
+        )
+        with pytest.raises(BrowserProviderError):
+            await sessions.acquire(
+                PROFILE_ID,
+                principal(),
+                provisioned.provider_ref,
+                run_id=RUN_ID,
+                attempt_number=1,
+                deadline_at=NOW + timedelta(minutes=5),
+            )
+
+    assert foreign.status_code == 400
+    assert foreign.json()["error"]["code"] == "invalid_request"
+
+
 async def test_authentication_surface_binds_fragment_capability_before_interaction_body(
     tmp_path: Path,
 ) -> None:

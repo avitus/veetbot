@@ -2547,7 +2547,10 @@ status after the grant is saved.
 **A sign-in lasts thirty days (ADR-0384).** The service ends a sign-in thirty
 days after it was made, however often the refresh token rotates. Three
 sign-ins ended on that day. A refresh after it is refused, and the bridge
-fails with `svp.sign_in_ended`, a code a refused refresh alone produces. The
+fails with `svp.sign_in_ended`, a code a refused refresh alone produces. A
+refresh counts as refused only when the token endpoint answers
+`invalid_grant` or `invalid_client`; any other refusal of it is
+`svp.provider_rejected` and leaves the sign-in standing. The
 model receives that code, whose fixed platform message says the sign-in has
 ended and that the owner renews it in Settings, on the `svp_read` row. The
 model reads the message for a failure's code, never the failure's detail, so
@@ -2566,13 +2569,14 @@ grant the ceremony made. The row reads `sign_in_required` while that event
 exists for the sign-in recorded. A renewal recorded later has a new time and
 so no refusal; a refusal whose call began at or before a recorded sign-in
 time is dropped, because that renewal replaced the grant refused. The report
-is best-effort and never changes the call's result. The refusal is keyed by
-the sign-in Settings has recorded, not by the grant the bridge used: while a
-renewal is installed but not yet acknowledged, a refusal can be counted
-against the predecessor, or dropped as older than the renewal, until the next
-refused call after reconciliation corrects the row. Keying by the bridge's
-own grant would need the bridge to report a non-secret grant identity with
-the failure, which ADR-0384 does not yet define.
+is best-effort and never changes the call's result. The bridge names the
+refused grant: its failure's structured content carries `signed_in_at`, the
+receipt time of the renewal that installed that grant, which is the sign-in
+time Settings records for it. Given one, the refusal is keyed by that sign-in
+alone and the call-time rule does not apply, so a refusal of a renewal not yet
+acknowledged shows once it is recorded, and a refusal of a replaced grant
+never marks its renewal. A grant no renewal made carries none and falls back
+to the rule above (ADR-0384).
 
 **Renewal from Settings (ADR-0384).**
 [ADR-0384](../adr/0384-renew-scale-vp-sign-in-from-settings.md) lets the owner

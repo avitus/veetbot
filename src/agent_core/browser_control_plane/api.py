@@ -99,6 +99,11 @@ class _AcquireRequest(_LifecycleRequest):
     deadline_at: AwareDatetime
 
 
+class _ReleaseAttemptRequest(_LifecycleRequest):
+    run_id: UUID
+    attempt_number: int = Field(ge=1)
+
+
 class _LeaseRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -615,6 +620,26 @@ def create_profile_service_app(
             if rejected is not None:
                 return rejected
             await sessions.close(payload.lease_ref)
+            return Response(status_code=204)
+
+        @app.post("/v1/browser-sessions:release-attempt", status_code=204, response_model=None)
+        async def release_attempt(
+            payload: _ReleaseAttemptRequest, request: Request
+        ) -> Response | JSONResponse:
+            expected = (
+                f"browser-session:{payload.profile_id}:{payload.run_id}:"
+                f"{payload.attempt_number}:release"
+            )
+            rejected = _require_idempotency(request, expected)
+            if rejected is not None:
+                return rejected
+            await sessions.release_attempt(
+                payload.profile_id,
+                _principal(payload.tenant_id, payload.principal_id),
+                payload.provider_ref,
+                run_id=payload.run_id,
+                attempt_number=payload.attempt_number,
+            )
             return Response(status_code=204)
 
         @app.post("/v1/browser-authentications:begin", status_code=201, response_model=None)

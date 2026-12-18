@@ -237,6 +237,19 @@ class LossySessions:
     async def close(self, lease_ref: str) -> None:
         await self.service.close(lease_ref)
 
+    async def release_attempt(
+        self,
+        profile_id: UUID,
+        owner: Principal,
+        provider_ref: str,
+        *,
+        run_id: UUID,
+        attempt_number: int,
+    ) -> None:
+        await self.service.release_attempt(
+            profile_id, owner, provider_ref, run_id=run_id, attempt_number=attempt_number
+        )
+
 
 @dataclass
 class HostedService:
@@ -860,6 +873,32 @@ async def test_hosted_provider_reattaches_when_the_acquire_answer_is_lost(
     assert observation.url == "https://example.org/lesson"
     assert len(hosted.runtimes) == 1
     assert hosted.runtimes[0].closed
+
+
+@pytest.mark.parametrize("ending", ["release_run", "lease_upkeep", "next_run"])
+async def test_a_lease_whose_acquire_answer_was_lost_is_released_when_its_attempt_ends(
+    tmp_path: Path, ending: str
+) -> None:
+    """No call of the attempt comes back for it, so no reference ever reaches the provider."""
+    hosted = await hosted_service(tmp_path)
+    states = {RUN_ID: BrowserRunState.RUNNING}
+    provider = ready_provider(hosted.sessions, now=hosted.now, run_state=run_states(states))
+    hosted.sessions.lose.add("acquire")
+    with pytest.raises(BrowserProviderError):
+        await provider.bind_execution(call_at(NOW))
+    assert provider.holds_lease
+
+    if ending == "release_run":
+        await provider.release_run(RUN_ID)
+    elif ending == "lease_upkeep":
+        states[RUN_ID] = BrowserRunState.ENDED
+        await provider.maintain_leases()
+    else:
+        states[RUN_ID] = BrowserRunState.ENDED
+        await provider.bind_execution(call_at(NOW, run_id=OTHER_RUN_ID))
+
+    assert hosted.runtimes[0].closed
+    assert provider.holds_lease is (ending == "next_run")
 
 
 @pytest.mark.parametrize("failure", ["service_restart", "lost_answer"])

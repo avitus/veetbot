@@ -622,9 +622,21 @@ and operation sequence before browser dispatch. Action also revalidates the
 page revision. Closing a healthy lease seals the browser runtime's storage state
 back into the encrypted profile before releasing exclusivity: until that write
 completes, a new lease or sign-in ceremony for the profile is refused as for a
-pending lease, so none can be overwritten by it. A failed or
+pending lease, so none can be overwritten by it. The seal is bounded: thirty
+seconds to finish the lease's in-flight action and read the storage state, and
+thirty more for the browser to stop. A close that cannot read the state in time
+closes the lease unsealed; a write already begun keeps the profile reserved
+until it finishes, even if the close is cancelled (ADR-0387). A failed or
 expired lease is closed without sealing its state or accepting client-supplied
-profile bytes, however late the close arrives. The orchestration caller can
+profile bytes, however late the close arrives.
+
+Each lease has its own reference, derived from a random value and the lease's
+scope, so a close retried after its acknowledgement was lost never closes a
+later lease of the same run attempt. A caller whose acquisition answer never
+arrived holds no reference; it releases the run attempt instead, by profile,
+owner, provider reference, run and attempt number. The service closes that
+attempt's lease and fences the attempt for the longest lease lifetime, so an
+acquisition of it still in flight publishes no lease (ADR-0387). The orchestration caller can
 never upload, download, or name a filesystem path for profile material.
 
 Revocation first persists the encrypted revocation fence and then synchronously
@@ -636,7 +648,7 @@ service memory, compared in constant time, bounded to 128 characters, and never
 logged.
 
 The data-plane HTTP surface consists only of acquire, renew, navigate,
-observe, act, upload, and close. It uses the same authenticate-before-buffering
+observe, act, upload, close, and release-attempt. It uses the same authenticate-before-buffering
 boundary, 64-KiB JSON ceiling (7 MiB only for image upload), generic error
 responses, and exact idempotency
 rules as lifecycle. Acquire, renew, and close are idempotent for the same

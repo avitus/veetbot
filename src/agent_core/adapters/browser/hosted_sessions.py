@@ -318,6 +318,29 @@ class HostedBrowserSessionControlPlane:
             idempotency_key=f"browser-session:{digest}:close",
         )
 
+    @browser_phase_call("cleanup", "orchestrator")
+    async def release_attempt(
+        self,
+        profile_id: UUID,
+        principal: Principal,
+        provider_ref: str,
+        *,
+        run_id: UUID,
+        attempt_number: int,
+    ) -> None:
+        await self._post(
+            "/v1/browser-sessions:release-attempt",
+            payload={
+                "profile_id": str(profile_id),
+                "provider_ref": provider_ref,
+                "run_id": str(run_id),
+                "attempt_number": attempt_number,
+                **self._principal_payload(principal),
+            },
+            response_model=None,
+            idempotency_key=f"browser-session:{profile_id}:{run_id}:{attempt_number}:release",
+        )
+
     async def begin_authentication(
         self,
         profile_id: UUID,

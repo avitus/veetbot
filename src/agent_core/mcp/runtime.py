@@ -64,7 +64,12 @@ from agent_core.mcp.configuration import (
     is_paired_final_cut,
 )
 from agent_core.mcp.mapping import MCPMappingReport, map_discovered_tools
-from agent_core.mcp.svp_failures import SIGN_IN_ENDED, SIGN_IN_ENDED_CEREMONY, svp_failure
+from agent_core.mcp.svp_failures import (
+    SIGN_IN_ENDED,
+    SIGN_IN_ENDED_CEREMONY,
+    refused_sign_in,
+    svp_failure,
+)
 from agent_core.ports.credentials import CredentialResolver
 from agent_core.ports.determinism import Clock, IdFactory
 from agent_core.ports.mcp import (
@@ -1208,7 +1213,9 @@ class MCPRuntime:
             )
         outcome = self._result(result, spec)
         if outcome.failure is not None and outcome.failure.reason_code == SIGN_IN_ENDED:
-            await self._report_sign_in_refused(connection.config, called_at)
+            await self._report_sign_in_refused(
+                connection.config, called_at, refused_sign_in(result)
+            )
             if self._sign_in_refusals is None or not self._sign_in_refusals.renews_in_settings(
                 connection.config.server_id
             ):
@@ -1222,13 +1229,18 @@ class MCPRuntime:
                 )
         return outcome
 
-    async def _report_sign_in_refused(self, config: MCPServerConfig, called_at: datetime) -> None:
+    async def _report_sign_in_refused(
+        self, config: MCPServerConfig, called_at: datetime, grant_signed_in_at: datetime | None
+    ) -> None:
         """Have Settings show the ended sign-in; the call fails the same way if it cannot."""
         if self._sign_in_refusals is None:
             return
         try:
             await self._sign_in_refusals.sign_in_refused(
-                config.tenant_id, config.server_id, called_at=called_at
+                config.tenant_id,
+                config.server_id,
+                called_at=called_at,
+                grant_signed_in_at=grant_signed_in_at,
             )
         except Exception:
             logger.exception(

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Awaitable, Callable
 from datetime import datetime
-from typing import Protocol, cast
+from typing import Protocol, cast, runtime_checkable
 from uuid import UUID
 
 from agent_core.domain.agents import Principal
@@ -110,3 +110,22 @@ class BrowserAuthenticationControlPlane(Protocol):
         ceremony_id: UUID,
         principal: Principal,
     ) -> BrowserAuthenticationView: ...
+
+
+@runtime_checkable
+class BrowserAttemptReleaser(Protocol):
+    """Optional: release a run attempt's lease without its reference (ADR-0387).
+
+    For an acquisition whose answer never arrived: the service closes that
+    attempt's lease if it published one, and publishes none for it afterwards.
+    """
+
+    async def release_attempt(
+        self,
+        profile_id: UUID,
+        principal: Principal,
+        provider_ref: str,
+        *,
+        run_id: UUID,
+        attempt_number: int,
+    ) -> None: ...

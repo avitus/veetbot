@@ -217,13 +217,24 @@ renew the bridge's sign-in from Settings.
    is not held against that renewal. The record is best-effort: a call that
    cannot write it fails the same way, and the next refused call writes it.
 
-   The refusal is keyed by the sign-in Settings has recorded, not by the
-   grant the bridge used. While a renewal is installed but not yet
-   acknowledged, a refusal can be counted against the predecessor, or dropped
-   as older than the renewal, until a later refused call corrects the row;
-   the call's own failure is unaffected. Keying by the grant actually used
-   needs the bridge to report a non-secret grant identity with the failure,
-   which is left to a later decision.
+   The refusal is held against the grant the bridge used. With
+   `svp.sign_in_ended` the bridge reports, as `signed_in_at` in the failure's
+   structured content, the time its receipt records for the renewal that
+   installed the refused grant: the same time Settings records as that
+   sign-in's. It is a time, never the grant. The platform keys the refusal by
+   that sign-in, whichever sign-in it has recorded so far, so a refusal of a
+   renewal installed but not yet acknowledged shows once that renewal is
+   recorded, and a refusal of the grant a renewal replaced never counts
+   against the renewal. A grant no renewal made, the ceremony's, or one whose
+   receipt could not be written, carries no time, and its refusal falls back
+   to the recorded sign-in and the call-time rule above.
+
+   A refresh is refused only when the token endpoint names a grant-ending
+   error (RFC 6749 section 5.2): `invalid_grant`, an expired or revoked
+   refresh token, or `invalid_client`, a client registration that is gone.
+   Any other `400`, `401` or `403`, or one with no readable error code within
+   4 KiB, is `svp.provider_rejected`: that request failed, the sign-in still
+   stands, and Settings is not told to renew it.
 
 8. **The Apple client offers one action on that row.** A built-in row whose
    authentication is `sign_in` shows "Sign in again", or "Sign in" once it has

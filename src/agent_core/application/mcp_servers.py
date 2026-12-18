@@ -87,16 +87,13 @@ def _renewal_key(tenant_id: str, server_id: str, attempt: str) -> str:
     return f"settings.mcp_servers.renewal_started:{tenant_id}:{server_id}:{attempt}"
 
 
-def _refusal_key(
-    tenant_id: str, server_id: str, authorization: MCPServerAuthorization | None
-) -> str:
+def _refusal_key(tenant_id: str, server_id: str, signed_in_at: datetime | None) -> str:
     """Name the record that the service refused one sign-in of a bridge (ADR-0384).
 
     A sign-in is known by when it was recorded, so a renewal recorded later
     starts with no refusal against it. A grant the platform never recorded, the
     ceremony's, has one name until its first renewal from Settings.
     """
-    signed_in_at = None if authorization is None else authorization.signed_in_at
     sign_in = "unrecorded" if signed_in_at is None else signed_in_at.isoformat()
     return f"{SIGN_IN_REFUSED}:{tenant_id}:{server_id}:{sign_in}"
 
@@ -151,7 +148,11 @@ class MCPServerSettingsService:
                     not config.owner_managed
                     and config.server_id in self._bridges
                     and await uow.process_events.get_by_derivation(
-                        _refusal_key(config.tenant_id, config.server_id, authorization)
+                        _refusal_key(
+                            config.tenant_id,
+                            config.server_id,
+                            None if authorization is None else authorization.signed_in_at,
+                        )
                     )
                     is not None
                 )
@@ -977,13 +978,24 @@ class MCPServerSettingsService:
         """Only a composed bridge's grant is renewed here; otherwise the ceremony renews it."""
         return server_id in self._bridges
 
-    async def sign_in_refused(self, tenant_id: str, server_id: str, *, called_at: datetime) -> None:
+    async def sign_in_refused(
+        self,
+        tenant_id: str,
+        server_id: str,
+        *,
+        called_at: datetime,
+        grant_signed_in_at: datetime | None = None,
+    ) -> None:
         """Record that the service refused a bridge's grant, once for each sign-in (ADR-0384).
 
         The platform holds no token of a bridge, so it learns that a sign-in has
-        ended only from the bridge's own failure. `called_at` is when the refused
-        call began: a renewal recorded since then replaced the grant that was
-        refused, and nothing is held against it.
+        ended only from the bridge's own failure. A bridge that names the refused
+        grant's sign-in, `grant_signed_in_at`, has the refusal held against that
+        sign-in alone, whichever sign-in Settings has recorded so far: a renewal
+        installed but not yet acknowledged is refused under its own name. A
+        failure that names none, a grant no renewal made, is held against the
+        recorded sign-in, unless a renewal recorded since `called_at`, when the
+        refused call began, replaced it.
         """
         if server_id not in self._bridges:
             return
@@ -992,13 +1004,20 @@ class MCPServerSettingsService:
             if config is None or config.owner_managed:
                 return
             authorization = await uow.mcp_servers.get_authorization(tenant_id, server_id)
-            if (
-                authorization is not None
-                and authorization.signed_in_at is not None
-                and authorization.signed_in_at >= called_at
-            ):
-                return
-            key = _refusal_key(tenant_id, server_id, authorization)
+            if grant_signed_in_at is not None:
+                key = _refusal_key(tenant_id, server_id, grant_signed_in_at)
+            else:
+                if (
+                    authorization is not None
+                    and authorization.signed_in_at is not None
+                    and authorization.signed_in_at >= called_at
+                ):
+                    return
+                key = _refusal_key(
+                    tenant_id,
+                    server_id,
+                    None if authorization is None else authorization.signed_in_at,
+                )
             if await uow.process_events.get_by_derivation(key) is not None:
                 return
             try:

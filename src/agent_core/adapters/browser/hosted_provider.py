@@ -41,6 +41,7 @@ from agent_core.domain.errors import AgentCoreError
 from agent_core.domain.tools import ToolExecutionContext
 from agent_core.ports.browser import GRANT_NOT_APPLICABLE
 from agent_core.ports.browser_sessions import (
+    BrowserAttemptReleaser,
     BrowserSessionAcquirer,
     BrowserSessionControlPlane,
     BrowserSessionPage,
@@ -108,6 +109,11 @@ class _PendingAcquisition:
     task: asyncio.Task[BrowserLease]
     started_at: datetime
     run_deadline_at: datetime | None
+    provider_ref: str
+
+
+# A run attempt, and the profile reference its acquisition named.
+_AttemptScope = tuple[UUID, int, str]
 
 
 @dataclass
@@ -156,6 +162,12 @@ class HostedBrowserProvider:
         self._unclosed: list[str] = []
         # The run attempt's acquisition while no lease has come back from it yet.
         self._pending: _PendingAcquisition | None = None
+        # An attempt whose acquisition ended without an answer: the service may
+        # hold a lease for it that this provider has no reference to. Released
+        # once the attempt is over, unless a later call of it reattaches first.
+        self._uncertain: _AttemptScope | None = None
+        # Attempts that are over and still owe that release (ADR-0387).
+        self._unreleased: list[_AttemptScope] = []
         self._lock = asyncio.Lock()
 
     @property
@@ -171,7 +183,13 @@ class HostedBrowserProvider:
 
     @property
     def holds_lease(self) -> bool:
-        return self._lease is not None or bool(self._unclosed) or self._pending is not None
+        return (
+            self._lease is not None
+            or bool(self._unclosed)
+            or self._pending is not None
+            or self._uncertain is not None
+            or bool(self._unreleased)
+        )
 
     def allows(self, url: str) -> bool:
         try:
@@ -183,16 +201,16 @@ class HostedBrowserProvider:
         if not _owns_execution(self._principal, context):
             raise BrowserProviderError("tool.browser.profile_unavailable", retryable=False)
         async with self._lock:
+            scope = (context.run_id, context.attempt_number)
             try:
                 profile = await self._profiles(self._principal, self._profile_id)
             except (AgentCoreError, OSError) as exc:
-                await self._close_locked(strict=False)
+                await self._close_locked(strict=False, keep=scope)
                 raise BrowserProviderError(
                     "tool.browser.profile_unavailable",
                     retryable=False,
                 ) from exc
-            await self._require_ready_profile(profile)
-            scope = (context.run_id, context.attempt_number)
+            await self._require_ready_profile(profile, keep=scope)
             # One lease serves every call of a run attempt while it outlives the
             # call; an expired lease is replaced, and renewal is the upkeep's job.
             if (
@@ -220,8 +238,10 @@ class HostedBrowserProvider:
                     pending = None
             if pending is None:
                 # Close the previous lease, and any given up earlier, before a new
-                # acquisition, so the next call starts from a fresh page.
-                await self._close_locked()
+                # acquisition, so the next call starts from a fresh page. This
+                # attempt's own unanswered acquisition is not released: the new
+                # request reattaches to whatever it left.
+                await self._close_locked(keep=scope)
                 provider_ref = profile.provider_ref
                 assert provider_ref is not None
                 now = self._now()
@@ -240,10 +260,15 @@ class HostedBrowserProvider:
                 task = asyncio.create_task(self._acquire_within_ceiling(acquire, context))
                 # An outcome no call waited for is read by the attempt's next call.
                 task.add_done_callback(_retrieve)
-                pending = _PendingAcquisition(scope, task, now, context.run_deadline_at)
+                pending = _PendingAcquisition(
+                    scope, task, now, context.run_deadline_at, provider_ref
+                )
                 self._pending = pending
                 lease = await self._lease_of(pending)
             assert lease is not None
+            if self._uncertain is not None and self._uncertain[:2] == scope:
+                # The attempt reattached: its lease is known again.
+                self._uncertain = None
             self._lease = lease
             self._lease_scope = scope
             self._lease_acquired_at = pending.started_at
@@ -286,10 +311,12 @@ class HostedBrowserProvider:
         except asyncio.CancelledError:
             if pending.task.cancelled() and self._pending is pending:
                 self._pending = None
+                self._note_unanswered(pending)
             raise
         except BaseException:
             if self._pending is pending:
                 self._pending = None
+                self._note_unanswered(pending)
             raise
         if self._pending is pending:
             self._pending = None
@@ -308,6 +335,7 @@ class HostedBrowserProvider:
         if self._pending is pending:
             self._pending = None
         if pending.task.cancelled() or pending.task.exception() is not None:
+            self._note_unanswered(pending)
             return
         lease = pending.task.result()
         if lease.expires_at > self._now():
@@ -488,6 +516,8 @@ class HostedBrowserProvider:
                 await self._drop_pending_locked()
             if self._lease_scope is not None and self._lease_scope[0] == run_id:
                 self._abandon_locked()
+            if self._uncertain is not None and self._uncertain[0] == run_id:
+                self._retire_uncertain_locked()
             await self._settle_locked(strict=True)
 
     async def maintain_leases(self) -> None:
@@ -508,6 +538,13 @@ class HostedBrowserProvider:
             ):
                 # No call of an ended run will come back for the browser it started.
                 await self._drop_pending_locked()
+            uncertain = self._uncertain
+            if (
+                uncertain is not None
+                and self._run_state is not None
+                and await self._run_state(uncertain[0]) is BrowserRunState.ENDED
+            ):
+                self._retire_uncertain_locked()
             await self._settle_locked(strict=False)
             lease, scope = self._lease, self._lease_scope
             if lease is None or scope is None or self._lease_acquired_at is None:
@@ -553,7 +590,9 @@ class HostedBrowserProvider:
         async with self._lock:
             await self._close_locked()
 
-    async def _require_ready_profile(self, profile: BrowserProfile) -> None:
+    async def _require_ready_profile(
+        self, profile: BrowserProfile, *, keep: tuple[UUID, int] | None = None
+    ) -> None:
         if (
             profile.id != self._profile_id
             or profile.tenant_id != self._principal.tenant_id
@@ -562,16 +601,16 @@ class HostedBrowserProvider:
             or profile.provider_name != "hosted-isolated"
             or profile.provider_ref is None
         ):
-            await self._close_locked(strict=False)
+            await self._close_locked(strict=False, keep=keep)
             raise BrowserProviderError("tool.browser.profile_unavailable", retryable=False)
         if profile.status is BrowserProfileStatus.AUTHENTICATION_REQUIRED:
-            await self._close_locked(strict=False)
+            await self._close_locked(strict=False, keep=keep)
             raise BrowserProviderError("tool.browser.authentication_required", retryable=False)
         if profile.status is BrowserProfileStatus.NEEDS_USER:
-            await self._close_locked(strict=False)
+            await self._close_locked(strict=False, keep=keep)
             raise BrowserProviderError("tool.browser.needs_user", retryable=False)
         if profile.status is not BrowserProfileStatus.READY:
-            await self._close_locked(strict=False)
+            await self._close_locked(strict=False, keep=keep)
             raise BrowserProviderError("tool.browser.profile_unavailable", retryable=False)
 
     async def _refuse_while_the_holder_needs_the_page(
@@ -654,11 +693,55 @@ class HostedBrowserProvider:
                     raise
                 return
             self._unclosed.pop(0)
+        while self._unreleased:
+            run_id, attempt_number, provider_ref = self._unreleased[0]
+            if isinstance(self._sessions, BrowserAttemptReleaser):
+                try:
+                    await self._sessions.release_attempt(
+                        self._profile_id,
+                        self._principal,
+                        provider_ref,
+                        run_id=run_id,
+                        attempt_number=attempt_number,
+                    )
+                except Exception:
+                    if strict:
+                        raise
+                    return
+            self._unreleased.pop(0)
 
-    async def _close_locked(self, *, strict: bool = True) -> None:
+    async def _close_locked(
+        self, *, strict: bool = True, keep: tuple[UUID, int] | None = None
+    ) -> None:
+        """End the lease, any kept acquisition, and the releases they owe.
+
+        `keep` is the attempt the caller is about to acquire for: its own
+        unanswered acquisition stays to be reattached rather than released.
+        """
         await self._drop_pending_locked()
         self._abandon_locked()
+        if self._uncertain is not None and self._uncertain[:2] != keep:
+            self._retire_uncertain_locked()
         await self._settle_locked(strict=strict)
+
+    def _note_unanswered(self, pending: _PendingAcquisition) -> None:
+        """Remember an attempt whose acquisition ended without a lease coming back."""
+
+        task = pending.task
+        if task.done() and not task.cancelled():
+            error = task.exception()
+            if isinstance(error, BrowserProviderError) and not error.retryable:
+                # A refusal the service answered: it published no lease.
+                return
+        scope = (pending.scope[0], pending.scope[1], pending.provider_ref)
+        if self._uncertain is not None and self._uncertain != scope:
+            self._retire_uncertain_locked()
+        self._uncertain = scope
+
+    def _retire_uncertain_locked(self) -> None:
+        if self._uncertain is not None:
+            self._unreleased.append(self._uncertain)
+            self._uncertain = None
 
 
 def _reserves_profile(pending: _PendingAcquisition, now: datetime) -> bool:
