@@ -14,7 +14,7 @@ from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta
-from typing import Literal, Protocol
+from typing import Any, Literal, Protocol
 from urllib.parse import urlsplit
 from uuid import UUID
 
@@ -95,6 +95,11 @@ MAXIMUM_REMEMBERED_RELEASES = 256
 # the lease unsealed. A write or a browser shutdown that outlasts it is logged
 # as stalled and left to finish: neither is ever cut short (ADR-0387).
 LEASE_SEAL_SECONDS = 30.0
+# A request waiting for a close, a release or a revocation answers within this,
+# before the worker's own thirty-second read gives up. A browser still stopping
+# then is answered as retryable: its close runs on, the profile stays reserved
+# until the browser has stopped, and a retry waits for the same close.
+CLOSE_ANSWER_SECONDS = 25.0
 _NO_SESSION_MATERIAL = b'{"format_version":1}'
 SurfaceOperation = Literal["frame", "events", "handoff"]
 _LOGGER = logging.getLogger(__name__)
@@ -693,7 +698,10 @@ class HostedProfileSessionService:
             if key is None:
                 key = self._lookup_digest(lease_ref)
             closing = self._close_locked(key, state)
-        saved = True if closing is None else await asyncio.shield(closing)
+        saved = True
+        if closing is not None:
+            await self._answer_once_stopped((closing,))
+            saved = closing.result()
         async with self._lock:
             unsaved = not saved or self._unsaved_locked(key)
         if unsaved:
@@ -862,7 +870,10 @@ class HostedProfileSessionService:
                     ),
                     None,
                 )
-        saved = True if closing is None else await asyncio.shield(closing)
+        saved = True
+        if closing is not None:
+            await self._answer_once_stopped((closing,))
+            saved = closing.result()
         async with self._lock:
             self._forget_old_unsaved_locked()
             unsaved = not saved or any(named in names for _until, names in self._unsaved.values())
@@ -932,10 +943,25 @@ class HostedProfileSessionService:
                     ceremony_state.status = BrowserAuthenticationStatus.CANCELLED
                     await _close_ceremony_runtime(ceremony_state)
                     await self._finish_ceremony_locked(ceremony_state)
-        if closes:
-            await asyncio.shield(asyncio.gather(*closes))
-        for started in starting:
-            await started.wait()
+        await self._answer_once_stopped(
+            (*closes, *(asyncio.ensure_future(started.wait()) for started in starting))
+        )
+
+    @staticmethod
+    async def _stopped_within(waits: tuple[asyncio.Future[Any], ...]) -> bool:
+        """Wait, never cancelling them, for browsers to stop; whether all did in time."""
+
+        if not waits:
+            return True
+        _done, pending = await asyncio.wait(waits, timeout=CLOSE_ANSWER_SECONDS)
+        return not pending
+
+    async def _answer_once_stopped(self, waits: tuple[asyncio.Future[Any], ...]) -> None:
+        """Answer once these browsers have stopped, or as retryable when one has not."""
+
+        if not await self._stopped_within(waits):
+            _LOGGER.warning("browser_close_unfinished")
+            raise BrowserProviderError("tool.browser.provider_unavailable", retryable=True)
 
     async def begin_authentication(
         self,
@@ -1608,7 +1634,8 @@ class HostedProfileSessionService:
                 return state
             closing = self._close_locked(key, state, seal=False)
         if closing is not None:
-            await asyncio.shield(closing)
+            # The lease is gone either way; its close runs on if still stopping.
+            await self._stopped_within((closing,))
         raise BrowserProviderError("tool.browser.profile_unavailable", retryable=False)
 
     async def _expire(self) -> None:
@@ -1637,8 +1664,9 @@ class HostedProfileSessionService:
             for ceremony_id, terminal_state in tuple(self._terminal_ceremonies.items()):
                 if terminal_state.retained_until <= now:
                     self._terminal_ceremonies.pop(ceremony_id, None)
-        if closes:
-            await asyncio.shield(asyncio.gather(*closes))
+        # An expired lease's profile stays reserved until its browser stops, so
+        # the operation that found it need not wait for longer than the bound.
+        await self._stopped_within(tuple(closes))
 
     def _lease_for_profile(self, profile_id: UUID) -> _LeaseState | None:
         return next(

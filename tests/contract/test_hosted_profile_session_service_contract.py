@@ -3337,3 +3337,44 @@ async def test_deletion_admits_no_new_browser_before_the_material_is_gone(tmp_pa
     finally:
         proceed.set()
         await asyncio.wait_for(removing, timeout=2)
+
+
+@pytest.mark.parametrize("asker", ["close", "release", "revoke"])
+async def test_a_stalled_shutdown_is_answered_as_retryable_and_keeps_the_profile(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, asker: str
+) -> None:
+    """A close whose browser will not stop answers in bounded time; a retry joins it."""
+    monkeypatch.setattr(
+        "agent_core.browser_control_plane.sessions.CLOSE_ANSWER_SECONDS", 0.1, raising=False
+    )
+    lifecycle, sessions, runtimes, _times = services(tmp_path)
+    await provision(lifecycle)
+    lease = await _acquire_named(sessions, NAME_A)
+    await sessions.navigate(lease.lease_ref, "https://example.org/x")
+    stop = asyncio.Event()
+    original_close = runtimes[0].close
+
+    async def stalled_close() -> None:
+        await stop.wait()
+        await original_close()
+
+    runtimes[0].close = stalled_close  # type: ignore[method-assign]
+    asks: dict[str, Callable[[], Coroutine[Any, Any, None]]] = {
+        "close": lambda: sessions.close(lease.lease_ref),
+        "release": lambda: sessions.release_acquisition(NAME_A),
+        "revoke": lambda: sessions.invalidate_profile(PROFILE_ID),
+    }
+
+    with pytest.raises(BrowserProviderError) as unfinished:
+        await asyncio.wait_for(asks[asker](), timeout=2)
+    assert unfinished.value.reason_code == "tool.browser.provider_unavailable"
+    assert unfinished.value.retryable
+    # The browser has not stopped: the profile stays reserved and the close runs on.
+    with pytest.raises(ConflictError):
+        await _acquire_named(sessions, NAME_B)
+    assert len(sessions._closing) == 1
+
+    stop.set()
+    await asyncio.wait_for(asks[asker](), timeout=2)
+    assert runtimes[0].closed
+    assert sessions._closing == {}

@@ -629,7 +629,10 @@ close waits for it. Reading the storage state is bounded to thirty seconds; a
 close that cannot read it in time closes the lease unsealed. The write and the
 browser's shutdown are never cut short: each that outlasts thirty seconds is
 logged as stalled, and the profile stays reserved, its browser counted against
-capacity, until the browser has stopped (ADR-0387). A seal that fails, as when
+capacity, until the browser has stopped (ADR-0387). A close, release or
+revocation still waiting after twenty-five seconds is answered `503
+tool.browser.provider_unavailable` while its close runs on, and a retry waits
+for the same close. A seal that fails, as when
 the store refuses the write of a profile revoked meanwhile, still stops the
 browser. A failed or
 expired lease is closed without sealing its state or accepting client-supplied

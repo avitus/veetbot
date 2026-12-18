@@ -160,7 +160,11 @@ already read nor the browser's shutdown is ever cut short, since cutting
 either would leave a write racing a later lease or a browser running with no
 handle to stop it. Each that outlasts thirty seconds is logged as stalled,
 with only its phase. Until the browser has stopped, the profile stays reserved
-and the browser counts against the service's capacity. A write that never
+and the browser counts against the service's capacity. A close, release or
+revocation that has waited twenty-five seconds, inside the worker's own
+thirty-second read, answers as retryable while the close runs on; a retry
+waits for the same close, so each request ends in bounded time and none
+confirms a stop that has not happened. A write that never
 returns holds the store's own lock, so no later lease of the profile could
 load it anyway; restarting the service, which drops every lease and
 reservation, recovers from it.
