@@ -317,6 +317,10 @@ class HostedProfileSessionService:
         # save to a retry. A close this process has no record of, as after a
         # restart, confirms none (ADR-0387).
         self._saved: OrderedDict[bytes, datetime] = OrderedDict()
+        # Names this instance has been sent, for the hour, and when it began:
+        # a name sent before then may have held a lease it knows nothing of.
+        self._seen_names: OrderedDict[bytes, datetime] = OrderedDict()
+        self._serving_since = now()
 
     @browser_phase_call("acquisition", "hosted")
     async def acquire(
@@ -346,6 +350,11 @@ class HostedProfileSessionService:
                     # joins the lease it published (ADR-0387).
                     raise BrowserProviderError("tool.browser.provider_unavailable", retryable=True)
                 self._acquiring.add(named)
+                # Seen by this instance, for the hour any lease of it can live.
+                self._seen_names[named] = self._now() + timedelta(
+                    seconds=MAXIMUM_LEASE_LIFETIME_SECONDS
+                )
+                self._seen_names.move_to_end(named)
         try:
             return await self._acquire_once(
                 profile_id,
@@ -757,6 +766,11 @@ class HostedProfileSessionService:
             if until > now:
                 break
             self._saved.popitem(last=False)
+        while self._seen_names:
+            _name, until = next(iter(self._seen_names.items()))
+            if until > now:
+                break
+            self._seen_names.popitem(last=False)
         while self._unsaved:
             _key, (until, _names) = next(iter(self._unsaved.items()))
             if until > now:
@@ -892,7 +906,11 @@ class HostedProfileSessionService:
             self._pending_acquisitions.pop(profile_id)
 
     async def release_acquisition(
-        self, acquisition_id: str, *, keep_lease_ref: str | None = None
+        self,
+        acquisition_id: str,
+        *,
+        keep_lease_ref: str | None = None,
+        issued_at: datetime | None = None,
     ) -> None:
         """Close the lease one named acquisition holds, and answer once it is closed.
 
@@ -960,7 +978,21 @@ class HostedProfileSessionService:
             saved = closing.result()
         async with self._locked_by(answer_by):
             self._forget_old_unsaved_locked()
-            unsaved = not saved or any(named in names for _until, names in self._unsaved.values())
+            unsaved = (
+                not saved
+                or any(named in names for _until, names in self._unsaved.values())
+                # Sent before this instance began, and never seen by it: an
+                # earlier instance may have held a used lease by it, whose save
+                # nothing here can confirm (ADR-0387).
+                or (
+                    held is None
+                    and closing is None
+                    and start is None
+                    and named not in self._seen_names
+                    and issued_at is not None
+                    and issued_at < self._serving_since
+                )
+            )
         if unsaved:
             raise BrowserProviderError("tool.browser.profile_not_saved", retryable=False)
 

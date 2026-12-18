@@ -3807,3 +3807,35 @@ async def test_a_browser_stopped_without_saving_is_never_reported_as_saved(
         await sessions.close(lease.lease_ref)
     # A worker from before ADR-0387 never asked for the outcome: closed, as it was.
     await sessions.close(lease.lease_ref, repeat_unsaved=False)
+
+
+async def test_a_name_released_after_a_restart_never_reports_a_save_it_cannot_confirm(
+    tmp_path: Path,
+) -> None:
+    """A name sent to an earlier instance may have held a used lease: its save is unknown."""
+    lifecycle, sessions, _runtimes, times = services(tmp_path)
+    await provision(lifecycle)
+
+    async def refused_write(*_args: object, **_kwargs: object) -> None:
+        raise OSError("disk full")
+
+    sessions._store.write = refused_write  # type: ignore[method-assign, assignment]
+    lease = await _acquire_named(sessions, NAME_A)
+    await sessions.navigate(lease.lease_ref, "https://example.org/x")
+    with pytest.raises(BrowserProviderError):
+        await sessions.release_acquisition(NAME_A, issued_at=NOW)
+    times[0] = NOW + timedelta(seconds=30)
+    restarted = HostedProfileSessionService(
+        sessions._store,
+        runtime_factory=sessions._runtime_factory,
+        now=sessions._now,
+        process_secret=b"synthetic-process-secret-with-32-bytes",
+        ceremony_base_url="https://browser-login.example.test",
+        sweep_sample_seconds=0,
+    )
+
+    with pytest.raises(BrowserProviderError) as retried:
+        await restarted.release_acquisition(NAME_A, issued_at=NOW)
+    assert retried.value.reason_code == "tool.browser.profile_not_saved"
+    # A name first sent to this instance, which it never saw, held nothing here.
+    await restarted.release_acquisition(NAME_B, issued_at=times[0])

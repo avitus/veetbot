@@ -1794,8 +1794,9 @@ async def test_a_release_that_keeps_its_lease_leaves_the_page_open(tmp_path: Pat
         )
         await sessions.release_acquisition(name, keep_lease_ref=lease.lease_ref)
         observation = await sessions.navigate(lease.lease_ref, "https://example.org/lesson")
-        # The name no longer holds it, so a second release closes nothing either.
-        await sessions.release_acquisition(name)
+        # The name no longer holds it, so a second release closes nothing either;
+        # when the name was first sent travels with it.
+        await sessions.release_acquisition(name, issued_at=NOW)
         again = await sessions.navigate(lease.lease_ref, "https://example.org/lesson")
 
     assert observation.url == again.url == "https://example.org/lesson"

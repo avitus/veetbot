@@ -129,6 +129,13 @@ class _Unanswered:
     attempt_number: int
     acquisition_ids: tuple[str, ...]
     started_at: datetime
+    # When the first of these names was sent: a service started since cannot
+    # know what an earlier instance did with it (ADR-0387).
+    first_sent_at: datetime | None = None
+
+    @property
+    def sent_at(self) -> datetime:
+        return self.started_at if self.first_sent_at is None else self.first_sent_at
 
     def settled_by(self, now: datetime) -> bool:
         # No lease of it can outlive the longest lease lifetime (ADR-0387).
@@ -798,7 +805,7 @@ class HostedBrowserProvider:
                 for index, acquisition_id in enumerate(entry.acquisition_ids):
                     try:
                         await self._sessions.release_acquisition(
-                            acquisition_id, keep_lease_ref=kept
+                            acquisition_id, keep_lease_ref=kept, issued_at=entry.sent_at
                         )
                     except BrowserProviderError as error:
                         if error.reason_code != PROFILE_NOT_SAVED:
@@ -856,6 +863,7 @@ class HostedBrowserProvider:
                 earlier,
                 acquisition_ids=(*earlier.acquisition_ids, pending.acquisition_id),
                 started_at=max(earlier.started_at, pending.started_at),
+                first_sent_at=min(earlier.sent_at, pending.started_at),
             )
             return
         if earlier is not None:

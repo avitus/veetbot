@@ -658,7 +658,9 @@ it for an hour from the stop, however many other saves fail meanwhile, when
 that save failed or missed its deadline; the retry is told only by a worker
 sending `X-Veetbot-Browser-Close-Outcome: 1`, and an older worker's retry is
 answered as closed. To that worker only a close on record as kept confirms a
-save, never a used browser expiry or revocation stopped unsaved; a close with no record, as after a restart, is answered as not saved. A repeat of an acquisition name still in flight is
+save, never a used browser expiry or revocation stopped unsaved, and a release
+naming, as `issued_at`, a send from before the service started of a name it
+has not seen since is answered as not saved; a close with no record, as after a restart, is answered as not saved. A repeat of an acquisition name still in flight is
 answered `503`. A
 refusal worth retrying, such as a browser that never started, is answered `503`. Expiry and revocation stop
 a browser, unsaved, through the same tracked close; an acquisition of that name still in flight publishes

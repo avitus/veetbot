@@ -245,12 +245,18 @@ class LossySessions:
         await self.service.close(lease_ref)
 
     async def release_acquisition(
-        self, acquisition_id: str, *, keep_lease_ref: str | None = None
+        self,
+        acquisition_id: str,
+        *,
+        keep_lease_ref: str | None = None,
+        issued_at: datetime | None = None,
     ) -> None:
         self.releases.append(acquisition_id)
         if self.release_down:
             raise BrowserProviderError("tool.browser.provider_unavailable", retryable=True)
-        await self.service.release_acquisition(acquisition_id, keep_lease_ref=keep_lease_ref)
+        await self.service.release_acquisition(
+            acquisition_id, keep_lease_ref=keep_lease_ref, issued_at=issued_at
+        )
 
 
 @dataclass
@@ -2181,3 +2187,28 @@ def test_the_browser_proxy_waits_for_an_acquisition_as_long_as_the_worker() -> N
     assert "proxy_buffering off;" in acquire
     catch_all = browser.split("    location / {", 1)[1]
     assert "proxy_read_timeout 45s;" in catch_all
+
+
+async def test_a_released_name_says_when_it_was_first_sent(tmp_path: Path) -> None:
+    """The service judges an unknown name by whether an earlier instance could have held it."""
+    hosted = await hosted_service(tmp_path)
+    provider = ready_provider(hosted.sessions, now=hosted.now)
+    sent: list[datetime | None] = []
+    original = hosted.sessions.service.release_acquisition
+
+    async def recorded(acquisition_id: str, **kwargs: Any) -> None:
+        sent.append(kwargs.get("issued_at"))
+        await original(acquisition_id, **kwargs)
+
+    hosted.sessions.service.release_acquisition = recorded  # type: ignore[method-assign]
+    hosted.sessions.lose.add("acquire")
+    with pytest.raises(BrowserProviderError):
+        await provider.bind_execution(call_at(NOW))
+    hosted.clock[0] = NOW + timedelta(minutes=2)
+    hosted.sessions.lose.add("acquire")
+    with pytest.raises(BrowserProviderError):
+        await provider.bind_execution(call_at(hosted.now()))
+
+    await provider.release_run(RUN_ID)
+
+    assert sent == [NOW, NOW]

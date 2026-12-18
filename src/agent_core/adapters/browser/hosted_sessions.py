@@ -370,7 +370,11 @@ class HostedBrowserSessionControlPlane:
 
     @browser_phase_call("cleanup", "orchestrator")
     async def release_acquisition(
-        self, acquisition_id: str, *, keep_lease_ref: str | None = None
+        self,
+        acquisition_id: str,
+        *,
+        keep_lease_ref: str | None = None,
+        issued_at: datetime | None = None,
     ) -> None:
         digest = _private_ref_digest(acquisition_id)
         try:
@@ -379,6 +383,7 @@ class HostedBrowserSessionControlPlane:
                 payload={
                     "acquisition_id": acquisition_id,
                     **({} if keep_lease_ref is None else {"keep_lease_ref": keep_lease_ref}),
+                    **({} if issued_at is None else {"issued_at": issued_at.isoformat()}),
                 },
                 response_model=None,
                 idempotency_key=f"browser-session:{digest}:release",

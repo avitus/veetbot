@@ -107,6 +107,9 @@ class _ReleaseAcquisitionRequest(BaseModel):
     # The lease the caller still uses, which the release must not close even
     # if this name has since joined it (ADR-0387).
     keep_lease_ref: str | None = Field(default=None, min_length=32, max_length=128)
+    # When the caller first sent this name, so a restarted service can tell a
+    # name an earlier instance may have held from one it never could have.
+    issued_at: AwareDatetime | None = None
 
 
 class _LeaseRequest(BaseModel):
@@ -645,7 +648,9 @@ def create_profile_service_app(
             if rejected is not None:
                 return rejected
             await sessions.release_acquisition(
-                payload.acquisition_id, keep_lease_ref=payload.keep_lease_ref
+                payload.acquisition_id,
+                keep_lease_ref=payload.keep_lease_ref,
+                issued_at=payload.issued_at,
             )
             return Response(status_code=204)
 

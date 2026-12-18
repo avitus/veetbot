@@ -135,5 +135,9 @@ class BrowserAcquisitionReleaser(Protocol):
     ) -> BrowserLease: ...
 
     async def release_acquisition(
-        self, acquisition_id: str, *, keep_lease_ref: str | None = None
+        self,
+        acquisition_id: str,
+        *,
+        keep_lease_ref: str | None = None,
+        issued_at: datetime | None = None,
     ) -> None: ...

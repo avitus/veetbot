@@ -86,7 +86,11 @@ still be on its way and publish later; they are released all the same, which
 spares the lease the newest name took over. Should a delayed earlier request
 join that lease late and take it back, the release names the lease the attempt
 still uses, as `keep_lease_ref`, and the service then only takes the name's hold
-away, so cleaning up an earlier request never closes the page a retry adopted. Releasing a name whose browser is
+away, so cleaning up an earlier request never closes the page a retry adopted. Each release
+also says when its name was first sent, as `issued_at`: a name sent before the
+service last started, and never seen since, is answered `profile_not_saved`,
+since an earlier instance may have held a used lease by it whose save nothing
+now can confirm. Releasing a name whose browser is
 still starting ends that start, and the release answers once that browser has
 stopped, so a successor finds the profile free.
 
