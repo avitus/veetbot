@@ -186,6 +186,7 @@ class HostedBrowserSessionControlPlane:
         run_id: UUID,
         attempt_number: int,
         deadline_at: datetime,
+        acquisition_id: str | None = None,
     ) -> BrowserLease:
         result = await self._post(
             "/v1/browser-sessions:acquire",
@@ -196,6 +197,7 @@ class HostedBrowserSessionControlPlane:
                 "attempt_number": attempt_number,
                 "deadline_at": deadline_at.isoformat(),
                 **self._principal_payload(principal),
+                **({} if acquisition_id is None else {"acquisition_id": acquisition_id}),
             },
             response_model=BrowserLease,
             idempotency_key=(f"browser-session:{profile_id}:{run_id}:{attempt_number}:acquire"),
@@ -319,26 +321,13 @@ class HostedBrowserSessionControlPlane:
         )
 
     @browser_phase_call("cleanup", "orchestrator")
-    async def release_attempt(
-        self,
-        profile_id: UUID,
-        principal: Principal,
-        provider_ref: str,
-        *,
-        run_id: UUID,
-        attempt_number: int,
-    ) -> None:
+    async def release_acquisition(self, acquisition_id: str) -> None:
+        digest = _private_ref_digest(acquisition_id)
         await self._post(
-            "/v1/browser-sessions:release-attempt",
-            payload={
-                "profile_id": str(profile_id),
-                "provider_ref": provider_ref,
-                "run_id": str(run_id),
-                "attempt_number": attempt_number,
-                **self._principal_payload(principal),
-            },
+            "/v1/browser-sessions:release-acquisition",
+            payload={"acquisition_id": acquisition_id},
             response_model=None,
-            idempotency_key=f"browser-session:{profile_id}:{run_id}:{attempt_number}:release",
+            idempotency_key=f"browser-session:{digest}:release",
         )
 
     async def begin_authentication(

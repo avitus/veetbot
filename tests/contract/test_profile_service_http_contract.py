@@ -536,7 +536,8 @@ async def test_profile_service_data_plane_and_authentication_are_wire_compatible
     assert cancelled.status is BrowserAuthenticationStatus.CANCELLED
 
 
-async def test_profile_service_releases_a_run_attempt_over_the_wire(tmp_path: Path) -> None:
+async def test_profile_service_releases_an_acquisition_over_the_wire(tmp_path: Path) -> None:
+    name = "acquisition-" + "n" * 32
     transport = httpx.ASGITransport(app=full_app(tmp_path / "profiles"))
     async with httpx.AsyncClient(
         transport=transport,
@@ -558,26 +559,19 @@ async def test_profile_service_releases_a_run_attempt_over_the_wire(tmp_path: Pa
             run_id=RUN_ID,
             attempt_number=1,
             deadline_at=NOW + timedelta(minutes=5),
+            acquisition_id=name,
         )
-        await sessions.release_attempt(
-            PROFILE_ID, principal(), provisioned.provider_ref, run_id=RUN_ID, attempt_number=1
-        )
+        await sessions.release_acquisition(name)
         foreign = await http.post(
-            "/v1/browser-sessions:release-attempt",
+            "/v1/browser-sessions:release-acquisition",
             headers={
                 "Authorization": f"Bearer {OPAQUE_AUTH_VALUE}",
-                "Idempotency-Key": f"browser-session:{PROFILE_ID}:{RUN_ID}:2:release",
+                "Idempotency-Key": "browser-session:someone-else:release",
             },
-            json={
-                "profile_id": str(PROFILE_ID),
-                "tenant_id": principal().tenant_id,
-                "principal_id": principal().principal_id,
-                "provider_ref": provisioned.provider_ref,
-                "run_id": str(RUN_ID),
-                "attempt_number": 1,
-            },
+            json={"acquisition_id": name},
         )
-        # The released lease is gone: a new request of the attempt gets a new one.
+        with pytest.raises(BrowserProviderError):
+            await sessions.navigate(first.lease_ref, "https://example.org/lesson")
         again = await sessions.acquire(
             PROFILE_ID,
             principal(),
@@ -585,6 +579,7 @@ async def test_profile_service_releases_a_run_attempt_over_the_wire(tmp_path: Pa
             run_id=RUN_ID,
             attempt_number=1,
             deadline_at=NOW + timedelta(minutes=5),
+            acquisition_id="acquisition-" + "m" * 32,
         )
 
     assert again.lease_ref != first.lease_ref

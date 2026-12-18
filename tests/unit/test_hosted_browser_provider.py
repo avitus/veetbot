@@ -178,6 +178,8 @@ class LossySessions:
 
     service: HostedProfileSessionService
     lose: set[str] = field(default_factory=set)
+    releases: list[str] = field(default_factory=list)
+    release_down: bool = False
 
     def _answer(self, operation: str) -> None:
         if operation in self.lose:
@@ -193,6 +195,7 @@ class LossySessions:
         run_id: UUID,
         attempt_number: int,
         deadline_at: datetime,
+        acquisition_id: str | None = None,
     ) -> BrowserLease:
         lease = await self.service.acquire(
             profile_id,
@@ -201,6 +204,7 @@ class LossySessions:
             run_id=run_id,
             attempt_number=attempt_number,
             deadline_at=deadline_at,
+            acquisition_id=acquisition_id,
         )
         self._answer("acquire")
         return lease
@@ -237,18 +241,11 @@ class LossySessions:
     async def close(self, lease_ref: str) -> None:
         await self.service.close(lease_ref)
 
-    async def release_attempt(
-        self,
-        profile_id: UUID,
-        owner: Principal,
-        provider_ref: str,
-        *,
-        run_id: UUID,
-        attempt_number: int,
-    ) -> None:
-        await self.service.release_attempt(
-            profile_id, owner, provider_ref, run_id=run_id, attempt_number=attempt_number
-        )
+    async def release_acquisition(self, acquisition_id: str) -> None:
+        self.releases.append(acquisition_id)
+        if self.release_down:
+            raise BrowserProviderError("tool.browser.provider_unavailable", retryable=True)
+        await self.service.release_acquisition(acquisition_id)
 
 
 @dataclass
@@ -920,6 +917,43 @@ async def test_another_run_never_releases_a_live_runs_unanswered_attempt(
     assert refused.value.reason_code == "tool.browser.profile_unavailable"
     assert observation.url == "https://example.org/lesson"
     assert len(hosted.runtimes) == 1 and not hosted.runtimes[0].closed
+
+
+async def test_a_second_unanswered_acquisition_of_an_attempt_keeps_the_first(
+    tmp_path: Path,
+) -> None:
+    """The second joined the first's lease; releasing the first would close it."""
+    hosted = await hosted_service(tmp_path)
+    provider = ready_provider(hosted.sessions, now=hosted.now)
+    for _ in range(2):
+        hosted.sessions.lose.add("acquire")
+        with pytest.raises(BrowserProviderError):
+            await provider.bind_execution(call_at(NOW))
+
+    await provider.bind_execution(call_at(NOW))
+    observation = await provider.navigate("https://example.org/lesson")
+
+    assert observation.url == "https://example.org/lesson"
+    assert hosted.sessions.releases == []
+    assert len(hosted.runtimes) == 1 and not hosted.runtimes[0].closed
+
+
+async def test_an_owed_release_ends_once_no_lease_could_outlive_it(tmp_path: Path) -> None:
+    """A release the service cannot take is not owed forever."""
+    hosted = await hosted_service(tmp_path)
+    provider = ready_provider(hosted.sessions, now=hosted.now)
+    hosted.sessions.lose.add("acquire")
+    with pytest.raises(BrowserProviderError):
+        await provider.bind_execution(call_at(NOW))
+    hosted.sessions.release_down = True
+    with pytest.raises(BrowserProviderError):
+        await provider.release_run(RUN_ID)
+    assert provider.holds_lease
+
+    hosted.clock[0] = NOW + timedelta(hours=1, seconds=1)
+    await provider.maintain_leases()
+
+    assert not provider.holds_lease
 
 
 async def test_an_unanswered_attempt_names_its_run_for_cross_session_release(

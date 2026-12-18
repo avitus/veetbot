@@ -97,11 +97,13 @@ class _AcquireRequest(_LifecycleRequest):
     run_id: UUID
     attempt_number: int = Field(ge=1)
     deadline_at: AwareDatetime
+    acquisition_id: str | None = Field(default=None, min_length=32, max_length=128)
 
 
-class _ReleaseAttemptRequest(_LifecycleRequest):
-    run_id: UUID
-    attempt_number: int = Field(ge=1)
+class _ReleaseAcquisitionRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    acquisition_id: str = Field(min_length=32, max_length=128)
 
 
 class _LeaseRequest(BaseModel):
@@ -534,6 +536,7 @@ def create_profile_service_app(
                     run_id=payload.run_id,
                     attempt_number=payload.attempt_number,
                     deadline_at=payload.deadline_at,
+                    acquisition_id=payload.acquisition_id,
                 ),
                 lambda lease: lease.model_dump(mode="json"),
             )
@@ -622,24 +625,15 @@ def create_profile_service_app(
             await sessions.close(payload.lease_ref)
             return Response(status_code=204)
 
-        @app.post("/v1/browser-sessions:release-attempt", status_code=204, response_model=None)
-        async def release_attempt(
-            payload: _ReleaseAttemptRequest, request: Request
+        @app.post("/v1/browser-sessions:release-acquisition", status_code=204, response_model=None)
+        async def release_acquisition(
+            payload: _ReleaseAcquisitionRequest, request: Request
         ) -> Response | JSONResponse:
-            expected = (
-                f"browser-session:{payload.profile_id}:{payload.run_id}:"
-                f"{payload.attempt_number}:release"
-            )
+            expected = f"browser-session:{_private_ref_digest(payload.acquisition_id)}:release"
             rejected = _require_idempotency(request, expected)
             if rejected is not None:
                 return rejected
-            await sessions.release_attempt(
-                payload.profile_id,
-                _principal(payload.tenant_id, payload.principal_id),
-                payload.provider_ref,
-                run_id=payload.run_id,
-                attempt_number=payload.attempt_number,
-            )
+            await sessions.release_acquisition(payload.acquisition_id)
             return Response(status_code=204)
 
         @app.post("/v1/browser-authentications:begin", status_code=201, response_model=None)

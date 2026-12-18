@@ -64,23 +64,33 @@ which points at the host and is investigated separately.
 
 A lease whose acquisition answer never arrived, because it was lost or the
 kept request was cancelled after the service published it, has no reference
-on the provider's side. A later call of the same attempt still reattaches to
-it (ADR-0177). Otherwise, once the attempt is over (its run is released or
-ends, another attempt or run takes the provider, or the session switches
-providers), the provider asks the service to release that run attempt:
-`/v1/browser-sessions:release-attempt`, with the profile, owner, provider
-reference, run and attempt number, and no lease reference. The service checks
-that the caller owns the profile, closes the attempt's lease as `close` closes
-one, and fences only the acquisitions of that attempt already in flight: each
-acquisition is counted as it begins, and one begun before the release
-publishes no lease. One begun after it is a new request and is admitted, so a
-session that switches away from a profile and back within the same attempt
-can use it again. A refusal the service answered published no lease, so it
-owes no release. A release that fails is retried at the next cleanup, and the
-provider holds the profile while one is owed. Another run never triggers the
-release while the attempt's own run is live: a newcomer is refused the
-profile, as it is refused a live run's lease or starting browser, and the
-attempt names its run for the sweep that releases bindings of ended runs.
+on the provider's side. So each acquisition carries a name: a random value
+the provider makes and sends with it, as `acquisition_id`, that only it holds.
+The service records the name on the lease that acquisition is answered with,
+including a live lease a repeat joins. A later call of the same attempt still
+reattaches to it (ADR-0177). Otherwise, once the attempt is over (its run is
+released or ends, another attempt or run takes the provider, or the session
+switches providers), the provider releases every name the attempt's
+unanswered acquisitions were sent under:
+`/v1/browser-sessions:release-acquisition`, with the name alone.
+
+The name is the release's authority, as the reference is a close's: no holder
+of the control-plane bearer can stop a browser whose acquisition it did not
+send. Releasing closes only the lease that name was answered with, never a
+later lease of the same attempt, so a retried release is harmless. An
+acquisition of that name still in flight, whether it is reading the profile or
+starting the browser, publishes no lease. An unknown name is answered as
+released, so a profile removed since never leaves a release owed. A new
+acquisition has a new name and is admitted, so a session that switches away
+from a profile and back within the same attempt can use it again. A refusal
+the service answered published no lease, so it owes no release. A release
+that fails is retried at the next cleanup, and the provider holds the profile
+while one is owed, but never past the longest lease lifetime after the
+acquisition began: no lease of it can still exist then. Another run never
+triggers the release while the attempt's own run is live: a newcomer is
+refused the profile, as it is refused a live run's lease or starting browser,
+and the attempt names its run for the sweep that releases bindings of ended
+runs.
 
 Each lease has its own reference. The reference digests a random value with
 the lease's scope, so a later lease of the same run attempt never shares it,
@@ -119,10 +129,13 @@ Service contract tests require a hung storage read to be bounded and free
 the profile, a started write to keep the profile until it lands, a slow
 browser shutdown never to be cut short, a cancelled close still to finish and
 a retried one to wait for it, a retried close to spare a later lease of the
-same attempt, and an attempt release to close the lease, fence an acquisition
-still in flight, admit a new request of the attempt, and refuse a caller that
-does not own the profile. Provider tests require another run to be refused,
-not to release, a live run's unanswered attempt. An HTTP contract test covers the release route
+same attempt, a failed seal still to stop the browser, and a release to close
+the lease its acquisition was answered with or joined, fence that acquisition
+in flight, spare a later lease of the attempt when retried, take an unknown
+name without effect, and admit a new acquisition. Provider tests require
+another run to be refused, not to release, a live run's unanswered attempt,
+an attempt's later unanswered acquisition to keep its earlier one, and an
+owed release to end once no lease could outlive it. An HTTP contract test covers the release route
 and its idempotency key. The policy tests require no
 attempt after the deadline and no cut of a started one. A service test
 requires the stage record. No production run has exercised this yet.

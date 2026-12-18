@@ -2736,36 +2736,82 @@ async def test_a_retried_close_never_closes_a_later_lease_of_the_same_attempt(
     assert observation.url == "https://example.org/lesson"
 
 
-async def test_releasing_an_attempt_closes_its_lease_and_admits_a_new_request(
-    tmp_path: Path,
-) -> None:
-    """The same attempt may select the profile again; only racing requests are fenced."""
-    sessions, runtimes, first = await _leased(tmp_path)
-    run_id = UUID("00000000-0000-0000-0000-0000000000a1")
+NAME_A = "acquisition-a-" + "a" * 32
+NAME_B = "acquisition-b-" + "b" * 32
+RELEASED_RUN = UUID("00000000-0000-0000-0000-0000000000a1")
 
-    await sessions.release_attempt(
-        PROFILE_ID, principal(), PROVIDER_REF, run_id=run_id, attempt_number=1
-    )
-    again = await sessions.acquire(
+
+async def _acquire_named(sessions: HostedProfileSessionService, name: str) -> BrowserLease:
+    return await sessions.acquire(
         PROFILE_ID,
         principal(),
         PROVIDER_REF,
-        run_id=run_id,
+        run_id=RELEASED_RUN,
         attempt_number=1,
         deadline_at=NOW + timedelta(minutes=5),
+        acquisition_id=name,
     )
+
+
+async def test_releasing_an_acquisition_closes_its_lease_and_admits_a_new_one(
+    tmp_path: Path,
+) -> None:
+    """The same attempt may select the profile again under a new name."""
+    lifecycle, sessions, runtimes, _times = services(tmp_path)
+    await provision(lifecycle)
+    first = await _acquire_named(sessions, NAME_A)
+
+    await sessions.release_acquisition(NAME_A)
+    again = await _acquire_named(sessions, NAME_B)
 
     assert runtimes[0].closed
     assert again.lease_ref != first.lease_ref
     assert not runtimes[1].closed
 
 
-async def test_releasing_an_attempt_fences_its_acquisition_still_in_flight(
+async def test_a_retried_release_never_closes_a_later_lease_of_the_attempt(
     tmp_path: Path,
 ) -> None:
     lifecycle, sessions, runtimes, _times = services(tmp_path)
     await provision(lifecycle)
-    run_id = UUID("00000000-0000-0000-0000-0000000000a1")
+    await _acquire_named(sessions, NAME_A)
+    await sessions.release_acquisition(NAME_A)
+    replacement = await _acquire_named(sessions, NAME_B)
+
+    await sessions.release_acquisition(NAME_A)
+
+    assert not runtimes[1].closed
+    observation = await sessions.navigate(replacement.lease_ref, "https://example.org/lesson")
+    assert observation.url == "https://example.org/lesson"
+
+
+async def test_releasing_a_joining_acquisition_closes_the_lease_it_joined(
+    tmp_path: Path,
+) -> None:
+    lifecycle, sessions, runtimes, _times = services(tmp_path)
+    await provision(lifecycle)
+    await _acquire_named(sessions, NAME_A)
+    joined = await _acquire_named(sessions, NAME_B)
+
+    await sessions.release_acquisition(NAME_B)
+
+    assert runtimes[0].closed
+    with pytest.raises(BrowserProviderError):
+        await sessions.navigate(joined.lease_ref, "https://example.org/lesson")
+
+
+async def test_an_unknown_acquisition_is_released_without_effect(tmp_path: Path) -> None:
+    sessions, runtimes, _lease = await _leased(tmp_path)
+
+    await sessions.release_acquisition(NAME_A)
+
+    assert not runtimes[0].closed
+
+
+async def test_releasing_an_acquisition_fences_it_while_in_flight(tmp_path: Path) -> None:
+    """Released before, or while, the acquisition reads the profile: it publishes none."""
+    lifecycle, sessions, runtimes, _times = services(tmp_path)
+    await provision(lifecycle)
     started, proceed = asyncio.Event(), asyncio.Event()
     original_load = sessions._store.load
 
@@ -2775,37 +2821,33 @@ async def test_releasing_an_attempt_fences_its_acquisition_still_in_flight(
         return await original_load(identity)
 
     sessions._store.load = slow_load  # type: ignore[method-assign]
-    acquiring = asyncio.create_task(
-        sessions.acquire(
-            PROFILE_ID,
-            principal(),
-            PROVIDER_REF,
-            run_id=run_id,
-            attempt_number=1,
-            deadline_at=NOW + timedelta(minutes=5),
-        )
-    )
+    acquiring = asyncio.create_task(_acquire_named(sessions, NAME_A))
     await started.wait()
-    await sessions.release_attempt(
-        PROFILE_ID, principal(), PROVIDER_REF, run_id=run_id, attempt_number=1
-    )
+    await sessions.release_acquisition(NAME_A)
     proceed.set()
 
     with pytest.raises(BrowserProviderError):
         await acquiring
     assert all(runtime.closed for runtime in runtimes)
+    with pytest.raises(BrowserProviderError):
+        await _acquire_named(sessions, NAME_A)
 
 
-async def test_only_the_profiles_owner_can_release_an_attempt(tmp_path: Path) -> None:
-    sessions, runtimes, _lease = await _leased(tmp_path)
-    stranger = principal().model_copy(update={"principal_id": "someone-else"})
+@pytest.mark.parametrize("failing", ["storage_state", "write"])
+async def test_a_failed_seal_still_stops_the_browser(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failing: str
+) -> None:
+    """A browser no lease tracks would hold sign-in material and capacity unseen."""
+    sessions, runtimes, lease = await _leased(tmp_path)
 
-    with pytest.raises(ConflictError):
-        await sessions.release_attempt(
-            PROFILE_ID,
-            stranger,
-            PROVIDER_REF,
-            run_id=UUID("00000000-0000-0000-0000-0000000000a1"),
-            attempt_number=1,
-        )
-    assert not runtimes[0].closed
+    async def refused(*_args: object) -> Any:
+        raise ConflictError("browser profile material is revoked")
+
+    if failing == "storage_state":
+        runtimes[0].storage_state = refused  # type: ignore[method-assign]
+    else:
+        monkeypatch.setattr(sessions._store, "write", refused)
+
+    await sessions.close(lease.lease_ref)
+
+    assert runtimes[0].closed

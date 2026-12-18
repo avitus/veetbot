@@ -628,18 +628,21 @@ close waits for it. Reading the storage state is bounded to thirty seconds; a
 close that cannot read it in time closes the lease unsealed. The write and the
 browser's shutdown are never cut short: each that outlasts thirty seconds is
 logged as stalled, and the profile stays reserved, its browser counted against
-capacity, until the browser has stopped (ADR-0387). A failed or
+capacity, until the browser has stopped (ADR-0387). A seal that fails, as when
+the store refuses the write of a profile revoked meanwhile, still stops the
+browser. A failed or
 expired lease is closed without sealing its state or accepting client-supplied
 profile bytes, however late the close arrives.
 
 Each lease has its own reference, derived from a random value and the lease's
 scope, so a close retried after its acknowledgement was lost never closes a
-later lease of the same run attempt. A caller whose acquisition answer never
-arrived holds no reference; it releases the run attempt instead, by profile,
-owner, provider reference, run and attempt number, once that attempt's run has
-ended or given the provider up. The service closes that attempt's lease, and an
-acquisition of it already in flight publishes none; a later acquisition of the
-attempt is a new request and is admitted (ADR-0387). The orchestration caller can
+later lease of the same run attempt. Each acquisition may carry a name, a
+random `acquisition_id` that only its caller holds, which the service records on
+the lease it answers with. A caller whose acquisition answer never arrived holds
+no reference; once that attempt's run has ended or given the provider up, it
+releases the acquisition by its name. The service closes only the lease that name
+was answered with, an acquisition of that name still in flight publishes none,
+and an unknown name is answered as released (ADR-0387). The orchestration caller can
 never upload, download, or name a filesystem path for profile material.
 
 Revocation first persists the encrypted revocation fence and then synchronously
@@ -651,7 +654,7 @@ service memory, compared in constant time, bounded to 128 characters, and never
 logged.
 
 The data-plane HTTP surface consists only of acquire, renew, navigate,
-observe, act, upload, close, and release-attempt. It uses the same authenticate-before-buffering
+observe, act, upload, close, and release-acquisition. It uses the same authenticate-before-buffering
 boundary, 64-KiB JSON ceiling (7 MiB only for image upload), generic error
 responses, and exact idempotency
 rules as lifecycle. Acquire, renew, and close are idempotent for the same

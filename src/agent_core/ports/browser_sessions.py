@@ -113,14 +113,16 @@ class BrowserAuthenticationControlPlane(Protocol):
 
 
 @runtime_checkable
-class BrowserAttemptReleaser(Protocol):
-    """Optional: release a run attempt's lease without its reference (ADR-0387).
+class BrowserAcquisitionReleaser(Protocol):
+    """Optional: name each acquisition, and release one by that name (ADR-0387).
 
-    For an acquisition whose answer never arrived: the service closes that
-    attempt's lease if it published one, and publishes none for it afterwards.
+    The caller makes `acquisition_id`, a random value only it holds, for each
+    acquisition. Releasing it closes the lease that acquisition was answered
+    with, if any, and keeps an acquisition of that name still in flight from
+    publishing one. An unknown name is answered as released.
     """
 
-    async def release_attempt(
+    async def acquire(
         self,
         profile_id: UUID,
         principal: Principal,
@@ -128,4 +130,8 @@ class BrowserAttemptReleaser(Protocol):
         *,
         run_id: UUID,
         attempt_number: int,
-    ) -> None: ...
+        deadline_at: datetime,
+        acquisition_id: str | None = None,
+    ) -> BrowserLease: ...
+
+    async def release_acquisition(self, acquisition_id: str) -> None: ...

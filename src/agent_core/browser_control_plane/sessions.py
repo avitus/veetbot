@@ -133,6 +133,8 @@ class _LeaseState:
     sequence: int = 0
     lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     closed: bool = False
+    # Keyed digests of the acquisitions answered with this lease (ADR-0387).
+    acquisitions: set[bytes] = field(default_factory=set)
     # This lease's own reference: a later lease of the same run attempt gets
     # another, so a retried close of this one can never close that one.
     lease_ref: str = ""
@@ -275,12 +277,9 @@ class HostedProfileSessionService:
         self._lock = asyncio.Lock()
         self._verification_browsers = 0
         self._pending_acquisitions: dict[UUID, object] = {}
-        # Run attempts released without their reference: the acquisition count
-        # at the release, and until when it is kept. An acquisition the attempt
-        # began before its release publishes no lease; one begun after it is a
-        # fresh request and is admitted (ADR-0387).
-        self._released_attempts: dict[tuple[object, ...], tuple[int, datetime]] = {}
-        self._acquisitions_begun = 0
+        # Acquisitions released by name, as keyed digests, until no request of
+        # that name could still be in flight (ADR-0387).
+        self._released_acquisitions: dict[bytes, datetime] = {}
         # Closes in progress, by lease key, owned by the service rather than by
         # the request that began them, so no cancellation can cut one short.
         self._closing: dict[bytes, asyncio.Task[None]] = {}
@@ -295,6 +294,7 @@ class HostedProfileSessionService:
         run_id: UUID,
         attempt_number: int,
         deadline_at: datetime,
+        acquisition_id: str | None = None,
     ) -> BrowserLease:
         """Verify and publish an owned run-attempt lease within its remaining lifetime."""
         if attempt_number < 1:
@@ -317,15 +317,18 @@ class HostedProfileSessionService:
         )
         lease_ref = self._lease_ref(scope, instance=secrets.token_hex(16))
         await self._expire()
+        named = None if acquisition_id is None else self._acquisition_digest(acquisition_id)
         async with self._lock:
-            self._acquisitions_begun += 1
-            begun = self._acquisitions_begun
+            if named is not None and self._released_locked(named):
+                raise BrowserProviderError("tool.browser.profile_unavailable", retryable=False)
             existing = self._lease_for_profile(profile_id)
             if existing is not None:
                 # A repeat for the same run attempt, whose earlier answer may have
                 # been lost, is that attempt's lease whatever horizon it asks for.
                 if replace(existing.scope, expires_at=expires_at) != scope:
                     raise ConflictError("browser profile already has an active lease")
+                if named is not None:
+                    existing.acquisitions.add(named)
                 return BrowserLease(
                     lease_ref=existing.lease_ref,
                     expires_at=existing.expires_at,
@@ -394,7 +397,7 @@ class HostedProfileSessionService:
                     or current.identity() != identity
                     or self._pending_acquisitions.get(profile_id) is not marker
                     or expires_at <= self._now()
-                    or self._released_since_locked(_attempt_key(scope), begun)
+                    or (named is not None and self._released_locked(named))
                 ):
                     raise BrowserProviderError("tool.browser.profile_unavailable", retryable=False)
                 self._leases[self._lookup_digest(lease_ref)] = _LeaseState(
@@ -404,6 +407,7 @@ class HostedProfileSessionService:
                     acquired_at=now,
                     expires_at=expires_at,
                     lease_ref=lease_ref,
+                    acquisitions=set() if named is None else {named},
                     entry_url=(
                         definition.origin + definition.protected_path
                         if definition is not None
@@ -592,16 +596,25 @@ class HostedProfileSessionService:
     ) -> None:
         profile_id = state.scope.profile_id
         try:
-            if seal:
-                await self._seal(state)
-            else:
+            try:
+                if seal:
+                    await self._seal(state)
+            except Exception as exc:
+                # A store that refuses the write, as for a profile revoked
+                # meanwhile, still leaves a browser to stop.
+                _LOGGER.warning(
+                    "browser_lease_seal_failed", extra={"error_class": type(exc).__name__}
+                )
+            finally:
                 # An expired lease closes without sealing, whoever asks and when.
                 state.closed = True
-            await self._watched(state.runtime.close(), "shutdown")
-        except Exception as exc:
-            _LOGGER.warning("browser_lease_close_failed", extra={"error_class": type(exc).__name__})
+                try:
+                    await self._watched(state.runtime.close(), "shutdown")
+                except Exception as exc:
+                    _LOGGER.warning(
+                        "browser_lease_close_failed", extra={"error_class": type(exc).__name__}
+                    )
         finally:
-            state.closed = True
             async with self._lock:
                 self._closing.pop(key, None)
                 self._end_seal(profile_id, sealing)
@@ -637,60 +650,42 @@ class HostedProfileSessionService:
         if self._pending_acquisitions.get(profile_id) is sealing:
             self._pending_acquisitions.pop(profile_id)
 
-    async def release_attempt(
-        self,
-        profile_id: UUID,
-        principal: Principal,
-        provider_ref: str,
-        *,
-        run_id: UUID,
-        attempt_number: int,
-    ) -> None:
-        """Close one run attempt's lease without its reference (ADR-0387).
+    async def release_acquisition(self, acquisition_id: str) -> None:
+        """Close the lease one named acquisition was answered with (ADR-0387).
 
-        The caller's acquisition answer was lost, so it may hold no reference to
-        a lease the service published. The lease is closed as `close` closes
-        it, and an acquisition for the attempt already in flight publishes
-        none. A later acquisition of the attempt is a new request and admitted.
+        The name is a value only the acquiring caller made, so it is its
+        authority, as a lease reference is. The caller never read the answer,
+        so it may hold no reference to a lease the service published. Only that
+        lease is closed, never a later one of the same run attempt, and a
+        request of that name still in flight publishes none. An unknown name
+        is answered as released: there is nothing it could hold.
         """
-        await self._owned_metadata(profile_id, principal, provider_ref)
-        key: tuple[object, ...] = (
-            profile_id,
-            principal.tenant_id,
-            principal.principal_id,
-            provider_ref,
-            run_id,
-            attempt_number,
-        )
+        named = self._acquisition_digest(acquisition_id)
         async with self._lock:
-            self._forget_old_releases_locked()
-            self._released_attempts[key] = (
-                self._acquisitions_begun,
-                self._now() + timedelta(seconds=MAXIMUM_LEASE_LIFETIME_SECONDS),
+            self._released_locked(named)
+            self._released_acquisitions[named] = self._now() + timedelta(
+                seconds=MAXIMUM_LEASE_LIFETIME_SECONDS
             )
-            existing = self._lease_for_profile(profile_id)
-            lease_ref = (
-                existing.lease_ref
-                if existing is not None and _attempt_key(existing.scope) == key
-                else None
+            lease_ref = next(
+                (state.lease_ref for state in self._leases.values() if named in state.acquisitions),
+                None,
             )
         if lease_ref is not None:
             await self.close(lease_ref)
 
-    def _released_since_locked(self, key: tuple[object, ...], begun: int) -> bool:
-        """Whether this attempt was released after the acquisition counted `begun` began."""
+    def _acquisition_digest(self, acquisition_id: str) -> bytes:
+        if not 32 <= len(acquisition_id) <= 128:
+            raise BrowserProviderError("tool.browser.profile_unavailable", retryable=False)
+        return self._lookup_digest("acquisition:" + acquisition_id)
 
-        self._forget_old_releases_locked()
-        released = self._released_attempts.get(key)
-        return released is not None and released[0] >= begun
-
-    def _forget_old_releases_locked(self) -> None:
-        """Forget releases no acquisition still in flight can have begun before."""
+    def _released_locked(self, named: bytes) -> bool:
+        """Whether this acquisition was released; forgets releases nothing can race."""
 
         now = self._now()
-        for released, (_count, until) in tuple(self._released_attempts.items()):
+        for released, until in tuple(self._released_acquisitions.items()):
             if until <= now:
-                self._released_attempts.pop(released)
+                self._released_acquisitions.pop(released)
+        return named in self._released_acquisitions
 
     async def invalidate_profile(self, profile_id: UUID) -> None:
         leases: list[_LeaseState] = []
@@ -1720,17 +1715,6 @@ def _ceremony_capability() -> str:
     """256 random bits: a restarted service never issues one again (ADR-0128 D3)."""
 
     return base64.urlsafe_b64encode(secrets.token_bytes(32)).decode().rstrip("=")
-
-
-def _attempt_key(scope: _LeaseScope) -> tuple[object, ...]:
-    return (
-        scope.profile_id,
-        scope.tenant_id,
-        scope.principal_id,
-        scope.provider_ref,
-        scope.run_id,
-        scope.attempt_number,
-    )
 
 
 _TERMINAL_AUTH_STATUSES = frozenset(
