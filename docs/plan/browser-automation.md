@@ -641,9 +641,11 @@ random `acquisition_id` that only its caller holds, which the service records on
 the lease it answers with. A caller whose acquisition answer never arrived holds
 no reference; once that attempt's run has ended or given the provider up, it
 releases the acquisition by its name. The service closes only the lease that name
-holds (an acquisition that joins a live lease takes it over), without writing
-the profile, and answers once that close has finished. Expiry and revocation
-stop a browser through the same tracked close; an acquisition of that name still in flight publishes
+holds (an acquisition that joins a live lease takes it over) and answers once
+that close has finished. A close saves the profile only if some operation used
+the lease, and answers `409 tool.browser.profile_not_saved`, as does a retry of
+it, when that save failed after the browser stopped. Expiry and revocation stop
+a browser, unsaved, through the same tracked close; an acquisition of that name still in flight publishes
 none, and an unknown name is answered as released. At most 256 releases are
 remembered, for an hour. A browser that has not started in sixty seconds is
 stopped and its acquisition fails as retryable (ADR-0387). The orchestration caller can
@@ -1607,6 +1609,7 @@ The stable reason-code family includes:
 - `tool.browser.navigation_cancelled`
 - `tool.browser.navigation_required`
 - `tool.browser.profile_unavailable`
+- `tool.browser.profile_not_saved`
 - `tool.browser.authentication_required`
 - `tool.browser.needs_user`
 - `tool.browser.page_changed`

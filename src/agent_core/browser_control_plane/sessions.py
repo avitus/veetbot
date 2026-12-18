@@ -145,6 +145,9 @@ class _LeaseState:
     # This lease's own reference: a later lease of the same run attempt gets
     # another, so a retried close of this one can never close that one.
     lease_ref: str = ""
+    # Whether any operation reached the page: a browser no one used has
+    # nothing to save, so its close writes nothing (ADR-0387).
+    used: bool = False
 
 
 @dataclass(slots=True)
@@ -292,7 +295,10 @@ class HostedProfileSessionService:
         self._released_acquisitions: OrderedDict[bytes, datetime] = OrderedDict()
         # Closes in progress, by lease key, owned by the service rather than by
         # the request that began them, so no cancellation can cut one short.
-        self._closing: dict[bytes, tuple[_LeaseState, asyncio.Task[None]]] = {}
+        self._closing: dict[bytes, tuple[_LeaseState, asyncio.Task[None], object]] = {}
+        # Closes whose save failed, for the close and a retry of it to report:
+        # the browser has stopped, but its state was not kept (ADR-0387).
+        self._unsaved: OrderedDict[bytes, tuple[datetime, frozenset[bytes]]] = OrderedDict()
 
     @browser_phase_call("acquisition", "hosted")
     async def acquire(
@@ -633,6 +639,22 @@ class HostedProfileSessionService:
             closing = self._close_locked(key, state)
         if closing is not None:
             await asyncio.shield(closing)
+        async with self._lock:
+            unsaved = self._unsaved_locked(key)
+        if unsaved:
+            raise BrowserProviderError("tool.browser.profile_not_saved", retryable=False)
+
+    def _unsaved_locked(self, key: bytes) -> bool:
+        self._forget_old_unsaved_locked()
+        return key in self._unsaved
+
+    def _forget_old_unsaved_locked(self) -> None:
+        now = self._now()
+        while self._unsaved:
+            _key, (until, _names) = next(iter(self._unsaved.items()))
+            if until > now:
+                return
+            self._unsaved.popitem(last=False)
 
     def _close_locked(
         self, key: bytes, state: _LeaseState | None, *, seal: bool = True
@@ -641,7 +663,8 @@ class HostedProfileSessionService:
 
         Every teardown is one of these closes, so a browser counts against
         capacity, and a release waits for it, until it has stopped. Only a
-        close its holder asked for, of a lease still live, writes the profile.
+        close asked for, of a lease still live that some operation used,
+        writes the profile.
         """
 
         entry = self._closing.get(key)
@@ -656,9 +679,9 @@ class HostedProfileSessionService:
         # or sign-in admitted meanwhile meets this one's write.
         self._pending_acquisitions.setdefault(state.scope.profile_id, sealing)
         closing = asyncio.create_task(
-            self._close_owned(key, state, sealing, seal=seal and not expired)
+            self._close_owned(key, state, sealing, seal=seal and state.used and not expired)
         )
-        self._closing[key] = (state, closing)
+        self._closing[key] = (state, closing, sealing)
         return closing
 
     async def _close_owned(
@@ -671,10 +694,17 @@ class HostedProfileSessionService:
                     await self._seal(state)
             except Exception as exc:
                 # A store that refuses the write, as for a profile revoked
-                # meanwhile, still leaves a browser to stop.
+                # meanwhile, still leaves a browser to stop; the close reports it.
                 _LOGGER.warning(
                     "browser_lease_seal_failed", extra={"error_class": type(exc).__name__}
                 )
+                async with self._lock:
+                    self._unsaved[key] = (
+                        self._now() + timedelta(seconds=MAXIMUM_LEASE_LIFETIME_SECONDS),
+                        frozenset(state.acquisitions),
+                    )
+                    while len(self._unsaved) > MAXIMUM_REMEMBERED_RELEASES:
+                        self._unsaved.popitem(last=False)
             finally:
                 # An expired lease closes without sealing, whoever asks and when.
                 state.closed = True
@@ -749,16 +779,25 @@ class HostedProfileSessionService:
                 None,
             )
             if held is not None:
-                # Its caller never read the answer, so never used the page:
-                # there is nothing to save, and no store write to stall on.
-                closing = self._close_locked(*held, seal=False)
+                # Saved only if some operation used it: an earlier holder of a
+                # lease this name joined may have (ADR-0387).
+                closing = self._close_locked(*held)
             else:
                 closing = next(
-                    (task for state, task in self._closing.values() if named in state.acquisitions),
+                    (
+                        task
+                        for state, task, _sealing in self._closing.values()
+                        if named in state.acquisitions
+                    ),
                     None,
                 )
         if closing is not None:
             await asyncio.shield(closing)
+        async with self._lock:
+            self._forget_old_unsaved_locked()
+            unsaved = any(named in names for _until, names in self._unsaved.values())
+        if unsaved:
+            raise BrowserProviderError("tool.browser.profile_not_saved", retryable=False)
 
     def _acquisition_digest(self, acquisition_id: str) -> bytes:
         if not 32 <= len(acquisition_id) <= 128:
@@ -796,7 +835,10 @@ class HostedProfileSessionService:
     async def invalidate_profile(self, profile_id: UUID) -> None:
         closes: list[asyncio.Task[None]] = []
         async with self._lock:
-            self._pending_acquisitions.pop(profile_id, None)
+            closing_markers = {sealing for _state, _task, sealing in self._closing.values()}
+            if self._pending_acquisitions.get(profile_id) not in closing_markers:
+                # A running close keeps its reservation until its browser stops.
+                self._pending_acquisitions.pop(profile_id, None)
             for key, lease_state in tuple(self._leases.items()):
                 if lease_state.scope.profile_id == profile_id:
                     closing = self._close_locked(key, lease_state, seal=False)
@@ -1481,6 +1523,7 @@ class HostedProfileSessionService:
                 raise BrowserProviderError("tool.browser.profile_unavailable", retryable=False)
             metadata = await self._store.find_by_profile(state.scope.profile_id)
             if state.expires_at > self._now() and metadata is not None and not metadata.revoked:
+                state.used = True
                 return state
             closing = self._close_locked(key, state, seal=False)
         if closing is not None:

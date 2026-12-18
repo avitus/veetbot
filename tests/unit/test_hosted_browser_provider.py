@@ -1788,3 +1788,35 @@ async def test_a_restored_service_gets_named_acquisitions_again() -> None:
         await acquire()
 
     assert named == [False, True]
+
+
+async def test_a_close_that_could_not_save_is_reported_once_and_never_retried(
+    tmp_path: Path,
+) -> None:
+    """The browser has stopped; only its state was lost, which no retry recovers."""
+    hosted = await hosted_service(tmp_path)
+    provider = ready_provider(hosted.sessions, now=hosted.now)
+    await provider.bind_execution(call_at(NOW))
+    await provider.navigate("https://example.org/lesson")
+    closes: list[str] = []
+    service_close = hosted.sessions.service.close
+
+    async def counted_close(lease_ref: str) -> None:
+        closes.append(lease_ref)
+        await service_close(lease_ref)
+
+    hosted.sessions.close = counted_close  # type: ignore[method-assign]
+
+    async def refused_write(*_args: object, **_kwargs: object) -> None:
+        raise OSError("disk full")
+
+    hosted.sessions.service._store.write = refused_write  # type: ignore[method-assign, assignment]
+
+    with pytest.raises(BrowserProviderError) as failed:
+        await provider.release_run(RUN_ID)
+    await provider.release_run(RUN_ID)
+
+    assert failed.value.reason_code == "tool.browser.profile_not_saved"
+    assert len(closes) == 1
+    assert not provider.holds_lease
+    assert hosted.runtimes[0].closed

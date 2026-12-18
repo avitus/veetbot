@@ -89,11 +89,19 @@ bearer holder can make the service keep is fixed, and finding a name costs a
 look-up, not a scan. An unknown name is answered as released, so a profile
 removed since never leaves a release owed. The lease a release finds is closed
 under the same hold of the service's lock, so no acquisition can join and take
-it over in between. A release closes without writing the profile: its caller
-never read the answer, so it never used the page, and the store's lock, which
-every profile shares, is never held for it. Expiry and revocation are closes of
-the same kind, so a browser they stop counts against capacity, and a release
-waits for it, until it has stopped. A browser service from before names
+it over in between. A close writes the profile only if some operation used
+the lease. A browser that finished starting after its tool call gave up, or
+whose answer was lost, was never handed a page to use, so it has nothing to
+save and no write under the store's lock, which every profile shares, is begun
+for it. A release of a lease its name joined still saves it when an earlier
+holder used it. Expiry and revocation close without saving, as before, but
+through the same tracked close, so a browser they stop counts against capacity,
+and a release waits for it, until it has stopped; a profile invalidated meanwhile
+keeps that close's reservation. A close or release whose save failed answers
+`409 tool.browser.profile_not_saved` once its browser has stopped, and so does a
+retry of it for an hour; the worker reports it once and does not retry, since
+the discarded state cannot be recovered, and the next acquisition's session
+verification decides whether the saved material still signs in. A browser service from before names
 refuses the field with `400`; the worker then asks that request again unnamed,
 and treats a `404` for the release route as nothing held. Every request asks
 named first, so a restored image is named again with no restart, and an image

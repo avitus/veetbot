@@ -58,6 +58,8 @@ RunStateReader = Callable[[UUID], Awaitable[BrowserRunState]]
 logger = logging.getLogger(__name__)
 
 # Upkeep renews a lease this close to expiry (ADR-0127).
+# A close or release whose browser stopped but whose state was not kept (ADR-0387).
+PROFILE_NOT_SAVED = "tool.browser.profile_not_saved"
 _RENEWAL_WINDOW = timedelta(minutes=5)
 _RENEWABLE_RUN_STATES = frozenset(
     {BrowserRunState.RUNNING, BrowserRunState.RESUMING, BrowserRunState.AWAITING_APPROVAL}
@@ -738,9 +740,19 @@ class HostedBrowserProvider:
             self._unclosed.append(lease.lease_ref)
 
     async def _settle_locked(self, *, strict: bool) -> None:
+        unsaved: BrowserProviderError | None = None
         while self._unclosed:
             try:
                 await self._sessions.close(self._unclosed[0])
+            except BrowserProviderError as error:
+                if error.reason_code != PROFILE_NOT_SAVED:
+                    if strict:
+                        raise
+                    return
+                # The browser has stopped and only its state was lost, which no
+                # retry recovers: the close is over, and reported once (ADR-0387).
+                logger.warning("browser_profile_not_saved")
+                unsaved = error
             except Exception:
                 if strict:
                     raise
@@ -755,6 +767,16 @@ class HostedBrowserProvider:
                 for index, acquisition_id in enumerate(entry.acquisition_ids):
                     try:
                         await self._sessions.release_acquisition(acquisition_id)
+                    except BrowserProviderError as error:
+                        if error.reason_code != PROFILE_NOT_SAVED:
+                            self._unreleased[0] = replace(
+                                entry, acquisition_ids=entry.acquisition_ids[index:]
+                            )
+                            if strict:
+                                raise
+                            return
+                        logger.warning("browser_profile_not_saved")
+                        unsaved = error
                     except Exception:
                         # Only the names not yet released are owed.
                         self._unreleased[0] = replace(
@@ -764,6 +786,8 @@ class HostedBrowserProvider:
                             raise
                         return
             self._unreleased.pop(0)
+        if unsaved is not None and strict:
+            raise unsaved
 
     async def _close_locked(
         self, *, strict: bool = True, keep: tuple[UUID, int] | None = None
