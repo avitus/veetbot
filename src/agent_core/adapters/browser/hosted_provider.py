@@ -656,6 +656,12 @@ class HostedBrowserProvider:
         """Keep another run's live lease from a newcomer while that run needs it."""
 
         pending = self._pending
+        if pending is not None and _ended_without_lease(pending):
+            # It failed with no call waiting: what it left is an unanswered
+            # acquisition of its run, which the checks below protect.
+            self._pending = None
+            self._note_unanswered(pending)
+            pending = None
         if (
             pending is not None
             and pending.scope[0] != context.run_id
@@ -788,8 +794,11 @@ class HostedBrowserProvider:
         earlier = self._uncertain
         if earlier is not None and self._attempt_of(earlier) == pending.scope:
             # The same attempt again: it may have joined the earlier one's lease.
+            # The newest may have published last, so the horizon is its own.
             self._uncertain = replace(
-                earlier, acquisition_ids=(*earlier.acquisition_ids, pending.acquisition_id)
+                earlier,
+                acquisition_ids=(*earlier.acquisition_ids, pending.acquisition_id),
+                started_at=max(earlier.started_at, pending.started_at),
             )
             return
         if earlier is not None:

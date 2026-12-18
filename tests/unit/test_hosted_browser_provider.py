@@ -9,6 +9,7 @@ from collections.abc import Callable
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta
 from pathlib import Path
+from typing import Any
 from uuid import UUID
 
 import httpx
@@ -953,6 +954,61 @@ async def test_an_owed_release_ends_once_no_lease_could_outlive_it(tmp_path: Pat
     hosted.clock[0] = NOW + timedelta(hours=1, seconds=1)
     await provider.maintain_leases()
 
+    assert not provider.holds_lease
+
+
+async def test_another_run_never_releases_a_live_runs_failed_unawaited_acquisition(
+    tmp_path: Path,
+) -> None:
+    """The acquisition failed after its tool call had already given up waiting."""
+    hosted = await hosted_service(tmp_path)
+    states = {RUN_ID: BrowserRunState.RUNNING, OTHER_RUN_ID: BrowserRunState.RUNNING}
+    provider = ready_provider(hosted.sessions, now=hosted.now, run_state=run_states(states))
+    release = asyncio.Event()
+    original = hosted.sessions.acquire
+
+    async def slow_then_lost(*args: Any, **kwargs: Any) -> BrowserLease:
+        await release.wait()
+        hosted.sessions.lose.add("acquire")
+        return await original(*args, **kwargs)
+
+    hosted.sessions.acquire = slow_then_lost  # type: ignore[method-assign]
+    call = asyncio.create_task(provider.bind_execution(call_at(NOW)))
+    await asyncio.sleep(0.05)
+    call.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await call
+    kept = provider._pending
+    assert kept is not None
+    release.set()
+    await asyncio.wait({kept.task})
+    assert kept.task.exception() is not None
+
+    with pytest.raises(BrowserProviderError) as refused:
+        await provider.bind_execution(call_at(NOW, run_id=OTHER_RUN_ID))
+
+    assert refused.value.reason_code == "tool.browser.profile_unavailable"
+    assert hosted.sessions.releases == []
+    assert not hosted.runtimes[0].closed
+
+
+async def test_a_later_unanswered_acquisition_extends_the_release_horizon(
+    tmp_path: Path,
+) -> None:
+    hosted = await hosted_service(tmp_path)
+    provider = ready_provider(hosted.sessions, now=hosted.now)
+    hosted.sessions.lose.add("acquire")
+    with pytest.raises(BrowserProviderError):
+        await provider.bind_execution(call_at(NOW))
+    hosted.clock[0] = NOW + timedelta(minutes=59)
+    hosted.sessions.lose.add("acquire")
+    with pytest.raises(BrowserProviderError):
+        await provider.bind_execution(call_at(hosted.now()))
+    hosted.clock[0] = NOW + timedelta(minutes=61)
+
+    await provider.release_run(RUN_ID)
+
+    assert len(hosted.sessions.releases) == 2
     assert not provider.holds_lease
 
 

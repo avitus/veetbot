@@ -33,6 +33,7 @@ from agent_core.browser_control_plane.ports import StaticProfileKeyring
 from agent_core.browser_control_plane.service import HostedProfileLifecycleService
 from agent_core.browser_control_plane.sessions import (
     MAXIMUM_LIVE_BROWSERS,
+    MAXIMUM_REMEMBERED_RELEASES,
     CeremonyCapabilityRejected,
     DeviceHandoffInvalid,
     DeviceSessionRejected,
@@ -2851,3 +2852,102 @@ async def test_a_failed_seal_still_stops_the_browser(
     await sessions.close(lease.lease_ref)
 
     assert runtimes[0].closed
+
+
+async def test_a_browser_that_never_starts_is_stopped_and_frees_its_profile(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("agent_core.browser_control_plane.sessions.BROWSER_START_SECONDS", 0.05)
+    lifecycle, sessions, runtimes, _times = services(tmp_path)
+    await provision(lifecycle)
+    original_factory = sessions._runtime_factory
+
+    def hanging_factory(tenant_id: str) -> Any:
+        runtime = original_factory(tenant_id)
+
+        async def never_starts(*_args: object, **_kwargs: object) -> None:
+            await asyncio.Event().wait()
+
+        runtime.start = never_starts  # type: ignore[method-assign]
+        return runtime
+
+    sessions._runtime_factory = hanging_factory
+
+    with pytest.raises(BrowserProviderError) as failed:
+        await asyncio.wait_for(_acquire_named(sessions, NAME_A), timeout=2)
+
+    assert failed.value.retryable
+    assert runtimes[0].closed
+    sessions._runtime_factory = original_factory
+    ceremony = await sessions.begin_authentication(
+        PROFILE_ID, principal(), PROVIDER_REF, login_url="https://example.org/login"
+    )
+    assert ceremony.profile_id == PROFILE_ID
+
+
+async def test_a_joining_acquisition_takes_the_lease_from_the_name_it_joined(
+    tmp_path: Path,
+) -> None:
+    """A retired binding's release of the earlier name spares the binding that joined."""
+    lifecycle, sessions, runtimes, _times = services(tmp_path)
+    await provision(lifecycle)
+    await _acquire_named(sessions, NAME_A)
+    joined = await _acquire_named(sessions, NAME_B)
+
+    await sessions.release_acquisition(NAME_A)
+
+    assert not runtimes[0].closed
+    observation = await sessions.navigate(joined.lease_ref, "https://example.org/lesson")
+    assert observation.url == "https://example.org/lesson"
+
+
+async def test_a_retried_release_waits_for_the_close_it_began(tmp_path: Path) -> None:
+    lifecycle, sessions, runtimes, _times = services(tmp_path)
+    await provision(lifecycle)
+    await _acquire_named(sessions, NAME_A)
+    stopping, stop = asyncio.Event(), asyncio.Event()
+    original_close = runtimes[0].close
+
+    async def slow_close() -> None:
+        stopping.set()
+        await stop.wait()
+        await original_close()
+
+    runtimes[0].close = slow_close  # type: ignore[method-assign]
+    first = asyncio.create_task(sessions.release_acquisition(NAME_A))
+    await stopping.wait()
+    first.cancel()  # its acknowledgement is lost
+    retried = asyncio.create_task(sessions.release_acquisition(NAME_A))
+    await asyncio.sleep(0.05)
+
+    assert not retried.done()
+    stop.set()
+    await asyncio.wait_for(retried, timeout=2)
+    assert runtimes[0].closed
+
+
+async def test_remembered_releases_are_bounded_but_an_in_flight_fence_is_kept(
+    tmp_path: Path,
+) -> None:
+    lifecycle, sessions, runtimes, _times = services(tmp_path)
+    await provision(lifecycle)
+    started, proceed = asyncio.Event(), asyncio.Event()
+    original_load = sessions._store.load
+
+    async def slow_load(identity: Any) -> bytes:
+        started.set()
+        await proceed.wait()
+        return await original_load(identity)
+
+    sessions._store.load = slow_load  # type: ignore[method-assign]
+    acquiring = asyncio.create_task(_acquire_named(sessions, NAME_A))
+    await started.wait()
+    await sessions.release_acquisition(NAME_A)
+    for index in range(MAXIMUM_REMEMBERED_RELEASES + 50):
+        await sessions.release_acquisition(f"unknown-acquisition-{index:032d}")
+    proceed.set()
+
+    assert len(sessions._released_acquisitions) == MAXIMUM_REMEMBERED_RELEASES
+    with pytest.raises(BrowserProviderError):
+        await acquiring
+    assert all(runtime.closed for runtime in runtimes)

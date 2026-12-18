@@ -66,8 +66,10 @@ A lease whose acquisition answer never arrived, because it was lost or the
 kept request was cancelled after the service published it, has no reference
 on the provider's side. So each acquisition carries a name: a random value
 the provider makes and sends with it, as `acquisition_id`, that only it holds.
-The service records the name on the lease that acquisition is answered with,
-including a live lease a repeat joins. A later call of the same attempt still
+The service records the name on the lease that acquisition is answered with.
+A repeat that joins a live lease takes it over: the lease answers to the
+newest name alone, so a retired binding's release of an earlier name spares
+the binding that joined. A later call of the same attempt still
 reattaches to it (ADR-0177). Otherwise, once the attempt is over (its run is
 released or ends, another attempt or run takes the provider, or the session
 switches providers), the provider releases every name the attempt's
@@ -76,11 +78,18 @@ unanswered acquisitions were sent under:
 
 The name is the release's authority, as the reference is a close's: no holder
 of the control-plane bearer can stop a browser whose acquisition it did not
-send. Releasing closes only the lease that name was answered with, never a
-later lease of the same attempt, so a retried release is harmless. An
-acquisition of that name still in flight, whether it is reading the profile or
-starting the browser, publishes no lease. An unknown name is answered as
-released, so a profile removed since never leaves a release owed. A new
+send. Releasing closes only the lease that name holds, never a later lease of
+the same attempt, and answers once that close has finished, so a retry whose
+first answer was lost waits for the same close rather than answering early.
+An acquisition of that name still in flight, whether it is reading the profile
+or starting the browser, publishes no lease; its fence is kept until it
+ends. A release is also remembered for a request of that name still on its
+way, oldest first and at most 256 of them for an hour, so the state any
+bearer holder can make the service keep is fixed, and finding a name costs a
+look-up, not a scan. An unknown name is answered as released, so a profile
+removed since never leaves a release owed. A browser that has not started in
+sixty seconds is stopped and the acquisition fails as retryable, so a hung
+launch frees the profile and its capacity. A new
 acquisition has a new name and is admitted, so a session that switches away
 from a profile and back within the same attempt can use it again. A refusal
 the service answered published no lease, so it owes no release. A release
@@ -134,8 +143,12 @@ the lease its acquisition was answered with or joined, fence that acquisition
 in flight, spare a later lease of the attempt when retried, take an unknown
 name without effect, and admit a new acquisition. Provider tests require
 another run to be refused, not to release, a live run's unanswered attempt,
-an attempt's later unanswered acquisition to keep its earlier one, and an
-owed release to end once no lease could outlive it. An HTTP contract test covers the release route
+including one that failed with no call waiting, an attempt's later unanswered
+acquisition to keep its earlier one and extend the release horizon to its own
+start, and an owed release to end once no lease could outlive it. Further
+service tests require a browser that never starts to be stopped, a joining
+acquisition to take the lease over, a retried release to wait for its close,
+and remembered releases to stay bounded while an in-flight fence is kept. An HTTP contract test covers the release route
 and its idempotency key. The policy tests require no
 attempt after the deadline and no cut of a started one. A service test
 requires the stage record. No production run has exercised this yet.
