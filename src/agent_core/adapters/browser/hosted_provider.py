@@ -206,6 +206,18 @@ class HostedBrowserProvider:
             if pending is not None and (pending.scope != scope or _ended_without_lease(pending)):
                 await self._drop_pending_locked()
                 pending = None
+            lease: BrowserLease | None = None
+            if pending is not None:
+                # The call before this one timed out while this browser was starting.
+                with browser_phase("acquisition", "orchestrator"):
+                    lease = await self._lease_of(pending)
+                if lease.expires_at < context.deadline_at:
+                    # The won lease would end within this call; replace it as a held
+                    # lease is replaced.
+                    if lease.expires_at > self._now():
+                        self._unclosed.append(lease.lease_ref)
+                    lease = None
+                    pending = None
             if pending is None:
                 # Close the previous lease, and any given up earlier, before a new
                 # acquisition, so the next call starts from a fresh page.
@@ -231,10 +243,7 @@ class HostedBrowserProvider:
                 pending = _PendingAcquisition(scope, task, now, context.run_deadline_at)
                 self._pending = pending
                 lease = await self._lease_of(pending)
-            else:
-                # The call before this one timed out while this browser was starting.
-                with browser_phase("acquisition", "orchestrator"):
-                    lease = await self._lease_of(pending)
+            assert lease is not None
             self._lease = lease
             self._lease_scope = scope
             self._lease_acquired_at = pending.started_at
@@ -250,17 +259,20 @@ class HostedBrowserProvider:
     ) -> BrowserLease:
         """Run one acquisition for the run attempt, whichever of its calls waits for it."""
 
-        async with asyncio.timeout(ACQUISITION_CEILING_SECONDS) as ceiling:
-            try:
+        # The ceiling's own expiry surfaces as TimeoutError only once its context
+        # exits, so it is caught outside; an inner timeout propagates unchanged.
+        ceiling = asyncio.timeout(ACQUISITION_CEILING_SECONDS)
+        try:
+            async with ceiling:
                 if self._acquire_session is None:
                     return await acquire()
                 return await self._acquire_session(acquire, context)
-            except TimeoutError as error:
-                if not ceiling.expired():
-                    raise
-                raise BrowserProviderError(
-                    "tool.browser.provider_unavailable", retryable=True
-                ) from error
+        except TimeoutError as error:
+            if not ceiling.expired():
+                raise
+            raise BrowserProviderError(
+                "tool.browser.provider_unavailable", retryable=True
+            ) from error
 
     async def _lease_of(self, pending: _PendingAcquisition) -> BrowserLease:
         """Wait for the attempt's acquisition without tying its life to this call.
@@ -286,11 +298,15 @@ class HostedBrowserProvider:
     async def _drop_pending_locked(self) -> None:
         """Stop the kept acquisition and queue any lease it already won for closing."""
 
-        pending, self._pending = self._pending, None
+        pending = self._pending
         if pending is None:
             return
         pending.task.cancel()
+        # The record stays until any lease it won is queued, so a cleanup that is
+        # itself cancelled here leaves that lease for the next cleanup to close.
         await asyncio.wait({pending.task})
+        if self._pending is pending:
+            self._pending = None
         if pending.task.cancelled() or pending.task.exception() is not None:
             return
         lease = pending.task.result()
@@ -568,6 +584,7 @@ class HostedBrowserProvider:
         if (
             pending is not None
             and pending.scope[0] != context.run_id
+            and not _ended_without_lease(pending)
             and self._run_state is not None
             and await self._run_state(pending.scope[0]) is not BrowserRunState.ENDED
         ):

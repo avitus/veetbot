@@ -50,6 +50,8 @@ public final class MCPServerSettingsViewModel: ObservableObject {
 
     private let makeAPIClient: () async -> VeetbotAPIClient?
     private let presenter: MCPSignInPresenting
+    /// The Veetbot connection the published rows belong to.
+    private var connection: UUID?
     private let toasts: ToastCenter
 
     public init(
@@ -70,17 +72,34 @@ public final class MCPServerSettingsViewModel: ObservableObject {
 
     // MARK: Loading
 
+    /// Another Veetbot connection's rows are not this one's: forget them, and
+    /// let no answer of a load begun before the switch be published.
+    public func connectionChanged(to connection: UUID) {
+        guard connection != self.connection else { return }
+        self.connection = connection
+        servers = []
+        hasLoaded = false
+        isLoading = false
+        notEnabled = false
+        errorMessage = nil
+        addErrorMessage = nil
+    }
+
     public func load() async {
-        guard let api = await makeAPIClient() else { return }
+        let connection = self.connection
+        guard let api = await makeAPIClient(), connection == self.connection else { return }
         isLoading = true
-        defer { isLoading = false }
+        defer { if connection == self.connection { isLoading = false } }
         do {
             let list = try await api.listMCPServers()
+            guard connection == self.connection else { return }
             servers = Self.ordered(list.servers)
             notEnabled = false
             errorMessage = nil
             hasLoaded = true
         } catch is CancellationError {
+            return
+        } catch where connection != self.connection {
             return
         } catch MCPServerClientError.unavailable {
             markNotEnabled()

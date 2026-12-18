@@ -64,7 +64,7 @@ from agent_core.mcp.configuration import (
     is_paired_final_cut,
 )
 from agent_core.mcp.mapping import MCPMappingReport, map_discovered_tools
-from agent_core.mcp.svp_failures import SIGN_IN_ENDED, svp_failure
+from agent_core.mcp.svp_failures import SIGN_IN_ENDED, SIGN_IN_ENDED_CEREMONY, svp_failure
 from agent_core.ports.credentials import CredentialResolver
 from agent_core.ports.determinism import Clock, IdFactory
 from agent_core.ports.mcp import (
@@ -1209,6 +1209,17 @@ class MCPRuntime:
         outcome = self._result(result, spec)
         if outcome.failure is not None and outcome.failure.reason_code == SIGN_IN_ENDED:
             await self._report_sign_in_refused(connection.config, called_at)
+            if self._sign_in_refusals is None or not self._sign_in_refusals.renews_in_settings(
+                connection.config.server_id
+            ):
+                # Settings cannot renew it here, so the model must not send the owner there.
+                outcome = outcome.model_copy(
+                    update={
+                        "failure": outcome.failure.model_copy(
+                            update={"reason_code": SIGN_IN_ENDED_CEREMONY}
+                        )
+                    }
+                )
         return outcome
 
     async def _report_sign_in_refused(self, config: MCPServerConfig, called_at: datetime) -> None:

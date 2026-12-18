@@ -2546,7 +2546,8 @@ sign-in time, so it is never warned about: renew it once in Settings after
 enabling this, and the alerts start from that renewal. A call that fails with `svp.sign_in_ended` means the
 service has ended the sign-in: the row then reads Sign-in required, and renewing it the same way clears that.
 A ceremony run instead restores the grant but leaves the row reading Sign-in required until one renewal from Settings. Without owner-added servers, or if
-the file itself is lost, repeat steps 1 and 2 with a new file.
+the file itself is lost, repeat steps 1 and 2 with a new file; without them, the failure reaches the model as
+`svp.sign_in_ended_ceremony`, which names that ceremony instead of Settings.
 
 The ceremony leaves no record of when its sign-in was made. If you replace the
 file that way after a renewal from Settings, Settings still counts from that

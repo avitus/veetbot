@@ -7,6 +7,9 @@ from agent_core.domain.tools import ToolFailure, ToolFailureKind, ToolSpec
 
 # The bridge's refresh was refused: the sign-in is over until the owner renews it.
 SIGN_IN_ENDED = "svp.sign_in_ended"
+# The same, where this deployment offers no Settings renewal: the operator's
+# sign-in ceremony renews it instead.
+SIGN_IN_ENDED_CEREMONY = "svp.sign_in_ended_ceremony"
 
 
 def svp_failure(result: MCPCallResult, spec: ToolSpec) -> ToolFailure | None:

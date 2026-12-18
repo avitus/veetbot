@@ -65,6 +65,10 @@ TOOL_MESSAGES: dict[str, str] = {
         "The Scale VP sign-in has ended, so Scale VP data cannot be read. Tell the owner to "
         "renew it in Settings, under MCP servers, with Sign in on the svp_read row."
     ),
+    "svp.sign_in_ended_ceremony": (
+        "The Scale VP sign-in has ended, so Scale VP data cannot be read. Tell the owner it "
+        "must be renewed by running the Scale VP sign-in ceremony again on the server."
+    ),
     "final_cut.worker_update_required": (
         "The connected Mac worker and hosted editing connector need matching background-job "
         "support. Update and restart the Mac editing worker. The edit was not submitted."

@@ -33,7 +33,13 @@ check, twice over. Ending it cancels the request, and the service then
 closes the browser as it does today. A lease that arrives unclaimed is
 closed with the run. While a live run's browser is starting, another run is
 refused as `tool.browser.profile_unavailable`, as for a live lease. A kept
-acquisition that failed is discarded and the next call starts a new one.
+acquisition that failed is discarded and the next call starts a new one; it
+holds nothing, so no other run is refused on its account. Reaching the
+60-second bound fails the waiting call as retryable
+`tool.browser.provider_unavailable`. A claimed lease that would expire
+within the claiming call is closed and replaced, as a held lease is. A
+cleanup interrupted while it ends the acquisition keeps the record until
+any lease it won is queued for closing.
 
 ADR-0177's policy still starts at most three attempts, none after the call
 or run deadline, with the same backoff and cancellation checks. It no longer
@@ -58,6 +64,8 @@ which points at the host and is investigated separately.
 Unit tests cancel a call during acquisition and require one request, the
 lease on the next call, cancellation when the run ends or another attempt
 arrives, closure of an unclaimed lease, refusal of another live run, and a
-fresh start after a failed kept acquisition. The policy tests require no
+fresh start after a failed kept acquisition. Others require that a failed
+acquisition refuses no other run, the bound's retryable failure, replacement
+of a claimed lease that expired, and closure after an interrupted cleanup. The policy tests require no
 attempt after the deadline and no cut of a started one. A service test
 requires the stage record. No production run has exercised this yet.

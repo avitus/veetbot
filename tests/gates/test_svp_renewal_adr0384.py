@@ -1623,3 +1623,20 @@ async def test_a_refusal_that_cannot_be_recorded_still_reaches_the_model(
 
     assert result.failure is not None
     assert result.failure.reason_code == "svp.sign_in_ended"
+
+
+async def test_without_settings_renewal_an_ended_sign_in_names_the_ceremony(
+    tmp_path: Path,
+) -> None:
+    """Scale VP can be enabled without owner-added servers; Settings cannot renew it then."""
+    script = _answering("svp.sign_in_ended")
+    async with _svp(tmp_path, None, owner_settings=False, script=script) as (composition, _):
+        assert composition.services.mcp_servers is None
+        result = await (await _caller(composition))()
+
+    assert result.failure is not None
+    assert result.failure.reason_code == "svp.sign_in_ended_ceremony"
+    assert result.failure.retryable is False
+    told = message_for(result.failure.reason_code)
+    assert "Scale VP sign-in has ended" in told
+    assert "sign-in ceremony" in told and "Settings" not in told

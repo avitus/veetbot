@@ -592,8 +592,10 @@ and an expired lease is replaced. The acquisition is the attempt's as well
 (ADR-0387): a call that ends while it is in flight, as its timeout ends it,
 leaves the request running, and the attempt's next call waits for that request
 instead of sending another. The provider ends it when the run ends, when
-another attempt needs the profile, and sixty seconds after it started; a lease
-that arrives unclaimed is closed with the run.
+another attempt needs the profile, and sixty seconds after it started, which
+fails as retryable `tool.browser.provider_unavailable`; a lease that arrives
+unclaimed is closed with the run, and one that would expire within the call
+that claims it is replaced. A kept acquisition that failed holds nothing.
 
 Every hosted browser is headed and shares one container, so the service
 admits at most three at once (ADR-0145): each lease and each remote ceremony

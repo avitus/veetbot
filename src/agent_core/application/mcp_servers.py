@@ -973,6 +973,10 @@ class MCPServerSettingsService:
             await self._alert_sign_in_ended(ended)
         raise PermissionError(signed_out)
 
+    def renews_in_settings(self, server_id: str) -> bool:
+        """Only a composed bridge's grant is renewed here; otherwise the ceremony renews it."""
+        return server_id in self._bridges
+
     async def sign_in_refused(self, tenant_id: str, server_id: str, *, called_at: datetime) -> None:
         """Record that the service refused a bridge's grant, once for each sign-in (ADR-0384).
 

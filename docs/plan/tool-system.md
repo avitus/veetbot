@@ -2551,7 +2551,11 @@ fails with `svp.sign_in_ended`, a code a refused refresh alone produces. The
 model receives that code, whose fixed platform message says the sign-in has
 ended and that the owner renews it in Settings, on the `svp_read` row. The
 model reads the message for a failure's code, never the failure's detail, so
-the instruction has a code of its own. One request the service refuses with
+the instruction has a code of its own. Where the Settings service is not
+composed, or offers no renewal for the row, the code reaches the model as
+`svp.sign_in_ended_ceremony`, whose message says the sign-in ceremony renews
+it, so the model never sends the owner to a renewal that is not there. One
+request the service refuses with
 `401` or `403` is still `svp.credential_rejected`, which reaches the model as
 `tool.server_unauthorized`. Every other bridge failure is unchanged.
 

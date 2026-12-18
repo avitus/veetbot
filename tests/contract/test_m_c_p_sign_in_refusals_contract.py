@@ -28,6 +28,10 @@ async def assert_sign_in_refusals_contract(
     clock: FixedClock,
 ) -> None:
     """``needs_sign_in`` reads the "svp_read" row; ``renew`` records a new sign-in now."""
+    # Only a server whose renewal Settings offers is renewed there.
+    assert refusals.renews_in_settings("svp_read")
+    assert not refusals.renews_in_settings("missing")
+
     await refusals.sign_in_refused(TENANT, "missing", called_at=clock.now())
     assert not await needs_sign_in()
 

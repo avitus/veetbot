@@ -202,8 +202,12 @@ renew the bridge's sign-in from Settings.
    platform's fixed message for that code says the sign-in has ended and that
    the owner renews it in Settings, on the `svp_read` row. The model reads the
    platform's message for a failure's code and never the failure's detail, so
-   the instruction needs a code of its own. `svp.credential_rejected` reaches
-   the model as `tool.server_unauthorized`. Both were `tool.server_error`.
+   the instruction needs a code of its own. Where this deployment offers no
+   Settings renewal for the row, as when owner-added servers are disabled,
+   the code reaches the model as `svp.sign_in_ended_ceremony` instead, whose
+   message says the operator's sign-in ceremony renews it.
+   `svp.credential_rejected` reaches the model as `tool.server_unauthorized`.
+   Both were `tool.server_error`.
 
    The runtime also records the refusal, as a content-free
    `settings.mcp_servers.sign_in_refused` process event written once for each

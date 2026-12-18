@@ -172,6 +172,10 @@ class MCPSignInRefusals(Protocol):
         """Record an ended sign-in; `called_at` is when the refused call began."""
         ...
 
+    def renews_in_settings(self, server_id: str) -> bool:
+        """Whether the owner can renew this server's ended sign-in from Settings."""
+        ...
+
 
 class MCPAccessTokens(Protocol):
     """The runtime's source of a current access token for a signed-in server."""

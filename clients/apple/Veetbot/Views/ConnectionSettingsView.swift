@@ -144,6 +144,7 @@ public struct ConnectionSettingsView: View {
             }
         }
         .task(id: model.connectionGeneration) {
+            mcpSettings.connectionChanged(to: model.connectionGeneration)
             if model.isConfigured && !embedded { await mcpSettings.load() }
         }
         .deviceSignInPresentation(model: model)
@@ -408,7 +409,7 @@ public struct ConnectionSettingsView: View {
     private var websiteAccessBlocked: Bool {
         model.isManagingWebsiteAccess
             || websiteURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-            || (model.browserAuthentication.map { $0.status != .ready } ?? false)
+            || WebsiteSignInGate.blocksNewSignIn(model.browserAuthentication)
     }
 
     /// The device this app runs on, as the Connect page names it.
@@ -561,6 +562,7 @@ public struct ConnectionSettingsView: View {
                     actionTitle: "Add website",
                     actionIdentifier: "website-access.add",
                     disabled: model.isManagingWebsiteAccess
+                        || WebsiteSignInGate.blocksNewSignIn(model.browserAuthentication)
                 ) { addingWebsite = true }
                 .sheet(isPresented: $addingWebsite, onDismiss: continueWebsiteSignIn) {
                     SettingsSheet(title: "Add website") {
@@ -1006,6 +1008,13 @@ public struct ConnectionSettingsView: View {
             ViewThatFits(in: .horizontal) {
                 HStack(spacing: VeetSpace.s3) { controls }.fixedSize()
                 VStack(alignment: .leading, spacing: VeetSpace.s2) { controls }
+            }
+            if WebsiteSignInGate.blocksNewSignIn(authentication) {
+                Text(WebsiteSignInGate.blockedMessage)
+                    .veetType(.meta)
+                    .foregroundColor(AppTheme.inkSoft)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .accessibilityIdentifier("website-access.one-at-a-time")
             }
             if !authentication.status.isTerminal {
                 Text(
@@ -1470,5 +1479,16 @@ private struct ThemeSample: View {
         .clipShape(RoundedRectangle(cornerRadius: 4))
         .padding(VeetSpace.s2)
         .background(AppTheme.paperDeep)
+    }
+}
+
+/// Only one website sign-in runs at a time, so a login that has not finished
+/// keeps Add website closed, and the page says why beside its controls.
+enum WebsiteSignInGate {
+    static let blockedMessage =
+        "Only one website sign-in can run at a time. Finish this one, or choose Start over, to add another website."
+
+    static func blocksNewSignIn(_ authentication: BrowserAuthenticationView?) -> Bool {
+        authentication.map { $0.status != .ready } ?? false
     }
 }

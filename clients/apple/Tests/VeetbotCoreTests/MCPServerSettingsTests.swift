@@ -441,6 +441,53 @@ private final class FakeSignInPresenter: MCPSignInPresenting {
     }
 
     @Test
+    func testAListFromTheConnectionBeforeASwitchIsNeverShown() async throws {
+        let before = DeviceFlowServer { _ in (200, MCPFixture.list([MCPFixture.view("alpha")])) }
+        let after = DeviceFlowServer { _ in (200, MCPFixture.list([MCPFixture.view("beta")])) }
+        let gate = before.hold("GET veetbot.test /v1/mcp-servers")
+        let current = Box(try MCPFixture.client(before))
+        let model = MCPServerSettingsViewModel(
+            makeAPIClient: { current.value },
+            presenter: FakeSignInPresenter(result: .failure(MCPSignInPresentationError.cancelled)),
+            toasts: ToastCenter(sleep: { _ in try await Task.sleep(nanoseconds: .max) })
+        )
+        model.connectionChanged(to: UUID())
+        let stale = Task { await model.load() }
+        #expect(await before.arrival(of: "GET veetbot.test /v1/mcp-servers"))
+
+        current.value = try MCPFixture.client(after)
+        model.connectionChanged(to: UUID())
+        await model.load()
+        gate.open()
+        await stale.value
+
+        #expect(model.servers.map(\.id) == ["beta"])
+    }
+
+    @Test
+    func testASwitchForgetsTheServersOfTheConnectionBefore() async throws {
+        let before = DeviceFlowServer { _ in (200, MCPFixture.list([MCPFixture.view("alpha")])) }
+        let after = DeviceFlowServer { _ in (500, MCPFixture.error("internal_error")) }
+        let current = Box(try MCPFixture.client(before))
+        let model = MCPServerSettingsViewModel(
+            makeAPIClient: { current.value },
+            presenter: FakeSignInPresenter(result: .failure(MCPSignInPresentationError.cancelled)),
+            toasts: ToastCenter(sleep: { _ in try await Task.sleep(nanoseconds: .max) })
+        )
+        model.connectionChanged(to: UUID())
+        await model.load()
+        #expect(model.servers.map(\.id) == ["alpha"])
+
+        current.value = try MCPFixture.client(after)
+        model.connectionChanged(to: UUID())
+        await model.load()
+
+        #expect(model.servers.isEmpty)
+        #expect(!model.hasLoaded)
+        #expect(model.errorMessage != nil)
+    }
+
+    @Test
     func testLoadingListsOwnerServersFirstThenBuiltInOnes() async throws {
         let server = DeviceFlowServer { _ in
             (200, MCPFixture.list([

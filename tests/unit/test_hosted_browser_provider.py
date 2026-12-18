@@ -582,6 +582,74 @@ async def test_another_run_waits_for_a_run_whose_browser_is_still_starting() -> 
     assert sessions.acquisitions == [(PROFILE_ID, other, 1)]
 
 
+async def test_a_failed_acquisition_of_a_live_run_does_not_hold_the_profile() -> None:
+    """Only an acquisition still in flight, or the lease it won, is the run's."""
+
+    other = UUID("00000000-0000-0000-0000-0000000000e9")
+    sessions = SlowAcquisitionSessions(
+        failures=[BrowserProviderError("tool.browser.provider_unavailable", retryable=True)]
+    )
+    states = {RUN_ID: BrowserRunState.RUNNING, other: BrowserRunState.RUNNING}
+    provider = ready_provider(sessions, run_state=run_states(states))
+    await _time_out_the_first_call(provider, sessions)
+    await _settled(sessions)
+
+    await provider.bind_execution(call_at(NOW, run_id=other))
+
+    assert sessions.acquisitions == [(PROFILE_ID, other, 1)]
+
+
+async def test_a_joined_lease_that_expired_is_replaced() -> None:
+    sessions = SlowAcquisitionSessions()
+    clock = [NOW]
+    provider = ready_provider(sessions, now=lambda: clock[0])
+    await _time_out_the_first_call(provider, sessions)
+    await _settled(sessions)
+
+    # The won lease ran out before any call of its attempt came back for it.
+    clock[0] = NOW + LEASE_CAP + timedelta(minutes=1)
+    await provider.bind_execution(call_at(clock[0]))
+
+    assert sessions.acquisitions == [(PROFILE_ID, RUN_ID, 1), (PROFILE_ID, RUN_ID, 1)]
+    assert sessions.deadlines[-1] == clock[0] + LEASE_CAP
+
+
+async def test_the_acquisition_ceiling_fails_as_a_retryable_provider_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(
+        "agent_core.adapters.browser.hosted_provider.ACQUISITION_CEILING_SECONDS", 0.01
+    )
+    sessions = SlowAcquisitionSessions()
+    provider = ready_provider(sessions)
+
+    with pytest.raises(BrowserProviderError) as failed:
+        await provider.bind_execution(call_at(NOW))
+
+    assert failed.value.reason_code == "tool.browser.provider_unavailable"
+    assert failed.value.retryable
+    assert sessions.cancelled == 1
+
+
+async def test_a_cancelled_cleanup_leaves_a_won_lease_for_the_next_cleanup() -> None:
+    sessions = SlowAcquisitionSessions()
+    provider = ready_provider(sessions)
+    await _time_out_the_first_call(provider, sessions)
+    await _settled(sessions)
+
+    cleanup = asyncio.create_task(provider.release_run(RUN_ID))
+    await asyncio.sleep(0)
+    cleanup.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await cleanup
+    assert provider.holds_lease
+
+    await provider.release_run(RUN_ID)
+
+    assert sessions.closes == [lease_ref(1)]
+    assert not provider.holds_lease
+
+
 async def test_navigation_required_keeps_the_ready_profile_lease_for_navigation() -> None:
     """Navigate after a blank-page read without reacquiring or closing the lease."""
 
