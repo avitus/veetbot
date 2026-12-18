@@ -369,12 +369,17 @@ class HostedBrowserSessionControlPlane:
         )
 
     @browser_phase_call("cleanup", "orchestrator")
-    async def release_acquisition(self, acquisition_id: str) -> None:
+    async def release_acquisition(
+        self, acquisition_id: str, *, keep_lease_ref: str | None = None
+    ) -> None:
         digest = _private_ref_digest(acquisition_id)
         try:
             await self._post(
                 "/v1/browser-sessions:release-acquisition",
-                payload={"acquisition_id": acquisition_id},
+                payload={
+                    "acquisition_id": acquisition_id,
+                    **({} if keep_lease_ref is None else {"keep_lease_ref": keep_lease_ref}),
+                },
                 response_model=None,
                 idempotency_key=f"browser-session:{digest}:release",
             )

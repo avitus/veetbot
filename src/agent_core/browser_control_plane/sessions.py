@@ -867,7 +867,9 @@ class HostedProfileSessionService:
         if self._pending_acquisitions.get(profile_id) is sealing:
             self._pending_acquisitions.pop(profile_id)
 
-    async def release_acquisition(self, acquisition_id: str) -> None:
+    async def release_acquisition(
+        self, acquisition_id: str, *, keep_lease_ref: str | None = None
+    ) -> None:
         """Close the lease one named acquisition holds, and answer once it is closed.
 
         The name is a value only the acquiring caller made, so it is its
@@ -901,7 +903,14 @@ class HostedProfileSessionService:
                 ),
                 None,
             )
-            if held is not None:
+            kept = None if keep_lease_ref is None else self._lookup_digest(keep_lease_ref)
+            if held is not None and kept is not None and hmac.compare_digest(held[0], kept):
+                # The caller still uses this lease, which a delayed request of
+                # this name joined late: the name loses its hold, the page stays.
+                held[1].acquisitions.discard(named)
+                held = None
+                closing = None
+            elif held is not None:
                 # Saved only if some operation used it: an earlier holder of a
                 # lease this name joined may have (ADR-0387).
                 closing = self._close_locked(*held)

@@ -1764,3 +1764,38 @@ async def test_a_failed_save_is_repeated_only_to_a_worker_that_understands_it(
         assert answers[1].json()["error"]["code"] == "tool.browser.profile_not_saved"
     else:
         assert answers[1].status_code == 204
+
+
+async def test_a_release_that_keeps_its_lease_leaves_the_page_open(tmp_path: Path) -> None:
+    """Over the wire, a release naming the lease its caller still uses spares it."""
+    name = "acquisition-" + "k" * 32
+    transport = httpx.ASGITransport(app=full_app(tmp_path / "profiles"))
+    async with httpx.AsyncClient(
+        transport=transport,
+        base_url="https://profiles.internal.example",
+    ) as http:
+        credentials = MappingCredentialResolver(
+            {"browser_profile_control_plane": OPAQUE_AUTH_VALUE}
+        )
+        provisioned = await HostedBrowserProfileControlPlane(
+            base_url="https://profiles.internal.example", credentials=credentials, client=http
+        ).provision(PROFILE_ID, principal(), ("https://example.org",))
+        sessions = HostedBrowserSessionControlPlane(
+            base_url="https://profiles.internal.example", credentials=credentials, client=http
+        )
+        lease = await sessions.acquire(
+            PROFILE_ID,
+            principal(),
+            provisioned.provider_ref,
+            run_id=RUN_ID,
+            attempt_number=1,
+            deadline_at=NOW + timedelta(minutes=5),
+            acquisition_id=name,
+        )
+        await sessions.release_acquisition(name, keep_lease_ref=lease.lease_ref)
+        observation = await sessions.navigate(lease.lease_ref, "https://example.org/lesson")
+        # The name no longer holds it, so a second release closes nothing either.
+        await sessions.release_acquisition(name)
+        again = await sessions.navigate(lease.lease_ref, "https://example.org/lesson")
+
+    assert observation.url == again.url == "https://example.org/lesson"

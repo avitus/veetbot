@@ -104,6 +104,9 @@ class _ReleaseAcquisitionRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     acquisition_id: str = Field(min_length=32, max_length=128)
+    # The lease the caller still uses, which the release must not close even
+    # if this name has since joined it (ADR-0387).
+    keep_lease_ref: str | None = Field(default=None, min_length=32, max_length=128)
 
 
 class _LeaseRequest(BaseModel):
@@ -641,7 +644,9 @@ def create_profile_service_app(
             rejected = _require_idempotency(request, expected)
             if rejected is not None:
                 return rejected
-            await sessions.release_acquisition(payload.acquisition_id)
+            await sessions.release_acquisition(
+                payload.acquisition_id, keep_lease_ref=payload.keep_lease_ref
+            )
             return Response(status_code=204)
 
         @app.post("/v1/browser-authentications:begin", status_code=201, response_model=None)

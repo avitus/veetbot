@@ -244,11 +244,13 @@ class LossySessions:
     async def close(self, lease_ref: str) -> None:
         await self.service.close(lease_ref)
 
-    async def release_acquisition(self, acquisition_id: str) -> None:
+    async def release_acquisition(
+        self, acquisition_id: str, *, keep_lease_ref: str | None = None
+    ) -> None:
         self.releases.append(acquisition_id)
         if self.release_down:
             raise BrowserProviderError("tool.browser.provider_unavailable", retryable=True)
-        await self.service.release_acquisition(acquisition_id)
+        await self.service.release_acquisition(acquisition_id, keep_lease_ref=keep_lease_ref)
 
 
 @dataclass
@@ -2124,3 +2126,37 @@ async def test_a_reattached_attempt_still_releases_the_names_that_went_unanswere
 
     assert set(earlier) <= set(hosted.sessions.releases)
     assert not provider.holds_lease
+
+
+async def test_releasing_an_earlier_name_never_closes_the_page_a_retry_adopted(
+    tmp_path: Path,
+) -> None:
+    """A delayed earlier request may join the adopted lease; its release spares it."""
+    hosted = await hosted_service(tmp_path)
+    provider = ready_provider(hosted.sessions, now=hosted.now)
+    original = hosted.sessions.acquire
+    resume = asyncio.Event()
+    delayed: list[asyncio.Task[BrowserLease]] = []
+
+    async def lost_then_delayed(*args: Any, **kwargs: Any) -> BrowserLease:
+        hosted.sessions.acquire = original  # type: ignore[method-assign]
+
+        async def arrives_late() -> BrowserLease:
+            await resume.wait()
+            return await hosted.sessions.service.acquire(*args, **kwargs)
+
+        delayed.append(asyncio.create_task(arrives_late()))
+        raise BrowserProviderError("tool.browser.provider_unavailable", retryable=True)
+
+    hosted.sessions.acquire = lost_then_delayed  # type: ignore[method-assign]
+    with pytest.raises(BrowserProviderError):
+        await provider.bind_execution(call_at(NOW))
+    await provider.bind_execution(call_at(NOW))
+    resume.set()
+    await asyncio.wait_for(delayed[0], timeout=2)
+
+    await provider.maintain_leases()
+
+    observation = await provider.navigate("https://example.org/lesson")
+    assert observation.url == "https://example.org/lesson"
+    assert hosted.sessions.releases

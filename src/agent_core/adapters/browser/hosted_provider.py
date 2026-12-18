@@ -788,9 +788,18 @@ class HostedBrowserProvider:
         while self._unreleased:
             entry = self._unreleased[0]
             if isinstance(self._sessions, BrowserAcquisitionReleaser):
+                # A delayed earlier request may have joined the lease this
+                # attempt adopted since: its release must leave that page open.
+                kept = (
+                    self._lease.lease_ref
+                    if self._lease is not None and self._lease_scope == self._attempt_of(entry)
+                    else None
+                )
                 for index, acquisition_id in enumerate(entry.acquisition_ids):
                     try:
-                        await self._sessions.release_acquisition(acquisition_id)
+                        await self._sessions.release_acquisition(
+                            acquisition_id, keep_lease_ref=kept
+                        )
                     except BrowserProviderError as error:
                         if error.reason_code != PROFILE_NOT_SAVED:
                             self._unreleased[0] = replace(
