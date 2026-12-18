@@ -653,7 +653,8 @@ holds (an acquisition that joins a live lease takes it over, and an unnamed one
 leaves no name holding it) and answers once
 that close has finished. A close saves the profile only if some operation used
 the lease, and answers `409 tool.browser.profile_not_saved`, as does a retry of
-it for an hour from the stop, when that save failed or missed its deadline. A
+it for an hour from the stop, however many other saves fail meanwhile, when
+that save failed or missed its deadline. A
 refusal worth retrying, such as a browser that never started, is answered `503`. Expiry and revocation stop
 a browser, unsaved, through the same tracked close; an acquisition of that name still in flight publishes
 none, and an unknown name is answered as released. At most 256 releases are

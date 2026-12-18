@@ -106,7 +106,7 @@ and a release waits for it, until it has stopped; a profile invalidated meanwhil
 keeps that close's reservation. A close or release whose save failed, or whose
 state read missed its deadline, answers `409 tool.browser.profile_not_saved`
 once its browser has stopped, and so does a retry of it for an hour counted
-from that stop; the worker reports it once and does not retry, since
+from that stop, however many other saves fail meanwhile; the worker reports it once and does not retry, since
 the discarded state cannot be recovered, and the next acquisition's session
 verification decides whether the saved material still signs in. A session
 close closes every binding whatever one reports, and raises the first failure
@@ -169,7 +169,8 @@ against the same bound. A sign-in's browser stops the same way, as the
 service's own task outside the lock, counted against capacity with its profile
 reserved until it has stopped. Every teardown, expiry included, waits for an
 operation already admitted on the lease, so work that reached the site is
-answered rather than cut off; later operations are refused. A write that never
+answered rather than cut off; an operation still queued when the close begins
+is refused. A write that never
 returns holds the store's own lock, so no later lease of the profile could
 load it anyway; restarting the service, which drops every lease and
 reservation, recovers from it.

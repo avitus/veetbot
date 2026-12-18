@@ -748,6 +748,9 @@ class HostedProfileSessionService:
         if state is None:
             return None
         self._leases.pop(key)
+        # From here every operation not yet running on the page is refused;
+        # one already running finishes before the browser stops.
+        state.closed = True
         sealing = object()
         expired = state.expires_at <= self._now()
         # Until the browser has stopped the profile stays reserved, so no lease
@@ -802,8 +805,11 @@ class HostedProfileSessionService:
                         self._now() + timedelta(seconds=MAXIMUM_LEASE_LIFETIME_SECONDS),
                         frozenset(state.acquisitions),
                     )
-                    while len(self._unsaved) > MAXIMUM_REMEMBERED_RELEASES:
-                        self._unsaved.popitem(last=False)
+                    # Kept for its whole hour, with no count bound: a retry must
+                    # never hear success for a save that failed. Each entry is
+                    # one lease's digest and names, and every lease took a
+                    # browser start, so an hour's failures stay small.
+                    self._forget_old_unsaved_locked()
         return saved
 
     async def _seal(self, state: _LeaseState) -> bool:
@@ -971,10 +977,15 @@ class HostedProfileSessionService:
                     if stopping is not None:
                         closes.append(stopping)
                     await self._finish_ceremony_locked(ceremony_state)
-        await self._answer_once_stopped(
-            (*closes, *(asyncio.ensure_future(started.wait()) for started in starting)),
-            answer_by,
-        )
+        # The waits for starting browsers are this request's own: they end
+        # with it, while the service-owned closes run on for a retry.
+        waiters = tuple(asyncio.ensure_future(started.wait()) for started in starting)
+        try:
+            await self._answer_once_stopped((*closes, *waiters), answer_by)
+        finally:
+            for waiter in waiters:
+                waiter.cancel()
+            await asyncio.gather(*waiters, return_exceptions=True)
 
     @staticmethod
     async def _unless_revoked(
