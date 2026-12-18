@@ -90,18 +90,29 @@ look-up, not a scan. An unknown name is answered as released, so a profile
 removed since never leaves a release owed. The lease a release finds is closed
 under the same hold of the service's lock, so no acquisition can join and take
 it over in between. A close writes the profile only if some operation used
-the lease. A browser that finished starting after its tool call gave up, or
+the lease: one that passed its own refusals and began to reach the page, which
+it marks under the lease's lock, the lock the seal reads it under. Renewal and
+refused calls do not count. A browser that finished starting after its tool call gave up, or
 whose answer was lost, was never handed a page to use, so it has nothing to
 save and no write under the store's lock, which every profile shares, is begun
 for it. A release of a lease its name joined still saves it when an earlier
 holder used it. Expiry and revocation close without saving, as before, but
 through the same tracked close, so a browser they stop counts against capacity,
 and a release waits for it, until it has stopped; a profile invalidated meanwhile
-keeps that close's reservation. A close or release whose save failed answers
-`409 tool.browser.profile_not_saved` once its browser has stopped, and so does a
-retry of it for an hour; the worker reports it once and does not retry, since
+keeps that close's reservation. A close or release whose save failed, or whose
+state read missed its deadline, answers `409 tool.browser.profile_not_saved`
+once its browser has stopped, and so does a retry of it for an hour counted
+from that stop; the worker reports it once and does not retry, since
 the discarded state cannot be recovered, and the next acquisition's session
-verification decides whether the saved material still signs in. A browser service from before names
+verification decides whether the saved material still signs in. A session
+close closes every binding whatever one reports, and raises the first failure
+after the pass. A lease no call was ever handed, such as one whose acquisition
+finished after its tool call gave up, is released by its acquisition's name,
+never closed by reference, since a later binding that joins it would hold the
+same reference. Revocation and deletion also wait for a close already running
+on the profile, so neither answers while its signed-in browser is up. A
+failure worth retrying, such as a browser that never started, is answered
+`503` rather than `409` in both response modes, so the worker retries it. A browser service from before names
 refuses the field with `400`; the worker then asks that request again unnamed,
 and treats a `404` for the release route as nothing held. Every request asks
 named first, so a restored image is named again with no restart, and an image

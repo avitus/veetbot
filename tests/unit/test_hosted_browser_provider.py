@@ -1820,3 +1820,84 @@ async def test_a_close_that_could_not_save_is_reported_once_and_never_retried(
     assert len(closes) == 1
     assert not provider.holds_lease
     assert hosted.runtimes[0].closed
+
+
+async def test_a_session_close_closes_every_binding_whatever_one_reports() -> None:
+    """A failed save in one session's browser never leaves another's browser open."""
+    from agent_core.adapters.browser.hosted_provider import _SessionBinding
+
+    closed: list[str] = []
+
+    @dataclass
+    class Binding:
+        name: str
+        error: Exception | None = None
+        holds_lease: bool = False
+
+        async def close(self) -> None:
+            closed.append(self.name)
+            if self.error is not None:
+                raise self.error
+
+    async def load(owner: Principal, profile_id: UUID) -> BrowserProfile:
+        del owner
+        return profile().model_copy(update={"id": profile_id})
+
+    async def select(context: ToolExecutionContext) -> UUID:
+        del context
+        return PROFILE_ID
+
+    provider = SessionBoundHostedBrowserProvider(
+        principal=principal(),
+        profiles=load,
+        profile_selector=select,
+        sessions=FakeSessions(),
+        now=lambda: NOW,
+    )
+    unsaved = BrowserProviderError("tool.browser.profile_not_saved", retryable=False)
+    provider._bindings = {
+        UUID(int=1): _SessionBinding(PROFILE_ID, Binding("a", unsaved), NOW),  # type: ignore[arg-type]
+        UUID(int=2): _SessionBinding(PROFILE_ID, Binding("b"), NOW),  # type: ignore[arg-type]
+    }
+
+    with pytest.raises(BrowserProviderError) as failed:
+        await provider.close()
+
+    assert failed.value.reason_code == "tool.browser.profile_not_saved"
+    assert closed == ["a", "b"]
+
+
+async def test_a_late_acquisition_no_call_adopted_is_released_by_name(tmp_path: Path) -> None:
+    """Its reference is never kept: a later binding that joins the lease would hold it too."""
+    hosted = await hosted_service(tmp_path)
+    provider = ready_provider(hosted.sessions, now=hosted.now)
+    release = asyncio.Event()
+    original = hosted.sessions.acquire
+    closes: list[str] = []
+
+    async def slow(*args: Any, **kwargs: Any) -> BrowserLease:
+        await release.wait()
+        return await original(*args, **kwargs)
+
+    async def counted_close(lease_ref: str) -> None:
+        closes.append(lease_ref)
+        await hosted.sessions.service.close(lease_ref)
+
+    hosted.sessions.acquire = slow  # type: ignore[method-assign]
+    hosted.sessions.close = counted_close  # type: ignore[method-assign]
+    call = asyncio.create_task(provider.bind_execution(call_at(NOW)))
+    await asyncio.sleep(0.05)
+    call.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await call
+    kept = provider._pending
+    assert kept is not None
+    release.set()
+    await asyncio.wait({kept.task})
+    assert kept.task.exception() is None
+
+    await provider.release_run(RUN_ID)
+
+    assert closes == []
+    assert len(hosted.sessions.releases) == 1
+    assert hosted.runtimes[0].closed

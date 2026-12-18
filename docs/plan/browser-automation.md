@@ -644,7 +644,8 @@ releases the acquisition by its name. The service closes only the lease that nam
 holds (an acquisition that joins a live lease takes it over) and answers once
 that close has finished. A close saves the profile only if some operation used
 the lease, and answers `409 tool.browser.profile_not_saved`, as does a retry of
-it, when that save failed after the browser stopped. Expiry and revocation stop
+it for an hour from the stop, when that save failed or missed its deadline. A
+refusal worth retrying, such as a browser that never started, is answered `503`. Expiry and revocation stop
 a browser, unsaved, through the same tracked close; an acquisition of that name still in flight publishes
 none, and an unknown name is answered as released. At most 256 releases are
 remembered, for an hour. A browser that has not started in sixty seconds is

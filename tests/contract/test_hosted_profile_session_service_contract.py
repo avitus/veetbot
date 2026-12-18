@@ -2607,7 +2607,10 @@ async def test_a_cancelled_close_still_finishes_and_frees_its_profile(
     with pytest.raises(asyncio.CancelledError):
         await closing
     # A retried close waits for the same close rather than acknowledging early.
-    await asyncio.wait_for(sessions.close(lease.lease_ref), timeout=2)
+    with pytest.raises(BrowserProviderError) as unsaved:
+        await asyncio.wait_for(sessions.close(lease.lease_ref), timeout=2)
+    # The state read never finished, so nothing was kept, and the close says so.
+    assert unsaved.value.reason_code == "tool.browser.profile_not_saved"
 
     assert runtimes[0].closed
     ceremony = await sessions.begin_authentication(
@@ -2679,7 +2682,10 @@ async def test_a_close_whose_browser_hangs_is_bounded_and_frees_the_profile(
 
     runtimes[0].storage_state = hung_storage_state  # type: ignore[method-assign]
 
-    await asyncio.wait_for(sessions.close(lease.lease_ref), timeout=2)
+    with pytest.raises(BrowserProviderError) as unsaved:
+        await asyncio.wait_for(sessions.close(lease.lease_ref), timeout=2)
+    # The state read never finished, so nothing was kept, and the close says so.
+    assert unsaved.value.reason_code == "tool.browser.profile_not_saved"
 
     assert runtimes[0].closed
     ceremony = await sessions.begin_authentication(
@@ -3085,12 +3091,15 @@ async def test_invalidating_a_profile_keeps_a_running_closes_reservation(
     runtimes[0].close = slow_close  # type: ignore[method-assign]
     closing = asyncio.create_task(sessions.close(lease.lease_ref))
     await stopping.wait()
-    await sessions.invalidate_profile(PROFILE_ID)
+    invalidating = asyncio.create_task(sessions.invalidate_profile(PROFILE_ID))
+    await asyncio.sleep(0.05)
 
     with pytest.raises(ConflictError):
         await _acquire_named(sessions, NAME_B)
+    # Revocation and deletion answer only once the signed-in browser has stopped.
+    assert not invalidating.done()
     stop.set()
-    await asyncio.wait_for(closing, timeout=2)
+    await asyncio.wait_for(asyncio.gather(closing, invalidating), timeout=2)
 
 
 async def test_a_failed_save_is_reported_by_the_close_and_its_retry(tmp_path: Path) -> None:
@@ -3138,3 +3147,52 @@ async def test_a_teardown_found_by_a_lease_check_never_holds_the_service_lock(
     stop.set()
     with pytest.raises(BrowserProviderError):
         await checked
+
+
+async def test_renewal_and_refused_actions_never_mark_a_lease_used(tmp_path: Path) -> None:
+    """Only an operation that reaches the page gives a close something to save."""
+    lifecycle, sessions, _runtimes, _times = services(tmp_path)
+    await provision(lifecycle)
+    lease = await _acquire_named(sessions, NAME_A)
+    await sessions.renew(lease.lease_ref, deadline_at=NOW + timedelta(minutes=10))
+    with pytest.raises(ConflictError):
+        await sessions.act(
+            lease.lease_ref,
+            BrowserAction(
+                kind=BrowserActionKind.CLICK, expected_revision="revision-1", ref="revision-1:0"
+            ),
+            sequence=7,
+        )
+    with pytest.raises(BrowserProviderError):
+        await sessions.navigate(lease.lease_ref, "https://elsewhere.example/")
+    writes = record_writes(sessions)
+
+    await sessions.close(lease.lease_ref)
+
+    assert writes == []
+
+
+async def test_a_failed_save_is_remembered_from_when_the_browser_stopped(
+    tmp_path: Path,
+) -> None:
+    """A shutdown that takes most of an hour still leaves its retry the full hour."""
+    lifecycle, sessions, runtimes, times = services(tmp_path)
+    await provision(lifecycle)
+    lease = await _acquire_named(sessions, NAME_A)
+    await sessions.navigate(lease.lease_ref, "https://example.org/lesson")
+
+    async def refused_write(*_args: object, **_kwargs: object) -> None:
+        raise OSError("disk full")
+
+    async def slow_close() -> None:
+        times[0] = NOW + timedelta(minutes=59)
+
+    sessions._store.write = refused_write  # type: ignore[method-assign, assignment]
+    runtimes[0].close = slow_close  # type: ignore[method-assign]
+    with pytest.raises(BrowserProviderError):
+        await sessions.close(lease.lease_ref)
+    times[0] = NOW + timedelta(minutes=118)
+
+    with pytest.raises(BrowserProviderError) as retried:
+        await sessions.close(lease.lease_ref)
+    assert retried.value.reason_code == "tool.browser.profile_not_saved"

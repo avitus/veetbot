@@ -295,7 +295,7 @@ class HostedProfileSessionService:
         self._released_acquisitions: OrderedDict[bytes, datetime] = OrderedDict()
         # Closes in progress, by lease key, owned by the service rather than by
         # the request that began them, so no cancellation can cut one short.
-        self._closing: dict[bytes, tuple[_LeaseState, asyncio.Task[None], object]] = {}
+        self._closing: dict[bytes, tuple[_LeaseState, asyncio.Task[bool], object]] = {}
         # Closes whose save failed, for the close and a retry of it to report:
         # the browser has stopped, but its state was not kept (ADR-0387).
         self._unsaved: OrderedDict[bytes, tuple[datetime, frozenset[bytes]]] = OrderedDict()
@@ -529,6 +529,7 @@ class HostedProfileSessionService:
                 and not requested.fragment
             ):
                 target = state.entry_url
+            state.used = True
             return _snapshot(state.runtime, await state.runtime.navigate(target))
 
     async def observe_snapshot(
@@ -543,6 +544,7 @@ class HostedProfileSessionService:
                 raise BrowserProviderError("tool.browser.profile_unavailable", retryable=False)
             if extraction is not None and expansion is not None:
                 raise BrowserProviderError("tool.browser.action_not_allowed", retryable=False)
+            state.used = True
             observation = (
                 await extract_browser_observation(state.runtime, extraction)
                 if extraction is not None
@@ -582,12 +584,12 @@ class HostedProfileSessionService:
                 or not set(constraint.origins) <= set(state.identity.allowed_origins)
             ):
                 raise BrowserProviderError("tool.browser.grant_not_applicable", retryable=False)
+            if image is not None and constraint is not None:
+                raise BrowserProviderError("tool.browser.grant_not_applicable", retryable=False)
+            # A dispatch has begun: whatever it does next, the page may change.
+            state.used = True
             try:
                 if image is not None:
-                    if constraint is not None:
-                        raise BrowserProviderError(
-                            "tool.browser.grant_not_applicable", retryable=False
-                        )
                     observation = await upload_browser_image(state.runtime, action, image)
                 elif constraint is None:
                     observation = await state.runtime.act(action)
@@ -637,10 +639,9 @@ class HostedProfileSessionService:
             if key is None:
                 key = self._lookup_digest(lease_ref)
             closing = self._close_locked(key, state)
-        if closing is not None:
-            await asyncio.shield(closing)
+        saved = True if closing is None else await asyncio.shield(closing)
         async with self._lock:
-            unsaved = self._unsaved_locked(key)
+            unsaved = not saved or self._unsaved_locked(key)
         if unsaved:
             raise BrowserProviderError("tool.browser.profile_not_saved", retryable=False)
 
@@ -658,7 +659,7 @@ class HostedProfileSessionService:
 
     def _close_locked(
         self, key: bytes, state: _LeaseState | None, *, seal: bool = True
-    ) -> asyncio.Task[None] | None:
+    ) -> asyncio.Task[bool] | None:
         """Begin the lease's close, or find the one running; under the service lock.
 
         Every teardown is one of these closes, so a browser counts against
@@ -679,32 +680,32 @@ class HostedProfileSessionService:
         # or sign-in admitted meanwhile meets this one's write.
         self._pending_acquisitions.setdefault(state.scope.profile_id, sealing)
         closing = asyncio.create_task(
-            self._close_owned(key, state, sealing, seal=seal and state.used and not expired)
+            self._close_owned(key, state, sealing, seal=seal and not expired)
         )
         self._closing[key] = (state, closing, sealing)
         return closing
 
     async def _close_owned(
         self, key: bytes, state: _LeaseState, sealing: object, *, seal: bool
-    ) -> None:
+    ) -> bool:
+        """Seal if asked and the lease was used, stop the browser; whether its state was kept.
+
+        A failed save is reported to every close waiting now and, from the
+        moment the browser has stopped, to a retry for an hour (ADR-0387).
+        """
         profile_id = state.scope.profile_id
+        saved = True
         try:
             try:
                 if seal:
-                    await self._seal(state)
+                    saved = await self._seal(state)
             except Exception as exc:
                 # A store that refuses the write, as for a profile revoked
                 # meanwhile, still leaves a browser to stop; the close reports it.
+                saved = False
                 _LOGGER.warning(
                     "browser_lease_seal_failed", extra={"error_class": type(exc).__name__}
                 )
-                async with self._lock:
-                    self._unsaved[key] = (
-                        self._now() + timedelta(seconds=MAXIMUM_LEASE_LIFETIME_SECONDS),
-                        frozenset(state.acquisitions),
-                    )
-                    while len(self._unsaved) > MAXIMUM_REMEMBERED_RELEASES:
-                        self._unsaved.popitem(last=False)
             finally:
                 # An expired lease closes without sealing, whoever asks and when.
                 state.closed = True
@@ -718,21 +719,37 @@ class HostedProfileSessionService:
             async with self._lock:
                 self._closing.pop(key, None)
                 self._end_seal(profile_id, sealing)
+                if not saved:
+                    self._unsaved[key] = (
+                        self._now() + timedelta(seconds=MAXIMUM_LEASE_LIFETIME_SECONDS),
+                        frozenset(state.acquisitions),
+                    )
+                    while len(self._unsaved) > MAXIMUM_REMEMBERED_RELEASES:
+                        self._unsaved.popitem(last=False)
+        return saved
 
-    async def _seal(self, state: _LeaseState) -> None:
-        """Write the browser's storage state into the profile, bounded where it can be."""
+    async def _seal(self, state: _LeaseState) -> bool:
+        """Write a used browser's storage state into the profile; whether it was kept.
+
+        Whether the lease was used is read under its own lock, which every
+        operation holds while it reaches the page, so none can slip in between.
+        """
 
         try:
             async with asyncio.timeout(LEASE_SEAL_SECONDS), state.lock:
-                material = await state.runtime.storage_state()
                 state.closed = True
+                if not state.used:
+                    # No operation reached the page: there is nothing to save.
+                    return True
+                material = await state.runtime.storage_state()
         except TimeoutError:
             state.closed = True
             _LOGGER.warning("browser_lease_seal_timed_out", extra={"phase": "state"})
-            return
+            return False
         # The write holds the store's own lock in a thread no cancellation stops,
         # so it is left to finish rather than abandoned (ADR-0387).
         await self._watched(self._store.write(state.identity, material), "write")
+        return True
 
     @staticmethod
     async def _watched(operation: Awaitable[object], phase: str) -> None:
@@ -791,11 +808,10 @@ class HostedProfileSessionService:
                     ),
                     None,
                 )
-        if closing is not None:
-            await asyncio.shield(closing)
+        saved = True if closing is None else await asyncio.shield(closing)
         async with self._lock:
             self._forget_old_unsaved_locked()
-            unsaved = any(named in names for _until, names in self._unsaved.values())
+            unsaved = not saved or any(named in names for _until, names in self._unsaved.values())
         if unsaved:
             raise BrowserProviderError("tool.browser.profile_not_saved", retryable=False)
 
@@ -833,9 +849,16 @@ class HostedProfileSessionService:
             self._released_acquisitions.popitem(last=False)
 
     async def invalidate_profile(self, profile_id: UUID) -> None:
-        closes: list[asyncio.Task[None]] = []
+        closes: list[asyncio.Task[bool]] = []
         async with self._lock:
             closing_markers = {sealing for _state, _task, sealing in self._closing.values()}
+            # A close already running for this profile still holds its signed-in
+            # browser: revocation and deletion answer only once it has stopped.
+            closes.extend(
+                task
+                for closing_state, task, _sealing in self._closing.values()
+                if closing_state.scope.profile_id == profile_id
+            )
             if self._pending_acquisitions.get(profile_id) not in closing_markers:
                 # A running close keeps its reservation until its browser stops.
                 self._pending_acquisitions.pop(profile_id, None)
@@ -1523,7 +1546,6 @@ class HostedProfileSessionService:
                 raise BrowserProviderError("tool.browser.profile_unavailable", retryable=False)
             metadata = await self._store.find_by_profile(state.scope.profile_id)
             if state.expires_at > self._now() and metadata is not None and not metadata.revoked:
-                state.used = True
                 return state
             closing = self._close_locked(key, state, seal=False)
         if closing is not None:
@@ -1531,7 +1553,7 @@ class HostedProfileSessionService:
         raise BrowserProviderError("tool.browser.profile_unavailable", retryable=False)
 
     async def _expire(self) -> None:
-        closes: list[asyncio.Task[None]] = []
+        closes: list[asyncio.Task[bool]] = []
         async with self._lock:
             now = self._now()
             for key, lease_state in tuple(self._leases.items()):

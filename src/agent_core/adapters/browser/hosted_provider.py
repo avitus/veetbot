@@ -253,8 +253,7 @@ class HostedBrowserProvider:
                 if lease.expires_at < context.deadline_at:
                     # The won lease would end within this call; replace it as a held
                     # lease is replaced.
-                    if lease.expires_at > self._now():
-                        self._unclosed.append(lease.lease_ref)
+                    self._owe_unadopted_locked(pending, lease)
                     lease = None
                     pending = None
             if pending is None:
@@ -375,8 +374,28 @@ class HostedBrowserProvider:
         if pending.task.cancelled() or pending.task.exception() is not None:
             self._note_unanswered(pending)
             return
-        lease = pending.task.result()
-        if lease.expires_at > self._now():
+        self._owe_unadopted_locked(pending, pending.task.result())
+
+    def _owe_unadopted_locked(self, pending: _PendingAcquisition, lease: BrowserLease) -> None:
+        """Owe the close of a lease no call was ever handed (ADR-0387).
+
+        It is released by its acquisition's name, never by its reference: a
+        later binding of the same attempt may join that lease and take it over,
+        and then the name no longer holds it while the reference still would.
+        """
+
+        if pending.acquisition_id is not None and isinstance(
+            self._sessions, BrowserAcquisitionReleaser
+        ):
+            self._unreleased.append(
+                _Unanswered(
+                    pending.scope[0],
+                    pending.scope[1],
+                    (pending.acquisition_id,),
+                    pending.started_at,
+                )
+            )
+        elif lease.expires_at > self._now():
             self._unclosed.append(lease.lease_ref)
 
     async def navigate(self, url: str) -> BrowserObservation:
@@ -1064,9 +1083,22 @@ class SessionBoundHostedBrowserProvider:
             providers.extend(p for p in self._retiring if p not in providers)
             self._bindings.clear()
             self._current.set(None)
+        failure: Exception | None = None
         for provider in providers:
-            await provider.close()
+            # Every binding is closed whatever another's close reported; one
+            # whose cleanup is still owed stays retiring for the next pass.
+            try:
+                await provider.close()
+            except Exception as exc:
+                failure = failure or exc
+                if provider.holds_lease:
+                    async with self._lock:
+                        if provider not in self._retiring:
+                            self._retiring.append(provider)
+                    continue
             await self._forget_retired(provider)
+        if failure is not None:
+            raise failure
 
     async def _retire_pending(self) -> None:
         """Finish closing providers a session switch could not finish closing."""

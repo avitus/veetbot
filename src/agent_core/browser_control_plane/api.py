@@ -431,9 +431,12 @@ def create_profile_service_app(
 
     @app.exception_handler(BrowserProviderError)
     async def browser_error(request: Request, exc: BrowserProviderError) -> JSONResponse:
-        # The closed reason vocabulary is the only record of why; the caller sees a 409.
+        # The closed reason vocabulary is the only record of why; the caller sees a
+        # 409, or a 503 for a failure worth retrying, such as a browser that never
+        # started (ADR-0387).
         _LOGGER.info("browser operation rejected", extra={"failure_type": exc.reason_code})
-        response = _error(409, exc.reason_code, "browser operation rejected")
+        status = 503 if exc.retryable else 409
+        response = _error(status, exc.reason_code, "browser operation rejected")
         return _diagnostic_error_response(request, response)
 
     @app.exception_handler(StarletteHTTPException)

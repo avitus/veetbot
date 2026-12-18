@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import json
 import logging
 from collections.abc import Callable
 from contextlib import suppress
@@ -1642,3 +1643,67 @@ async def test_extraction_crosses_authenticated_http_with_lease_and_validation(
         with pytest.raises(BrowserProviderError, match="profile_unavailable"):
             await sessions.extract(lease.lease_ref, request)
         assert calls == [request]
+
+
+@pytest.mark.parametrize("progress", [False, True])
+async def test_a_browser_that_never_starts_is_a_retryable_answer_over_the_wire(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, progress: bool
+) -> None:
+    """The service's own start deadline, not the worker's ceiling, decides (ADR-0387)."""
+    monkeypatch.setattr("agent_core.browser_control_plane.sessions.BROWSER_START_SECONDS", 0.05)
+
+    async def never_starts(self: FakeRuntime, *_args: object, **_kwargs: object) -> None:
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(FakeRuntime, "start", never_starts)
+    transport = httpx.ASGITransport(app=full_app(tmp_path / "profiles"))
+    async with httpx.AsyncClient(
+        transport=transport, base_url="https://profiles.internal.example"
+    ) as http:
+        credentials = MappingCredentialResolver(
+            {"browser_profile_control_plane": OPAQUE_AUTH_VALUE}
+        )
+        provisioned = await HostedBrowserProfileControlPlane(
+            base_url="https://profiles.internal.example", credentials=credentials, client=http
+        ).provision(PROFILE_ID, principal(), ("https://example.org",))
+        headers = {
+            "Authorization": f"Bearer {OPAQUE_AUTH_VALUE}",
+            "Idempotency-Key": f"browser-session:{PROFILE_ID}:{RUN_ID}:1:acquire",
+        }
+        if progress:
+            headers["Accept"] = "application/vnd.veetbot.browser-progress+ndjson"
+        response = await asyncio.wait_for(
+            http.post(
+                "/v1/browser-sessions:acquire",
+                headers=headers,
+                json={
+                    "profile_id": str(PROFILE_ID),
+                    "provider_ref": provisioned.provider_ref,
+                    "run_id": str(RUN_ID),
+                    "attempt_number": 1,
+                    "deadline_at": (NOW + timedelta(minutes=5)).isoformat(),
+                    "tenant_id": principal().tenant_id,
+                    "principal_id": principal().principal_id,
+                },
+            ),
+            timeout=5,
+        )
+        if progress:
+            result = json.loads(response.text.strip().splitlines()[-1])
+            assert result["type"] == "result"
+            assert result["status"] == 503
+        else:
+            assert response.status_code == 503
+            sessions = HostedBrowserSessionControlPlane(
+                base_url="https://profiles.internal.example", credentials=credentials, client=http
+            )
+            with pytest.raises(BrowserProviderError) as failed:
+                await sessions.acquire(
+                    PROFILE_ID,
+                    principal(),
+                    provisioned.provider_ref,
+                    run_id=RUN_ID,
+                    attempt_number=2,
+                    deadline_at=NOW + timedelta(minutes=5),
+                )
+            assert failed.value.retryable
