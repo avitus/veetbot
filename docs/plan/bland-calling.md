@@ -164,16 +164,24 @@ justifies it. [Send Call](https://docs.bland.ai/api-v1/post/calls),
 
 ### Owner-requested and scheduled calls (ADR-0213)
 
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:81d3af824c48796efa710087e873ef08968ba39ff341a9eb62ffb8f013d45566 -->
+
 A call the owner asks for needs no confirmation card. An application standing
 authorizer satisfies the deterministic approval for `start_call` when the run is
 the owner's top-level chat or a scheduler occurrence, the newest user message
 is `USER`, nothing anywhere in the conversation came from email, the web, a
 document or a call record, and the dialed number appears in the owner's own
-messages. A scheduled occurrence's owner-approved instruction counts as the
+messages. A file or image reference in the current message or retained history
+also disables this authorization: attaching a file does not establish who wrote
+its contents. A scheduled occurrence's owner-approved instruction counts as the
 owner's message. Outside the immediate Chat rule below, a number found only
 in memory or People still needs the card. `AGENT_CALL_OWNER_REQUESTS_ENABLED=0` restores the
 card for every call. Dispatch still enforces the pinned configuration, caller
 ID, recording and duration checks above.
+
+<!-- /coderabbit-ai-generated:v1 -->
 
 Under [ADR-0375](../adr/0375-explicit-call-to-confirmed-recipient.md), a fresh,
 explicit Chat instruction can supply the entire brief even after a call report or

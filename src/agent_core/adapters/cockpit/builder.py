@@ -32,7 +32,7 @@ from agent_core.execution.manager import SandboxManager, _WorkspaceEnvironment
 from agent_core.ports.cockpit import BuildScreen, WidgetBuild, WidgetBuildFailedError, WidgetPreview
 from agent_core.ports.determinism import IdFactory
 
-BUILDER_ARGV = ("node", "/opt/cockpit/builder/cli.mjs", "build", "--stdin")
+BUILDER_ARGV = ("node", "/opt/cockpit/builder/worker.mjs", "build", "--stdin")
 # Workspace-relative, as every execution command is: "." is /workspace.
 _WORKSPACE_ROOT = PurePosixPath(".")
 # A bundle at the cap, JSON-escaped, plus its manifest and diagnostics.

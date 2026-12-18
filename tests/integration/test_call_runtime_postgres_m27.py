@@ -212,7 +212,7 @@ async def test_outbound_call_result_flows_from_ingress_to_owner_reads(
         api = create_app(app.services, settings, owner, app.new_request_id, app.readiness_probe)
         async with (
             httpx.AsyncClient(
-                transport=httpx.ASGITransport(app=api), base_url="http://api"
+                transport=httpx.ASGITransport(app=api), base_url="http://localhost"
             ) as client,
             _ingress_client(tmp_path) as ingress,
         ):
@@ -294,6 +294,6 @@ async def test_unknown_call_id_still_answers_not_found(tmp_path: Path) -> None:
     ) as app:
         api = create_app(app.services, settings, owner, app.new_request_id, app.readiness_probe)
         async with httpx.AsyncClient(
-            transport=httpx.ASGITransport(app=api), base_url="http://api"
+            transport=httpx.ASGITransport(app=api), base_url="http://localhost"
         ) as client:
             assert (await client.get(f"/v1/calls/{UUID(int=0x2704)}")).status_code == 404

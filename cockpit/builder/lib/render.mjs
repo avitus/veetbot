@@ -1,5 +1,7 @@
 // Render every fixture at every declared size with the server renderer. A
 // throw or an empty render rejects the revision before anything is committed.
+// The VM loads the bundle with host React objects; the offline builder
+// container is the security boundary for untrusted widgets.
 import vm from 'node:vm';
 
 import React, { createElement as h } from 'react';

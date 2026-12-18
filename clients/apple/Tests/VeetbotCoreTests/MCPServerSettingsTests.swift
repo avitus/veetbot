@@ -58,7 +58,7 @@ private enum MCPFixture {
         let configuration = try ConnectionConfiguration(baseURLString: "https://veetbot.test")
         let transport = HTTPTransport(
             configuration: configuration,
-            tokenStore: InMemoryTokenStore(token: "test-token"),
+            bearerToken: "test-token",
             session: URLSession(configuration: server.configuration(base: .ephemeral))
         )
         return VeetbotAPIClient(transport: transport)

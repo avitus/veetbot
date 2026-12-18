@@ -145,7 +145,7 @@ async def test_configured_email_ceilings_govern_refresh_admission(
             composition.readiness_probe,
         )
         async with httpx.AsyncClient(
-            transport=httpx.ASGITransport(app=app), base_url="http://agent.test"
+            transport=httpx.ASGITransport(app=app), base_url="http://localhost"
         ) as client:
             response = await client.post("/v1/email/refresh")
         assert response.status_code == expected, response.text

@@ -653,6 +653,42 @@ def test_blank_non_abstention_answers_are_omitted_without_aborting_records(
     assert [probe.answer.values for probe in halumem_scenarios[0].probes] == [["Thing"]]
 
 
+def test_seeded_order_hashes_the_shared_salt_only_once(monkeypatch: pytest.MonkeyPatch) -> None:
+    values = list(range(24))
+    seed = -7
+    salt = "locomo:" + "識別🧪:" * 100
+    blake2b = hashlib.blake2b
+    expected = sorted(
+        values,
+        key=lambda value: blake2b(f"{seed}:{salt}:{value}".encode(), digest_size=16).hexdigest(),
+    )
+    hashed_bytes = 0
+
+    class CountingHash:
+        def __init__(self, data: bytes = b"", *, digest_size: int) -> None:
+            nonlocal hashed_bytes
+            hashed_bytes += len(data)
+            self.digest = blake2b(data, digest_size=digest_size)
+
+        def copy(self) -> CountingHash:
+            clone = CountingHash(digest_size=self.digest.digest_size)
+            clone.digest = self.digest.copy()
+            return clone
+
+        def update(self, data: bytes) -> None:
+            nonlocal hashed_bytes
+            hashed_bytes += len(data)
+            self.digest.update(data)
+
+        def hexdigest(self) -> str:
+            return self.digest.hexdigest()
+
+    monkeypatch.setattr(hashlib, "blake2b", CountingHash)
+
+    assert memory_benchmark_external._seeded_order(values, seed=seed, salt=salt) == expected
+    assert hashed_bytes == len(f"{seed}:{salt}:".encode()) + sum(len(str(v)) for v in values)
+
+
 def test_blank_answers_are_filtered_before_probe_capping(tmp_path: Path) -> None:
     locomo_answers: list[object] = ["Thing", None, None, None, None, None, None]
     locomo = _write(

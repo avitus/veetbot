@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from typing import Any
 
+from agent_core.domain.errors import WorkspaceListingLimitExceededError
 from agent_core.domain.execution import WorkspaceProvenance
 from agent_core.domain.policies import IdempotencyClass, RiskLevel, SideEffectClass, TrustLevel
 from agent_core.domain.tools import ToolExecutionContext, ToolFailureKind, ToolResult, ToolSpec
@@ -66,6 +67,12 @@ class WorkspaceListFilesTool:
         workspace = workspace_from(context)
         try:
             found = await workspace.listdir(path, recursive=bool(arguments.get("recursive", False)))
+        except WorkspaceListingLimitExceededError:
+            return failure(
+                ToolFailureKind.OUTPUT_INVALID,
+                "tool.output_invalid",
+                "workspace listing exceeds its limit; list a smaller subtree",
+            )
         except FileNotFoundError:
             return failure(
                 ToolFailureKind.NOT_FOUND,

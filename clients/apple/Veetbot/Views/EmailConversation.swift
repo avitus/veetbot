@@ -380,7 +380,7 @@ struct EmailConversation: Sendable {
     /// A block's readable text, for the brief, sign-off matching and the folded share.
     static func plainText(_ block: MarkdownContentBlock) -> String {
         switch block {
-        case .paragraph(let text), .heading(_, let text): return text
+        case .paragraph(let text), .heading(_, let text), .literalTable(let text): return text
         case .blockquote(let blocks): return blocks.map(plainText).joined(separator: "\n")
         case .codeBlock(_, let code): return code
         case .list(let items): return items.map(\.text).joined(separator: "\n")

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hmac
 import ipaddress
+import re
 from collections.abc import Callable
 
 from fastapi import Request
@@ -16,6 +17,21 @@ from agent_core.config import AuthMode, Settings
 from agent_core.domain.agents import Principal
 from agent_core.domain.errors import AuthenticationError
 from agent_core.ports.determinism import Clock
+
+_LOCAL_AUTHORITY = re.compile(
+    r"(?:localhost|127\.0\.0\.1|\[::1\])(?::([0-9]{1,5}))?", re.ASCII | re.IGNORECASE
+)
+
+
+def _has_local_authority(headers: Headers) -> bool:
+    authorities = headers.getlist("host")
+    if len(authorities) != 1:
+        return False
+    match = _LOCAL_AUTHORITY.fullmatch(authorities[0])
+    if match is None:
+        return False
+    port = match[1]
+    return port is None or 0 < int(port) <= 65535
 
 
 class Authenticator:
@@ -38,7 +54,7 @@ class Authenticator:
             forwarded = "forwarded" in headers or any(
                 name.lower().startswith("x-forwarded-") for name in headers
             )
-            if forwarded:
+            if forwarded or not _has_local_authority(headers):
                 raise AuthenticationError("authentication failed")
             client = scope.get("client")
             host = "" if client is None else client[0]

@@ -471,7 +471,7 @@ import UniformTypeIdentifiers
         let configuration = try ConnectionConfiguration(baseURLString: "https://veetbot.test")
         let transport = HTTPTransport(
             configuration: configuration,
-            tokenStore: InMemoryTokenStore(token: "t"),
+            bearerToken: "t",
             session: stubSession(handler)
         )
         return VeetbotAPIClient(transport: transport)

@@ -138,6 +138,14 @@ private struct RenditionWriter {
         case .table(let table):
             separateBlocks()
             appendTable(table, indent: indent)
+        case .literalTable(let source):
+            separateBlocks()
+            appendLine(
+                NSAttributedString(string: source, attributes: [.font: bodyFont()]),
+                style: paragraphStyle(indent: indent)
+            )
+            plain += source + "\n"
+            html += "<pre>\(escapeHTML(source))</pre>"
         }
     }
 
@@ -382,13 +390,13 @@ private func styledFont(_ base: RenditionFont, bold: Bool, italic: Bool, code: B
 private func escapeHTML(_ text: String) -> String {
     var escaped = ""
     escaped.reserveCapacity(text.count)
-    for character in text {
-        switch character {
+    for scalar in text.unicodeScalars {
+        switch scalar {
         case "&": escaped += "&amp;"
         case "<": escaped += "&lt;"
         case ">": escaped += "&gt;"
         case "\"": escaped += "&quot;"
-        default: escaped.append(character)
+        default: escaped.unicodeScalars.append(scalar)
         }
     }
     return escaped

@@ -4,7 +4,7 @@ from tests.contract.support import principal
 
 
 async def test_owner_correction_preserves_old_fact_and_uses_new_source() -> None:
-    from agent_core.domain.memory import MemoryStatus
+    from agent_core.domain.memory import MemoryStatus, Sensitivity
     from tests.contract.memory_fixtures import formation_stack, user_event
     from tests.contract.support import SESSION_ID
 
@@ -30,6 +30,7 @@ async def test_owner_correction_preserves_old_fact_and_uses_new_source() -> None
             operation="changed",
             statement="Alex lives in Berlin",
             expected_position=belief.store_position,
+            ceiling=Sensitivity.RESTRICTED,
             existing_uow=uow,
         )
         assert replacement is not None and replacement.source_event_ids == [correction]

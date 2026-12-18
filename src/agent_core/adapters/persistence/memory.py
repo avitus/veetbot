@@ -875,11 +875,16 @@ class InMemoryEventRepository:
         session_id: UUID,
         sequences: set[int],
         principal: Principal,
+        *,
+        require_unerased: bool = False,
     ) -> set[int]:
         await self._sessions.get(session_id, principal)
         async with self._lock:
             return {
-                event.sequence for event in self._events[session_id] if event.sequence in sequences
+                event.sequence
+                for event in self._events[session_id]
+                if event.sequence in sequences
+                and (not require_unerased or event.payload.get("source_erased") is not True)
             }
 
     async def get_by_derivation(

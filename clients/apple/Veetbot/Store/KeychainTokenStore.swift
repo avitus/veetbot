@@ -9,6 +9,18 @@ public protocol TokenStore: Sendable {
     func readToken() async throws -> String?
     func saveToken(_ token: String) async throws
     func deleteToken() async throws
+    func readToken(for configuration: ConnectionConfiguration) async throws -> String?
+    func saveToken(_ token: String, for configuration: ConnectionConfiguration) async throws
+}
+
+extension TokenStore {
+    public func readToken(for configuration: ConnectionConfiguration) async throws -> String? {
+        try await readToken()
+    }
+
+    public func saveToken(_ token: String, for configuration: ConnectionConfiguration) async throws {
+        try await saveToken(token)
+    }
 }
 
 public enum KeychainTokenStoreError: Error, LocalizedError {
@@ -85,14 +97,48 @@ public actor KeychainTokenStore: TokenStore {
     }
 
     public func readToken() throws -> String? {
-        let (status, token) = try copyToken(matching: baseQuery)
-        if status == errSecSuccess { return token }
+        try readToken(binding: nil)
+    }
+
+    public func readToken(for configuration: ConnectionConfiguration) async throws -> String? {
+        try readToken(binding: Self.binding(for: configuration))
+    }
+
+    private func readToken(binding: Data?) throws -> String? {
+        var query = baseQuery
+        query[kSecReturnAttributes as String] = true
+        query[kSecReturnData as String] = true
+        query[kSecMatchLimit as String] = kSecMatchLimitOne
+        var result: CFTypeRef?
+        let status = SecItemCopyMatching(query as CFDictionary, &result)
+        if status == errSecSuccess {
+            guard let item = result as? [String: Any],
+                let data = item[kSecValueData as String] as? Data,
+                let token = String(data: data, encoding: .utf8)
+            else { throw KeychainTokenStoreError.unexpectedData }
+            // The URL and token come from the same item read. A client that read
+            // preferences before a server change cannot pick up its new token.
+            if let binding, let stored = item[kSecAttrGeneric as String] {
+                guard let storedBinding = stored as? Data else {
+                    throw KeychainTokenStoreError.unexpectedData
+                }
+                // Older items have no binding.
+                guard storedBinding.isEmpty || storedBinding == binding else { return nil }
+            }
+            return token
+        }
         if status != errSecItemNotFound {
             throw KeychainTokenStoreError.operationFailed(status)
         }
         #if os(macOS)
         if let legacyToken = try readLegacyTokenWithoutPrompt() {
-            try saveToken(legacyToken)
+            // Do not overwrite a newer credential if another caller migrated
+            // or saved to the Data Protection Keychain during the legacy read.
+            let addStatus = addToken(attributes: tokenAttributes(legacyToken, binding: binding))
+            if addStatus == errSecDuplicateItem { return try readToken(binding: binding) }
+            guard addStatus == errSecSuccess else {
+                throw KeychainTokenStoreError.operationFailed(addStatus)
+            }
             deleteLegacyTokenWithoutPrompt()
             return legacyToken
         }
@@ -120,25 +166,45 @@ public actor KeychainTokenStore: TokenStore {
     }
 
     public func saveToken(_ token: String) throws {
+        try saveToken(token, binding: nil)
+    }
+
+    public func saveToken(_ token: String, for configuration: ConnectionConfiguration) async throws {
+        try saveToken(token, binding: Self.binding(for: configuration))
+    }
+
+    private static func binding(for configuration: ConnectionConfiguration) -> Data {
+        Data(configuration.baseURL.absoluteString.utf8)
+    }
+
+    private func tokenAttributes(_ token: String, binding: Data?) -> [String: Any] {
+        var attributes: [String: Any] = [kSecValueData as String: Data(token.utf8)]
+        if let binding { attributes[kSecAttrGeneric as String] = binding }
+        return attributes
+    }
+
+    private func saveToken(_ token: String, binding: Data?) throws {
         let trimmed = token.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else {
             try deleteToken()
             return
         }
-        let data = Data(trimmed.utf8)
-        let attributes = [kSecValueData as String: data]
+        let attributes = tokenAttributes(trimmed, binding: binding)
         let update = SecItemUpdate(baseQuery as CFDictionary, attributes as CFDictionary)
         if update == errSecSuccess { return }
         guard update == errSecItemNotFound else {
             throw KeychainTokenStoreError.operationFailed(update)
         }
-        var insert = baseQuery
-        insert[kSecValueData as String] = data
-        insert[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
-        let status = SecItemAdd(insert as CFDictionary, nil)
+        let status = addToken(attributes: attributes)
         guard status == errSecSuccess else {
             throw KeychainTokenStoreError.operationFailed(status)
         }
+    }
+
+    private func addToken(attributes: [String: Any]) -> OSStatus {
+        var insert = baseQuery.merging(attributes) { _, value in value }
+        insert[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
+        return SecItemAdd(insert as CFDictionary, nil)
     }
 
     public func deleteToken() throws {

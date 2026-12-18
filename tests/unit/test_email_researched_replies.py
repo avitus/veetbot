@@ -598,7 +598,7 @@ async def test_drafter_stages_verified_file_without_sending_or_persisting_bytes(
                 app.services, app.settings, app.principal, app.new_request_id, app.readiness_probe
             )
             async with httpx.AsyncClient(
-                transport=httpx.ASGITransport(app=api), base_url="http://agent.test"
+                transport=httpx.ASGITransport(app=api), base_url="http://localhost"
             ) as client:
                 response = await client.post(
                     f"/v1/email/drafts/{detail['draft']['id']}/send",
@@ -685,7 +685,7 @@ async def test_drafter_stages_verified_file_without_sending_or_persisting_bytes(
                 app.services, app.settings, app.principal, app.new_request_id, app.readiness_probe
             )
             async with httpx.AsyncClient(
-                transport=httpx.ASGITransport(app=api), base_url="http://agent.test"
+                transport=httpx.ASGITransport(app=api), base_url="http://localhost"
             ) as client:
                 body = {
                     "expected_revision": detail["draft"]["revision"],

@@ -862,7 +862,7 @@ docker build -f deploy/browser-profile-service.Dockerfile -t "$PROFILE_RELEASE_I
 docker run --rm --pull=never --runtime runsc --network none --read-only \
   --tmpfs /tmp:rw,noexec,nosuid,size=67108864 --user 65534:65534 --cap-drop ALL \
   --security-opt no-new-privileges "$BUILDER_RELEASE_IMAGE" \
-  node /opt/cockpit/builder/cli.mjs build /opt/cockpit/examples/widgets/weather >/dev/null || fail \
+  node /opt/cockpit/builder/worker.mjs build /opt/cockpit/examples/widgets/weather >/dev/null || fail \
   "the Cockpit builder could not build its canary offline under runsc"
 
 set -a

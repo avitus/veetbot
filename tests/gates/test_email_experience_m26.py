@@ -66,7 +66,7 @@ async def test_email_api_is_flag_gated_scope_checked_and_private() -> None:
                 composition.readiness_probe,
             )
             async with httpx.AsyncClient(
-                transport=httpx.ASGITransport(app=app), base_url="http://agent.test"
+                transport=httpx.ASGITransport(app=app), base_url="http://localhost"
             ) as client:
                 response = await client.get("/v1/email/accounts")
                 assert response.status_code == expected
@@ -114,7 +114,7 @@ async def email_client(
             composition.readiness_probe,
         )
         async with httpx.AsyncClient(
-            transport=httpx.ASGITransport(app=app), base_url="http://agent.test"
+            transport=httpx.ASGITransport(app=app), base_url="http://localhost"
         ) as client:
             yield composition, client
 

@@ -2129,7 +2129,7 @@ import SwiftUI
         configuration.httpAdditionalHeaders = ["X-Email-Archive-Race": id]
         let api = VeetbotAPIClient(transport: HTTPTransport(
             configuration: try ConnectionConfiguration(baseURLString: "https://email.test"),
-            tokenStore: InMemoryTokenStore(token: "test-token"), session: URLSession(configuration: configuration)
+            bearerToken: "test-token", session: URLSession(configuration: configuration)
         ))
         // Once the refusal has been answered, no client is handed out for another request.
         let model = EmailViewModel(makeAPIClient: { refused.isSet ? nil : api })
@@ -3186,7 +3186,7 @@ import SwiftUI
         configuration.httpAdditionalHeaders = ["X-Email-Archive-Race": id]
         let api = VeetbotAPIClient(transport: HTTPTransport(
             configuration: try ConnectionConfiguration(baseURLString: "https://email.test"),
-            tokenStore: InMemoryTokenStore(token: "test-token"), session: URLSession(configuration: configuration)
+            bearerToken: "test-token", session: URLSession(configuration: configuration)
         ))
         let model = EmailViewModel(makeAPIClient: { closed.isSet ? nil : api })
         defer { recovery.release(); model.resetConnection() }
@@ -4571,7 +4571,7 @@ import SwiftUI
         configuration.httpAdditionalHeaders = ["X-Email-Archive-Race": id]
         let api = VeetbotAPIClient(transport: HTTPTransport(
             configuration: try ConnectionConfiguration(baseURLString: "https://email.test"),
-            tokenStore: InMemoryTokenStore(token: "test-token"), session: URLSession(configuration: configuration)
+            bearerToken: "test-token", session: URLSession(configuration: configuration)
         ))
         return EmailViewModel(
             makeAPIClient: { api }, refreshNanoseconds: refreshNanoseconds, pollNanoseconds: pollNanoseconds)
@@ -7490,7 +7490,7 @@ import SwiftUI
         configuration.httpAdditionalHeaders = ["X-Email-Test": id]
         let api = VeetbotAPIClient(transport: HTTPTransport(
             configuration: try ConnectionConfiguration(baseURLString: "https://email.test"),
-            tokenStore: InMemoryTokenStore(token: "test-token"), session: URLSession(configuration: configuration)
+            bearerToken: "test-token", session: URLSession(configuration: configuration)
         ))
         return EmailViewModel(
             makeAPIClient: { api }, refreshNanoseconds: refreshNanoseconds, pollNanoseconds: pollNanoseconds,

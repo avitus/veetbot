@@ -53,7 +53,7 @@ async def test_call_api_is_default_off_owner_scoped_and_private() -> None:
                 composition.readiness_probe,
             )
             async with httpx.AsyncClient(
-                transport=httpx.ASGITransport(app=app), base_url="http://test"
+                transport=httpx.ASGITransport(app=app), base_url="http://localhost"
             ) as client:
                 response = await client.get("/v1/calls")
                 assert response.status_code == expected
@@ -197,7 +197,9 @@ async def test_call_record_routes_map_scope_absence_and_active_erasure() -> None
                 composition.new_request_id,
                 composition.readiness_probe,
             )
-            return httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test")
+            return httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=app), base_url="http://localhost"
+            )
 
         async with client_for(owner) as client:
             fetched = await client.get(f"/v1/calls/{active_id}")

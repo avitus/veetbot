@@ -340,7 +340,7 @@ async def _isolate_principal_identifiers(command: Command) -> None:
             app.services, app.settings, foreign, app.new_request_id, app.readiness_probe
         )
         async with httpx.AsyncClient(
-            transport=httpx.ASGITransport(app=api), base_url="http://agent.test"
+            transport=httpx.ASGITransport(app=api), base_url="http://localhost"
         ) as client:
             response = await client.request(command.method, path, json=body)
         assert response.status_code == 404
@@ -416,7 +416,7 @@ async def _retry_durable_operation_after_dispatch_failure(name: str) -> None:
         )
         async with httpx.AsyncClient(
             transport=httpx.ASGITransport(app=api, raise_app_exceptions=False),
-            base_url="http://agent.test",
+            base_url="http://localhost",
         ) as client:
             headers = {"Idempotency-Key": "lost-dispatch-response"}
             if name in {"archive", "restore", "send_now"}:

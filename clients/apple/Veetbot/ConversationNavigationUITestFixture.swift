@@ -265,7 +265,7 @@ enum ConversationNavigationUITestFixture {
         sessionConfiguration.protocolClasses = [ConversationNavigationUITestURLProtocol.self]
         let transport = HTTPTransport(
             configuration: configuration,
-            tokenStore: InMemoryTokenStore(token: "ui-test-token"),
+            bearerToken: "ui-test-token",
             session: URLSession(configuration: sessionConfiguration)
         )
         return VeetbotAPIClient(transport: transport)

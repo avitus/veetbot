@@ -362,7 +362,7 @@ async def _internal_api_error() -> None:
         )
         async with httpx.AsyncClient(
             transport=httpx.ASGITransport(app=api, raise_app_exceptions=False),
-            base_url="http://agent.test",
+            base_url="http://localhost",
         ) as client:
             response = await client.post("/v1/email/refresh")
         assert response.status_code == 500

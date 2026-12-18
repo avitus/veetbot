@@ -126,7 +126,7 @@ def _client(app: Composition) -> httpx.AsyncClient:
     api = create_app(
         app.services, app.settings, app.principal, app.new_request_id, app.readiness_probe
     )
-    return httpx.AsyncClient(transport=httpx.ASGITransport(app=api), base_url="http://agent.test")
+    return httpx.AsyncClient(transport=httpx.ASGITransport(app=api), base_url="http://localhost")
 
 
 def _granted(principal: Principal, *scopes: str) -> Principal:

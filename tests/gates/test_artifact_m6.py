@@ -123,7 +123,7 @@ async def test_artifact_checksum(tmp_path: Path) -> None:
         )
         async with httpx.AsyncClient(
             transport=httpx.ASGITransport(app=app, client=("127.0.0.1", 43101)),
-            base_url="http://agent.test",
+            base_url="http://localhost",
         ) as client:
             metadata = await client.get(f"/v1/artifacts/{ref.id}")
             downloaded = await client.get(f"/v1/artifacts/{ref.id}/content")

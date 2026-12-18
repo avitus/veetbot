@@ -4311,6 +4311,7 @@ async def _compose(
                 session_id,
                 sequences,
                 source_principal,
+                require_unerased=True,
             )
 
     registry.register(UpdateWorkingStateTool(working_state, validate_source_events))

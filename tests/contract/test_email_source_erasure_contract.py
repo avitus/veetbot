@@ -3,18 +3,19 @@
 import json
 from datetime import UTC, datetime, timedelta
 from typing import Any
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 import pytest
 
 from agent_core.bootstrap import build
 from agent_core.domain.errors import ConflictError, NotFoundError
-from agent_core.domain.events import NewEvent
+from agent_core.domain.events import EventEnvelope, NewEvent
 from agent_core.domain.memory import MemoryAuthority
 from agent_core.domain.messages import (
     AssistantMessage,
     FileReferencePart,
     TextPart,
+    ToolCallItem,
     ToolResultItem,
 )
 from agent_core.domain.policies import RiskLevel, SideEffectClass, TrustLevel
@@ -29,9 +30,11 @@ from tests.contract.test_approval_repository_contract import request as approval
 from tests.integration.m2_support import memory_settings
 
 
-async def assert_email_source_erasure(factory: UnitOfWorkFactory) -> None:
+async def assert_email_source_erasure(
+    factory: UnitOfWorkFactory, *, cached_checkpoint_is_reference: bool = False
+) -> None:
     sid, rid, iid, aid, failed_iid = uuid4(), uuid4(), uuid4(), uuid4(), uuid4()
-    belief_id, chat_sid, chat_rid = uuid4(), uuid4(), uuid4()
+    belief_id, chat_sid, chat_rid, later_rid = uuid4(), uuid4(), uuid4(), uuid4()
     metadata = {
         "email_operational": True,
         "email_account_servers": {
@@ -83,6 +86,43 @@ async def assert_email_source_erasure(factory: UnitOfWorkFactory) -> None:
                 payload={
                     "name": "mcp.gmail_personal_read.get_thread_page",
                     "result_item": result.model_dump(mode="json"),
+                },
+            )
+        )
+        followup = ToolCallItem(
+            call_id="followup",
+            item_index=1,
+            name="example.lookup",
+            arguments={"query": "Sensitive selected source"},
+            raw_arguments='{"query":"Sensitive selected source"}',
+        )
+        response = await uow.events.append(
+            NewEvent(
+                session_id=sid,
+                run_id=rid,
+                event_type="model.response.completed",
+                actor_type="runtime",
+                payload={
+                    "conversation_items": [
+                        AssistantMessage(
+                            content=[TextPart(text="Sensitive selected source before a tool call")]
+                        ).model_dump(mode="json"),
+                        followup.model_dump(mode="json"),
+                    ]
+                },
+            )
+        )
+        await uow.events.append(
+            NewEvent(
+                session_id=sid,
+                run_id=rid,
+                event_type="tool.call.completed",
+                actor_type="runtime",
+                payload={
+                    "name": followup.name,
+                    "result_item": ToolResultItem(
+                        call_id=followup.call_id, trust=TrustLevel.EXTERNAL_UNTRUSTED, content=[]
+                    ).model_dump(mode="json"),
                 },
             )
         )
@@ -289,7 +329,23 @@ async def assert_email_source_erasure(factory: UnitOfWorkFactory) -> None:
             full=True,
         )
     async with factory() as uow:
-        await uow.history.catch_up(sid)
+        history = await uow.history.catch_up(sid)
+        stale_conversation = [item.model_copy(deep=True) for item in history.items]
+        await uow.runs.create(
+            run(status=RunStatus.COMPLETED).model_copy(update={"id": later_rid, "session_id": sid})
+        )
+        await uow.checkpoints.write(
+            later_rid,
+            RunCheckpoint(
+                run_id=later_rid,
+                version=1,
+                status=RunStatus.COMPLETED,
+                conversation=history.items,
+                last_event_sequence=history.through_sequence,
+                created_at=NOW,
+            ),
+            full=True,
+        )
         foreign = principal().model_copy(update={"principal_id": "unrelated"})
         assert (
             await uow.session_deletions.erase_email_source(
@@ -305,10 +361,9 @@ async def assert_email_source_erasure(factory: UnitOfWorkFactory) -> None:
         counts = await uow.session_deletions.erase_email_source(
             principal(), "work", "t1", frozenset({"m1"}), NOW
         )
-        assert counts == {
+        assert {k: v for k, v in counts.items() if k != "checkpoints"} == {
             "events": 2,
             "invocations": 2,
-            "checkpoints": 2,
             "episodes": 0,
             "pending_artifacts": 1,
         }
@@ -340,15 +395,41 @@ async def assert_email_source_erasure(factory: UnitOfWorkFactory) -> None:
         )
         assert context_invocation is not None
         assert "Sensitive selected source" not in context_invocation.model_dump_json()
-        cached = (await uow.history.read(sid)).model_dump_json()
-        assert "Keep the owner's original note" in cached
-        assert "Keep the other message" in cached
+        intermediate = next(event for event in events if event.id == response.id)
+        assert intermediate.sequence == response.sequence
+        assert "Sensitive selected source" not in json.dumps(intermediate.payload)
+        for history in (await uow.history.read(sid), await uow.history.rebuild(sid)):
+            cached = history.model_dump_json()
+            assert all(
+                "Sensitive selected source" not in item.model_dump_json()
+                for item in history.items
+                if item.source_event_sequence == response.sequence
+            )
+            assert "Keep the owner's original note" in cached
+            assert "Keep the other message" in cached
+            [call] = [item for item in history.items if isinstance(item, ToolCallItem)]
+            assert (call.call_id, call.name, call.item_index) == ("followup", "example.lookup", 1)
+            assert any(
+                isinstance(item, ToolResultItem) and item.call_id == call.call_id
+                for item in history.items
+            )
         invocation = await uow.invocations.find_by_idempotency_key(rid, str(iid))
         assert invocation is not None
         assert "Sensitive selected source" not in invocation.model_dump_json()
         failed_invocation = await uow.invocations.find_by_idempotency_key(rid, str(failed_iid))
         assert failed_invocation is not None
         assert failed_invocation.raw_arguments == failed_arguments
+        later_checkpoint = await uow.checkpoints.latest(later_rid)
+        if cached_checkpoint_is_reference:
+            assert later_checkpoint is not None
+            assert all(
+                "Sensitive selected source" not in item.model_dump_json()
+                for item in later_checkpoint.conversation
+                if item.source_event_sequence == response.sequence
+            )
+        else:
+            assert later_checkpoint is None
+        assert counts["checkpoints"] == (2 if cached_checkpoint_is_reference else 3)
         assert await uow.checkpoints.latest(rid) is None
         assert await uow.checkpoints.latest(chat_rid) is None
         erased_trace = await uow.traces.get(recall_trace.id, principal())
@@ -361,6 +442,32 @@ async def assert_email_source_erasure(factory: UnitOfWorkFactory) -> None:
             principal(), "work", "t1", frozenset({"m1"}), NOW
         )
         assert repeated["events"] == repeated["invocations"] == repeated["checkpoints"] == 0
+        if not cached_checkpoint_is_reference:
+            # A snapshot left by an earlier cleanup may still contain a copied
+            # model response even after its source event has been redacted.
+            stale_run = uuid4()
+            await uow.runs.create(
+                run(status=RunStatus.COMPLETED).model_copy(
+                    update={"id": stale_run, "session_id": sid}
+                )
+            )
+            await uow.checkpoints.write(
+                stale_run,
+                RunCheckpoint(
+                    run_id=stale_run,
+                    version=1,
+                    status=RunStatus.COMPLETED,
+                    conversation=stale_conversation,
+                    last_event_sequence=history.through_sequence,
+                    created_at=NOW,
+                ),
+                full=True,
+            )
+            retry = await uow.session_deletions.erase_email_source(
+                principal(), "work", "t1", frozenset({"m1"}), NOW
+            )
+            assert retry["checkpoints"] == 1
+            assert await uow.checkpoints.latest(stale_run) is None
         assert repeated["pending_artifacts"] == 1
         assert await uow.artifacts.delete_expired(aid, now=NOW)
     async with factory() as uow:
@@ -369,6 +476,143 @@ async def assert_email_source_erasure(factory: UnitOfWorkFactory) -> None:
                 principal(), "work", "t1", frozenset({"m1"}), NOW
             )
         )["pending_artifacts"] == 0
+
+
+async def assert_search_preview_erasure(factory: UnitOfWorkFactory, *, redacted: bool) -> None:
+    sid, rid, iid = uuid4(), uuid4(), uuid4()
+    private = "Sensitive search preview"
+    tool = "mcp.gmail_work_read.search_threads"
+    other = {"thread_id": "t2", "subject": "Keep the other thread", "snippet": "Other preview"}
+    document = {"threads": [{"thread_id": "t1", "subject": private, "snippet": private}, other]}
+    result = ToolResultItem(
+        call_id="search",
+        content=[TextPart(text=json.dumps(document))],
+        trust=TrustLevel.EXTERNAL_UNTRUSTED,
+    )
+    event_result = result
+    if redacted:
+        # The old PostgreSQL path could redact the event while missing its copies.
+        marker = {
+            "thread_id": "t1",
+            "source_erased": True,
+            "body_complete": False,
+            "headers_complete": False,
+        }
+        event_result = result.model_copy(
+            update={"content": [TextPart(text=json.dumps({"threads": [marker, other]}))]}
+        )
+    async with factory() as uow:
+        await uow.sessions.create(
+            session().model_copy(
+                update={
+                    "id": sid,
+                    "metadata": {"email_account_servers": {"work": {"read": "gmail_work_read"}}},
+                }
+            )
+        )
+        await uow.runs.create(
+            run(status=RunStatus.COMPLETED).model_copy(
+                update={"id": rid, "session_id": sid, "final_message": private}
+            )
+        )
+        source = await uow.events.append(
+            NewEvent(
+                session_id=sid,
+                run_id=rid,
+                event_type="tool.call.completed",
+                actor_type="runtime",
+                payload={"name": tool, "result_item": event_result.model_dump(mode="json")},
+            )
+        )
+        await uow.events.append(
+            NewEvent(
+                session_id=sid,
+                run_id=rid,
+                event_type="memory.formed",
+                actor_type="memory",
+                payload={
+                    "belief": {
+                        "id": str(uuid4()),
+                        "authority": "inferred",
+                        "source_session_id": str(sid),
+                        "source_event_ids": [source.sequence],
+                        "statement": private,
+                    }
+                },
+            )
+        )
+        reply = await uow.events.append(
+            NewEvent(
+                session_id=sid,
+                run_id=rid,
+                event_type="assistant.message.completed",
+                actor_type="runtime",
+                payload={
+                    "message": AssistantMessage(content=[TextPart(text=private)]).model_dump(
+                        mode="json"
+                    )
+                },
+            )
+        )
+        await uow.invocations.create(
+            ToolInvocation(
+                id=iid,
+                run_id=rid,
+                session_id=sid,
+                step_number=1,
+                call_id="search",
+                tool_name=tool,
+                tool_version="1",
+                side_effect=SideEffectClass.NONE,
+                risk=RiskLevel.LOW,
+                status=ToolInvocationStatus.SUCCEEDED,
+                raw_arguments="{}",
+                idempotency_key=str(iid),
+                result_item=result,
+                structured_result=document,
+                created_at=NOW,
+                updated_at=NOW,
+            )
+        )
+        await uow.checkpoints.write(
+            rid,
+            RunCheckpoint(
+                run_id=rid,
+                version=1,
+                status=RunStatus.COMPLETED,
+                conversation=[result],
+                last_event_sequence=reply.sequence,
+                created_at=NOW,
+            ),
+            full=True,
+        )
+    async with factory() as uow:
+        await uow.history.catch_up(sid)
+        assert private in (await uow.history.read(sid)).model_dump_json()
+        await uow.session_deletions.erase_email_source(
+            principal(), "work", "t1", frozenset({"m1"}), NOW
+        )
+    async with factory() as uow:
+        events = await uow.events.list_after(sid, 0, principal())
+        assert all(private not in event.model_dump_json() for event in events)
+        erased_source = next(event for event in events if event.id == source.id)
+        assert erased_source.sequence == source.sequence
+        assert "Keep the other thread" in erased_source.model_dump_json()
+        history = (await uow.history.read(sid)).model_dump_json()
+        assert private not in history
+        assert "Keep the other thread" in history
+        invocation = await uow.invocations.find_by_idempotency_key(rid, str(iid))
+        assert invocation is not None and private not in invocation.model_dump_json()
+        assert await uow.checkpoints.latest(rid) is None
+        assert (await uow.runs.get(rid, principal())).final_message is None
+
+
+@pytest.mark.parametrize("redacted", [False, True])
+async def test_memory_search_preview_erasure(redacted: bool) -> None:
+    async with build(
+        settings=memory_settings(), storage="memory", principal=principal()
+    ) as composition:
+        await assert_search_preview_erasure(composition.uow_factory, redacted=redacted)
 
 
 async def assert_saved_attachment_erased(factory: UnitOfWorkFactory) -> None:
@@ -742,3 +986,212 @@ async def test_memory_erasure_waits_for_inflight_source_producer(kind: str) -> N
         settings=memory_settings(), storage="memory", principal=principal()
     ) as composition:
         await assert_erasure_waits_for_potential_producer(composition.uow_factory, kind)
+
+
+async def assert_email_working_state_erasure(factory: UnitOfWorkFactory) -> None:
+    from agent_core.adapters.determinism import FixedClock
+    from agent_core.domain.context import Fact, WorkingState
+    from agent_core.domain.messages import ToolCallItem
+    from agent_core.runtime.checkpoints import DurableCheckpointSeeder
+
+    sid, first_id, later_id, invocation_id = uuid4(), uuid4(), uuid4(), uuid4()
+    appointment_text = "Paraphrased confidential appointment"
+    keep = "Owner's independent note"
+    tool = "context.update_working_state"
+
+    async with factory() as uow:
+        await uow.sessions.create(session().model_copy(update={"id": sid}))
+        first = run(status=RunStatus.COMPLETED).model_copy(
+            update={"id": first_id, "session_id": sid}
+        )
+        await uow.runs.create(first)
+
+        async def append(
+            run_id: UUID, event_type: str, payload: dict[str, Any], *, actor_type: str = "runtime"
+        ) -> EventEnvelope:
+            return await uow.events.append(
+                NewEvent(
+                    session_id=sid,
+                    run_id=run_id,
+                    event_type=event_type,
+                    actor_type=actor_type,
+                    payload=payload,
+                )
+            )
+
+        owner = await append(
+            first.id, "user.message.created", {"content": keep}, actor_type="principal"
+        )
+        await append(
+            first.id,
+            "model.response.completed",
+            {
+                "conversation_items": [
+                    ToolCallItem(
+                        item_index=0,
+                        name="email.context",
+                        call_id="read",
+                        arguments={},
+                        raw_arguments="{}",
+                    ).model_dump(mode="json")
+                ]
+            },
+        )
+        source = await append(
+            first.id,
+            "tool.call.completed",
+            {
+                "name": "email.context",
+                "result_item": ToolResultItem(
+                    call_id="read",
+                    content=[
+                        TextPart(
+                            text=json.dumps(
+                                {
+                                    "source": {
+                                        "account_id": "work",
+                                        "provider_thread_id": "thread",
+                                        "message_ids": ["message"],
+                                    },
+                                    "summary": "Original email content",
+                                }
+                            )
+                        )
+                    ],
+                ).model_dump(mode="json"),
+            },
+        )
+        state = WorkingState(
+            established_facts=[
+                Fact(
+                    statement=statement,
+                    source_event_ids=[event.sequence],
+                    trust_level=TrustLevel.EXTERNAL_UNTRUSTED,
+                    established_at=NOW,
+                )
+                for event, statement in [(source, appointment_text), (owner, keep)]
+            ],
+            objective=appointment_text,
+        ).model_dump(mode="json")
+        args = {
+            "add_facts": [{"statement": appointment_text, "source_event_ids": [source.sequence]}]
+        }
+        call = ToolCallItem(
+            item_index=0,
+            name=tool,
+            call_id="working",
+            arguments=args,
+            raw_arguments=json.dumps(args),
+        )
+        result = ToolResultItem(call_id=call.call_id, content=[TextPart(text=appointment_text)])
+        await append(
+            first.id,
+            "model.response.completed",
+            {"conversation_items": [call.model_dump(mode="json")]},
+        )
+        await append(
+            first.id,
+            "tool.call.completed",
+            {"name": tool, "call_id": call.call_id, "result_item": result.model_dump(mode="json")},
+        )
+        await append(first.id, "context.working_state.updated", {"working_state": state})
+        await uow.invocations.create(
+            ToolInvocation(
+                id=invocation_id,
+                run_id=first.id,
+                session_id=sid,
+                step_number=1,
+                call_id=call.call_id,
+                tool_name=tool,
+                tool_version="1",
+                side_effect=SideEffectClass.NONE,
+                risk=RiskLevel.LOW,
+                status=ToolInvocationStatus.SUCCEEDED,
+                raw_arguments=call.raw_arguments,
+                normalized_arguments=args,
+                idempotency_key=str(invocation_id),
+                result_item=result,
+                structured_result={"updated": True, "working_state": state},
+                created_at=NOW,
+                updated_at=NOW,
+            )
+        )
+
+        later = run(status=RunStatus.COMPLETED).model_copy(
+            update={"id": later_id, "session_id": sid, "final_message": appointment_text}
+        )
+        await uow.runs.create(later)
+        seed = await append(
+            later.id,
+            "user.message.created",
+            {"content": "What did we establish?"},
+            actor_type="principal",
+        )
+        await uow.runs.set_seed_event_sequence(later.id, seed.sequence)
+        checkpoint = await DurableCheckpointSeeder(FixedClock(NOW))(
+            uow, later, seed.sequence, None, principal()
+        )
+        assert appointment_text in checkpoint.model_dump_json()
+        await append(
+            later.id,
+            "assistant.message.completed",
+            {
+                "message": AssistantMessage(content=[TextPart(text=appointment_text)]).model_dump(
+                    mode="json"
+                )
+            },
+        )
+        await uow.history.catch_up(sid)
+
+    async with factory() as uow:
+        await uow.session_deletions.erase_email_source(
+            principal(), "work", "thread", frozenset({"message"}), NOW
+        )
+    async with factory() as uow:
+        events = await uow.events.list_after(sid, 0, principal())
+        assert all(appointment_text not in event.model_dump_json() for event in events)
+        invocation = await uow.invocations.find_by_idempotency_key(first.id, str(invocation_id))
+        assert invocation is not None and appointment_text not in invocation.model_dump_json()
+        assert await uow.checkpoints.latest(later.id) is None
+        assert (await uow.runs.get(later.id, principal())).final_message is None
+        for history in (await uow.history.read(sid), await uow.history.rebuild(sid)):
+            assert appointment_text not in history.model_dump_json()
+        reseeded = await DurableCheckpointSeeder(FixedClock(NOW))(
+            uow, later, None, None, principal()
+        )
+        assert appointment_text not in reseeded.model_dump_json()
+        assert reseeded.working_state["context"]["established_facts"][0]["statement"] == keep
+
+        # Simulate a retained snapshot with a stale citation. The seeder must
+        # reject the fact even when the snapshot itself was not cleaned.
+        await uow.events.append(
+            NewEvent(
+                session_id=sid,
+                run_id=later.id,
+                event_type="context.working_state.updated",
+                actor_type="runtime",
+                payload={"working_state": state},
+            )
+        )
+        fresh = later.model_copy(update={"id": uuid4(), "final_message": keep})
+        await uow.runs.create(fresh)
+        guarded = await DurableCheckpointSeeder(FixedClock(NOW))(
+            uow, fresh, None, None, principal()
+        )
+        await uow.runs.set_seed_event_sequence(fresh.id, guarded.last_event_sequence)
+        assert appointment_text not in guarded.model_dump_json()
+        assert [
+            fact["statement"] for fact in guarded.working_state["context"]["established_facts"]
+        ] == [keep]
+
+    async with factory() as uow:
+        await uow.session_deletions.erase_email_source(
+            principal(), "work", "thread", frozenset({"message"}), NOW
+        )
+        assert (await uow.runs.get(fresh.id, principal())).final_message == keep
+        assert await uow.checkpoints.latest(fresh.id) is not None
+
+
+async def test_memory_email_working_state_erasure() -> None:
+    async with build(settings=memory_settings(), storage="memory", principal=principal()) as app:
+        await assert_email_working_state_erasure(app.uow_factory)

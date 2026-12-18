@@ -25,7 +25,7 @@ extension IntegrationSecretsTests {
         }
         let api = VeetbotAPIClient(transport: HTTPTransport(
             configuration: try ConnectionConfiguration(baseURLString: "https://veetbot.test"),
-            tokenStore: InMemoryTokenStore(token: "test-token"),
+            bearerToken: "test-token",
             session: URLSession(configuration: server.configuration(base: .ephemeral))
         ))
         for _ in 0..<2 {

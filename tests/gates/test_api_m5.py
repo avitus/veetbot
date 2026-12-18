@@ -127,7 +127,12 @@ async def _client(
         client=client_address,
         raise_app_exceptions=False,
     )
-    async with httpx.AsyncClient(transport=transport, base_url="http://agent.test") as client:
+    base_url = (
+        "http://localhost"
+        if composition.settings.auth_mode is AuthMode.DEV
+        else "http://agent.test"
+    )
+    async with httpx.AsyncClient(transport=transport, base_url=base_url) as client:
         yield client
 
 
@@ -547,7 +552,7 @@ async def test_every_route_enforces_the_scope_it_declares() -> None:
                 transport=httpx.ASGITransport(
                     app=lacking, client=CLIENT, raise_app_exceptions=False
                 ),
-                base_url="http://agent.test",
+                base_url="http://localhost",
             ) as client:
                 for method, path in requests:
                     body: dict[str, object] | None = (
@@ -1250,6 +1255,37 @@ async def test_dev_authentication_is_loopback_only(tmp_path: Path) -> None:
             headers={"X-Forwarded-For": "203.0.113.4"},
         )
         assert proxied.status_code == 401
+
+
+@pytest.mark.parametrize("method", ["GET", "POST"])
+@pytest.mark.parametrize(
+    "host_headers",
+    [
+        [],
+        [("host", "example.test")],
+        [("host", "localhost:invalid")],
+        [("host", "localhost"), ("host", "localhost")],
+    ],
+)
+async def test_dev_authentication_requires_one_local_authority(
+    tmp_path: Path, method: str, host_headers: list[tuple[str, str]]
+) -> None:
+    async with _composition(tmp_path) as composition, _client(composition) as client:
+        request = client.build_request(
+            method, "/v1/sessions", json={"agent_id": "general", "metadata": {}}
+        )
+        del request.headers["host"]
+        request.headers = httpx.Headers([*request.headers.multi_items(), *host_headers])
+        response = await client.send(request)
+        assert response.status_code == 401
+        assert response.headers["www-authenticate"] == "Bearer"
+
+
+@pytest.mark.parametrize("authority", ["LOCALHOST:8000", "127.0.0.1", "[::1]:8000"])
+async def test_dev_authentication_accepts_local_authorities(tmp_path: Path, authority: str) -> None:
+    async with _composition(tmp_path) as composition, _client(composition) as client:
+        response = await client.get("/v1/sessions", headers={"host": authority})
+        assert response.status_code == 200
 
 
 async def test_cancellation_cannot_mark_an_effect_cancelled(

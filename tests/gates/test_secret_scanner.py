@@ -5,7 +5,7 @@ import shutil
 import subprocess
 from pathlib import Path
 
-from scripts.architecture_checks import secret_findings
+from scripts.architecture_checks import _candidate_files, secret_findings
 
 ROOT = Path(__file__).resolve().parents[2]
 
@@ -20,6 +20,22 @@ def test_no_committed_secrets() -> None:
     findings, errors = secret_findings(ROOT)
     assert errors == []
     assert [finding.render() for finding in findings] == []
+
+
+def test_scanner_enumerates_literal_git_paths(tmp_path: Path) -> None:
+    git = _git_executable()
+    subprocess.run([git, "init", "-q"], cwd=tmp_path, check=True)
+    subprocess.run([git, "config", "core.quotePath", "true"], cwd=tmp_path, check=True)
+    tracked = tmp_path / "src" / "café.txt"
+    untracked = tmp_path / "src" / "two\nlines.txt"
+    tracked.parent.mkdir()
+    for path in (tracked, untracked):
+        path.write_text("Harmless file content\n", encoding="utf-8")
+    subprocess.run(
+        [git, "add", "--", tracked.relative_to(tmp_path).as_posix()], cwd=tmp_path, check=True
+    )
+
+    assert _candidate_files(tmp_path) == [tracked, untracked]
 
 
 def test_scanner_reports_rule_without_echoing_secret_and_requires_reason(tmp_path: Path) -> None:

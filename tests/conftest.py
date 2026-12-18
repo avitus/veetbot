@@ -15,6 +15,7 @@ import pytest
 
 from tests.browser_host import host_browser_refusal
 from tests.browser_partition import BROWSER_MODULES
+from tests.real_browser_support import LOCAL_BROWSER_RELAY_PORTS
 
 # The directories whose tests form the integration partition. CI's integration
 # discovery collects these and tests/native, whose modules mark themselves
@@ -54,6 +55,8 @@ class GuardedSocket(socket.socket):
             return
         host = address[0] if isinstance(address, tuple) and address else None
         port = address[1] if isinstance(address, tuple) and len(address) > 1 else None
+        if host == "127.0.0.1" and port in LOCAL_BROWSER_RELAY_PORTS.get():
+            return
         if mode == "integration" and (host, port) in _integration_endpoints():
             return
         raise RuntimeError(

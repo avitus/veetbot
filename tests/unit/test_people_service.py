@@ -972,12 +972,15 @@ async def test_profile_lists_each_alias_once() -> None:
     assert len(profile.history) == 1
 
 
-async def test_ending_an_alias_ends_every_observed_copy_of_that_assignment() -> None:
+@pytest.mark.parametrize("hidden_by", [None, "sensitivity", "support"])
+async def test_ending_an_alias_ends_every_observed_copy_of_that_assignment(
+    hidden_by: str | None,
+) -> None:
     """The profile shows one alias per assignment, so ending it ends every copy (ADR-0121)."""
     from datetime import timedelta
     from uuid import uuid4
 
-    from agent_core.domain.people import Person, PersonIdentifier
+    from agent_core.domain.people import PeopleSource, Person, PersonIdentifier
     from agent_core.domain.people_views import EndPersonAlias
     from agent_core.memory.people import resolve_identity
     from tests.contract.support import NOW
@@ -992,46 +995,75 @@ async def test_ending_an_alias_ends_every_observed_copy_of_that_assignment() -> 
         "updated_at": NOW,
     }
     person = Person(id=uuid4(), display_name="Alex Rivera", **common)
+    copies: list[PersonIdentifier] = []
     async with factory() as uow:
         await uow.people.put(person, expected_revision=0)
         # Correspondence writes one observed copy of the address per message.
+        source = PeopleSource(
+            id=uuid4(),
+            session_id=session().id,
+            event_sequence=1,
+            source_kind="owner",
+            evidence_at=NOW,
+            source_revision="owner@1",
+            sensitivity=Sensitivity.RESTRICTED,
+            **common,
+        )
+        if hidden_by == "support":
+            await uow.people.put(source, expected_revision=0)
         for value, days in (
             ("alex@example.test", 30),
             ("alex@example.test", 20),
             ("alex@example.test", 10),
             ("alex@home.test", 30),
         ):
-            await uow.people.put(
-                PersonIdentifier(
-                    id=uuid4(),
-                    person_id=person.id,
-                    identifier_kind="email",
-                    namespace="owner",
-                    value=value,
-                    context="owner",
-                    verification="channel_observed",
-                    valid_from=NOW - timedelta(days=days),
-                    **common,
-                ),
-                expected_revision=0,
+            restricted = days == 10 and hidden_by == "sensitivity"
+            has_hidden_support = days == 10 and hidden_by == "support"
+            copy = PersonIdentifier(
+                id=uuid4(),
+                person_id=person.id,
+                identifier_kind="email",
+                namespace="owner",
+                value=value,
+                context="owner",
+                verification="channel_observed",
+                valid_from=NOW - timedelta(days=days),
+                sensitivity=Sensitivity.RESTRICTED if restricted else Sensitivity.SENSITIVE,
+                support_ids=[source.id] if has_hidden_support else [],
+                **common,
             )
+            copies.append(copy)
+            await uow.people.put(copy, expected_revision=0)
     profile = await service.get(owner, person.id, ceiling=Sensitivity.SENSITIVE)
     [shown] = [alias for alias in profile.aliases if alias.value == "alex@example.test"]
+    request = UpdatePerson(
+        session_id=session().id,
+        expected_revision=person.revision,
+        alias=EndPersonAlias(
+            operation="end",
+            identifier_id=shown.id,
+            expected_revision=shown.revision,
+            valid_to=clock.now(),
+        ),
+    )
+    if hidden_by is not None:
+        async with factory() as uow:
+            assert await uow.people.get(owner, copies[2].id, ceiling=Sensitivity.SENSITIVE) is None
+        # Even requesting RESTRICTED cannot override this service's surface ceiling.
+        with pytest.raises(NotFoundError, match="person alias not found"):
+            await service.update(
+                owner, person.id, request, key="end-work-address", ceiling=Sensitivity.RESTRICTED
+            )
+        async with factory() as uow:
+            for row in (person, *copies):
+                assert await uow.people.get(owner, row.id, ceiling=Sensitivity.RESTRICTED) == row
+        service = PublicPeopleService(factory, clock, surface_ceiling=Sensitivity.RESTRICTED)
     await service.update(
         owner,
         person.id,
-        UpdatePerson(
-            session_id=session().id,
-            expected_revision=person.revision,
-            alias=EndPersonAlias(
-                operation="end",
-                identifier_id=shown.id,
-                expected_revision=shown.revision,
-                valid_to=clock.now(),
-            ),
-        ),
+        request,
         key="end-work-address",
-        ceiling=Sensitivity.SENSITIVE,
+        ceiling=Sensitivity.RESTRICTED,
     )
     clock.advance(timedelta(seconds=1))
     async with factory() as uow:
@@ -1044,7 +1076,7 @@ async def test_ending_an_alias_ends_every_observed_copy_of_that_assignment() -> 
                 value=value,
                 context="owner",
                 at=clock.now(),
-                ceiling=Sensitivity.SENSITIVE,
+                ceiling=Sensitivity.RESTRICTED,
             )
             assert resolved.status == status, value
 
