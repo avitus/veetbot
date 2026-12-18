@@ -179,7 +179,10 @@ class HostedBrowserProvider:
     def lease_run_id(self) -> UUID | None:
         if self._lease_scope is not None:
             return self._lease_scope[0]
-        return None if self._pending is None else self._pending.scope[0]
+        if self._pending is not None:
+            return self._pending.scope[0]
+        # An attempt whose acquisition went unanswered may still hold a lease.
+        return None if self._uncertain is None else self._uncertain[0]
 
     @property
     def holds_lease(self) -> bool:
@@ -628,6 +631,16 @@ class HostedBrowserProvider:
             and await self._run_state(pending.scope[0]) is not BrowserRunState.ENDED
         ):
             # The browser a live run is still starting is that run's (ADR-0387).
+            raise BrowserProviderError("tool.browser.profile_unavailable", retryable=False)
+        uncertain = self._uncertain
+        if (
+            uncertain is not None
+            and uncertain[0] != context.run_id
+            and self._run_state is not None
+            and await self._run_state(uncertain[0]) is not BrowserRunState.ENDED
+        ):
+            # A live run's unanswered acquisition may have published its lease:
+            # only that run's end releases it, never another run's start.
             raise BrowserProviderError("tool.browser.profile_unavailable", retryable=False)
         lease, scope = self._lease, self._lease_scope
         if (

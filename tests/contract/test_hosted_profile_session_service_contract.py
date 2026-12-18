@@ -2571,7 +2571,11 @@ async def test_a_closing_lease_keeps_the_profile_until_its_seal_is_written(
     assert ceremony.profile_id == PROFILE_ID
 
 
-async def test_a_cancelled_close_leaves_its_profile_free(tmp_path: Path) -> None:
+async def test_a_cancelled_close_still_finishes_and_frees_its_profile(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The service owns the close; the request that began it can be cancelled."""
+    monkeypatch.setattr("agent_core.browser_control_plane.sessions.LEASE_SEAL_SECONDS", 0.05)
     lifecycle, sessions, runtimes, _times = services(tmp_path)
     await provision(lifecycle)
     lease = await sessions.acquire(
@@ -2592,16 +2596,46 @@ async def test_a_cancelled_close_leaves_its_profile_free(tmp_path: Path) -> None
     runtimes[0].storage_state = stalled_storage_state  # type: ignore[method-assign]
     closing = asyncio.create_task(sessions.close(lease.lease_ref))
     await sealing.wait()
-    # Its cleanup then waits behind another holder of the service lock, and is
-    # cancelled again there.
-    async with sessions._lock:
-        closing.cancel()
-        for _ in range(5):
-            await asyncio.sleep(0)
-        closing.cancel()
+    closing.cancel()
     with pytest.raises(asyncio.CancelledError):
         await closing
+    # A retried close waits for the same close rather than acknowledging early.
+    await asyncio.wait_for(sessions.close(lease.lease_ref), timeout=2)
 
+    assert runtimes[0].closed
+    ceremony = await sessions.begin_authentication(
+        PROFILE_ID, principal(), PROVIDER_REF, login_url="https://example.org/login"
+    )
+    assert ceremony.profile_id == PROFILE_ID
+
+
+async def test_a_slow_browser_shutdown_is_never_cut_short(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Cutting it short would drop handles to a browser still running."""
+    monkeypatch.setattr("agent_core.browser_control_plane.sessions.LEASE_SEAL_SECONDS", 0.05)
+    sessions, runtimes, lease = await _leased(tmp_path)
+    stopping, stop = asyncio.Event(), asyncio.Event()
+    original_close = runtimes[0].close
+
+    async def slow_close() -> None:
+        stopping.set()
+        await stop.wait()
+        await original_close()
+
+    runtimes[0].close = slow_close  # type: ignore[method-assign]
+    closing = asyncio.create_task(sessions.close(lease.lease_ref))
+    await stopping.wait()
+    await asyncio.sleep(0.2)
+
+    assert not closing.done()
+    with pytest.raises(ConflictError):
+        await sessions.begin_authentication(
+            PROFILE_ID, principal(), PROVIDER_REF, login_url="https://example.org/login"
+        )
+    stop.set()
+    await asyncio.wait_for(closing, timeout=2)
+    assert runtimes[0].closed
     ceremony = await sessions.begin_authentication(
         PROFILE_ID, principal(), PROVIDER_REF, login_url="https://example.org/login"
     )
@@ -2702,35 +2736,28 @@ async def test_a_retried_close_never_closes_a_later_lease_of_the_same_attempt(
     assert observation.url == "https://example.org/lesson"
 
 
-async def test_releasing_an_attempt_closes_its_lease_and_admits_no_later_one(
+async def test_releasing_an_attempt_closes_its_lease_and_admits_a_new_request(
     tmp_path: Path,
 ) -> None:
-    sessions, runtimes, _lease = await _leased(tmp_path)
+    """The same attempt may select the profile again; only racing requests are fenced."""
+    sessions, runtimes, first = await _leased(tmp_path)
     run_id = UUID("00000000-0000-0000-0000-0000000000a1")
 
     await sessions.release_attempt(
         PROFILE_ID, principal(), PROVIDER_REF, run_id=run_id, attempt_number=1
     )
-
-    assert runtimes[0].closed
-    with pytest.raises(BrowserProviderError):
-        await sessions.acquire(
-            PROFILE_ID,
-            principal(),
-            PROVIDER_REF,
-            run_id=run_id,
-            attempt_number=1,
-            deadline_at=NOW + timedelta(minutes=5),
-        )
-    later = await sessions.acquire(
+    again = await sessions.acquire(
         PROFILE_ID,
         principal(),
         PROVIDER_REF,
         run_id=run_id,
-        attempt_number=2,
+        attempt_number=1,
         deadline_at=NOW + timedelta(minutes=5),
     )
-    assert later.lease_ref
+
+    assert runtimes[0].closed
+    assert again.lease_ref != first.lease_ref
+    assert not runtimes[1].closed
 
 
 async def test_releasing_an_attempt_fences_its_acquisition_still_in_flight(

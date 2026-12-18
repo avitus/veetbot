@@ -622,11 +622,13 @@ and operation sequence before browser dispatch. Action also revalidates the
 page revision. Closing a healthy lease seals the browser runtime's storage state
 back into the encrypted profile before releasing exclusivity: until that write
 completes, a new lease or sign-in ceremony for the profile is refused as for a
-pending lease, so none can be overwritten by it. The seal is bounded: thirty
-seconds to finish the lease's in-flight action and read the storage state, and
-thirty more for the browser to stop. A close that cannot read the state in time
-closes the lease unsealed; a write already begun keeps the profile reserved
-until it finishes, even if the close is cancelled (ADR-0387). A failed or
+pending lease, so none can be overwritten by it. The close runs as the
+service's own task, so a cancelled request leaves it running and a retried
+close waits for it. Reading the storage state is bounded to thirty seconds; a
+close that cannot read it in time closes the lease unsealed. The write and the
+browser's shutdown are never cut short: each that outlasts thirty seconds is
+logged as stalled, and the profile stays reserved, its browser counted against
+capacity, until the browser has stopped (ADR-0387). A failed or
 expired lease is closed without sealing its state or accepting client-supplied
 profile bytes, however late the close arrives.
 
@@ -634,9 +636,10 @@ Each lease has its own reference, derived from a random value and the lease's
 scope, so a close retried after its acknowledgement was lost never closes a
 later lease of the same run attempt. A caller whose acquisition answer never
 arrived holds no reference; it releases the run attempt instead, by profile,
-owner, provider reference, run and attempt number. The service closes that
-attempt's lease and fences the attempt for the longest lease lifetime, so an
-acquisition of it still in flight publishes no lease (ADR-0387). The orchestration caller can
+owner, provider reference, run and attempt number, once that attempt's run has
+ended or given the provider up. The service closes that attempt's lease, and an
+acquisition of it already in flight publishes none; a later acquisition of the
+attempt is a new request and is admitted (ADR-0387). The orchestration caller can
 never upload, download, or name a filesystem path for profile material.
 
 Revocation first persists the encrypted revocation fence and then synchronously

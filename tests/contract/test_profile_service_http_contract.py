@@ -551,7 +551,7 @@ async def test_profile_service_releases_a_run_attempt_over_the_wire(tmp_path: Pa
         sessions = HostedBrowserSessionControlPlane(
             base_url="https://profiles.internal.example", credentials=credentials, client=http
         )
-        await sessions.acquire(
+        first = await sessions.acquire(
             PROFILE_ID,
             principal(),
             provisioned.provider_ref,
@@ -577,16 +577,17 @@ async def test_profile_service_releases_a_run_attempt_over_the_wire(tmp_path: Pa
                 "attempt_number": 1,
             },
         )
-        with pytest.raises(BrowserProviderError):
-            await sessions.acquire(
-                PROFILE_ID,
-                principal(),
-                provisioned.provider_ref,
-                run_id=RUN_ID,
-                attempt_number=1,
-                deadline_at=NOW + timedelta(minutes=5),
-            )
+        # The released lease is gone: a new request of the attempt gets a new one.
+        again = await sessions.acquire(
+            PROFILE_ID,
+            principal(),
+            provisioned.provider_ref,
+            run_id=RUN_ID,
+            attempt_number=1,
+            deadline_at=NOW + timedelta(minutes=5),
+        )
 
+    assert again.lease_ref != first.lease_ref
     assert foreign.status_code == 400
     assert foreign.json()["error"]["code"] == "invalid_request"
 

@@ -71,11 +71,16 @@ providers), the provider asks the service to release that run attempt:
 `/v1/browser-sessions:release-attempt`, with the profile, owner, provider
 reference, run and attempt number, and no lease reference. The service checks
 that the caller owns the profile, closes the attempt's lease as `close` closes
-one, and fences the attempt for the longest lease lifetime, so an acquisition
-of it still in flight publishes no lease and a late repeat is refused. A
-refusal the service answered published no lease, so it owes no release. A
-release that fails is retried at the next cleanup, and the provider holds the
-profile while one is owed.
+one, and fences only the acquisitions of that attempt already in flight: each
+acquisition is counted as it begins, and one begun before the release
+publishes no lease. One begun after it is a new request and is admitted, so a
+session that switches away from a profile and back within the same attempt
+can use it again. A refusal the service answered published no lease, so it
+owes no release. A release that fails is retried at the next cleanup, and the
+provider holds the profile while one is owed. Another run never triggers the
+release while the attempt's own run is live: a newcomer is refused the
+profile, as it is refused a live run's lease or starting browser, and the
+attempt names its run for the sweep that releases bindings of ended runs.
 
 Each lease has its own reference. The reference digests a random value with
 the lease's scope, so a later lease of the same run attempt never shares it,
@@ -84,13 +89,19 @@ later lease. A repeat acquisition that joins the live lease gets that lease's
 own reference.
 
 Closing a healthy lease seals the browser's storage state into the profile
-before the profile is free again. The seal is bounded: thirty seconds to
-finish the lease's in-flight action and read the state, thirty more for the
-browser to shut down. A close that cannot read the state in time closes the
-lease unsealed, as for an expired one, and logs only the phase. The write of
-state already read runs in a thread that no cancellation stops, so the
-profile stays reserved until that write has finished, even when the close
-itself was cancelled.
+before the profile is free again. The close is the service's own task, not
+the request's: a cancelled request leaves it running, and a retried close
+waits for it before answering. Reading the state is bounded to thirty seconds,
+covering the lease's in-flight action; a close that cannot read it in time
+closes the lease unsealed, as for an expired one. Neither the write of state
+already read nor the browser's shutdown is ever cut short, since cutting
+either would leave a write racing a later lease or a browser running with no
+handle to stop it. Each that outlasts thirty seconds is logged as stalled,
+with only its phase. Until the browser has stopped, the profile stays reserved
+and the browser counts against the service's capacity. A write that never
+returns holds the store's own lock, so no later lease of the profile could
+load it anyway; restarting the service, which drops every lease and
+reservation, recovers from it.
 
 ## Verification
 
@@ -105,10 +116,13 @@ switch interrupted in cleanup left behind, no retirement of a provider
 whose replacement failed to load, and release of a lease whose acquisition
 answer was lost when its run is released, ends, or gives way to the next run.
 Service contract tests require a hung storage read to be bounded and free
-the profile, a started write to keep the profile until it lands, a retried
-close to spare a later lease of the same attempt, and an attempt release to
-close the lease, fence an acquisition still in flight, and refuse a caller
-that does not own the profile. An HTTP contract test covers the release route
+the profile, a started write to keep the profile until it lands, a slow
+browser shutdown never to be cut short, a cancelled close still to finish and
+a retried one to wait for it, a retried close to spare a later lease of the
+same attempt, and an attempt release to close the lease, fence an acquisition
+still in flight, admit a new request of the attempt, and refuse a caller that
+does not own the profile. Provider tests require another run to be refused,
+not to release, a live run's unanswered attempt. An HTTP contract test covers the release route
 and its idempotency key. The policy tests require no
 attempt after the deadline and no cut of a started one. A service test
 requires the stage record. No production run has exercised this yet.

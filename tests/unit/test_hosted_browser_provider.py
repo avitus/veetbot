@@ -901,6 +901,39 @@ async def test_a_lease_whose_acquire_answer_was_lost_is_released_when_its_attemp
     assert provider.holds_lease is (ending == "next_run")
 
 
+async def test_another_run_never_releases_a_live_runs_unanswered_attempt(
+    tmp_path: Path,
+) -> None:
+    """The live run's lease may exist; only that run's own end may release it."""
+    hosted = await hosted_service(tmp_path)
+    states = {RUN_ID: BrowserRunState.RUNNING, OTHER_RUN_ID: BrowserRunState.RUNNING}
+    provider = ready_provider(hosted.sessions, now=hosted.now, run_state=run_states(states))
+    hosted.sessions.lose.add("acquire")
+    with pytest.raises(BrowserProviderError):
+        await provider.bind_execution(call_at(NOW))
+
+    with pytest.raises(BrowserProviderError) as refused:
+        await provider.bind_execution(call_at(NOW, run_id=OTHER_RUN_ID))
+    await provider.bind_execution(call_at(NOW))
+    observation = await provider.navigate("https://example.org/lesson")
+
+    assert refused.value.reason_code == "tool.browser.profile_unavailable"
+    assert observation.url == "https://example.org/lesson"
+    assert len(hosted.runtimes) == 1 and not hosted.runtimes[0].closed
+
+
+async def test_an_unanswered_attempt_names_its_run_for_cross_session_release(
+    tmp_path: Path,
+) -> None:
+    hosted = await hosted_service(tmp_path)
+    provider = ready_provider(hosted.sessions, now=hosted.now)
+    hosted.sessions.lose.add("acquire")
+    with pytest.raises(BrowserProviderError):
+        await provider.bind_execution(call_at(NOW))
+
+    assert provider.lease_run_id == RUN_ID
+
+
 @pytest.mark.parametrize("failure", ["service_restart", "lost_answer"])
 async def test_hosted_provider_drops_a_lease_it_can_no_longer_trust(
     tmp_path: Path,
