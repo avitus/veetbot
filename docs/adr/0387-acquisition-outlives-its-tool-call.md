@@ -106,7 +106,10 @@ and a release waits for it, until it has stopped; a profile invalidated meanwhil
 keeps that close's reservation. A close or release whose save failed, or whose
 state read missed its deadline, answers `409 tool.browser.profile_not_saved`
 once its browser has stopped, and so does a retry of it for an hour counted
-from that stop, however many other saves fail meanwhile; the worker reports it once and does not retry, since
+from that stop, however many other saves fail meanwhile, for a worker that
+says, with `X-Veetbot-Browser-Close-Outcome: 1`, that it reports it once (a
+worker from before this decision has its retry answered as closed, as it
+was, so its cleanup queue settles); the worker reports it once and does not retry, since
 the discarded state cannot be recovered, and the next acquisition's session
 verification decides whether the saved material still signs in. A session
 close closes every binding whatever one reports, and raises the first failure
@@ -132,7 +135,9 @@ named first, so a restored image is named again with no restart, and an image
 rolled back alone keeps serving, with leases whose answer was lost ending at
 expiry as before. A browser that has not started in
 sixty seconds is stopped and the acquisition fails as retryable, so a hung
-launch frees the profile and its capacity. A new
+launch frees the profile and its capacity. A repeat of a name whose first request is still in flight is answered as
+retryable, not refused, since that request may yet publish: the worker keeps
+the name owed, and a retry once the first has answered joins its lease. A new
 acquisition has a new name and is admitted, so a session that switches away
 from a profile and back within the same attempt can use it again. A refusal
 the service answered published no lease, so it owes no release. A release

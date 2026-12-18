@@ -143,6 +143,8 @@ class HostedBrowserSessionControlPlane:
             "Content-Type": "application/json",
             "X-Veetbot-Browser-Region-Coverage": "2",
             "X-Veetbot-Browser-Read-Navigation": "1",
+            # It reports a failed save once and never retries it (ADR-0387).
+            "X-Veetbot-Browser-Close-Outcome": "1",
         }
         if has_browser_progress_listener():
             headers["Accept"] = PROGRESS_MEDIA_TYPE

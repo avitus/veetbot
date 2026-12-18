@@ -1707,3 +1707,60 @@ async def test_a_browser_that_never_starts_is_a_retryable_answer_over_the_wire(
                     deadline_at=NOW + timedelta(minutes=5),
                 )
             assert failed.value.retryable
+
+
+@pytest.mark.parametrize("understands_outcome", [False, True])
+async def test_a_failed_save_is_repeated_only_to_a_worker_that_understands_it(
+    tmp_path: Path, understands_outcome: bool
+) -> None:
+    """A worker from before named closes clears its queue on a retry, as it did."""
+    services: list[HostedProfileSessionService] = []
+    transport = httpx.ASGITransport(app=full_app(tmp_path / "profiles", services=services))
+    async with httpx.AsyncClient(
+        transport=transport,
+        base_url="https://profiles.internal.example",
+    ) as http:
+        credentials = MappingCredentialResolver(
+            {"browser_profile_control_plane": OPAQUE_AUTH_VALUE}
+        )
+        provisioned = await HostedBrowserProfileControlPlane(
+            base_url="https://profiles.internal.example", credentials=credentials, client=http
+        ).provision(PROFILE_ID, principal(), ("https://example.org",))
+        sessions = HostedBrowserSessionControlPlane(
+            base_url="https://profiles.internal.example", credentials=credentials, client=http
+        )
+        lease = await sessions.acquire(
+            PROFILE_ID,
+            principal(),
+            provisioned.provider_ref,
+            run_id=RUN_ID,
+            attempt_number=1,
+            deadline_at=NOW + timedelta(minutes=5),
+        )
+        await sessions.navigate(lease.lease_ref, "https://example.org/lesson")
+
+        async def refused_write(*_args: object, **_kwargs: object) -> None:
+            raise OSError("disk full")
+
+        services[0]._store.write = refused_write  # type: ignore[method-assign, assignment]
+        digest = hashlib.sha256(lease.lease_ref.encode()).hexdigest()[:24]
+        headers = {
+            "Authorization": f"Bearer {OPAQUE_AUTH_VALUE}",
+            "Idempotency-Key": f"browser-session:{digest}:close",
+        }
+        if understands_outcome:
+            headers["X-Veetbot-Browser-Close-Outcome"] = "1"
+        answers = [
+            await http.post(
+                "/v1/browser-sessions:close", headers=headers, json={"lease_ref": lease.lease_ref}
+            )
+            for _ in range(2)
+        ]
+
+    assert answers[0].status_code == 409
+    assert answers[0].json()["error"]["code"] == "tool.browser.profile_not_saved"
+    if understands_outcome:
+        assert answers[1].status_code == 409
+        assert answers[1].json()["error"]["code"] == "tool.browser.profile_not_saved"
+    else:
+        assert answers[1].status_code == 204

@@ -625,7 +625,12 @@ def create_profile_service_app(
             rejected = _require_idempotency(request, expected)
             if rejected is not None:
                 return rejected
-            await sessions.close(payload.lease_ref)
+            # Only a worker that reports a failed save once is told it again
+            # on a retry (ADR-0387); an older one clears its queue on a retry.
+            await sessions.close(
+                payload.lease_ref,
+                repeat_unsaved=request.headers.get("X-Veetbot-Browser-Close-Outcome") == "1",
+            )
             return Response(status_code=204)
 
         @app.post("/v1/browser-sessions:release-acquisition", status_code=204, response_model=None)

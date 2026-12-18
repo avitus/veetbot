@@ -335,7 +335,10 @@ class HostedProfileSessionService:
                 if self._recently_released_locked(named):
                     raise BrowserProviderError("tool.browser.profile_unavailable", retryable=False)
                 if named in self._acquiring:
-                    raise ConflictError("browser acquisition is already in flight")
+                    # Its first request may still publish a lease, so the repeat
+                    # is no refusal: retried once that request has answered, it
+                    # joins the lease it published (ADR-0387).
+                    raise BrowserProviderError("tool.browser.provider_unavailable", retryable=True)
                 self._acquiring.add(named)
         try:
             return await self._acquire_once(
@@ -698,11 +701,15 @@ class HostedProfileSessionService:
                 sequence=state.sequence,
             )
 
-    async def close(self, lease_ref: str) -> None:
+    async def close(self, lease_ref: str, *, repeat_unsaved: bool = True) -> None:
         """Close a lease, sealing a healthy one; returns once the close has finished.
 
         The close runs as the service's own task: a request cancelled while it
-        runs leaves it running, and a retried close waits for the same one.
+        runs leaves it running, and a retried close waits for the same one. A
+        failed save is reported to the closes that waited for it and, when
+        ``repeat_unsaved``, to a retry for an hour. A worker from before
+        ADR-0387 does not ask for that: its retry of a finished close is
+        answered as closed, as it was, so its cleanup queue can settle.
         """
         answer_by = self._answer_deadline()
         async with self._locked_by(answer_by):
@@ -715,7 +722,7 @@ class HostedProfileSessionService:
             await self._answer_once_stopped((closing,), answer_by)
             saved = closing.result()
         async with self._locked_by(answer_by):
-            unsaved = not saved or self._unsaved_locked(key)
+            unsaved = not saved or (repeat_unsaved and self._unsaved_locked(key))
         if unsaved:
             raise BrowserProviderError("tool.browser.profile_not_saved", retryable=False)
 

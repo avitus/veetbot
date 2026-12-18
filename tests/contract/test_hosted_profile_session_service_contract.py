@@ -3539,13 +3539,31 @@ async def test_a_lease_being_closed_refuses_an_operation_still_queued_for_it(
         return await original_navigate(url)
 
     runtimes[0].navigate = counted_navigate  # type: ignore[method-assign]
+    validated, marked = asyncio.Event(), asyncio.Event()
+    original_require, original_close_locked = sessions._require_lease, sessions._close_locked
+
+    async def checked_require(lease_ref: str) -> Any:
+        found = await original_require(lease_ref)
+        validated.set()
+        return found
+
+    def checked_close_locked(*args: Any, **kwargs: Any) -> Any:
+        closing_task = original_close_locked(*args, **kwargs)
+        marked.set()
+        return closing_task
+
+    sessions._require_lease = checked_require  # type: ignore[method-assign]
+    sessions._close_locked = checked_close_locked  # type: ignore[method-assign]
     # An operation already running holds the lease lock.
     await state.lock.acquire()
-    queued = asyncio.create_task(sessions.navigate(lease.lease_ref, "https://example.org/x"))
-    await asyncio.sleep(0.05)
-    closing = asyncio.create_task(sessions.close(lease.lease_ref))
-    await asyncio.sleep(0.05)
-    state.lock.release()
+    try:
+        queued = asyncio.create_task(sessions.navigate(lease.lease_ref, "https://example.org/x"))
+        await asyncio.wait_for(validated.wait(), timeout=2)
+        closing = asyncio.create_task(sessions.close(lease.lease_ref))
+        await asyncio.wait_for(marked.wait(), timeout=2)
+        assert state.closed
+    finally:
+        state.lock.release()
 
     with pytest.raises(BrowserProviderError) as refused:
         await asyncio.wait_for(queued, timeout=2)
@@ -3601,3 +3619,39 @@ async def test_revocation_leaves_no_waiter_behind_when_it_answers(
         stopped.set()
         with suppress(BrowserProviderError):
             await asyncio.wait_for(acquiring, timeout=2)
+
+
+async def test_a_repeat_of_a_name_in_flight_is_answered_as_retryable(tmp_path: Path) -> None:
+    """Its first request may still publish: the repeat must not read as a refusal."""
+    lifecycle, sessions, runtimes, _times = services(tmp_path)
+    await provision(lifecycle)
+    original_factory = sessions._runtime_factory
+    starting, proceed = asyncio.Event(), asyncio.Event()
+
+    def slow_factory(tenant_id: str) -> Any:
+        runtime = original_factory(tenant_id)
+        original_start = runtime.start
+
+        async def slow_start(*args: Any, **kwargs: Any) -> None:
+            await original_start(*args, **kwargs)
+            starting.set()
+            await proceed.wait()
+
+        runtime.start = slow_start  # type: ignore[method-assign]
+        return runtime
+
+    sessions._runtime_factory = slow_factory
+    first = asyncio.create_task(_acquire_named(sessions, NAME_A))
+    await asyncio.wait_for(starting.wait(), timeout=2)
+    try:
+        with pytest.raises(BrowserProviderError) as repeated:
+            await _acquire_named(sessions, NAME_A)
+        assert repeated.value.reason_code == "tool.browser.provider_unavailable"
+        assert repeated.value.retryable
+    finally:
+        proceed.set()
+    lease = await asyncio.wait_for(first, timeout=2)
+    # Retried once the first has answered, the name joins the lease it published.
+    again = await _acquire_named(sessions, NAME_A)
+    assert again.lease_ref == lease.lease_ref
+    assert len(runtimes) == 1
