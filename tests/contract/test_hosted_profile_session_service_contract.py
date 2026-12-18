@@ -3151,8 +3151,10 @@ async def test_a_teardown_found_by_a_lease_check_never_holds_the_service_lock(
 
     assert not sessions._lock.locked()
     stop.set()
+    # A prompt shutdown ends the wait at once: its close can take the lock to finish.
     with pytest.raises(BrowserProviderError):
-        await checked
+        await asyncio.wait_for(checked, timeout=1)
+    assert sessions._closing == {}
 
 
 async def test_renewal_and_refused_actions_never_mark_a_lease_used(tmp_path: Path) -> None:
@@ -3655,3 +3657,46 @@ async def test_a_repeat_of_a_name_in_flight_is_answered_as_retryable(tmp_path: P
     again = await _acquire_named(sessions, NAME_A)
     assert again.lease_ref == lease.lease_ref
     assert len(runtimes) == 1
+
+
+async def test_a_cancel_shares_one_answer_bound_with_the_expiry_it_runs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Stalled expiry and a stalled sign-in stop never add up past the bound."""
+    bound = 0.5
+    monkeypatch.setattr("agent_core.browser_control_plane.sessions.CLOSE_ANSWER_SECONDS", bound)
+    lifecycle, sessions, runtimes, times = services(tmp_path)
+    await provision(lifecycle)
+    other = UUID(int=99552)
+    lifecycle._reference_factory = lambda: "opaque-other-session-reference-0000003"
+    provisioned = await lifecycle.provision(other, principal(), ("https://example.org",))
+    lease = await sessions.acquire(
+        other,
+        principal(),
+        provisioned.provider_ref,
+        run_id=RUN_ID,
+        attempt_number=1,
+        deadline_at=NOW + timedelta(minutes=1),
+    )
+    ceremony = await sessions.begin_authentication(
+        PROFILE_ID, principal(), PROVIDER_REF, login_url="https://example.org/login"
+    )
+    stop = asyncio.Event()
+    for runtime in runtimes:
+        original_close = runtime.close
+
+        async def stalled_close(original: Any = original_close) -> None:
+            await stop.wait()
+            await original()
+
+        runtime.close = stalled_close  # type: ignore[method-assign]
+    times[0] = lease.expires_at + timedelta(seconds=1)
+    began = asyncio.get_running_loop().time()
+    try:
+        with pytest.raises(BrowserProviderError) as unfinished:
+            await asyncio.wait_for(sessions.cancel_authentication(ceremony.id, principal()), 5)
+        elapsed = asyncio.get_running_loop().time() - began
+        assert unfinished.value.retryable
+        assert elapsed < bound * 1.6
+    finally:
+        stop.set()

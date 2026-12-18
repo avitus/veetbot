@@ -170,7 +170,7 @@ revocation that has waited twenty-five seconds, inside the worker's own
 thirty-second read, answers as retryable while the close runs on; a retry
 waits for the same close, so each request ends in bounded time and none
 confirms a stop that has not happened. Waiting for the service lock counts
-against the same bound. A sign-in's browser stops the same way, as the
+against the same bound, and so does the expiry a cancelled sign-in runs first. A sign-in's browser stops the same way, as the
 service's own task outside the lock, counted against capacity with its profile
 reserved until it has stopped. Every teardown, expiry included, waits for an
 operation already admitted on the lease, so work that reached the site is

@@ -1410,8 +1410,9 @@ class HostedProfileSessionService:
         ceremony_id: UUID,
         principal: Principal,
     ) -> BrowserAuthenticationView:
-        await self._expire()
+        # Expiry and the cancel itself share one bound for the answer.
         answer_by = self._answer_deadline()
+        await self._expire(answer_by)
         async with self._locked_by(answer_by):
             terminal = self._owned_terminal_ceremony(ceremony_id, principal)
             if terminal is None:
@@ -1792,9 +1793,11 @@ class HostedProfileSessionService:
             await self._stopped_within((closing,))
         raise BrowserProviderError("tool.browser.profile_unavailable", retryable=False)
 
-    async def _expire(self) -> None:
+    async def _expire(self, answer_by: float | None = None) -> None:
+        """Close what has expired; a request's own answer bound, when given, counts."""
+
         closes: list[asyncio.Future[Any]] = []
-        async with self._lock:
+        async with self._lock if answer_by is None else self._locked_by(answer_by):
             now = self._now()
             for key, lease_state in tuple(self._leases.items()):
                 if lease_state.expires_at <= now:
@@ -1822,7 +1825,7 @@ class HostedProfileSessionService:
                     self._terminal_ceremonies.pop(ceremony_id, None)
         # An expired lease's profile stays reserved until its browser stops, so
         # the operation that found it need not wait for longer than the bound.
-        await self._stopped_within(tuple(closes))
+        await self._stopped_within(tuple(closes), answer_by)
 
     def _lease_for_profile(self, profile_id: UUID) -> _LeaseState | None:
         return next(
