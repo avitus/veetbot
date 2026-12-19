@@ -130,8 +130,9 @@ class _PendingAcquisition:
 class _Unanswered:
     """An attempt's acquisitions that ended with no answer; the service may hold a lease.
 
-    A later one may have joined the lease an earlier one started, and the
-    newest name holds a lease it joined, so releasing earlier names spares it;
+    A later one may have joined the lease an earlier one started, and every
+    name that joined holds it until the last is released, so releasing earlier
+    names spares it;
     a reattached attempt hands its earlier names on to be released.
     """
 
@@ -159,6 +160,13 @@ class _Unanswered:
     def settled_by(self, now: datetime) -> bool:
         # No lease of it can outlive the longest lease lifetime (ADR-0387).
         return now >= self.started_at + timedelta(seconds=MAXIMUM_BROWSER_LEASE_LIFETIME_SECONDS)
+
+    def reported_by(self, now: datetime) -> bool:
+        # The service reports a failed save for an hour after its browser
+        # stopped, which is at most a lease lifetime after it began (ADR-0387).
+        return now >= self.started_at + timedelta(
+            seconds=2 * MAXIMUM_BROWSER_LEASE_LIFETIME_SECONDS
+        )
 
 
 @dataclass
@@ -236,7 +244,7 @@ class HostedBrowserProvider:
             or bool(self._unclosed)
             or self._pending is not None
             or (self._uncertain is not None and not self._uncertain.settled_by(self._now()))
-            or any(not entry.settled_by(self._now()) for entry in self._unreleased)
+            or any(not entry.reported_by(self._now()) for entry in self._unreleased)
         )
 
     def allows(self, url: str) -> bool:
@@ -336,8 +344,8 @@ class HostedBrowserProvider:
             if self._uncertain is not None and self._attempt_of(self._uncertain) == scope:
                 # The attempt reattached: its lease is known again. Its earlier
                 # names are still released, since one may yet be on its way and
-                # publish later; the newest name holds the lease it joined, so
-                # releasing an earlier one spares it (ADR-0387).
+                # publish later; the newest name still holds the lease it
+                # joined, so releasing an earlier one spares it (ADR-0387).
                 self._retire_uncertain_locked()
             self._lease = lease
             self._lease_scope = scope
@@ -413,11 +421,11 @@ class HostedBrowserProvider:
         """Owe the close of a lease no call was ever handed (ADR-0387).
 
         A lease the service took by name is released by that name, never by
-        its reference: a later binding of the same attempt may join that lease
-        and take it over, and then the name no longer holds it while the
-        reference still would. A service that took no name, as an image rolled
-        back to before named acquisitions, holds nothing by it, so the
-        answered reference is closed instead.
+        its reference: a later binding of the same attempt may join that lease,
+        and releasing the name then only takes its hold away, where closing
+        the reference would end the page the joiner uses. A service that took
+        no name, as an image rolled back to before named acquisitions, holds
+        nothing by it, so the answered reference is closed instead.
         """
 
         if pending.acquisition_id is not None and lease.acquired_by_name:
@@ -813,8 +821,8 @@ class HostedBrowserProvider:
                 return
             self._unclosed.pop(0)
         now = self._now()
-        # A release no lease can still need is over, whatever its outcome.
-        self._unreleased = [entry for entry in self._unreleased if not entry.settled_by(now)]
+        # A release whose outcome the service can no longer report is over.
+        self._unreleased = [entry for entry in self._unreleased if not entry.reported_by(now)]
         while self._unreleased:
             entry = self._unreleased[0]
             if isinstance(self._sessions, BrowserAcquisitionReleaser):

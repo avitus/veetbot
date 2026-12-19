@@ -420,12 +420,13 @@ class HostedProfileSessionService:
                 # been lost, is that attempt's lease whatever horizon it asks for.
                 if replace(existing.scope, expires_at=expires_at) != scope:
                     raise ConflictError("browser profile already has an active lease")
-                # The newest acquisition holds the lease: releasing an earlier
-                # name, perhaps a retired binding's, spares it. An unnamed one
-                # leaves no name holding it at all.
+                # Every name that joined holds the lease, and it closes when the
+                # last of them is released: a late request of a retired name
+                # never takes the page from the name that adopted it. An unnamed
+                # join leaves no name holding it at all (ADR-0387).
                 if named is not None:
                     self._see_name_locked(named)
-                existing.acquisitions = set() if named is None else {named}
+                existing.acquisitions = set() if named is None else {*existing.acquisitions, named}
                 return BrowserLease(
                     lease_ref=existing.lease_ref,
                     expires_at=existing.expires_at,
@@ -945,8 +946,8 @@ class HostedProfileSessionService:
         The name is a value only the acquiring caller made, so it is its
         authority, as a lease reference is (ADR-0387). The caller never read
         the answer, so it may hold no reference to a lease the service
-        published. Only the lease that name holds is closed: a later
-        acquisition that joins it takes it over. A close already running for
+        published. Only the lease that name holds is closed, and only once no
+        other name that joined it still holds it. A close already running for
         it is waited for, so a retried release never answers early. A request
         of that name in flight publishes no lease. An unknown name sent under
         this instance's token is answered as released: there is nothing it
@@ -956,21 +957,9 @@ class HostedProfileSessionService:
         named = self._acquisition_digest(acquisition_id)
         answer_by = self._answer_deadline()
         async with self._locked_by(answer_by):
-            if not self._can_remember_release_locked(named):
-                # Every kept release still keeps a request out: refused before
-                # any effect, so the caller keeps the release owed and retries.
-                raise BrowserProviderError("tool.browser.provider_unavailable", retryable=True)
-            if named in self._acquiring:
-                # Never forgotten while it runs, whatever its hour.
-                self._fenced.add(named)
-            self._remember_release_locked(named)
-            # A browser this name is still starting has loaded the session: the
-            # release ends that start and answers once its browser has stopped.
             start = self._starts_by_name.get(named)
-            if start is not None:
-                start[1].set()
             # Found and closed under one hold of the lock, so no acquisition can
-            # join the lease, and take it over, between the two.
+            # join the lease between the two.
             held = next(
                 (
                     (key, state)
@@ -979,26 +968,48 @@ class HostedProfileSessionService:
                 ),
                 None,
             )
+            closing = next(
+                (
+                    task
+                    for state, task, _sealing in self._closing.values()
+                    if named in state.acquisitions
+                ),
+                None,
+            )
+            arrived = (
+                named in self._acquiring
+                or start is not None
+                or held is not None
+                or closing is not None
+            )
+            if not arrived and not self._can_remember_release_locked(named):
+                # Only a kept release keeps this request out, and every kept one
+                # still keeps another's out: refused before any effect, so the
+                # caller keeps the release owed and retries. A name that has
+                # arrived is never refused: its browser is closed as below.
+                raise BrowserProviderError("tool.browser.provider_unavailable", retryable=True)
+            if named in self._acquiring:
+                # Never forgotten while it runs, whatever its hour.
+                self._fenced.add(named)
+            if self._can_remember_release_locked(named):
+                self._remember_release_locked(named)
+            # A browser this name is still starting has loaded the session: the
+            # release ends that start and answers once its browser has stopped.
+            if start is not None:
+                start[1].set()
             kept = None if keep_lease_ref is None else self._lookup_digest(keep_lease_ref)
-            if held is not None and kept is not None and hmac.compare_digest(held[0], kept):
-                # The caller still uses this lease, which a delayed request of
-                # this name joined late: the name loses its hold, the page stays.
+            if held is not None and (
+                len(held[1].acquisitions) > 1
+                or (kept is not None and hmac.compare_digest(held[0], kept))
+            ):
+                # Another name still holds this lease, or the caller still uses
+                # it: the name loses its hold and the page stays (ADR-0387).
                 held[1].acquisitions.discard(named)
                 held = None
-                closing = None
             elif held is not None:
                 # Saved only if some operation used it: an earlier holder of a
                 # lease this name joined may have (ADR-0387).
                 closing = self._close_locked(*held)
-            else:
-                closing = next(
-                    (
-                        task
-                        for state, task, _sealing in self._closing.values()
-                        if named in state.acquisitions
-                    ),
-                    None,
-                )
         if start is not None:
             waiter = asyncio.ensure_future(start[0].wait())
             try:

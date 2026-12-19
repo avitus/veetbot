@@ -649,8 +649,9 @@ random `acquisition_id` that only its caller holds, which the service records on
 the lease it answers with. A caller whose acquisition answer never arrived holds
 no reference; once that attempt's run has ended or given the provider up, it
 releases the acquisition by its name. The service closes only the lease that name
-holds (an acquisition that joins a live lease takes it over, and an unnamed one
-leaves no name holding it; a release that names, as `keep_lease_ref`, the
+holds (an acquisition that joins a live lease is one more name holding it, the
+lease closing once the last is released, and an unnamed one leaves no name
+holding it; a release that names, as `keep_lease_ref`, the
 lease its caller still uses only takes the name's hold off that lease) and answers once
 that close has finished. A close saves the profile only if some operation used
 the lease, and answers `409 tool.browser.profile_not_saved`, as does a retry of

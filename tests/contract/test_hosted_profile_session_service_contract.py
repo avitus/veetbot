@@ -2804,7 +2804,7 @@ async def test_a_retried_release_never_closes_a_later_lease_of_the_attempt(
     assert observation.url == "https://example.org/lesson"
 
 
-async def test_releasing_a_joining_acquisition_closes_the_lease_it_joined(
+async def test_a_joined_lease_closes_once_every_name_holding_it_is_released(
     tmp_path: Path,
 ) -> None:
     lifecycle, sessions, runtimes, _times = services(tmp_path)
@@ -2813,6 +2813,8 @@ async def test_releasing_a_joining_acquisition_closes_the_lease_it_joined(
     joined = await _acquire_named(sessions, NAME_B)
 
     await sessions.release_acquisition(NAME_B)
+    assert not runtimes[0].closed
+    await sessions.release_acquisition(NAME_A)
 
     assert runtimes[0].closed
     with pytest.raises(BrowserProviderError):
@@ -3002,6 +3004,43 @@ async def test_no_other_release_displaces_one_whose_request_is_still_on_its_way(
     assert runtimes == []
 
 
+async def test_a_full_release_table_never_blocks_closing_a_live_browser(
+    tmp_path: Path,
+) -> None:
+    """The bound protects requests still on their way, not a name holding a browser."""
+    lifecycle, sessions, runtimes, _times = services(tmp_path)
+    await provision(lifecycle)
+    await _acquire_named(sessions, NAME_A)
+    for index in range(MAXIMUM_REMEMBERED_RELEASES):
+        await sessions.release_acquisition(
+            f"unrelated-acquisition-{index:032d}", issued_under=sessions.serving_instance
+        )
+
+    await sessions.release_acquisition(NAME_A, issued_under=sessions.serving_instance)
+
+    assert all(runtime.closed for runtime in runtimes)
+    assert sessions._leases == {}
+
+
+async def test_a_late_join_by_an_earlier_name_never_takes_the_page_from_its_holder(
+    tmp_path: Path,
+) -> None:
+    """A retired worker's delayed request joins the lease; releasing its name spares it."""
+    lifecycle, sessions, runtimes, _times = services(tmp_path)
+    await provision(lifecycle)
+    adopted = await _acquire_named(sessions, NAME_B)
+    await _acquire_named(sessions, NAME_A)
+
+    # The retired worker never heard an answer, so it names no lease to keep.
+    await sessions.release_acquisition(NAME_A, issued_under=sessions.serving_instance)
+
+    observation = await sessions.navigate(adopted.lease_ref, "https://example.org/lesson")
+    assert observation.url == "https://example.org/lesson"
+    assert not any(runtime.closed for runtime in runtimes)
+    await sessions.release_acquisition(NAME_B, issued_under=sessions.serving_instance)
+    assert all(runtime.closed for runtime in runtimes)
+
+
 async def test_a_release_never_closes_a_lease_taken_over_after_it_chose(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -3090,6 +3129,7 @@ async def test_releasing_a_used_lease_it_joined_still_saves_the_profile(tmp_path
     writes = record_writes(sessions)
 
     await sessions.release_acquisition(NAME_B)
+    await sessions.release_acquisition(NAME_A)
 
     assert len(writes) == 1
 

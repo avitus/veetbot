@@ -961,8 +961,10 @@ async def test_a_second_unanswered_acquisition_of_an_attempt_keeps_the_first(
     assert len(hosted.runtimes) == 1 and not hosted.runtimes[0].closed
 
 
-async def test_an_owed_release_ends_once_no_lease_could_outlive_it(tmp_path: Path) -> None:
-    """A release the service cannot take is not owed forever."""
+async def test_an_owed_release_ends_once_the_service_could_no_longer_report_it(
+    tmp_path: Path,
+) -> None:
+    """A release the service cannot take is not owed forever, only while it could answer."""
     hosted = await hosted_service(tmp_path)
     provider = ready_provider(hosted.sessions, now=hosted.now)
     hosted.sessions.lose.add("acquire")
@@ -974,6 +976,10 @@ async def test_an_owed_release_ends_once_no_lease_could_outlive_it(tmp_path: Pat
     assert provider.holds_lease
 
     hosted.clock[0] = NOW + timedelta(hours=1, seconds=1)
+    await provider.maintain_leases()
+    # The lease is gone, but a failed save of it is still reported for an hour.
+    assert provider.holds_lease
+    hosted.clock[0] = NOW + timedelta(hours=2, seconds=1)
     await provider.maintain_leases()
 
     assert not provider.holds_lease
@@ -2161,6 +2167,22 @@ async def test_an_answer_the_worker_could_not_read_still_releases_its_name(
 
     assert len(hosted.sessions.releases) == 1
     assert hosted.sessions.service._leases == {}
+
+
+async def test_a_release_is_still_asked_while_the_service_can_report_its_save(
+    tmp_path: Path,
+) -> None:
+    """Past the lease's own hour the service still holds a failed save's outcome."""
+    hosted = await hosted_service(tmp_path)
+    provider = ready_provider(hosted.sessions, now=hosted.now)
+    hosted.sessions.lose.add("acquire")
+    with pytest.raises(BrowserProviderError):
+        await provider.bind_execution(call_at(NOW))
+    hosted.clock[0] = NOW + timedelta(minutes=61)
+
+    await provider.release_run(RUN_ID)
+
+    assert len(hosted.sessions.releases) == 1
 
 
 async def test_releasing_an_earlier_name_never_closes_the_page_a_retry_adopted(

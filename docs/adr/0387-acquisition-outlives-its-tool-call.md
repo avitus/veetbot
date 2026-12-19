@@ -67,9 +67,12 @@ kept request was cancelled after the service published it, has no reference
 on the provider's side. So each acquisition carries a name: a random value
 the provider makes and sends with it, as `acquisition_id`, that only it holds.
 The service records the name on the lease that acquisition is answered with.
-A repeat that joins a live lease takes it over: the lease answers to the
-newest name alone, or to no name when the joining request carried none, so a
-retired binding's release of an earlier name spares the binding that joined.
+A repeat that joins a live lease is added to the names holding it, and the
+lease closes when the last of them is released; a joining request that carried
+no name leaves no name holding it. So a retired binding's release of an
+earlier name spares the binding that joined, and a late request of a retired
+worker's name joining after a replacement adopted the lease never takes the
+page from it, though that worker never heard which lease to keep.
 An acquisition's request may be read for sixty-five seconds, past the
 client's ordinary thirty, so a browser start that takes its full minute is
 still answered before the worker's own sixty-second ceiling ends it. The
@@ -85,10 +88,11 @@ token it was sent under when one was known, and `keep_lease_ref` only when the
 attempt still uses a lease, as below. A call that
 reattaches under a new name does not settle the earlier ones, since one may
 still be on its way and publish later; they are released all the same, which
-spares the lease the newest name took over. Should a delayed earlier request
-join that lease late and take it back, the release names the lease the attempt
-still uses, as `keep_lease_ref`, and the service then only takes the name's hold
-away, so cleaning up an earlier request never closes the page a retry adopted. Each release
+spares the lease the newest name holds. A release that names the lease the
+attempt still uses, as `keep_lease_ref`, also only takes the name's hold away,
+so cleaning up an earlier request never closes the page a retry adopted. The
+worker keeps a release owed for two hours from its send, the lease's hour and
+the hour after a stop for which the service still reports a failed save. Each release
 also names, as `issued_under`, the service instance its name was sent under:
 the token in the `X-Veetbot-Browser-Instance` header of the last answer the
 worker had read, kept name by name. No clock is compared. A name the answering
@@ -119,7 +123,9 @@ ends. A release is also remembered for a request of that name still on its
 way, each for its hour and at most 256 of them, so the state any bearer holder
 can make the service keep is fixed, and finding a name costs a look-up, not a
 scan. A kept release is never dropped before its hour: once 256 are kept, a
-release of any other name is refused as retryable before it has any effect,
+release of any other name that has not arrived, that holds no lease, starts no
+browser and has no close running, is refused as retryable before it has any
+effect, while a name that has arrived is always closed,
 and the worker keeps it owed, so no caller's releases can let another's
 delayed request back in. An unknown name sent under the answering instance's token
 is answered as released, so a profile removed since never leaves a release
