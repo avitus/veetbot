@@ -1163,10 +1163,13 @@ class HostedProfileSessionService:
         """Keep a release for a request still on its way, for its hour.
 
         The caller has checked there is room: a kept release is never dropped
-        early, so no other caller's releases can let its request back in.
+        early, so no other caller's releases can let its request back in, and
+        a retry never extends it.
         """
 
-        self._released_acquisitions.pop(named, None)
+        if named in self._released_acquisitions:
+            # A retry keeps the hour of the first release, never a new one.
+            return
         self._released_acquisitions[named] = self._now() + timedelta(
             seconds=MAXIMUM_LEASE_LIFETIME_SECONDS
         )

@@ -117,8 +117,8 @@ new name past that bound is refused, retryably and before any effect, with
 still be asked about. Forgetting one once those hours are over changes its
 token, so a forgotten name is never confirmed either. Only an owned acquisition the service admitted
 is kept, so a refused request never moves the token another caller's release
-is judged by. A released name is kept two hours from its first release, and a
-repeat of the release never extends that, so the released names kept are only
+is judged by. A released name is kept two hours from its first release, and its
+release record an hour from that release; a retry extends neither, so the released names kept are only
 those admitted in the hours before, which the 4,096-name bound limits. A close
 by reference answered without an instance token, once the worker has heard
 one, came from an image rolled back past this contract, whose `204` confirms
@@ -154,8 +154,10 @@ meant for it can never close a successor. Across a restart the same holds for a
 caller that repeats a name: the repeat carries, as `issued_under`, the instance
 token it last heard before it first sent the name, and an instance that never
 saw the name refuses it unless that token is its own, since an earlier instance
-may have bound it. The worker never repeats a name, and a repeat without the
-field is taken as a first request;
+may have bound it. The worker never repeats a name; the hosted-session client
+keeps the token it heard before each of its last 256 names was first sent and
+sends that one, never a later token, on a repeat. A repeat without the field is
+taken as a first request;
 and the worker keeps it owed, so no caller's releases can let another's
 delayed request back in. An unknown name sent under the answering instance's token
 is answered as released, so a profile removed since never leaves a release

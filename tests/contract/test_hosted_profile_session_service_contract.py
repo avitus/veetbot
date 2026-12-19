@@ -4361,3 +4361,17 @@ async def test_repeating_a_release_never_extends_how_long_it_is_kept(tmp_path: P
     times[0] = NOW + timedelta(hours=2, seconds=1)
     sessions._forget_old_unsaved_locked()
     assert len(sessions._released_seen) == 0
+
+
+async def test_retrying_a_release_never_extends_its_hour(tmp_path: Path) -> None:
+    """A kept release is kept an hour from its first request, however often retried."""
+    lifecycle, sessions, _runtimes, times = services(tmp_path)
+    await provision(lifecycle)
+    await _acquire_named(sessions, NAME_A)
+    await sessions.release_acquisition(NAME_A, issued_under=sessions.serving_instance)
+    times[0] = NOW + timedelta(minutes=59)
+    await sessions.release_acquisition(NAME_A, issued_under=sessions.serving_instance)
+
+    times[0] = NOW + timedelta(hours=1, seconds=1)
+    sessions._forget_old_releases_locked()
+    assert len(sessions._released_acquisitions) == 0

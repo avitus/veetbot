@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+from collections import OrderedDict
 from collections.abc import Mapping
 from datetime import datetime
 from typing import Any
@@ -98,6 +99,8 @@ class _RequestNotTakenError(BrowserProviderError):
 # of up to sixty seconds and its verification included, so its read timeout
 # outlasts the client's ordinary one; the worker's own ceiling ends it first.
 ACQUISITION_READ_SECONDS = 65.0
+# Names whose first token this client keeps, so a repeat sends that token.
+FIRST_SENT_NAMES_LIMIT = 256
 
 
 class HostedBrowserSessionControlPlane:
@@ -115,6 +118,8 @@ class HostedBrowserSessionControlPlane:
         self._credentials = credentials
         self._client = client
         self._serving_instance: str | None = None
+        # The token last heard before each name was first sent (ADR-0387).
+        self._first_sent_under: OrderedDict[str, str | None] = OrderedDict()
 
     @property
     def serving_instance(self) -> str | None:
@@ -240,10 +245,24 @@ class HostedBrowserSessionControlPlane:
         }
         key = f"browser-session:{profile_id}:{run_id}:{attempt_number}:acquire"
         if acquisition_id is not None:
+            named = _private_ref_digest(acquisition_id)
+            if named in self._first_sent_under:
+                # A repeat names the instance its name was first sent under, so
+                # an instance that never saw it binds it to no lease of its own.
+                first_sent_under = self._first_sent_under[named]
+            else:
+                first_sent_under = None
+                self._first_sent_under[named] = self._serving_instance
+                while len(self._first_sent_under) > FIRST_SENT_NAMES_LIMIT:
+                    self._first_sent_under.popitem(last=False)
             try:
                 result = await self._post(
                     "/v1/browser-sessions:acquire",
-                    payload={**payload, "acquisition_id": acquisition_id},
+                    payload={
+                        **payload,
+                        "acquisition_id": acquisition_id,
+                        **({} if first_sent_under is None else {"issued_under": first_sent_under}),
+                    },
                     response_model=BrowserLease,
                     idempotency_key=key,
                     read_seconds=ACQUISITION_READ_SECONDS,

@@ -1904,3 +1904,47 @@ async def test_a_repeated_acquire_first_sent_to_another_instance_is_refused(
 
     assert response.status_code == 409
     assert response.json()["error"]["code"] == "tool.browser.profile_unavailable"
+
+
+async def test_a_repeated_acquire_names_the_instance_its_name_was_first_sent_under() -> None:
+    """The adapter keeps each name's first token, never the one heard since."""
+    acquires: list[dict[str, Any]] = []
+
+    def answered(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/v1/browser-sessions:renew":
+            return httpx.Response(
+                200,
+                headers={"X-Veetbot-Browser-Instance": "first-instance.0"},
+                json={
+                    "lease_ref": "lease-" + "a" * 32,
+                    "expires_at": (NOW + timedelta(minutes=5)).isoformat(),
+                    "sequence": 0,
+                },
+            )
+        assert request.url.path == "/v1/browser-sessions:acquire"
+        acquires.append(json.loads(request.content))
+        return httpx.Response(503, headers={"X-Veetbot-Browser-Instance": "later-instance.0"})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(answered)) as http:
+        sessions = HostedBrowserSessionControlPlane(
+            base_url="https://profiles.internal.example",
+            credentials=MappingCredentialResolver(
+                {"browser_profile_control_plane": OPAQUE_AUTH_VALUE}
+            ),
+            client=http,
+        )
+        await sessions.renew("lease-" + "a" * 32, deadline_at=NOW + timedelta(minutes=5))
+        for _ in range(2):
+            with pytest.raises(BrowserProviderError):
+                await sessions.acquire(
+                    PROFILE_ID,
+                    principal(),
+                    "provider-ref",
+                    run_id=RUN_ID,
+                    attempt_number=1,
+                    deadline_at=NOW + timedelta(minutes=5),
+                    acquisition_id="acquisition-" + "u" * 32,
+                )
+
+    assert "issued_under" not in acquires[0]
+    assert acquires[1].get("issued_under") == "first-instance.0"
