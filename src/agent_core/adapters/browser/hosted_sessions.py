@@ -135,6 +135,7 @@ class HostedBrowserSessionControlPlane:
         payload: Mapping[str, object],
         response_model: type[BaseModel] | None,
         idempotency_key: str | None = None,
+        answered_under: list[str | None] | None = None,
         read_seconds: float | None = None,
     ) -> BaseModel | None:
         """Send once, admit bounded diagnostics, and preserve JSON or streamed result semantics."""
@@ -175,6 +176,8 @@ class HostedBrowserSessionControlPlane:
             ) as response:
                 status = response.status_code
                 instance = response.headers.get(BROWSER_INSTANCE_HEADER)
+                if answered_under is not None:
+                    answered_under.append(instance or None)
                 if instance:
                     # The instance that answered, sent with each name (ADR-0387).
                     self._serving_instance = instance
@@ -372,12 +375,20 @@ class HostedBrowserSessionControlPlane:
     @browser_phase_call("cleanup", "orchestrator")
     async def close(self, lease_ref: str) -> None:
         digest = _private_ref_digest(lease_ref)
+        heard = self._serving_instance
+        answered_under: list[str | None] = []
         await self._post(
             "/v1/browser-sessions:close",
             payload={"lease_ref": lease_ref},
             response_model=None,
             idempotency_key=f"browser-session:{digest}:close",
+            answered_under=answered_under,
         )
+        if heard is not None and answered_under and answered_under[0] is None:
+            # A service that named its instance answered before, and this close
+            # was answered by an image that names none: rolled back past the
+            # outcome contract, its 204 confirms no save (ADR-0387).
+            raise BrowserProviderError("tool.browser.profile_not_saved", retryable=False)
 
     @browser_phase_call("cleanup", "orchestrator")
     async def release_acquisition(

@@ -1833,3 +1833,74 @@ async def test_a_rolled_back_service_never_confirms_a_release_owed_by_a_named_on
             )
 
     assert owed.value.reason_code == "tool.browser.profile_not_saved"
+
+
+async def test_a_rolled_back_service_never_confirms_a_close_by_reference() -> None:
+    """A close answered by an image that names no instance, after one that did, is unconfirmed."""
+
+    def answered(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/v1/browser-sessions:renew":
+            return httpx.Response(
+                200,
+                headers={"X-Veetbot-Browser-Instance": "instance-that-took-names.0"},
+                json={
+                    "lease_ref": "lease-" + "a" * 32,
+                    "expires_at": (NOW + timedelta(minutes=5)).isoformat(),
+                    "sequence": 0,
+                },
+            )
+        assert request.url.path == "/v1/browser-sessions:close"
+        return httpx.Response(204)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(answered)) as http:
+        sessions = HostedBrowserSessionControlPlane(
+            base_url="https://profiles.internal.example",
+            credentials=MappingCredentialResolver(
+                {"browser_profile_control_plane": OPAQUE_AUTH_VALUE}
+            ),
+            client=http,
+        )
+        # No instance heard yet: an old image's close is taken as it always was.
+        await sessions.close("lease-" + "b" * 32)
+        await sessions.renew("lease-" + "a" * 32, deadline_at=NOW + timedelta(minutes=5))
+        with pytest.raises(BrowserProviderError) as unconfirmed:
+            await sessions.close("lease-" + "a" * 32)
+
+    assert unconfirmed.value.reason_code == "tool.browser.profile_not_saved"
+
+
+async def test_a_repeated_acquire_first_sent_to_another_instance_is_refused(
+    tmp_path: Path,
+) -> None:
+    """The route passes a repeat's `issued_under` to the service, which binds no lease."""
+    transport = httpx.ASGITransport(app=full_app(tmp_path / "profiles"))
+    async with httpx.AsyncClient(
+        transport=transport, base_url="https://profiles.internal.example"
+    ) as http:
+        credentials = MappingCredentialResolver(
+            {"browser_profile_control_plane": OPAQUE_AUTH_VALUE}
+        )
+        provisioned = await HostedBrowserProfileControlPlane(
+            base_url="https://profiles.internal.example", credentials=credentials, client=http
+        ).provision(PROFILE_ID, principal(), ("https://example.org",))
+        response = await http.post(
+            "/v1/browser-sessions:acquire",
+            headers={
+                "Authorization": f"Bearer {OPAQUE_AUTH_VALUE}",
+                "Idempotency-Key": f"browser-session:{PROFILE_ID}:{RUN_ID}:1:acquire",
+            },
+            json={
+                "profile_id": str(PROFILE_ID),
+                "provider_ref": provisioned.provider_ref,
+                "run_id": str(RUN_ID),
+                "attempt_number": 1,
+                "deadline_at": (NOW + timedelta(minutes=5)).isoformat(),
+                "tenant_id": principal().tenant_id,
+                "principal_id": principal().principal_id,
+                "acquisition_id": "acquisition-" + "t" * 32,
+                "issued_under": "an-earlier-instance.0",
+            },
+        )
+
+    assert response.status_code == 409
+    assert response.json()["error"]["code"] == "tool.browser.profile_unavailable"

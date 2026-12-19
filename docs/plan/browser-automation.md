@@ -666,7 +666,12 @@ of a name the instance has not seen is answered as not saved unless its
 which changes when it forgets, once its two hours are over, one of its at most
 4,096 owned, admitted names (a new name past that bound is refused, retryably),
 and a worker told `404` by a rolled-back image reports a name it sent under a
-token as not saved; a close with no record, as after a restart, is answered as not saved. A repeat of an acquisition name still in flight is
+token as not saved, as it does a close answered by an image that names no
+instance once it has heard one; a close with no record, as after a restart, is answered as not saved. A repeat of a
+named acquisition may carry, as `issued_under`, the token last heard before the
+name was first sent, and an instance that never saw the name refuses it
+unless the token is its own; a repeated release keeps the name no longer than
+two hours from its first release. A repeat of an acquisition name still in flight is
 answered `503`. A
 refusal worth retrying, such as a browser that never started, is answered `503`. Expiry and revocation stop
 a browser, unsaved, through the same tracked close; an acquisition of that name still in flight publishes

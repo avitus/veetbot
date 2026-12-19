@@ -4305,3 +4305,59 @@ async def test_names_an_instance_forgets_never_report_a_save(
     assert forgotten.value.reason_code == "tool.browser.profile_not_saved"
     # A name sent since, which this instance never saw, still held nothing.
     await sessions.release_acquisition(NAME_B, issued_under=sessions.serving_instance)
+
+
+async def test_a_repeated_name_sent_to_another_instance_starts_no_lease(tmp_path: Path) -> None:
+    """After a restart, a repeat of a name an earlier instance bound binds no successor."""
+    lifecycle, sessions, runtimes, _times = services(tmp_path)
+    await provision(lifecycle)
+    first_sent_under = sessions.serving_instance
+    lease = await _acquire_named(sessions, NAME_A)
+    await sessions.close(lease.lease_ref)
+    restarted = HostedProfileSessionService(
+        sessions._store,
+        runtime_factory=sessions._runtime_factory,
+        now=sessions._now,
+        process_secret=b"synthetic-process-secret-with-32-bytes",
+        ceremony_base_url="https://browser-login.example.test",
+        sweep_sample_seconds=0,
+    )
+
+    with pytest.raises(BrowserProviderError) as repeated:
+        await restarted.acquire(
+            PROFILE_ID,
+            principal(),
+            PROVIDER_REF,
+            run_id=RELEASED_RUN,
+            attempt_number=1,
+            deadline_at=NOW + timedelta(minutes=5),
+            acquisition_id=NAME_A,
+            issued_under=first_sent_under,
+        )
+    assert repeated.value.reason_code == "tool.browser.profile_unavailable"
+    assert len(runtimes) == 1
+    # A repeat first sent to this instance, which never arrived, is admitted.
+    await restarted.acquire(
+        PROFILE_ID,
+        principal(),
+        PROVIDER_REF,
+        run_id=RELEASED_RUN,
+        attempt_number=1,
+        deadline_at=NOW + timedelta(minutes=5),
+        acquisition_id=NAME_B,
+        issued_under=restarted.serving_instance,
+    )
+
+
+async def test_repeating_a_release_never_extends_how_long_it_is_kept(tmp_path: Path) -> None:
+    """A released name is kept two hours from its first release, however often it is asked."""
+    lifecycle, sessions, _runtimes, times = services(tmp_path)
+    await provision(lifecycle)
+    await _acquire_named(sessions, NAME_A)
+    await sessions.release_acquisition(NAME_A, issued_under=sessions.serving_instance)
+    times[0] = NOW + timedelta(hours=1, minutes=59)
+    await sessions.release_acquisition(NAME_A, issued_under=sessions.serving_instance)
+
+    times[0] = NOW + timedelta(hours=2, seconds=1)
+    sessions._forget_old_unsaved_locked()
+    assert len(sessions._released_seen) == 0

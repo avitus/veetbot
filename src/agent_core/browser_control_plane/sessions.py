@@ -365,15 +365,30 @@ class HostedProfileSessionService:
         attempt_number: int,
         deadline_at: datetime,
         acquisition_id: str | None = None,
+        issued_under: str | None = None,
     ) -> BrowserLease:
         """Verify and publish an owned run-attempt lease within its remaining lifetime.
 
         `acquisition_id`, when given, names this request: the lease it is
         answered with, or joins, is closed by releasing that name (ADR-0387).
+        `issued_under`, sent only on a repeat, is the instance token the caller
+        last heard before it first sent the name: a name this instance never
+        saw, first sent under another, may have been bound by an earlier
+        instance, so it binds no lease here.
         """
         named = None if acquisition_id is None else self._acquisition_digest(acquisition_id)
         if named is not None:
             async with self._lock:
+                self._forget_old_unsaved_locked()
+                if (
+                    issued_under is not None
+                    and named not in self._seen_names
+                    and named not in self._released_seen
+                    and not hmac.compare_digest(
+                        issued_under.encode(), self.serving_instance.encode()
+                    )
+                ):
+                    raise BrowserProviderError("tool.browser.profile_unavailable", retryable=False)
                 if self._recently_released_locked(named):
                     raise BrowserProviderError("tool.browser.profile_unavailable", retryable=False)
                 if named in self._acquiring:
@@ -1055,8 +1070,10 @@ class HostedProfileSessionService:
             if named in self._acquiring:
                 # Never forgotten while it runs, whatever its hour.
                 self._fenced.add(named)
-            if seen:
-                self._released_seen.pop(named, None)
+            if seen and named not in self._released_seen:
+                # Kept two hours from its first release: a repeat never extends
+                # it, so this table holds only names admitted in the hours
+                # before, which the seen-name bound limits (ADR-0387).
                 self._released_seen[named] = self._now() + timedelta(seconds=OUTCOME_KEPT_SECONDS)
             if self._can_remember_release_locked(named):
                 self._remember_release_locked(named)

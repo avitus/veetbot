@@ -99,6 +99,9 @@ class _AcquireRequest(_LifecycleRequest):
     attempt_number: int = Field(ge=1)
     deadline_at: AwareDatetime
     acquisition_id: str | None = Field(default=None, min_length=32, max_length=128)
+    # Sent only on a repeat of a named request: the instance token last heard
+    # before the name was first sent (ADR-0387).
+    issued_under: str | None = Field(default=None, min_length=1, max_length=64)
 
 
 class _ReleaseAcquisitionRequest(BaseModel):
@@ -573,6 +576,7 @@ def create_profile_service_app(
                     attempt_number=payload.attempt_number,
                     deadline_at=payload.deadline_at,
                     acquisition_id=payload.acquisition_id,
+                    issued_under=payload.issued_under,
                 ),
                 lambda lease: lease.model_dump(mode="json"),
             )
