@@ -2502,14 +2502,39 @@ async def test_a_binding_refreshed_while_it_settles_stays_bound() -> None:
     ended.provider._unreleased.append(_Unanswered(RUN_ID, 1, ("acquisition-x-" + "x" * 32,), NOW))
     clock[0] = NOW + timedelta(hours=2, seconds=1)
 
-    async def renewed_while_closing(*, strict: bool = True) -> None:
-        del strict
-        ended.provider._unreleased.clear()
-        ended.deadline_at = clock[0] + timedelta(minutes=5)
+    original = ended.provider._settle_locked
 
-    ended.provider.close = renewed_while_closing  # type: ignore[method-assign]
+    async def renewed_while_settling(*, strict: bool) -> None:
+        ended.deadline_at = clock[0] + timedelta(minutes=5)
+        await original(strict=strict)
+
+    ended.provider._settle_locked = renewed_while_settling  # type: ignore[method-assign]
     await provider.bind_execution(
         call_at(clock[0], session_id=UUID("00000000-0000-0000-0000-0000000000e9"))
     )
 
+    assert provider._bindings.get(SESSION_ID) is ended
+
+
+async def test_settling_an_ended_binding_never_closes_the_browser_its_renewal_acquired() -> None:
+    """Renewed after it was chosen for settlement, its new lease is left alone."""
+    sessions = FakeSessions()
+    clock = [NOW]
+    provider = _session_bound(sessions, lambda: clock[0])
+    await provider.bind_execution(call_at(NOW))
+    ended = provider._bindings[SESSION_ID]
+    await ended.provider.close()
+    clock[0] = NOW + timedelta(hours=2, seconds=1)
+    selected_until = ended.deadline_at
+    # The session's own call renews it, and its provider acquires a new lease,
+    # before the settlement chosen earlier runs; the old release is still owed.
+    await provider.bind_execution(call_at(clock[0], run_id=OTHER_RUN_ID))
+    assert ended.provider._lease is not None
+    ended.provider._unreleased.append(_Unanswered(RUN_ID, 1, ("acquisition-x-" + "x" * 32,), NOW))
+    closed_before = list(sessions.closes)
+
+    await provider._settle_then_forget(SESSION_ID, ended, selected_until)
+
+    assert sessions.closes == closed_before
+    assert ended.provider._lease is not None
     assert provider._bindings.get(SESSION_ID) is ended

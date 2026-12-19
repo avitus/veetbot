@@ -105,7 +105,9 @@ still unanswered then is dropped and reported `profile_not_saved`, and a
 session's binding that ended still owing any name, such a release or an
 acquisition whose answer was lost, whether or not its run's state can be
 read, is settled before it is forgotten, and kept if a call renewed it
-meanwhile: ending the
+meanwhile. Settling releases and reports only what it owes, checked under the
+provider's own lock, so it never closes a lease or acquisition a renewal
+made: ending the
 retries confirms nothing, so no bound on how long a browser takes to stop is
 needed for the report to be true. Each release
 also names, as `issued_under`, the service instance its name was sent under:

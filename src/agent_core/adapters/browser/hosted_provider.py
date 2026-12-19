@@ -704,6 +704,21 @@ class HostedBrowserProvider:
         async with self._lock:
             await self._close_locked()
 
+    async def settle_owed(self, still_selected: Callable[[], bool]) -> None:
+        """Release and report only the names an ended binding still owes.
+
+        Checked and settled under this provider's lock, which an acquisition
+        also holds, so a renewal of the binding either came first, and nothing
+        is settled here, or waits: neither its lease nor a pending acquisition
+        is ever closed by this (ADR-0387).
+        """
+        async with self._lock:
+            if not still_selected() or self._lease is not None or self._pending is not None:
+                return
+            if self._uncertain is not None:
+                self._retire_uncertain_locked()
+            await self._settle_locked(strict=False)
+
     async def _require_ready_profile(
         self, profile: BrowserProfile, *, keep: tuple[UUID, int] | None = None
     ) -> None:
@@ -1104,8 +1119,13 @@ class SessionBoundHostedBrowserProvider:
         it: it is forgotten only as the ended binding it was chosen as.
         """
 
+        def still_selected() -> bool:
+            return (
+                self._bindings.get(session_id) is binding and binding.deadline_at == selected_until
+            )
+
         try:
-            await binding.provider.close()
+            await binding.provider.settle_owed(still_selected)
         except Exception as exc:
             # Its unsaved result is logged as it is reported; this call is
             # another session's and is not failed by it.
