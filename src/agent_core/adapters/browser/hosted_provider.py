@@ -437,9 +437,11 @@ class HostedBrowserProvider:
         A lease the service took by name is released by that name, never by
         its reference: a later binding of the same attempt may join that lease,
         and releasing the name then only takes its hold away, where closing
-        the reference would end the page the joiner uses. A service that took
-        no name, as an image rolled back to before named acquisitions, holds
-        nothing by it, so the answered reference is closed instead.
+        the reference would end the page the joiner uses. A lease a service
+        that took no name answered, as an image rolled back to before named
+        acquisitions, is left to its expiry, as before ADR-0387: that image
+        hands a resumed worker of the same attempt this very reference, so
+        closing it could stop a browser another worker adopted.
         """
 
         if pending.acquisition_id is not None and lease.acquired_by_name:
@@ -452,8 +454,6 @@ class HostedBrowserProvider:
                     (pending.issued_under,),
                 )
             )
-        elif lease.expires_at > self._now():
-            self._unclosed.append(lease.lease_ref)
 
     async def navigate(self, url: str) -> BrowserObservation:
         if not self.allows(url):
@@ -1298,7 +1298,7 @@ class SessionBoundHostedBrowserProvider:
 
     async def _forget_retired(self, provider: HostedBrowserProvider) -> None:
         async with self._lock:
-            if not provider.holds_lease and provider in self._retiring:
+            if not provider.holds_lease and not provider.owes_report and provider in self._retiring:
                 self._retiring.remove(provider)
 
     async def _release_if_ended(self, binding: _SessionBinding, now: datetime) -> None:

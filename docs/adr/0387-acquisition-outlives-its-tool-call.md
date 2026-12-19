@@ -218,7 +218,12 @@ sent under no known instance token; for a name sent under one, the `404`
 leaves the release unconfirmed and it is reported `profile_not_saved`. Every request asks
 named first, so a restored image is named again with no restart, and an image
 rolled back alone keeps serving, with leases whose answer was lost ending at
-expiry as before. A browser that has not started in
+expiry as before. So does a lease such an image answered after the call that
+asked for it stopped waiting: the image hands a resumed worker of the same
+attempt that very reference, so closing it could stop a browser another worker
+adopted, and it is left to expire. A provider a session retired, or left at
+shutdown, stays reachable until it has both closed its lease and reported
+every save it owes. A browser that has not started in
 sixty seconds is stopped and the acquisition fails as retryable, so a hung
 launch frees the profile and its capacity. A repeat of a name whose first request is still in flight is answered as
 retryable, not refused, since that request may yet publish: the worker keeps

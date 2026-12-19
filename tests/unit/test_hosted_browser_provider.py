@@ -502,6 +502,48 @@ class SlowAcquisitionSessions(FakeSessions):
         )
 
 
+@dataclass
+class NamedSlowAcquisitionSessions(SlowAcquisitionSessions):
+    """A slow acquisition from a service that takes names, as the current one does."""
+
+    released: list[str] = field(default_factory=list)
+
+    @property
+    def serving_instance(self) -> str | None:
+        return None
+
+    async def acquire(
+        self,
+        profile_id: UUID,
+        owner: Principal,
+        provider_ref: str,
+        *,
+        run_id: UUID,
+        attempt_number: int,
+        deadline_at: datetime,
+        acquisition_id: str | None = None,
+    ) -> BrowserLease:
+        lease = await super().acquire(
+            profile_id,
+            owner,
+            provider_ref,
+            run_id=run_id,
+            attempt_number=attempt_number,
+            deadline_at=deadline_at,
+        )
+        return lease.model_copy(update={"acquired_by_name": acquisition_id is not None})
+
+    async def release_acquisition(
+        self,
+        acquisition_id: str,
+        *,
+        keep_lease_ref: str | None = None,
+        issued_under: str | None = None,
+    ) -> None:
+        del keep_lease_ref, issued_under
+        self.released.append(acquisition_id)
+
+
 async def _time_out_the_first_call(
     provider: HostedBrowserProvider, sessions: SlowAcquisitionSessions
 ) -> None:
@@ -555,19 +597,21 @@ async def test_a_run_that_ends_stops_the_acquisition_no_call_is_waiting_for() ->
     assert not provider.holds_lease
 
 
-async def test_lease_upkeep_closes_a_lease_acquired_after_its_run_ended() -> None:
-    sessions = SlowAcquisitionSessions()
+async def test_lease_upkeep_releases_a_lease_acquired_after_its_run_ended() -> None:
+    sessions = NamedSlowAcquisitionSessions()
     states = {RUN_ID: BrowserRunState.RUNNING}
     provider = ready_provider(sessions, run_state=run_states(states))
     await _time_out_the_first_call(provider, sessions)
     await _settled(sessions)
 
     await provider.maintain_leases()
-    assert sessions.closes == []
+    assert sessions.released == []
     states[RUN_ID] = BrowserRunState.ENDED
     await provider.maintain_leases()
 
-    assert sessions.closes == [lease_ref(1)]
+    # Released by its name, as a late named lease is (ADR-0387).
+    assert len(sessions.released) == 1
+    assert sessions.closes == []
     assert not provider.holds_lease
 
 
@@ -667,7 +711,7 @@ async def test_the_acquisition_ceiling_fails_as_a_retryable_provider_error(
 
 
 async def test_a_cancelled_cleanup_leaves_a_won_lease_for_the_next_cleanup() -> None:
-    sessions = SlowAcquisitionSessions()
+    sessions = NamedSlowAcquisitionSessions()
     provider = ready_provider(sessions)
     await _time_out_the_first_call(provider, sessions)
     await _settled(sessions)
@@ -681,7 +725,9 @@ async def test_a_cancelled_cleanup_leaves_a_won_lease_for_the_next_cleanup() -> 
 
     await provider.release_run(RUN_ID)
 
-    assert sessions.closes == [lease_ref(1)]
+    # Released by its name, as a late named lease is (ADR-0387).
+    assert len(sessions.released) == 1
+    assert sessions.closes == []
     assert not provider.holds_lease
 
 
@@ -700,11 +746,11 @@ async def test_a_won_lease_that_expired_unclaimed_does_not_hold_the_profile() ->
     assert sessions.acquisitions == [(PROFILE_ID, RUN_ID, 1), (PROFILE_ID, other, 1)]
 
 
-async def test_a_session_switch_interrupted_in_cleanup_still_closes_the_old_lease() -> None:
+async def test_a_session_switch_interrupted_in_cleanup_still_releases_the_old_lease() -> None:
     """The retired provider stays reachable until its release is complete."""
 
     second_profile = UUID("00000000-0000-0000-0000-0000000000e6")
-    sessions = SlowAcquisitionSessions()
+    sessions = NamedSlowAcquisitionSessions()
     selected = [PROFILE_ID]
 
     async def load(owner: Principal, profile_id: UUID) -> BrowserProfile:
@@ -735,11 +781,13 @@ async def test_a_session_switch_interrupted_in_cleanup_still_closes_the_old_leas
     switching.cancel()
     with pytest.raises(asyncio.CancelledError):
         await switching
-    assert sessions.closes == []
+    assert sessions.released == []
 
     await provider.maintain_leases()
 
-    assert sessions.closes == [lease_ref(1)]
+    # Released by its name, as a late named lease is (ADR-0387).
+    assert len(sessions.released) == 1
+    assert sessions.closes == []
 
 
 async def test_a_session_switch_that_fails_keeps_the_old_provider_in_use() -> None:
@@ -1862,6 +1910,7 @@ async def test_a_session_close_closes_every_binding_whatever_one_reports() -> No
         name: str
         error: Exception | None = None
         holds_lease: bool = False
+        owes_report: bool = False
 
         async def close(self) -> None:
             closed.append(self.name)
@@ -1932,8 +1981,8 @@ async def test_a_late_acquisition_no_call_adopted_is_released_by_name(tmp_path: 
     assert hosted.runtimes[0].closed
 
 
-async def test_a_late_unnamed_answer_from_a_rolled_back_service_is_closed_by_reference() -> None:
-    """An image that took no name holds no lease by it: the answer's reference is the authority."""
+async def test_a_late_unnamed_answer_from_a_rolled_back_service_is_left_to_its_expiry() -> None:
+    """That image hands a resumed worker the same reference: closing it could stop its page."""
     paths: list[str] = []
     bodies: list[dict[str, object]] = []
     answer, retried = asyncio.Event(), asyncio.Event()
@@ -1985,8 +2034,8 @@ async def test_a_late_unnamed_answer_from_a_rolled_back_service_is_closed_by_ref
 
         await provider.release_run(RUN_ID)
 
-    assert "close" in paths
-    assert bodies[paths.index("close")] == {"lease_ref": lease_ref}
+    assert "close" not in paths
+    assert not provider.holds_lease
 
 
 @dataclass
@@ -2538,3 +2587,26 @@ async def test_settling_an_ended_binding_never_closes_the_browser_its_renewal_ac
     assert sessions.closes == closed_before
     assert ended.provider._lease is not None
     assert provider._bindings.get(SESSION_ID) is ended
+
+
+async def test_session_shutdown_keeps_a_provider_that_still_owes_a_report() -> None:
+    """A release failing at its deadline is still reported by a later pass."""
+    sessions = FakeSessions()
+    clock = [NOW]
+    provider = _session_bound(sessions, lambda: clock[0])
+    await provider.bind_execution(call_at(NOW))
+    bound = provider._bindings[SESSION_ID].provider
+    await bound.close()
+    clock[0] = NOW + timedelta(hours=2, seconds=1)
+
+    async def failed_at_its_deadline() -> None:
+        # The release was sent in time and failed after it: still queued.
+        bound._unreleased.append(_Unanswered(RUN_ID, 1, ("acquisition-x-" + "x" * 32,), NOW))
+        raise BrowserProviderError("tool.browser.provider_unavailable", retryable=True)
+
+    bound.close = failed_at_its_deadline  # type: ignore[method-assign]
+    with pytest.raises(BrowserProviderError):
+        await provider.close()
+
+    assert not bound.holds_lease
+    assert bound in provider._retiring
