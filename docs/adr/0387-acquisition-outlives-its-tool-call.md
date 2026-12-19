@@ -102,8 +102,10 @@ worker keeps a release owed for two hours from its send, the lease's hour and
 the hour after a stop, and the service keeps every outcome and name for two
 hours, so none it is asked about has expired. One
 still unanswered then is dropped and reported `profile_not_saved`, and a
-session's binding that ended holding only such a release is settled, so that
-report is made, before it is forgotten: ending the
+session's binding that ended still owing any name, such a release or an
+acquisition whose answer was lost, whether or not its run's state can be
+read, is settled before it is forgotten, and kept if a call renewed it
+meanwhile: ending the
 retries confirms nothing, so no bound on how long a browser takes to stop is
 needed for the report to be true. Each release
 also names, as `issued_under`, the service instance its name was sent under:

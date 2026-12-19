@@ -2434,3 +2434,82 @@ async def test_an_expired_binding_reports_a_release_given_up_before_it_is_forgot
     assert "browser_profile_not_saved" in caplog.messages
     assert SESSION_ID not in provider._bindings
     assert ended.provider._unreleased == []
+
+
+def _session_bound(
+    sessions: BrowserSessionControlPlane,
+    now: Callable[[], datetime],
+    run_state: RunStateReader | None = None,
+) -> SessionBoundHostedBrowserProvider:
+    async def load(owner: Principal, profile_id: UUID) -> BrowserProfile:
+        del owner, profile_id
+        return profile()
+
+    async def select(context: ToolExecutionContext) -> UUID:
+        del context
+        return PROFILE_ID
+
+    return SessionBoundHostedBrowserProvider(
+        principal=principal(),
+        profiles=load,
+        profile_selector=select,
+        sessions=sessions,
+        now=now,
+        run_state=run_state,
+    )
+
+
+async def test_an_ended_binding_with_a_lost_acquisition_releases_it_before_it_is_forgotten(
+    tmp_path: Path,
+) -> None:
+    """A binding past its hour still owes the name whose answer was lost."""
+    hosted = await hosted_service(tmp_path)
+
+    async def unreadable(run_id: UUID) -> BrowserRunState:
+        del run_id
+        raise RuntimeError("run state unavailable")
+
+    provider = _session_bound(hosted.sessions, hosted.now, run_state=unreadable)
+    hosted.sessions.lose.add("acquire")
+    with pytest.raises(BrowserProviderError):
+        await provider.bind_execution(call_at(NOW))
+    ended = provider._bindings[SESSION_ID].provider
+    assert ended._uncertain is not None
+    hosted.sessions.lose.discard("acquire")
+    hosted.clock[0] = NOW + timedelta(hours=1, seconds=1)
+    assert not ended.holds_lease
+
+    await provider.bind_execution(
+        call_at(
+            hosted.clock[0],
+            session_id=UUID("00000000-0000-0000-0000-0000000000e9"),
+            run_id=OTHER_RUN_ID,
+        )
+    )
+
+    assert len(hosted.sessions.releases) == 1
+    assert SESSION_ID not in provider._bindings
+
+
+async def test_a_binding_refreshed_while_it_settles_stays_bound() -> None:
+    """A call of the ended session renews its binding mid-settlement: it is kept."""
+    sessions = FakeSessions()
+    clock = [NOW]
+    provider = _session_bound(sessions, lambda: clock[0])
+    await provider.bind_execution(call_at(NOW))
+    ended = provider._bindings[SESSION_ID]
+    await ended.provider.close()
+    ended.provider._unreleased.append(_Unanswered(RUN_ID, 1, ("acquisition-x-" + "x" * 32,), NOW))
+    clock[0] = NOW + timedelta(hours=2, seconds=1)
+
+    async def renewed_while_closing(*, strict: bool = True) -> None:
+        del strict
+        ended.provider._unreleased.clear()
+        ended.deadline_at = clock[0] + timedelta(minutes=5)
+
+    ended.provider.close = renewed_while_closing  # type: ignore[method-assign]
+    await provider.bind_execution(
+        call_at(clock[0], session_id=UUID("00000000-0000-0000-0000-0000000000e9"))
+    )
+
+    assert provider._bindings.get(SESSION_ID) is ended

@@ -244,8 +244,12 @@ class HostedBrowserProvider:
 
     @property
     def owes_report(self) -> bool:
-        """Whether a release given up unanswered still has its unsaved result to report."""
-        return bool(self._unreleased)
+        """Whether any name is still owed a release or its unsaved result a report.
+
+        An acquisition whose answer was lost is owed its release even once its
+        hour is over, and whether or not its run's state could be read.
+        """
+        return bool(self._unreleased) or self._uncertain is not None
 
     @property
     def holds_lease(self) -> bool:
@@ -1029,7 +1033,7 @@ class SessionBoundHostedBrowserProvider:
 
         providers_to_close: list[HostedBrowserProvider] = []
         others: list[_SessionBinding] = []
-        unreported: list[tuple[UUID, _SessionBinding]] = []
+        unreported: list[tuple[UUID, _SessionBinding, datetime]] = []
         async with self._lock:
             now = self._now()
             for session_id, other in tuple(self._bindings.items()):
@@ -1039,13 +1043,13 @@ class SessionBoundHostedBrowserProvider:
                     if other.provider.owes_report:
                         # Settled before it is forgotten, so a release given
                         # up unanswered is still reported unsaved (ADR-0387).
-                        unreported.append((session_id, other))
+                        unreported.append((session_id, other, other.deadline_at))
                     else:
                         del self._bindings[session_id]
                 else:
                     others.append(other)
-        for session_id, other in unreported:
-            await self._settle_then_forget(session_id, other)
+        for session_id, other, selected_until in unreported:
+            await self._settle_then_forget(session_id, other, selected_until)
         async with self._lock:
             binding = self._bindings.get(context.session_id)
             if binding is None or binding.profile_id != profile_id:
@@ -1091,8 +1095,14 @@ class SessionBoundHostedBrowserProvider:
         await binding.provider.bind_execution(context)
         self._current.set(binding.provider)
 
-    async def _settle_then_forget(self, session_id: UUID, binding: _SessionBinding) -> None:
-        """Report an ended binding's given-up releases, then forget it once nothing is owed."""
+    async def _settle_then_forget(
+        self, session_id: UUID, binding: _SessionBinding, selected_until: datetime
+    ) -> None:
+        """Report an ended binding's given-up releases, then forget it once nothing is owed.
+
+        A call of that session that renewed the binding while it settled keeps
+        it: it is forgotten only as the ended binding it was chosen as.
+        """
 
         try:
             await binding.provider.close()
@@ -1106,6 +1116,7 @@ class SessionBoundHostedBrowserProvider:
         async with self._lock:
             if (
                 self._bindings.get(session_id) is binding
+                and binding.deadline_at == selected_until
                 and not binding.provider.holds_lease
                 and not binding.provider.owes_report
             ):
