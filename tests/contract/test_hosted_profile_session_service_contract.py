@@ -3080,20 +3080,131 @@ async def test_an_in_flight_name_released_at_a_full_table_stays_fenced_after_it_
     await _fill_release_table(sessions)
     sessions._store.load = slow_load  # type: ignore[method-assign]
     acquiring = asyncio.create_task(_acquire_named(sessions, NAME_A))
-    await started.wait()
-    releasing = asyncio.create_task(
-        sessions.release_acquisition(NAME_A, issued_under=sessions.serving_instance)
-    )
-    proceed.set()
-    await releasing
-    with pytest.raises(BrowserProviderError):
-        await acquiring
+    releasing: asyncio.Task[None] | None = None
+    try:
+        reading = asyncio.create_task(started.wait())
+        await asyncio.wait({reading, acquiring}, timeout=5, return_when=asyncio.FIRST_COMPLETED)
+        reading.cancel()
+        if acquiring.done():
+            acquiring.result()
+        assert started.is_set()
+        releasing = asyncio.create_task(
+            sessions.release_acquisition(NAME_A, issued_under=sessions.serving_instance)
+        )
+        proceed.set()
+        await asyncio.wait_for(releasing, timeout=5)
+        with pytest.raises(BrowserProviderError):
+            await asyncio.wait_for(acquiring, timeout=5)
+    finally:
+        proceed.set()
+        for task in (acquiring, releasing):
+            if task is not None and not task.done():
+                task.cancel()
+        await asyncio.gather(
+            *(task for task in (acquiring, releasing) if task is not None),
+            return_exceptions=True,
+        )
     sessions._store.load = original_load  # type: ignore[method-assign]
 
     with pytest.raises(BrowserProviderError) as repeated:
         await _acquire_named(sessions, NAME_A)
     assert repeated.value.reason_code == "tool.browser.profile_unavailable"
     assert all(runtime.closed for runtime in runtimes)
+
+
+async def test_an_evicted_name_released_at_a_full_table_stays_fenced_for_its_hour(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Forgetting a seen name never lets a repeat of its released request back in."""
+    monkeypatch.setattr(sessions_module, "SEEN_NAMES_LIMIT", 1)
+    lifecycle, sessions, runtimes, _times = services(tmp_path)
+    await provision(lifecycle)
+    await _fill_release_table(sessions)
+    await _acquire_named(sessions, NAME_A)
+    await sessions.release_acquisition(NAME_A, issued_under=sessions.serving_instance)
+    await _acquire_named(sessions, NAME_B)
+    await sessions.release_acquisition(NAME_B, issued_under=sessions.serving_instance)
+
+    with pytest.raises(BrowserProviderError) as repeated:
+        await _acquire_named(sessions, NAME_A)
+    assert repeated.value.reason_code == "tool.browser.profile_unavailable"
+    assert len(runtimes) == 2
+
+
+async def test_a_name_holding_a_live_browser_is_never_refused_its_release(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Forgotten as seen, at a full table, it still holds the page: it is closed."""
+    monkeypatch.setattr(sessions_module, "SEEN_NAMES_LIMIT", 1)
+    lifecycle, sessions, runtimes, _times = services(tmp_path)
+    await provision(lifecycle)
+    await _fill_release_table(sessions)
+    await _acquire_named(sessions, NAME_A)
+    await _acquire_named(sessions, NAME_B)
+
+    await sessions.release_acquisition(NAME_B, issued_under=sessions.serving_instance)
+    await sessions.release_acquisition(NAME_A, issued_under=sessions.serving_instance)
+
+    assert all(runtime.closed for runtime in runtimes)
+    assert sessions._leases == {}
+
+
+async def test_forgetting_a_name_by_time_changes_the_instance_token(tmp_path: Path) -> None:
+    """A name forgotten once it is past asking about is unknown, as one forgotten for room is."""
+    lifecycle, sessions, _runtimes, times = services(tmp_path)
+    await provision(lifecycle)
+    lease = await _acquire_named(sessions, NAME_A)
+    await sessions.close(lease.lease_ref)
+    before = sessions.serving_instance
+    # Past the two hours the worker may still ask about it.
+    times[0] = NOW + timedelta(hours=2, seconds=1)
+
+    with pytest.raises(BrowserProviderError) as forgotten:
+        await sessions.release_acquisition(NAME_A, issued_under=before)
+    assert forgotten.value.reason_code == "tool.browser.profile_not_saved"
+    assert sessions.serving_instance != before
+    # A name sent under the token now serving, which never arrived, held nothing.
+    await sessions.release_acquisition(NAME_B, issued_under=sessions.serving_instance)
+
+
+async def test_a_release_by_an_earlier_name_waits_for_the_close_running_on_its_lease(
+    tmp_path: Path,
+) -> None:
+    """An unnamed caller's close is running: the earlier name hears its outcome."""
+    lifecycle, sessions, _runtimes, _times = services(tmp_path)
+    await provision(lifecycle)
+    writing, refuse = asyncio.Event(), asyncio.Event()
+
+    async def slow_refused_write(*_args: object, **_kwargs: object) -> None:
+        writing.set()
+        await refuse.wait()
+        raise OSError("disk full")
+
+    sessions._store.write = slow_refused_write  # type: ignore[method-assign, assignment]
+    await _acquire_named(sessions, NAME_A)
+    unnamed = await sessions.acquire(
+        PROFILE_ID,
+        principal(),
+        PROVIDER_REF,
+        run_id=RELEASED_RUN,
+        attempt_number=1,
+        deadline_at=NOW + timedelta(minutes=5),
+    )
+    await sessions.navigate(unnamed.lease_ref, "https://example.org/x")
+    closing = asyncio.create_task(sessions.close(unnamed.lease_ref))
+    try:
+        await asyncio.wait_for(writing.wait(), timeout=5)
+        releasing = asyncio.create_task(
+            sessions.release_acquisition(NAME_A, issued_under=sessions.serving_instance)
+        )
+        await asyncio.sleep(0)
+        refuse.set()
+        with pytest.raises(BrowserProviderError) as told:
+            await asyncio.wait_for(releasing, timeout=5)
+    finally:
+        refuse.set()
+        await asyncio.gather(closing, return_exceptions=True)
+    assert told.value.reason_code == "tool.browser.profile_not_saved"
 
 
 async def test_an_unnamed_join_never_hides_a_failed_save_from_the_name_it_joined(
@@ -4074,8 +4185,10 @@ async def test_names_an_instance_forgets_never_report_a_save(
     lifecycle, sessions, _runtimes, _times = services(tmp_path)
     await provision(lifecycle)
     sent_under = sessions.serving_instance
-    await _acquire_named(sessions, NAME_A)
-    await sessions.release_acquisition(NAME_A, issued_under=sent_under)
+    # Closed by its reference, so its name was never released: once forgotten,
+    # nothing is kept of it.
+    lease = await _acquire_named(sessions, NAME_A)
+    await sessions.close(lease.lease_ref)
     for name in ("acquisition-c-" + "c" * 32, "acquisition-d-" + "d" * 32):
         await _acquire_named(sessions, name)
         await sessions.release_acquisition(name, issued_under=sessions.serving_instance)

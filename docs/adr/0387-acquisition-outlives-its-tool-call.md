@@ -74,7 +74,9 @@ earlier name spares the binding that joined, and a late request of a retired
 worker's name joining after a replacement adopted the lease never takes the
 page from it, though that worker never heard which lease to keep. Every name a
 lease was answered to is kept with it for reporting, which an unnamed join
-does not clear, so a failed save is reported to each.
+does not clear, so a failed save is reported to each, and a release of any of
+them waits for a close already running on that lease; only a name still
+holding the lease may begin one.
 An acquisition's request may be read for sixty-five seconds, past the
 client's ordinary thirty, so a browser start that takes its full minute is
 still answered before the worker's own sixty-second ceiling ends it. The
@@ -104,9 +106,9 @@ worker had read, kept name by name. No clock is compared. A name the answering
 instance never saw is released only when it was sent under that instance's own
 token; sent under another, or under none known, it is answered
 `profile_not_saved`, since an earlier instance may have held a used lease by it
-whose save nothing now can confirm. An instance keeps at most 4,096 names, for
-the hour a lease can live, and forgetting one changes its token, so a forgotten
-name is never confirmed either. Only an owned acquisition the service admitted
+whose save nothing now can confirm. An instance keeps at most 4,096 names, each
+for the two hours a worker may ask about it, and forgetting one, for room or
+once those hours are over, changes its token, so a forgotten name is never confirmed either. Only an owned acquisition the service admitted
 is kept, so a refused request never moves the token another caller's release
 is judged by. A release answered `404`, by an image rolled back to before
 named acquisitions, is taken as nothing held only when no `issued_under` was
@@ -130,8 +132,9 @@ can make the service keep is fixed, and finding a name costs a look-up, not a
 scan. A kept release is never dropped before its hour: once 256 are kept, a
 release of any other name that has not arrived, that holds no lease, starts no
 browser and has no close running, is refused as retryable before it has any
-effect, while a name the service admitted, kept with its outcome for its hour
-among at most 4,096, is always closed and stays fenced however full the table,
+effect, while a name the service admitted (one it still keeps, one released
+since, or one holding a lease, starting a browser or waiting on a close) is
+always closed and stays fenced for its whole hour however full either table,
 and its retry hears that outcome,
 and the worker keeps it owed, so no caller's releases can let another's
 delayed request back in. An unknown name sent under the answering instance's token

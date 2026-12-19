@@ -330,9 +330,11 @@ class HostedProfileSessionService:
         # Names this instance has been sent, for the hour, bounded: a name sent
         # under another instance token may have held a lease it knows nothing of.
         self._seen_names: OrderedDict[bytes, datetime] = OrderedDict()
-        # Seen names since released: each stays fenced while it is kept, so a
-        # release of an admitted name never needs room in the table above.
-        self._released_seen: set[bytes] = set()
+        # Admitted names since released, each fenced, with its outcome, for its
+        # hour whatever the seen-name table forgets: a release of an admitted
+        # name never needs room in the table above. Each took an owned,
+        # admitted acquisition, as every seen name did (ADR-0387).
+        self._released_seen: OrderedDict[bytes, datetime] = OrderedDict()
         self._instance = secrets.token_urlsafe(16)
         self._instance_epoch = 0
 
@@ -788,18 +790,23 @@ class HostedProfileSessionService:
             raise BrowserProviderError("tool.browser.profile_not_saved", retryable=False)
 
     def _see_name_locked(self, named: bytes) -> None:
-        """Keep a name that can now hold a lease, for the hour one of it can live.
+        """Keep a name that can now hold a lease, for as long as it may be asked about.
+
+        That is two hours: the hour a lease of it can live and the hour after a
+        stop for which a failed save is reported, the window a worker keeps its
+        release owed.
 
         Only an owned, admitted acquisition is kept, so a refused request never
         changes what another caller's release is told (ADR-0387).
         """
         self._forget_old_unsaved_locked()
-        self._seen_names[named] = self._now() + timedelta(seconds=MAXIMUM_LEASE_LIFETIME_SECONDS)
+        self._seen_names[named] = self._now() + timedelta(
+            seconds=2 * MAXIMUM_LEASE_LIFETIME_SECONDS
+        )
         self._seen_names.move_to_end(named)
         while len(self._seen_names) > SEEN_NAMES_LIMIT:
             # A forgotten name's outcome is unknown, never confirmed.
-            forgotten, _until = self._seen_names.popitem(last=False)
-            self._released_seen.discard(forgotten)
+            self._seen_names.popitem(last=False)
             self._instance_epoch += 1
 
     def _unsaved_locked(self, key: bytes) -> bool:
@@ -814,11 +821,17 @@ class HostedProfileSessionService:
                 break
             self._saved.popitem(last=False)
         while self._seen_names:
-            name, until = next(iter(self._seen_names.items()))
+            _name, until = next(iter(self._seen_names.items()))
             if until > now:
                 break
             self._seen_names.popitem(last=False)
-            self._released_seen.discard(name)
+            # Forgotten by time as by room: what it held is unknown (ADR-0387).
+            self._instance_epoch += 1
+        while self._released_seen:
+            _name, until = next(iter(self._released_seen.items()))
+            if until > now:
+                break
+            self._released_seen.popitem(last=False)
         while self._unsaved:
             _key, (until, _names) = next(iter(self._unsaved.items()))
             if until > now:
@@ -987,17 +1000,23 @@ class HostedProfileSessionService:
                 ),
                 None,
             )
+            # Any name the closing lease was answered to waits for its outcome;
+            # only a holder may begin a close (ADR-0387).
             closing = next(
-                (
-                    task
-                    for state, task, _sealing in self._closing.values()
-                    if named in state.acquisitions
-                ),
+                (task for state, task, _sealing in self._closing.values() if named in state.names),
                 None,
             )
             self._forget_old_unsaved_locked()
-            # An admitted name is kept, fenced, with its outcome, for its hour.
-            seen = named in self._seen_names
+            # An admitted name is kept, fenced, with its outcome, for its hour:
+            # one seen, released before, holding a lease, starting a browser or
+            # waiting on a close is never refused for room.
+            seen = (
+                named in self._seen_names
+                or named in self._released_seen
+                or held is not None
+                or start is not None
+                or closing is not None
+            )
             if not seen and not self._can_remember_release_locked(named):
                 # Only a kept release would keep this request out, and every
                 # kept one still keeps another's out: refused before any
@@ -1009,7 +1028,10 @@ class HostedProfileSessionService:
                 # Never forgotten while it runs, whatever its hour.
                 self._fenced.add(named)
             if seen:
-                self._released_seen.add(named)
+                self._released_seen.pop(named, None)
+                self._released_seen[named] = self._now() + timedelta(
+                    seconds=MAXIMUM_LEASE_LIFETIME_SECONDS
+                )
             if self._can_remember_release_locked(named):
                 self._remember_release_locked(named)
             # A browser this name is still starting has loaded the session: the
@@ -1053,6 +1075,7 @@ class HostedProfileSessionService:
                     and closing is None
                     and start is None
                     and named not in self._seen_names
+                    and named not in self._released_seen
                     and (
                         issued_under is None
                         or not hmac.compare_digest(
@@ -1072,9 +1095,13 @@ class HostedProfileSessionService:
     def _released_by_name_locked(self, named: bytes) -> bool:
         return (
             named in self._fenced
-            or named in self._released_seen
+            or self._released_seen_locked(named)
             or self._recently_released_locked(named)
         )
+
+    def _released_seen_locked(self, named: bytes) -> bool:
+        self._forget_old_unsaved_locked()
+        return named in self._released_seen
 
     def _recently_released_locked(self, named: bytes) -> bool:
         self._forget_old_releases_locked()

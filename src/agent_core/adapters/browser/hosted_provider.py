@@ -803,31 +803,36 @@ class HostedBrowserProvider:
 
     async def _settle_locked(self, *, strict: bool) -> None:
         unsaved: BrowserProviderError | None = None
+        now = self._now()
+        # A release whose outcome the service can no longer report is over, and
+        # never answered, so its save is unconfirmed: ending the retries
+        # confirms nothing, however long its browser took to stop. Judged first,
+        # so no close still failing hides it (ADR-0387).
+        if any(entry.reported_by(now) for entry in self._unreleased):
+            logger.warning("browser_profile_not_saved")
+            unsaved = BrowserProviderError(PROFILE_NOT_SAVED, retryable=False)
+        self._unreleased = [entry for entry in self._unreleased if not entry.reported_by(now)]
         while self._unclosed:
             try:
                 await self._sessions.close(self._unclosed[0])
             except BrowserProviderError as error:
                 if error.reason_code != PROFILE_NOT_SAVED:
                     if strict:
+                        if unsaved is not None:
+                            raise unsaved from error
                         raise
                     return
                 # The browser has stopped and only its state was lost, which no
                 # retry recovers: the close is over, and reported once (ADR-0387).
                 logger.warning("browser_profile_not_saved")
                 unsaved = error
-            except Exception:
+            except Exception as error:
                 if strict:
+                    if unsaved is not None:
+                        raise unsaved from error
                     raise
                 return
             self._unclosed.pop(0)
-        now = self._now()
-        # A release whose outcome the service can no longer report is over, and
-        # never answered, so its save is unconfirmed: ending the retries
-        # confirms nothing, however long its browser took to stop (ADR-0387).
-        if any(entry.reported_by(now) for entry in self._unreleased):
-            logger.warning("browser_profile_not_saved")
-            unsaved = BrowserProviderError(PROFILE_NOT_SAVED, retryable=False)
-        self._unreleased = [entry for entry in self._unreleased if not entry.reported_by(now)]
         while self._unreleased:
             entry = self._unreleased[0]
             if isinstance(self._sessions, BrowserAcquisitionReleaser):

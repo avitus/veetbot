@@ -2204,6 +2204,37 @@ async def test_a_release_given_up_unanswered_is_reported_as_unconfirmed(
 
     assert given_up.value.reason_code == "tool.browser.profile_not_saved"
     assert not provider.holds_lease
+    sent = len(hosted.sessions.releases)
+    # Reported once and gone: the next cleanup asks the service nothing more.
+    await provider.release_run(RUN_ID)
+    assert len(hosted.sessions.releases) == sent
+
+
+async def test_a_blocked_close_never_hides_a_release_given_up_unanswered(
+    tmp_path: Path,
+) -> None:
+    """The unconfirmed save is reported even while a close by reference fails."""
+    hosted = await hosted_service(tmp_path)
+    provider = ready_provider(hosted.sessions, now=hosted.now)
+    hosted.sessions.lose.add("acquire")
+    with pytest.raises(BrowserProviderError):
+        await provider.bind_execution(call_at(NOW))
+    hosted.sessions.release_down = True
+    with pytest.raises(BrowserProviderError):
+        await provider.release_run(RUN_ID)
+
+    async def refused_close(lease_ref: str) -> None:
+        raise BrowserProviderError("tool.browser.provider_unavailable", retryable=True)
+
+    hosted.sessions.close = refused_close  # type: ignore[method-assign]
+    provider._unclosed.append("synthetic-lease-ref-" + "z" * 32)
+    hosted.clock[0] = NOW + timedelta(hours=2, seconds=1)
+
+    with pytest.raises(BrowserProviderError) as given_up:
+        await provider.release_run(RUN_ID)
+
+    assert given_up.value.reason_code == "tool.browser.profile_not_saved"
+    assert provider._unreleased == []
 
 
 async def test_releasing_an_earlier_name_never_closes_the_page_a_retry_adopted(
