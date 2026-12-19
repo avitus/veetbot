@@ -1948,3 +1948,59 @@ async def test_a_repeated_acquire_names_the_instance_its_name_was_first_sent_und
 
     assert "issued_under" not in acquires[0]
     assert acquires[1].get("issued_under") == "first-instance.0"
+
+
+async def test_a_lease_the_rolled_back_image_issued_closes_as_it_always_did() -> None:
+    """A token heard for other work never makes an older image's own close unconfirmed."""
+
+    def answered(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/v1/browser-sessions:renew":
+            return httpx.Response(
+                200,
+                headers={"X-Veetbot-Browser-Instance": "instance-that-took-names.0"},
+                json={
+                    "lease_ref": "lease-" + "a" * 32,
+                    "expires_at": (NOW + timedelta(minutes=5)).isoformat(),
+                    "sequence": 0,
+                },
+            )
+        if request.url.path == "/v1/browser-sessions:acquire":
+            if "acquisition_id" in json.loads(request.content):
+                return httpx.Response(400)
+            return httpx.Response(
+                200,
+                json={
+                    "lease_ref": "lease-" + "c" * 32,
+                    "expires_at": (NOW + timedelta(minutes=5)).isoformat(),
+                    "sequence": 0,
+                },
+            )
+        assert request.url.path == "/v1/browser-sessions:close"
+        return httpx.Response(204)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(answered)) as http:
+        sessions = HostedBrowserSessionControlPlane(
+            base_url="https://profiles.internal.example",
+            credentials=MappingCredentialResolver(
+                {"browser_profile_control_plane": OPAQUE_AUTH_VALUE}
+            ),
+            client=http,
+        )
+        await sessions.renew("lease-" + "a" * 32, deadline_at=NOW + timedelta(minutes=5))
+        lease = await sessions.acquire(
+            PROFILE_ID,
+            principal(),
+            "provider-ref",
+            run_id=RUN_ID,
+            attempt_number=1,
+            deadline_at=NOW + timedelta(minutes=5),
+            acquisition_id="acquisition-" + "v" * 32,
+        )
+        assert not lease.acquired_by_name
+
+        # Issued by the image answering now, which closed it as it always has.
+        await sessions.close(lease.lease_ref)
+        # A lease a named image issued is still unconfirmed when it answers.
+        with pytest.raises(BrowserProviderError) as unconfirmed:
+            await sessions.close("lease-" + "a" * 32)
+    assert unconfirmed.value.reason_code == "tool.browser.profile_not_saved"

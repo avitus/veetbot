@@ -120,6 +120,9 @@ class HostedBrowserSessionControlPlane:
         self._serving_instance: str | None = None
         # The token last heard before each name was first sent (ADR-0387).
         self._first_sent_under: OrderedDict[str, str | None] = OrderedDict()
+        # Leases an image naming no instance issued: its own close of one is
+        # taken as it always was, whatever token other work heard (ADR-0387).
+        self._issued_unnamed_instance: OrderedDict[str, None] = OrderedDict()
 
     @property
     def serving_instance(self) -> str | None:
@@ -276,14 +279,20 @@ class HostedBrowserSessionControlPlane:
             else:
                 assert isinstance(result, BrowserLease)
                 return result.model_copy(update={"acquired_by_name": True})
+        answered_under: list[str | None] = []
         result = await self._post(
             "/v1/browser-sessions:acquire",
             payload=payload,
             response_model=BrowserLease,
             idempotency_key=key,
             read_seconds=ACQUISITION_READ_SECONDS,
+            answered_under=answered_under,
         )
         assert isinstance(result, BrowserLease)
+        if answered_under and answered_under[0] is None:
+            self._issued_unnamed_instance[_private_ref_digest(result.lease_ref)] = None
+            while len(self._issued_unnamed_instance) > FIRST_SENT_NAMES_LIMIT:
+                self._issued_unnamed_instance.popitem(last=False)
         return result
 
     async def navigate(self, lease_ref: str, url: str) -> BrowserSessionObservation:
@@ -394,7 +403,9 @@ class HostedBrowserSessionControlPlane:
     @browser_phase_call("cleanup", "orchestrator")
     async def close(self, lease_ref: str) -> None:
         digest = _private_ref_digest(lease_ref)
-        heard = self._serving_instance
+        # A lease an image naming no instance issued is closed by that image
+        # as before; only one a named image issued needs its outcome.
+        heard = None if digest in self._issued_unnamed_instance else self._serving_instance
         answered_under: list[str | None] = []
         await self._post(
             "/v1/browser-sessions:close",

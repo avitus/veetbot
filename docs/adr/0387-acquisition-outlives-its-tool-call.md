@@ -122,7 +122,8 @@ release record an hour from that release; a retry extends neither, so the releas
 those admitted in the hours before, which the 4,096-name bound limits. A close
 by reference answered without an instance token, once the worker has heard
 one, came from an image rolled back past this contract, whose `204` confirms
-no save: the worker reports it as not saved. A release answered `404`, by an image rolled back to before
+no save: the worker reports it as not saved, unless an image naming no
+instance issued that lease itself, whose close is taken as it always was. A release answered `404`, by an image rolled back to before
 named acquisitions, is taken as nothing held only when no `issued_under` was
 known: a name sent under an instance token went to a service that took names,
 and what that service owed is reported as unconfirmed. An acquisition that
