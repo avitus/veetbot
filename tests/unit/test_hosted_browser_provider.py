@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
+import logging
 import secrets
 from collections.abc import Callable
 from dataclasses import dataclass, field, replace
@@ -2394,3 +2395,42 @@ async def test_each_released_name_says_which_instance_it_was_sent_to(tmp_path: P
 
     assert [under for _name, under in sent] == ["instance-one", "instance-two"]
     assert len({name for name, _under in sent}) == 2
+
+
+async def test_an_expired_binding_reports_a_release_given_up_before_it_is_forgotten(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Pruning another session's ended binding never drops an unreported unsaved result."""
+    sessions = FakeSessions()
+    clock = [NOW]
+
+    async def load(owner: Principal, profile_id: UUID) -> BrowserProfile:
+        del owner, profile_id
+        return profile()
+
+    async def select(context: ToolExecutionContext) -> UUID:
+        del context
+        return PROFILE_ID
+
+    provider = SessionBoundHostedBrowserProvider(
+        principal=principal(),
+        profiles=load,
+        profile_selector=select,
+        sessions=sessions,
+        now=lambda: clock[0],
+    )
+    await provider.bind_execution(call_at(NOW))
+    ended = provider._bindings[SESSION_ID]
+    await ended.provider.close()
+    ended.provider._unreleased.append(_Unanswered(RUN_ID, 1, ("acquisition-x-" + "x" * 32,), NOW))
+    clock[0] = NOW + timedelta(hours=2, seconds=1)
+    assert not ended.provider.holds_lease
+
+    with caplog.at_level(logging.WARNING):
+        await provider.bind_execution(
+            call_at(clock[0], session_id=UUID("00000000-0000-0000-0000-0000000000e7"))
+        )
+
+    assert "browser_profile_not_saved" in caplog.messages
+    assert SESSION_ID not in provider._bindings
+    assert ended.provider._unreleased == []
