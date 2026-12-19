@@ -67,12 +67,14 @@ kept request was cancelled after the service published it, has no reference
 on the provider's side. So each acquisition carries a name: a random value
 the provider makes and sends with it, as `acquisition_id`, that only it holds.
 The service records the name on the lease that acquisition is answered with.
-A repeat that joins a live lease is added to the names holding it, and the
-lease closes when the last of them is released; a joining request that carried
+A repeat that joins a live lease is added to the names holding it, at most 32
+names a lease, and the lease closes when the last of them is released; a joining request that carried
 no name leaves no name holding it. So a retired binding's release of an
 earlier name spares the binding that joined, and a late request of a retired
 worker's name joining after a replacement adopted the lease never takes the
-page from it, though that worker never heard which lease to keep.
+page from it, though that worker never heard which lease to keep. Every name a
+lease was answered to is kept with it for reporting, which an unnamed join
+does not clear, so a failed save is reported to each.
 An acquisition's request may be read for sixty-five seconds, past the
 client's ordinary thirty, so a browser start that takes its full minute is
 still answered before the worker's own sixty-second ceiling ends it. The
@@ -92,7 +94,10 @@ spares the lease the newest name holds. A release that names the lease the
 attempt still uses, as `keep_lease_ref`, also only takes the name's hold away,
 so cleaning up an earlier request never closes the page a retry adopted. The
 worker keeps a release owed for two hours from its send, the lease's hour and
-the hour after a stop for which the service still reports a failed save. Each release
+the hour after a stop for which the service still reports a failed save. One
+still unanswered then is dropped and reported `profile_not_saved`: ending the
+retries confirms nothing, so no bound on how long a browser takes to stop is
+needed for the report to be true. Each release
 also names, as `issued_under`, the service instance its name was sent under:
 the token in the `X-Veetbot-Browser-Instance` header of the last answer the
 worker had read, kept name by name. No clock is compared. A name the answering
@@ -125,7 +130,9 @@ can make the service keep is fixed, and finding a name costs a look-up, not a
 scan. A kept release is never dropped before its hour: once 256 are kept, a
 release of any other name that has not arrived, that holds no lease, starts no
 browser and has no close running, is refused as retryable before it has any
-effect, while a name that has arrived is always closed,
+effect, while a name the service admitted, kept with its outcome for its hour
+among at most 4,096, is always closed and stays fenced however full the table,
+and its retry hears that outcome,
 and the worker keeps it owed, so no caller's releases can let another's
 delayed request back in. An unknown name sent under the answering instance's token
 is answered as released, so a profile removed since never leaves a release

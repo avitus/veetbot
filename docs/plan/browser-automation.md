@@ -669,8 +669,11 @@ answered `503`. A
 refusal worth retrying, such as a browser that never started, is answered `503`. Expiry and revocation stop
 a browser, unsaved, through the same tracked close; an acquisition of that name still in flight publishes
 none, and an unknown name sent under the answering instance is answered as released. At most 256 releases are
-remembered, each for its hour and never displaced: past that, a release is
-answered `503` and stays owed. A browser that has not started in sixty seconds is
+remembered, each for its hour and never displaced: past that, a release of a
+name the service never admitted is answered `503` and stays owed, while an
+admitted name is closed, fenced and told its outcome. A lease answers to at
+most 32 names, all kept for reporting a failed save, and a worker reports a
+release it gives up on after two hours unanswered as not saved. A browser that has not started in sixty seconds is
 stopped and its acquisition fails as retryable (ADR-0387). The service owns
 the shutdown of a browser that published no lease, so a cancelled acquisition
 never cuts it short, and revocation waits for it. The orchestration caller can

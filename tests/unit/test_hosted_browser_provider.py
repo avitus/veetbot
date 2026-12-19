@@ -2185,6 +2185,27 @@ async def test_a_release_is_still_asked_while_the_service_can_report_its_save(
     assert len(hosted.sessions.releases) == 1
 
 
+async def test_a_release_given_up_unanswered_is_reported_as_unconfirmed(
+    tmp_path: Path,
+) -> None:
+    """Ending the retries is no confirmation: the save is reported unconfirmed."""
+    hosted = await hosted_service(tmp_path)
+    provider = ready_provider(hosted.sessions, now=hosted.now)
+    hosted.sessions.lose.add("acquire")
+    with pytest.raises(BrowserProviderError):
+        await provider.bind_execution(call_at(NOW))
+    hosted.sessions.release_down = True
+    with pytest.raises(BrowserProviderError):
+        await provider.release_run(RUN_ID)
+    hosted.clock[0] = NOW + timedelta(hours=2, seconds=1)
+
+    with pytest.raises(BrowserProviderError) as given_up:
+        await provider.release_run(RUN_ID)
+
+    assert given_up.value.reason_code == "tool.browser.profile_not_saved"
+    assert not provider.holds_lease
+
+
 async def test_releasing_an_earlier_name_never_closes_the_page_a_retry_adopted(
     tmp_path: Path,
 ) -> None:

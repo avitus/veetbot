@@ -821,7 +821,12 @@ class HostedBrowserProvider:
                 return
             self._unclosed.pop(0)
         now = self._now()
-        # A release whose outcome the service can no longer report is over.
+        # A release whose outcome the service can no longer report is over, and
+        # never answered, so its save is unconfirmed: ending the retries
+        # confirms nothing, however long its browser took to stop (ADR-0387).
+        if any(entry.reported_by(now) for entry in self._unreleased):
+            logger.warning("browser_profile_not_saved")
+            unsaved = BrowserProviderError(PROFILE_NOT_SAVED, retryable=False)
         self._unreleased = [entry for entry in self._unreleased if not entry.reported_by(now)]
         while self._unreleased:
             entry = self._unreleased[0]

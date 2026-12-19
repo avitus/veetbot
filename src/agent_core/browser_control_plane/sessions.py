@@ -105,6 +105,8 @@ CLOSE_ANSWER_SECONDS = 25.0
 # live. Forgetting one starts a new instance token, so every name sent under the
 # earlier one is judged unknown rather than confirmed (ADR-0387).
 SEEN_NAMES_LIMIT = 4096
+# The names one lease answers to: a join admits no browser, so its own bound.
+MAXIMUM_NAMES_PER_LEASE = 32
 _NO_SESSION_MATERIAL = b'{"format_version":1}'
 SurfaceOperation = Literal["frame", "events", "handoff"]
 _LOGGER = logging.getLogger(__name__)
@@ -150,8 +152,11 @@ class _LeaseState:
     sequence: int = 0
     lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     closed: bool = False
-    # Keyed digests of the acquisitions answered with this lease (ADR-0387).
+    # Keyed digests of the acquisitions holding this lease (ADR-0387).
     acquisitions: set[bytes] = field(default_factory=set)
+    # Every name it was ever answered to, which an unnamed join does not
+    # clear: a failed save is reported to each of them.
+    names: set[bytes] = field(default_factory=set)
     # This lease's own reference: a later lease of the same run attempt gets
     # another, so a retried close of this one can never close that one.
     lease_ref: str = ""
@@ -325,6 +330,9 @@ class HostedProfileSessionService:
         # Names this instance has been sent, for the hour, bounded: a name sent
         # under another instance token may have held a lease it knows nothing of.
         self._seen_names: OrderedDict[bytes, datetime] = OrderedDict()
+        # Seen names since released: each stays fenced while it is kept, so a
+        # release of an admitted name never needs room in the table above.
+        self._released_seen: set[bytes] = set()
         self._instance = secrets.token_urlsafe(16)
         self._instance_epoch = 0
 
@@ -425,7 +433,15 @@ class HostedProfileSessionService:
                 # never takes the page from the name that adopted it. An unnamed
                 # join leaves no name holding it at all (ADR-0387).
                 if named is not None:
+                    if (
+                        named not in existing.names
+                        and len(existing.names) >= MAXIMUM_NAMES_PER_LEASE
+                    ):
+                        raise BrowserProviderError(
+                            "tool.browser.profile_unavailable", retryable=False
+                        )
                     self._see_name_locked(named)
+                    existing.names.add(named)
                 existing.acquisitions = set() if named is None else {*existing.acquisitions, named}
                 return BrowserLease(
                     lease_ref=existing.lease_ref,
@@ -530,6 +546,7 @@ class HostedProfileSessionService:
                     expires_at=expires_at,
                     lease_ref=lease_ref,
                     acquisitions=set() if named is None else {named},
+                    names=set() if named is None else {named},
                     entry_url=(
                         definition.origin + definition.protected_path
                         if definition is not None
@@ -781,7 +798,8 @@ class HostedProfileSessionService:
         self._seen_names.move_to_end(named)
         while len(self._seen_names) > SEEN_NAMES_LIMIT:
             # A forgotten name's outcome is unknown, never confirmed.
-            self._seen_names.popitem(last=False)
+            forgotten, _until = self._seen_names.popitem(last=False)
+            self._released_seen.discard(forgotten)
             self._instance_epoch += 1
 
     def _unsaved_locked(self, key: bytes) -> bool:
@@ -796,10 +814,11 @@ class HostedProfileSessionService:
                 break
             self._saved.popitem(last=False)
         while self._seen_names:
-            _name, until = next(iter(self._seen_names.items()))
+            name, until = next(iter(self._seen_names.items()))
             if until > now:
                 break
             self._seen_names.popitem(last=False)
+            self._released_seen.discard(name)
         while self._unsaved:
             _key, (until, _names) = next(iter(self._unsaved.items()))
             if until > now:
@@ -886,7 +905,7 @@ class HostedProfileSessionService:
                 else:
                     self._unsaved[key] = (
                         self._now() + timedelta(seconds=MAXIMUM_LEASE_LIFETIME_SECONDS),
-                        frozenset(state.acquisitions),
+                        frozenset(state.names),
                     )
                     # Kept for its whole hour, with no count bound: a retry must
                     # never hear success for a save that failed. Each entry is
@@ -976,21 +995,21 @@ class HostedProfileSessionService:
                 ),
                 None,
             )
-            arrived = (
-                named in self._acquiring
-                or start is not None
-                or held is not None
-                or closing is not None
-            )
-            if not arrived and not self._can_remember_release_locked(named):
-                # Only a kept release keeps this request out, and every kept one
-                # still keeps another's out: refused before any effect, so the
-                # caller keeps the release owed and retries. A name that has
-                # arrived is never refused: its browser is closed as below.
+            self._forget_old_unsaved_locked()
+            # An admitted name is kept, fenced, with its outcome, for its hour.
+            seen = named in self._seen_names
+            if not seen and not self._can_remember_release_locked(named):
+                # Only a kept release would keep this request out, and every
+                # kept one still keeps another's out: refused before any
+                # effect, so the caller keeps the release owed and retries. A
+                # name the service admitted is never refused: its browser is
+                # closed, and its outcome kept, as below.
                 raise BrowserProviderError("tool.browser.provider_unavailable", retryable=True)
             if named in self._acquiring:
                 # Never forgotten while it runs, whatever its hour.
                 self._fenced.add(named)
+            if seen:
+                self._released_seen.add(named)
             if self._can_remember_release_locked(named):
                 self._remember_release_locked(named)
             # A browser this name is still starting has loaded the session: the
@@ -1051,7 +1070,11 @@ class HostedProfileSessionService:
         return self._lookup_digest("acquisition:" + acquisition_id)
 
     def _released_by_name_locked(self, named: bytes) -> bool:
-        return named in self._fenced or self._recently_released_locked(named)
+        return (
+            named in self._fenced
+            or named in self._released_seen
+            or self._recently_released_locked(named)
+        )
 
     def _recently_released_locked(self, named: bytes) -> bool:
         self._forget_old_releases_locked()

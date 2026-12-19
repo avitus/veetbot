@@ -3022,6 +3022,127 @@ async def test_a_full_release_table_never_blocks_closing_a_live_browser(
     assert sessions._leases == {}
 
 
+async def _fill_release_table(sessions: HostedProfileSessionService) -> None:
+    for index in range(MAXIMUM_REMEMBERED_RELEASES):
+        await sessions.release_acquisition(
+            f"unrelated-acquisition-{index:032d}", issued_under=sessions.serving_instance
+        )
+
+
+async def test_a_live_name_released_at_a_full_table_stays_fenced(tmp_path: Path) -> None:
+    """Its browser is closed, and a repeat of its request never starts another."""
+    lifecycle, sessions, runtimes, _times = services(tmp_path)
+    await provision(lifecycle)
+    await _acquire_named(sessions, NAME_A)
+    await _fill_release_table(sessions)
+    await sessions.release_acquisition(NAME_A, issued_under=sessions.serving_instance)
+
+    with pytest.raises(BrowserProviderError) as repeated:
+        await _acquire_named(sessions, NAME_A)
+    assert repeated.value.reason_code == "tool.browser.profile_unavailable"
+    assert len(runtimes) == 1
+
+
+async def test_a_retried_release_at_a_full_table_hears_its_close_outcome(
+    tmp_path: Path,
+) -> None:
+    """The browser stopped and the answer was lost: the retry is told what happened."""
+    lifecycle, sessions, _runtimes, _times = services(tmp_path)
+    await provision(lifecycle)
+
+    async def refused_write(*_args: object, **_kwargs: object) -> None:
+        raise OSError("disk full")
+
+    sessions._store.write = refused_write  # type: ignore[method-assign, assignment]
+    lease = await _acquire_named(sessions, NAME_A)
+    await sessions.navigate(lease.lease_ref, "https://example.org/x")
+    await _fill_release_table(sessions)
+    for _attempt in range(2):
+        with pytest.raises(BrowserProviderError) as told:
+            await sessions.release_acquisition(NAME_A, issued_under=sessions.serving_instance)
+        assert told.value.reason_code == "tool.browser.profile_not_saved"
+
+
+async def test_an_in_flight_name_released_at_a_full_table_stays_fenced_after_it_ends(
+    tmp_path: Path,
+) -> None:
+    """The fence outlives the request, so a repeat of it never starts a browser."""
+    lifecycle, sessions, runtimes, _times = services(tmp_path)
+    await provision(lifecycle)
+    started, proceed = asyncio.Event(), asyncio.Event()
+    original_load = sessions._store.load
+
+    async def slow_load(identity: Any) -> bytes:
+        started.set()
+        await proceed.wait()
+        return await original_load(identity)
+
+    await _fill_release_table(sessions)
+    sessions._store.load = slow_load  # type: ignore[method-assign]
+    acquiring = asyncio.create_task(_acquire_named(sessions, NAME_A))
+    await started.wait()
+    releasing = asyncio.create_task(
+        sessions.release_acquisition(NAME_A, issued_under=sessions.serving_instance)
+    )
+    proceed.set()
+    await releasing
+    with pytest.raises(BrowserProviderError):
+        await acquiring
+    sessions._store.load = original_load  # type: ignore[method-assign]
+
+    with pytest.raises(BrowserProviderError) as repeated:
+        await _acquire_named(sessions, NAME_A)
+    assert repeated.value.reason_code == "tool.browser.profile_unavailable"
+    assert all(runtime.closed for runtime in runtimes)
+
+
+async def test_an_unnamed_join_never_hides_a_failed_save_from_the_name_it_joined(
+    tmp_path: Path,
+) -> None:
+    """The unnamed caller keeps the page; the earlier name still hears its outcome."""
+    lifecycle, sessions, _runtimes, _times = services(tmp_path)
+    await provision(lifecycle)
+
+    async def refused_write(*_args: object, **_kwargs: object) -> None:
+        raise OSError("disk full")
+
+    sessions._store.write = refused_write  # type: ignore[method-assign, assignment]
+    await _acquire_named(sessions, NAME_A)
+    unnamed = await sessions.acquire(
+        PROFILE_ID,
+        principal(),
+        PROVIDER_REF,
+        run_id=RELEASED_RUN,
+        attempt_number=1,
+        deadline_at=NOW + timedelta(minutes=5),
+    )
+    await sessions.navigate(unnamed.lease_ref, "https://example.org/x")
+    with pytest.raises(BrowserProviderError):
+        await sessions.close(unnamed.lease_ref)
+
+    with pytest.raises(BrowserProviderError) as told:
+        await sessions.release_acquisition(NAME_A, issued_under=sessions.serving_instance)
+    assert told.value.reason_code == "tool.browser.profile_not_saved"
+
+
+async def test_the_names_one_lease_holds_are_bounded(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Joining a live lease admits no browser, so its names are capped on their own."""
+    monkeypatch.setattr(sessions_module, "MAXIMUM_NAMES_PER_LEASE", 2)
+    lifecycle, sessions, runtimes, _times = services(tmp_path)
+    await provision(lifecycle)
+    await _acquire_named(sessions, NAME_A)
+    await _acquire_named(sessions, NAME_B)
+
+    with pytest.raises(BrowserProviderError) as refused:
+        await _acquire_named(sessions, "acquisition-c-" + "c" * 32)
+    assert refused.value.reason_code == "tool.browser.profile_unavailable"
+    assert len(runtimes) == 1
+    # A name already holding it may still repeat.
+    await _acquire_named(sessions, NAME_A)
+
+
 async def test_a_late_join_by_an_earlier_name_never_takes_the_page_from_its_holder(
     tmp_path: Path,
 ) -> None:
