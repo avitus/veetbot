@@ -20,8 +20,15 @@ struct NotificationDevicesSection: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
-            permissionRow
-            HairlineDivider()
+            let needsPermission = permission == .denied || permission == .notDetermined
+            SettingsGroup(
+                title: needsPermission ? "Needs attention" : permission == nil ? "Checking notifications" : "Notifications on",
+                icon: needsPermission ? "exclamationmark.triangle" : "bell",
+                tint: needsPermission ? AppTheme.amberText : AppTheme.tealText
+            ) {
+                permissionRow
+            }
+            SettingsGroupTitle(title: "Registered devices", icon: "bell", count: model.devices.count)
             if model.unavailable {
                 Text("This server does not list devices.")
                     .veetType(.ui)
@@ -54,17 +61,8 @@ struct NotificationDevicesSection: View {
     }
 
     private var permissionRow: some View {
-        HStack(alignment: .firstTextBaseline, spacing: 12) {
-            VStack(alignment: .leading, spacing: 2) {
-                Text("This \(deviceName)")
-                    .veetType(.ui, weight: .semibold)
-                    .foregroundColor(AppTheme.ink)
-                Text(permissionDescription)
-                    .veetType(.meta)
-                    .foregroundColor(AppTheme.inkSoft)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
-            Spacer(minLength: 8)
+        SettingsRow(icon: deviceName == "Mac" ? "laptopcomputer" : deviceName.lowercased(),
+                    title: "This \(deviceName)", detail: permissionDescription) {
             switch permission {
             case .notDetermined:
                 Button("Allow notifications") {
@@ -95,20 +93,11 @@ struct NotificationDevicesSection: View {
     }
 
     private func deviceRow(_ device: DeviceView) -> some View {
-        HStack(alignment: .center, spacing: 12) {
-            Image(systemName: device.kind == .mobile ? "iphone" : "laptopcomputer")
-                .foregroundColor(AppTheme.inkSoft)
-                .frame(width: 20)
-                .accessibilityHidden(true)
-            VStack(alignment: .leading, spacing: 2) {
-                Text(model.isThisDevice(device) ? "\(device.name) · this \(deviceName)" : device.name)
-                    .veetType(.ui)
-                    .foregroundColor(AppTheme.ink)
-                Text("Last seen \(device.lastSeenAt.formatted(.relative(presentation: .named)))")
-                    .veetType(.meta)
-                    .foregroundColor(AppTheme.inkSoft)
-            }
-            Spacer(minLength: 8)
+        SettingsRow(
+            icon: device.kind == .mobile ? "iphone" : "laptopcomputer",
+            title: model.isThisDevice(device) ? "\(device.name) · this \(deviceName)" : device.name,
+            detail: "Last seen \(device.lastSeenAt.formatted(.relative(presentation: .named)))"
+        ) {
             if confirmingRemoval == device.id {
                 Button("Remove") {
                     confirmingRemoval = nil
@@ -120,7 +109,7 @@ struct NotificationDevicesSection: View {
                     .buttonStyle(QuietCapsuleButtonStyle())
             } else {
                 Button("Send test") { Task { await model.sendTest(to: device) } }
-                    .buttonStyle(QuietCapsuleButtonStyle())
+                    .buttonStyle(QuietCapsuleButtonStyle(tint: AppTheme.tealText))
                     .disabled(model.pendingDeviceID != nil)
                     .accessibilityIdentifier("notifications.device.test.\(device.id.uuidString)")
                 if !model.isThisDevice(device) {
@@ -132,8 +121,7 @@ struct NotificationDevicesSection: View {
                 }
             }
         }
-        .padding(.horizontal, 14)
-        .padding(.vertical, 10)
+
     }
 
     private var deviceName: String {

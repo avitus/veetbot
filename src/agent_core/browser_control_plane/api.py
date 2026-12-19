@@ -51,6 +51,7 @@ from agent_core.domain.credentials import SecretValue
 from agent_core.domain.errors import ConflictError
 from agent_core.domain.media import MediaInputError
 from agent_core.ports.browser_profiles import BrowserProfileControlPlane
+from agent_core.ports.browser_sessions import BROWSER_INSTANCE_HEADER
 
 MAX_PROFILE_SERVICE_BODY_BYTES = 64 * 1024
 MAX_AUTHENTICATION_EVENT_BYTES = 8 * 1024
@@ -97,6 +98,22 @@ class _AcquireRequest(_LifecycleRequest):
     run_id: UUID
     attempt_number: int = Field(ge=1)
     deadline_at: AwareDatetime
+    acquisition_id: str | None = Field(default=None, min_length=32, max_length=128)
+    # Sent only on a repeat of a named request: the instance token last heard
+    # before the name was first sent (ADR-0387).
+    issued_under: str | None = Field(default=None, min_length=1, max_length=64)
+
+
+class _ReleaseAcquisitionRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    acquisition_id: str = Field(min_length=32, max_length=128)
+    # The lease the caller still uses, which the release must not close even
+    # if this name has since joined it (ADR-0387).
+    keep_lease_ref: str | None = Field(default=None, min_length=32, max_length=128)
+    # When the caller first sent this name, so a restarted service can tell a
+    # name an earlier instance may have held from one it never could have.
+    issued_under: str | None = Field(default=None, min_length=1, max_length=64)
 
 
 class _LeaseRequest(BaseModel):
@@ -164,9 +181,15 @@ def _error(
 class _ProfileServiceBoundary:
     """Authenticate and bound requests before FastAPI parses their bodies."""
 
-    def __init__(self, app: ASGIApp, authorization: SecretValue) -> None:
+    def __init__(
+        self,
+        app: ASGIApp,
+        authorization: SecretValue,
+        instance: Callable[[], str | None] = lambda: None,
+    ) -> None:
         self._app = app
         self._authorization = authorization.reveal()
+        self._instance = instance
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         """Authenticate and bound service bodies while preserving disconnect delivery."""
@@ -239,7 +262,23 @@ class _ProfileServiceBoundary:
             delivered = True
             return {"type": "http.request", "body": bytes(body), "more_body": False}
 
-        await self._app(scope, bounded_receive, send)
+        async def instance_send(message: Message) -> None:
+            """Name the serving instance on every authenticated answer (ADR-0387)."""
+            instance = self._instance()
+            if message["type"] == "http.response.start" and instance is not None:
+                message = {
+                    **message,
+                    "headers": [
+                        *message.get("headers", []),
+                        (
+                            BROWSER_INSTANCE_HEADER.lower().encode("latin-1"),
+                            instance.encode("latin-1"),
+                        ),
+                    ],
+                }
+            await send(message)
+
+        await self._app(scope, bounded_receive, instance_send)
 
 
 class _AuthenticationSurfaceBoundary:
@@ -408,7 +447,11 @@ def create_profile_service_app(
                     await sweeping
 
     app = FastAPI(openapi_url=None, docs_url=None, redoc_url=None, lifespan=lifespan)
-    app.add_middleware(_ProfileServiceBoundary, authorization=authorization)
+    app.add_middleware(
+        _ProfileServiceBoundary,
+        authorization=authorization,
+        instance=lambda: None if sessions is None else sessions.serving_instance,
+    )
     if sessions is not None:
         app.add_middleware(_AuthenticationSurfaceBoundary, sessions=sessions)
 
@@ -424,9 +467,12 @@ def create_profile_service_app(
 
     @app.exception_handler(BrowserProviderError)
     async def browser_error(request: Request, exc: BrowserProviderError) -> JSONResponse:
-        # The closed reason vocabulary is the only record of why; the caller sees a 409.
+        # The closed reason vocabulary is the only record of why; the caller sees a
+        # 409, or a 503 for a failure worth retrying, such as a browser that never
+        # started (ADR-0387).
         _LOGGER.info("browser operation rejected", extra={"failure_type": exc.reason_code})
-        response = _error(409, exc.reason_code, "browser operation rejected")
+        status = 503 if exc.retryable else 409
+        response = _error(status, exc.reason_code, "browser operation rejected")
         return _diagnostic_error_response(request, response)
 
     @app.exception_handler(StarletteHTTPException)
@@ -529,6 +575,8 @@ def create_profile_service_app(
                     run_id=payload.run_id,
                     attempt_number=payload.attempt_number,
                     deadline_at=payload.deadline_at,
+                    acquisition_id=payload.acquisition_id,
+                    issued_under=payload.issued_under,
                 ),
                 lambda lease: lease.model_dump(mode="json"),
             )
@@ -614,7 +662,27 @@ def create_profile_service_app(
             rejected = _require_idempotency(request, expected)
             if rejected is not None:
                 return rejected
-            await sessions.close(payload.lease_ref)
+            # Only a worker that reports a failed save once is told it again
+            # on a retry (ADR-0387); an older one clears its queue on a retry.
+            await sessions.close(
+                payload.lease_ref,
+                repeat_unsaved=request.headers.get("X-Veetbot-Browser-Close-Outcome") == "1",
+            )
+            return Response(status_code=204)
+
+        @app.post("/v1/browser-sessions:release-acquisition", status_code=204, response_model=None)
+        async def release_acquisition(
+            payload: _ReleaseAcquisitionRequest, request: Request
+        ) -> Response | JSONResponse:
+            expected = f"browser-session:{_private_ref_digest(payload.acquisition_id)}:release"
+            rejected = _require_idempotency(request, expected)
+            if rejected is not None:
+                return rejected
+            await sessions.release_acquisition(
+                payload.acquisition_id,
+                keep_lease_ref=payload.keep_lease_ref,
+                issued_under=payload.issued_under,
+            )
             return Response(status_code=204)
 
         @app.post("/v1/browser-authentications:begin", status_code=201, response_model=None)

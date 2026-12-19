@@ -93,7 +93,8 @@ def progress_response[T](
                     ),
                 )
             except BrowserProviderError as error:
-                status = 409
+                # A failure worth retrying is a 503, which the worker retries.
+                status = 503 if error.retryable else 409
                 body = {
                     "error": {"code": error.reason_code, "message": "browser operation rejected"}
                 }

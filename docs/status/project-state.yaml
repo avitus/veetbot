@@ -1,3 +1,8 @@
+# ADR-0387: On 2026-12-17 the scheduled X briefing timed out three times
+# while its browser started. The owner asked for a fix. A started browser
+# acquisition now outlives the tool call that began it, and the same run
+# attempt's next call joins it. Implemented offline; no production run has
+# exercised it. Proposed; no milestone or gate moves.
 # ADR-0385: On 2026-12-15 the owner asked that hosted CI switch to CircleCI
 # gen 2. Every Linux job keeps its size on a gen 2 class; macOS has none. One
 # hosted run passed on them on 2026-12-15: static, browser and contract ran

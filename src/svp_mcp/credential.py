@@ -20,7 +20,7 @@ import httpx
 
 from svp_mcp import oauth
 from svp_mcp.constants import EXPIRY_SKEW_SECONDS, MAXIMUM_STATE_BYTES
-from svp_mcp.errors import SvpError
+from svp_mcp.errors import SvpError, SvpSignInEndedError
 
 _KEYS = frozenset({"version", "client_id", "refresh_token", "access_token", "expires_at"})
 # Only a confidential client registered before 2026-11-06 has a secret.
@@ -297,11 +297,23 @@ class CredentialStore:
         # The replacement file is reserved before the refresh is spent: a
         # rotated token that could not be saved would end the grant.
         with replacement(self._path) as publish:
-            grant = oauth.refresh(
-                self._http,
-                oauth.Client(state["client_id"], state.get("client_secret")),
-                state["refresh_token"],
-            )
+            try:
+                grant = oauth.refresh(
+                    self._http,
+                    oauth.Client(state["client_id"], state.get("client_secret")),
+                    state["refresh_token"],
+                )
+            except SvpError as exc:
+                if exc.code != "svp.credential_rejected":
+                    raise
+                # The service refused the grant itself, not one request: no retry
+                # reads again, only a new sign-in does (ADR-0384). The failure
+                # names the renewal behind the refused grant, so the platform
+                # holds the refusal against that sign-in and no other.
+                renewal = renewal_of(self._path, state)
+                raise SvpSignInEndedError(
+                    None if renewal is None else float(renewal["renewed_at"])
+                ) from None
             updated = {
                 **state,
                 "access_token": grant.access_token,
