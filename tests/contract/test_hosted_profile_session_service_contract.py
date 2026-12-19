@@ -2964,16 +2964,42 @@ async def test_remembered_releases_are_bounded_but_an_in_flight_fence_is_kept(
     acquiring = asyncio.create_task(_acquire_named(sessions, NAME_A))
     await started.wait()
     await sessions.release_acquisition(NAME_A)
-    for index in range(MAXIMUM_REMEMBERED_RELEASES + 50):
+    for index in range(MAXIMUM_REMEMBERED_RELEASES - 1):
         await sessions.release_acquisition(
             f"unknown-acquisition-{index:032d}", issued_under=sessions.serving_instance
         )
+    # Past the bound a release is refused, retryably, rather than displacing one.
+    with pytest.raises(BrowserProviderError) as full:
+        await sessions.release_acquisition(
+            "unknown-acquisition-" + "f" * 32, issued_under=sessions.serving_instance
+        )
     proceed.set()
 
+    assert full.value.reason_code == "tool.browser.provider_unavailable"
+    assert full.value.retryable
     assert len(sessions._released_acquisitions) == MAXIMUM_REMEMBERED_RELEASES
     with pytest.raises(BrowserProviderError):
         await acquiring
     assert all(runtime.closed for runtime in runtimes)
+
+
+async def test_no_other_release_displaces_one_whose_request_is_still_on_its_way(
+    tmp_path: Path,
+) -> None:
+    """A release answered before its request arrives keeps that request out for its hour."""
+    lifecycle, sessions, runtimes, _times = services(tmp_path)
+    await provision(lifecycle)
+    await sessions.release_acquisition(NAME_A, issued_under=sessions.serving_instance)
+    for index in range(MAXIMUM_REMEMBERED_RELEASES + 5):
+        with suppress(BrowserProviderError):
+            await sessions.release_acquisition(
+                f"unrelated-acquisition-{index:032d}", issued_under=sessions.serving_instance
+            )
+
+    with pytest.raises(BrowserProviderError) as delayed:
+        await _acquire_named(sessions, NAME_A)
+    assert delayed.value.reason_code == "tool.browser.profile_unavailable"
+    assert runtimes == []
 
 
 async def test_a_release_never_closes_a_lease_taken_over_after_it_chose(

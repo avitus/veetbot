@@ -116,9 +116,12 @@ first answer was lost waits for the same close rather than answering early.
 An acquisition of that name still in flight, whether it is reading the profile
 or starting the browser, publishes no lease; its fence is kept until it
 ends. A release is also remembered for a request of that name still on its
-way, oldest first and at most 256 of them for an hour, so the state any
-bearer holder can make the service keep is fixed, and finding a name costs a
-look-up, not a scan. An unknown name sent under the answering instance's token
+way, each for its hour and at most 256 of them, so the state any bearer holder
+can make the service keep is fixed, and finding a name costs a look-up, not a
+scan. A kept release is never dropped before its hour: once 256 are kept, a
+release of any other name is refused as retryable before it has any effect,
+and the worker keeps it owed, so no caller's releases can let another's
+delayed request back in. An unknown name sent under the answering instance's token
 is answered as released, so a profile removed since never leaves a release
 owed; one whose token is missing or differs is answered `profile_not_saved`. The lease a release finds is closed
 under the same hold of the service's lock, so no acquisition can join and take
@@ -164,7 +167,9 @@ the new binding would join the same lease; while it cannot, the bind is refused
 as retryable. A session close keeps every binding it has not finished closing,
 including after a cancellation, for the next pass. A browser service from before names
 refuses the field with `400`; the worker then asks that request again unnamed,
-and treats a `404` for the release route as nothing held. Every request asks
+and treats a `404` for the release route as nothing held only for a name it
+sent under no known instance token; for a name sent under one, the `404`
+leaves the release unconfirmed and it is reported `profile_not_saved`. Every request asks
 named first, so a restored image is named again with no restart, and an image
 rolled back alone keeps serving, with leases whose answer was lost ending at
 expiry as before. A browser that has not started in

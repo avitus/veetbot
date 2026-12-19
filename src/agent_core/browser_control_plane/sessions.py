@@ -87,8 +87,9 @@ SWEEP_WINDOW_SECONDS = 20
 # A browser that has not started in this long is stopped, and the acquisition
 # fails as retryable: no caller waits longer (ADR-0387).
 BROWSER_START_SECONDS = 60.0
-# Releases of acquisitions not in flight, kept for a request still on its way;
-# the oldest are forgotten past this many (ADR-0387).
+# Releases of acquisitions not in flight, kept for a request still on its way,
+# each for its hour: past this many a new release is refused, retryably, so
+# none answered is ever displaced by another (ADR-0387).
 MAXIMUM_REMEMBERED_RELEASES = 256
 # A healthy close waits this long for the lease's in-flight action and the
 # browser's storage state; a close that cannot read the state in time closes
@@ -955,8 +956,12 @@ class HostedProfileSessionService:
         named = self._acquisition_digest(acquisition_id)
         answer_by = self._answer_deadline()
         async with self._locked_by(answer_by):
+            if not self._can_remember_release_locked(named):
+                # Every kept release still keeps a request out: refused before
+                # any effect, so the caller keeps the release owed and retries.
+                raise BrowserProviderError("tool.browser.provider_unavailable", retryable=True)
             if named in self._acquiring:
-                # Never forgotten while it runs, whatever the bound below drops.
+                # Never forgotten while it runs, whatever its hour.
                 self._fenced.add(named)
             self._remember_release_locked(named)
             # A browser this name is still starting has loaded the session: the
@@ -1041,16 +1046,24 @@ class HostedProfileSessionService:
         self._forget_old_releases_locked()
         return named in self._released_acquisitions
 
+    def _can_remember_release_locked(self, named: bytes) -> bool:
+        self._forget_old_releases_locked()
+        return (
+            named in self._released_acquisitions
+            or len(self._released_acquisitions) < MAXIMUM_REMEMBERED_RELEASES
+        )
+
     def _remember_release_locked(self, named: bytes) -> None:
-        """Keep a release for a request still on its way, within a fixed bound."""
+        """Keep a release for a request still on its way, for its hour.
+
+        The caller has checked there is room: a kept release is never dropped
+        early, so no other caller's releases can let its request back in.
+        """
 
         self._released_acquisitions.pop(named, None)
         self._released_acquisitions[named] = self._now() + timedelta(
             seconds=MAXIMUM_LEASE_LIFETIME_SECONDS
         )
-        self._forget_old_releases_locked()
-        while len(self._released_acquisitions) > MAXIMUM_REMEMBERED_RELEASES:
-            self._released_acquisitions.popitem(last=False)
 
     def _forget_old_releases_locked(self) -> None:
         """Forget expired releases; they are kept oldest first, so only the front is read."""
