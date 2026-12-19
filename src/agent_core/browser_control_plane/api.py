@@ -97,6 +97,16 @@ class _AcquireRequest(_LifecycleRequest):
     run_id: UUID
     attempt_number: int = Field(ge=1)
     deadline_at: AwareDatetime
+    acquisition_id: str | None = Field(default=None, min_length=32, max_length=128)
+
+
+class _ReleaseAcquisitionRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    acquisition_id: str = Field(min_length=32, max_length=128)
+    # The lease the caller still uses, which the release must not close even
+    # if this name has since joined it (ADR-0387).
+    keep_lease_ref: str | None = Field(default=None, min_length=32, max_length=128)
 
 
 class _LeaseRequest(BaseModel):
@@ -424,9 +434,12 @@ def create_profile_service_app(
 
     @app.exception_handler(BrowserProviderError)
     async def browser_error(request: Request, exc: BrowserProviderError) -> JSONResponse:
-        # The closed reason vocabulary is the only record of why; the caller sees a 409.
+        # The closed reason vocabulary is the only record of why; the caller sees a
+        # 409, or a 503 for a failure worth retrying, such as a browser that never
+        # started (ADR-0387).
         _LOGGER.info("browser operation rejected", extra={"failure_type": exc.reason_code})
-        response = _error(409, exc.reason_code, "browser operation rejected")
+        status = 503 if exc.retryable else 409
+        response = _error(status, exc.reason_code, "browser operation rejected")
         return _diagnostic_error_response(request, response)
 
     @app.exception_handler(StarletteHTTPException)
@@ -529,6 +542,7 @@ def create_profile_service_app(
                     run_id=payload.run_id,
                     attempt_number=payload.attempt_number,
                     deadline_at=payload.deadline_at,
+                    acquisition_id=payload.acquisition_id,
                 ),
                 lambda lease: lease.model_dump(mode="json"),
             )
@@ -614,7 +628,25 @@ def create_profile_service_app(
             rejected = _require_idempotency(request, expected)
             if rejected is not None:
                 return rejected
-            await sessions.close(payload.lease_ref)
+            # Only a worker that reports a failed save once is told it again
+            # on a retry (ADR-0387); an older one clears its queue on a retry.
+            await sessions.close(
+                payload.lease_ref,
+                repeat_unsaved=request.headers.get("X-Veetbot-Browser-Close-Outcome") == "1",
+            )
+            return Response(status_code=204)
+
+        @app.post("/v1/browser-sessions:release-acquisition", status_code=204, response_model=None)
+        async def release_acquisition(
+            payload: _ReleaseAcquisitionRequest, request: Request
+        ) -> Response | JSONResponse:
+            expected = f"browser-session:{_private_ref_digest(payload.acquisition_id)}:release"
+            rejected = _require_idempotency(request, expected)
+            if rejected is not None:
+                return rejected
+            await sessions.release_acquisition(
+                payload.acquisition_id, keep_lease_ref=payload.keep_lease_ref
+            )
             return Response(status_code=204)
 
         @app.post("/v1/browser-authentications:begin", status_code=201, response_model=None)

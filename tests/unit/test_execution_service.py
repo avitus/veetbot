@@ -4,6 +4,7 @@ import asyncio
 import logging
 import signal
 import stat
+import sys
 import tempfile
 from collections.abc import AsyncIterator, Callable, Iterator, Mapping
 from contextlib import suppress
@@ -30,6 +31,7 @@ from agent_core.domain.errors import (
     ExecutionRejected,
     ExecutionUnavailable,
     WorkspaceEscape,
+    WorkspaceListingLimitExceededError,
 )
 from agent_core.domain.execution import (
     BridgeEndpoint,
@@ -451,6 +453,53 @@ async def test_execution_service_logs_failure_when_error_response_disconnects(
             cast(asyncio.StreamWriter, BrokenWriter()),
         )
     assert "execution_service_request_failed" in caplog.text
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("overflow", [None, "stdout", "stderr", "combined"])
+async def test_docker_workspace_listing_isolates_python_and_bounds_capture(
+    monkeypatch: pytest.MonkeyPatch, overflow: str | None
+) -> None:
+    environment = DockerExecutionEnvironment(FixedClock(NOW), SequenceIdFactory())
+    spec = _spec(UUID(int=107))
+    handle = EnvironmentHandle("env", spec.tenant_id, spec.run_id, spec.lease_epoch, NOW, NOW)
+    environment._states["env"] = docker_adapter._DockerState(spec, "container", "volume")
+    output_limit = 128 * 1024
+    monkeypatch.setattr(docker_adapter, "_WORKSPACE_LIST_MAX_BYTES", output_limit)
+    spawn = asyncio.create_subprocess_exec
+    arguments: tuple[str, ...] = ()
+    listing = b'[{"path":"notes.txt","kind":"file","size_bytes":4}]'
+
+    async def fake_docker(
+        *argv: str, stdin: int, stdout: int, stderr: int
+    ) -> asyncio.subprocess.Process:
+        nonlocal arguments
+        arguments = argv
+        stdout_size = {
+            "stdout": output_limit + 1,
+            "combined": output_limit // 2 + 1,
+        }.get(overflow or "", 0)
+        stderr_size = {"stderr": output_limit + 1, "combined": output_limit // 2}.get(
+            overflow or "", 0
+        )
+        script = (
+            "import sys\n"
+            f"sys.stdout.buffer.write({listing!r} + b' ' * {stdout_size})\n"
+            f"sys.stderr.buffer.write(b'x' * {stderr_size})\n"
+        )
+        return await spawn(sys.executable, "-c", script, stdin=stdin, stdout=stdout, stderr=stderr)
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", fake_docker)
+    workspace = environment.workspace(handle)
+    if overflow is None:
+        entries = await workspace.listdir("", recursive=True)
+        assert [(entry.path, entry.kind, entry.size_bytes) for entry in entries] == [
+            (PurePosixPath("notes.txt"), "file", 4)
+        ]
+    else:
+        with pytest.raises(WorkspaceListingLimitExceededError, match="listing exceeds"):
+            await workspace.listdir("", recursive=True)
+    assert arguments[:8] == ("docker", "exec", "-w", "/", "container", "python", "-I", "-S")
 
 
 @pytest.mark.asyncio

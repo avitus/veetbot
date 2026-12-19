@@ -372,7 +372,7 @@ async def test_the_preview_route_needs_persona_write_and_a_generator(
             composition.readiness_probe,
         )
         async with httpx.AsyncClient(
-            transport=httpx.ASGITransport(app=app), base_url="http://agent.test"
+            transport=httpx.ASGITransport(app=app), base_url="http://localhost"
         ) as limited:
             denied = await limited.post("/v1/persona/preview", json={"voice": "Plain."})
             assert denied.status_code == 403

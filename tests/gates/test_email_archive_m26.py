@@ -67,7 +67,7 @@ async def test_archive_and_restore_use_one_exact_owner_approval_without_model_or
             app.services, app.settings, app.principal, app.new_request_id, app.readiness_probe
         )
         async with httpx.AsyncClient(
-            transport=httpx.ASGITransport(app=api), base_url="http://agent.test"
+            transport=httpx.ASGITransport(app=api), base_url="http://localhost"
         ) as client:
             for archived in (True, False):
                 body = {

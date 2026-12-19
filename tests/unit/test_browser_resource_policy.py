@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from types import SimpleNamespace
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 
@@ -42,9 +43,15 @@ async def test_each_document_hop_is_checked_before_dispatch(
     runtime._main_frame_id = "main"
     session = DocumentSession()
     runtime._document_session = session  # type: ignore[assignment]
-    resource = ResourceRoute("https://static.other.example/app.js")
-    await runtime._route(resource)  # type: ignore[arg-type]
-    assert resource.continued
+    await runtime._route(
+        session,  # type: ignore[arg-type]
+        {
+            "requestId": "asset",
+            "resourceType": "Script",
+            "request": {"url": "https://static.other.example/app.js"},
+        },
+    )
+    assert session.commands.pop() == ("Fetch.continueRequest", {"requestId": "asset"})
 
     await runtime._guard_document_request(
         {"requestId": "redirect-hop", "frameId": frame_id, "request": {"url": url}}
@@ -149,12 +156,20 @@ async def test_page_resource_permission_does_not_grant_navigation(
     """Public assets and verification frames work with only the website origin."""
     runtime = PythonPlaywrightRuntime()
     runtime._allowed_origins = ("https://site.example",)
-    route = ResourceRoute(url, navigation, child_frame)
-
-    await runtime._route(route)  # type: ignore[arg-type]
-
-    assert route.continued is allowed
-    assert route.aborted is not allowed
+    runtime._main_frame_id = "main"
+    session = Mock(send=AsyncMock(return_value={"targetInfos": []}))
+    await runtime._route(
+        session,
+        {
+            "requestId": "resource",
+            "resourceType": "Document" if navigation else "Script",
+            "frameId": "child" if child_frame else "main",
+            "request": {"url": url},
+        },
+    )
+    assert session.send.call_args.args[0] == (
+        "Fetch.continueRequest" if allowed else "Fetch.failRequest"
+    )
     assert runtime._allowed_origins == ("https://site.example",)
 
 

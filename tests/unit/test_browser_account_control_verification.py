@@ -1,5 +1,7 @@
 """Operator-owned account labels must identify the observed account control."""
 
+import asyncio
+import logging
 from datetime import timedelta
 from pathlib import Path
 
@@ -19,6 +21,7 @@ from agent_core.domain.browser import (
     BrowserObservation,
     BrowserObservationFacts,
     BrowserProviderError,
+    BrowserVerificationStage,
 )
 from tests.contract.support import NOW, principal
 from tests.contract.test_hosted_profile_session_service_contract import (
@@ -258,6 +261,8 @@ async def test_service_checks_control_evidence_on_every_entry_path(
                 attempt_number=1,
                 deadline_at=NOW + timedelta(minutes=1),
             )
+            # A lease some operation used is resealed on close (ADR-0387).
+            await sessions.observe(lease.lease_ref)
             await sessions.close(lease.lease_ref)
 
         if valid:
@@ -289,6 +294,64 @@ async def test_service_checks_control_evidence_on_every_entry_path(
     status = await sessions.authentication_status(ceremony_id, principal())
     assert (status.status is BrowserAuthenticationStatus.READY) is valid
     assert len(writes) == int(valid)
+
+
+async def test_a_lease_check_that_does_not_finish_says_where_it_stopped(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """ADR-0387: a slow acquisition names its stage, as a device verification does."""
+
+    monkeypatch.setattr(
+        FakeSessionRuntime,
+        "facts",
+        lambda self, revision: private_facts().model_copy(update={"revision": revision}),
+    )
+    scenario = HandoffScenario(with_observation=observed())
+    lifecycle, sessions, runtimes, _times = services(
+        tmp_path, scenario=scenario, verification=catalog()
+    )
+    await provision(lifecycle)
+    ceremony_id, capability = await begin_device(sessions)
+    await sessions.accept_device_session(ceremony_id, capability, device_handoff())
+    # The saved session's page loads, then never goes quiet.
+    scenario.stages = (
+        BrowserVerificationStage.NAVIGATE,
+        BrowserVerificationStage.IDLE,
+        BrowserVerificationStage.INSPECT,
+        BrowserVerificationStage.SETTLE,
+    )
+    scenario.with_session = "hang"
+    scenario.gate = asyncio.Event()
+    scenario.started = asyncio.Event()
+    caplog.set_level(logging.WARNING, logger="agent_core.browser_control_plane.sessions")
+
+    acquiring = asyncio.create_task(
+        sessions.acquire(
+            PROFILE_ID,
+            principal(),
+            PROVIDER_REF,
+            run_id=RUN_ID,
+            attempt_number=1,
+            deadline_at=NOW + timedelta(minutes=1),
+        )
+    )
+    await scenario.started.wait()
+    scenario.gate.set()
+    await asyncio.sleep(0)
+    acquiring.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await acquiring
+
+    stopped = [
+        record.args
+        for record in caplog.records
+        if record.msg == "lease verification did not finish (%s) after %.1f s"
+    ]
+    assert len(stopped) == 1
+    assert isinstance(stopped[0], tuple) and stopped[0][0] == "settle"
+    assert all(runtime.closed for runtime in runtimes)
 
 
 @pytest.mark.parametrize("mode", ["device", "remote"])

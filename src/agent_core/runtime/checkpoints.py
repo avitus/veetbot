@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from agent_core.domain.agents import Principal
-from agent_core.domain.context import TaskStatus, WorkingState
+from agent_core.domain.context import Fact, TaskState, TaskStatus, WorkingState
 from agent_core.domain.events import NewEvent
 from agent_core.domain.persistence import WorkerLease
 from agent_core.domain.runs import RecallWorkBudget, Run, RunCheckpoint
@@ -38,12 +38,36 @@ class DurableCheckpointSeeder:
             raw_state = event.payload.get("working_state")
             if isinstance(raw_state, dict):
                 state = WorkingState.model_validate(raw_state)
+        entries: list[Fact | TaskState] = [*state.established_facts, *state.tasks]
+        cited = {sequence for entry in entries for sequence in entry.source_event_ids}
+        eligible = {sequence for sequence in cited if sequence <= through}
+        retained = (
+            await uow.events.existing_sequences(
+                run.session_id, eligible, principal, require_unerased=True
+            )
+            if eligible
+            else set()
+        )
+        # A stale snapshot can repeat an erased fact in an uncited field.
+        lost_evidence = cited != retained
         carried = state.model_copy(
             update={
+                **(
+                    {"objective": None, "constraints": [], "open_questions": []}
+                    if lost_evidence
+                    else {}
+                ),
                 "tasks": [
                     task.model_copy(deep=True)
                     for task in state.tasks
                     if task.status is not TaskStatus.COMPLETED
+                    and retained.issuperset(task.source_event_ids)
+                    and (not lost_evidence or task.source_event_ids)
+                ],
+                "established_facts": [
+                    fact
+                    for fact in state.established_facts
+                    if retained.issuperset(fact.source_event_ids)
                 ],
                 "next_action": None,
             },

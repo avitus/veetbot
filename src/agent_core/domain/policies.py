@@ -211,6 +211,8 @@ class AuthorizationTurn(BaseModel):
     # any earlier or current item came from outside the owner.
     owner_texts: tuple[str, ...] = ()
     conversation_untrusted: bool = False
+    # Upload ownership does not establish who authored the attachment content.
+    conversation_has_user_attachments: bool = False
     # ADR-0363: the executor checked the chat's sources for this mailbox operation.
     private_mailbox_server: str | None = None
     project_table_sources_only: bool = False

@@ -30,7 +30,7 @@ import Testing
         }
         let transport = HTTPTransport(
             configuration: try ConnectionConfiguration(baseURLString: "https://veetbot.test"),
-            tokenStore: InMemoryTokenStore(token: "valid"),
+            bearerToken: "valid",
             session: URLSession(configuration: server.configuration(base: .ephemeral))
         )
         let stream = ReconnectingEventStream(reader: SSEReader(transport: transport))

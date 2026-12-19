@@ -507,7 +507,7 @@ import Testing
         configuration.httpAdditionalHeaders = ["X-Email-Subscription-Test": id]
         return VeetbotAPIClient(transport: HTTPTransport(
             configuration: try ConnectionConfiguration(baseURLString: "https://email.test"),
-            tokenStore: InMemoryTokenStore(token: "test-token"),
+            bearerToken: "test-token",
             session: URLSession(configuration: configuration)))
     }
 

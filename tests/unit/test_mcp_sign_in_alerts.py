@@ -19,6 +19,7 @@ from agent_core.mcp.configuration import svp_server_configs
 from agent_core.mcp.mapping import map_discovered_tools
 from agent_core.mcp.runtime import MCPRuntime
 from agent_core.runtime.worker import MaintenanceWorker
+from agent_core.tools.messages import message_for
 from tests.contract.support import memory_uow_factory
 
 
@@ -70,14 +71,16 @@ def test_an_unrecognized_sign_in_reason_still_has_an_alert() -> None:
 
 
 @pytest.mark.parametrize(
-    ("code", "reason", "detail"),
+    ("code", "reason", "told"),
     [
-        ("svp.credential_rejected", "tool.server_unauthorized", "Settings"),
-        ("svp.provider_unavailable", "tool.server_error", None),
+        ("svp.sign_in_ended", "svp.sign_in_ended", ("Scale VP sign-in has ended", "Settings")),
+        # A request the service refused is not an ended sign-in: nothing says to renew.
+        ("svp.credential_rejected", "tool.server_unauthorized", ()),
+        ("svp.provider_unavailable", "tool.server_error", ()),
     ],
 )
 def test_an_ended_scale_vp_sign_in_is_reported_as_one(
-    code: str, reason: str, detail: str | None
+    code: str, reason: str, told: tuple[str, ...]
 ) -> None:
     (row,) = svp_server_configs("local")
     remote = MCPRemoteTool(
@@ -95,10 +98,12 @@ def test_an_ended_scale_vp_sign_in_is_reported_as_one(
     assert result.failure is not None
     assert result.failure.reason_code == reason
     assert result.failure.retryable is False
-    if detail is not None:
+    if reason != "tool.server_error":
         assert result.failure.external_text is None
-        assert "Scale VP sign-in has ended" in result.failure.detail
-        assert detail in result.failure.detail
+    # The model reads the platform's message for the code, never the failure's detail.
+    message = message_for(result.failure.reason_code)
+    assert all(phrase in message for phrase in told)
+    assert ("Settings" in message) is bool(told)
 
 
 async def test_the_sign_in_sweep_runs_hourly(caplog: pytest.LogCaptureFixture) -> None:

@@ -1306,6 +1306,18 @@ which part of the workspace it has seen and can ask for a
 subdirectory, which is not true of a listing sampled or elided in the
 middle.
 
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:6a02e8c3690a4770216bdffac38f1dde016eaf42a7cfd4ab0b893be3ab01b17a -->
+
+The Docker-backed workspace rejects a listing whose helper response would
+exceed 262,144 encoded JSON bytes, whose traversal would visit more entries
+than the workspace inode limit, or whose results would extend below 256
+levels from the requested directory. A rejected listing returns no partial
+entries. Request a smaller subtree or use a nonrecursive listing.
+
+<!-- /coderabbit-ai-generated:v1 -->
+
 An entry carries a relative path, whether it is a file or a directory,
 and a size. Nothing else.
 

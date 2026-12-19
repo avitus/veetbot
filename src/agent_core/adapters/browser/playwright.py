@@ -3,12 +3,16 @@
 from __future__ import annotations
 
 import asyncio
+import base64
+import gzip
+import io
 import logging
 import math
 import os
 import re
 import secrets
 import tempfile
+import zlib
 from collections.abc import Awaitable, Callable, Iterable, Iterator, Sequence
 from contextlib import contextmanager, suppress
 from dataclasses import dataclass, field
@@ -16,6 +20,9 @@ from datetime import datetime
 from typing import Any, Literal, NoReturn, Protocol, cast
 from urllib.parse import urlsplit
 
+import brotli  # type: ignore[import-untyped]
+import httpx
+import zstandard
 from playwright.async_api import (
     Browser,
     BrowserContext,
@@ -30,7 +37,6 @@ from playwright.async_api import (
     Playwright,
     Request,
     Response,
-    Route,
     StorageState,
     async_playwright,
 )
@@ -205,6 +211,50 @@ _POPUP_DENIAL_POLICY = (
     "allow-pointer-lock allow-presentation allow-same-origin allow-scripts "
     "allow-storage-access-by-user-activation allow-top-navigation"
 )
+# One document at a time per runtime, including the copy sent to Chromium.
+_MAX_DOCUMENT_BYTES = 8 * 1024 * 1024
+_DOCUMENT_FETCH_SECONDS = 30
+
+
+def _decode_document(encoded: bytearray, encoding: str) -> bytes:
+    """Bound output before sending a body to Chromium without content encoding."""
+    cap = _MAX_DOCUMENT_BYTES + 1
+    if not encoded or encoding in ("", "identity"):
+        return bytes(encoded)
+    if encoding in ("gzip", "x-gzip"):
+        with gzip.GzipFile(fileobj=io.BytesIO(encoded)) as reader:
+            decoded = reader.read(cap)
+    elif encoding == "deflate":
+        inflater = zlib.decompressobj()
+        decoded = inflater.decompress(encoded, cap)
+        if not inflater.eof or inflater.unused_data:
+            raise ValueError("Invalid deflate document")
+    elif encoding == "br":
+        inflater_br = brotli.Decompressor()
+        decoded = inflater_br.process(encoded, output_buffer_limit=cap)
+        if not inflater_br.is_finished():
+            raise ValueError("Incomplete or oversized Brotli document")
+    elif encoding == "zstd":
+        inflater_zstd = zstandard.ZstdDecompressor(max_window_size=8 * 1024 * 1024)
+        with inflater_zstd.stream_reader(encoded, read_across_frames=True) as reader:
+            decoded = reader.read(cap)
+    else:
+        raise ValueError("Unsupported document content encoding")
+    if len(decoded) > _MAX_DOCUMENT_BYTES:
+        raise ValueError("Decoded document exceeds byte limit")
+    return decoded
+
+
+async def _read_document(response: httpx.Response) -> bytes:
+    """Read the wire representation without invoking HTTPX's automatic decoders."""
+    encoded = bytearray()
+    async for chunk in response.aiter_raw():
+        if len(encoded) + len(chunk) > _MAX_DOCUMENT_BYTES:
+            raise ValueError("Encoded document exceeds byte limit")
+        encoded.extend(chunk)
+    return _decode_document(encoded, response.headers.get("content-encoding", "").strip().lower())
+
+
 # Full Chromium asks its vendor's services for things no page requested. Each
 # feature below is the switch for one of them (ADR-0146).
 _VENDOR_REQUEST_FEATURES = (
@@ -531,6 +581,8 @@ class PythonPlaywrightRuntime:
         self._temporary_home: tempfile.TemporaryDirectory[str] | None = None
         self._allowed_origins: tuple[str, ...] = ()
         self._headed_popup_policy = False
+        self._document_transport: httpx.AsyncBaseTransport | None = None
+        self._document_fetch_lock = asyncio.Lock()
         self._revision: str | None = None
         self._elements: dict[str, ElementHandle] = {}
         self._regions: dict[str, ElementHandle] = {}
@@ -620,8 +672,15 @@ class PythonPlaywrightRuntime:
             ],
             env=environment,
         )
-        self._context = await self._browser.new_context(**self._context_options(storage_state))
-        await self._context.route("**/*", self._route)
+        options = self._context_options(storage_state)
+        if headed:
+            self._document_transport = httpx.AsyncHTTPTransport(
+                proxy=proxy_url,
+                verify=not options.get("ignore_https_errors", False),
+                trust_env=False,
+                retries=0,
+            )
+        self._context = await self._browser.new_context(**options)
         self._attach_page(await self._context.new_page())
         self._document_session = await self._context.new_cdp_session(self._current_page())
         tree = await self._document_session.send("Page.getFrameTree")
@@ -635,6 +694,15 @@ class PythonPlaywrightRuntime:
                 ]
             },
         )
+        # Playwright routes synthesize CORS preflight approvals. Native Fetch
+        # leaves those decisions to the destination, including in subframes.
+        network = await self._browser.new_browser_cdp_session()
+
+        async def handle_request(event: dict[str, Any]) -> None:
+            await self._route(network, event)
+
+        network.on("Fetch.requestPaused", handle_request)
+        await network.send("Fetch.enable")
         self._context.on("page", self._close_popup)
 
     def _context_options(self, storage_state: dict[str, object] | None) -> dict[str, Any]:
@@ -794,68 +862,119 @@ class PythonPlaywrightRuntime:
         if not _origin_allowed(request.url, self._allowed_origins):
             self._disallowed_navigation = True
 
-    async def _route(self, route: Route) -> None:
-        """Enforce navigation boundaries before dispatch and sandbox headed documents."""
-        request = route.request
-        allowed = is_public_https_url(request.url)
-        navigation = request.is_navigation_request()
-        # A new window's first navigation is issued before its frame exists, so
-        # it has no frame; it is top-level and never this runtime's page.
-        frame = _request_frame(request) if navigation else None
-        top_level = navigation and (frame is None or frame.parent_frame is None)
-        own_page = (
-            top_level and frame is not None and (self._page is None or frame.page is self._page)
-        )
-        if top_level:
-            allowed = allowed and _origin_allowed(request.url, self._allowed_origins)
-            if not own_page:
-                allowed = False
-        fenced = self._document_fence is not None and (
-            navigation or request.resource_type == "ping"
-        )
+    async def _route(self, session: CDPSession, event: dict[str, Any]) -> None:
+        """Guard all targets, including a popup before Playwright sees its frame."""
+        request = event["request"]
+        url = request["url"]
+        resource = event["resourceType"]
+        frame = event.get("frameId")
+        main = frame == self._main_frame_id and bool(frame)
+        document = resource == "Document"
+        fenced = (document or resource == "Ping") and not self._inside_document_fence(url)
+        allowed = is_public_https_url(url) and not fenced
         if self._navigation_only and (
-            request.method not in {"GET", "HEAD"}
-            or request.resource_type == "ping"
+            request["method"] not in {"GET", "HEAD"}
+            or resource == "Ping"
             or (
-                request.resource_type in {"xhr", "fetch"}
-                and (
-                    not self._inside_document_fence(request.url) or not _from_top_document(request)
-                )
+                resource in _SCRIPT_REQUEST_TYPES
+                and not event.get("redirectedRequestId")
+                and (not main or not self._inside_document_fence(url))
             )
         ):
             allowed = False
-        if fenced and not self._inside_document_fence(request.url):
-            allowed = False
-            if own_page:
-                self._fence_refused_page = True
-        if allowed and navigation and self._headed_popup_policy:
-            await self._route_headed_document(route)
-        elif allowed:
-            await route.continue_()
-        else:
-            await route.abort("blockedbyclient")
-
-    async def _route_headed_document(self, route: Route) -> None:
-        """Preserve one document response through the same proxy, adding popup denial."""
-        try:
-            request_headers = await route.request.all_headers()
-            # Keep Chromium's cookie decision, including an intentionally empty
-            # selection. The API request jar otherwise adds same-site cookies.
-            request_headers.setdefault("cookie", "")
-            response = await route.fetch(headers=request_headers, max_redirects=0, max_retries=0)
-        except PlaywrightError:
-            await route.abort("failed")
-            return
-        try:
-            headers = response.headers
-            existing = headers.get("content-security-policy")
-            headers["content-security-policy"] = (
-                f"{existing}, {_POPUP_DENIAL_POLICY}" if existing else _POPUP_DENIAL_POLICY
-            )
-            await route.fulfill(response=response, headers=headers)
-        finally:
+        if document and main:
+            allowed = allowed and _origin_allowed(url, self._allowed_origins)
+            if not allowed:
+                self._disallowed_navigation = True
+                self._fence_refused_page |= fenced or self._navigation_only
+        elif document and allowed:
+            # Chromium uses the page target ID for its top-level frame.
+            try:
+                targets = await session.send("Target.getTargets")
+                allowed = bool(frame) and not any(
+                    t["type"] == "page" and t["targetId"] == frame for t in targets["targetInfos"]
+                )
+            except PlaywrightError:
+                allowed = False
+        if allowed and document and self._headed_popup_policy:
             with suppress(PlaywrightError):
-                await response.dispose()
+                await self._route_headed_document(session, event)
+        else:
+            await self._answer_paused_request(session, event, allowed=allowed)
+
+    async def _route_headed_document(self, session: CDPSession, event: dict[str, Any]) -> None:
+        """Add popup denial to a bounded response from the audited proxy."""
+        request_id = event["requestId"]
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + _DOCUMENT_FETCH_SECONDS
+        async with self._document_fetch_lock:
+            transport = self._document_transport
+            try:
+                if transport is None:
+                    raise ValueError("Headed document transport unavailable")
+                if loop.time() >= deadline:
+                    raise TimeoutError
+                async with asyncio.timeout_at(deadline):
+                    request = event["request"]
+                    headers = httpx.Headers(request["headers"], encoding="latin-1")
+                    # Playwright builds post_data_buffer from these same binary
+                    # entries. Refuse incomplete uploads instead of sending a prefix.
+                    entries = request.get("postDataEntries", [])
+                    if not entries and (request.get("hasPostData") or request.get("postData")):
+                        raise ValueError("Missing document body")
+                    content = b"".join(
+                        base64.b64decode(entry["bytes"], validate=True) for entry in entries
+                    )
+                    if int(headers.get("content-length", str(len(content)))) != len(content):
+                        raise ValueError("Incomplete document body")
+                    outgoing = httpx.Request(
+                        request["method"], request["url"], headers=headers, content=content
+                    )
+                    response = await transport.handle_async_request(outgoing)
+                    try:
+                        body = await _read_document(response)
+                    finally:
+                        await response.aclose()
+            except (
+                PlaywrightError,
+                httpx.HTTPError,
+                httpx.InvalidURL,
+                TimeoutError,
+                ValueError,
+                OSError,
+                EOFError,
+                zlib.error,
+                brotli.error,
+                KeyError,
+                TypeError,
+                zstandard.ZstdError,
+            ):
+                await session.send(
+                    "Fetch.failRequest", {"requestId": request_id, "errorReason": "Failed"}
+                )
+                return
+
+            # Preserve separate Set-Cookie and CSP fields. Chromium receives
+            # decoded bytes, so the wire framing and encoding no longer apply.
+            remove = {"transfer-encoding", "content-encoding"}
+            if request["method"] != "HEAD" and response.status_code != 304:
+                remove.add("content-length")
+            await session.send(
+                "Fetch.fulfillRequest",
+                {
+                    "requestId": request_id,
+                    "responseCode": response.status_code,
+                    "responseHeaders": [
+                        *(
+                            {"name": k, "value": v}
+                            for k, v in response.headers.multi_items()
+                            if k.lower() not in remove
+                        ),
+                        {"name": "content-security-policy", "value": _POPUP_DENIAL_POLICY},
+                    ],
+                    "body": base64.b64encode(body).decode("ascii"),
+                },
+            )
 
     def _inside_document_fence(self, url: str) -> bool:
         """Whether a document or ping may be requested at ``url`` now (ADR-0129).
@@ -2131,6 +2250,9 @@ class PythonPlaywrightRuntime:
             if self._context is not None:
                 with suppress(Exception):
                     await self._context.close()
+            if self._document_transport is not None:
+                with suppress(Exception):
+                    await self._document_transport.aclose()
             if self._browser is not None:
                 with suppress(Exception):
                     await self._browser.close()
@@ -2161,6 +2283,7 @@ class PythonPlaywrightRuntime:
             self._continuation = None
             self._disallowed_navigation = False
             self._headed_popup_policy = False
+            self._document_transport = None
             self._document_session = None
             self._main_frame_id = None
             self._sign_in_entered = False
@@ -2274,18 +2397,6 @@ def _inside_fence(url: str, fence: tuple[frozenset[str], str | None]) -> bool:
     return (
         path_prefix == "/" or path_is_within_prefix(path, path_prefix)
     ) and not path_is_sensitive(path)
-
-
-def _from_top_document(request: Request) -> bool:
-    """Whether the page's own document, or its worker, sent a script request.
-
-    A cross-site or sandboxed frame runs in a process the page's CDP session
-    cannot pause, so nothing would check where its request is redirected
-    (ADR-0386).
-    """
-
-    frame = _request_frame(request)
-    return frame is not None and frame.parent_frame is None
 
 
 async def _release_guards(guards: list[JSHandle]) -> bool:

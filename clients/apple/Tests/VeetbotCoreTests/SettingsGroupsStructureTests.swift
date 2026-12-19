@@ -100,3 +100,31 @@ import Testing
         return try String(contentsOf: packageRoot.appendingPathComponent(relativePath), encoding: .utf8)
     }
 }
+
+extension SettingsGroupsStructureTests {
+    @Test func settingsSharePageHierarchyAndActionableStatus() throws {
+        let settings = try source(at: "Veetbot/Views/ConnectionSettingsView.swift")
+        let servers = try source(at: "Veetbot/Views/MCPServerSettingsView.swift")
+        let keys = try source(at: "Veetbot/Views/IntegrationKeysSettingsView.swift")
+        for page in [settings, servers, keys] {
+            #expect(page.contains("SettingsPageHeader("))
+            #expect(page.contains("SettingsGroupTitle("))
+        }
+        #expect(settings.contains("SettingsCountBadge("))
+        #expect(servers.contains("SettingsReadiness.attention"))
+        #expect(settings.contains("SettingsReadiness.attention"))
+        #expect(keys.contains("SettingsSheet("))
+    }
+
+    @Test func groupsAreDerivedFromReportedStateWithoutGuessingExpiry() {
+        #expect(SettingsReadiness.allCases == [.attention, .pending, .ready])
+        #expect(SettingsReadiness(MCPServerStatus.ready) == .ready)
+        #expect(SettingsReadiness(MCPServerStatus.signInRequired) == .attention)
+        #expect(SettingsReadiness(MCPServerStatus.unknown("unsupported")) == .attention)
+        #expect(SettingsReadiness(BrowserProfileStatus.ready) == .ready)
+        #expect(SettingsReadiness(BrowserProfileStatus.provisioning) == .pending)
+        for status in [BrowserProfileStatus.revoked, .needsUser, .authenticationRequired] {
+            #expect(SettingsReadiness(status) == .attention)
+        }
+    }
+}

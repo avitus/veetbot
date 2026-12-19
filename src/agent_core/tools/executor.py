@@ -97,6 +97,7 @@ from agent_core.domain.messages import (
     AssistantMessage,
     ContentPart,
     FileReferencePart,
+    ImageReferencePart,
     TextPart,
     ToolCallItem,
     ToolResultItem,
@@ -446,6 +447,13 @@ def _active_turn_facts(checkpoint: RunCheckpoint) -> AuthorizationTurn:
         ),
         owner_texts=owner_texts,
         conversation_untrusted=conversation_untrusted,
+        conversation_has_user_attachments=any(
+            isinstance(item, UserMessage)
+            and any(
+                isinstance(part, (FileReferencePart, ImageReferencePart)) for part in item.content
+            )
+            for item in checkpoint.conversation
+        ),
         review_effects=frozenset(review_effects),
     )
 

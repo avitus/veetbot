@@ -895,7 +895,7 @@ func makePeopleClient(_ handler: @escaping (URLRequest) throws -> (Int, String))
     sessionConfiguration.protocolClasses = [PeopleTestURLProtocol.self]
     let session = URLSession(configuration: sessionConfiguration)
     return VeetbotAPIClient(transport: HTTPTransport(configuration: configuration,
-        tokenStore: InMemoryTokenStore(token: "test"), session: session))
+        bearerToken: "test", session: session))
 }
 
 private final class PeopleTestURLProtocol: URLProtocol {

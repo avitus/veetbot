@@ -265,7 +265,7 @@ enum ConversationNavigationUITestFixture {
         sessionConfiguration.protocolClasses = [ConversationNavigationUITestURLProtocol.self]
         let transport = HTTPTransport(
             configuration: configuration,
-            tokenStore: InMemoryTokenStore(token: "ui-test-token"),
+            bearerToken: "ui-test-token",
             session: URLSession(configuration: sessionConfiguration)
         )
         return VeetbotAPIClient(transport: transport)
@@ -1328,6 +1328,25 @@ private final class ConversationNavigationUITestURLProtocol: URLProtocol {
                 statusCode = 422
                 body = #"{"error":{"code":"schedule_validation_error","message":"The fixture rejected the schedule definition.","details":{"reason":"schedule.fixture_rejected"},"request_id":"ui-test"}}"#
             }
+        case ("GET", "/v1/mcp-servers"):
+            statusCode = 200
+            body = """
+                {"servers":[
+                    {"server_id":"calendar_read","managed_by":"operator","access":"read_only","authentication":"operator","status":"ready"},
+                    {"server_id":"svp_read","managed_by":"operator","access":"read_only","authentication":"sign_in","status":"sign_in_required"},
+                    {"server_id":"gmail_read","managed_by":"operator","access":"read_only","authentication":"operator","status":"ready"},
+                    {"server_id":"gmail_write","managed_by":"operator","access":"changes","authentication":"operator","status":"ready"},
+                    {"server_id":"gmail_send","managed_by":"operator","access":"changes","authentication":"operator","status":"ready"},
+                    {"server_id":"bland_read","managed_by":"operator","access":"read_only","authentication":"operator","status":"ready"},
+                    {"server_id":"bland_call","managed_by":"operator","access":"changes","authentication":"operator","status":"ready"},
+                    {"server_id":"docs","url":"https://docs.example/mcp","managed_by":"owner","access":"read_only","authentication":"sign_in","status":"ready"},
+                    {"server_id":"tickets","url":"https://tickets.example/mcp","managed_by":"owner","access":"changes","authentication":"sign_in","status":"ready"},
+                    {"server_id":"notes","url":"https://notes.example/mcp","managed_by":"owner","access":"changes","authentication":"sign_in","status":"ready"}
+                ]}
+                """
+        case ("GET", "/v1/integration-secrets"):
+            statusCode = 200
+            body = #"{"secrets":[]}"#
         case ("GET", "/v1/settings/models"):
             statusCode = 200
             body = Self.modelSettingsLock.withLock { Self.modelSettingsJSON }

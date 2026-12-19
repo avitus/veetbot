@@ -123,21 +123,25 @@ final class UploadProgressDelegate: NSObject, URLSessionTaskDelegate, @unchecked
 
 public actor HTTPTransport {
     public let configuration: ConnectionConfiguration
-    private let tokenStore: any TokenStore
+    private var bearerToken: String?
+    private var isRetired = false
     private let session: URLSession
+    private let credentialIsCurrent: (@Sendable () async throws -> Bool)?
     private let sleep: @Sendable (UInt64) async throws -> Void
     private var state: AuthorizationState = .authenticated
 
     public init(
         configuration: ConnectionConfiguration,
-        tokenStore: any TokenStore,
+        bearerToken: String?,
         session: URLSession? = nil,
+        credentialIsCurrent: (@Sendable () async throws -> Bool)? = nil,
         sleep: @escaping @Sendable (UInt64) async throws -> Void = {
             try await Task.sleep(nanoseconds: $0)
         }
     ) {
         self.configuration = configuration
-        self.tokenStore = tokenStore
+        self.bearerToken = bearerToken?.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.credentialIsCurrent = credentialIsCurrent
         self.sleep = sleep
         if let session {
             self.session = session
@@ -158,6 +162,27 @@ public actor HTTPTransport {
     }
 
     public func authorizationState() -> AuthorizationState { state }
+
+    /// Stop follow-ups and retries from a client that outlived its connection.
+    func retire() {
+        isRetired = true
+        bearerToken = nil
+    }
+
+    private func checkActive() throws {
+        try Task.checkCancellation()
+        guard !isRetired else { throw CancellationError() }
+    }
+
+    private func checkBeforeSending() async throws {
+        try checkActive()
+        if let credentialIsCurrent {
+            guard try await credentialIsCurrent() else {
+                retire()
+                throw CancellationError()
+            }
+        }
+    }
 
     public func send<Response: Decodable>(
         _ request: TransportRequest,
@@ -182,15 +207,15 @@ public actor HTTPTransport {
         uploading uploadBody: Data? = nil,
         progress: (@Sendable (Double) -> Void)? = nil
     ) async throws -> (Data, HTTPURLResponse) {
-        try Task.checkCancellation()
-        let urlRequest = try await makeURLRequest(request)
+        let urlRequest = try makeURLRequest(request)
         let restartWindow = UInt64(request.restartWindow * 1_000_000_000)
         var restartWait: UInt64 = 0
         var attempt = 0
         while true {
             attempt += 1
             do {
-                try Task.checkCancellation()
+                try await checkBeforeSending()
+                try checkActive()
                 let (data, response): (Data, URLResponse)
                 if let uploadBody {
                     (data, response) = try await session.upload(
@@ -201,7 +226,7 @@ public actor HTTPTransport {
                 } else {
                     (data, response) = try await session.data(for: urlRequest)
                 }
-                try Task.checkCancellation()
+                try checkActive()
                 guard let http = response as? HTTPURLResponse else {
                     throw HTTPTransportError.invalidResponse
                 }
@@ -228,7 +253,8 @@ public actor HTTPTransport {
             } catch let error as HTTPTransportError {
                 throw error
             } catch let error as URLError {
-                if error.code == .cancelled || Task.isCancelled { throw CancellationError() }
+                try checkActive()
+                if error.code == .cancelled { throw CancellationError() }
                 guard attempt < request.retryAttempts, error.isRetryableConnectionFailure else {
                     throw HTTPTransportError.connection(error)
                 }
@@ -245,24 +271,31 @@ public actor HTTPTransport {
             && (try? JSONDecoder.server.decode(APIError.self, from: data)) == nil
     }
 
-    public func makeSSERequest(path: String, lastEventID: Int?) async throws -> URLRequest {
+    private func makeSSERequest(path: String, lastEventID: Int?) throws -> URLRequest {
         var headers = ["Accept": "text/event-stream"]
         if let lastEventID {
             headers["Last-Event-ID"] = String(lastEventID)
         }
-        return try await makeURLRequest(
+        return try makeURLRequest(
             TransportRequest(method: .get, path: path, headers: headers)
         )
     }
 
-    public func streamingSession() -> URLSession { session }
+    func openEventStream(path: String, lastEventID: Int?) async throws -> (URLSession.AsyncBytes, URLResponse) {
+        try await checkBeforeSending()
+        let request = try makeSSERequest(path: path, lastEventID: lastEventID)
+        let result = try await session.bytes(for: request)
+        try checkActive()
+        return result
+    }
 
     public func decodeStreamingError(data: Data, response: HTTPURLResponse) throws -> Never {
+        try checkActive()
         try throwAPIError(data: data, response: response)
     }
 
-    /// Resolves the token without changing authentication state for an obsolete request.
-    private func makeURLRequest(_ request: TransportRequest) async throws -> URLRequest {
+    private func makeURLRequest(_ request: TransportRequest) throws -> URLRequest {
+        try checkActive()
         let url = try configuration.url(path: request.path, queryItems: request.queryItems)
         var urlRequest = URLRequest(url: url)
         urlRequest.httpMethod = request.method.rawValue
@@ -273,9 +306,7 @@ public actor HTTPTransport {
             urlRequest.setValue("application/json", forHTTPHeaderField: "Content-Type")
         }
         if request.requiresAuthentication {
-            let token = try await tokenStore.readToken()
-            try Task.checkCancellation()
-            guard let token, !token.isEmpty else {
+            guard let token = bearerToken, !token.isEmpty else {
                 state = .requiresReauthentication
                 throw HTTPTransportError.missingToken
             }

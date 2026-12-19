@@ -66,6 +66,7 @@ STABLE_FAILURE_CODES: Final = frozenset(
         "svp.rate_limited",
         "svp.response_invalid",
         "svp.response_too_large",
+        "svp.sign_in_ended",
         "svp.specification_invalid",
     }
 )

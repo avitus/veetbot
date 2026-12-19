@@ -121,7 +121,7 @@ async def _client(app: Composition) -> AsyncIterator[httpx.AsyncClient]:
         app.services, app.settings, app.principal, app.new_request_id, app.readiness_probe
     )
     async with httpx.AsyncClient(
-        transport=httpx.ASGITransport(app=api), base_url="http://agent.test"
+        transport=httpx.ASGITransport(app=api), base_url="http://localhost"
     ) as client:
         yield client
 
@@ -659,7 +659,7 @@ async def test_thread_spam_requires_current_write_authority() -> None:
             app.services, app.settings, limited, app.new_request_id, app.readiness_probe
         )
         async with httpx.AsyncClient(
-            transport=httpx.ASGITransport(app=api), base_url="http://agent.test"
+            transport=httpx.ASGITransport(app=api), base_url="http://localhost"
         ) as client:
             [account] = (await client.get("/v1/email/accounts")).json()["items"]
             assert account["spam_supported"] is False

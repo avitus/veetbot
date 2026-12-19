@@ -36,7 +36,7 @@ async def test_settings_saves_lists_replaces_and_deletes_without_returning_value
             composition.readiness_probe,
         )
         async with httpx.AsyncClient(
-            transport=httpx.ASGITransport(app=app), base_url="http://agent.test"
+            transport=httpx.ASGITransport(app=app), base_url="http://localhost"
         ) as client:
             path = f"/v1/integration-secrets/{uuid4()}"
             body = {

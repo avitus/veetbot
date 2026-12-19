@@ -252,7 +252,7 @@ async def _client(app: Composition) -> AsyncIterator[httpx.AsyncClient]:
         app.services, app.settings, app.principal, app.new_request_id, app.readiness_probe
     )
     async with httpx.AsyncClient(
-        transport=httpx.ASGITransport(app=api), base_url="http://agent.test"
+        transport=httpx.ASGITransport(app=api), base_url="http://localhost"
     ) as client:
         yield client
 

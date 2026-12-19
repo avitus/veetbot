@@ -268,6 +268,31 @@ import UserNotifications
     }
 
     @Test
+    func testReplacingConnectionRetiresCapturedClient() async throws {
+        let recorder = WebsiteLoginRequestRecorder()
+        let model = try configuredModel { request in
+            recorder.record(request)
+            return try self.response(
+                for: request, statusCode: 200, body: #"{"items":[],"next_cursor":null}"#
+            )
+        }
+        #expect(await model.configure(baseURLString: "https://first.test", token: "first"))
+        let original = try #require(model.currentAPIClient)
+        #expect(await model.configure(baseURLString: "https://second.test", token: "second"))
+
+        do {
+            _ = try await original.listSessions()
+            Issue.record("The retired connection still accepts requests")
+        } catch is CancellationError {}
+
+        let oldRequests = recorder.matching(method: "GET", path: "/v1/sessions").filter { $0.url.hasPrefix("https://first.test/") }
+        #expect(oldRequests.count == 1)
+        #expect(oldRequests.first?.authorization == "Bearer first")
+        let newRequests = recorder.matching(method: "GET", path: "/v1/sessions").filter { $0.url.hasPrefix("https://second.test/") }
+        #expect(newRequests.first?.authorization == "Bearer second")
+    }
+
+    @Test
     func testForgetCredentialsDeletesTheLocalTokenWhenDeviceRevocationFails() async throws {
         let installationID = "00000000-0000-0000-0000-000000000123"
         let deviceID = try #require(

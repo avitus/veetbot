@@ -1195,7 +1195,10 @@ class PostgresEventRepository:
         session_id: UUID,
         sequences: set[int],
         principal: Principal,
+        *,
+        require_unerased: bool = False,
     ) -> set[int]:
+        source_visible = EventRow.payload["source_erased"].astext.is_distinct_from("true")
         rows = (
             await self._session.scalars(
                 select(EventRow.sequence)
@@ -1203,6 +1206,7 @@ class PostgresEventRepository:
                 .where(
                     EventRow.session_id == session_id,
                     EventRow.sequence.in_(sequences),
+                    source_visible if require_unerased else true(),
                     SessionRow.tenant_id == principal.tenant_id,
                     SessionRow.principal_id == principal.principal_id,
                 )

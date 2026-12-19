@@ -14,6 +14,7 @@ from contextlib import asynccontextmanager
 from typing import Any
 
 import pytest
+import zstandard
 from starlette.applications import Starlette
 from starlette.requests import Request
 from starlette.responses import HTMLResponse, RedirectResponse, Response
@@ -40,6 +41,100 @@ from tests.unit.test_browser_playwright import (
 )
 
 
+@pytest.mark.parametrize("headed", [False, True])
+@pytest.mark.parametrize("allowed", [True, False])
+async def test_cross_origin_resource_uses_destination_preflight(
+    headed: bool, allowed: bool
+) -> None:
+    """A supported public HTTPS resource uses the destination's native CORS exchange."""
+    require_real_browser()
+    methods: list[str] = []
+
+    async def resource(request: Request) -> Response:
+        methods.append(request.method)
+        if request.method == "OPTIONS" and not allowed:
+            return Response(status_code=403)
+        return Response(
+            "ready" if request.method == "GET" else None,
+            headers={
+                "access-control-allow-origin": "https://site.test",
+                "access-control-allow-credentials": "true",
+                "access-control-allow-methods": "GET",
+                "access-control-allow-headers": "x-fixture",
+            },
+        )
+
+    source = Starlette(routes=[Route("/", lambda _: HTMLResponse("<title>Source</title>"))])
+    destination = Starlette(routes=[Route("/resource", resource, methods=["OPTIONS", "GET"])])
+    async with (
+        local_https_site(source) as site,
+        local_https_site(destination, host="resource.test") as remote,
+    ):
+        site.relay.targets.update(remote.relay.targets)
+        runtime = RealBrowserRuntime()
+        await runtime.start(site.proxy_url, (site.origin,), headed=headed)
+        try:
+            await runtime.navigate(site.origin)
+            result = await runtime._current_page().evaluate(
+                """async url => {
+                    return await fetch(url, {
+                        credentials: 'include', headers: {'X-Fixture': 'ready'}
+                    }).then(response => response.text(), () => 'rejected');
+                }""",
+                remote.url("/resource"),
+            )
+            assert result == ("ready" if allowed else "rejected")
+            assert methods == (["OPTIONS", "GET"] if allowed else ["OPTIONS"])
+        finally:
+            await runtime.close()
+
+
+@pytest.mark.parametrize("status", [307, 308])
+async def test_headed_multipart_redirect_preserves_file(status: int) -> None:
+    require_real_browser()
+    submissions: list[tuple[str, bytes]] = []
+    data = bytes(range(256))
+
+    async def endpoint(request: Request) -> Response:
+        if request.method == "GET":
+            return HTMLResponse(
+                '<form method="post" enctype="multipart/form-data">'
+                '<input type="file" name="file"><button>Send</button></form>'
+            )
+        submissions.append((request.headers["content-type"], await request.body()))
+        if request.url.path == "/":
+            return RedirectResponse("/done", status_code=status)
+        return HTMLResponse("<title>Done</title>")
+
+    app = Starlette(
+        routes=[
+            Route("/", endpoint, methods=["GET", "POST"]),
+            Route("/done", endpoint, methods=["POST"]),
+        ]
+    )
+    async with local_https_site(app) as site:
+        runtime = RealBrowserRuntime()
+        await runtime.start(site.proxy_url, (site.origin,), headed=True)
+        try:
+            await runtime.navigate(site.origin)
+            page = runtime._current_page()
+            await page.locator("input").set_input_files(
+                {"name": "sample.bin", "mimeType": "application/octet-stream", "buffer": data}
+            )
+            async with page.expect_navigation(wait_until="domcontentloaded"):
+                await page.locator("button").click()
+            assert await page.title() == "Done"
+            first, second = submissions
+            assert first == second
+            content_type, body = first
+            boundary = content_type.split("boundary=")[1].encode()
+            assert body.startswith(b"--" + boundary + b"\r\n")
+            assert data in body
+            assert body.endswith(b"--" + boundary + b"--\r\n")
+        finally:
+            await runtime.close()
+
+
 async def test_headed_document_renders_compressed_responses() -> None:
     """The fulfillment path renders each wire encoding without decoding the body twice."""
     require_real_browser()
@@ -48,6 +143,7 @@ async def test_headed_document_renders_compressed_responses() -> None:
     encoded = {
         "gzip": gzip.compress(html),
         "deflate": zlib.compress(html),
+        "zstd": zstandard.ZstdCompressor().compress(html),
         "br": bytes.fromhex(
             "1b3b0000c4032e4bac7125001c72c0feed40712609051eb2123e41516c2c50ae966e"
             "85e5c1fd11e4dc3a914c"

@@ -23,6 +23,7 @@ from agent_core.domain.errors import (
     ExecutionRejected,
     ExecutionUnavailable,
     WorkspaceEscape,
+    WorkspaceListingLimitExceededError,
     WorkspaceReadLimitExceededError,
 )
 from agent_core.domain.execution import (
@@ -42,6 +43,11 @@ from agent_core.ports.determinism import Clock, IdFactory
 
 _VIRTUAL_ROOT = PurePosixPath("/workspace")
 _DOCKER_COMMAND_TIMEOUT_SECONDS = 60.0
+_SNAPSHOT_OUTPUT_BYTES = 64 * 1024 * 1024
+_WORKSPACE_HELPER_WORKDIR = ("-w", "/")
+_WORKSPACE_HELPER_PYTHON = ("python", "-I", "-S", "-c")
+_WORKSPACE_LIST_MAX_BYTES = 262_144
+_WORKSPACE_LIST_MAX_DEPTH = 256
 _SNAPSHOT_SCRIPT = r"""
 import hashlib,json,os,stat,sys
 try: previous=json.load(sys.stdin)
@@ -73,16 +79,19 @@ _WORKSPACE_USAGE_SCRIPT = r"""
 import os,stat
 size=0
 inodes=0
-for base,dirs,files in os.walk('/workspace',followlinks=False):
-  dirs[:]=[d for d in dirs if not os.path.islink(os.path.join(base,d))]
-  for name in files:
-    try:
-      metadata=os.lstat(os.path.join(base,name))
-      if stat.S_ISREG(metadata.st_mode):
-        size += metadata.st_size
-        inodes += 1
-    except (FileNotFoundError,PermissionError,OSError): pass
-print(f'{size} {inodes}')
+def onerror(exc):
+  if not isinstance(exc,FileNotFoundError): raise exc
+try:
+  for _,dirs,files,fd in os.fwalk('/workspace',onerror=onerror,follow_symlinks=False):
+    for name in dirs+files:
+      try: metadata=os.stat(name,dir_fd=fd,follow_symlinks=False)
+      except FileNotFoundError: continue
+      inodes += 1
+      size += (metadata.st_size if stat.S_ISREG(metadata.st_mode) else metadata.st_blocks*512)
+except PermissionError:
+  print('unreadable')
+else:
+  print(f'{size} {inodes}')
 """
 _PROXY_READY_SCRIPT = r"""
 import socket
@@ -186,6 +195,7 @@ _WORKSPACE_LIST_SCRIPT = r"""
 import errno,json,os,stat,sys
 parts=[] if sys.argv[1] in ('','.') else sys.argv[1].split('/')
 recursive=sys.argv[2]=='1'
+max_bytes,max_entries,max_depth=map(int,sys.argv[3:])
 directory_flags=os.O_RDONLY|getattr(os,'O_CLOEXEC',0)|getattr(os,'O_DIRECTORY',0)|getattr(os,'O_NOFOLLOW',0)
 def fail(exc,parent,name):
   if exc.errno==errno.ENOENT: raise SystemExit(44)
@@ -201,24 +211,37 @@ try:
     try: next_directory=os.open(component,directory_flags,dir_fd=directory)
     except OSError as exc: fail(exc,directory,component)
     os.close(directory); directory=next_directory
-  result=[]
-  def walk(parent,prefix):
-    for name in sorted(os.listdir(parent)):
-      try: metadata=os.stat(name,dir_fd=parent,follow_symlinks=False)
-      except OSError: continue
-      if stat.S_ISLNK(metadata.st_mode): continue
-      relative='/'.join((*prefix,name))
-      if stat.S_ISDIR(metadata.st_mode):
-        result.append({'path':relative,'kind':'directory','size_bytes':0})
-        if recursive:
-          try: child=os.open(name,directory_flags,dir_fd=parent)
+  def listing():
+    result=[]
+    used=2  # JSON array brackets
+    scanned=0
+    def walk(parent,prefix,depth):
+      nonlocal used,scanned
+      with os.scandir(parent) as names:
+        for entry in names:
+          scanned+=1
+          if scanned>max_entries or depth>max_depth: raise SystemExit(46)
+          try: metadata=entry.stat(follow_symlinks=False)
           except OSError: continue
-          try: walk(child,(*prefix,name))
-          finally: os.close(child)
-      else:
-        result.append({'path':relative,'kind':'file','size_bytes':metadata.st_size})
-  walk(directory,tuple(parts))
-  print(json.dumps(result,separators=(',',':')))
+          if stat.S_ISLNK(metadata.st_mode): continue
+          is_directory=stat.S_ISDIR(metadata.st_mode)
+          path=(*prefix,entry.name)
+          encoded=json.dumps({
+            'path':'/'.join(path),'kind':'directory' if is_directory else 'file',
+            'size_bytes':0 if is_directory else metadata.st_size,
+          },separators=(',',':'))
+          used+=len(encoded)+bool(result)
+          if used>max_bytes: raise SystemExit(46)
+          result.append((path,encoded))
+          if is_directory and recursive:
+            try: child=os.open(entry.name,directory_flags,dir_fd=parent)
+            except OSError: continue
+            try: walk(child,path,depth+1)
+            finally: os.close(child)
+    walk(directory,tuple(parts),1)
+    result.sort(key=lambda item:item[0])
+    sys.stdout.write('['+','.join(encoded for _,encoded in result)+']')
+  listing()
 finally: os.close(directory)
 """
 _MAX_BRIDGE_MESSAGE_BYTES = 64 * 1024
@@ -239,10 +262,15 @@ class _DockerCommandError(ExecutionUnavailable):
         self.stderr = stderr[-2048:]
 
 
+class _DockerOutputLimit(ExecutionUnavailable):
+    pass
+
+
 async def _docker(
     *arguments: str,
     stdin: bytes | None = None,
     timeout_seconds: float = _DOCKER_COMMAND_TIMEOUT_SECONDS,
+    maximum_output_bytes: int | None = None,
 ) -> bytes:
     try:
         process = await asyncio.create_subprocess_exec(
@@ -255,7 +283,12 @@ async def _docker(
     except OSError as exc:
         raise ExecutionUnavailable("container runtime is unavailable") from exc
     try:
-        stdout, stderr = await asyncio.wait_for(process.communicate(stdin), timeout_seconds)
+        capture = (
+            process.communicate(stdin)
+            if maximum_output_bytes is None
+            else _capture_docker_output(process, stdin, maximum_output_bytes)
+        )
+        stdout, stderr = await asyncio.wait_for(capture, timeout_seconds)
     except TimeoutError as exc:
         with suppress(ProcessLookupError):
             process.kill()
@@ -291,6 +324,48 @@ async def _bounded_pipe(
             this_exceeded.set()
             any_exceeded.set()
     return bytes(captured)
+
+
+async def _capture_docker_output(
+    process: asyncio.subprocess.Process, stdin: bytes | None, maximum_bytes: int
+) -> tuple[bytes, bytes]:
+    assert process.stdout is not None and process.stderr is not None
+
+    async def feed_stdin() -> None:
+        if process.stdin is not None:
+            try:
+                if stdin:
+                    process.stdin.write(stdin)
+                    await process.stdin.drain()
+            except (BrokenPipeError, ConnectionResetError):
+                pass
+            finally:
+                process.stdin.close()
+
+    budget = _CaptureBudget(maximum_bytes)
+    exceeded = asyncio.Event()
+    output = asyncio.gather(
+        _bounded_pipe(process.stdout, maximum_bytes, budget, exceeded, exceeded),
+        _bounded_pipe(process.stderr, maximum_bytes, budget, exceeded, exceeded),
+    )
+    overflow = asyncio.create_task(exceeded.wait())
+    feed = asyncio.create_task(feed_stdin())
+    try:
+        await asyncio.wait((output, overflow), return_when=asyncio.FIRST_COMPLETED)
+        if exceeded.is_set():
+            raise _DockerOutputLimit("container runtime operation exceeded its output limit")
+        stdout, stderr = output.result()
+        await feed
+        await process.wait()
+        return stdout, stderr
+    finally:
+        if process.returncode is None:
+            with suppress(ProcessLookupError):
+                process.kill()
+        overflow.cancel()
+        feed.cancel()
+        # Keep draining after kill so paused pipe transports cannot hold up reaping.
+        await asyncio.gather(output, overflow, feed, process.wait(), return_exceptions=True)
 
 
 @dataclass(slots=True)
@@ -336,9 +411,9 @@ class DockerWorkspaceHandle:
         try:
             return await _docker(
                 "exec",
+                *_WORKSPACE_HELPER_WORKDIR,
                 state.container_id,
-                "python",
-                "-c",
+                *_WORKSPACE_HELPER_PYTHON,
                 _WORKSPACE_READ_SCRIPT,
                 relative,
                 str(limit),
@@ -364,9 +439,9 @@ class DockerWorkspaceHandle:
         process = await asyncio.create_subprocess_exec(
             "docker",
             "exec",
+            *_WORKSPACE_HELPER_WORKDIR,
             state.container_id,
-            "python",
-            "-c",
+            *_WORKSPACE_HELPER_PYTHON,
             _WORKSPACE_READ_SCRIPT,
             relative,
             str(maximum_bytes),
@@ -441,9 +516,9 @@ class DockerWorkspaceHandle:
             await _docker(
                 "exec",
                 "-i",
+                *_WORKSPACE_HELPER_WORKDIR,
                 state.container_id,
-                "python",
-                "-c",
+                *_WORKSPACE_HELPER_PYTHON,
                 _WORKSPACE_WRITE_SCRIPT,
                 relative,
                 stdin=data,
@@ -470,18 +545,28 @@ class DockerWorkspaceHandle:
         try:
             raw_payload = await _docker(
                 "exec",
+                *_WORKSPACE_HELPER_WORKDIR,
                 state.container_id,
-                "python",
-                "-c",
+                *_WORKSPACE_HELPER_PYTHON,
                 _WORKSPACE_LIST_SCRIPT,
                 relative,
                 "1" if recursive else "0",
+                str(_WORKSPACE_LIST_MAX_BYTES),
+                str(state.specification.limits.inodes_max),
+                str(_WORKSPACE_LIST_MAX_DEPTH),
+                maximum_output_bytes=_WORKSPACE_LIST_MAX_BYTES,
             )
+        except _DockerOutputLimit as exc:
+            raise WorkspaceListingLimitExceededError("workspace listing exceeds its limit") from exc
         except _DockerCommandError as exc:
             if exc.return_code == 44:
                 raise FileNotFoundError(path) from exc
             if exc.return_code in {45, 48}:
                 raise NotADirectoryError(path) from exc
+            if exc.return_code == 46:
+                raise WorkspaceListingLimitExceededError(
+                    "workspace listing exceeds its limit"
+                ) from exc
             if exc.return_code == 47:
                 raise WorkspaceEscape("workspace path resolves through a symlink") from exc
             raise
@@ -686,7 +771,14 @@ class DockerExecutionEnvironment:
     async def _snapshot(self, state: _DockerState) -> dict[str, tuple[int, int, int, str]]:
         cached = json.dumps(state.snapshot, separators=(",", ":")).encode("utf-8")
         raw = await _docker(
-            "exec", "-i", state.container_id, "python", "-c", _SNAPSHOT_SCRIPT, stdin=cached
+            "exec",
+            "-i",
+            *_WORKSPACE_HELPER_WORKDIR,
+            state.container_id,
+            *_WORKSPACE_HELPER_PYTHON,
+            _SNAPSHOT_SCRIPT,
+            stdin=cached,
+            maximum_output_bytes=_SNAPSHOT_OUTPUT_BYTES,
         )
         parsed = json.loads(raw.decode("utf-8"))
         return {
@@ -698,11 +790,37 @@ class DockerExecutionEnvironment:
     async def _wait_for_proxy(container_id: str) -> None:
         for _attempt in range(30):
             try:
-                await _docker("exec", container_id, "python", "-c", _PROXY_READY_SCRIPT)
+                await _docker(
+                    "exec",
+                    *_WORKSPACE_HELPER_WORKDIR,
+                    container_id,
+                    *_WORKSPACE_HELPER_PYTHON,
+                    _PROXY_READY_SCRIPT,
+                )
                 return
             except _DockerCommandError:
                 await asyncio.sleep(0.1)
         raise ExecutionUnavailable("sandbox egress proxy did not become ready")
+
+    @staticmethod
+    async def _workspace_limit_exceeded(state: _DockerState) -> bool:
+        raw = await _docker(
+            "exec",
+            *_WORKSPACE_HELPER_WORKDIR,
+            state.container_id,
+            *_WORKSPACE_HELPER_PYTHON,
+            _WORKSPACE_USAGE_SCRIPT,
+        )
+        # The sandbox user owns its files. A directory it makes unreadable must
+        # not be treated as empty, since it can still contain allocated space.
+        if raw.strip() == b"unreadable":
+            return True
+        try:
+            size, inodes = (int(value) for value in raw.split())
+        except ValueError as exc:
+            raise ExecutionUnavailable("invalid sandbox workspace usage measurement") from exc
+        limits = state.specification.limits
+        return size > limits.workspace_bytes or inodes > limits.inodes_max
 
     @staticmethod
     async def _monitor_workspace_limits(
@@ -711,27 +829,11 @@ class DockerExecutionEnvironment:
         interval = 0.25
         while not stop.is_set():
             try:
-                raw = await _docker(
-                    "exec", state.container_id, "python", "-c", _WORKSPACE_USAGE_SCRIPT
-                )
+                if await DockerExecutionEnvironment._workspace_limit_exceeded(state):
+                    return KillReason.DISK
             except ExecutionUnavailable:
                 if stop.is_set():
                     return None
-                await asyncio.sleep(interval)
-                interval = min(1.0, interval * 1.5)
-                continue
-            try:
-                size, inodes = (int(value) for value in raw.decode("ascii").split())
-            except (UnicodeDecodeError, ValueError):
-                with suppress(TimeoutError):
-                    await asyncio.wait_for(stop.wait(), timeout=interval)
-                interval = min(1.0, interval * 1.5)
-                continue
-            if (
-                size > state.specification.limits.workspace_bytes
-                or inodes > state.specification.limits.inodes_max
-            ):
-                return KillReason.DISK
             with suppress(TimeoutError):
                 await asyncio.wait_for(stop.wait(), timeout=interval)
             interval = min(1.0, interval * 1.5)
@@ -774,9 +876,9 @@ class DockerExecutionEnvironment:
             try:
                 await _docker(
                     "exec",
+                    *_WORKSPACE_HELPER_WORKDIR,
                     container_id,
-                    "python",
-                    "-c",
+                    *_WORKSPACE_HELPER_PYTHON,
                     _BRIDGE_READY_SCRIPT,
                     str(socket_path),
                 )
@@ -828,9 +930,9 @@ class DockerExecutionEnvironment:
             with suppress(ExecutionUnavailable):
                 await _docker(
                     "exec",
+                    *_WORKSPACE_HELPER_WORKDIR,
                     state.container_id,
-                    "python",
-                    "-c",
+                    *_WORKSPACE_HELPER_PYTHON,
                     _BRIDGE_STOP_SCRIPT,
                     str(endpoint.socket_path),
                 )
@@ -986,19 +1088,20 @@ class DockerExecutionEnvironment:
             elif exit_code in {137, 139}:
                 killed_by = KillReason.MEMORY
                 exit_code = None
-            after = {} if killed_by is not None else await self._snapshot(state)
-            state.snapshot = after
-            workspace_size = sum(item[0] for item in after.values())
-            if killed_by is None and (
-                workspace_size > state.specification.limits.workspace_bytes
-                or len(after) > state.specification.limits.inodes_max
-            ):
+            if killed_by is None and await self._workspace_limit_exceeded(state):
                 killed_by = KillReason.DISK
                 exit_code = None
                 await _docker("kill", state.container_id)
                 container_stopped = True
                 await _docker("start", state.container_id)
                 container_stopped = False
+            try:
+                after = {} if killed_by is not None else await self._snapshot(state)
+            except _DockerOutputLimit:
+                # Killing the local Docker client does not stop the in-container exec.
+                await self.destroy(environment)
+                raise
+            state.snapshot = after
             if (
                 killed_by is None
                 and process.returncode != 0

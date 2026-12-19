@@ -13,6 +13,16 @@ no third-party dependencies. On first launch, enter an HTTPS API base URL and a
 static bearer token. The base URL is stored as a preference; the token is stored
 only in Keychain.
 
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:2fd3ec7fce2f73e9d43d1c03933b519cd9dc4f0f06ab53c7638c8f7667227c3b -->
+
+Saving a connection binds the Keychain item to the server URL. Each client uses
+the bearer it started with. Replacing or forgetting the Chat connection stops
+its old client from sending follow-up requests.
+
+<!-- /coderabbit-ai-generated:v1 -->
+
 On subsequent launches, Chat appears immediately while saved credentials and
 conversation history load. Settings appears only after startup determines that
 the connection is missing or cannot be restored. Sending and attaching files
@@ -86,9 +96,21 @@ where any range can be selected.
 Settings shows one group at a time — Connection, Models, Website access, MCP
 servers, Integration keys, Notifications, Appearance, SMS integration (iOS), Folder access (Mac) and
 Data & privacy —
-from a sidebar on Mac and iPad and a list on iPhone. The Connect or Update Connection action sits in
-the Connection card, while device-local text-size and font-style controls save
-automatically and apply immediately throughout the client. The Models card reads
+from a sidebar on Mac and iPad and a list on iPhone. The A2 Settings components
+share page headers, status counts, rows, fields and edit sheets. The Connection
+page owns Connect or Update Connection. Device-local text-size and font-style controls save
+automatically and apply immediately throughout the client.
+
+Website access and MCP servers put **Needs attention** before **Ready**. Counts
+come from the server's reported states. A ready row does not guarantee that a
+remote service will accept the next request. Expand a row for details and
+management actions. A built-in server that supports sign-in renewal still
+requires confirmation before sign-in starts. **Add website** offers local and
+remote sign-in. The new-chat default, the website used by the current chat
+and task approvals remain separate. Expand an integration key to copy its
+reference, replace it or delete it. Saved key values cannot be read back.
+
+The Models page reads
 and writes the server's `/v1/settings/models` resource (scopes `settings.read`
 and `settings.write`): a chat model and reasoning effort, and a memory-formation
 model and effort limited to the combinations the server offers. Each picker change

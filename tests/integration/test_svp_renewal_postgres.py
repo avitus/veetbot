@@ -8,11 +8,15 @@ with only the bridge's child process replaced:
   in a different API process from the one that started it;
 - the row keeps the sign-in's time and its expected end and never a token;
 - the sweep alerts the owner once inside the last three days and once at the
-  end, through the durable notification outbox.
+  end, through the durable notification outbox;
+- a grant the service refused is recorded once by the process whose call was
+  refused, and another process shows the row as needing a sign-in until it is
+  renewed (decision 7).
 """
 
 from __future__ import annotations
 
+import asyncio
 import base64
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
@@ -115,3 +119,51 @@ async def test_a_renewal_completes_in_another_process_and_its_end_is_announced(
         listed = await client.get("/v1/mcp-servers")
         (row,) = [item for item in listed.json()["servers"] if item["server_id"] == "svp_read"]
         assert row["status"] == "sign_in_required"
+
+
+async def test_a_refused_grant_shows_in_another_process_until_it_is_renewed(
+    tmp_path: Path,
+) -> None:
+    settings = _settings(tmp_path / "credential.json")
+    clock = FixedClock(NOW)
+    bridge = FakeBridge()
+    bridge.now = clock.now
+    bridges = {"svp_read": bridge}
+
+    # The worker whose calls the service refused, three of them at once.
+    async with build(
+        settings=settings, storage="postgres", clock=clock, mcp_bridge_sign_ins=bridges
+    ) as worker:
+        service = worker.services.mcp_servers
+        assert service is not None
+        await asyncio.gather(
+            *(service.sign_in_refused(TENANT, "svp_read", called_at=NOW) for _ in range(3))
+        )
+        async with worker.uow_factory() as uow:
+            recorded = await uow.process_events.list("settings.mcp_servers.sign_in_refused")
+    assert [event.payload for event in recorded] == [{"tenant_id": TENANT, "server_id": "svp_read"}]
+
+    clock.advance(timedelta(minutes=5))
+    async with (
+        build(
+            settings=settings, storage="postgres", clock=clock, mcp_bridge_sign_ins=bridges
+        ) as app,
+        api_client(app) as client,
+    ):
+        listed = await client.get("/v1/mcp-servers")
+        (refused,) = [item for item in listed.json()["servers"] if item["server_id"] == "svp_read"]
+        started = await client.post(
+            "/v1/mcp-servers/svp_read/sign-in", json={"data_use_confirmed": True}
+        )
+        assert started.status_code == 200, started.text
+        state = parse_qs(urlsplit(started.json()["authorization_url"]).query)["state"][0]
+        callback = await client.get(
+            "/v1/mcp-oauth/callback", params={"state": state, "code": "code-1"}
+        )
+        assert callback.headers["Location"].endswith("outcome=signed_in")
+        listed = await client.get("/v1/mcp-servers")
+        (renewed,) = [item for item in listed.json()["servers"] if item["server_id"] == "svp_read"]
+
+    assert refused["status"] == "sign_in_required" and refused["signed_in_at"] is None
+    assert renewed["status"] == "ready"
+    assert datetime.fromisoformat(renewed["signed_in_at"]) == NOW + timedelta(minutes=5)

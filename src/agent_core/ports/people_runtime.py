@@ -38,6 +38,7 @@ class PeopleOwnerCorrections(Protocol):
         operation: str,
         statement: str | None,
         expected_position: int,
+        ceiling: Sensitivity,
         existing_uow: RepositoryUnitOfWork,
         effective_at: datetime | None = None,
     ) -> MemoryRecord | None: ...

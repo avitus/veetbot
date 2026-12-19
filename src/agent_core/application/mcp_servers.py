@@ -63,6 +63,8 @@ SIGN_IN_WINDOW = timedelta(minutes=10)
 # How far ahead the owner is told that a sign-in will end (ADR-0384).
 SIGN_IN_WARNING = timedelta(days=3)
 type SignInPhase = Literal["ending", "ended"]
+# The event recording that the service refused a bridge's grant (ADR-0384).
+SIGN_IN_REFUSED = "settings.mcp_servers.sign_in_refused"
 # The sealing context of a bridge's PKCE verifier (ADR-0384).
 BRIDGE_VERIFIER = "bridge_verifier"
 # A bridge's completion is stopped well inside this, so an attempt still
@@ -83,6 +85,17 @@ def _state_hash(state: str) -> str:
 def _renewal_key(tenant_id: str, server_id: str, attempt: str) -> str:
     """Name the record of who authorized one bridge renewal attempt (ADR-0384)."""
     return f"settings.mcp_servers.renewal_started:{tenant_id}:{server_id}:{attempt}"
+
+
+def _refusal_key(tenant_id: str, server_id: str, signed_in_at: datetime | None) -> str:
+    """Name the record that the service refused one sign-in of a bridge (ADR-0384).
+
+    A sign-in is known by when it was recorded, so a renewal recorded later
+    starts with no refusal against it. A grant the platform never recorded, the
+    ceremony's, has one name until its first renewal from Settings.
+    """
+    sign_in = "unrecorded" if signed_in_at is None else signed_in_at.isoformat()
+    return f"{SIGN_IN_REFUSED}:{tenant_id}:{server_id}:{sign_in}"
 
 
 def _pkce() -> tuple[str, str]:
@@ -126,21 +139,37 @@ class MCPServerSettingsService:
         require_scope(principal, "settings.read")
         async with self._uow_factory() as uow:
             configs = await uow.mcp_servers.list_enabled(principal.tenant_id)
-            views = [
-                self._view(
-                    config,
-                    await uow.mcp_servers.get_authorization(config.tenant_id, config.server_id),
+            views = []
+            for config in configs:
+                authorization = await uow.mcp_servers.get_authorization(
+                    config.tenant_id, config.server_id
                 )
-                for config in configs
-            ]
+                refused = (
+                    not config.owner_managed
+                    and config.server_id in self._bridges
+                    and await uow.process_events.get_by_derivation(
+                        _refusal_key(
+                            config.tenant_id,
+                            config.server_id,
+                            None if authorization is None else authorization.signed_in_at,
+                        )
+                    )
+                    is not None
+                )
+                views.append(self._view(config, authorization, refused=refused))
         return MCPServerList(servers=views)
 
     def _view(
-        self, config: MCPServerConfig, authorization: MCPServerAuthorization | None
+        self,
+        config: MCPServerConfig,
+        authorization: MCPServerAuthorization | None,
+        *,
+        refused: bool = False,
     ) -> MCPServerView:
         if not config.owner_managed:
             if config.server_id in self._bridges:
-                # The bridge keeps its grant; this row knows only when it was renewed.
+                # The bridge keeps its grant; this row knows when it was renewed,
+                # and whether the service has refused it since.
                 return MCPServerView(
                     server_id=config.server_id,
                     url=None,
@@ -149,9 +178,12 @@ class MCPServerSettingsService:
                     authentication="sign_in",
                     status=(
                         MCPServerStatus.SIGN_IN_REQUIRED
-                        if authorization is not None
-                        and authorization.sign_in_expires_at is not None
-                        and authorization.sign_in_expires_at <= self._clock.now()
+                        if refused
+                        or (
+                            authorization is not None
+                            and authorization.sign_in_expires_at is not None
+                            and authorization.sign_in_expires_at <= self._clock.now()
+                        )
                         else MCPServerStatus.READY
                     ),
                     sign_in_host=(
@@ -941,6 +973,67 @@ class MCPServerSettingsService:
         if ended is not None:
             await self._alert_sign_in_ended(ended)
         raise PermissionError(signed_out)
+
+    def renews_in_settings(self, server_id: str) -> bool:
+        """Only a composed bridge's grant is renewed here; otherwise the ceremony renews it."""
+        return server_id in self._bridges
+
+    async def sign_in_refused(
+        self,
+        tenant_id: str,
+        server_id: str,
+        *,
+        called_at: datetime,
+        grant_signed_in_at: datetime | None = None,
+    ) -> None:
+        """Record that the service refused a bridge's grant, once for each sign-in (ADR-0384).
+
+        The platform holds no token of a bridge, so it learns that a sign-in has
+        ended only from the bridge's own failure. A bridge that names the refused
+        grant's sign-in, `grant_signed_in_at`, has the refusal held against that
+        sign-in alone, whichever sign-in Settings has recorded so far: a renewal
+        installed but not yet acknowledged is refused under its own name. A
+        failure that names none, a grant no renewal made, is held against the
+        recorded sign-in, unless a renewal recorded since `called_at`, when the
+        refused call began, replaced it.
+        """
+        if server_id not in self._bridges:
+            return
+        async with self._uow_factory() as uow:
+            config = await uow.mcp_servers.get(tenant_id, server_id)
+            if config is None or config.owner_managed:
+                return
+            authorization = await uow.mcp_servers.get_authorization(tenant_id, server_id)
+            if grant_signed_in_at is not None:
+                key = _refusal_key(tenant_id, server_id, grant_signed_in_at)
+            else:
+                if (
+                    authorization is not None
+                    and authorization.signed_in_at is not None
+                    and authorization.signed_in_at >= called_at
+                ):
+                    return
+                key = _refusal_key(
+                    tenant_id,
+                    server_id,
+                    None if authorization is None else authorization.signed_in_at,
+                )
+            if await uow.process_events.get_by_derivation(key) is not None:
+                return
+            try:
+                await uow.process_events.append(
+                    ProcessEvent(
+                        id=self._ids.new_id(),
+                        event_type=SIGN_IN_REFUSED,
+                        actor_type="runtime",
+                        payload={"tenant_id": tenant_id, "server_id": server_id},
+                        derivation_key=key,
+                        created_at=self._clock.now(),
+                    )
+                )
+            except ConflictError:
+                # Another call recorded the same refusal a moment ago.
+                return
 
     async def _alert_sign_in_ended(self, ended: MCPServerAuthorization) -> None:
         """Tell the owner of a sign-out already committed; best-effort by design.

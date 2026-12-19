@@ -2603,6 +2603,67 @@ final class ConversationNavigationUITests: XCTestCase {
     }
     #endif
 
+    func testSettingsStatusAndSharedControls() {
+        app.launch()
+        #if os(macOS)
+        let settings = app.buttons["sidebar.settings"]
+        XCTAssertTrue(settings.waitForExistence(timeout: 10))
+        settings.click()
+        #else
+        openSidebarDestination(identifier: "sidebar.settings")
+        #endif
+        func capture(_ name: String) {
+            let attachment = XCTAttachment(screenshot: app.screenshot())
+            attachment.name = "Settings " + name
+            attachment.lifetime = .keepAlways
+            add(attachment)
+        }
+        openSettingsGroup("connection")
+        let eye = app.buttons["settings.token.visibility"]
+        XCTAssertTrue(eye.waitForExistence(timeout: 5))
+        capture("Connection")
+        #if os(macOS)
+        // The Settings window remembers its size. At the minimum height the
+        // token row is below the fold, even though it exists in the AX tree.
+        let page = app.scrollViews["settings.detail"]
+        XCTAssertTrue(page.waitForExistence(timeout: 5))
+        for _ in 0..<6 where !page.frame.insetBy(dx: 0, dy: 8).contains(eye.frame) {
+            page.scroll(byDeltaX: 0, deltaY: -160)
+            waitForSettledFrame(of: eye, stableFor: 5)
+        }
+        XCTAssertTrue(eye.isHittable)
+        #endif
+        activate(eye)
+        XCTAssertTrue(eye.wait(for: \.label, toEqual: "Hide token", timeout: 5), eye.debugDescription)
+        activate(eye)
+
+        openSettingsGroup("mcpServers")
+        let renewal = app.buttons["mcp-servers.sign-in.svp_read"]
+        XCTAssertTrue(renewal.waitForExistence(timeout: 10))
+        let ready = app.buttons["mcp-servers.details.calendar_read"]
+        XCTAssertTrue(ready.waitForExistence(timeout: 5))
+        XCTAssertLessThan(renewal.frame.minY, ready.frame.minY)
+        capture("MCP servers")
+        activate(renewal)
+        XCTAssertTrue(app.buttons["mcp-servers.renew.confirm.svp_read"].waitForExistence(timeout: 5))
+        XCTAssertFalse(app.buttons["mcp-servers.remove.svp_read"].exists)
+        activate(app.buttons["mcp-servers.renew.cancel.svp_read"])
+
+        openSettingsGroup("integrationKeys")
+        let addKey = app.buttons["Add key"]
+        XCTAssertTrue(addKey.waitForExistence(timeout: 5))
+        activate(addKey)
+        let hasOrigin = app.textFields["integration-keys.origin"].waitForExistence(timeout: 5)
+        capture("Add key")
+        XCTAssertTrue(hasOrigin)
+        activate(app.buttons["Close sheet"].firstMatch)
+        XCTAssertTrue(app.textFields["integration-keys.origin"].waitForNonExistence(timeout: 5))
+
+        openSettingsGroup("appearance")
+        XCTAssertTrue(app.staticTexts["The quick brown fox meets a helpful bot."].waitForExistence(timeout: 5))
+        capture("Appearance")
+    }
+
     func testTaskApprovalWebsitesCanBeAddedAndRemovedInSettings() {
         app.launch()
         #if os(macOS)
@@ -2675,7 +2736,7 @@ final class ConversationNavigationUITests: XCTestCase {
         #if os(macOS)
         let confirm = app.sheets.buttons["Add website"].firstMatch
         #else
-        let confirm = app.buttons.matching(NSPredicate(format: "label == %@ AND identifier != %@", "Add website", "task-scopes.add")).firstMatch
+        let confirm = app.buttons.matching(NSPredicate(format: "label == %@ AND identifier != %@ AND identifier != %@", "Add website", "task-scopes.add", "website-access.add")).firstMatch
         #endif
         XCTAssertTrue(confirm.waitForExistence(timeout: 5))
         activate(confirm)
@@ -4008,11 +4069,15 @@ final class ConversationNavigationUITests: XCTestCase {
         XCTAssertTrue(app.staticTexts["Settings"].waitForExistence(timeout: 5))
         openSettingsGroup("websiteAccess")
 
-        let websiteAccess = app.staticTexts["Website Access"]
+        let websiteAccess = app.staticTexts["Website access"].firstMatch
         scrollUntilVisible(websiteAccess)
         XCTAssertTrue(websiteAccess.exists)
 
+        let addWebsite = app.buttons["website-access.add"]
+        XCTAssertTrue(addWebsite.waitForExistence(timeout: 5))
+        activate(addWebsite)
         let website = app.textFields["website-access.url"]
+        XCTAssertTrue(website.waitForExistence(timeout: 5))
         scrollUntilVisible(website)
         XCTAssertTrue(website.exists)
         XCTAssertFalse(app.textFields["website-access.origin"].exists)

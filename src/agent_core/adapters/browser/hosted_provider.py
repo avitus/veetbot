@@ -4,9 +4,10 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import secrets
 from collections.abc import Awaitable, Callable
 from contextvars import ContextVar
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timedelta
 from uuid import UUID
 
@@ -34,13 +35,14 @@ from agent_core.domain.browser import (
     normalize_browser_origin,
 )
 from agent_core.domain.browser_classification import classify_browser_action
-from agent_core.domain.browser_diagnostics import browser_phase_call
+from agent_core.domain.browser_diagnostics import browser_phase, browser_phase_call
 from agent_core.domain.browser_extraction import BrowserExtractionRequest
 from agent_core.domain.browser_upload import BrowserImageFile
 from agent_core.domain.errors import AgentCoreError
 from agent_core.domain.tools import ToolExecutionContext
 from agent_core.ports.browser import GRANT_NOT_APPLICABLE
 from agent_core.ports.browser_sessions import (
+    BrowserAcquisitionReleaser,
     BrowserSessionAcquirer,
     BrowserSessionControlPlane,
     BrowserSessionPage,
@@ -56,6 +58,8 @@ RunStateReader = Callable[[UUID], Awaitable[BrowserRunState]]
 logger = logging.getLogger(__name__)
 
 # Upkeep renews a lease this close to expiry (ADR-0127).
+# A close or release whose browser stopped but whose state was not kept (ADR-0387).
+PROFILE_NOT_SAVED = "tool.browser.profile_not_saved"
 _RENEWAL_WINDOW = timedelta(minutes=5)
 _RENEWABLE_RUN_STATES = frozenset(
     {BrowserRunState.RUNNING, BrowserRunState.RESUMING, BrowserRunState.AWAITING_APPROVAL}
@@ -81,6 +85,12 @@ _ACTION_REFUSALS = frozenset(
 )
 
 
+# A started acquisition may outlive the tool call that began it by at most this
+# long from its start: a browser launch and the service's thirty-second account
+# check, twice over (ADR-0387).
+ACQUISITION_CEILING_SECONDS = 60.0
+
+
 def _run_attempt_horizon(context: ToolExecutionContext, now: datetime) -> datetime:
     """The deadline a lease owned by this call's run attempt may request.
 
@@ -92,6 +102,37 @@ def _run_attempt_horizon(context: ToolExecutionContext, now: datetime) -> dateti
     if context.run_deadline_at is not None:
         horizon = min(horizon, context.run_deadline_at)
     return max(horizon, context.deadline_at)
+
+
+@dataclass
+class _PendingAcquisition:
+    """A lease request the run attempt keeps when its tool call ends first (ADR-0387)."""
+
+    scope: tuple[UUID, int]
+    task: asyncio.Task[BrowserLease]
+    started_at: datetime
+    run_deadline_at: datetime | None
+    # The name this acquisition was sent under, when the service takes one.
+    acquisition_id: str | None
+
+
+@dataclass(frozen=True, slots=True)
+class _Unanswered:
+    """An attempt's acquisitions that ended with no answer; the service may hold a lease.
+
+    A later one may have joined the lease an earlier one started, and the
+    newest name holds a lease it joined, so releasing earlier names spares it;
+    a reattached attempt hands its earlier names on to be released.
+    """
+
+    run_id: UUID
+    attempt_number: int
+    acquisition_ids: tuple[str, ...]
+    started_at: datetime
+
+    def settled_by(self, now: datetime) -> bool:
+        # No lease of it can outlive the longest lease lifetime (ADR-0387).
+        return now >= self.started_at + timedelta(seconds=MAXIMUM_BROWSER_LEASE_LIFETIME_SECONDS)
 
 
 @dataclass
@@ -138,6 +179,14 @@ class HostedBrowserProvider:
         self._facts: BrowserObservationFacts | None = None
         # Leases this provider gave up on but has not yet closed on the service.
         self._unclosed: list[str] = []
+        # The run attempt's acquisition while no lease has come back from it yet.
+        self._pending: _PendingAcquisition | None = None
+        # An attempt whose acquisition ended without an answer: the service may
+        # hold a lease for it that this provider has no reference to. Released
+        # once the attempt is over, unless a later call of it reattaches first.
+        self._uncertain: _Unanswered | None = None
+        # Acquisitions whose attempt is over and that still owe that release.
+        self._unreleased: list[_Unanswered] = []
         self._lock = asyncio.Lock()
 
     @property
@@ -147,11 +196,22 @@ class HostedBrowserProvider:
 
     @property
     def lease_run_id(self) -> UUID | None:
-        return None if self._lease_scope is None else self._lease_scope[0]
+        if self._lease_scope is not None:
+            return self._lease_scope[0]
+        if self._pending is not None:
+            return self._pending.scope[0]
+        # An attempt whose acquisition went unanswered may still hold a lease.
+        return None if self._uncertain is None else self._uncertain.run_id
 
     @property
     def holds_lease(self) -> bool:
-        return self._lease is not None or bool(self._unclosed)
+        return (
+            self._lease is not None
+            or bool(self._unclosed)
+            or self._pending is not None
+            or (self._uncertain is not None and not self._uncertain.settled_by(self._now()))
+            or any(not entry.settled_by(self._now()) for entry in self._unreleased)
+        )
 
     def allows(self, url: str) -> bool:
         try:
@@ -163,16 +223,16 @@ class HostedBrowserProvider:
         if not _owns_execution(self._principal, context):
             raise BrowserProviderError("tool.browser.profile_unavailable", retryable=False)
         async with self._lock:
+            scope = (context.run_id, context.attempt_number)
             try:
                 profile = await self._profiles(self._principal, self._profile_id)
             except (AgentCoreError, OSError) as exc:
-                await self._close_locked(strict=False)
+                await self._close_locked(strict=False, keep=scope)
                 raise BrowserProviderError(
                     "tool.browser.profile_unavailable",
                     retryable=False,
                 ) from exc
-            await self._require_ready_profile(profile)
-            scope = (context.run_id, context.attempt_number)
+            await self._require_ready_profile(profile, keep=scope)
             # One lease serves every call of a run attempt while it outlives the
             # call; an expired lease is replaced, and renewal is the upkeep's job.
             if (
@@ -182,35 +242,166 @@ class HostedBrowserProvider:
             ):
                 return
             await self._refuse_while_the_holder_needs_the_page(context)
-            # Close the previous lease, and any given up earlier, before a new
-            # acquisition, so the next call starts from a fresh page.
-            await self._close_locked()
-            provider_ref = profile.provider_ref
-            assert provider_ref is not None
-            now = self._now()
-            deadline_at = _run_attempt_horizon(context, now)
+            pending = self._pending
+            if pending is not None and (pending.scope != scope or _ended_without_lease(pending)):
+                await self._drop_pending_locked()
+                pending = None
+            lease: BrowserLease | None = None
+            if pending is not None:
+                # The call before this one timed out while this browser was starting.
+                with browser_phase("acquisition", "orchestrator"):
+                    lease = await self._lease_of(pending)
+                if lease.expires_at < context.deadline_at:
+                    # The won lease would end within this call; replace it as a held
+                    # lease is replaced.
+                    self._owe_unadopted_locked(pending, lease)
+                    lease = None
+                    pending = None
+            if pending is None:
+                # Close the previous lease, and any given up earlier, before a new
+                # acquisition, so the next call starts from a fresh page. This
+                # attempt's own unanswered acquisition is not released: the new
+                # request reattaches to whatever it left.
+                await self._close_locked(keep=scope)
+                provider_ref = profile.provider_ref
+                assert provider_ref is not None
+                now = self._now()
+                deadline_at = _run_attempt_horizon(context, now)
 
-            async def acquire() -> BrowserLease:
-                return await self._sessions.acquire(
-                    profile.id,
-                    self._principal,
-                    provider_ref,
-                    run_id=context.run_id,
-                    attempt_number=context.attempt_number,
-                    deadline_at=deadline_at,
+                sessions = self._sessions
+                acquisition_id = (
+                    secrets.token_urlsafe(32)
+                    if isinstance(sessions, BrowserAcquisitionReleaser)
+                    else None
                 )
 
-            self._lease = (
-                await acquire()
-                if self._acquire_session is None
-                else await self._acquire_session(acquire, context)
-            )
+                async def acquire() -> BrowserLease:
+                    if isinstance(sessions, BrowserAcquisitionReleaser):
+                        return await sessions.acquire(
+                            profile.id,
+                            self._principal,
+                            provider_ref,
+                            run_id=context.run_id,
+                            attempt_number=context.attempt_number,
+                            deadline_at=deadline_at,
+                            acquisition_id=acquisition_id,
+                        )
+                    return await sessions.acquire(
+                        profile.id,
+                        self._principal,
+                        provider_ref,
+                        run_id=context.run_id,
+                        attempt_number=context.attempt_number,
+                        deadline_at=deadline_at,
+                    )
+
+                task = asyncio.create_task(self._acquire_within_ceiling(acquire, context))
+                # An outcome no call waited for is read by the attempt's next call.
+                task.add_done_callback(_retrieve)
+                pending = _PendingAcquisition(
+                    scope, task, now, context.run_deadline_at, acquisition_id
+                )
+                self._pending = pending
+                lease = await self._lease_of(pending)
+            assert lease is not None
+            if self._uncertain is not None and self._attempt_of(self._uncertain) == scope:
+                # The attempt reattached: its lease is known again. Its earlier
+                # names are still released, since one may yet be on its way and
+                # publish later; the newest name holds the lease it joined, so
+                # releasing an earlier one spares it (ADR-0387).
+                self._retire_uncertain_locked()
+            self._lease = lease
             self._lease_scope = scope
-            self._lease_acquired_at = now
-            self._run_deadline_at = context.run_deadline_at
+            self._lease_acquired_at = pending.started_at
+            self._run_deadline_at = pending.run_deadline_at
             # A run resumed in another process reattaches to its own live lease
             # and continues the action sequence its earlier worker left.
             self._sequence = self._lease.sequence
+
+    async def _acquire_within_ceiling(
+        self,
+        acquire: Callable[[], Awaitable[BrowserLease]],
+        context: ToolExecutionContext,
+    ) -> BrowserLease:
+        """Run one acquisition for the run attempt, whichever of its calls waits for it."""
+
+        # The ceiling's own expiry surfaces as TimeoutError only once its context
+        # exits, so it is caught outside; an inner timeout propagates unchanged.
+        ceiling = asyncio.timeout(ACQUISITION_CEILING_SECONDS)
+        try:
+            async with ceiling:
+                if self._acquire_session is None:
+                    return await acquire()
+                return await self._acquire_session(acquire, context)
+        except TimeoutError as error:
+            if not ceiling.expired():
+                raise
+            raise BrowserProviderError(
+                "tool.browser.provider_unavailable", retryable=True
+            ) from error
+
+    async def _lease_of(self, pending: _PendingAcquisition) -> BrowserLease:
+        """Wait for the attempt's acquisition without tying its life to this call.
+
+        A call that is cancelled, as its timeout cancels it, leaves the request
+        running for the attempt's next call (ADR-0387). Any other outcome ends it.
+        """
+
+        try:
+            lease = await asyncio.shield(pending.task)
+        except asyncio.CancelledError:
+            if pending.task.cancelled() and self._pending is pending:
+                self._pending = None
+                self._note_unanswered(pending)
+            raise
+        except BaseException:
+            if self._pending is pending:
+                self._pending = None
+                self._note_unanswered(pending)
+            raise
+        if self._pending is pending:
+            self._pending = None
+        return lease
+
+    async def _drop_pending_locked(self) -> None:
+        """Stop the kept acquisition and queue any lease it already won for closing."""
+
+        pending = self._pending
+        if pending is None:
+            return
+        pending.task.cancel()
+        # The record stays until any lease it won is queued, so a cleanup that is
+        # itself cancelled here leaves that lease for the next cleanup to close.
+        await asyncio.wait({pending.task})
+        if self._pending is pending:
+            self._pending = None
+        if pending.task.cancelled() or pending.task.exception() is not None:
+            self._note_unanswered(pending)
+            return
+        self._owe_unadopted_locked(pending, pending.task.result())
+
+    def _owe_unadopted_locked(self, pending: _PendingAcquisition, lease: BrowserLease) -> None:
+        """Owe the close of a lease no call was ever handed (ADR-0387).
+
+        A lease the service took by name is released by that name, never by
+        its reference: a later binding of the same attempt may join that lease
+        and take it over, and then the name no longer holds it while the
+        reference still would. A service that took no name, as an image rolled
+        back to before named acquisitions, holds nothing by it, so the
+        answered reference is closed instead.
+        """
+
+        if pending.acquisition_id is not None and lease.acquired_by_name:
+            self._unreleased.append(
+                _Unanswered(
+                    pending.scope[0],
+                    pending.scope[1],
+                    (pending.acquisition_id,),
+                    pending.started_at,
+                )
+            )
+        elif lease.expires_at > self._now():
+            self._unclosed.append(lease.lease_ref)
 
     async def navigate(self, url: str) -> BrowserObservation:
         if not self.allows(url):
@@ -383,8 +574,12 @@ class HostedBrowserProvider:
         """Close, and so seal, the lease an ended run held; leave any other run's."""
 
         async with self._lock:
+            if self._pending is not None and self._pending.scope[0] == run_id:
+                await self._drop_pending_locked()
             if self._lease_scope is not None and self._lease_scope[0] == run_id:
                 self._abandon_locked()
+            if self._uncertain is not None and self._uncertain.run_id == run_id:
+                self._retire_uncertain_locked()
             await self._settle_locked(strict=True)
 
     async def maintain_leases(self) -> None:
@@ -397,6 +592,21 @@ class HostedBrowserProvider:
         """
 
         async with self._lock:
+            pending = self._pending
+            if (
+                pending is not None
+                and self._run_state is not None
+                and await self._run_state(pending.scope[0]) is BrowserRunState.ENDED
+            ):
+                # No call of an ended run will come back for the browser it started.
+                await self._drop_pending_locked()
+            uncertain = self._uncertain
+            if (
+                uncertain is not None
+                and self._run_state is not None
+                and await self._run_state(uncertain.run_id) is BrowserRunState.ENDED
+            ):
+                self._retire_uncertain_locked()
             await self._settle_locked(strict=False)
             lease, scope = self._lease, self._lease_scope
             if lease is None or scope is None or self._lease_acquired_at is None:
@@ -442,7 +652,9 @@ class HostedBrowserProvider:
         async with self._lock:
             await self._close_locked()
 
-    async def _require_ready_profile(self, profile: BrowserProfile) -> None:
+    async def _require_ready_profile(
+        self, profile: BrowserProfile, *, keep: tuple[UUID, int] | None = None
+    ) -> None:
         if (
             profile.id != self._profile_id
             or profile.tenant_id != self._principal.tenant_id
@@ -451,16 +663,16 @@ class HostedBrowserProvider:
             or profile.provider_name != "hosted-isolated"
             or profile.provider_ref is None
         ):
-            await self._close_locked(strict=False)
+            await self._close_locked(strict=False, keep=keep)
             raise BrowserProviderError("tool.browser.profile_unavailable", retryable=False)
         if profile.status is BrowserProfileStatus.AUTHENTICATION_REQUIRED:
-            await self._close_locked(strict=False)
+            await self._close_locked(strict=False, keep=keep)
             raise BrowserProviderError("tool.browser.authentication_required", retryable=False)
         if profile.status is BrowserProfileStatus.NEEDS_USER:
-            await self._close_locked(strict=False)
+            await self._close_locked(strict=False, keep=keep)
             raise BrowserProviderError("tool.browser.needs_user", retryable=False)
         if profile.status is not BrowserProfileStatus.READY:
-            await self._close_locked(strict=False)
+            await self._close_locked(strict=False, keep=keep)
             raise BrowserProviderError("tool.browser.profile_unavailable", retryable=False)
 
     async def _refuse_while_the_holder_needs_the_page(
@@ -469,6 +681,33 @@ class HostedBrowserProvider:
     ) -> None:
         """Keep another run's live lease from a newcomer while that run needs it."""
 
+        pending = self._pending
+        if pending is not None and _ended_without_lease(pending):
+            # It failed with no call waiting: what it left is an unanswered
+            # acquisition of its run, which the checks below protect.
+            self._pending = None
+            self._note_unanswered(pending)
+            pending = None
+        if (
+            pending is not None
+            and pending.scope[0] != context.run_id
+            and _reserves_profile(pending, self._now())
+            and self._run_state is not None
+            and await self._run_state(pending.scope[0]) is not BrowserRunState.ENDED
+        ):
+            # The browser a live run is still starting is that run's (ADR-0387).
+            raise BrowserProviderError("tool.browser.profile_unavailable", retryable=False)
+        uncertain = self._uncertain
+        if (
+            uncertain is not None
+            and uncertain.run_id != context.run_id
+            and not uncertain.settled_by(self._now())
+            and self._run_state is not None
+            and await self._run_state(uncertain.run_id) is not BrowserRunState.ENDED
+        ):
+            # A live run's unanswered acquisition may have published its lease:
+            # only that run's end releases it, never another run's start.
+            raise BrowserProviderError("tool.browser.profile_unavailable", retryable=False)
         lease, scope = self._lease, self._lease_scope
         if (
             lease is None
@@ -525,18 +764,137 @@ class HostedBrowserProvider:
             self._unclosed.append(lease.lease_ref)
 
     async def _settle_locked(self, *, strict: bool) -> None:
+        unsaved: BrowserProviderError | None = None
         while self._unclosed:
             try:
                 await self._sessions.close(self._unclosed[0])
+            except BrowserProviderError as error:
+                if error.reason_code != PROFILE_NOT_SAVED:
+                    if strict:
+                        raise
+                    return
+                # The browser has stopped and only its state was lost, which no
+                # retry recovers: the close is over, and reported once (ADR-0387).
+                logger.warning("browser_profile_not_saved")
+                unsaved = error
             except Exception:
                 if strict:
                     raise
                 return
             self._unclosed.pop(0)
+        now = self._now()
+        # A release no lease can still need is over, whatever its outcome.
+        self._unreleased = [entry for entry in self._unreleased if not entry.settled_by(now)]
+        while self._unreleased:
+            entry = self._unreleased[0]
+            if isinstance(self._sessions, BrowserAcquisitionReleaser):
+                # A delayed earlier request may have joined the lease this
+                # attempt adopted since: its release must leave that page open.
+                kept = (
+                    self._lease.lease_ref
+                    if self._lease is not None and self._lease_scope == self._attempt_of(entry)
+                    else None
+                )
+                for index, acquisition_id in enumerate(entry.acquisition_ids):
+                    try:
+                        await self._sessions.release_acquisition(
+                            acquisition_id, keep_lease_ref=kept
+                        )
+                    except BrowserProviderError as error:
+                        if error.reason_code != PROFILE_NOT_SAVED:
+                            self._unreleased[0] = replace(
+                                entry, acquisition_ids=entry.acquisition_ids[index:]
+                            )
+                            if strict:
+                                raise
+                            return
+                        logger.warning("browser_profile_not_saved")
+                        unsaved = error
+                    except Exception:
+                        # Only the names not yet released are owed.
+                        self._unreleased[0] = replace(
+                            entry, acquisition_ids=entry.acquisition_ids[index:]
+                        )
+                        if strict:
+                            raise
+                        return
+            self._unreleased.pop(0)
+        if unsaved is not None and strict:
+            raise unsaved
 
-    async def _close_locked(self, *, strict: bool = True) -> None:
+    async def _close_locked(
+        self, *, strict: bool = True, keep: tuple[UUID, int] | None = None
+    ) -> None:
+        """End the lease, any kept acquisition, and the releases they owe.
+
+        `keep` is the attempt the caller is about to acquire for: its own
+        unanswered acquisition stays to be reattached rather than released.
+        """
+        await self._drop_pending_locked()
         self._abandon_locked()
+        if self._uncertain is not None and self._attempt_of(self._uncertain) != keep:
+            self._retire_uncertain_locked()
         await self._settle_locked(strict=strict)
+
+    def _note_unanswered(self, pending: _PendingAcquisition) -> None:
+        """Remember an attempt whose acquisition ended without a lease coming back."""
+
+        task = pending.task
+        if task.done() and not task.cancelled():
+            error = task.exception()
+            if isinstance(error, BrowserProviderError) and not error.retryable:
+                # A refusal the service answered: it published no lease.
+                return
+        if pending.acquisition_id is None:
+            # A service that takes no name cannot be asked to release one.
+            return
+        earlier = self._uncertain
+        if earlier is not None and self._attempt_of(earlier) == pending.scope:
+            # The same attempt again: it may have joined the earlier one's lease.
+            # The newest may have published last, so the horizon is its own.
+            self._uncertain = replace(
+                earlier,
+                acquisition_ids=(*earlier.acquisition_ids, pending.acquisition_id),
+                started_at=max(earlier.started_at, pending.started_at),
+            )
+            return
+        if earlier is not None:
+            self._retire_uncertain_locked()
+        self._uncertain = _Unanswered(
+            pending.scope[0], pending.scope[1], (pending.acquisition_id,), pending.started_at
+        )
+
+    @staticmethod
+    def _attempt_of(unanswered: _Unanswered) -> tuple[UUID, int]:
+        return (unanswered.run_id, unanswered.attempt_number)
+
+    def _retire_uncertain_locked(self) -> None:
+        if self._uncertain is not None:
+            self._unreleased.append(self._uncertain)
+            self._uncertain = None
+
+
+def _reserves_profile(pending: _PendingAcquisition, now: datetime) -> bool:
+    """An acquisition still in flight, or the unexpired lease it won, is its run's."""
+
+    task = pending.task
+    if not task.done():
+        return True
+    if task.cancelled() or task.exception() is not None:
+        return False
+    return task.result().expires_at > now
+
+
+def _ended_without_lease(pending: _PendingAcquisition) -> bool:
+    task = pending.task
+    return task.done() and (task.cancelled() or task.exception() is not None)
+
+
+def _retrieve(task: asyncio.Task[BrowserLease]) -> None:
+    """Read a finished acquisition's failure so the event loop does not report it unread."""
+
+    if not task.cancelled():
+        task.exception()
 
 
 def _owns_execution(owner: Principal, context: ToolExecutionContext) -> bool:
@@ -575,6 +933,8 @@ class SessionBoundHostedBrowserProvider:
         self._run_state = run_state
         self._acquire_session = acquire_session
         self._bindings: dict[UUID, _SessionBinding] = {}
+        # Providers a session switched away from, until their release completes.
+        self._retiring: list[HostedBrowserProvider] = []
         self._current: ContextVar[HostedBrowserProvider | None] = ContextVar(
             "session_bound_hosted_browser_provider",
             default=None,
@@ -605,8 +965,7 @@ class SessionBoundHostedBrowserProvider:
                     others.append(other)
             binding = self._bindings.get(context.session_id)
             if binding is None or binding.profile_id != profile_id:
-                if binding is not None:
-                    providers_to_close.append(binding.provider)
+                previous = binding
                 try:
                     profile = await self._profiles(self._principal, profile_id)
                 except (AgentCoreError, OSError) as exc:
@@ -628,18 +987,55 @@ class SessionBoundHostedBrowserProvider:
                     ),
                     deadline_at=_run_attempt_horizon(context, now),
                 )
+                # Retired only with its successor installed, in one step, so a
+                # switch that fails leaves the old provider bound and in use.
                 self._bindings[context.session_id] = binding
+                if previous is not None:
+                    providers_to_close.append(previous.provider)
+                    self._retiring.append(previous.provider)
             else:
                 binding.deadline_at = max(binding.deadline_at, _run_attempt_horizon(context, now))
 
         for provider in providers_to_close:
             await provider.close()
+            await self._forget_retired(provider)
         # A lease another session's ended run still holds would refuse this
         # session the profile, or a later login, until it expired.
         for other in others:
             await self._release_if_ended(other, now)
+        await self._settle_retired_profile(profile_id, binding.provider)
         await binding.provider.bind_execution(context)
         self._current.set(binding.provider)
+
+    async def _settle_retired_profile(
+        self, profile_id: UUID, current: HostedBrowserProvider
+    ) -> None:
+        """Land a retired binding's owed close of this profile before acquiring it.
+
+        Its close is by lease reference, and a binding of the same run attempt
+        acquiring the profile would join that very lease: retried afterwards,
+        the old close would stop the page the new binding uses (ADR-0387).
+        """
+
+        async with self._lock:
+            owed = [
+                provider
+                for provider in self._retiring
+                if provider is not current and provider.profile_id == profile_id
+            ]
+        for provider in owed:
+            try:
+                await provider.close()
+            except BrowserProviderError as error:
+                if error.reason_code != PROFILE_NOT_SAVED:
+                    raise BrowserProviderError(
+                        "tool.browser.provider_unavailable", retryable=True
+                    ) from error
+            except Exception as exc:
+                raise BrowserProviderError(
+                    "tool.browser.provider_unavailable", retryable=True
+                ) from exc
+            await self._forget_retired(provider)
 
     def allows(self, url: str) -> bool:
         provider = self._current.get()
@@ -689,6 +1085,7 @@ class SessionBoundHostedBrowserProvider:
         return await binding.provider.action_context(action)
 
     async def release_run(self, run_id: UUID) -> None:
+        await self._retire_pending()
         async with self._lock:
             providers = [binding.provider for binding in self._bindings.values()]
         failure: Exception | None = None
@@ -703,6 +1100,7 @@ class SessionBoundHostedBrowserProvider:
     async def maintain_leases(self) -> None:
         """Release or renew every session's lease as its run requires."""
 
+        await self._retire_pending()
         async with self._lock:
             now = self._now()
             bindings = tuple(self._bindings.items())
@@ -727,10 +1125,43 @@ class SessionBoundHostedBrowserProvider:
     async def close(self) -> None:
         async with self._lock:
             providers = [binding.provider for binding in self._bindings.values()]
+            providers.extend(p for p in self._retiring if p not in providers)
+            # Each stays retiring until its own cleanup finishes, so a close
+            # cancelled midway leaves every unfinished one for the next pass.
+            self._retiring.extend(p for p in providers if p not in self._retiring)
             self._bindings.clear()
             self._current.set(None)
+        failure: Exception | None = None
         for provider in providers:
-            await provider.close()
+            # Every binding is closed whatever another's close reported.
+            try:
+                await provider.close()
+            except Exception as exc:
+                failure = failure or exc
+            await self._forget_retired(provider)
+        if failure is not None:
+            raise failure
+
+    async def _retire_pending(self) -> None:
+        """Finish closing providers a session switch could not finish closing."""
+
+        async with self._lock:
+            retiring = tuple(self._retiring)
+        for provider in retiring:
+            try:
+                await provider.close()
+            except Exception as exc:
+                logger.warning(
+                    "browser_lease_release_failed",
+                    extra={"error_class": type(exc).__name__},
+                )
+                continue
+            await self._forget_retired(provider)
+
+    async def _forget_retired(self, provider: HostedBrowserProvider) -> None:
+        async with self._lock:
+            if not provider.holds_lease and provider in self._retiring:
+                self._retiring.remove(provider)
 
     async def _release_if_ended(self, binding: _SessionBinding, now: datetime) -> None:
         run_id = binding.provider.lease_run_id
