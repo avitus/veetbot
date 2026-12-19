@@ -69,7 +69,10 @@ the provider makes and sends with it, as `acquisition_id`, that only it holds.
 The service records the name on the lease that acquisition is answered with.
 A repeat that joins a live lease is added to the names holding it, at most 32
 names a lease, and the lease closes when the last of them is released; a joining request that carried
-no name leaves no name holding it. So a retired binding's release of an
+no name leaves no name holding it. A lease an unnamed request holds, whether it
+started the lease or joined it, is kept by that caller's reference alone: a
+name that joins it later only loses its hold when released, and the page stays
+until that caller closes it. So a retired binding's release of an
 earlier name spares the binding that joined, and a late request of a retired
 worker's name joining after a replacement adopted the lease never takes the
 page from it, though that worker never heard which lease to keep. Every name a
@@ -108,8 +111,11 @@ instance never saw is released only when it was sent under that instance's own
 token; sent under another, or under none known, it is answered
 `profile_not_saved`, since an earlier instance may have held a used lease by it
 whose save nothing now can confirm. An instance keeps at most 4,096 names, each
-for the two hours a worker may ask about it, and forgetting one, for room or
-once those hours are over, changes its token, so a forgotten name is never confirmed either. Only an owned acquisition the service admitted
+for the two hours a worker may ask about it, and never forgets one sooner: a
+new name past that bound is refused, retryably and before any effect, with
+`provider_unavailable`, so a name never answers to a second lease while it may
+still be asked about. Forgetting one once those hours are over changes its
+token, so a forgotten name is never confirmed either. Only an owned acquisition the service admitted
 is kept, so a refused request never moves the token another caller's release
 is judged by. A release answered `404`, by an image rolled back to before
 named acquisitions, is taken as nothing held only when no `issued_under` was

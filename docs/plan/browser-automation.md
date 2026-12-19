@@ -651,7 +651,8 @@ no reference; once that attempt's run has ended or given the provider up, it
 releases the acquisition by its name. The service closes only the lease that name
 holds (an acquisition that joins a live lease is one more name holding it, the
 lease closing once the last is released, and an unnamed one leaves no name
-holding it; a release that names, as `keep_lease_ref`, the
+holding it and keeps the page by its reference, so no later name's release
+closes it; a release that names, as `keep_lease_ref`, the
 lease its caller still uses only takes the name's hold off that lease) and answers once
 that close has finished. A close saves the profile only if some operation used
 the lease, and answers `409 tool.browser.profile_not_saved`, as does a retry of
@@ -662,7 +663,8 @@ answered as closed. To that worker only a close on record as kept confirms a
 save, never a used browser expiry or revocation stopped unsaved, and a release
 of a name the instance has not seen is answered as not saved unless its
 `issued_under` is the token that instance sends in `X-Veetbot-Browser-Instance`,
-which changes when it forgets one of its at most 4,096 owned, admitted names,
+which changes when it forgets, once its two hours are over, one of its at most
+4,096 owned, admitted names (a new name past that bound is refused, retryably),
 and a worker told `404` by a rolled-back image reports a name it sent under a
 token as not saved; a close with no record, as after a restart, is answered as not saved. A repeat of an acquisition name still in flight is
 answered `503`. A

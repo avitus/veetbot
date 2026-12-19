@@ -161,6 +161,9 @@ class _LeaseState:
     # Every name it was ever answered to, which an unnamed join does not
     # clear: a failed save is reported to each of them.
     names: set[bytes] = field(default_factory=set)
+    # Whether an unnamed acquisition holds it: that caller keeps it by its
+    # reference alone, so no name's release closes the page under it.
+    unnamed_holder: bool = False
     # This lease's own reference: a later lease of the same run attempt gets
     # another, so a retried close of this one can never close that one.
     lease_ref: str = ""
@@ -455,9 +458,13 @@ class HostedProfileSessionService:
                         raise BrowserProviderError(
                             "tool.browser.profile_unavailable", retryable=False
                         )
+                    self._refuse_unseen_name_without_room_locked(named)
                     self._see_name_locked(named)
                     existing.names.add(named)
-                existing.acquisitions = set() if named is None else {*existing.acquisitions, named}
+                    existing.acquisitions.add(named)
+                else:
+                    existing.acquisitions = set()
+                    existing.unnamed_holder = True
                 return BrowserLease(
                     lease_ref=existing.lease_ref,
                     expires_at=existing.expires_at,
@@ -468,6 +475,8 @@ class HostedProfileSessionService:
                 raise ConflictError("browser profile has an active authentication ceremony")
             if profile_id in self._pending_acquisitions:
                 raise ConflictError("browser profile already has a pending lease")
+            if named is not None:
+                self._refuse_unseen_name_without_room_locked(named)
             self._admit_browsers_locked(1)
             if named is not None:
                 self._see_name_locked(named)
@@ -562,6 +571,7 @@ class HostedProfileSessionService:
                     lease_ref=lease_ref,
                     acquisitions=set() if named is None else {named},
                     names=set() if named is None else {named},
+                    unnamed_holder=named is None,
                     entry_url=(
                         definition.origin + definition.protected_path
                         if definition is not None
@@ -815,10 +825,17 @@ class HostedProfileSessionService:
         self._forget_old_unsaved_locked()
         self._seen_names[named] = self._now() + timedelta(seconds=OUTCOME_KEPT_SECONDS)
         self._seen_names.move_to_end(named)
-        while len(self._seen_names) > SEEN_NAMES_LIMIT:
-            # A forgotten name's outcome is unknown, never confirmed.
-            self._seen_names.popitem(last=False)
-            self._instance_epoch += 1
+
+    def _refuse_unseen_name_without_room_locked(self, named: bytes) -> None:
+        """Refuse, retryably and before any effect, a new name the table has no room for.
+
+        No binding is forgotten before its two hours are over, so a name keeps
+        the one lease it was answered with for as long as it may be asked about
+        (ADR-0387).
+        """
+        self._forget_old_unsaved_locked()
+        if named not in self._seen_names and len(self._seen_names) >= SEEN_NAMES_LIMIT:
+            raise BrowserProviderError("tool.browser.provider_unavailable", retryable=True)
 
     def _unsaved_locked(self, key: bytes) -> bool:
         self._forget_old_unsaved_locked()
@@ -1050,10 +1067,12 @@ class HostedProfileSessionService:
             kept = None if keep_lease_ref is None else self._lookup_digest(keep_lease_ref)
             if held is not None and (
                 len(held[1].acquisitions) > 1
+                or held[1].unnamed_holder
                 or (kept is not None and hmac.compare_digest(held[0], kept))
             ):
-                # Another name still holds this lease, or the caller still uses
-                # it: the name loses its hold and the page stays (ADR-0387).
+                # Another name, or an unnamed caller by its reference, still
+                # holds this lease, or the caller still uses it: the name loses
+                # its hold and the page stays (ADR-0387).
                 held[1].acquisitions.discard(named)
                 held = None
             elif held is not None:
