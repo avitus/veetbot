@@ -19,6 +19,7 @@ from uuid import UUID
 
 import pytest
 
+from agent_core.browser_control_plane import sessions as sessions_module
 from agent_core.browser_control_plane.filesystem import FilesystemEncryptedProfileStore
 from agent_core.browser_control_plane.handoff import DeviceSessionHandoff
 from agent_core.browser_control_plane.log_redaction import (
@@ -2821,7 +2822,8 @@ async def test_releasing_a_joining_acquisition_closes_the_lease_it_joined(
 async def test_an_unknown_acquisition_is_released_without_effect(tmp_path: Path) -> None:
     sessions, runtimes, _lease = await _leased(tmp_path)
 
-    await sessions.release_acquisition(NAME_A)
+    # Sent to this instance, which never saw it: it held nothing here.
+    await sessions.release_acquisition(NAME_A, issued_under=sessions.serving_instance)
 
     assert not runtimes[0].closed
 
@@ -2963,7 +2965,9 @@ async def test_remembered_releases_are_bounded_but_an_in_flight_fence_is_kept(
     await started.wait()
     await sessions.release_acquisition(NAME_A)
     for index in range(MAXIMUM_REMEMBERED_RELEASES + 50):
-        await sessions.release_acquisition(f"unknown-acquisition-{index:032d}")
+        await sessions.release_acquisition(
+            f"unknown-acquisition-{index:032d}", issued_under=sessions.serving_instance
+        )
     proceed.set()
 
     assert len(sessions._released_acquisitions) == MAXIMUM_REMEMBERED_RELEASES
@@ -3812,7 +3816,11 @@ async def test_a_browser_stopped_without_saving_is_never_reported_as_saved(
 async def test_a_name_released_after_a_restart_never_reports_a_save_it_cannot_confirm(
     tmp_path: Path,
 ) -> None:
-    """A name sent to an earlier instance may have held a used lease: its save is unknown."""
+    """A name sent to an earlier instance may have held a used lease: its save is unknown.
+
+    The instance a name was sent to is the service's own token, never a clock
+    the worker and the service would have to agree on.
+    """
     lifecycle, sessions, _runtimes, times = services(tmp_path)
     await provision(lifecycle)
 
@@ -3820,11 +3828,13 @@ async def test_a_name_released_after_a_restart_never_reports_a_save_it_cannot_co
         raise OSError("disk full")
 
     sessions._store.write = refused_write  # type: ignore[method-assign, assignment]
+    sent_under = sessions.serving_instance
     lease = await _acquire_named(sessions, NAME_A)
     await sessions.navigate(lease.lease_ref, "https://example.org/x")
     with pytest.raises(BrowserProviderError):
-        await sessions.release_acquisition(NAME_A, issued_at=NOW)
-    times[0] = NOW + timedelta(seconds=30)
+        await sessions.release_acquisition(NAME_A, issued_under=sent_under)
+    # The new instance starts earlier by the clock than the name was sent.
+    times[0] = NOW - timedelta(minutes=5)
     restarted = HostedProfileSessionService(
         sessions._store,
         runtime_factory=sessions._runtime_factory,
@@ -3833,9 +3843,33 @@ async def test_a_name_released_after_a_restart_never_reports_a_save_it_cannot_co
         ceremony_base_url="https://browser-login.example.test",
         sweep_sample_seconds=0,
     )
+    assert restarted.serving_instance != sent_under
 
-    with pytest.raises(BrowserProviderError) as retried:
-        await restarted.release_acquisition(NAME_A, issued_at=NOW)
-    assert retried.value.reason_code == "tool.browser.profile_not_saved"
-    # A name first sent to this instance, which it never saw, held nothing here.
-    await restarted.release_acquisition(NAME_B, issued_at=times[0])
+    for issued_under in (sent_under, None):
+        with pytest.raises(BrowserProviderError) as retried:
+            await restarted.release_acquisition(NAME_A, issued_under=issued_under)
+        assert retried.value.reason_code == "tool.browser.profile_not_saved"
+    # A name sent to this instance, which it never saw, held nothing here.
+    await restarted.release_acquisition(NAME_B, issued_under=restarted.serving_instance)
+
+
+async def test_names_an_instance_forgets_never_report_a_save(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The names an instance keeps are bounded, and one it forgot is no confirmed save."""
+    monkeypatch.setattr(sessions_module, "SEEN_NAMES_LIMIT", 2)
+    lifecycle, sessions, _runtimes, _times = services(tmp_path)
+    await provision(lifecycle)
+    sent_under = sessions.serving_instance
+    await _acquire_named(sessions, NAME_A)
+    await sessions.release_acquisition(NAME_A, issued_under=sent_under)
+    for name in ("acquisition-c-" + "c" * 32, "acquisition-d-" + "d" * 32):
+        await _acquire_named(sessions, name)
+        await sessions.release_acquisition(name, issued_under=sessions.serving_instance)
+
+    assert len(sessions._seen_names) <= 2
+    with pytest.raises(BrowserProviderError) as forgotten:
+        await sessions.release_acquisition(NAME_A, issued_under=sent_under)
+    assert forgotten.value.reason_code == "tool.browser.profile_not_saved"
+    # A name sent since, which this instance never saw, still held nothing.
+    await sessions.release_acquisition(NAME_B, issued_under=sessions.serving_instance)

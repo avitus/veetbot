@@ -112,6 +112,10 @@ class BrowserAuthenticationControlPlane(Protocol):
     ) -> BrowserAuthenticationView: ...
 
 
+# The response header naming the service instance that answered (ADR-0387).
+BROWSER_INSTANCE_HEADER = "X-Veetbot-Browser-Instance"
+
+
 @runtime_checkable
 class BrowserAcquisitionReleaser(Protocol):
     """Optional: name each acquisition, and release one by that name (ADR-0387).
@@ -119,7 +123,11 @@ class BrowserAcquisitionReleaser(Protocol):
     The caller makes `acquisition_id`, a random value only it holds, for each
     acquisition. Releasing it closes the lease that acquisition was answered
     with, if any, and keeps an acquisition of that name still in flight from
-    publishing one. An unknown name is answered as released.
+    publishing one. `issued_under` is the instance token the caller last heard
+    from when it sent the name: an unknown name sent under the instance now
+    answering held nothing and is answered as released; one sent under any
+    other, or under none known, may have held a lease another instance saw,
+    so its save is reported as unconfirmed.
     """
 
     async def acquire(
@@ -139,5 +147,5 @@ class BrowserAcquisitionReleaser(Protocol):
         acquisition_id: str,
         *,
         keep_lease_ref: str | None = None,
-        issued_at: datetime | None = None,
+        issued_under: str | None = None,
     ) -> None: ...

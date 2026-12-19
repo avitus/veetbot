@@ -659,12 +659,13 @@ that save failed or missed its deadline; the retry is told only by a worker
 sending `X-Veetbot-Browser-Close-Outcome: 1`, and an older worker's retry is
 answered as closed. To that worker only a close on record as kept confirms a
 save, never a used browser expiry or revocation stopped unsaved, and a release
-naming, as `issued_at`, a send from before the service started of a name it
-has not seen since is answered as not saved; a close with no record, as after a restart, is answered as not saved. A repeat of an acquisition name still in flight is
+of a name the instance has not seen is answered as not saved unless its
+`issued_under` is the token that instance sends in `X-Veetbot-Browser-Instance`,
+which changes when it forgets one of its at most 4,096 names; a close with no record, as after a restart, is answered as not saved. A repeat of an acquisition name still in flight is
 answered `503`. A
 refusal worth retrying, such as a browser that never started, is answered `503`. Expiry and revocation stop
 a browser, unsaved, through the same tracked close; an acquisition of that name still in flight publishes
-none, and an unknown name is answered as released. At most 256 releases are
+none, and an unknown name sent under the answering instance is answered as released. At most 256 releases are
 remembered, for an hour. A browser that has not started in sixty seconds is
 stopped and its acquisition fails as retryable (ADR-0387). The service owns
 the shutdown of a browser that published no lease, so a cancelled acquisition

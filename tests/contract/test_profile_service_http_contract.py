@@ -1795,8 +1795,16 @@ async def test_a_release_that_keeps_its_lease_leaves_the_page_open(tmp_path: Pat
         await sessions.release_acquisition(name, keep_lease_ref=lease.lease_ref)
         observation = await sessions.navigate(lease.lease_ref, "https://example.org/lesson")
         # The name no longer holds it, so a second release closes nothing either;
-        # when the name was first sent travels with it.
-        await sessions.release_acquisition(name, issued_at=NOW)
+        # the instance it was sent to travels with it.
+        await sessions.release_acquisition(name, issued_under=sessions.serving_instance)
         again = await sessions.navigate(lease.lease_ref, "https://example.org/lesson")
+        # The client learned the instance from its answers: a name sent to it
+        # that it never saw held nothing; one sent to no known instance may have.
+        unseen = "acquisition-" + "u" * 32
+        assert sessions.serving_instance is not None
+        await sessions.release_acquisition(unseen, issued_under=sessions.serving_instance)
+        with pytest.raises(BrowserProviderError) as unknown:
+            await sessions.release_acquisition("acquisition-" + "v" * 32)
 
     assert observation.url == again.url == "https://example.org/lesson"
+    assert unknown.value.reason_code == "tool.browser.profile_not_saved"

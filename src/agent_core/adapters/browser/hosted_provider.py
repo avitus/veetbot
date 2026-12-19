@@ -114,6 +114,8 @@ class _PendingAcquisition:
     run_deadline_at: datetime | None
     # The name this acquisition was sent under, when the service takes one.
     acquisition_id: str | None
+    # The service instance the provider last heard from when it sent the name.
+    issued_under: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -129,13 +131,22 @@ class _Unanswered:
     attempt_number: int
     acquisition_ids: tuple[str, ...]
     started_at: datetime
-    # When the first of these names was sent: a service started since cannot
-    # know what an earlier instance did with it (ADR-0387).
-    first_sent_at: datetime | None = None
+    # The service instance each name was sent under, in the same order: another
+    # instance cannot know what an earlier one did with it (ADR-0387).
+    issued_under: tuple[str | None, ...] = ()
 
-    @property
-    def sent_at(self) -> datetime:
-        return self.started_at if self.first_sent_at is None else self.first_sent_at
+    def issued_under_of(self, index: int) -> str | None:
+        return self.issued_under[index] if index < len(self.issued_under) else None
+
+    def from_index(self, index: int) -> _Unanswered:
+        """The names from `index` on, each still with its own instance."""
+        return replace(
+            self,
+            acquisition_ids=self.acquisition_ids[index:],
+            issued_under=tuple(
+                self.issued_under_of(at) for at in range(index, len(self.acquisition_ids))
+            ),
+        )
 
     def settled_by(self, now: datetime) -> bool:
         # No lease of it can outlive the longest lease lifetime (ADR-0387).
@@ -281,6 +292,9 @@ class HostedBrowserProvider:
                     if isinstance(sessions, BrowserAcquisitionReleaser)
                     else None
                 )
+                # The instance last heard from, read before the name is sent.
+                instance = getattr(sessions, "serving_instance", None)
+                issued_under = instance if isinstance(instance, str) else None
 
                 async def acquire() -> BrowserLease:
                     if isinstance(sessions, BrowserAcquisitionReleaser):
@@ -306,7 +320,7 @@ class HostedBrowserProvider:
                 # An outcome no call waited for is read by the attempt's next call.
                 task.add_done_callback(_retrieve)
                 pending = _PendingAcquisition(
-                    scope, task, now, context.run_deadline_at, acquisition_id
+                    scope, task, now, context.run_deadline_at, acquisition_id, issued_under
                 )
                 self._pending = pending
                 lease = await self._lease_of(pending)
@@ -405,6 +419,7 @@ class HostedBrowserProvider:
                     pending.scope[1],
                     (pending.acquisition_id,),
                     pending.started_at,
+                    (pending.issued_under,),
                 )
             )
         elif lease.expires_at > self._now():
@@ -805,13 +820,13 @@ class HostedBrowserProvider:
                 for index, acquisition_id in enumerate(entry.acquisition_ids):
                     try:
                         await self._sessions.release_acquisition(
-                            acquisition_id, keep_lease_ref=kept, issued_at=entry.sent_at
+                            acquisition_id,
+                            keep_lease_ref=kept,
+                            issued_under=entry.issued_under_of(index),
                         )
                     except BrowserProviderError as error:
                         if error.reason_code != PROFILE_NOT_SAVED:
-                            self._unreleased[0] = replace(
-                                entry, acquisition_ids=entry.acquisition_ids[index:]
-                            )
+                            self._unreleased[0] = entry.from_index(index)
                             if strict:
                                 raise
                             return
@@ -819,9 +834,7 @@ class HostedBrowserProvider:
                         unsaved = error
                     except Exception:
                         # Only the names not yet released are owed.
-                        self._unreleased[0] = replace(
-                            entry, acquisition_ids=entry.acquisition_ids[index:]
-                        )
+                        self._unreleased[0] = entry.from_index(index)
                         if strict:
                             raise
                         return
@@ -863,13 +876,23 @@ class HostedBrowserProvider:
                 earlier,
                 acquisition_ids=(*earlier.acquisition_ids, pending.acquisition_id),
                 started_at=max(earlier.started_at, pending.started_at),
-                first_sent_at=min(earlier.sent_at, pending.started_at),
+                issued_under=(
+                    *(
+                        earlier.issued_under_of(index)
+                        for index in range(len(earlier.acquisition_ids))
+                    ),
+                    pending.issued_under,
+                ),
             )
             return
         if earlier is not None:
             self._retire_uncertain_locked()
         self._uncertain = _Unanswered(
-            pending.scope[0], pending.scope[1], (pending.acquisition_id,), pending.started_at
+            pending.scope[0],
+            pending.scope[1],
+            (pending.acquisition_id,),
+            pending.started_at,
+            (pending.issued_under,),
         )
 
     @staticmethod

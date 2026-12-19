@@ -183,6 +183,12 @@ class LossySessions:
     lose: set[str] = field(default_factory=set)
     releases: list[str] = field(default_factory=list)
     release_down: bool = False
+    # The instance the link last heard from, when a test sets one.
+    instance: str | None = None
+
+    @property
+    def serving_instance(self) -> str | None:
+        return self.instance if self.instance is not None else self.service.serving_instance
 
     def _answer(self, operation: str) -> None:
         if operation in self.lose:
@@ -249,13 +255,13 @@ class LossySessions:
         acquisition_id: str,
         *,
         keep_lease_ref: str | None = None,
-        issued_at: datetime | None = None,
+        issued_under: str | None = None,
     ) -> None:
         self.releases.append(acquisition_id)
         if self.release_down:
             raise BrowserProviderError("tool.browser.provider_unavailable", retryable=True)
         await self.service.release_acquisition(
-            acquisition_id, keep_lease_ref=keep_lease_ref, issued_at=issued_at
+            acquisition_id, keep_lease_ref=keep_lease_ref, issued_under=issued_under
         )
 
 
@@ -2189,26 +2195,29 @@ def test_the_browser_proxy_waits_for_an_acquisition_as_long_as_the_worker() -> N
     assert "proxy_read_timeout 45s;" in catch_all
 
 
-async def test_a_released_name_says_when_it_was_first_sent(tmp_path: Path) -> None:
-    """The service judges an unknown name by whether an earlier instance could have held it."""
+async def test_each_released_name_says_which_instance_it_was_sent_to(tmp_path: Path) -> None:
+    """The service judges an unknown name by the instance it was sent to, name by name."""
     hosted = await hosted_service(tmp_path)
     provider = ready_provider(hosted.sessions, now=hosted.now)
-    sent: list[datetime | None] = []
+    sent: list[tuple[str, str | None]] = []
     original = hosted.sessions.service.release_acquisition
 
     async def recorded(acquisition_id: str, **kwargs: Any) -> None:
-        sent.append(kwargs.get("issued_at"))
+        sent.append((acquisition_id, kwargs.get("issued_under")))
         await original(acquisition_id, **kwargs)
 
     hosted.sessions.service.release_acquisition = recorded  # type: ignore[method-assign]
+    hosted.sessions.instance = "instance-one"
     hosted.sessions.lose.add("acquire")
     with pytest.raises(BrowserProviderError):
         await provider.bind_execution(call_at(NOW))
     hosted.clock[0] = NOW + timedelta(minutes=2)
+    hosted.sessions.instance = "instance-two"
     hosted.sessions.lose.add("acquire")
     with pytest.raises(BrowserProviderError):
         await provider.bind_execution(call_at(hosted.now()))
 
     await provider.release_run(RUN_ID)
 
-    assert sent == [NOW, NOW]
+    assert [under for _name, under in sent] == ["instance-one", "instance-two"]
+    assert len({name for name, _under in sent}) == 2

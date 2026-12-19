@@ -87,10 +87,15 @@ spares the lease the newest name took over. Should a delayed earlier request
 join that lease late and take it back, the release names the lease the attempt
 still uses, as `keep_lease_ref`, and the service then only takes the name's hold
 away, so cleaning up an earlier request never closes the page a retry adopted. Each release
-also says when its name was first sent, as `issued_at`: a name sent before the
-service last started, and never seen since, is answered `profile_not_saved`,
-since an earlier instance may have held a used lease by it whose save nothing
-now can confirm. Releasing a name whose browser is
+also names, as `issued_under`, the service instance its name was sent under:
+the token in the `X-Veetbot-Browser-Instance` header of the last answer the
+worker had read, kept name by name. No clock is compared. A name the answering
+instance never saw is released only when it was sent under that instance's own
+token; sent under another, or under none known, it is answered
+`profile_not_saved`, since an earlier instance may have held a used lease by it
+whose save nothing now can confirm. An instance keeps at most 4,096 names, for
+the hour a lease can live, and forgetting one changes its token, so a forgotten
+name is never confirmed either. Releasing a name whose browser is
 still starting ends that start, and the release answers once that browser has
 stopped, so a successor finds the profile free.
 

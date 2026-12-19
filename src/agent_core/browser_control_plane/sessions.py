@@ -100,6 +100,10 @@ LEASE_SEAL_SECONDS = 30.0
 # then is answered as retryable: its close runs on, the profile stays reserved
 # until the browser has stopped, and a retry waits for the same close.
 CLOSE_ANSWER_SECONDS = 25.0
+# The acquisition names one instance keeps, for the hour a lease of one can
+# live. Forgetting one starts a new instance token, so every name sent under the
+# earlier one is judged unknown rather than confirmed (ADR-0387).
+SEEN_NAMES_LIMIT = 4096
 _NO_SESSION_MATERIAL = b'{"format_version":1}'
 SurfaceOperation = Literal["frame", "events", "handoff"]
 _LOGGER = logging.getLogger(__name__)
@@ -317,10 +321,20 @@ class HostedProfileSessionService:
         # save to a retry. A close this process has no record of, as after a
         # restart, confirms none (ADR-0387).
         self._saved: OrderedDict[bytes, datetime] = OrderedDict()
-        # Names this instance has been sent, for the hour, and when it began:
-        # a name sent before then may have held a lease it knows nothing of.
+        # Names this instance has been sent, for the hour, bounded: a name sent
+        # under another instance token may have held a lease it knows nothing of.
         self._seen_names: OrderedDict[bytes, datetime] = OrderedDict()
-        self._serving_since = now()
+        self._instance = secrets.token_urlsafe(16)
+        self._instance_epoch = 0
+
+    @property
+    def serving_instance(self) -> str:
+        """This instance's token, which every authenticated answer carries.
+
+        It changes when the instance forgets a name, so only a name sent under
+        the current token and never seen is known to have held nothing (ADR-0387).
+        """
+        return f"{self._instance}.{self._instance_epoch}"
 
     @browser_phase_call("acquisition", "hosted")
     async def acquire(
@@ -351,10 +365,15 @@ class HostedProfileSessionService:
                     raise BrowserProviderError("tool.browser.provider_unavailable", retryable=True)
                 self._acquiring.add(named)
                 # Seen by this instance, for the hour any lease of it can live.
+                self._forget_old_unsaved_locked()
                 self._seen_names[named] = self._now() + timedelta(
                     seconds=MAXIMUM_LEASE_LIFETIME_SECONDS
                 )
                 self._seen_names.move_to_end(named)
+                while len(self._seen_names) > SEEN_NAMES_LIMIT:
+                    # A forgotten name's outcome is unknown, never confirmed.
+                    self._seen_names.popitem(last=False)
+                    self._instance_epoch += 1
         try:
             return await self._acquire_once(
                 profile_id,
@@ -910,7 +929,7 @@ class HostedProfileSessionService:
         acquisition_id: str,
         *,
         keep_lease_ref: str | None = None,
-        issued_at: datetime | None = None,
+        issued_under: str | None = None,
     ) -> None:
         """Close the lease one named acquisition holds, and answer once it is closed.
 
@@ -920,8 +939,10 @@ class HostedProfileSessionService:
         published. Only the lease that name holds is closed: a later
         acquisition that joins it takes it over. A close already running for
         it is waited for, so a retried release never answers early. A request
-        of that name in flight publishes no lease. An unknown name is answered
-        as released: there is nothing it could hold.
+        of that name in flight publishes no lease. An unknown name sent under
+        this instance's token is answered as released: there is nothing it
+        could hold. One sent under another, or none, may have held a lease an
+        earlier instance saw, so its save is reported as unconfirmed.
         """
         named = self._acquisition_digest(acquisition_id)
         answer_by = self._answer_deadline()
@@ -981,16 +1002,20 @@ class HostedProfileSessionService:
             unsaved = (
                 not saved
                 or any(named in names for _until, names in self._unsaved.values())
-                # Sent before this instance began, and never seen by it: an
-                # earlier instance may have held a used lease by it, whose save
-                # nothing here can confirm (ADR-0387).
+                # Never seen under this instance token, and not sent under it:
+                # an earlier instance, or a name this one forgot, may have held a
+                # used lease whose save nothing here can confirm (ADR-0387).
                 or (
                     held is None
                     and closing is None
                     and start is None
                     and named not in self._seen_names
-                    and issued_at is not None
-                    and issued_at < self._serving_since
+                    and (
+                        issued_under is None
+                        or not hmac.compare_digest(
+                            issued_under.encode(), self.serving_instance.encode()
+                        )
+                    )
                 )
             )
         if unsaved:

@@ -43,6 +43,7 @@ from agent_core.domain.browser_download import MAX_BROWSER_DOWNLOAD_BYTES
 from agent_core.domain.browser_extraction import BrowserExtractionRequest
 from agent_core.domain.browser_upload import BrowserImageFile, BrowserImagePayload
 from agent_core.domain.credentials import CredentialRef
+from agent_core.ports.browser_sessions import BROWSER_INSTANCE_HEADER
 from agent_core.ports.credentials import CredentialResolver
 
 # ADR-0129: 640 KiB of observation plus at most 64 KiB of element facts.
@@ -113,6 +114,12 @@ class HostedBrowserSessionControlPlane:
         )
         self._credentials = credentials
         self._client = client
+        self._serving_instance: str | None = None
+
+    @property
+    def serving_instance(self) -> str | None:
+        """The service instance this client last heard from, if any (ADR-0387)."""
+        return self._serving_instance
 
     @staticmethod
     def _principal_payload(principal: Principal) -> dict[str, str]:
@@ -167,6 +174,10 @@ class HostedBrowserSessionControlPlane:
                 timeout=timeout,
             ) as response:
                 status = response.status_code
+                instance = response.headers.get(BROWSER_INSTANCE_HEADER)
+                if instance:
+                    # The instance that answered, sent with each name (ADR-0387).
+                    self._serving_instance = instance
                 if status in {401, 403}:
                     raise BrowserProviderError("tool.browser.provider_unavailable", retryable=False)
                 if response.headers.get("content-type", "").split(";", 1)[0] == PROGRESS_MEDIA_TYPE:
@@ -374,7 +385,7 @@ class HostedBrowserSessionControlPlane:
         acquisition_id: str,
         *,
         keep_lease_ref: str | None = None,
-        issued_at: datetime | None = None,
+        issued_under: str | None = None,
     ) -> None:
         digest = _private_ref_digest(acquisition_id)
         try:
@@ -383,7 +394,7 @@ class HostedBrowserSessionControlPlane:
                 payload={
                     "acquisition_id": acquisition_id,
                     **({} if keep_lease_ref is None else {"keep_lease_ref": keep_lease_ref}),
-                    **({} if issued_at is None else {"issued_at": issued_at.isoformat()}),
+                    **({} if issued_under is None else {"issued_under": issued_under}),
                 },
                 response_model=None,
                 idempotency_key=f"browser-session:{digest}:release",
