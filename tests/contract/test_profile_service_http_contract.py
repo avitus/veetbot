@@ -1808,3 +1808,28 @@ async def test_a_release_that_keeps_its_lease_leaves_the_page_open(tmp_path: Pat
 
     assert observation.url == again.url == "https://example.org/lesson"
     assert unknown.value.reason_code == "tool.browser.profile_not_saved"
+
+
+async def test_a_rolled_back_service_never_confirms_a_release_owed_by_a_named_one() -> None:
+    """A 404 means nothing held only for a name no named service was sent."""
+
+    def without_the_route(request: httpx.Request) -> httpx.Response:
+        assert request.url.path == "/v1/browser-sessions:release-acquisition"
+        return httpx.Response(404)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(without_the_route)) as http:
+        sessions = HostedBrowserSessionControlPlane(
+            base_url="https://profiles.internal.example",
+            credentials=MappingCredentialResolver(
+                {"browser_profile_control_plane": OPAQUE_AUTH_VALUE}
+            ),
+            client=http,
+        )
+        # Sent to no service that ever named its instance: nothing held by name.
+        await sessions.release_acquisition("acquisition-" + "r" * 32)
+        with pytest.raises(BrowserProviderError) as owed:
+            await sessions.release_acquisition(
+                "acquisition-" + "s" * 32, issued_under="instance-that-took-names.0"
+            )
+
+    assert owed.value.reason_code == "tool.browser.profile_not_saved"

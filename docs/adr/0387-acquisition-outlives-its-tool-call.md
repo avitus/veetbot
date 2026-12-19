@@ -80,7 +80,9 @@ reattaches to it (ADR-0177). Otherwise, once the attempt is over (its run is
 released or ends, another attempt or run takes the provider, or the session
 switches providers), the provider releases every name the attempt's
 unanswered acquisitions were sent under:
-`/v1/browser-sessions:release-acquisition`, with the name alone. A call that
+`/v1/browser-sessions:release-acquisition`, with the name, the `issued_under`
+token it was sent under when one was known, and `keep_lease_ref` only when the
+attempt still uses a lease, as below. A call that
 reattaches under a new name does not settle the earlier ones, since one may
 still be on its way and publish later; they are released all the same, which
 spares the lease the newest name took over. Should a delayed earlier request
@@ -95,7 +97,14 @@ token; sent under another, or under none known, it is answered
 `profile_not_saved`, since an earlier instance may have held a used lease by it
 whose save nothing now can confirm. An instance keeps at most 4,096 names, for
 the hour a lease can live, and forgetting one changes its token, so a forgotten
-name is never confirmed either. Releasing a name whose browser is
+name is never confirmed either. Only an owned acquisition the service admitted
+is kept, so a refused request never moves the token another caller's release
+is judged by. A release answered `404`, by an image rolled back to before
+named acquisitions, is taken as nothing held only when no `issued_under` was
+known: a name sent under an instance token went to a service that took names,
+and what that service owed is reported as unconfirmed. An acquisition that
+ended in an answer the worker could not read, or a status it did not expect,
+is no refusal, so its name is released too. Releasing a name whose browser is
 still starting ends that start, and the release answers once that browser has
 stopped, so a successor finds the profile free.
 
@@ -109,8 +118,9 @@ or starting the browser, publishes no lease; its fence is kept until it
 ends. A release is also remembered for a request of that name still on its
 way, oldest first and at most 256 of them for an hour, so the state any
 bearer holder can make the service keep is fixed, and finding a name costs a
-look-up, not a scan. An unknown name is answered as released, so a profile
-removed since never leaves a release owed. The lease a release finds is closed
+look-up, not a scan. An unknown name sent under the answering instance's token
+is answered as released, so a profile removed since never leaves a release
+owed; one whose token is missing or differs is answered `profile_not_saved`. The lease a release finds is closed
 under the same hold of the service's lock, so no acquisition can join and take
 it over in between. A close writes the profile only if some operation used
 the lease: one that passed its own refusals and began to reach the page, which

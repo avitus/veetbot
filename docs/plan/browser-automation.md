@@ -661,7 +661,9 @@ answered as closed. To that worker only a close on record as kept confirms a
 save, never a used browser expiry or revocation stopped unsaved, and a release
 of a name the instance has not seen is answered as not saved unless its
 `issued_under` is the token that instance sends in `X-Veetbot-Browser-Instance`,
-which changes when it forgets one of its at most 4,096 names; a close with no record, as after a restart, is answered as not saved. A repeat of an acquisition name still in flight is
+which changes when it forgets one of its at most 4,096 owned, admitted names,
+and a worker told `404` by a rolled-back image reports a name it sent under a
+token as not saved; a close with no record, as after a restart, is answered as not saved. A repeat of an acquisition name still in flight is
 answered `503`. A
 refusal worth retrying, such as a browser that never started, is answered `503`. Expiry and revocation stop
 a browser, unsaved, through the same tracked close; an acquisition of that name still in flight publishes

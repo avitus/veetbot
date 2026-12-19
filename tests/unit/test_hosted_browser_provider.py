@@ -185,6 +185,12 @@ class LossySessions:
     release_down: bool = False
     # The instance the link last heard from, when a test sets one.
     instance: str | None = None
+    # How a lost answer fails: by default as a link that dropped it.
+    lost_as: BrowserProviderError = field(
+        default_factory=lambda: BrowserProviderError(
+            "tool.browser.provider_unavailable", retryable=True
+        )
+    )
 
     @property
     def serving_instance(self) -> str | None:
@@ -193,7 +199,7 @@ class LossySessions:
     def _answer(self, operation: str) -> None:
         if operation in self.lose:
             self.lose.discard(operation)
-            raise BrowserProviderError("tool.browser.provider_unavailable", retryable=True)
+            raise self.lost_as
 
     async def acquire(
         self,
@@ -2138,6 +2144,23 @@ async def test_a_reattached_attempt_still_releases_the_names_that_went_unanswere
 
     assert set(earlier) <= set(hosted.sessions.releases)
     assert not provider.holds_lease
+
+
+async def test_an_answer_the_worker_could_not_read_still_releases_its_name(
+    tmp_path: Path,
+) -> None:
+    """An unreadable answer is no refusal: the service may have published a lease."""
+    hosted = await hosted_service(tmp_path)
+    provider = ready_provider(hosted.sessions, now=hosted.now)
+    hosted.sessions.lost_as = BrowserProviderError("tool.browser.output_invalid", retryable=False)
+    hosted.sessions.lose.add("acquire")
+    with pytest.raises(BrowserProviderError):
+        await provider.bind_execution(call_at(NOW))
+
+    await provider.release_run(RUN_ID)
+
+    assert len(hosted.sessions.releases) == 1
+    assert hosted.sessions.service._leases == {}
 
 
 async def test_releasing_an_earlier_name_never_closes_the_page_a_retry_adopted(

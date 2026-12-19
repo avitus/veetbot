@@ -364,16 +364,6 @@ class HostedProfileSessionService:
                     # joins the lease it published (ADR-0387).
                     raise BrowserProviderError("tool.browser.provider_unavailable", retryable=True)
                 self._acquiring.add(named)
-                # Seen by this instance, for the hour any lease of it can live.
-                self._forget_old_unsaved_locked()
-                self._seen_names[named] = self._now() + timedelta(
-                    seconds=MAXIMUM_LEASE_LIFETIME_SECONDS
-                )
-                self._seen_names.move_to_end(named)
-                while len(self._seen_names) > SEEN_NAMES_LIMIT:
-                    # A forgotten name's outcome is unknown, never confirmed.
-                    self._seen_names.popitem(last=False)
-                    self._instance_epoch += 1
         try:
             return await self._acquire_once(
                 profile_id,
@@ -432,6 +422,8 @@ class HostedProfileSessionService:
                 # The newest acquisition holds the lease: releasing an earlier
                 # name, perhaps a retired binding's, spares it. An unnamed one
                 # leaves no name holding it at all.
+                if named is not None:
+                    self._see_name_locked(named)
                 existing.acquisitions = set() if named is None else {named}
                 return BrowserLease(
                     lease_ref=existing.lease_ref,
@@ -444,6 +436,8 @@ class HostedProfileSessionService:
             if profile_id in self._pending_acquisitions:
                 raise ConflictError("browser profile already has a pending lease")
             self._admit_browsers_locked(1)
+            if named is not None:
+                self._see_name_locked(named)
             marker = object()
             self._pending_acquisitions[profile_id] = marker
             self._verification_browsers += 1
@@ -773,6 +767,20 @@ class HostedProfileSessionService:
             )
         if unsaved:
             raise BrowserProviderError("tool.browser.profile_not_saved", retryable=False)
+
+    def _see_name_locked(self, named: bytes) -> None:
+        """Keep a name that can now hold a lease, for the hour one of it can live.
+
+        Only an owned, admitted acquisition is kept, so a refused request never
+        changes what another caller's release is told (ADR-0387).
+        """
+        self._forget_old_unsaved_locked()
+        self._seen_names[named] = self._now() + timedelta(seconds=MAXIMUM_LEASE_LIFETIME_SECONDS)
+        self._seen_names.move_to_end(named)
+        while len(self._seen_names) > SEEN_NAMES_LIMIT:
+            # A forgotten name's outcome is unknown, never confirmed.
+            self._seen_names.popitem(last=False)
+            self._instance_epoch += 1
 
     def _unsaved_locked(self, key: bytes) -> bool:
         self._forget_old_unsaved_locked()

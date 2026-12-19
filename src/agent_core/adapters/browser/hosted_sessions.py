@@ -402,6 +402,13 @@ class HostedBrowserSessionControlPlane:
         except _RequestNotTakenError as refused:
             if refused.status != 404:
                 raise
+            if issued_under is not None:
+                # The name went to a service that named its instance, so it
+                # took names: the image answering now was rolled back past it,
+                # and whatever that service owed for the name is unconfirmed.
+                raise BrowserProviderError(
+                    "tool.browser.profile_not_saved", retryable=False
+                ) from refused
             # A service without the route holds no lease by name, so there is
             # nothing to release: its leases end by expiry, as before ADR-0387.
 

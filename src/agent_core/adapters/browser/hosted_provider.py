@@ -104,6 +104,14 @@ def _run_attempt_horizon(context: ToolExecutionContext, now: datetime) -> dateti
     return max(horizon, context.deadline_at)
 
 
+# Failures that say nothing of whether the service published a lease: an
+# answer the worker could not read, or a status it did not expect. The name is
+# still released, never taken for a refusal (ADR-0387).
+_PUBLICATION_UNKNOWN = frozenset(
+    {"tool.browser.output_invalid", "tool.browser.provider_unavailable"}
+)
+
+
 @dataclass
 class _PendingAcquisition:
     """A lease request the run attempt keeps when its tool call ends first (ADR-0387)."""
@@ -862,7 +870,11 @@ class HostedBrowserProvider:
         task = pending.task
         if task.done() and not task.cancelled():
             error = task.exception()
-            if isinstance(error, BrowserProviderError) and not error.retryable:
+            if (
+                isinstance(error, BrowserProviderError)
+                and not error.retryable
+                and error.reason_code not in _PUBLICATION_UNKNOWN
+            ):
                 # A refusal the service answered: it published no lease.
                 return
         if pending.acquisition_id is None:

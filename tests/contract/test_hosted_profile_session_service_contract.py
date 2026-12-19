@@ -3853,6 +3853,32 @@ async def test_a_name_released_after_a_restart_never_reports_a_save_it_cannot_co
     await restarted.release_acquisition(NAME_B, issued_under=restarted.serving_instance)
 
 
+async def test_refused_acquisitions_never_change_what_other_releases_are_told(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A name refused before it could hold anything is not kept, nor moves the token."""
+    monkeypatch.setattr(sessions_module, "SEEN_NAMES_LIMIT", 1)
+    lifecycle, sessions, _runtimes, _times = services(tmp_path)
+    await provision(lifecycle)
+    sent_under = sessions.serving_instance
+    for index in range(3):
+        with pytest.raises((BrowserProviderError, ConflictError)):
+            await sessions.acquire(
+                PROFILE_ID,
+                principal(),
+                PROVIDER_REF,
+                run_id=RELEASED_RUN,
+                attempt_number=1,
+                deadline_at=NOW - timedelta(minutes=1),
+                acquisition_id=f"refused-acquisition-{index:032d}",
+            )
+
+    assert sessions.serving_instance == sent_under
+    assert len(sessions._seen_names) == 0
+    # An unrelated name that never arrived is still known to have held nothing.
+    await sessions.release_acquisition(NAME_B, issued_under=sent_under)
+
+
 async def test_names_an_instance_forgets_never_report_a_save(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
