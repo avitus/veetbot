@@ -238,6 +238,11 @@ class HostedBrowserProvider:
         return None if self._uncertain is None else self._uncertain.run_id
 
     @property
+    def owes_reference_close(self) -> bool:
+        """Whether a close by lease reference is still owed (ADR-0387)."""
+        return bool(self._unclosed)
+
+    @property
     def holds_lease(self) -> bool:
         return (
             self._lease is not None
@@ -854,14 +859,18 @@ class HostedBrowserProvider:
                         if error.reason_code != PROFILE_NOT_SAVED:
                             self._unreleased[0] = entry.from_index(index)
                             if strict:
+                                if unsaved is not None:
+                                    raise unsaved from error
                                 raise
                             return
                         logger.warning("browser_profile_not_saved")
                         unsaved = error
-                    except Exception:
+                    except Exception as error:
                         # Only the names not yet released are owed.
                         self._unreleased[0] = entry.from_index(index)
                         if strict:
+                            if unsaved is not None:
+                                raise unsaved from error
                             raise
                         return
             self._unreleased.pop(0)
@@ -1088,7 +1097,9 @@ class SessionBoundHostedBrowserProvider:
             try:
                 await provider.close()
             except BrowserProviderError as error:
-                if error.reason_code != PROFILE_NOT_SAVED:
+                if error.reason_code != PROFILE_NOT_SAVED or provider.owes_reference_close:
+                    # An unconfirmed save is reported, but a close by reference
+                    # still owed would stop the page a new binding joins.
                     raise BrowserProviderError(
                         "tool.browser.provider_unavailable", retryable=True
                     ) from error

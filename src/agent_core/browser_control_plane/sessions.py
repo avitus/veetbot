@@ -105,6 +105,10 @@ CLOSE_ANSWER_SECONDS = 25.0
 # live. Forgetting one starts a new instance token, so every name sent under the
 # earlier one is judged unknown rather than confirmed (ADR-0387).
 SEEN_NAMES_LIMIT = 4096
+# How long a close's outcome, an admitted name and its release are kept: the
+# two hours a worker may still ask, the lease's hour and the hour after its
+# stop, so no record expires while its name is still known (ADR-0387).
+OUTCOME_KEPT_SECONDS = 2 * MAXIMUM_LEASE_LIFETIME_SECONDS
 # The names one lease answers to: a join admits no browser, so its own bound.
 MAXIMUM_NAMES_PER_LEASE = 32
 _NO_SESSION_MATERIAL = b'{"format_version":1}'
@@ -425,6 +429,15 @@ class HostedProfileSessionService:
             if named is not None and self._released_by_name_locked(named):
                 raise BrowserProviderError("tool.browser.profile_unavailable", retryable=False)
             existing = self._lease_for_profile(profile_id)
+            if (
+                named is not None
+                and named in self._seen_names
+                and (existing is None or named not in existing.names)
+            ):
+                # A name answers to the one lease it was first answered with:
+                # a repeat after that lease closed never starts or joins
+                # another, so no release meant for it can close a successor.
+                raise BrowserProviderError("tool.browser.profile_unavailable", retryable=False)
             if existing is not None:
                 # A repeat for the same run attempt, whose earlier answer may have
                 # been lost, is that attempt's lease whatever horizon it asks for.
@@ -800,9 +813,7 @@ class HostedProfileSessionService:
         changes what another caller's release is told (ADR-0387).
         """
         self._forget_old_unsaved_locked()
-        self._seen_names[named] = self._now() + timedelta(
-            seconds=2 * MAXIMUM_LEASE_LIFETIME_SECONDS
-        )
+        self._seen_names[named] = self._now() + timedelta(seconds=OUTCOME_KEPT_SECONDS)
         self._seen_names.move_to_end(named)
         while len(self._seen_names) > SEEN_NAMES_LIMIT:
             # A forgotten name's outcome is unknown, never confirmed.
@@ -911,16 +922,14 @@ class HostedProfileSessionService:
                     # Only a kept save, or a lease nothing used, confirms one: a
                     # used browser stopped unsaved by expiry or revocation is an
                     # intentional stop, never a save (ADR-0387).
-                    self._saved[key] = self._now() + timedelta(
-                        seconds=MAXIMUM_LEASE_LIFETIME_SECONDS
-                    )
+                    self._saved[key] = self._now() + timedelta(seconds=OUTCOME_KEPT_SECONDS)
                     self._forget_old_unsaved_locked()
                 else:
                     self._unsaved[key] = (
-                        self._now() + timedelta(seconds=MAXIMUM_LEASE_LIFETIME_SECONDS),
+                        self._now() + timedelta(seconds=OUTCOME_KEPT_SECONDS),
                         frozenset(state.names),
                     )
-                    # Kept for its whole hour, with no count bound: a retry must
+                    # Kept for its whole two hours, with no count bound: a retry must
                     # never hear success for a save that failed. Each entry is
                     # one lease's digest and names, and every lease took a
                     # browser start, so an hour's failures stay small.
@@ -1007,9 +1016,11 @@ class HostedProfileSessionService:
                 None,
             )
             self._forget_old_unsaved_locked()
-            # An admitted name is kept, fenced, with its outcome, for its hour:
-            # one seen, released before, holding a lease, starting a browser or
-            # waiting on a close is never refused for room.
+            # An admitted name is kept, fenced, with its outcome, for its two
+            # hours: one seen, released before, holding a lease, starting a
+            # browser or waiting on a close is never refused for room. One the
+            # seen-name table forgot holds nothing live, since it would be
+            # found here, and may be refused while the table below is full.
             seen = (
                 named in self._seen_names
                 or named in self._released_seen
@@ -1029,9 +1040,7 @@ class HostedProfileSessionService:
                 self._fenced.add(named)
             if seen:
                 self._released_seen.pop(named, None)
-                self._released_seen[named] = self._now() + timedelta(
-                    seconds=MAXIMUM_LEASE_LIFETIME_SECONDS
-                )
+                self._released_seen[named] = self._now() + timedelta(seconds=OUTCOME_KEPT_SECONDS)
             if self._can_remember_release_locked(named):
                 self._remember_release_locked(named)
             # A browser this name is still starting has loaded the session: the

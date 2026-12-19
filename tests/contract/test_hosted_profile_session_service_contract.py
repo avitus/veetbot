@@ -3207,6 +3207,41 @@ async def test_a_release_by_an_earlier_name_waits_for_the_close_running_on_its_l
     assert told.value.reason_code == "tool.browser.profile_not_saved"
 
 
+async def test_a_failed_save_is_reported_to_a_release_for_as_long_as_its_name(
+    tmp_path: Path,
+) -> None:
+    """The failure outlives its first hour, as the name does, so no retry hears success."""
+    lifecycle, sessions, _runtimes, times = services(tmp_path)
+    await provision(lifecycle)
+
+    async def refused_write(*_args: object, **_kwargs: object) -> None:
+        raise OSError("disk full")
+
+    sessions._store.write = refused_write  # type: ignore[method-assign, assignment]
+    lease = await _acquire_named(sessions, NAME_A)
+    await sessions.navigate(lease.lease_ref, "https://example.org/x")
+    with pytest.raises(BrowserProviderError):
+        await sessions.release_acquisition(NAME_A, issued_under=sessions.serving_instance)
+    times[0] = NOW + timedelta(hours=1, seconds=1)
+
+    with pytest.raises(BrowserProviderError) as retried:
+        await sessions.release_acquisition(NAME_A, issued_under=sessions.serving_instance)
+    assert retried.value.reason_code == "tool.browser.profile_not_saved"
+
+
+async def test_a_name_never_answers_to_a_second_lease(tmp_path: Path) -> None:
+    """Its first lease closed by reference, a repeat of the name starts no other."""
+    lifecycle, sessions, runtimes, _times = services(tmp_path)
+    await provision(lifecycle)
+    lease = await _acquire_named(sessions, NAME_A)
+    await sessions.close(lease.lease_ref)
+
+    with pytest.raises(BrowserProviderError) as repeated:
+        await _acquire_named(sessions, NAME_A)
+    assert repeated.value.reason_code == "tool.browser.profile_unavailable"
+    assert len(runtimes) == 1
+
+
 async def test_an_unnamed_join_never_hides_a_failed_save_from_the_name_it_joined(
     tmp_path: Path,
 ) -> None:

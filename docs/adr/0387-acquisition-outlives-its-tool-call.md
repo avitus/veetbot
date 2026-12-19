@@ -96,7 +96,8 @@ spares the lease the newest name holds. A release that names the lease the
 attempt still uses, as `keep_lease_ref`, also only takes the name's hold away,
 so cleaning up an earlier request never closes the page a retry adopted. The
 worker keeps a release owed for two hours from its send, the lease's hour and
-the hour after a stop for which the service still reports a failed save. One
+the hour after a stop, and the service keeps every outcome and name for two
+hours, so none it is asked about has expired. One
 still unanswered then is dropped and reported `profile_not_saved`: ending the
 retries confirms nothing, so no bound on how long a browser takes to stop is
 needed for the report to be true. Each release
@@ -134,8 +135,11 @@ release of any other name that has not arrived, that holds no lease, starts no
 browser and has no close running, is refused as retryable before it has any
 effect, while a name the service admitted (one it still keeps, one released
 since, or one holding a lease, starting a browser or waiting on a close) is
-always closed and stays fenced for its whole hour however full either table,
-and its retry hears that outcome,
+always closed and stays fenced for its two hours however full either table,
+and its retry hears that outcome. A name answers only to the lease it was
+first answered with: once that lease has closed, by release or by reference, a
+repeat of it is refused rather than starting or joining another, so a release
+meant for it can never close a successor;
 and the worker keeps it owed, so no caller's releases can let another's
 delayed request back in. An unknown name sent under the answering instance's token
 is answered as released, so a profile removed since never leaves a release
@@ -154,8 +158,8 @@ through the same tracked close, so a browser they stop counts against capacity,
 and a release waits for it, until it has stopped; a profile invalidated meanwhile
 keeps that close's reservation. A close or release whose save failed, or whose
 state read missed its deadline, answers `409 tool.browser.profile_not_saved`
-once its browser has stopped, and so does a retry of it for an hour counted
-from that stop, however many other saves fail meanwhile, for a worker that
+once its browser has stopped, and so does a retry of it for two hours counted
+from that stop, as long as the service keeps the name, however many other saves fail meanwhile, for a worker that
 says, with `X-Veetbot-Browser-Close-Outcome: 1`, that it reports it once (a
 worker from before this decision has its retry answered as closed, as it
 was, so its cleanup queue settles). Only a close on record as kept confirms
@@ -180,7 +184,8 @@ so a cancelled acquisition cannot cut that browser's shutdown short, and a
 shutdown that raises is logged and still lets revocation pass. Before a binding acquires a profile, any retired binding of
 that profile must land the close it owes, since that close is by reference and
 the new binding would join the same lease; while it cannot, the bind is refused
-as retryable. A session close keeps every binding it has not finished closing,
+as retryable, and an unconfirmed save it reports lands nothing while its close
+by reference is still owed. A session close keeps every binding it has not finished closing,
 including after a cancellation, for the next pass. A browser service from before names
 refuses the field with `400`; the worker then asks that request again unnamed,
 and treats a `404` for the release route as nothing held only for a name it

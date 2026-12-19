@@ -21,6 +21,7 @@ from agent_core.adapters.browser.hosted_provider import (
     HostedBrowserProvider,
     RunStateReader,
     SessionBoundHostedBrowserProvider,
+    _Unanswered,
 )
 from agent_core.adapters.browser.hosted_sessions import HostedBrowserSessionControlPlane
 from agent_core.adapters.credentials import MappingCredentialResolver
@@ -2223,18 +2224,93 @@ async def test_a_blocked_close_never_hides_a_release_given_up_unanswered(
     with pytest.raises(BrowserProviderError):
         await provider.release_run(RUN_ID)
 
-    async def refused_close(lease_ref: str) -> None:
-        raise BrowserProviderError("tool.browser.provider_unavailable", retryable=True)
+    closes: list[str] = []
 
-    hosted.sessions.close = refused_close  # type: ignore[method-assign]
-    provider._unclosed.append("synthetic-lease-ref-" + "z" * 32)
+    async def refused_once(lease_ref: str) -> None:
+        closes.append(lease_ref)
+        if len(closes) == 1:
+            raise BrowserProviderError("tool.browser.provider_unavailable", retryable=True)
+
+    hosted.sessions.close = refused_once  # type: ignore[method-assign]
+    synthetic = "synthetic-lease-ref-" + "z" * 32
+    provider._unclosed.append(synthetic)
     hosted.clock[0] = NOW + timedelta(hours=2, seconds=1)
 
     with pytest.raises(BrowserProviderError) as given_up:
         await provider.release_run(RUN_ID)
 
     assert given_up.value.reason_code == "tool.browser.profile_not_saved"
+    assert closes == [synthetic]
     assert provider._unreleased == []
+    sent = len(hosted.sessions.releases)
+    # The close is retried on its own; the expired release is never sent again.
+    await provider.release_run(RUN_ID)
+    assert closes == [synthetic, synthetic]
+    assert len(hosted.sessions.releases) == sent
+
+
+async def test_a_failing_release_never_hides_a_release_given_up_unanswered(
+    tmp_path: Path,
+) -> None:
+    """Another name's release still failing keeps its place, and the report stands."""
+    hosted = await hosted_service(tmp_path)
+    provider = ready_provider(hosted.sessions, now=hosted.now)
+    expired = _Unanswered(RUN_ID, 1, ("acquisition-x-" + "x" * 32,), NOW)
+    fresh = _Unanswered(RUN_ID, 1, ("acquisition-y-" + "y" * 32,), NOW + timedelta(hours=2))
+    provider._unreleased.extend([expired, fresh])
+    hosted.sessions.release_down = True
+    hosted.clock[0] = NOW + timedelta(hours=2, seconds=1)
+
+    with pytest.raises(BrowserProviderError) as given_up:
+        await provider.release_run(RUN_ID)
+
+    assert given_up.value.reason_code == "tool.browser.profile_not_saved"
+    assert [entry.acquisition_ids for entry in provider._unreleased] == [fresh.acquisition_ids]
+
+
+async def test_a_retired_close_still_owed_is_landed_before_the_profile_is_acquired() -> None:
+    """An unconfirmed save is reported, but the page's close by reference is still owed."""
+    second_profile = UUID("00000000-0000-0000-0000-0000000000e6")
+    sessions = FlakyCloseSessions()
+    selected = [PROFILE_ID]
+
+    async def load(owner: Principal, profile_id: UUID) -> BrowserProfile:
+        del owner
+        return profile().model_copy(update={"id": profile_id})
+
+    async def select(context: ToolExecutionContext) -> UUID:
+        del context
+        return selected[0]
+
+    provider = SessionBoundHostedBrowserProvider(
+        principal=principal(),
+        profiles=load,
+        profile_selector=select,
+        sessions=sessions,
+        now=lambda: NOW,
+    )
+    await provider.bind_execution(call_at(NOW))
+    await provider.navigate("https://example.org/lesson")
+    sessions.close_down = True
+    selected[0] = second_profile
+    with pytest.raises(BrowserProviderError):
+        await provider.bind_execution(call_at(NOW))
+    retired = provider._retiring[0]
+    assert retired._unclosed
+
+    async def unconfirmed(*, strict: bool = True) -> None:
+        del strict
+        raise BrowserProviderError("tool.browser.profile_not_saved", retryable=False)
+
+    retired.close = unconfirmed  # type: ignore[method-assign]
+    selected[0] = PROFILE_ID
+    with pytest.raises(BrowserProviderError) as refused:
+        await provider.bind_execution(call_at(NOW))
+
+    assert refused.value.reason_code == "tool.browser.provider_unavailable"
+    assert refused.value.retryable
+    assert sessions.calls.count(f"acquire:{PROFILE_ID}") == 1
+    assert retired in provider._retiring
 
 
 async def test_releasing_an_earlier_name_never_closes_the_page_a_retry_adopted(

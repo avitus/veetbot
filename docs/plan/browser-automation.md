@@ -655,7 +655,7 @@ holding it; a release that names, as `keep_lease_ref`, the
 lease its caller still uses only takes the name's hold off that lease) and answers once
 that close has finished. A close saves the profile only if some operation used
 the lease, and answers `409 tool.browser.profile_not_saved`, as does a retry of
-it for an hour from the stop, however many other saves fail meanwhile, when
+it for two hours from the stop, however many other saves fail meanwhile, when
 that save failed or missed its deadline; the retry is told only by a worker
 sending `X-Veetbot-Browser-Close-Outcome: 1`, and an older worker's retry is
 answered as closed. To that worker only a close on record as kept confirms a
