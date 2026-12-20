@@ -7,7 +7,7 @@ import logging
 import secrets
 from collections.abc import Awaitable, Callable
 from contextvars import ContextVar
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta
 from uuid import UUID
 
@@ -124,6 +124,8 @@ class _PendingAcquisition:
     acquisition_id: str | None
     # The service instance the provider last heard from when it sent the name.
     issued_under: str | None = None
+    # How many times the name was sent: a retry follows an answer that was lost.
+    sends: list[int] = field(default_factory=lambda: [0])
 
 
 @dataclass(frozen=True, slots=True)
@@ -325,8 +327,10 @@ class HostedBrowserProvider:
                 # The instance last heard from, read before the name is sent.
                 instance = getattr(sessions, "serving_instance", None)
                 issued_under = instance if isinstance(instance, str) else None
+                sends = [0]
 
                 async def acquire() -> BrowserLease:
+                    sends[0] += 1
                     if isinstance(sessions, BrowserAcquisitionReleaser):
                         return await sessions.acquire(
                             profile.id,
@@ -350,7 +354,7 @@ class HostedBrowserProvider:
                 # An outcome no call waited for is read by the attempt's next call.
                 task.add_done_callback(_retrieve)
                 pending = _PendingAcquisition(
-                    scope, task, now, context.run_deadline_at, acquisition_id, issued_under
+                    scope, task, now, context.run_deadline_at, acquisition_id, issued_under, sends
                 )
                 self._pending = pending
                 lease = await self._lease_of(pending)
@@ -925,8 +929,11 @@ class HostedBrowserProvider:
                 isinstance(error, BrowserProviderError)
                 and not error.retryable
                 and error.reason_code not in _PUBLICATION_UNKNOWN
+                and pending.sends[0] <= 1
             ):
-                # A refusal the service answered: it published no lease.
+                # A refusal the service answered: it published no lease. A
+                # refused retry proves nothing about the earlier send whose
+                # answer was lost, so its name is still released (ADR-0387).
                 return
         if pending.acquisition_id is None:
             # A service that takes no name cannot be asked to release one.

@@ -671,7 +671,8 @@ token as not saved, as it does a close answered by an image that names no
 instance once it has heard one; a close with no record, as after a restart, is answered as not saved. A repeat of a
 named acquisition may carry, as `issued_under`, the token last heard before the
 name was first sent, and an instance that never saw the name refuses it
-unless the token is its own; a repeated release keeps the name no longer than
+unless the token is its own, while the worker keeps that name owed, since the
+lost first answer may have published a lease elsewhere; a repeated release keeps the name no longer than
 two hours from its first release. A repeat of an acquisition name still in flight is
 answered `503`. A
 refusal worth retrying, such as a browser that never started, is answered `503`. Expiry and revocation stop

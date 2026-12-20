@@ -7,7 +7,7 @@ import hashlib
 import json
 import logging
 import secrets
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -2610,3 +2610,68 @@ async def test_session_shutdown_keeps_a_provider_that_still_owes_a_report() -> N
 
     assert not bound.holds_lease
     assert bound in provider._retiring
+
+
+@dataclass
+class RetriedThenRefusedSessions(NamedSlowAcquisitionSessions):
+    """The first send's answer is lost; the retry reaches an instance that refuses it."""
+
+    sends: list[str] = field(default_factory=list)
+
+    async def acquire(
+        self,
+        profile_id: UUID,
+        owner: Principal,
+        provider_ref: str,
+        *,
+        run_id: UUID,
+        attempt_number: int,
+        deadline_at: datetime,
+        acquisition_id: str | None = None,
+    ) -> BrowserLease:
+        del profile_id, owner, provider_ref, run_id, attempt_number, deadline_at
+        assert acquisition_id is not None
+        self.sends.append(acquisition_id)
+        if len(self.sends) == 1:
+            # The first instance may have published a lease before the link dropped.
+            raise BrowserProviderError("tool.browser.provider_unavailable", retryable=True)
+        raise BrowserProviderError("tool.browser.profile_unavailable", retryable=False)
+
+
+async def test_a_retry_refused_after_a_lost_answer_still_owes_the_first_send() -> None:
+    """A refusal of the retry proves nothing about the send whose answer was lost."""
+    sessions = RetriedThenRefusedSessions()
+
+    async def retry_once(
+        acquire: Callable[[], Awaitable[BrowserLease]], context: ToolExecutionContext
+    ) -> BrowserLease:
+        del context
+        try:
+            return await acquire()
+        except BrowserProviderError as error:
+            if not error.retryable:
+                raise
+            return await acquire()
+
+    async def load(owner: Principal, profile_id: UUID) -> BrowserProfile:
+        del owner, profile_id
+        return profile()
+
+    provider = HostedBrowserProvider(
+        principal=principal(),
+        profile_id=PROFILE_ID,
+        allowed_origins=("https://example.org",),
+        profiles=load,
+        sessions=sessions,
+        now=lambda: NOW,
+        acquire_session=retry_once,
+    )
+
+    with pytest.raises(BrowserProviderError) as refused:
+        await provider.bind_execution(call_at(NOW))
+    assert refused.value.reason_code == "tool.browser.profile_unavailable"
+    assert len(sessions.sends) == 2
+
+    assert provider.owes_report
+    await provider.close()
+    assert sessions.released == sessions.sends[:1]

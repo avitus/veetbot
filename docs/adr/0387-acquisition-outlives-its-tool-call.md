@@ -230,7 +230,10 @@ retryable, not refused, since that request may yet publish: the worker keeps
 the name owed, and a retry once the first has answered joins its lease. A new
 acquisition has a new name and is admitted, so a session that switches away
 from a profile and back within the same attempt can use it again. A refusal
-the service answered published no lease, so it owes no release. A release
+the service answered to the name's only request published no lease, so it
+owes no release; a refused retry proves nothing about the earlier request
+whose answer was lost, which another instance may have published, so the
+name stays owed. A release
 that fails is retried at the next cleanup, and the provider holds the profile
 while one is owed, but never past the longest lease lifetime after the
 acquisition began: no lease of it can still exist then. Another run never
