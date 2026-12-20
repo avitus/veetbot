@@ -7,12 +7,12 @@ import UIKit
 import AppKit
 #endif
 
-/// Settings → MCP servers (ADR-0255), inside the group's card, shown once
-/// this app is connected. The section owns its view model, as the Models
-/// card does, so a published change re-renders only the section. Rows keep
-/// every text a test reads beside their buttons, never inside a label.
+/// A single model supplies both the navigation badge and the server rows.
 struct MCPServerSettingsSection: View {
-    @StateObject private var settings = MCPServerSettingsViewModel()
+    @EnvironmentObject private var settings: MCPServerSettingsViewModel
+    @State private var expanded: String?
+    @State private var adding = false
+    @State private var wide = false
     @Environment(\.scenePhase) private var scenePhase
     @State private var name = ""
     @State private var url = ""
@@ -24,7 +24,10 @@ struct MCPServerSettingsSection: View {
 
     var body: some View {
         content
-            .task { await settings.load() }
+            .onGeometryChange(for: Bool.self) { $0.size.width >= 600 } action: { wide = $0 }
+            .task {
+                if !settings.isLoading && !settings.isBusy { await settings.load() }
+            }
             // A sign-in finished in the browser, or a server added on another
             // device, is read back when the app returns.
             .onChange(of: scenePhase) { _, phase in
@@ -35,14 +38,13 @@ struct MCPServerSettingsSection: View {
     }
 
     private var content: some View {
-        VStack(alignment: .leading, spacing: 16) {
-            Text(
-                "Saved on the server and shared across your devices. New chats can use a server once it's ready. Read-only servers run without asking. Direct messages can use your explicit request to send an ordinary private message. Other changes ask for approval."
-            )
-            .veetType(.meta)
-            .foregroundColor(AppTheme.inkSoft)
-            .fixedSize(horizontal: false, vertical: true)
-
+        VStack(alignment: .leading, spacing: VeetSpace.s4) {
+            SettingsPageHeader(
+                title: "MCP servers",
+                summary: summary,
+                actionTitle: settings.hasLoaded && !settings.notEnabled ? "Add server" : nil,
+                disabled: settings.isBusy
+            ) { adding = true }
             if settings.notEnabled {
                 Label(MCPServerSettingsViewModel.notEnabledMessage, systemImage: "info.circle")
                     .veetType(.ui)
@@ -59,11 +61,25 @@ struct MCPServerSettingsSection: View {
                         .accessibilityIdentifier("mcp-servers.error")
                 }
                 if settings.hasLoaded {
-                    HairlineDivider()
-                    addForm
+                    Text("New chats can use ready servers. Read-only calls run without asking. Direct messages can send a private message on explicit request. Other changes require approval.")
+                        .veetType(.meta).foregroundStyle(AppTheme.inkSoft)
                 }
             }
         }
+        .sheet(isPresented: $adding) {
+            SettingsSheet(title: "Add server") { addForm }
+                .disabled(settings.isAdding)
+                .interactiveDismissDisabled(settings.isAdding)
+        }
+    }
+
+    private var summary: String {
+        guard settings.hasLoaded, !settings.notEnabled else {
+            return "Connect Veetbot to tools shared across your devices."
+        }
+        let count = settings.servers.count
+        let builtIn = settings.servers.filter { $0.managedBy == .operatorManaged }.count
+        return "\(count) \(count == 1 ? "server" : "servers") · \(builtIn) built in · \(settings.ownerServerCount) added by you"
     }
 
     // MARK: The list
@@ -81,84 +97,149 @@ struct MCPServerSettingsSection: View {
                     .accessibilityIdentifier("mcp-servers.reload")
             }
         } else {
-            VStack(alignment: .leading, spacing: 0) {
-                ForEach(Array(settings.servers.enumerated()), id: \.element.id) { index, server in
-                    if index > 0 { HairlineDivider() }
-                    serverRow(server)
+            let attention = settings.servers.filter { SettingsReadiness($0.status) == SettingsReadiness.attention }
+            let ready = settings.servers.filter { $0.status == .ready }
+            serverGroup(attention, state: .attention)
+            serverGroup(ready, state: .ready)
+        }
+    }
+
+    @ViewBuilder private func serverGroup(_ rows: [MCPServerView], state: SettingsReadiness) -> some View {
+        if !rows.isEmpty {
+            VStack(alignment: .leading, spacing: VeetSpace.s2) {
+                HStack {
+                    SettingsGroupTitle(title: state.title, icon: state.icon, count: rows.count, tint: state.tint)
+                    if wide && state == .ready {
+                        Spacer()
+                        Text("Source").frame(width: 112, alignment: .leading)
+                        Text("Access").frame(width: 168, alignment: .leading)
+                        Color.clear.frame(width: 24, height: 1)
+                    }
                 }
+                .veetType(.meta)
+                .foregroundStyle(AppTheme.inkSoft)
+                VStack(spacing: 0) {
+                    ForEach(Array(rows.enumerated()), id: \.element.id) { index, server in
+                        if index > 0 { HairlineDivider() }
+                        serverRow(server)
+                    }
+                }
+                .a2Card(border: state == .attention ? AppTheme.amberLine : AppTheme.hairline)
             }
-            .a2Card()
         }
     }
 
     private func serverRow(_ server: MCPServerView) -> some View {
-        VStack(alignment: .leading, spacing: 8) {
-            HStack(alignment: .firstTextBaseline, spacing: 8) {
-                Text(server.id)
-                    .veetMono()
-                    .foregroundColor(AppTheme.ink)
-                    .textSelection(.enabled)
-                    .accessibilityIdentifier("mcp-servers.name.\(server.id)")
-                if !server.isOwnerManaged {
-                    Text("Built in")
-                        .veetType(.meta, weight: .semibold)
-                        .foregroundColor(AppTheme.tealText)
-                        .padding(.horizontal, 7)
-                        .padding(.vertical, 2)
-                        .background(Capsule().fill(AppTheme.tealWash))
-                        .accessibilityIdentifier("mcp-servers.built-in.\(server.id)")
+        let attention = server.status != .ready
+        let open = expanded == server.id
+        return VStack(alignment: .leading, spacing: VeetSpace.s2) {
+            Button {
+                expanded = open ? nil : server.id
+                confirmingRemoval = nil
+                confirmingRenewal = nil
+            } label: {
+                HStack(spacing: VeetSpace.s2) {
+                    SettingsMark(icon: server.settingsIcon)
+                    VStack(alignment: .leading, spacing: VeetSpace.s1) {
+                        ViewThatFits(in: .horizontal) {
+                            HStack(spacing: VeetSpace.s2) { serverName(server) }.fixedSize()
+                            VStack(alignment: .leading, spacing: VeetSpace.s1) { serverName(server) }
+                        }
+                        if attention || !wide {
+                            HStack {
+                                source(server)
+                                Text(server.access.label)
+                            }
+                            .veetType(.meta).foregroundStyle(AppTheme.inkSoft)
+                        }
+                        if attention {
+                            Text(server.settingsReason).veetType(.meta).foregroundStyle(AppTheme.amberText)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                    }
+                    Spacer(minLength: 0)
+                    if wide && !attention {
+                        source(server).frame(width: 112, alignment: .leading)
+                        Text(server.access.label).frame(width: 168, alignment: .leading)
+                    }
+                    Image(systemName: open ? "chevron.down" : "chevron.right")
+                        .veetIcon(.small).foregroundStyle(AppTheme.inkFaint)
                 }
-                Spacer(minLength: 8)
+                .veetType(.dense)
+                .frame(minHeight: A2Metrics.rowHeight)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityIdentifier("mcp-servers.details.\(server.id)")
+            .accessibilityValue(open ? "Expanded" : "Collapsed")
+            if open {
                 Text(server.status.label)
                     .veetType(.meta, weight: .semibold)
-                    .foregroundColor(server.status == .ready ? AppTheme.tealText : AppTheme.amberText)
+                    .foregroundColor(attention ? AppTheme.amberText : AppTheme.tealText)
                     .accessibilityIdentifier("mcp-servers.status.\(server.id)")
+                Text(detail(for: server))
+                    .veetType(.meta).textSelection(.enabled)
+                    .foregroundStyle(AppTheme.inkSoft)
+                    .accessibilityIdentifier("mcp-servers.detail.\(server.id)")
             }
-            Text(detail(for: server))
-                .veetType(.meta)
-                .foregroundColor(AppTheme.inkSoft)
-                .fixedSize(horizontal: false, vertical: true)
-                .accessibilityIdentifier("mcp-servers.detail.\(server.id)")
-            if server.isOwnerManaged {
-                ViewThatFits(in: .horizontal) {
-                    HStack(spacing: 8) { rowActions(server) }
-                    VStack(alignment: .leading, spacing: 6) { rowActions(server) }
-                }
-            } else if server.renewsSignIn {
-                // A built-in server keeps its own grant: the owner renews it here
-                // and nothing else about the row can change (ADR-0384). The first
-                // press only asks, because the browser decides which account every
-                // chat and scheduled task then reads as.
-                if confirmingRenewal == server.id {
-                    Text(MCPServerSettingsViewModel.renewalNotice)
-                        .veetType(.meta)
-                        .foregroundColor(AppTheme.inkSoft)
-                        .fixedSize(horizontal: false, vertical: true)
-                        .accessibilityIdentifier("mcp-servers.renew.notice.\(server.id)")
-                    HStack(spacing: 8) {
-                        Button("Continue") {
-                            confirmingRenewal = nil
-                            Task { await settings.signIn(server, dataUseConfirmed: true) }
+            if open || (attention && server.usesSignIn) {
+                if server.isOwnerManaged {
+                    ViewThatFits(in: .horizontal) {
+                        HStack(spacing: 8) { rowActions(server) }
+                        VStack(alignment: .leading, spacing: 6) { rowActions(server) }
+                    }
+                } else if server.renewsSignIn {
+                    // A built-in server keeps its own grant: the owner renews it here
+                    // and nothing else about the row can change (ADR-0384). The first
+                    // press only asks, because the browser decides which account every
+                    // chat and scheduled task then reads as.
+                    if confirmingRenewal == server.id {
+                        Text(MCPServerSettingsViewModel.renewalNotice)
+                            .veetType(.meta)
+                            .foregroundColor(AppTheme.inkSoft)
+                            .fixedSize(horizontal: false, vertical: true)
+                            .accessibilityIdentifier("mcp-servers.renew.notice.\(server.id)")
+                        HStack(spacing: 8) {
+                            Button("Continue") {
+                                confirmingRenewal = nil
+                                Task { await settings.signIn(server, dataUseConfirmed: true) }
+                            }
+                            .buttonStyle(SecondaryCapsuleButtonStyle())
+                            .disabled(settings.isBusy)
+                            .accessibilityIdentifier("mcp-servers.renew.confirm.\(server.id)")
+                            Button("Cancel") { confirmingRenewal = nil }
+                                .buttonStyle(QuietCapsuleButtonStyle())
+                                .accessibilityIdentifier("mcp-servers.renew.cancel.\(server.id)")
+                        }
+                    } else {
+                        Button(server.status == .ready ? "Sign in again" : "Sign in") {
+                            confirmingRenewal = server.id
                         }
                         .buttonStyle(SecondaryCapsuleButtonStyle())
                         .disabled(settings.isBusy)
-                        .accessibilityIdentifier("mcp-servers.renew.confirm.\(server.id)")
-                        Button("Cancel") { confirmingRenewal = nil }
-                            .buttonStyle(QuietCapsuleButtonStyle())
-                            .accessibilityIdentifier("mcp-servers.renew.cancel.\(server.id)")
+                        .accessibilityIdentifier("mcp-servers.sign-in.\(server.id)")
                     }
-                } else {
-                    Button(server.status == .ready ? "Sign in again" : "Sign in") {
-                        confirmingRenewal = server.id
-                    }
-                    .buttonStyle(SecondaryCapsuleButtonStyle())
-                    .disabled(settings.isBusy)
-                    .accessibilityIdentifier("mcp-servers.sign-in.\(server.id)")
                 }
             }
         }
         .padding(.horizontal, 14)
-        .padding(.vertical, 10)
+        .padding(.vertical, VeetSpace.s2)
+        .background(attention ? AppTheme.amberWash : Color.clear)
+    }
+
+    @ViewBuilder private func serverName(_ server: MCPServerView) -> some View {
+        if let label = server.settingsTitle { Text(label).veetType(.dense, weight: .semibold) }
+        Text(server.id).veetMono()
+            .accessibilityIdentifier("mcp-servers.name.\(server.id)")
+    }
+
+    @ViewBuilder private func source(_ server: MCPServerView) -> some View {
+        switch server.managedBy {
+        case .operatorManaged:
+            Text("Built in").accessibilityIdentifier("mcp-servers.built-in.\(server.id)")
+        case .owner: Text("Added by you")
+        case .unknown: Text("Unknown source")
+        }
     }
 
     /// The host, the access level, and when a sign-in last succeeded.
@@ -192,6 +273,14 @@ struct MCPServerSettingsSection: View {
                     .accessibilityIdentifier("mcp-servers.sign-in.\(server.id)")
             }
         }
+        if expanded == server.id {
+            ownerManagement(server)
+        }
+    }
+
+    @ViewBuilder
+    private func ownerManagement(_ server: MCPServerView) -> some View {
+        let busy = settings.isBusy
         Menu {
             ForEach(MCPServerAccess.choices) { choice in
                 Button {
@@ -237,9 +326,8 @@ struct MCPServerSettingsSection: View {
 
     private var addForm: some View {
         VStack(alignment: .leading, spacing: 14) {
-            A2SectionHeading(title: "Add a server")
-            field(
-                "Name",
+            SettingsField(
+                title: "Name",
                 help: normalizedName.isEmpty || normalizedName == name
                     ? "Lowercase letters, digits and underscores, starting with a letter."
                     : "Saved as \(normalizedName)."
@@ -254,7 +342,7 @@ struct MCPServerSettingsSection: View {
                     .textInputAutocapitalization(.never)
                     #endif
             }
-            field("URL", help: "The server's https address, such as https://api.magicpath.ai/mcp.") {
+            SettingsField(title: "URL", help: "The server's https address, such as https://api.magicpath.ai/mcp.") {
                 TextField("URL", text: $url, prompt: .a2Prompt("https://example.com/mcp"))
                     .textFieldStyle(.plain)
                     .veetMono()
@@ -267,8 +355,8 @@ struct MCPServerSettingsSection: View {
                     .keyboardType(.URL)
                     #endif
             }
-            field(
-                "Access",
+            SettingsField(
+                title: "Access",
                 help: "Choose Direct messages for a trusted messaging service. An explicit request can send ordinary text or a link to one person."
             ) {
                 Picker("Access", selection: $access) {
@@ -286,6 +374,7 @@ struct MCPServerSettingsSection: View {
                     if await settings.add(name: name, url: url, access: access) {
                         name = ""
                         url = ""
+                        adding = false
                     }
                 }
             } label: {
@@ -350,6 +439,7 @@ struct MCPServerSettingsSection: View {
                 Task {
                     if await settings.addConfiguration(configuration, access: access) {
                         configuration = ""
+                        adding = false
                     }
                 }
             }
@@ -362,19 +452,37 @@ struct MCPServerSettingsSection: View {
         }
     }
 
-    private func field<Content: View>(
-        _ title: String, help: String, @ViewBuilder content: () -> Content
-    ) -> some View {
-        VStack(alignment: .leading, spacing: 7) {
-            Text(title)
-                .veetType(.meta, weight: .semibold)
-                .foregroundColor(AppTheme.inkSoft)
-            content()
-                .frame(maxWidth: .infinity, alignment: .leading)
-            Text(help)
-                .veetType(.meta)
-                .foregroundColor(AppTheme.inkSoft)
-                .fixedSize(horizontal: false, vertical: true)
+}
+
+extension MCPServerView {
+    var settingsTitle: String? {
+        switch id {
+        case "gmail_read": return "Gmail · Read"
+        case "gmail_write": return "Gmail · Drafts"
+        case "gmail_send": return "Gmail · Send"
+        case "calendar_read": return "Google Calendar"
+        case "bland_read": return "Bland · Call history"
+        case "bland_call": return "Bland · Calls"
+        case "svp_read": return "Scale VP"
+        default: return nil
+        }
+    }
+
+    var settingsIcon: String {
+        if id.hasPrefix("gmail_") { return "envelope" }
+        if id.hasPrefix("bland_") { return "phone" }
+        if id == "calendar_read" { return "calendar" }
+        if id == "svp_read" { return "chart.line.uptrend.xyaxis" }
+        return "puzzlepiece.extension"
+    }
+
+    var settingsReason: String {
+        switch status {
+        case .ready: return ""
+        case .signInRequired:
+            if renewsSignIn { return "Sign in to renew access for chats and scheduled tasks." }
+            return usesSignIn ? "Sign in to let Veetbot use this server." : "The server requires sign-in."
+        case .unknown: return "The server reported an unrecognized status. Review its details."
         }
     }
 }

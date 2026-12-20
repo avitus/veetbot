@@ -5321,6 +5321,7 @@ async def _compose(
             access_tokens=owner_mcp_servers,
             owner_servers_enabled=settings.mcp_servers_enabled,
             final_cut_socket=settings.final_cut_socket,
+            sign_in_refusals=owner_mcp_servers,
         )
         skill_catalogs = SkillCatalogService(
             uow_factory,

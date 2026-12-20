@@ -86,6 +86,7 @@ _FAILURES: dict[str, Failure] = {
     "tool.browser.authentication_required": "login_needed",
     "tool.browser.needs_user": "login_needed",
     "tool.browser.profile_unavailable": "profile_unavailable",
+    "tool.browser.profile_not_saved": "profile_unavailable",
     "tool.browser.provider_unavailable": "browser_unavailable",
     "tool.browser.url_disallowed": "access_refused",
     "tool.browser.action_not_allowed": "unsupported",

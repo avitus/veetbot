@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import json
 import logging
 from collections.abc import Callable
 from contextlib import suppress
@@ -534,6 +535,57 @@ async def test_profile_service_data_plane_and_authentication_are_wire_compatible
     assert status.status is BrowserAuthenticationStatus.NEEDS_USER
     assert status.launch_url is None
     assert cancelled.status is BrowserAuthenticationStatus.CANCELLED
+
+
+async def test_profile_service_releases_an_acquisition_over_the_wire(tmp_path: Path) -> None:
+    name = "acquisition-" + "n" * 32
+    transport = httpx.ASGITransport(app=full_app(tmp_path / "profiles"))
+    async with httpx.AsyncClient(
+        transport=transport,
+        base_url="https://profiles.internal.example",
+    ) as http:
+        credentials = MappingCredentialResolver(
+            {"browser_profile_control_plane": OPAQUE_AUTH_VALUE}
+        )
+        provisioned = await HostedBrowserProfileControlPlane(
+            base_url="https://profiles.internal.example", credentials=credentials, client=http
+        ).provision(PROFILE_ID, principal(), ("https://example.org",))
+        sessions = HostedBrowserSessionControlPlane(
+            base_url="https://profiles.internal.example", credentials=credentials, client=http
+        )
+        first = await sessions.acquire(
+            PROFILE_ID,
+            principal(),
+            provisioned.provider_ref,
+            run_id=RUN_ID,
+            attempt_number=1,
+            deadline_at=NOW + timedelta(minutes=5),
+            acquisition_id=name,
+        )
+        await sessions.release_acquisition(name)
+        foreign = await http.post(
+            "/v1/browser-sessions:release-acquisition",
+            headers={
+                "Authorization": f"Bearer {OPAQUE_AUTH_VALUE}",
+                "Idempotency-Key": "browser-session:someone-else:release",
+            },
+            json={"acquisition_id": name},
+        )
+        with pytest.raises(BrowserProviderError):
+            await sessions.navigate(first.lease_ref, "https://example.org/lesson")
+        again = await sessions.acquire(
+            PROFILE_ID,
+            principal(),
+            provisioned.provider_ref,
+            run_id=RUN_ID,
+            attempt_number=1,
+            deadline_at=NOW + timedelta(minutes=5),
+            acquisition_id="acquisition-" + "m" * 32,
+        )
+
+    assert again.lease_ref != first.lease_ref
+    assert foreign.status_code == 400
+    assert foreign.json()["error"]["code"] == "invalid_request"
 
 
 async def test_authentication_surface_binds_fragment_capability_before_interaction_body(
@@ -1591,3 +1643,364 @@ async def test_extraction_crosses_authenticated_http_with_lease_and_validation(
         with pytest.raises(BrowserProviderError, match="profile_unavailable"):
             await sessions.extract(lease.lease_ref, request)
         assert calls == [request]
+
+
+@pytest.mark.parametrize("progress", [False, True])
+async def test_a_browser_that_never_starts_is_a_retryable_answer_over_the_wire(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, progress: bool
+) -> None:
+    """The service's own start deadline, not the worker's ceiling, decides (ADR-0387)."""
+    monkeypatch.setattr("agent_core.browser_control_plane.sessions.BROWSER_START_SECONDS", 0.05)
+
+    async def never_starts(self: FakeRuntime, *_args: object, **_kwargs: object) -> None:
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(FakeRuntime, "start", never_starts)
+    transport = httpx.ASGITransport(app=full_app(tmp_path / "profiles"))
+    async with httpx.AsyncClient(
+        transport=transport, base_url="https://profiles.internal.example"
+    ) as http:
+        credentials = MappingCredentialResolver(
+            {"browser_profile_control_plane": OPAQUE_AUTH_VALUE}
+        )
+        provisioned = await HostedBrowserProfileControlPlane(
+            base_url="https://profiles.internal.example", credentials=credentials, client=http
+        ).provision(PROFILE_ID, principal(), ("https://example.org",))
+        headers = {
+            "Authorization": f"Bearer {OPAQUE_AUTH_VALUE}",
+            "Idempotency-Key": f"browser-session:{PROFILE_ID}:{RUN_ID}:1:acquire",
+        }
+        if progress:
+            headers["Accept"] = "application/vnd.veetbot.browser-progress+ndjson"
+        response = await asyncio.wait_for(
+            http.post(
+                "/v1/browser-sessions:acquire",
+                headers=headers,
+                json={
+                    "profile_id": str(PROFILE_ID),
+                    "provider_ref": provisioned.provider_ref,
+                    "run_id": str(RUN_ID),
+                    "attempt_number": 1,
+                    "deadline_at": (NOW + timedelta(minutes=5)).isoformat(),
+                    "tenant_id": principal().tenant_id,
+                    "principal_id": principal().principal_id,
+                },
+            ),
+            timeout=5,
+        )
+        if progress:
+            result = json.loads(response.text.strip().splitlines()[-1])
+            assert result["type"] == "result"
+            assert result["status"] == 503
+        else:
+            assert response.status_code == 503
+            sessions = HostedBrowserSessionControlPlane(
+                base_url="https://profiles.internal.example", credentials=credentials, client=http
+            )
+            with pytest.raises(BrowserProviderError) as failed:
+                await sessions.acquire(
+                    PROFILE_ID,
+                    principal(),
+                    provisioned.provider_ref,
+                    run_id=RUN_ID,
+                    attempt_number=2,
+                    deadline_at=NOW + timedelta(minutes=5),
+                )
+            assert failed.value.retryable
+
+
+@pytest.mark.parametrize("understands_outcome", [False, True])
+async def test_a_failed_save_is_repeated_only_to_a_worker_that_understands_it(
+    tmp_path: Path, understands_outcome: bool
+) -> None:
+    """A worker from before named closes clears its queue on a retry, as it did."""
+    services: list[HostedProfileSessionService] = []
+    transport = httpx.ASGITransport(app=full_app(tmp_path / "profiles", services=services))
+    async with httpx.AsyncClient(
+        transport=transport,
+        base_url="https://profiles.internal.example",
+    ) as http:
+        credentials = MappingCredentialResolver(
+            {"browser_profile_control_plane": OPAQUE_AUTH_VALUE}
+        )
+        provisioned = await HostedBrowserProfileControlPlane(
+            base_url="https://profiles.internal.example", credentials=credentials, client=http
+        ).provision(PROFILE_ID, principal(), ("https://example.org",))
+        sessions = HostedBrowserSessionControlPlane(
+            base_url="https://profiles.internal.example", credentials=credentials, client=http
+        )
+        lease = await sessions.acquire(
+            PROFILE_ID,
+            principal(),
+            provisioned.provider_ref,
+            run_id=RUN_ID,
+            attempt_number=1,
+            deadline_at=NOW + timedelta(minutes=5),
+        )
+        await sessions.navigate(lease.lease_ref, "https://example.org/lesson")
+
+        async def refused_write(*_args: object, **_kwargs: object) -> None:
+            raise OSError("disk full")
+
+        services[0]._store.write = refused_write  # type: ignore[method-assign, assignment]
+        digest = hashlib.sha256(lease.lease_ref.encode()).hexdigest()[:24]
+        headers = {
+            "Authorization": f"Bearer {OPAQUE_AUTH_VALUE}",
+            "Idempotency-Key": f"browser-session:{digest}:close",
+        }
+        if understands_outcome:
+            headers["X-Veetbot-Browser-Close-Outcome"] = "1"
+        answers = [
+            await http.post(
+                "/v1/browser-sessions:close", headers=headers, json={"lease_ref": lease.lease_ref}
+            )
+            for _ in range(2)
+        ]
+
+    assert answers[0].status_code == 409
+    assert answers[0].json()["error"]["code"] == "tool.browser.profile_not_saved"
+    if understands_outcome:
+        assert answers[1].status_code == 409
+        assert answers[1].json()["error"]["code"] == "tool.browser.profile_not_saved"
+    else:
+        assert answers[1].status_code == 204
+
+
+async def test_a_release_that_keeps_its_lease_leaves_the_page_open(tmp_path: Path) -> None:
+    """Over the wire, a release naming the lease its caller still uses spares it."""
+    name = "acquisition-" + "k" * 32
+    transport = httpx.ASGITransport(app=full_app(tmp_path / "profiles"))
+    async with httpx.AsyncClient(
+        transport=transport,
+        base_url="https://profiles.internal.example",
+    ) as http:
+        credentials = MappingCredentialResolver(
+            {"browser_profile_control_plane": OPAQUE_AUTH_VALUE}
+        )
+        provisioned = await HostedBrowserProfileControlPlane(
+            base_url="https://profiles.internal.example", credentials=credentials, client=http
+        ).provision(PROFILE_ID, principal(), ("https://example.org",))
+        sessions = HostedBrowserSessionControlPlane(
+            base_url="https://profiles.internal.example", credentials=credentials, client=http
+        )
+        lease = await sessions.acquire(
+            PROFILE_ID,
+            principal(),
+            provisioned.provider_ref,
+            run_id=RUN_ID,
+            attempt_number=1,
+            deadline_at=NOW + timedelta(minutes=5),
+            acquisition_id=name,
+        )
+        await sessions.release_acquisition(name, keep_lease_ref=lease.lease_ref)
+        observation = await sessions.navigate(lease.lease_ref, "https://example.org/lesson")
+        # The name no longer holds it, so a second release closes nothing either;
+        # the instance it was sent to travels with it.
+        await sessions.release_acquisition(name, issued_under=sessions.serving_instance)
+        again = await sessions.navigate(lease.lease_ref, "https://example.org/lesson")
+        # The client learned the instance from its answers: a name sent to it
+        # that it never saw held nothing; one sent to no known instance may have.
+        unseen = "acquisition-" + "u" * 32
+        assert sessions.serving_instance is not None
+        await sessions.release_acquisition(unseen, issued_under=sessions.serving_instance)
+        with pytest.raises(BrowserProviderError) as unknown:
+            await sessions.release_acquisition("acquisition-" + "v" * 32)
+
+    assert observation.url == again.url == "https://example.org/lesson"
+    assert unknown.value.reason_code == "tool.browser.profile_not_saved"
+
+
+async def test_a_rolled_back_service_never_confirms_a_release_owed_by_a_named_one() -> None:
+    """A 404 means nothing held only for a name no named service was sent."""
+
+    def without_the_route(request: httpx.Request) -> httpx.Response:
+        assert request.url.path == "/v1/browser-sessions:release-acquisition"
+        return httpx.Response(404)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(without_the_route)) as http:
+        sessions = HostedBrowserSessionControlPlane(
+            base_url="https://profiles.internal.example",
+            credentials=MappingCredentialResolver(
+                {"browser_profile_control_plane": OPAQUE_AUTH_VALUE}
+            ),
+            client=http,
+        )
+        # Sent to no service that ever named its instance: nothing held by name.
+        await sessions.release_acquisition("acquisition-" + "r" * 32)
+        with pytest.raises(BrowserProviderError) as owed:
+            await sessions.release_acquisition(
+                "acquisition-" + "s" * 32, issued_under="instance-that-took-names.0"
+            )
+
+    assert owed.value.reason_code == "tool.browser.profile_not_saved"
+
+
+async def test_a_rolled_back_service_never_confirms_a_close_by_reference() -> None:
+    """A close answered by an image that names no instance, after one that did, is unconfirmed."""
+
+    def answered(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/v1/browser-sessions:renew":
+            return httpx.Response(
+                200,
+                headers={"X-Veetbot-Browser-Instance": "instance-that-took-names.0"},
+                json={
+                    "lease_ref": "lease-" + "a" * 32,
+                    "expires_at": (NOW + timedelta(minutes=5)).isoformat(),
+                    "sequence": 0,
+                },
+            )
+        assert request.url.path == "/v1/browser-sessions:close"
+        return httpx.Response(204)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(answered)) as http:
+        sessions = HostedBrowserSessionControlPlane(
+            base_url="https://profiles.internal.example",
+            credentials=MappingCredentialResolver(
+                {"browser_profile_control_plane": OPAQUE_AUTH_VALUE}
+            ),
+            client=http,
+        )
+        # No instance heard yet: an old image's close is taken as it always was.
+        await sessions.close("lease-" + "b" * 32)
+        await sessions.renew("lease-" + "a" * 32, deadline_at=NOW + timedelta(minutes=5))
+        with pytest.raises(BrowserProviderError) as unconfirmed:
+            await sessions.close("lease-" + "a" * 32)
+
+    assert unconfirmed.value.reason_code == "tool.browser.profile_not_saved"
+
+
+async def test_a_repeated_acquire_first_sent_to_another_instance_is_refused(
+    tmp_path: Path,
+) -> None:
+    """The route passes a repeat's `issued_under` to the service, which binds no lease."""
+    transport = httpx.ASGITransport(app=full_app(tmp_path / "profiles"))
+    async with httpx.AsyncClient(
+        transport=transport, base_url="https://profiles.internal.example"
+    ) as http:
+        credentials = MappingCredentialResolver(
+            {"browser_profile_control_plane": OPAQUE_AUTH_VALUE}
+        )
+        provisioned = await HostedBrowserProfileControlPlane(
+            base_url="https://profiles.internal.example", credentials=credentials, client=http
+        ).provision(PROFILE_ID, principal(), ("https://example.org",))
+        response = await http.post(
+            "/v1/browser-sessions:acquire",
+            headers={
+                "Authorization": f"Bearer {OPAQUE_AUTH_VALUE}",
+                "Idempotency-Key": f"browser-session:{PROFILE_ID}:{RUN_ID}:1:acquire",
+            },
+            json={
+                "profile_id": str(PROFILE_ID),
+                "provider_ref": provisioned.provider_ref,
+                "run_id": str(RUN_ID),
+                "attempt_number": 1,
+                "deadline_at": (NOW + timedelta(minutes=5)).isoformat(),
+                "tenant_id": principal().tenant_id,
+                "principal_id": principal().principal_id,
+                "acquisition_id": "acquisition-" + "t" * 32,
+                "issued_under": "an-earlier-instance.0",
+            },
+        )
+
+    assert response.status_code == 409
+    assert response.json()["error"]["code"] == "tool.browser.profile_unavailable"
+
+
+async def test_a_repeated_acquire_names_the_instance_its_name_was_first_sent_under() -> None:
+    """The adapter keeps each name's first token, never the one heard since."""
+    acquires: list[dict[str, Any]] = []
+
+    def answered(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/v1/browser-sessions:renew":
+            return httpx.Response(
+                200,
+                headers={"X-Veetbot-Browser-Instance": "first-instance.0"},
+                json={
+                    "lease_ref": "lease-" + "a" * 32,
+                    "expires_at": (NOW + timedelta(minutes=5)).isoformat(),
+                    "sequence": 0,
+                },
+            )
+        assert request.url.path == "/v1/browser-sessions:acquire"
+        acquires.append(json.loads(request.content))
+        return httpx.Response(503, headers={"X-Veetbot-Browser-Instance": "later-instance.0"})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(answered)) as http:
+        sessions = HostedBrowserSessionControlPlane(
+            base_url="https://profiles.internal.example",
+            credentials=MappingCredentialResolver(
+                {"browser_profile_control_plane": OPAQUE_AUTH_VALUE}
+            ),
+            client=http,
+        )
+        await sessions.renew("lease-" + "a" * 32, deadline_at=NOW + timedelta(minutes=5))
+        for _ in range(2):
+            with pytest.raises(BrowserProviderError):
+                await sessions.acquire(
+                    PROFILE_ID,
+                    principal(),
+                    "provider-ref",
+                    run_id=RUN_ID,
+                    attempt_number=1,
+                    deadline_at=NOW + timedelta(minutes=5),
+                    acquisition_id="acquisition-" + "u" * 32,
+                )
+
+    assert "issued_under" not in acquires[0]
+    assert acquires[1].get("issued_under") == "first-instance.0"
+
+
+async def test_a_lease_the_rolled_back_image_issued_closes_as_it_always_did() -> None:
+    """A token heard for other work never makes an older image's own close unconfirmed."""
+
+    def answered(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/v1/browser-sessions:renew":
+            return httpx.Response(
+                200,
+                headers={"X-Veetbot-Browser-Instance": "instance-that-took-names.0"},
+                json={
+                    "lease_ref": "lease-" + "a" * 32,
+                    "expires_at": (NOW + timedelta(minutes=5)).isoformat(),
+                    "sequence": 0,
+                },
+            )
+        if request.url.path == "/v1/browser-sessions:acquire":
+            if "acquisition_id" in json.loads(request.content):
+                return httpx.Response(400)
+            return httpx.Response(
+                200,
+                json={
+                    "lease_ref": "lease-" + "c" * 32,
+                    "expires_at": (NOW + timedelta(minutes=5)).isoformat(),
+                    "sequence": 0,
+                },
+            )
+        assert request.url.path == "/v1/browser-sessions:close"
+        return httpx.Response(204)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(answered)) as http:
+        sessions = HostedBrowserSessionControlPlane(
+            base_url="https://profiles.internal.example",
+            credentials=MappingCredentialResolver(
+                {"browser_profile_control_plane": OPAQUE_AUTH_VALUE}
+            ),
+            client=http,
+        )
+        await sessions.renew("lease-" + "a" * 32, deadline_at=NOW + timedelta(minutes=5))
+        lease = await sessions.acquire(
+            PROFILE_ID,
+            principal(),
+            "provider-ref",
+            run_id=RUN_ID,
+            attempt_number=1,
+            deadline_at=NOW + timedelta(minutes=5),
+            acquisition_id="acquisition-" + "v" * 32,
+        )
+        assert not lease.acquired_by_name
+
+        # Issued by the image answering now, which closed it as it always has.
+        await sessions.close(lease.lease_ref)
+        # A lease a named image issued is still unconfirmed when it answers.
+        with pytest.raises(BrowserProviderError) as unconfirmed:
+            await sessions.close("lease-" + "a" * 32)
+    assert unconfirmed.value.reason_code == "tool.browser.profile_not_saved"

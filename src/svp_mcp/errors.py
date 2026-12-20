@@ -22,3 +22,16 @@ class SvpRejectionError(SvpError):
         super().__init__("svp.provider_rejected")
         self.status = status
         self.problem = problem
+
+
+class SvpSignInEndedError(SvpError):
+    """The service refused the grant itself; names that grant's renewal, never the grant.
+
+    ``renewed_at`` is the time Settings' renewal of this grant recorded, which the
+    platform keeps as the sign-in's time, or nothing for a grant no renewal
+    made, such as the ceremony's (ADR-0384).
+    """
+
+    def __init__(self, renewed_at: float | None) -> None:
+        super().__init__("svp.sign_in_ended")
+        self.renewed_at = renewed_at

@@ -118,6 +118,10 @@ public final class ChatViewModel: ObservableObject {
     @Published public private(set) var connectionGeneration = UUID()
     @Published public private(set) var isReconfiguring = false
     public var currentAPIClient: VeetbotAPIClient? { api }
+    /// The client of the connection `connectionGeneration` names, or nil while
+    /// a reconfiguration has published its generation but not finished
+    /// installing it: until then `api` may still be the previous connection's.
+    public var settledAPIClient: VeetbotAPIClient? { isReconfiguring ? nil : api }
     /// Brings Chat forward for a notification it answers: a call result, or a
     /// run's session.
     public var chatNotificationHandler: (() -> Void)?

@@ -2593,7 +2593,8 @@ exactly `data_use_confirmed` (a boolean, default false); any other member or
 type is `400 malformed_request`. For that row the value must be true or the
 answer is `409 conflict`, and nothing is sent to the service. An owner-added
 server ignores it. Its other writes stay `409`, and its
-`status` is `sign_in_required` once its recorded sign-in has ended.
+`status` is `sign_in_required` once its recorded sign-in has ended, or once
+the service has refused its grant and no renewal has been recorded since.
 `DELETE .../sign-in` is `204`, forgets the tokens, and withdraws a sign-in in
 progress, so a callback still exchanging its code stores nothing. The callback answers
 `303` to `veetbot://mcp-sign-in?server_id=…&outcome=signed_in|failed|expired|superseded`,

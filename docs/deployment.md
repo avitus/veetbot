@@ -784,7 +784,13 @@ Changing a bind-mounted file or this setting requires container recreation.
 Preserve the same overlay when manually recreating a configured service. Rolling
 application units back does not replace the browser-service container; an explicit
 browser-image rollback must preserve a catalog supported by that image or disable
-the catalog deliberately before recreation.
+the catalog deliberately before recreation. Workers name each browser acquisition
+(ADR-0387); a browser image from before that refuses the name, and the worker asks
+that request again unnamed, so such a rollback keeps browsing working, and naming
+resumes without a worker restart once a newer image is back. Until the next release,
+a lease whose acquisition answer was lost then waits for its expiry, at most an
+hour, instead of being released; one whose answer arrived after its tool call gave
+up is closed by its reference.
 
 The reviewed morning X briefing has a separate default-off application switch,
 `BROWSER_FEED_WORKFLOW_ENABLED=1` (ADR-0176). Before enabling it in the application
@@ -2543,9 +2549,11 @@ change which account chats and scheduled runs read as. The owner is alerted
 three days before the sign-in ends and again when it has. No file moves and
 no restart is needed. A grant made by the sign-in ceremony has no recorded
 sign-in time, so it is never warned about: renew it once in Settings after
-enabling this, and the alerts start from that renewal. A call that returns `svp.credential_rejected` means the
-sign-in has ended; renew it the same way. Without owner-added servers, or if
-the file itself is lost, repeat steps 1 and 2 with a new file.
+enabling this, and the alerts start from that renewal. A call that fails with `svp.sign_in_ended` means the
+service has ended the sign-in: the row then reads Sign-in required, and renewing it the same way clears that.
+A ceremony run instead restores the grant but leaves the row reading Sign-in required until one renewal from Settings. Without owner-added servers, or if
+the file itself is lost, repeat steps 1 and 2 with a new file; without them, the failure reaches the model as
+`svp.sign_in_ended_ceremony`, which names that ceremony instead of Settings.
 
 The ceremony leaves no record of when its sign-in was made. If you replace the
 file that way after a renewal from Settings, Settings still counts from that

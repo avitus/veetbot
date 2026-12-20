@@ -105,6 +105,10 @@ class HostedProfileLifecycleService(BrowserProfileControlPlane):
     ) -> None:
         metadata = await self._owned_metadata(profile_id, principal, provider_ref)
         if metadata is not None:
+            if not metadata.revoked:
+                # The revocation fence refuses every new browser and sign-in
+                # from here on, so none starts on material about to be removed.
+                await self._store.revoke(metadata.identity())
             if self._invalidate_profile is not None:
                 await self._invalidate_profile(profile_id)
             await self._store.delete(metadata.identity())

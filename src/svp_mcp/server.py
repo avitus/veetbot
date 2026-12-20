@@ -12,7 +12,7 @@ from mcp.types import CallToolResult, TextContent
 
 from svp_mcp.client import SvpClient
 from svp_mcp.constants import MAXIMUM_LISTED_OPERATIONS, MAXIMUM_RESULT_BYTES
-from svp_mcp.errors import SvpError, SvpRejectionError
+from svp_mcp.errors import SvpError, SvpRejectionError, SvpSignInEndedError
 from svp_mcp.specification import (
     Operation,
     describe,
@@ -22,10 +22,14 @@ from svp_mcp.specification import (
 )
 
 
-def _error(code: str) -> CallToolResult:
+def _error(code: str, *, signed_in_at: float | None = None) -> CallToolResult:
+    structured: dict[str, Any] = {"effect_status": "not_applied"}
+    if signed_in_at is not None:
+        # Which sign-in's grant was refused: a time, never the grant (ADR-0384).
+        structured["signed_in_at"] = signed_in_at
     return CallToolResult(
         content=[TextContent(type="text", text=code)],
-        structured_content={"effect_status": "not_applied"},
+        structured_content=structured,
         is_error=True,
     )
 
@@ -48,6 +52,8 @@ async def _call(operation: Callable[[], Awaitable[dict[str, Any]]]) -> CallToolR
         result = await operation()
     except SvpRejectionError as exc:
         result = {"status": exc.status, "problem": exc.problem}
+    except SvpSignInEndedError as exc:
+        return _error(exc.code, signed_in_at=exc.renewed_at)
     except SvpError as exc:
         if exc.code not in _HINTS:
             return _error(exc.code)

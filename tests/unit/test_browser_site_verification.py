@@ -134,7 +134,12 @@ async def test_slow_lease_verification_does_not_block_other_profiles(
         pending.cancel()
         with suppress(asyncio.CancelledError, BrowserProviderError):
             await pending
-        await sessions.close(lease.lease_ref)
+        if finish == "expire":
+            # The observed lease expired, so its browser stopped unsaved (ADR-0387).
+            with pytest.raises(BrowserProviderError, match="profile_not_saved"):
+                await sessions.close(lease.lease_ref)
+        else:
+            await sessions.close(lease.lease_ref)
     assert all(runtime.closed for runtime in runtimes)
     # No cancelled verification can leave an admission slot occupied.
     for number in range(3):
