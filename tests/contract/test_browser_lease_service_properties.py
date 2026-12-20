@@ -7,7 +7,8 @@ restarts. A small reference model of who holds which lease checks the guarantees
 ADR-0387 states:
 
 - a name answers to one lease only, and a released name binds none again;
-- a release or a close never ends a lease another holder still keeps;
+- a release never ends a lease another holder still keeps (a close by
+  reference may);
 - the last holder's release does end it, and an in-flight start of that name;
 - an answer of success never confirms a save that did not happen;
 - the service's tables stay within their bounds, which are shrunk here so
@@ -418,6 +419,13 @@ class LeaseServiceMachine(RuleBasedStateMachine):
             and error.reason_code == "tool.browser.profile_not_saved"
         ), error
         key = (operation.instance, name)
+        # Every start of the name it fenced has stopped before it answered, saved or not.
+        if operation.fenced:
+            event("a release ended a start of its name")
+        for fenced_id in operation.fenced:
+            for runtime in self.runtimes:
+                if runtime.operation == fenced_id:
+                    assert runtime.closed, f"release of {name} answered over a running start"
         if error is not None:
             for lease_ref in self.answered_with.get(name, ()):
                 runtime = self.leases[lease_ref].runtime
@@ -438,13 +446,6 @@ class LeaseServiceMachine(RuleBasedStateMachine):
             assert not (runtime.closed and runtime.navigated and not self._sealed(runtime)), (
                 f"release of {name} confirmed a lost save"
             )
-        # Every start of the name it fenced has stopped before it answered.
-        if operation.fenced:
-            event("a release ended a start of its name")
-        for fenced_id in operation.fenced:
-            for runtime in self.runtimes:
-                if runtime.operation == fenced_id:
-                    assert runtime.closed, f"release of {name} answered over a running start"
 
     def _finish_close(self, operation: _Operation, error: BaseException | None) -> None:
         if isinstance(error, BrowserProviderError) and error.retryable:

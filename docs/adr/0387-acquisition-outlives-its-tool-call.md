@@ -311,7 +311,7 @@ retried), failing profile writes, expiry and restarts, with the table bounds
 shrunk so they fill. The other drives the hosted provider through the real
 client and service app over a transport that loses answers. They require a
 name to answer to one lease only and never to bind one after its release; no
-release or close to end a lease another holder keeps; the last holder's
+release to end a lease another holder keeps; the last holder's
 release to end its lease and any start of that name; no answer of success
 for a save that did not happen; the bounds above; cleanup never to end the
 lease an attempt adopted; no name to be released again after its final

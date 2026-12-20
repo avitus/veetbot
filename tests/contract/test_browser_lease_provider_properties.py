@@ -65,12 +65,16 @@ class _LossyTransport(httpx.AsyncBaseTransport):
         self.generation = 0
         # How many of each route's next answers, by its verb, are lost.
         self.lose: dict[str, int] = {}
+        # The generation of the instance that issued each lease, answered or not.
+        self.issued: dict[str, int] = {}
 
     async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
         generation = self.generation
         response = await self.inner.handle_async_request(request)
         await response.aread()
         verb = request.url.path.rsplit(":", 1)[-1]
+        if verb == "acquire" and response.status_code == 200:
+            self.issued[response.json()["lease_ref"]] = generation
         if self.lose.get(verb) or generation != self.generation:
             # Lost on its way back, or answered by an instance since stopped.
             if self.lose.get(verb):
@@ -124,7 +128,6 @@ class LeaseProviderMachine(RuleBasedStateMachine):
         self.store = _MemoryStore()
         self.runtimes: list[_Runtime] = []
         self.hold_starts = False
-        self.instance = 0
         self.runs = dict.fromkeys(RUNS, BrowserRunState.RUNNING)
         self.calls: list[_Call] = []
         # The lease the provider adopted, with the instance that issued it.
@@ -261,7 +264,9 @@ class LeaseProviderMachine(RuleBasedStateMachine):
         if lease is None:
             self.adopted = None
         elif self.adopted is None or self.adopted[0] != lease.lease_ref:
-            self.adopted = (lease.lease_ref, self.instance)
+            # A late answer can be adopted after the instance that issued it stopped.
+            issued_by = self.transport.issued.get(lease.lease_ref, self.transport.generation)
+            self.adopted = (lease.lease_ref, issued_by)
 
     def _starting(self) -> list[_Runtime]:
         return [runtime for runtime in self.runtimes if runtime.starting]
@@ -367,7 +372,6 @@ class LeaseProviderMachine(RuleBasedStateMachine):
             if runtime.started and not runtime.closed:
                 runtime.closed = True
                 runtime.killed = True
-        self.instance += 1
         self.service = self._new_service()
         self.transport.inner = httpx.ASGITransport(app=self._app())
 
@@ -376,7 +380,7 @@ class LeaseProviderMachine(RuleBasedStateMachine):
     @invariant()
     def the_adopted_lease_stays_open(self) -> None:
         lease = self.provider._lease  # noqa: SLF001
-        if lease is None or self.adopted is None or self.adopted[1] != self.instance:
+        if lease is None or self.adopted is None or self.adopted[1] != self.transport.generation:
             return
         if lease.expires_at <= self.clock[0]:
             return
@@ -422,6 +426,17 @@ class LeaseProviderMachine(RuleBasedStateMachine):
         for runtime in self.runtimes:
             assert not runtime.started or runtime.closed or id(runtime) in expired, (
                 f"browser {runtime.index} still runs"
+            )
+        # The service's own sweep then discards what expired, and its browsers.
+        if self.service._leases:  # noqa: SLF001
+            event("an expired lease waited for the service's sweep")
+        self._launch("sweep", self.service.sweep())
+        self._settle()
+        remaining = list(self.service._leases.values())  # noqa: SLF001
+        assert not remaining, f"the service kept {len(remaining)} expired lease after its sweep"
+        for runtime in self.runtimes:
+            assert not runtime.started or runtime.closed, (
+                f"browser {runtime.index} still runs after the sweep"
             )
 
 
