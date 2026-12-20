@@ -283,7 +283,7 @@ class LeaseProviderMachine(RuleBasedStateMachine):
     def call(
         self, run: UUID, attempt: int, hold_start: bool, cut: bool, use: bool, lost: int
     ) -> None:
-        if self.provider._uncertain is not None:  # noqa: SLF001
+        if self.provider._owed.uncertain is not None:  # noqa: SLF001
             event("a call follows an unanswered acquisition")
         """One browser tool call; `cut` ends it, as its timeout does, mid-acquisition.
 
@@ -340,7 +340,7 @@ class LeaseProviderMachine(RuleBasedStateMachine):
     @rule()
     def maintain(self) -> None:
         provider = self.provider
-        if provider._lease is not None and (provider._unreleased or provider._uncertain):  # noqa: SLF001
+        if provider._lease is not None and (provider._owed.unreleased or provider._owed.uncertain):  # noqa: SLF001
             event("upkeep owes a release while it holds a lease")
         self._launch("maintain", self.provider.maintain_leases())
 
@@ -413,8 +413,8 @@ class LeaseProviderMachine(RuleBasedStateMachine):
         provider = self.provider
         assert not provider._unclosed, "a close by reference is still owed"  # noqa: SLF001
         assert provider._pending is None  # noqa: SLF001
-        assert provider._uncertain is None  # noqa: SLF001
-        assert not provider._unreleased, "a release is still owed"  # noqa: SLF001
+        assert provider._owed.uncertain is None  # noqa: SLF001
+        assert not provider._owed.unreleased, "a release is still owed"  # noqa: SLF001
         expired = {
             id(state.runtime)
             for state in self.service._leases.values()  # noqa: SLF001
