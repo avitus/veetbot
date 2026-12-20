@@ -303,3 +303,18 @@ and remembered releases to stay bounded while an in-flight fence is kept. An HTT
 and its idempotency key. The policy tests require no
 attempt after the deadline and no cut of a started one. A service test
 requires the stage record. No production run has exercised this yet.
+
+Two state-machine property tests drive random interleavings of these rules.
+One drives the service through named and unnamed acquisitions, lost answers,
+starts that finish, fail or are cancelled, closes, releases (raced and
+retried), failing profile writes, expiry and restarts, with the table bounds
+shrunk so they fill. The other drives the hosted provider through the real
+client and service app over a transport that loses answers. They require a
+name to answer to one lease only and never to bind one after its release; no
+release or close to end a lease another holder keeps; the last holder's
+release to end its lease and any start of that name; no answer of success
+for a save that did not happen; the bounds above; cleanup never to end the
+lease an attempt adopted; no name to be released again after its final
+answer; and, once every run has ended and cleanup has run, no lease left
+held. In the service each name's state is one ledger, with the lifecycle
+above as its steps, and in the worker the names it owes are another.
