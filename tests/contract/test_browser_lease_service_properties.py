@@ -591,7 +591,7 @@ class LeaseServiceMachine(RuleBasedStateMachine):
         admitted = (
             name in self.answered_with
             or bool(fenced)
-            or service._acquisition_digest(name) in service._seen_names  # noqa: SLF001
+            or service._acquisition_digest(name) in service._names.seen  # noqa: SLF001
         )
         before = self._live_refs()
         if racing_start:
@@ -709,8 +709,8 @@ class LeaseServiceMachine(RuleBasedStateMachine):
     @invariant()
     def tables_stay_within_their_bounds(self) -> None:
         service = self.service
-        assert len(service._seen_names) <= SEEN_NAMES_LIMIT  # noqa: SLF001
-        assert len(service._released_acquisitions) <= REMEMBERED_RELEASES  # noqa: SLF001
+        assert len(service._names.seen) <= SEEN_NAMES_LIMIT  # noqa: SLF001
+        assert len(service._names.remembered) <= REMEMBERED_RELEASES  # noqa: SLF001
         for state in service._leases.values():  # noqa: SLF001
             assert len(state.names) <= NAMES_PER_LEASE
             assert state.acquisitions <= state.names

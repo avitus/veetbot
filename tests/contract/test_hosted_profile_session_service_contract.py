@@ -2979,7 +2979,7 @@ async def test_remembered_releases_are_bounded_but_an_in_flight_fence_is_kept(
 
     assert full.value.reason_code == "tool.browser.provider_unavailable"
     assert full.value.retryable
-    assert len(sessions._released_acquisitions) == MAXIMUM_REMEMBERED_RELEASES
+    assert len(sessions._names.remembered) == MAXIMUM_REMEMBERED_RELEASES
     with pytest.raises(BrowserProviderError):
         await acquiring
     assert all(runtime.closed for runtime in runtimes)
@@ -4269,7 +4269,7 @@ async def test_refused_acquisitions_never_change_what_other_releases_are_told(
             )
 
     assert sessions.serving_instance == sent_under
-    assert len(sessions._seen_names) == 0
+    assert len(sessions._names.seen) == 0
     # An unrelated name that never arrived is still known to have held nothing.
     await sessions.release_acquisition(NAME_B, issued_under=sent_under)
 
@@ -4299,7 +4299,7 @@ async def test_names_an_instance_forgets_never_report_a_save(
         )
         await sessions.release_acquisition(name, issued_under=sessions.serving_instance)
 
-    assert len(sessions._seen_names) <= 2
+    assert len(sessions._names.seen) <= 2
     with pytest.raises(BrowserProviderError) as forgotten:
         await sessions.release_acquisition(NAME_A, issued_under=sent_under)
     assert forgotten.value.reason_code == "tool.browser.profile_not_saved"
@@ -4359,8 +4359,8 @@ async def test_repeating_a_release_never_extends_how_long_it_is_kept(tmp_path: P
     await sessions.release_acquisition(NAME_A, issued_under=sessions.serving_instance)
 
     times[0] = NOW + timedelta(hours=2, seconds=1)
-    sessions._forget_old_unsaved_locked()
-    assert len(sessions._released_seen) == 0
+    sessions._forget_expired_locked()
+    assert len(sessions._names.released_seen) == 0
 
 
 async def test_retrying_a_release_never_extends_its_hour(tmp_path: Path) -> None:
@@ -4373,5 +4373,5 @@ async def test_retrying_a_release_never_extends_its_hour(tmp_path: Path) -> None
     await sessions.release_acquisition(NAME_A, issued_under=sessions.serving_instance)
 
     times[0] = NOW + timedelta(hours=1, seconds=1)
-    sessions._forget_old_releases_locked()
-    assert len(sessions._released_acquisitions) == 0
+    sessions._names.forget_old_releases()
+    assert len(sessions._names.remembered) == 0
