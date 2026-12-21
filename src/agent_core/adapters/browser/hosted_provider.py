@@ -171,6 +171,124 @@ class _Unanswered:
         )
 
 
+class _OwedReleases:
+    """The names a provider's acquisitions were sent under that it still owes (ADR-0387).
+
+    A name is owed once its acquisition ends without an answer the attempt
+    adopted: its answer was lost, it was cancelled, or a lease it won was
+    never handed to a call. While its attempt may still reattach, its names
+    wait in `uncertain`, one attempt at a time, and a newer name of the same
+    attempt is added to them. Once that attempt is over they are retired to
+    `unreleased`, released by name at each cleanup, and dropped, reported
+    not saved, when the service can no longer report their outcome.
+    """
+
+    def __init__(self) -> None:
+        self.uncertain: _Unanswered | None = None
+        self.unreleased: list[_Unanswered] = []
+
+    @property
+    def owes(self) -> bool:
+        return self.uncertain is not None or bool(self.unreleased)
+
+    def reserves(self, now: datetime) -> bool:
+        """Whether a lease of any owed name may still exist on the service."""
+        return (self.uncertain is not None and not self.uncertain.settled_by(now)) or any(
+            not entry.reported_by(now) for entry in self.unreleased
+        )
+
+    def note(self, pending: _PendingAcquisition, acquisition_id: str) -> None:
+        """Owe the name of an acquisition that ended without an answer."""
+        earlier = self.uncertain
+        if earlier is not None and _attempt_of(earlier) == pending.scope:
+            # The same attempt again: it may have joined the earlier one's lease.
+            # The newest may have published last, so the horizon is its own.
+            self.uncertain = replace(
+                earlier,
+                acquisition_ids=(*earlier.acquisition_ids, acquisition_id),
+                started_at=max(earlier.started_at, pending.started_at),
+                issued_under=(
+                    *(
+                        earlier.issued_under_of(index)
+                        for index in range(len(earlier.acquisition_ids))
+                    ),
+                    pending.issued_under,
+                ),
+            )
+            return
+        self.retire()
+        self.uncertain = _Unanswered(
+            pending.scope[0],
+            pending.scope[1],
+            (acquisition_id,),
+            pending.started_at,
+            (pending.issued_under,),
+        )
+
+    def owe_unadopted(self, pending: _PendingAcquisition, acquisition_id: str) -> None:
+        """Owe the release of a lease that was answered but that no call adopted."""
+        self.unreleased.append(
+            _Unanswered(
+                pending.scope[0],
+                pending.scope[1],
+                (acquisition_id,),
+                pending.started_at,
+                (pending.issued_under,),
+            )
+        )
+
+    def retire(self, *, unless: tuple[UUID, int] | None = None) -> None:
+        """The attempt is over: its unanswered names are released from now on.
+
+        `unless` is an attempt about to acquire again, whose own names wait
+        to be reattached rather than released.
+        """
+        if self.uncertain is not None and _attempt_of(self.uncertain) != unless:
+            self.unreleased.append(self.uncertain)
+            self.uncertain = None
+
+    def retire_run(self, run_id: UUID) -> None:
+        if self.uncertain is not None and self.uncertain.run_id == run_id:
+            self.retire()
+
+    def drop_reported(self, now: datetime) -> bool:
+        """Drop releases whose outcome the service can no longer report; whether any were."""
+        dropped = any(entry.reported_by(now) for entry in self.unreleased)
+        self.unreleased = [entry for entry in self.unreleased if not entry.reported_by(now)]
+        return dropped
+
+
+def _attempt_of(unanswered: _Unanswered) -> tuple[UUID, int]:
+    return (unanswered.run_id, unanswered.attempt_number)
+
+
+class _CleanupReport:
+    """What one cleanup pass owes its caller: the last unsaved result, and how to fail.
+
+    A strict pass raises the first failure, or an unsaved result found
+    before it in its place; any other pass logs and stops quietly (ADR-0387).
+    """
+
+    def __init__(self, *, strict: bool) -> None:
+        self.strict = strict
+        self.unsaved: BrowserProviderError | None = None
+
+    def not_saved(self, error: BrowserProviderError) -> None:
+        logger.warning("browser_profile_not_saved")
+        self.unsaved = error
+
+    def give_up(self, error: Exception) -> None:
+        """Stop the pass at this failure; a strict pass raises it."""
+        if self.strict:
+            if self.unsaved is not None:
+                raise self.unsaved from error
+            raise error
+
+    def finish(self) -> None:
+        if self.unsaved is not None and self.strict:
+            raise self.unsaved
+
+
 @dataclass
 class _SessionBinding:
     profile_id: UUID
@@ -217,12 +335,9 @@ class HostedBrowserProvider:
         self._unclosed: list[str] = []
         # The run attempt's acquisition while no lease has come back from it yet.
         self._pending: _PendingAcquisition | None = None
-        # An attempt whose acquisition ended without an answer: the service may
-        # hold a lease for it that this provider has no reference to. Released
-        # once the attempt is over, unless a later call of it reattaches first.
-        self._uncertain: _Unanswered | None = None
-        # Acquisitions whose attempt is over and that still owe that release.
-        self._unreleased: list[_Unanswered] = []
+        # Names the service may hold a lease by that this provider has no
+        # reference to: released once their attempt is over (ADR-0387).
+        self._owed = _OwedReleases()
         self._lock = asyncio.Lock()
 
     @property
@@ -237,7 +352,8 @@ class HostedBrowserProvider:
         if self._pending is not None:
             return self._pending.scope[0]
         # An attempt whose acquisition went unanswered may still hold a lease.
-        return None if self._uncertain is None else self._uncertain.run_id
+        uncertain = self._owed.uncertain
+        return None if uncertain is None else uncertain.run_id
 
     @property
     def owes_reference_close(self) -> bool:
@@ -251,7 +367,7 @@ class HostedBrowserProvider:
         An acquisition whose answer was lost is owed its release even once its
         hour is over, and whether or not its run's state could be read.
         """
-        return bool(self._unreleased) or self._uncertain is not None
+        return self._owed.owes
 
     @property
     def holds_lease(self) -> bool:
@@ -259,8 +375,7 @@ class HostedBrowserProvider:
             self._lease is not None
             or bool(self._unclosed)
             or self._pending is not None
-            or (self._uncertain is not None and not self._uncertain.settled_by(self._now()))
-            or any(not entry.reported_by(self._now()) for entry in self._unreleased)
+            or self._owed.reserves(self._now())
         )
 
     def allows(self, url: str) -> bool:
@@ -359,12 +474,12 @@ class HostedBrowserProvider:
                 self._pending = pending
                 lease = await self._lease_of(pending)
             assert lease is not None
-            if self._uncertain is not None and self._attempt_of(self._uncertain) == scope:
-                # The attempt reattached: its lease is known again. Its earlier
-                # names are still released, since one may yet be on its way and
-                # publish later; the newest name still holds the lease it
-                # joined, so releasing an earlier one spares it (ADR-0387).
-                self._retire_uncertain_locked()
+            # The attempt reattached: its lease is known again. Its earlier
+            # names are still released, since one may yet be on its way and
+            # publish later; the newest name still holds the lease it
+            # joined, so releasing an earlier one spares it (ADR-0387).
+            if self._owed.uncertain is not None and _attempt_of(self._owed.uncertain) == scope:
+                self._owed.retire()
             self._lease = lease
             self._lease_scope = scope
             self._lease_acquired_at = pending.started_at
@@ -449,15 +564,7 @@ class HostedBrowserProvider:
         """
 
         if pending.acquisition_id is not None and lease.acquired_by_name:
-            self._unreleased.append(
-                _Unanswered(
-                    pending.scope[0],
-                    pending.scope[1],
-                    (pending.acquisition_id,),
-                    pending.started_at,
-                    (pending.issued_under,),
-                )
-            )
+            self._owed.owe_unadopted(pending, pending.acquisition_id)
 
     async def navigate(self, url: str) -> BrowserObservation:
         if not self.allows(url):
@@ -634,8 +741,7 @@ class HostedBrowserProvider:
                 await self._drop_pending_locked()
             if self._lease_scope is not None and self._lease_scope[0] == run_id:
                 self._abandon_locked()
-            if self._uncertain is not None and self._uncertain.run_id == run_id:
-                self._retire_uncertain_locked()
+            self._owed.retire_run(run_id)
             await self._settle_locked(strict=True)
 
     async def maintain_leases(self) -> None:
@@ -656,13 +762,13 @@ class HostedBrowserProvider:
             ):
                 # No call of an ended run will come back for the browser it started.
                 await self._drop_pending_locked()
-            uncertain = self._uncertain
+            uncertain = self._owed.uncertain
             if (
                 uncertain is not None
                 and self._run_state is not None
                 and await self._run_state(uncertain.run_id) is BrowserRunState.ENDED
             ):
-                self._retire_uncertain_locked()
+                self._owed.retire()
             await self._settle_locked(strict=False)
             lease, scope = self._lease, self._lease_scope
             if lease is None or scope is None or self._lease_acquired_at is None:
@@ -719,8 +825,7 @@ class HostedBrowserProvider:
         async with self._lock:
             if not still_selected() or self._lease is not None or self._pending is not None:
                 return
-            if self._uncertain is not None:
-                self._retire_uncertain_locked()
+            self._owed.retire()
             await self._settle_locked(strict=False)
 
     async def _require_ready_profile(
@@ -768,7 +873,7 @@ class HostedBrowserProvider:
         ):
             # The browser a live run is still starting is that run's (ADR-0387).
             raise BrowserProviderError("tool.browser.profile_unavailable", retryable=False)
-        uncertain = self._uncertain
+        uncertain = self._owed.uncertain
         if (
             uncertain is not None
             and uncertain.run_id != context.run_id
@@ -835,75 +940,69 @@ class HostedBrowserProvider:
             self._unclosed.append(lease.lease_ref)
 
     async def _settle_locked(self, *, strict: bool) -> None:
-        unsaved: BrowserProviderError | None = None
-        now = self._now()
+        """Land every close by reference and release by name this provider owes."""
+        report = _CleanupReport(strict=strict)
         # A release whose outcome the service can no longer report is over, and
         # never answered, so its save is unconfirmed: ending the retries
         # confirms nothing, however long its browser took to stop. Judged first,
         # so no close still failing hides it (ADR-0387).
-        if any(entry.reported_by(now) for entry in self._unreleased):
-            logger.warning("browser_profile_not_saved")
-            unsaved = BrowserProviderError(PROFILE_NOT_SAVED, retryable=False)
-        self._unreleased = [entry for entry in self._unreleased if not entry.reported_by(now)]
+        if self._owed.drop_reported(self._now()):
+            report.not_saved(BrowserProviderError(PROFILE_NOT_SAVED, retryable=False))
+        if await self._close_unclosed(report) and await self._release_owed(report):
+            report.finish()
+
+    async def _close_unclosed(self, report: _CleanupReport) -> bool:
+        """Close each lease given up by reference; whether all are closed."""
         while self._unclosed:
             try:
                 await self._sessions.close(self._unclosed[0])
             except BrowserProviderError as error:
                 if error.reason_code != PROFILE_NOT_SAVED:
-                    if strict:
-                        if unsaved is not None:
-                            raise unsaved from error
-                        raise
-                    return
+                    report.give_up(error)
+                    return False
                 # The browser has stopped and only its state was lost, which no
                 # retry recovers: the close is over, and reported once (ADR-0387).
-                logger.warning("browser_profile_not_saved")
-                unsaved = error
+                report.not_saved(error)
             except Exception as error:
-                if strict:
-                    if unsaved is not None:
-                        raise unsaved from error
-                    raise
-                return
+                report.give_up(error)
+                return False
             self._unclosed.pop(0)
-        while self._unreleased:
-            entry = self._unreleased[0]
-            if isinstance(self._sessions, BrowserAcquisitionReleaser):
+        return True
+
+    async def _release_owed(self, report: _CleanupReport) -> bool:
+        """Release every owed name, oldest first; whether all are settled."""
+        sessions = self._sessions
+        while self._owed.unreleased:
+            entry = self._owed.unreleased[0]
+            if isinstance(sessions, BrowserAcquisitionReleaser):
                 # A delayed earlier request may have joined the lease this
                 # attempt adopted since: its release must leave that page open.
                 kept = (
                     self._lease.lease_ref
-                    if self._lease is not None and self._lease_scope == self._attempt_of(entry)
+                    if self._lease is not None and self._lease_scope == _attempt_of(entry)
                     else None
                 )
                 for index, acquisition_id in enumerate(entry.acquisition_ids):
                     try:
-                        await self._sessions.release_acquisition(
+                        await sessions.release_acquisition(
                             acquisition_id,
                             keep_lease_ref=kept,
                             issued_under=entry.issued_under_of(index),
                         )
                     except BrowserProviderError as error:
-                        if error.reason_code != PROFILE_NOT_SAVED:
-                            self._unreleased[0] = entry.from_index(index)
-                            if strict:
-                                if unsaved is not None:
-                                    raise unsaved from error
-                                raise
-                            return
-                        logger.warning("browser_profile_not_saved")
-                        unsaved = error
-                    except Exception as error:
+                        if error.reason_code == PROFILE_NOT_SAVED:
+                            report.not_saved(error)
+                            continue
                         # Only the names not yet released are owed.
-                        self._unreleased[0] = entry.from_index(index)
-                        if strict:
-                            if unsaved is not None:
-                                raise unsaved from error
-                            raise
-                        return
-            self._unreleased.pop(0)
-        if unsaved is not None and strict:
-            raise unsaved
+                        self._owed.unreleased[0] = entry.from_index(index)
+                        report.give_up(error)
+                        return False
+                    except Exception as error:
+                        self._owed.unreleased[0] = entry.from_index(index)
+                        report.give_up(error)
+                        return False
+            self._owed.unreleased.pop(0)
+        return True
 
     async def _close_locked(
         self, *, strict: bool = True, keep: tuple[UUID, int] | None = None
@@ -915,8 +1014,7 @@ class HostedBrowserProvider:
         """
         await self._drop_pending_locked()
         self._abandon_locked()
-        if self._uncertain is not None and self._attempt_of(self._uncertain) != keep:
-            self._retire_uncertain_locked()
+        self._owed.retire(unless=keep)
         await self._settle_locked(strict=strict)
 
     def _note_unanswered(self, pending: _PendingAcquisition) -> None:
@@ -938,41 +1036,7 @@ class HostedBrowserProvider:
         if pending.acquisition_id is None:
             # A service that takes no name cannot be asked to release one.
             return
-        earlier = self._uncertain
-        if earlier is not None and self._attempt_of(earlier) == pending.scope:
-            # The same attempt again: it may have joined the earlier one's lease.
-            # The newest may have published last, so the horizon is its own.
-            self._uncertain = replace(
-                earlier,
-                acquisition_ids=(*earlier.acquisition_ids, pending.acquisition_id),
-                started_at=max(earlier.started_at, pending.started_at),
-                issued_under=(
-                    *(
-                        earlier.issued_under_of(index)
-                        for index in range(len(earlier.acquisition_ids))
-                    ),
-                    pending.issued_under,
-                ),
-            )
-            return
-        if earlier is not None:
-            self._retire_uncertain_locked()
-        self._uncertain = _Unanswered(
-            pending.scope[0],
-            pending.scope[1],
-            (pending.acquisition_id,),
-            pending.started_at,
-            (pending.issued_under,),
-        )
-
-    @staticmethod
-    def _attempt_of(unanswered: _Unanswered) -> tuple[UUID, int]:
-        return (unanswered.run_id, unanswered.attempt_number)
-
-    def _retire_uncertain_locked(self) -> None:
-        if self._uncertain is not None:
-            self._unreleased.append(self._uncertain)
-            self._uncertain = None
+        self._owed.note(pending, pending.acquisition_id)
 
 
 def _reserves_profile(pending: _PendingAcquisition, now: datetime) -> bool:

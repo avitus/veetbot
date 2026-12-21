@@ -2192,7 +2192,7 @@ async def test_a_reattached_attempt_still_releases_the_names_that_went_unanswere
     hosted.sessions.lose.add("acquire")
     with pytest.raises(BrowserProviderError):
         await provider.bind_execution(call_at(NOW))
-    unanswered = provider._uncertain
+    unanswered = provider._owed.uncertain
     assert unanswered is not None
     earlier = unanswered.acquisition_ids
 
@@ -2291,7 +2291,7 @@ async def test_a_blocked_close_never_hides_a_release_given_up_unanswered(
 
     assert given_up.value.reason_code == "tool.browser.profile_not_saved"
     assert closes == [synthetic]
-    assert provider._unreleased == []
+    assert provider._owed.unreleased == []
     sent = len(hosted.sessions.releases)
     # The close is retried on its own; the expired release is never sent again.
     await provider.release_run(RUN_ID)
@@ -2307,7 +2307,7 @@ async def test_a_failing_release_never_hides_a_release_given_up_unanswered(
     provider = ready_provider(hosted.sessions, now=hosted.now)
     expired = _Unanswered(RUN_ID, 1, ("acquisition-x-" + "x" * 32,), NOW)
     fresh = _Unanswered(RUN_ID, 1, ("acquisition-y-" + "y" * 32,), NOW + timedelta(hours=2))
-    provider._unreleased.extend([expired, fresh])
+    provider._owed.unreleased.extend([expired, fresh])
     hosted.sessions.release_down = True
     hosted.clock[0] = NOW + timedelta(hours=2, seconds=1)
 
@@ -2315,7 +2315,7 @@ async def test_a_failing_release_never_hides_a_release_given_up_unanswered(
         await provider.release_run(RUN_ID)
 
     assert given_up.value.reason_code == "tool.browser.profile_not_saved"
-    assert [entry.acquisition_ids for entry in provider._unreleased] == [fresh.acquisition_ids]
+    assert [entry.acquisition_ids for entry in provider._owed.unreleased] == [fresh.acquisition_ids]
 
 
 async def test_a_retired_close_still_owed_is_landed_before_the_profile_is_acquired() -> None:
@@ -2471,7 +2471,9 @@ async def test_an_expired_binding_reports_a_release_given_up_before_it_is_forgot
     await provider.bind_execution(call_at(NOW))
     ended = provider._bindings[SESSION_ID]
     await ended.provider.close()
-    ended.provider._unreleased.append(_Unanswered(RUN_ID, 1, ("acquisition-x-" + "x" * 32,), NOW))
+    ended.provider._owed.unreleased.append(
+        _Unanswered(RUN_ID, 1, ("acquisition-x-" + "x" * 32,), NOW)
+    )
     clock[0] = NOW + timedelta(hours=2, seconds=1)
     assert not ended.provider.holds_lease
 
@@ -2482,7 +2484,7 @@ async def test_an_expired_binding_reports_a_release_given_up_before_it_is_forgot
 
     assert "browser_profile_not_saved" in caplog.messages
     assert SESSION_ID not in provider._bindings
-    assert ended.provider._unreleased == []
+    assert ended.provider._owed.unreleased == []
 
 
 def _session_bound(
@@ -2523,7 +2525,7 @@ async def test_an_ended_binding_with_a_lost_acquisition_releases_it_before_it_is
     with pytest.raises(BrowserProviderError):
         await provider.bind_execution(call_at(NOW))
     ended = provider._bindings[SESSION_ID].provider
-    assert ended._uncertain is not None
+    assert ended._owed.uncertain is not None
     hosted.sessions.lose.discard("acquire")
     hosted.clock[0] = NOW + timedelta(hours=1, seconds=1)
     assert not ended.holds_lease
@@ -2548,7 +2550,9 @@ async def test_a_binding_refreshed_while_it_settles_stays_bound() -> None:
     await provider.bind_execution(call_at(NOW))
     ended = provider._bindings[SESSION_ID]
     await ended.provider.close()
-    ended.provider._unreleased.append(_Unanswered(RUN_ID, 1, ("acquisition-x-" + "x" * 32,), NOW))
+    ended.provider._owed.unreleased.append(
+        _Unanswered(RUN_ID, 1, ("acquisition-x-" + "x" * 32,), NOW)
+    )
     clock[0] = NOW + timedelta(hours=2, seconds=1)
 
     original = ended.provider._settle_locked
@@ -2579,7 +2583,9 @@ async def test_settling_an_ended_binding_never_closes_the_browser_its_renewal_ac
     # before the settlement chosen earlier runs; the old release is still owed.
     await provider.bind_execution(call_at(clock[0], run_id=OTHER_RUN_ID))
     assert ended.provider._lease is not None
-    ended.provider._unreleased.append(_Unanswered(RUN_ID, 1, ("acquisition-x-" + "x" * 32,), NOW))
+    ended.provider._owed.unreleased.append(
+        _Unanswered(RUN_ID, 1, ("acquisition-x-" + "x" * 32,), NOW)
+    )
     closed_before = list(sessions.closes)
 
     await provider._settle_then_forget(SESSION_ID, ended, selected_until)
@@ -2601,7 +2607,7 @@ async def test_session_shutdown_keeps_a_provider_that_still_owes_a_report() -> N
 
     async def failed_at_its_deadline() -> None:
         # The release was sent in time and failed after it: still queued.
-        bound._unreleased.append(_Unanswered(RUN_ID, 1, ("acquisition-x-" + "x" * 32,), NOW))
+        bound._owed.unreleased.append(_Unanswered(RUN_ID, 1, ("acquisition-x-" + "x" * 32,), NOW))
         raise BrowserProviderError("tool.browser.provider_unavailable", retryable=True)
 
     bound.close = failed_at_its_deadline  # type: ignore[method-assign]
