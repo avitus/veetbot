@@ -42,7 +42,6 @@ from agent_core.domain.errors import AgentCoreError
 from agent_core.domain.tools import ToolExecutionContext
 from agent_core.ports.browser import GRANT_NOT_APPLICABLE
 from agent_core.ports.browser_sessions import (
-    BrowserAcquisitionReleaser,
     BrowserSessionAcquirer,
     BrowserSessionControlPlane,
     BrowserSessionPage,
@@ -120,8 +119,8 @@ class _PendingAcquisition:
     task: asyncio.Task[BrowserLease]
     started_at: datetime
     run_deadline_at: datetime | None
-    # The name this acquisition was sent under, when the service takes one.
-    acquisition_id: str | None
+    # The name this acquisition was sent under.
+    acquisition_id: str
     # The service instance the provider last heard from when it sent the name.
     issued_under: str | None = None
     # How many times the name was sent: a retry follows an answer that was lost.
@@ -197,7 +196,7 @@ class _OwedReleases:
             not entry.reported_by(now) for entry in self.unreleased
         )
 
-    def note(self, pending: _PendingAcquisition, acquisition_id: str) -> None:
+    def note(self, pending: _PendingAcquisition) -> None:
         """Owe the name of an acquisition that ended without an answer."""
         earlier = self.uncertain
         if earlier is not None and _attempt_of(earlier) == pending.scope:
@@ -205,7 +204,7 @@ class _OwedReleases:
             # The newest may have published last, so the horizon is its own.
             self.uncertain = replace(
                 earlier,
-                acquisition_ids=(*earlier.acquisition_ids, acquisition_id),
+                acquisition_ids=(*earlier.acquisition_ids, pending.acquisition_id),
                 started_at=max(earlier.started_at, pending.started_at),
                 issued_under=(
                     *(
@@ -220,18 +219,24 @@ class _OwedReleases:
         self.uncertain = _Unanswered(
             pending.scope[0],
             pending.scope[1],
-            (acquisition_id,),
+            (pending.acquisition_id,),
             pending.started_at,
             (pending.issued_under,),
         )
 
-    def owe_unadopted(self, pending: _PendingAcquisition, acquisition_id: str) -> None:
-        """Owe the release of a lease that was answered but that no call adopted."""
+    def owe_unadopted(self, pending: _PendingAcquisition) -> None:
+        """Owe the release of a lease that was answered but that no call adopted.
+
+        It is released by its name, never closed by its reference: a later
+        binding of the same attempt may join that lease, and releasing the
+        name then only takes its hold away, where closing the reference would
+        end the page the joiner uses.
+        """
         self.unreleased.append(
             _Unanswered(
                 pending.scope[0],
                 pending.scope[1],
-                (acquisition_id,),
+                (pending.acquisition_id,),
                 pending.started_at,
                 (pending.issued_under,),
             )
@@ -419,7 +424,7 @@ class HostedBrowserProvider:
                 if lease.expires_at < context.deadline_at:
                     # The won lease would end within this call; replace it as a held
                     # lease is replaced.
-                    self._owe_unadopted_locked(pending, lease)
+                    self._owed.owe_unadopted(pending)
                     lease = None
                     pending = None
             if pending is None:
@@ -434,28 +439,13 @@ class HostedBrowserProvider:
                 deadline_at = _run_attempt_horizon(context, now)
 
                 sessions = self._sessions
-                acquisition_id = (
-                    secrets.token_urlsafe(32)
-                    if isinstance(sessions, BrowserAcquisitionReleaser)
-                    else None
-                )
+                acquisition_id = secrets.token_urlsafe(32)
                 # The instance last heard from, read before the name is sent.
-                instance = getattr(sessions, "serving_instance", None)
-                issued_under = instance if isinstance(instance, str) else None
+                issued_under = sessions.serving_instance
                 sends = [0]
 
                 async def acquire() -> BrowserLease:
                     sends[0] += 1
-                    if isinstance(sessions, BrowserAcquisitionReleaser):
-                        return await sessions.acquire(
-                            profile.id,
-                            self._principal,
-                            provider_ref,
-                            run_id=context.run_id,
-                            attempt_number=context.attempt_number,
-                            deadline_at=deadline_at,
-                            acquisition_id=acquisition_id,
-                        )
                     return await sessions.acquire(
                         profile.id,
                         self._principal,
@@ -463,6 +453,7 @@ class HostedBrowserProvider:
                         run_id=context.run_id,
                         attempt_number=context.attempt_number,
                         deadline_at=deadline_at,
+                        acquisition_id=acquisition_id,
                     )
 
                 task = asyncio.create_task(self._acquire_within_ceiling(acquire, context))
@@ -548,23 +539,7 @@ class HostedBrowserProvider:
         if pending.task.cancelled() or pending.task.exception() is not None:
             self._note_unanswered(pending)
             return
-        self._owe_unadopted_locked(pending, pending.task.result())
-
-    def _owe_unadopted_locked(self, pending: _PendingAcquisition, lease: BrowserLease) -> None:
-        """Owe the close of a lease no call was ever handed (ADR-0387).
-
-        A lease the service took by name is released by that name, never by
-        its reference: a later binding of the same attempt may join that lease,
-        and releasing the name then only takes its hold away, where closing
-        the reference would end the page the joiner uses. A lease a service
-        that took no name answered, as an image rolled back to before named
-        acquisitions, is left to its expiry, as before ADR-0387: that image
-        hands a resumed worker of the same attempt this very reference, so
-        closing it could stop a browser another worker adopted.
-        """
-
-        if pending.acquisition_id is not None and lease.acquired_by_name:
-            self._owed.owe_unadopted(pending, pending.acquisition_id)
+        self._owed.owe_unadopted(pending)
 
     async def navigate(self, url: str) -> BrowserObservation:
         if not self.allows(url):
@@ -971,36 +946,25 @@ class HostedBrowserProvider:
 
     async def _release_owed(self, report: _CleanupReport) -> bool:
         """Release every owed name, oldest first; whether all are settled."""
-        sessions = self._sessions
         while self._owed.unreleased:
             entry = self._owed.unreleased[0]
-            if isinstance(sessions, BrowserAcquisitionReleaser):
-                # A delayed earlier request may have joined the lease this
-                # attempt adopted since: its release must leave that page open.
-                kept = (
-                    self._lease.lease_ref
-                    if self._lease is not None and self._lease_scope == _attempt_of(entry)
-                    else None
-                )
-                for index, acquisition_id in enumerate(entry.acquisition_ids):
-                    try:
-                        await sessions.release_acquisition(
-                            acquisition_id,
-                            keep_lease_ref=kept,
-                            issued_under=entry.issued_under_of(index),
-                        )
-                    except BrowserProviderError as error:
-                        if error.reason_code == PROFILE_NOT_SAVED:
-                            report.not_saved(error)
-                            continue
-                        # Only the names not yet released are owed.
-                        self._owed.unreleased[0] = entry.from_index(index)
-                        report.give_up(error)
-                        return False
-                    except Exception as error:
-                        self._owed.unreleased[0] = entry.from_index(index)
-                        report.give_up(error)
-                        return False
+            for index, acquisition_id in enumerate(entry.acquisition_ids):
+                try:
+                    await self._sessions.release_acquisition(
+                        acquisition_id, issued_under=entry.issued_under_of(index)
+                    )
+                except BrowserProviderError as error:
+                    if error.reason_code == PROFILE_NOT_SAVED:
+                        report.not_saved(error)
+                        continue
+                    # Only the names not yet released are owed.
+                    self._owed.unreleased[0] = entry.from_index(index)
+                    report.give_up(error)
+                    return False
+                except Exception as error:
+                    self._owed.unreleased[0] = entry.from_index(index)
+                    report.give_up(error)
+                    return False
             self._owed.unreleased.pop(0)
         return True
 
@@ -1033,10 +997,7 @@ class HostedBrowserProvider:
                 # refused retry proves nothing about the earlier send whose
                 # answer was lost, so its name is still released (ADR-0387).
                 return
-        if pending.acquisition_id is None:
-            # A service that takes no name cannot be asked to release one.
-            return
-        self._owed.note(pending, pending.acquisition_id)
+        self._owed.note(pending)
 
 
 def _reserves_profile(pending: _PendingAcquisition, now: datetime) -> bool:

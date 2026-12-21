@@ -240,6 +240,15 @@ class InProcessSessions:
 
     service: HostedProfileSessionService
 
+    @property
+    def serving_instance(self) -> str | None:
+        return self.service.serving_instance
+
+    async def release_acquisition(
+        self, acquisition_id: str, *, issued_under: str | None = None
+    ) -> None:
+        await self.service.release_acquisition(acquisition_id, issued_under=issued_under)
+
     async def acquire(
         self,
         profile_id: UUID,
@@ -249,6 +258,7 @@ class InProcessSessions:
         run_id: UUID,
         attempt_number: int,
         deadline_at: datetime,
+        acquisition_id: str,
     ) -> BrowserLease:
         return await self.service.acquire(
             profile_id,
@@ -257,6 +267,7 @@ class InProcessSessions:
             run_id=run_id,
             attempt_number=attempt_number,
             deadline_at=deadline_at,
+            acquisition_id=acquisition_id,
         )
 
     async def navigate(self, lease_ref: str, url: str) -> BrowserSnapshot:

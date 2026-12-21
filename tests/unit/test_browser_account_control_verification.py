@@ -2,6 +2,7 @@
 
 import asyncio
 import logging
+import secrets
 from datetime import timedelta
 from pathlib import Path
 
@@ -260,6 +261,7 @@ async def test_service_checks_control_evidence_on_every_entry_path(
                 run_id=RUN_ID,
                 attempt_number=1,
                 deadline_at=NOW + timedelta(minutes=1),
+                acquisition_id=secrets.token_urlsafe(32),
             )
             # A lease some operation used is resealed on close (ADR-0387).
             await sessions.observe(lease.lease_ref)
@@ -335,6 +337,7 @@ async def test_a_lease_check_that_does_not_finish_says_where_it_stopped(
             run_id=RUN_ID,
             attempt_number=1,
             deadline_at=NOW + timedelta(minutes=1),
+            acquisition_id=secrets.token_urlsafe(32),
         )
     )
     await scenario.started.wait()

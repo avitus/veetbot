@@ -258,6 +258,7 @@ async def leased_service(site: LocalHttpsSite, root: Path) -> AsyncIterator[Leas
                 "run_id": str(RUN_ID),
                 "attempt_number": 1,
                 "deadline_at": (datetime.now(UTC) + timedelta(minutes=10)).isoformat(),
+                "acquisition_id": "acquisition-" + "a" * 32,
             },
         )
         assert acquired.status_code == 200, acquired.text

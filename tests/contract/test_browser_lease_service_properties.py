@@ -1,7 +1,7 @@
 """Random interleavings against the hosted session service's named leases (ADR-0387).
 
 A Hypothesis state machine drives one `HostedProfileSessionService` through
-acquisitions with and without names, answers the caller never reads, browser
+named acquisitions, answers the caller never reads, browser
 starts that finish, fail or are cancelled, closes, releases by name, expiry and
 restarts. A small reference model of who holds which lease checks the guarantees
 ADR-0387 states:
@@ -215,7 +215,6 @@ class _Operation:
     name: str | None = None
     attempt: int = 1
     lease_ref: str | None = None
-    keep_lease_ref: str | None = None
     # The caller never reads this answer, as when the connection dropped.
     lost: bool = False
     # Acquisitions of this request's name that had not answered when it was sent.
@@ -235,8 +234,6 @@ class _LeaseModel:
     expires_at: datetime
     # Names answered with this lease and not released since.
     holders: set[str] = field(default_factory=set)
-    # An unnamed request was answered with it: only its reference ends it.
-    unnamed: bool = False
     ended: bool = False
 
 
@@ -386,26 +383,23 @@ class LeaseServiceMachine(RuleBasedStateMachine):
         lease = operation.task.result()
         name = operation.name
         model = self.leases[lease.lease_ref]
-        if name is None:
-            model.unnamed = True
-        else:
-            assert lease.acquired_by_name
-            first = self.answered_with.setdefault(name, set())
-            first.add(lease.lease_ref)
-            # A name answers to the one lease it was first answered with.
-            assert len(first) == 1, f"{name} answered with two leases"
-            # A released name binds no lease again: one the service admitted
-            # never, one it never saw for the hour its release is kept.
-            released = self.released_at.get((self.instance, name))
-            assert released is None or (
-                not released[1] and self.clock[0] - released[0] >= RELEASE_KEPT
-            ), f"{name} bound a lease after its release"
-            assert operation.id not in self.fenced_operations, (
-                f"an acquisition of {name} in flight published after its release"
-            )
-            if model.holders or model.unnamed:
-                event("a name joined a held lease")
-            model.holders.add(name)
+        assert name is not None
+        first = self.answered_with.setdefault(name, set())
+        first.add(lease.lease_ref)
+        # A name answers to the one lease it was first answered with.
+        assert len(first) == 1, f"{name} answered with two leases"
+        # A released name binds no lease again: one the service admitted
+        # never, one it never saw for the hour its release is kept.
+        released = self.released_at.get((self.instance, name))
+        assert released is None or (
+            not released[1] and self.clock[0] - released[0] >= RELEASE_KEPT
+        ), f"{name} bound a lease after its release"
+        assert operation.id not in self.fenced_operations, (
+            f"an acquisition of {name} in flight published after its release"
+        )
+        if model.holders:
+            event("a name joined a held lease")
+        model.holders.add(name)
         if not operation.lost:
             self.known_refs.append(lease.lease_ref)
 
@@ -464,22 +458,19 @@ class LeaseServiceMachine(RuleBasedStateMachine):
     # Operations.
 
     @rule(
-        name=st.one_of(st.none(), st.sampled_from(NAMES), st.sampled_from(NAMES[:2])),
+        name=st.one_of(st.sampled_from(NAMES), st.sampled_from(NAMES[:2])),
         attempt=st.sampled_from((1, 1, 1, 2)),
         lost=st.booleans(),
         hold_start=st.booleans(),
         use=st.booleans(),
     )
-    def acquire(
-        self, name: str | None, attempt: int, lost: bool, hold_start: bool, use: bool
-    ) -> None:
+    def acquire(self, name: str, attempt: int, lost: bool, hold_start: bool, use: bool) -> None:
         self.hold_starts = hold_start
         issued_under = None
-        if name is not None:
-            if name in self.first_sent_under:
-                issued_under = self.first_sent_under[name]
-            else:
-                self.first_sent_under[name] = self.heard
+        if name in self.first_sent_under:
+            issued_under = self.first_sent_under[name]
+        else:
+            self.first_sent_under[name] = self.heard
         operation = self._launch(
             "acquire",
             self.service.acquire(
@@ -569,17 +560,12 @@ class LeaseServiceMachine(RuleBasedStateMachine):
     def release(self, data: st.DataObject, lost: bool, racing_start: bool, retry: bool) -> None:
         # The caller releases only names it sent, under the token it sent them under.
         name = data.draw(st.sampled_from(sorted(self.first_sent_under)))
-        keep = (
-            data.draw(st.one_of(st.none(), st.sampled_from(self.known_refs)))
-            if self.known_refs
-            else None
-        )
-        self._release_once(name, keep, lost=lost, racing_start=racing_start)
+        self._release_once(name, lost=lost, racing_start=racing_start)
         if retry:
             # The retry a lost or retryable answer is followed by.
-            self._release_once(name, keep, lost=False, racing_start=False)
+            self._release_once(name, lost=False, racing_start=False)
 
-    def _release_once(self, name: str, keep: str | None, *, lost: bool, racing_start: bool) -> None:
+    def _release_once(self, name: str, *, lost: bool, racing_start: bool) -> None:
         fenced = frozenset(
             operation.id
             for operation in self.operations
@@ -601,11 +587,8 @@ class LeaseServiceMachine(RuleBasedStateMachine):
                 runtime.start_gate.set()
         operation = self._launch(
             "release",
-            service.release_acquisition(
-                name, keep_lease_ref=keep, issued_under=self.first_sent_under[name]
-            ),
+            service.release_acquisition(name, issued_under=self.first_sent_under[name]),
             name=name,
-            keep_lease_ref=keep,
             lost=lost,
             fenced=fenced,
             admitted=admitted,
@@ -620,7 +603,7 @@ class LeaseServiceMachine(RuleBasedStateMachine):
         if not refused_for_room:
             self.released_at.setdefault((self.instance, name), (self.clock[0], admitted))
             self.fenced_operations |= fenced
-        self._check_ends(before, released=name, keep=keep, effective=not refused_for_room)
+        self._check_ends(before, released=name, effective=not refused_for_room)
         if not refused_for_room:
             for model in self.leases.values():
                 model.holders.discard(name)
@@ -631,7 +614,6 @@ class LeaseServiceMachine(RuleBasedStateMachine):
         *,
         closed_by: str | None = None,
         released: str | None = None,
-        keep: str | None = None,
         effective: bool = True,
     ) -> None:
         """A lease ends only by its expiry, its reference, or its last holder's release."""
@@ -643,8 +625,6 @@ class LeaseServiceMachine(RuleBasedStateMachine):
                 continue
             assert released is not None and effective, f"{lease_ref} ended with no cause"
             assert model.holders <= {released}, f"release of {released} ended a held lease"
-            assert not model.unnamed, f"release of {released} ended an unnamed caller's lease"
-            assert keep != lease_ref, f"release of {released} ended the lease it was told to keep"
             event("a release ended the lease its last holder held")
         for lease_ref in before - after:
             self.leases[lease_ref].ended = True
@@ -654,12 +634,9 @@ class LeaseServiceMachine(RuleBasedStateMachine):
         for lease_ref in before & after:
             model = self.leases[lease_ref]
             # The last holder's release ends the lease it holds.
-            assert not (
-                model.holders == {released}
-                and not model.unnamed
-                and keep != lease_ref
-                and model.expires_at > now
-            ), f"release of {released} left the lease it alone held"
+            assert not (model.holders == {released} and model.expires_at > now), (
+                f"release of {released} left the lease it alone held"
+            )
 
     @precondition(lambda self: any(not op.task.done() for op in self.operations))
     @rule(data=st.data())

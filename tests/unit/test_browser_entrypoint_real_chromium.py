@@ -1,5 +1,6 @@
 """A portal's root signs out, while its verified dashboard accepts the saved session."""
 
+import secrets
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
@@ -87,6 +88,7 @@ async def test_verified_dashboard_avoids_logout_across_fresh_browsers(tmp_path: 
                     run_id=RUN_ID,
                     attempt_number=attempt,
                     deadline_at=datetime.now(UTC) + timedelta(minutes=2),
+                    acquisition_id=secrets.token_urlsafe(32),
                 )
                 try:
                     page = await service.sessions.navigate(lease.lease_ref, site.origin)

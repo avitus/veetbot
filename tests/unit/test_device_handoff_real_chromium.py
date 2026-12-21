@@ -276,6 +276,7 @@ async def test_a_handed_off_session_is_verified_sealed_and_used_by_a_lease(
             run_id=RUN_ID,
             attempt_number=1,
             deadline_at=datetime.now(UTC) + timedelta(minutes=5),
+            acquisition_id=secrets.token_urlsafe(32),
         )
         try:
             lesson = await service.sessions.navigate(lease.lease_ref, site.url("/learn"))
@@ -453,6 +454,7 @@ async def test_a_lease_reads_a_site_that_refuses_headless_browsers(tmp_path: Pat
             run_id=RUN_ID,
             attempt_number=1,
             deadline_at=datetime.now(UTC) + timedelta(minutes=5),
+            acquisition_id=secrets.token_urlsafe(32),
         )
         try:
             home = await service.sessions.navigate(lease.lease_ref, site.url("/"))
@@ -618,6 +620,7 @@ async def test_a_pending_image_does_not_prevent_the_site_from_verifying_the_sess
                 run_id=RUN_ID,
                 attempt_number=1,
                 deadline_at=datetime.now(UTC) + timedelta(minutes=5),
+                acquisition_id=secrets.token_urlsafe(32),
             )
             try:
                 lesson = await service.sessions.navigate(lease.lease_ref, site.url("/learn"))
@@ -759,6 +762,7 @@ async def test_verification_waits_for_the_sites_delayed_session_decision(
                 run_id=RUN_ID,
                 attempt_number=1,
                 deadline_at=datetime.now(UTC) + timedelta(minutes=5),
+                acquisition_id=secrets.token_urlsafe(32),
             )
             try:
                 lesson = await service.sessions.navigate(lease.lease_ref, site.url("/learn"))
