@@ -1287,7 +1287,10 @@ paths, named consequences and other non-browser tools remain excluded.
 any other tool, each separately checked, in the
 configured owner's interactive chat. Both the worker and the browser apply
 `navigation_only` to clicks on links, tabs and paging or expansion buttons.
-They exclude forms, typing, downloads and named consequences. Only this
+They exclude forms, typing, downloads and named consequences. The owner's
+reply in a chat a schedule started counts as their interactive chat; the
+schedule's own run does not
+([ADR-0389](../adr/0389-contained-actions-follow-the-owners-request.md)). Only this
 constraint admits the exact inert anchor placeholders listed in the ADR.
 The runtime also limits routed requests to GET and HEAD, blocks pings and
 checks fetch and XHR against the document fence during the action, at the

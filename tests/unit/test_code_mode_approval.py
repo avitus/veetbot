@@ -15,6 +15,7 @@ from uuid import UUID
 
 import pytest
 
+from agent_core.application.script_request_grants import OwnerChatScriptAuthorizer
 from agent_core.bootstrap import build
 from agent_core.domain.approvals import ApprovalResolutionType
 from agent_core.domain.execution import SANDBOX_RUN_CODE_TOOL_NAME
@@ -31,7 +32,7 @@ from agent_core.domain.policies import SideEffectClass, TrustLevel
 from agent_core.domain.runs import Run, RunCheckpoint, RunStatus
 from agent_core.tools.executor import _argument_trust
 from agent_core.tools.registry import RegisteredTool, StaticToolRegistry
-from tests.contract.support import NOW
+from tests.contract.support import NOW, networked_sandbox
 from tests.unit.test_code_mode import _Probe, _spec
 from tests.unit.test_code_mode_budget import _RUN_CODE, _Script, _turn
 from tests.unit.test_reply_attachments import _settings
@@ -42,7 +43,11 @@ _OUTSIDE_READ = _spec("demo.outside", output_trust=TrustLevel.EXTERNAL_UNTRUSTED
 
 
 async def _submit(
-    tmp_path: Path, turns: list[ScriptedTurn], tools: list[Any]
+    tmp_path: Path,
+    turns: list[ScriptedTurn],
+    tools: list[Any],
+    *,
+    config_dir: Path | None = None,
 ) -> tuple[Run, int, list[bool]]:
     """Run to the end, granting what is asked.
 
@@ -54,7 +59,7 @@ async def _submit(
     )
     untrusted: list[bool] = []
     async with build(
-        settings=replace(_settings(tmp_path), code_mode_enabled=True),
+        settings=replace(_settings(tmp_path), config_dir=config_dir, code_mode_enabled=True),
         script=model,
         enabled_tools=[tool.spec.name for tool in tools],
     ) as built:
@@ -145,6 +150,43 @@ async def test_a_second_script_runs_after_the_first_has_returned_output(
     # A script's output may carry whatever its tools returned.
     assert (asked, untrusted) == (0, [])
     assert script.steps == [1, 2]
+
+
+async def test_a_script_after_an_outside_read_asks_where_the_sandbox_has_a_network(
+    tmp_path: Path,
+) -> None:
+    """ADR-0389: with a network the script itself could send what the turn read."""
+    outside = _Probe(_OUTSIDE_READ)
+    script = _Script(_RUN_CODE, [[]])
+
+    _, asked, untrusted = await _submit(
+        tmp_path,
+        [_turn(("demo.outside", "read")), _turn((SANDBOX_RUN_CODE_TOOL_NAME, "script"))],
+        [script, outside],
+        config_dir=networked_sandbox(tmp_path),
+    )
+
+    assert (asked, untrusted) == (1, [True])
+
+
+@pytest.mark.parametrize(
+    ("deployment", "composed"),
+    [("shipped", True), ("networked_sandbox", False), ("separate_approver", False)],
+)
+async def test_the_sandbox_rule_exists_only_offline_and_where_the_owner_approves(
+    tmp_path: Path, deployment: str, composed: bool
+) -> None:
+    config_dir: Path | None = None
+    if deployment == "networked_sandbox":
+        config_dir = networked_sandbox(tmp_path)
+    elif deployment == "separate_approver":
+        config_dir = tmp_path / "configuration"
+        (config_dir / "policy").mkdir(parents=True)
+        (config_dir / "policy" / "default.yaml").write_text("self_approval:\n  enabled: false\n")
+    async with build(settings=replace(_settings(tmp_path), config_dir=config_dir)) as built:
+        standing = built.tool_pipeline._standing_authorizer
+        authorizers = getattr(standing, "_authorizers", ())
+    assert any(isinstance(item, OwnerChatScriptAuthorizer) for item in authorizers) is composed
 
 
 async def test_another_sandbox_tool_still_asks_for_what_the_model_wrote(

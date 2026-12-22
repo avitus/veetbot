@@ -260,6 +260,9 @@ page summarizes and does not claim a milestone complete.
   owner's own message starts without a card, also after the turn has read
   outside content (decision 14). A page can therefore shape a script the owner
   does not see first; what it can change is still limited by the checks above.
+  `sandbox.run_command` and `artifact.build` follow the same rule. It holds only
+  while the sandbox's egress mode is `deny`; with a network the card remains
+  (ADR-0389).
 - A schedule's scripts can be approved once, at setup (ADR-0342 decision 13),
   behind the default-off `AGENT_SCHEDULE_SCRIPTS_ENABLED`. The approval is
   stored on the schedule revision and shown on the setup card. In that

@@ -295,6 +295,8 @@ The owner prefers no new external dependency unless one is necessary.
       authorizer and its offer are removed. A card stored with an offer
       before this change can still be resolved with `approve_for_request`
       while it is pending. That approves the script on the card.
+    - ADR-0389 extends this to `sandbox.run_command` and `artifact.build`, and
+      limits it to a sandbox with no network.
 
 ## Implementation status
 

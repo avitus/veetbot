@@ -394,6 +394,57 @@ async def test_saving_what_was_read_keeps_only_navigation_for_the_next_entry(
         assert result.reason_code == "browser.research.turn_not_browser_only"
 
 
+@pytest.mark.parametrize("opened_by", ["principal", "scheduler"])
+async def test_the_owners_reply_in_a_scheduled_chat_can_open_links_after_a_script(
+    opened_by: str,
+) -> None:
+    """ADR-0389: who wrote the request decides, not who started the chat. The
+    schedule's own run keeps the narrower rule ADR-0386 gave it."""
+    from tests.unit.test_browser_task_grant_authorizer import PROFILE
+
+    h = await harness(
+        page=snapshot(role="link", name="34m"),
+        metadata={"browser_profile_id": str(PROFILE), "schedule_id": str(UUID(int=9))},
+        with_grant=False,
+    )
+    principal = owner().model_copy(update={"scopes": {"browser.profile.read", "approval.resolve"}})
+    current = run()
+    async with h.uow_factory() as uow:
+        await uow.runs.create(current)
+        seed = await uow.events.append(
+            NewEvent(
+                session_id=SESSION,
+                run_id=RUN,
+                event_type="user.message.created",
+                actor_type=opened_by,
+                actor_id=principal.principal_id,
+                payload={"content": "What is new in my feed?"},
+            )
+        )
+    result = await BrowserResearchAuthorizer(
+        bookkeeping_owner=owner(),
+        provider=h.provider,
+        uow_factory=h.uow_factory,
+        policy=h.policy,
+        now=lambda: WHEN,
+    ).authorize(
+        action=proposed(),
+        decision=decision(),
+        principal=principal,
+        run=current.model_copy(update={"seed_event_sequence": seed.sequence}),
+        agent_version=current.agent_version,
+        action_deadline=WHEN + timedelta(seconds=30),
+        turn=AuthorizationTurn(
+            newest_user_trust=TrustLevel.USER,
+            tool_names=frozenset({"browser.observe", "sandbox.run_code"}),
+        ),
+    )
+    assert result.allowed is (opened_by == "principal"), result.reason_code
+    if result.allowed:
+        assert result.dispatch_constraint is not None
+        assert result.dispatch_constraint.navigation_only
+
+
 @pytest.mark.parametrize("page_kind", ["unknown_button", "card", "older_service"])
 @pytest.mark.parametrize("mixed_read", [True, False])
 async def test_a_navigation_refusal_is_stored_in_words_an_earlier_release_reads(

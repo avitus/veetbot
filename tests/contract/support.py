@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from datetime import UTC, datetime
+from pathlib import Path
 from typing import Any, cast
 from uuid import UUID
 
@@ -168,3 +169,13 @@ def tool_context() -> ToolExecutionContext:
 
 def ids() -> SequenceIdFactory:
     return SequenceIdFactory()
+
+
+def networked_sandbox(tmp_path: Path) -> Path:
+    """Operator configuration that lets the sandbox reach one public host."""
+    document = tmp_path / "configuration" / "sandbox" / "limits.yaml"
+    document.parent.mkdir(parents=True)
+    document.write_text(
+        "egress:\n  mode: allowlist\n  destinations:\n    - {host: example.com, ports: [443]}\n"
+    )
+    return document.parents[1]

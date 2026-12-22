@@ -5668,9 +5668,11 @@ async def _compose(
                     explicit_call_owner=principal if ruleset.self_approval_enabled else None,
                 )
             )
-        if settings.code_mode_enabled:
-            # ADR-0342 decision 14: a script in the owner's own turn needs no card.
+        if ruleset.self_approval_enabled and egress.mode is EgressMode.DENY:
+            # ADR-0342 decision 14 and ADR-0389: code the owner's own turn asks for
+            # needs no card while the sandbox cannot send what the turn read.
             standing_authorizers.append(OwnerChatScriptAuthorizer(uow_factory=uow_factory))
+        if settings.code_mode_enabled:
             # ADR-0342 decision 13: a schedule's scripts, approved once at setup.
             standing_authorizers.append(ScheduleScriptAuthorizer(uow_factory=uow_factory))
         standing_authorizer = (

@@ -26,13 +26,17 @@ from agent_core.domain.policies import (
     TrustLevel,
 )
 from agent_core.domain.runs import Run, RunKind
-from agent_core.domain.sessions import SESSION_SCHEDULE_ID_METADATA_KEY, Session
+from agent_core.domain.sessions import Session
 from agent_core.ports.determinism import Clock
 from agent_core.ports.persistence import RepositoryUnitOfWork, UnitOfWorkFactory
 
 OWNER_CHAT_SCRIPT_AUTHORIZATION_KIND = "owner_chat_script"
 OWNER_CHAT_SCRIPT_AUTHORIZED_REASON = "script.owner_chat.authorized"
 NO_OWNER_CHAT_SCRIPT = "script.owner_chat.not_covered"
+# ADR-0389: every tool that runs code in the sandbox is contained the same way.
+_SANDBOX_CODE_TOOLS = frozenset(
+    {SANDBOX_RUN_CODE_TOOL_NAME, "sandbox.run_command", "artifact.build"}
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -48,10 +52,12 @@ def script_card_is_covered(tool_name: str, decision: PolicyDecision) -> bool:
     because the turn has read outside content. A profile that asks before any
     code execution keeps asking."""
 
+    return tool_name == SANDBOX_RUN_CODE_TOOL_NAME and _asked_for_outside_content(decision)
+
+
+def _asked_for_outside_content(decision: PolicyDecision) -> bool:
     return (
-        tool_name == SANDBOX_RUN_CODE_TOOL_NAME
-        and decision.decision is PolicyDecisionType.REQUIRE_APPROVAL
-        and decision.untrusted_escalation
+        decision.decision is PolicyDecisionType.REQUIRE_APPROVAL and decision.untrusted_escalation
     )
 
 
@@ -71,7 +77,11 @@ async def owner_request(
 
 
 class OwnerChatScriptAuthorizer:
-    """Start a script in a turn the owner opened, whatever the turn has read."""
+    """Start sandbox code in a turn the owner opened, whatever the turn has read.
+
+    Composed only while the sandbox has no network and the owner may resolve
+    their own approvals (ADR-0389).
+    """
 
     def __init__(self, *, uow_factory: UnitOfWorkFactory) -> None:
         """Keep the store that says whose chat and whose run this is."""
@@ -98,7 +108,8 @@ class OwnerChatScriptAuthorizer:
         del agent_version, action_deadline
         denied = StandingAuthorization(allowed=False, reason_code=NO_OWNER_CHAT_SCRIPT)
         if (
-            not script_card_is_covered(action.name, decision)
+            action.name not in _SANDBOX_CODE_TOOLS
+            or not _asked_for_outside_content(decision)
             or run.kind is not RunKind.INTERACTIVE
             or run.parent_run_id is not None
             or run.tenant_id != principal.tenant_id
@@ -116,13 +127,8 @@ class OwnerChatScriptAuthorizer:
                 principal.principal_id,
             ):
                 return denied
-            metadata = {
-                key: value
-                for key, value in session.metadata.items()
-                if key != SESSION_SCHEDULE_ID_METADATA_KEY
-            }
             if (
-                not session_is_owner_chat(metadata)
+                not session_is_owner_chat(session.metadata, owner_opened_run=True)
                 or await uow.schedule_occurrences.get_by_run(run.id) is not None
             ):
                 return denied

@@ -3124,12 +3124,16 @@ one approval per request of decision 11:
   approval below governs it.
 - Each use is recorded on `tool.call.authorized` with
   `authorization_kind: "owner_chat_script"` and the run id.
-- It covers starting a script. It never covers a call a script makes, a
-  profile that asks before any code execution, or `sandbox.run_command`.
+- It covers starting a script. It never covers a call a script makes or a
+  profile that asks before any code execution.
+- [ADR-0389](../adr/0389-contained-actions-follow-the-owners-request.md)
+  extends it to `sandbox.run_command` and `artifact.build`.
 - No new card carries an offer for scripts. A card stored with
   `script_request_grant_offer` before this change can still be resolved with
   `approve_for_request` while it is pending, which approves that script.
-- The authorizer is composed only while `AGENT_CODE_MODE_ENABLED` is on.
+- The authorizer is composed only while the sandbox's `egress.mode` is `deny`
+  and the profile allows self-approval. With a network, a script could send
+  what the turn read, so the card remains.
 
 `tests/unit/test_code_mode_approval.py` covers scripts after outside content
 and a change that still asks. `tests/unit/test_script_request_grant.py` covers

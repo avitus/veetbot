@@ -2220,7 +2220,9 @@ a turn the owner opened needs no approval, whatever the turn has read
 (ADR-0342 decision 14, the owner's decision of 2026-12-22). A script in a turn
 someone else opened asks, and so does one in a schedule's own run unless the
 schedule was approved for scripts.
-`sandbox.run_command` has no such rule and asks for whatever the model wrote.
+`sandbox.run_command` and `artifact.build` follow the same rule in the owner's
+turn, and the rule holds only while the sandbox has no network
+([ADR-0389](../adr/0389-contained-actions-follow-the-owners-request.md)).
 [tool-system.md](tool-system.md) states the rule. The tool is registered only
 when `AGENT_CODE_MODE_ENABLED` is on. On, it takes the place of
 `sandbox.run_command` in Chat's configured tools; the command tool stays

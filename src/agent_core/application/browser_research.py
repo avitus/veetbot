@@ -188,7 +188,7 @@ class BrowserResearchAuthorizer:
             and owned_by(self._bookkeeping_owner, principal)
             and "approval.resolve" in principal.scopes
             and seed.actor_type == "principal"
-            and session_is_owner_chat(session.metadata)
+            and session_is_owner_chat(session.metadata, owner_opened_run=True)
         ):
             return _refused("turn_not_browser_only")
         covered = task_grant_coverage(

@@ -268,15 +268,16 @@ async def world(
 # Starting a script.
 
 
+@pytest.mark.parametrize("tool", [SCRIPT, "sandbox.run_command", "artifact.build"])
 @pytest.mark.parametrize("chat", ["own_chat", "chat_a_schedule_opened"])
-async def test_a_script_in_the_owners_turn_starts_without_a_card(chat: str) -> None:
+async def test_a_script_in_the_owners_turn_starts_without_a_card(chat: str, tool: str) -> None:
     # The owner's follow-up in a schedule's chat is the owner's request, not
     # the schedule's run: "Rerun the briefing" asked three times on 2026-12-22.
     subject = await world(
         metadata={"schedule_id": str(UUID(int=7))} if chat == "chat_a_schedule_opened" else None
     )
 
-    result = await subject.authorize()
+    result = await subject.authorize(tool)
 
     assert result.allowed, result.reason_code
     assert result.authorization_kind == OWNER_CHAT_SCRIPT_AUTHORIZATION_KIND
@@ -326,7 +327,7 @@ async def test_every_other_script_still_needs_its_own_authority(case: str) -> No
         subject.uow_factory = linked_to_a_schedule(subject.uow_factory)
 
     result = await subject.authorize(
-        "sandbox.run_command" if case == "other_tool" else SCRIPT,
+        "sandbox.other" if case == "other_tool" else SCRIPT,
         run_update=run_update,
         turn=turn,
         made=made,

@@ -1802,3 +1802,19 @@ highlight reel request for new private draft rows and one preview on the paired 
 [ADR-0377](../adr/0377-automatic-footage-catalog.md) includes private metadata
 writes to the Mac's operator-paired catalog in that job. The standalone catalog
 method inherits the connector's write approval.
+
+### Contained actions (ADR-0389)
+
+[ADR-0389](../adr/0389-contained-actions-follow-the-owners-request.md)
+sets two rules for work that changes nothing outside the run:
+
+- `sandbox.run_code`, `sandbox.run_command` and `artifact.build` start without
+  a card in the owner's own turn when outside content is the only reason to
+  ask. The rule exists only while `sandbox/limits.yaml` sets
+  `egress.mode: deny` and the profile allows self-approval. Every call a script
+  makes is decided under its own trust, so a write, a send or a delete asks.
+- `workspace.write_text`, MagicPath canvas reads and ADR-0386 navigation test
+  who wrote the message that opened the run, read from the run's seed event. An
+  owner's reply in a chat a schedule started qualifies. A run the schedule
+  opened does not. Sends, calls, mailbox changes, record tables and job
+  changes do not use this rule.

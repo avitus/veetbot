@@ -61,7 +61,9 @@ class JobRequestGrantResolution:
     clock: Clock
 
 
-def run_allows_job_request_grant(run: Run, session: Session, principal: Principal) -> bool:
+def run_allows_job_request_grant(
+    run: Run, session: Session, principal: Principal, *, owner_opened_run: bool = False
+) -> bool:
     """A top-level interactive run of the principal's own chat."""
 
     return (
@@ -70,7 +72,7 @@ def run_allows_job_request_grant(run: Run, session: Session, principal: Principa
         and run.tenant_id == principal.tenant_id
         and (session.tenant_id, session.principal_id)
         == (principal.tenant_id, principal.principal_id)
-        and session_is_owner_chat(session.metadata)
+        and session_is_owner_chat(session.metadata, owner_opened_run=owner_opened_run)
     )
 
 
