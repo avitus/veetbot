@@ -11,6 +11,7 @@ from sqlalchemy.util.concurrency import greenlet_spawn
 
 from agent_core.adapters.persistence.database import create_engine
 from agent_core.config import DeploymentMode
+from agent_core.observability.journal import journal_failure
 from agent_core.observability.logging import configure_logging
 from tests.unit.test_logging import restored_logging as restored_logging
 
@@ -139,4 +140,27 @@ async def test_asyncpg_pool_termination_logging(
         ), "expected closed asyncpg cancellation"
     else:
         assert event["level"] == "error"
-        assert str(event["event"]).startswith("Exception terminating connection")
+        assert event["event"] == "Exception terminating connection"
+
+    row = {
+        **event,
+        "tenant_id": "local",
+        "run_id": "00000000-0000-4000-8000-000000000042",
+        "release_id": "20261210-160616-2d8462a",
+    }
+    failure = journal_failure(json.dumps(row).encode(), "local")
+    if cancel and confirm_close:
+        assert failure is None
+    elif cancel:
+        assert failure and failure.event == "asyncpg_termination_cancelled"
+        for change in (
+            {"termination_adapter": None},
+            {"termination_adapter": "other"},
+            {"logger": "other"},
+            {"error_class": "RuntimeError"},
+            {"event": "other"},
+        ):
+            other = journal_failure(json.dumps({**row, **change}).encode(), "local")
+            assert other and other.event == "service_error"
+    else:
+        assert failure and failure.event == "service_error"

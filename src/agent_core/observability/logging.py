@@ -185,6 +185,7 @@ def configure_logging(
         replacement = logging.makeLogRecord(vars(record))
         replacement.msg = "Exception terminating connection"
         replacement.args = ()
+        vars(replacement).pop("termination_adapter", None)
         args = record.args
         if not isinstance(args, tuple) or len(args) != 1:
             return replacement
@@ -198,6 +199,8 @@ def configure_logging(
             or adapter_type.__name__ != "AsyncAdapt_asyncpg_connection"
         ):
             return replacement
+        # Preserve adapter identity for journal investigation even if closure is unknown.
+        vars(replacement)["termination_adapter"] = "asyncpg"
         try:
             driver = getattr(adapted, "driver_connection", None)
             if driver is None or driver.is_closed() is not True:

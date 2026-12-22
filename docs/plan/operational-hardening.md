@@ -585,6 +585,12 @@ fixed wording for completed, failed or unresolved linked runs. Repeated checks
 of that fingerprint on that release deliver once. The CLI can recompute current
 observations and the chat can read the initial findings through `run.inspect`.
 
+For asyncpg termination cancellations, the pool log records the adapter name
+without the connection representation. Only a confirmed close lowers the event
+to a warning. The journal recognizes unconfirmed cancellations by the pool
+logger, error class, termination message and adapter name. It also recognizes
+the earlier message format. Replay eligibility checks stay the same.
+
 ## MCP cleanup sandbox replay (ADR-0370)
 
 The separate opt-in replay service selects one pending investigation for the
