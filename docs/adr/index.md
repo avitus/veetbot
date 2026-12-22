@@ -60,7 +60,7 @@ title: Architecture Decisions
 - [ADR-0385: Hosted Linux jobs run on CircleCI gen 2 resource classes (Proposed)](0385-hosted-linux-jobs-run-on-gen2-classes.md)
 - [ADR-0386: Keep navigation available during an owner’s read-only request (Proposed)](0386-owner-read-navigation.md)
 - [ADR-0387: A started browser acquisition outlives the tool call that began it (Proposed)](0387-acquisition-outlives-its-tool-call.md)
-- [ADR-0388: A lease check decides on the account a page shows, not on network quiet (Proposed)](0388-lease-check-decides-on-the-account.md)
+- [ADR-0388: The account shown decides when a page never goes quiet (Accepted)](0388-account-decides-on-a-busy-page.md)
 
 ADRs record deliberate architectural decisions. They are canonical Markdown. A
 material architectural change requires a new ADR; requirements in the

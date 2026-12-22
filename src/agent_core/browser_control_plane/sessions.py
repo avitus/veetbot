@@ -66,9 +66,9 @@ MAXIMUM_LEASE_LIFETIME_SECONDS = MAXIMUM_BROWSER_LEASE_LIFETIME_SECONDS
 AUTHENTICATION_CEREMONY_SECONDS = 5 * 60
 # A device handoff's two verification loads end within this budget (ADR-0128).
 DEVICE_VERIFICATION_SECONDS = 30.0
-# How long a lease check waits for the page's requests before it decides on the
-# account the page shows (ADR-0388). A live feed may keep one open for good.
-LEASE_SETTLE_SECONDS = 3.0
+# How long a configured site's signed-in page may load before the account it shows
+# decides (ADR-0388). A live feed may keep a request open for good.
+ACCOUNT_SETTLE_SECONDS = 3.0
 _ACCOUNT_POLL_SECONDS = 0.5
 # The signed-out control stops looking for a sign-in form this long before the
 # check's limit, which leaves the time to read the session it is checking (ADR-0297).
@@ -712,7 +712,7 @@ class HostedProfileSessionService:
                 evidence = await runtime.load_page_evidence(
                     definition.origin + definition.protected_path,
                     on_stage=load.enter,
-                    settle_seconds=LEASE_SETTLE_SECONDS,
+                    settle_seconds=ACCOUNT_SETTLE_SECONDS,
                 )
                 # Until the account shows, a busy page is still settling.
                 load.enter(
@@ -724,11 +724,7 @@ class HostedProfileSessionService:
                     not evidence.on_allowed_origin
                     or evidence.challenge_visible
                     or evidence.security_challenge_seen
-                    or not await (
-                        self._confirms_site(definition, runtime)
-                        if evidence.settled
-                        else self._confirms_busy_site(definition, runtime)
-                    )
+                    or not await self._confirms_loaded_site(definition, runtime, evidence)
                 ):
                     raise BrowserProviderError(
                         "tool.browser.authentication_required", retryable=False
@@ -1608,7 +1604,12 @@ class HostedProfileSessionService:
         loads = [
             asyncio.create_task(
                 _page_evidence(
-                    signed_in, material, origins, page, _VerificationLoad("with_session")
+                    signed_in,
+                    material,
+                    origins,
+                    page,
+                    _VerificationLoad("with_session"),
+                    settle_seconds=_settle_limit(definition),
                 )
             ),
             asyncio.create_task(
@@ -1669,7 +1670,7 @@ class HostedProfileSessionService:
         if (
             not with_session.on_allowed_origin
             or with_session.challenge_visible
-            or not await self._confirms_site(definition, signed_in)
+            or not await self._confirms_loaded_site(definition, signed_in, with_session)
         ):
             raise DeviceSessionRejected("session_unconfirmed")
         if (
@@ -1685,6 +1686,17 @@ class HostedProfileSessionService:
     ) -> bool:
         observation = await runtime.observe()
         return definition.confirms(observation, runtime.facts(observation.revision))
+
+    async def _confirms_loaded_site(
+        self,
+        definition: BrowserSiteVerification,
+        runtime: BrowserSessionRuntime,
+        evidence: BrowserPageEvidence,
+    ) -> bool:
+        """Whether a signed-in load shows the account, however its requests ended."""
+        if evidence.settled:
+            return await self._confirms_site(definition, runtime)
+        return await self._confirms_busy_site(definition, runtime)
 
     async def _confirms_busy_site(
         self, definition: BrowserSiteVerification, runtime: BrowserSessionRuntime
@@ -1899,7 +1911,16 @@ class HostedProfileSessionService:
         began = clock()
         limit = began + self._verification_seconds
         loads = [
-            asyncio.create_task(_page_evidence(signed_in, material, origins, page, progress[0])),
+            asyncio.create_task(
+                _page_evidence(
+                    signed_in,
+                    material,
+                    origins,
+                    page,
+                    progress[0],
+                    settle_seconds=_settle_limit(definition),
+                )
+            ),
             asyncio.create_task(
                 _page_evidence(
                     signed_out,
@@ -1921,6 +1942,7 @@ class HostedProfileSessionService:
                     await self._verify_page_pair(
                         definition, signed_in, signed_out, with_session, without_session, page
                     )
+                    progress[0].finished = True
                     sealed = await signed_in.storage_state()
             except DeviceSessionRejected:
                 raise
@@ -2275,19 +2297,26 @@ async def _page_evidence(
     progress: _VerificationLoad,
     *,
     challenge_deadline: float | None = None,
+    settle_seconds: float | None = None,
 ) -> BrowserPageEvidence:
     try:
         # Both loads use the browser a lease will use, so the control is fair (ADR-0145).
         runtime.set_interactive_authentication()
         await runtime.start(material, origins, headed=True)
         evidence = await runtime.load_page_evidence(
-            url, on_stage=progress.enter, challenge_deadline=challenge_deadline
+            url,
+            on_stage=progress.enter,
+            challenge_deadline=challenge_deadline,
+            settle_seconds=settle_seconds,
         )
     except Exception:
         # The deadline arrives as a cancellation, which is not a failure of this load.
         progress.failed = True
         raise
-    progress.finished = True
+    # A busy page is still settling until its account shows (ADR-0388).
+    progress.finished = evidence.settled
+    if not evidence.settled:
+        progress.enter(BrowserVerificationStage.SETTLE)
     return evidence
 
 
@@ -2319,6 +2348,15 @@ def _control_deadline(definition: BrowserSiteVerification | None, limit: float) 
     a challenge, so a form found by waiting would excuse the markers (ADR-0297).
     """
     return None if definition is not None else limit - SIGNED_OUT_CONTROL_RESERVE_SECONDS
+
+
+def _settle_limit(definition: BrowserSiteVerification | None) -> float | None:
+    """How long a signed-in copy waits for its requests; only an account ends it early.
+
+    The signed-out control always waits for every request, so a page read too soon
+    can never pass for one that does not show the account (ADR-0388).
+    """
+    return None if definition is None else ACCOUNT_SETTLE_SECONDS
 
 
 def _limit_of(budget: asyncio.Timeout) -> float:

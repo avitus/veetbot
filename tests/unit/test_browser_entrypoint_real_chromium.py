@@ -124,8 +124,10 @@ async def test_verified_dashboard_avoids_logout_across_fresh_browsers(tmp_path: 
             assert portal.root_visits == 0
 
 
-async def test_a_lease_opens_on_a_dashboard_that_keeps_a_request_open(tmp_path: Path) -> None:
-    """ADR-0388: the account on show opens the lease, though the page never goes quiet."""
+async def test_a_dashboard_that_keeps_a_request_open_signs_in_and_leases(
+    tmp_path: Path,
+) -> None:
+    """ADR-0388: the account on show decides both, though the page never goes quiet."""
 
     require_real_browser()
     portal = PatientPortal()
@@ -135,12 +137,12 @@ async def test_a_lease_opens_on_a_dashboard_that_keeps_a_request_open(tmp_path: 
             site, tmp_path / "profiles", verification=portal_catalog(site.origin)
         ) as service,
     ):
-        response, _ = await hand_off(
-            service, cookie=await signed_in_cookie(portal), confirmed_path="/MHO/Home"
-        )
-        assert response.status_code == 200, response.text
         portal.keeps_a_request_open = True
         try:
+            response, _ = await hand_off(
+                service, cookie=await signed_in_cookie(portal), confirmed_path="/MHO/Home"
+            )
+            assert response.status_code == 200, response.text
             async with asyncio.timeout(25):
                 lease = await service.sessions.acquire(
                     PROFILE_ID,
@@ -151,7 +153,7 @@ async def test_a_lease_opens_on_a_dashboard_that_keeps_a_request_open(tmp_path: 
                     deadline_at=datetime.now(UTC) + timedelta(minutes=2),
                     acquisition_id=secrets.token_urlsafe(32),
                 )
-            assert portal.live_requests == 1
+            assert portal.live_requests == 2
             page = await service.sessions.navigate(lease.lease_ref, site.origin)
             assert "Welcome, Fixture Patient!" in page.text
             await service.sessions.close(lease.lease_ref)

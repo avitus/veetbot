@@ -11,7 +11,7 @@ from pydantic import ValidationError
 
 from agent_core.browser_control_plane.configuration import load_profile_service_settings
 from agent_core.browser_control_plane.models import ProfileStoreIntegrityError
-from agent_core.browser_control_plane.sessions import LEASE_SETTLE_SECONDS, DeviceSessionRejected
+from agent_core.browser_control_plane.sessions import ACCOUNT_SETTLE_SECONDS, DeviceSessionRejected
 from agent_core.browser_control_plane.verification import BrowserVerificationCatalog
 from agent_core.domain.browser import (
     BrowserAuthenticationStatus,
@@ -402,9 +402,7 @@ async def acquire_from_a_busy_page(
             acquisition_id=secrets.token_urlsafe(32),
         )
     finally:
-        # Only the lease's own load may stop waiting for the network.
-        assert [runtime.settle_limits for runtime in runtimes[:2]] == [[None], [None]]
-        assert runtimes[2].settle_limits == [LEASE_SETTLE_SECONDS]
+        assert runtimes[2].settle_limits == [ACCOUNT_SETTLE_SECONDS]
     return runtimes, reads
 
 
@@ -475,6 +473,114 @@ async def test_a_busy_page_that_turns_signed_out_is_refused(
 
     with pytest.raises(BrowserProviderError, match="authentication_required"):
         await acquire_from_a_busy_page(tmp_path, monkeypatch, readings=[observed()], later=later)
+
+
+async def sign_in_on_a_busy_page(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    mode: str,
+    *,
+    signed_in_page: BrowserObservation | None = None,
+    later: BrowserPageEvidence | None = None,
+    control_shows_account: bool = False,
+) -> tuple[BrowserAuthenticationStatus, int, list[FakeSessionRuntime], Exception | None]:
+    """Sign in at a site whose signed-in page never goes quiet (ADR-0388)."""
+
+    monkeypatch.setattr(
+        FakeSessionRuntime,
+        "facts",
+        lambda self, revision: private_facts().model_copy(update={"revision": revision}),
+    )
+    scenario = HandoffScenario(
+        with_session=BrowserPageEvidence(
+            on_allowed_origin=True, path="/home", challenge_visible=False, settled=False
+        ),
+        with_observation=signed_in_page or observed(),
+        with_session_later=later,
+    )
+    if control_shows_account:
+        scenario.without_session = None
+        scenario.without_observation = observed()
+    scenario.stages = (BrowserVerificationStage.NAVIGATE, BrowserVerificationStage.SETTLE)
+    lifecycle, sessions, runtimes, _times = services(
+        tmp_path, scenario=scenario, verification=catalog(), verification_seconds=1.5
+    )
+    await provision(lifecycle)
+    writes = record_writes(sessions)
+    refused: Exception | None = None
+    if mode == "device":
+        ceremony_id, capability = await begin_device(sessions)
+        try:
+            await sessions.accept_device_session(ceremony_id, capability, device_handoff())
+        except (DeviceSessionRejected, BrowserProviderError) as exc:
+            refused = exc
+    else:
+        ceremony = await sessions.begin_authentication(
+            PROFILE_ID, principal(), PROVIDER_REF, login_url="https://example.org/login"
+        )
+        ceremony_id = ceremony.id
+        try:
+            await sessions.refresh_authentication(ceremony_id, principal())
+        except (TimeoutError, BrowserProviderError) as exc:
+            refused = exc
+    status = await sessions.authentication_status(ceremony_id, principal())
+    return status.status, len(writes), runtimes, refused
+
+
+@pytest.mark.parametrize("mode", ["device", "remote"])
+async def test_a_sign_in_is_saved_on_the_account_a_busy_page_shows(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: str
+) -> None:
+    """ADR-0388: only the signed-in copy may stop waiting for the network."""
+
+    status, writes, runtimes, _ = await sign_in_on_a_busy_page(tmp_path, monkeypatch, mode)
+
+    assert status is BrowserAuthenticationStatus.READY
+    assert writes == 1
+    limits = [limit for runtime in runtimes for limit in runtime.settle_limits]
+    assert limits == [ACCOUNT_SETTLE_SECONDS, None]
+
+
+@pytest.mark.parametrize("mode", ["device", "remote"])
+@pytest.mark.parametrize("case", ["never_shown", "asks_to_sign_in", "public_page"])
+async def test_a_busy_sign_in_without_proof_saves_nothing(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    mode: str,
+    case: str,
+) -> None:
+    """ADR-0388: no account, a sign-in form or a matching control all fail closed."""
+
+    caplog.set_level(logging.WARNING, logger="agent_core.browser_control_plane.sessions")
+    loading = observed().model_copy(update={"text": "Loading", "elements": ()})
+    status, writes, runtimes, refused = await sign_in_on_a_busy_page(
+        tmp_path,
+        monkeypatch,
+        mode,
+        signed_in_page=loading if case == "never_shown" else None,
+        later=(
+            BrowserPageEvidence(on_allowed_origin=True, path="/home", challenge_visible=True)
+            if case == "asks_to_sign_in"
+            else None
+        ),
+        control_shows_account=case == "public_page",
+    )
+
+    assert status is not BrowserAuthenticationStatus.READY
+    assert writes == 0
+    assert any(runtime.evidence_urls for runtime in runtimes)
+    if mode == "device" and case == "never_shown":
+        assert isinstance(refused, BrowserProviderError)
+        assert [
+            record.args[0]
+            for record in caplog.records
+            if record.msg == "device verification did not finish (%s) after %.1f s"
+            and isinstance(record.args, tuple)
+        ] == ["with_session=settle"]
+    elif mode == "device":
+        assert isinstance(refused, DeviceSessionRejected)
+        assert refused.code == "session_unconfirmed"
 
 
 @pytest.mark.parametrize("mode", ["device", "remote"])

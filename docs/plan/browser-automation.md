@@ -1084,14 +1084,16 @@ watched for at least three seconds longer than the control's page, each from its
 it keeps looking until then, a form or a move away there ends `session_signed_out`, and too
 little time left ends `session_unconfirmed`. A new document on the signed-in copy restarts
 its age. A configured site definition neither waits
-nor looks again (ADR-0297). A fetch or XHR event stream with HTTP 200 and media
+nor looks again (ADR-0297). Its signed-in copy waits at most three seconds for
+its requests, then is read until the configured account shows; its control keeps
+the full wait (ADR-0388). A fetch or XHR event stream with HTTP 200 and media
 type `text/event-stream` instead counts as established when its response
 headers arrive (ADR-0147); its continuing body does not hold the wait open.
 The media type is case-insensitive and may have parameters. An unanswered
 stream, another status or media type, and every ordinary application request
 still wait for completion. A visible sign-in challenge, disallowed origin, or path
 outside the confirmed page is already negative evidence; background work on
-that signed-out page does not hold verification open. A possible signed-in
+that signed-out page does not hold verification open. Without a site definition, a possible signed-in
 page whose application requests never settle fails verification at the
 overall deadline. Request listeners are removed on every
 exit, including cancellation; no request URL or content becomes a diagnostic.
@@ -2298,11 +2300,11 @@ remote sign-in compare isolated signed-in and empty-session loads. A configured
 site must show the intended account and protected state only in the signed-in
 load. Stored configured sessions undergo another protected-page and account
 check within the configured verification budget (30 seconds by default), clamped
-to the remaining lease lifetime, before lease publication. This lease check waits
-at most three seconds for the page's requests. If some are still open, the page is
+to the remaining lease lifetime, before lease publication. This lease check, like the
+signed-in copy of a sign-in, waits at most three seconds for the page's requests. If some are still open, the page is
 read until it shows the exact ready and account evidence, and a sign-in or security
 challenge, another path or another origin refuses it; the budget still bounds the
-whole check (ADR-0388). Sign-in verification keeps the full wait. The enclosing tool/run
+whole check. The signed-out control keeps the full wait (ADR-0388). The enclosing tool/run
 deadlines still apply. Wrong accounts and public-page matches fail closed.
 Lease startup and protected-page verification reserve capacity and exclude other
 acquisitions for that profile without holding the service-wide admission lock.
