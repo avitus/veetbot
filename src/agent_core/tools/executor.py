@@ -434,15 +434,6 @@ def _active_turn_facts(checkpoint: RunCheckpoint) -> AuthorizationTurn:
     return AuthorizationTurn(
         newest_user_trust=newest_user_trust,
         tool_names=frozenset(names),
-        read_only_tools=frozenset(
-            name
-            for name in names
-            if (pinned := checkpoint.pinned_tool_specs.get(name)) is not None
-            and pinned.name == name
-            and pinned.idempotency is IdempotencyClass.READ_ONLY
-            and pinned.side_effect
-            in {SideEffectClass.NONE, SideEffectClass.WORKSPACE_READ, SideEffectClass.NETWORK_READ}
-        ),
         owner_texts=owner_texts,
         conversation_untrusted=conversation_untrusted,
         review_effects=frozenset(review_effects),

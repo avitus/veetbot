@@ -701,10 +701,10 @@ sending an effect. Named consequences, untrusted inputs and denials remain
 excluded. The authorization receipt is independent of compiled policy, like
 existing standing grants; setting the flag to `0` restores ordinary approvals.
 [ADR-0386](../adr/0386-owner-read-navigation.md) preserves navigation in
-owner research after reads. The pinned tool must have `READ_ONLY` idempotency
-and a `NONE`, `WORKSPACE_READ` or `NETWORK_READ` effect. A separately
-authorized code-mode wrapper also qualifies. The browser rechecks the
-narrower click restriction live. Other actions keep their own approvals.
+owner research after any other tool, including a save of what was read. Each
+such tool passes its own policy check, and the click carries nothing from it.
+The browser rechecks the narrower click restriction live. Other actions keep
+their own approvals.
 ADR-0300 scopes the Chase activity-view exception to known read controls and valid
 filter dates on that exact view; bookkeeping does not grant general browser access.
 

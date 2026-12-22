@@ -1284,7 +1284,7 @@ after run bookkeeping; the isolated browser checks the same view and controls
 again and disallows document navigation and pings during that action. Other site
 paths, named consequences and other non-browser tools remain excluded.
 [ADR-0386](../adr/0386-owner-read-navigation.md) permits navigation after
-pinned reads and separately checked `sandbox.run_code` calls in the
+any other tool, each separately checked, in the
 configured owner's interactive chat. Both the worker and the browser apply
 `navigation_only` to clicks on links, tabs and paging or expansion buttons.
 They exclude forms, typing, downloads and named consequences. Only this
