@@ -1708,15 +1708,23 @@ class HostedProfileSessionService:
         sign-in, so an account drawn before the page signs out does not pass.
         """
         url = definition.origin + definition.protected_path
+        protected_path = definition.protected_path.rstrip("/")
         while True:
             confirmed = await self._confirms_site(definition, runtime)
             now = asyncio.get_running_loop().time()
             evidence = await runtime.look_again_by(url, observed_seconds=0.0, deadline=now)
             if (
                 not evidence.on_allowed_origin
-                or evidence.path.rstrip("/") != definition.protected_path.rstrip("/")
+                or evidence.path.rstrip("/") != protected_path
                 or evidence.challenge_visible
                 or evidence.security_challenge_seen
+            ):
+                return False
+            # A profile may allow several origins; only the configured one counts.
+            page = await runtime.page_url()
+            if (
+                browser_origin(page) != definition.origin
+                or urlsplit(page).path.rstrip("/") != protected_path
             ):
                 return False
             if confirmed:

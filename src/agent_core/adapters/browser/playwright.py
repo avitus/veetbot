@@ -1128,9 +1128,10 @@ class PythonPlaywrightRuntime:
         arrives here as a cancellation, which cannot say where it landed, so
         the stage reported last is where an unfinished load stopped.
 
-        ``settle_seconds`` bounds the wait for the application's requests. When it
-        ends first the evidence says ``settled=False``, and the caller must decide
-        on what the page shows (ADR-0388). Without it the wait has no bound here.
+        ``settle_seconds`` bounds every wait for the page's requests, counted from
+        its document. When it ends first the evidence says ``settled=False``, and
+        the caller must decide on what the page shows (ADR-0388). Without it the
+        wait has no bound here.
         """
         page = self._current_page()
         self._disallowed_navigation = False
@@ -1155,8 +1156,17 @@ class PythonPlaywrightRuntime:
             self._evidence_loaded_at = asyncio.get_running_loop().time()
             self._document_loaded_at = self._evidence_loaded_at
             on_stage(BrowserVerificationStage.IDLE)
-            with suppress(PlaywrightError):
-                await page.wait_for_load_state("networkidle", timeout=5_000)
+            settle_by = (
+                None if settle_seconds is None else self._evidence_loaded_at + settle_seconds
+            )
+            idle_ms = 5_000
+            if settle_by is not None:
+                left = settle_by - asyncio.get_running_loop().time()
+                idle_ms = min(idle_ms, int(left * 1000))
+            # Playwright reads zero as no limit, so a spent budget skips the wait.
+            if idle_ms > 0:
+                with suppress(PlaywrightError):
+                    await page.wait_for_load_state("networkidle", timeout=idle_ms)
             try:
                 on_stage(BrowserVerificationStage.INSPECT)
                 challenge_visible = await self._sign_in_challenge_visible(page)
@@ -1167,11 +1177,11 @@ class PythonPlaywrightRuntime:
                     # the signed-out control open. A possible positive result
                     # must still wait for its application's session decision.
                     on_stage(BrowserVerificationStage.SETTLE)
-                    if settle_seconds is None:
+                    if settle_by is None:
                         await wait_for_application()
                     else:
                         try:
-                            async with asyncio.timeout(settle_seconds):
+                            async with asyncio.timeout_at(settle_by):
                                 await wait_for_application()
                         except TimeoutError:
                             settled = False

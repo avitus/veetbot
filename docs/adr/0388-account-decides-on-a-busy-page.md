@@ -23,12 +23,13 @@ fetched in parts, and listing kinds would repeat this failure with the next one.
 ## Decision
 
 At a configured site, a lease check and the signed-in copy of a device or
-remote sign-in wait at most three seconds for the page's requests. If they
-finish, nothing changes. If they do not, the configured account decides:
+remote sign-in wait at most three seconds from the document for the page's
+requests, the wait for an idle network included. If they finish, nothing changes. If they do not, the configured account decides:
 
 - The page is read every half second until it shows the exact ready evidence
   and the exact account, under ADR-0175's unchanged rules.
-- After each reading the page is looked at again. A sign-in or security
+- After each reading the page is looked at again, and must still be at the
+  configured origin and path; another origin the profile allows does not count. A sign-in or security
   challenge, another path or another origin refuses the session: a lease as
   `tool.browser.authentication_required`, a sign-in as `session_unconfirmed`.
 - An account that has not appeared is not evidence of a signed-out session.

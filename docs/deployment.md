@@ -1562,6 +1562,14 @@ release cannot serve project-table requests while the schema is parked.
 
 ## Manual rollback
 
+This block does not replace or check the browser-service container. A worker and
+a browser service from different sides of the release that dropped older lease
+peers (ADR-0387, amended 2026-12-20) cannot work together. When the target is on
+the other side, restore the matching browser-service image too, then open a page
+with a saved login before calling the rollback complete. A login change whose save
+was still outstanding across the switch is unconfirmed, even when cleanup reports
+no error, and that site may ask for a new sign-in.
+
 Schema-head equality is not enough for versioned JSONB discriminators: once any
 schedule revision has a `definition.cadence.kind` of `MONTHLY` or `YEARLY`, a
 release from before Milestone 20 cannot deserialize the database and is not a

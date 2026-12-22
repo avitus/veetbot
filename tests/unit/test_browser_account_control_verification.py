@@ -475,6 +475,30 @@ async def test_a_busy_page_that_turns_signed_out_is_refused(
         await acquire_from_a_busy_page(tmp_path, monkeypatch, readings=[observed()], later=later)
 
 
+@pytest.mark.parametrize("mode", ["lease", "device", "remote"])
+@pytest.mark.parametrize("path", ["/home", "/other"])
+async def test_a_busy_page_that_moves_after_its_account_shows_is_refused(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: str, path: str
+) -> None:
+    """ADR-0388: another allowed origin is not the configured site, whatever its path."""
+
+    origin = "https://accounts.example.org" if path == "/home" else "https://example.org"
+
+    async def moved(self: FakeSessionRuntime) -> str:
+        # The remote ceremony's own page never loads for verification.
+        return origin + path if self.evidence_urls else "https://example.org/home"
+
+    monkeypatch.setattr(FakeSessionRuntime, "page_url", moved)
+    if mode == "lease":
+        # The sign-in's page settles, so it is read once and never looked at again.
+        with pytest.raises(BrowserProviderError, match="authentication_required"):
+            await acquire_from_a_busy_page(tmp_path, monkeypatch, readings=[observed()])
+        return
+    status, writes, _, _ = await sign_in_on_a_busy_page(tmp_path, monkeypatch, mode)
+    assert status is not BrowserAuthenticationStatus.READY
+    assert writes == 0
+
+
 async def sign_in_on_a_busy_page(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
