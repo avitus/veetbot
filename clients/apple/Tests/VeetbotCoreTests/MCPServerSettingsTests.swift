@@ -32,6 +32,14 @@ private enum MCPFixture {
         )
     }
 
+    /// The Scale VP bridge: built in, yet its sign-in is renewed here (ADR-0384).
+    static func renewable(_ id: String, status: String = "ready", signedInAt: String? = nil) -> String {
+        view(
+            id, url: nil, managedBy: "operator", access: "read_only", authentication: "sign_in",
+            status: status, signInHost: "scalevp-mcp.com", signedInAt: signedInAt
+        )
+    }
+
     static func list(_ views: [String]) -> String {
         #"{"servers":[\#(views.joined(separator: ","))]}"#
     }
@@ -433,6 +441,125 @@ private final class FakeSignInPresenter: MCPSignInPresenting {
     }
 
     @Test
+    func testAListFromTheConnectionBeforeASwitchIsNeverShown() async throws {
+        let before = DeviceFlowServer { _ in (200, MCPFixture.list([MCPFixture.view("alpha")])) }
+        let after = DeviceFlowServer { _ in (200, MCPFixture.list([MCPFixture.view("beta")])) }
+        let gate = before.hold("GET veetbot.test /v1/mcp-servers")
+        let current = Box(try MCPFixture.client(before))
+        let model = MCPServerSettingsViewModel(
+            makeAPIClient: { current.value },
+            presenter: FakeSignInPresenter(result: .failure(MCPSignInPresentationError.cancelled)),
+            toasts: ToastCenter(sleep: { _ in try await Task.sleep(nanoseconds: .max) })
+        )
+        model.connectionChanged(to: UUID())
+        let stale = Task { await model.load() }
+        #expect(await before.arrival(of: "GET veetbot.test /v1/mcp-servers"))
+
+        current.value = try MCPFixture.client(after)
+        model.connectionChanged(to: UUID())
+        await model.load()
+        gate.open()
+        await stale.value
+
+        #expect(model.servers.map(\.id) == ["beta"])
+    }
+
+    @Test
+    func testASwitchForgetsTheServersOfTheConnectionBefore() async throws {
+        let before = DeviceFlowServer { _ in (200, MCPFixture.list([MCPFixture.view("alpha")])) }
+        let after = DeviceFlowServer { _ in (500, MCPFixture.error("internal_error")) }
+        let current = Box(try MCPFixture.client(before))
+        let model = MCPServerSettingsViewModel(
+            makeAPIClient: { current.value },
+            presenter: FakeSignInPresenter(result: .failure(MCPSignInPresentationError.cancelled)),
+            toasts: ToastCenter(sleep: { _ in try await Task.sleep(nanoseconds: .max) })
+        )
+        model.connectionChanged(to: UUID())
+        await model.load()
+        #expect(model.servers.map(\.id) == ["alpha"])
+
+        current.value = try MCPFixture.client(after)
+        model.connectionChanged(to: UUID())
+        await model.load()
+
+        #expect(model.servers.isEmpty)
+        #expect(!model.hasLoaded)
+        #expect(model.errorMessage != nil)
+    }
+
+    /// Connection A's server answers only after the owner switched to B, whose list is `beta`.
+    private func switchedMidAction(
+        holding route: String
+    ) throws -> (MCPServerSettingsViewModel, ToastCenter, DeviceFlowServer, Gate, Box<VeetbotAPIClient>, DeviceFlowServer) {
+        let before = DeviceFlowServer { request in
+            switch request.httpMethod {
+            case "PATCH": return (200, MCPFixture.view("alpha", access: "read_only"))
+            case "POST": return (201, MCPFixture.view("gamma"))
+            default: return (200, MCPFixture.list([MCPFixture.view("alpha")]))
+            }
+        }
+        let after = DeviceFlowServer { _ in (200, MCPFixture.list([MCPFixture.view("beta")])) }
+        let gate = before.hold(route)
+        let current = Box(try MCPFixture.client(before))
+        let toasts = ToastCenter(sleep: { _ in try await Task.sleep(nanoseconds: .max) })
+        let model = MCPServerSettingsViewModel(
+            makeAPIClient: { current.value },
+            presenter: FakeSignInPresenter(result: .failure(MCPSignInPresentationError.cancelled)),
+            toasts: toasts
+        )
+        return (model, toasts, before, gate, current, after)
+    }
+
+    @Test
+    func testARowActionBegunBeforeASwitchNeitherPublishesNorBlocks() async throws {
+        let route = "PATCH veetbot.test /v1/mcp-servers/alpha"
+        let (model, toasts, before, gate, current, after) = try switchedMidAction(holding: route)
+        model.connectionChanged(to: UUID())
+        await model.load()
+        let alpha = try #require(model.servers.first)
+        let changing = Task { await model.setAccess(.readOnly, for: alpha) }
+        #expect(await before.arrival(of: route))
+        #expect(model.pendingServerID == "alpha")
+
+        current.value = try MCPFixture.client(after)
+        model.connectionChanged(to: UUID())
+        #expect(model.pendingServerID == nil)
+        #expect(!model.isBusy)
+        await model.load()
+        gate.open()
+        await changing.value
+
+        #expect(model.servers.map(\.id) == ["beta"])
+        #expect(model.pendingServerID == nil)
+        #expect(model.errorMessage == nil)
+        #expect(toasts.current == nil)
+    }
+
+    @Test
+    func testAnAdditionBegunBeforeASwitchNeitherPublishesNorBlocks() async throws {
+        let route = "POST veetbot.test /v1/mcp-servers"
+        let (model, toasts, before, gate, current, after) = try switchedMidAction(holding: route)
+        model.connectionChanged(to: UUID())
+        await model.load()
+        let adding = Task { await model.add(name: "gamma", url: MCPFixture.magicURL, access: .changes) }
+        #expect(await before.arrival(of: route))
+        #expect(model.isAdding)
+
+        current.value = try MCPFixture.client(after)
+        model.connectionChanged(to: UUID())
+        #expect(!model.isAdding)
+        await model.load()
+        gate.open()
+        let added = await adding.value
+
+        #expect(!added)
+        #expect(model.servers.map(\.id) == ["beta"])
+        #expect(!model.isAdding)
+        #expect(model.addErrorMessage == nil)
+        #expect(toasts.current == nil)
+    }
+
+    @Test
     func testLoadingListsOwnerServersFirstThenBuiltInOnes() async throws {
         let server = DeviceFlowServer { _ in
             (200, MCPFixture.list([
@@ -681,6 +808,75 @@ private final class FakeSignInPresenter: MCPSignInPresenting {
     }
 
     @Test
+    func testABuiltInServerThatSignsInIsRenewedAndNothingElse() async throws {
+        let presenter = FakeSignInPresenter(
+            result: .success(URL(string: "veetbot://mcp-sign-in?server_id=svp_read&outcome=signed_in")!)
+        )
+        let server = DeviceFlowServer { request in
+            request.httpMethod == "POST"
+                ? (200, MCPFixture.signInStart("svp_read"))
+                : (200, MCPFixture.list([MCPFixture.renewable("svp_read")]))
+        }
+        let (model, toasts) = try makeModel(server, presenter: presenter)
+        await model.load()
+        let bridge = try #require(model.servers.first)
+
+        #expect(bridge.renewsSignIn)
+        #expect(!bridge.isOwnerManaged)
+        await model.setAccess(.changes, for: bridge)
+        await model.remove(bridge)
+        await model.signOut(bridge)
+        #expect(server.routes == ["GET veetbot.test /v1/mcp-servers"])
+
+        // Without the data-use confirmation nothing is sent: the browser decides
+        // which account every authorized run reads as (ADR-0384).
+        await model.signIn(bridge)
+        #expect(server.routes == ["GET veetbot.test /v1/mcp-servers"])
+        #expect(presenter.requests.isEmpty)
+
+        await model.signIn(bridge, dataUseConfirmed: true)
+
+        let route = "POST veetbot.test /v1/mcp-servers/svp_read/sign-in"
+        #expect(server.routes.contains(route))
+        let body = try #require(server.json(of: route) as? [String: Bool])
+        #expect(body == ["data_use_confirmed": true])
+        #expect(presenter.requests.count == 1)
+        #expect(model.errorMessage == nil)
+        #expect(toasts.current?.text == "Signed in to svp_read.")
+    }
+
+    @Test
+    func testAnOwnerAddedSignInSendsNoConfirmation() async throws {
+        let presenter = FakeSignInPresenter(
+            result: .success(URL(string: "veetbot://mcp-sign-in?server_id=magicpath&outcome=signed_in")!)
+        )
+        let server = DeviceFlowServer { request in
+            request.httpMethod == "POST"
+                ? (200, MCPFixture.signInStart("magicpath"))
+                : (200, MCPFixture.list([MCPFixture.view("magicpath")]))
+        }
+        let (model, _) = try makeModel(server, presenter: presenter)
+        await model.load()
+
+        await model.signIn(try #require(model.servers.first))
+
+        let route = "POST veetbot.test /v1/mcp-servers/magicpath/sign-in"
+        #expect(server.routes.contains(route))
+        #expect(server.json(of: route) == nil)
+    }
+
+    @Test
+    func testOnlyABuiltInSignInIsRenewable() throws {
+        func decoded(_ json: String) throws -> MCPServerView {
+            try JSONDecoder.server.decode(MCPServerView.self, from: Data(json.utf8))
+        }
+
+        #expect(try decoded(MCPFixture.renewable("svp_read")).renewsSignIn)
+        #expect(try !decoded(MCPFixture.builtIn("gmail_personal")).renewsSignIn)
+        #expect(try !decoded(MCPFixture.view("magicpath")).renewsSignIn)
+    }
+
+    @Test
     func testRemovingAServerDropsItsRow() async throws {
         let server = DeviceFlowServer { request in
             request.httpMethod == "DELETE"
@@ -795,6 +991,11 @@ private final class FakeSignInPresenter: MCPSignInPresenting {
     @Test(arguments: [
         ("failed", "Signing in to magicpath didn't finish. Try again."),
         ("expired", "The sign-in for magicpath expired. Try again."),
+        (
+            "superseded",
+            "Another sign-in to magicpath finished after this one, and that one is in use. "
+                + "Sign in again to use this account."
+        ),
     ])
     func testAnUnfinishedSignInSaysSo(outcome: String, message: String) async throws {
         let presenter = FakeSignInPresenter(
@@ -812,6 +1013,13 @@ private final class FakeSignInPresenter: MCPSignInPresenting {
 
         #expect(model.errorMessage == message)
         #expect(toasts.current == nil)
+    }
+
+    @Test
+    func testASupersededSignInIsItsOwnOutcome() {
+        #expect(MCPSignInOutcome(rawValue: "superseded") == .superseded)
+        #expect(MCPSignInOutcome(rawValue: "signed_in") == .signedIn)
+        #expect(MCPSignInOutcome(rawValue: "something_new") == .unknown("something_new"))
     }
 
     @Test
@@ -896,6 +1104,26 @@ private final class FakeSignInPresenter: MCPSignInPresenting {
         #expect(card.contains(".accessibilityIdentifier(\"mcp-servers.add\")"))
         #expect(card.contains(".accessibilityIdentifier(\"mcp-servers.remove.\\(server.id)\")"))
         #expect(card.contains(".onChange(of: scenePhase)"))
+    }
+
+    @Test
+    func testABuiltInSignInRowOffersOnlyItsRenewal() throws {
+        let card = try source(at: "Veetbot/Views/MCPServerSettingsView.swift")
+
+        let branch = try #require(card.range(of: "} else if server.renewsSignIn {"))
+        let end = try #require(card.range(of: ".padding(.horizontal, 14)", range: branch.upperBound..<card.endIndex))
+        let renewal = card[branch.upperBound..<end.lowerBound]
+        #expect(renewal.contains("server.status == .ready ? \"Sign in again\" : \"Sign in\""))
+        #expect(renewal.contains(".accessibilityIdentifier(\"mcp-servers.sign-in.\\(server.id)\")"))
+        #expect(!renewal.contains("rowActions"), "a built-in row never offers access, removal or sign-out")
+        // The first press only asks; the sign-in starts from the confirmation.
+        #expect(renewal.contains("confirmingRenewal = server.id"))
+        #expect(renewal.contains("MCPServerSettingsViewModel.renewalNotice"))
+        #expect(renewal.contains("await settings.signIn(server, dataUseConfirmed: true)"))
+        #expect(!renewal.contains("await settings.signIn(server)"))
+        #expect(renewal.contains(".accessibilityIdentifier(\"mcp-servers.renew.confirm.\\(server.id)\")"))
+        #expect(MCPServerSettingsViewModel.renewalNotice.contains("account"))
+        #expect(MCPServerSettingsViewModel.renewalNotice.contains("model provider"))
     }
 
     private func source(at relativePath: String) throws -> String {

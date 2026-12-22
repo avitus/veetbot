@@ -1,7 +1,40 @@
+# ADR-0388: On 2026-12-22 the owner reported the X briefing still failing: the
+# lease check waited for page requests that never finish. At a configured site,
+# lease checks and sign-ins now decide on the account shown after three seconds.
+# Accepted by the owner. Implemented offline; no production run has exercised it.
+# No milestone or gate moves.
+# ADR-0387: On 2026-12-17 the scheduled X briefing timed out three times
+# while its browser started. The owner asked for a fix. A started browser
+# acquisition now outlives the tool call that began it, and the same run
+# attempt's next call joins it. Implemented offline; no production run has
+# exercised it. Proposed; no milestone or gate moves.
+# ADR-0385: On 2026-12-15 the owner asked that hosted CI switch to CircleCI
+# gen 2. Every Linux job keeps its size on a gen 2 class; macOS has none. One
+# hosted run passed on them on 2026-12-15: static, browser and contract ran
+# faster and cheaper, integration and sandbox dearer. The owner chose to
+# watch more runs before deciding. On dev since 2026-12-15, not on main.
+# Proposed; no milestone or gate moves.
+# ADR-0384: On 2026-12-14 the owner asked that the Scale VP token refresh
+# whenever it fails. Production showed the service ends each sign-in after
+# thirty days, which no refresh extends. The owner chose a warning before the
+# end and renewal from Settings. Implemented offline; no renewal has run
+# against the real service. Proposed; no milestone or gate moves.
+# ADR-0383: Reviewed extractions can recheck readiness in the returned
+# observation before branching. No deployed recipe, authority or gate moves.
+# ADR-0382: Reviewed browser extractions can wait for readiness on the initial
+# and recovery reads. No deployed recipe, authority or gate moves.
+# ADR-0381: Reviewed browser extractions can require distinct keys across a
+# complete visible collection. No deployed recipe, authority or gate moves.
+# ADR-0380: Reviewed browser extractions can require an upper or exact visible
+# row count with complete coverage. No deployed recipe, authority or gate moves.
+# ADR-0379: On 2026-12-12 the owner moved Astra to GPT-6.3 and Opus to 5.5. No gate moves.
+# ADR-0377: Owner-authorized automatic footage catalog and editorial handoff on the paired Mac.
+# ADR-0374: The owner authorized agent-created PostgreSQL project tables.
 # ADR-0371: Owner-authorized W3 continuation enforces composed privacy across
 # pinned extraction scopes. No content-scope, authority or gate expansion.
 # ADR-0369: Owner-authorized W3 continuation adds bounded informational
 # collection labels. No selection, deployed recipe, authority or gate moves.
+# ADR-0368: Owner-authorized repository task packages and subject sharpness on the editing Mac.
 # ADR-0365: Owner-authorized W4/W6 continuation adds opt-in bounded stale
 # extraction recovery. No deployed recipe, authority or gate moves.
 # ADR-0364: Owner-authorized W4/W6 continuation adds forward branches on

@@ -3,6 +3,7 @@
 import contextlib
 import json
 import socketserver
+import subprocess
 import tempfile
 import threading
 import time
@@ -13,7 +14,7 @@ from typing import Any
 import pytest
 from mcp.types import CallToolResult
 
-from final_cut import worker
+from final_cut import media, worker
 from final_cut.editor import Editor
 from final_cut.plan import Shot
 from final_cut.reel import ReelStage
@@ -26,7 +27,19 @@ VERSION = "b" * 32
 
 @pytest.mark.parametrize(
     "scenario",
-    ["choose", "reuse", "cancel", "expire", "shortfall", "review_gap", "shake", "overrun"],
+    [
+        "choose",
+        "reuse",
+        "cancel",
+        "expire",
+        "shortfall",
+        "review_gap",
+        "shake",
+        "focus",
+        "overrun",
+        "timeout_recovers",
+        "timeout_skipped",
+    ],
 )
 async def test_one_reel_request_reaches_preview_without_followup(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, scenario: str
@@ -56,13 +69,18 @@ async def test_one_reel_request_reaches_preview_without_followup(
                 return b"cancelled", None
             return json.dumps({"folder": str(source), "share_notes": False}).encode(), None
 
-    def inventory(grant: str | None = None) -> dict[str, Any]:
+    def inventory(grant: str | None = None, **_: Any) -> dict[str, Any]:
         stages.append("inventory")
-        return {"grant": editor.active(grant), "clips": [{"id": CLIP}]}
+        return {"grant": editor.active(grant), "clips": [{"id": CLIP, "fps": "4"}]}
 
     def coverage(_: Any) -> dict[str, Any]:
         candidates = [shots[0].model_dump()]
-        if scenario in {"shake", "overrun"}:
+        if scenario == "timeout_skipped":
+            candidates = [
+                Shot(clip=CLIP, first=2, end=3).model_dump(),
+                *(s.model_dump() for s in shots),
+            ]
+        if scenario in {"shake", "focus", "overrun"}:
             candidates = [Shot(clip=CLIP, first=0, end=8).model_dump()]
         return {"status": "complete", "motion_audio": {"candidates": candidates}}
 
@@ -70,6 +88,13 @@ async def test_one_reel_request_reaches_preview_without_followup(
         editor.active(grant)
         assert analyze
         stages.append(f"review {shot.first}")
+        if (
+            scenario == "timeout_recovers" and shot.first == 0 and stages.count("review 0") == 1
+        ) or (scenario == "timeout_skipped" and shot.first == 2):
+            cause = subprocess.TimeoutExpired(
+                ["nice", "-n", "10", "/local/mlx_vlm.generate", "private path"], 270
+            )
+            raise ValueError(media.EXCERPT_TIMEOUT) from cause
         if scenario == "review_gap":
             raise ValueError("Private source label")
         return {"evidence_id": f"{shot.first:032x}", "observations": "private notes"}
@@ -78,9 +103,11 @@ async def test_one_reel_request_reaches_preview_without_followup(
         editor.active(grant)
         assert (seconds, brief) == (2, "Natural sound.")
         stages.append("rank")
-        if scenario in {"shake", "overrun"}:
+        if scenario == "timeout_skipped":
+            assert evidence == [f"{s.first:032x}" for s in shots]
+        if scenario in {"shake", "focus", "overrun"}:
             assert evidence == [f"{4:032x}"]
-            selected = Shot(clip=CLIP, first=4 if scenario == "shake" else 0, end=8)
+            selected = Shot(clip=CLIP, first=4 if scenario in {"shake", "focus"} else 0, end=8)
             return {
                 "shots": [selected.model_dump()],
                 "additional_frames_needed": 1,
@@ -100,13 +127,24 @@ async def test_one_reel_request_reaches_preview_without_followup(
         assert stability_checked
         editor.active(grant)
         stages.append("render")
-        if scenario == "shake":
+        if scenario in {"shake", "focus"}:
             assert selected == [Shot(clip=CLIP, first=4, end=8)]
         else:
             assert selected == shots
         return {"version": VERSION, "preview": "verified local preview"}
 
     monkeypatch.setattr("final_cut.picker.subprocess.Popen", lambda *a, **kw: Panel())
+    from task_library.video import Span
+
+    monkeypatch.setattr(
+        "final_cut.video_tasks.focus_ranges",
+        lambda e, g, s: (
+            [Span(0, 1, "usable"), Span(1, 4, "excluded"), Span(4, 8, "usable")]
+            if scenario == "focus"
+            else [Span(s.first, s.end, "usable")],
+            "subject_regions",
+        ),
+    )
     monkeypatch.setattr(
         "final_cut.stability.screen",
         lambda e, g, s, native: (
@@ -167,14 +205,46 @@ async def test_one_reel_request_reaches_preview_without_followup(
                     assert not stages
                     assert editor.active(old_grant) == old_grant
                 if scenario == "review_gap":
+                    assert status["completed_steps"][0] == {
+                        "title": "Scanned folder",
+                        "detail": "1 clip",
+                    }
+                    assert all(s["title"] != "Verified preview" for s in status["completed_steps"])
                     assert status["gap_count"] == 1 and "rank" not in stages
                 return
             assert status["status"] == "complete", status
             assert status["result"]["version"] == VERSION
-            if scenario == "shake":
+            assert "from 1 clip" in status["stage"]
+            if scenario in {"timeout_recovers", "timeout_skipped"}:
+                assert (
+                    stages.count("review 0" if scenario == "timeout_recovers" else "review 2") == 2
+                )
+                assert status["gap_count"] == int(scenario == "timeout_skipped")
+                assert any(
+                    step["title"] == "Retried excerpt reviews" for step in status["completed_steps"]
+                )
+                if scenario == "timeout_skipped":
+                    (gap,) = status["result"]["gaps"]
+                    assert (gap["clip"], gap["first"], gap["end"]) == (CLIP, 2, 3)
+                    assert gap["reason"] == "Audiovisual model timed out."
+                return
+            if scenario == "focus":
+                assert status["result"]["soft_excluded_frames"] == 3
+                assert status["result"]["short_focus_frames"] == 1
+                assert status["result"]["focus_methods"] == {"subject_regions": 1}
+            if scenario in {"shake", "focus"}:
                 assert status["result"]["additional_frames_needed"] == 1
                 assert "review 4" in stages and "review 0" not in stages
                 return
+            from final_cut.jobs import EditJobs
+
+            reopened = EditJobs(editor, lambda _: {}).status(grant, job, public=True)
+            history = reopened["completed_steps"]
+            assert history == status["completed_steps"]
+            assert history[0] == {"title": "Scanned folder", "detail": "1 clip"}
+            assert [s["title"] for s in history].count("Reviewed excerpts") == 1
+            assert {"title": "Reviewed excerpts", "detail": "2 excerpts from 1 clip"} in history
+            assert history[-1]["title"] == "Verified preview"
             assert status["done"] == status["total"] == 2
             assert [s for s in stages if s != "inventory"] == [
                 "review 0",
@@ -219,6 +289,32 @@ async def test_older_queue_never_receives_a_reel_request(short_socket: Path) -> 
     assert calls == ["capabilities"]
 
 
+@pytest.mark.parametrize(
+    ("tool", "arguments"),
+    [
+        ("list_analyzers", {}),
+        (
+            "analyze_range",
+            {"grant": CLIP, "clip": CLIP, "first": 2, "end": 5, "task": "video.subject_sharpness"},
+        ),
+        ("highlight_reel", {"grant": CLIP, "seconds": 2}),
+        (
+            "revise",
+            {"grant": CLIP, "version": VERSION, "changes": [{"action": "remove", "index": 0}]},
+        ),
+    ],
+)
+async def test_shake_only_worker_reports_missing_focus_before_work(
+    short_socket: Path, tool: str, arguments: dict[str, Any]
+) -> None:
+    capabilities = {"editing_protocol": 1, "highlight_reel": True, "stability_screening": True}
+    with peer(short_socket, lambda _: capabilities) as calls:
+        result = await create_server(short_socket).call_tool(tool, arguments)
+    assert isinstance(result, CallToolResult) and result.structured_content
+    assert result.structured_content["status"] == "worker_update_required"
+    assert calls == ["capabilities"]
+
+
 def test_reel_declined_by_queue_never_opens_a_picker(tmp_path: Path) -> None:
     from final_cut.jobs import EditJobs
     from final_cut.protocol import HighlightReel
@@ -254,7 +350,12 @@ async def test_reel_lost_acknowledgement_does_not_open_another_picker(short_sock
     with peer(
         path,
         lambda request: (
-            {"editing_protocol": 1, "highlight_reel": True, "stability_screening": True}
+            {
+                "editing_protocol": 1,
+                "highlight_reel": True,
+                "stability_screening": True,
+                "subject_sharpness": True,
+            }
             if request["operation"] == "capabilities"
             else None
         ),
@@ -429,7 +530,12 @@ async def test_reel_postcommit_error_carries_lookup_handles(short_socket: Path) 
     with peer(
         short_socket,
         lambda r: (
-            {"editing_protocol": 1, "highlight_reel": True, "stability_screening": True}
+            {
+                "editing_protocol": 1,
+                "highlight_reel": True,
+                "stability_screening": True,
+                "subject_sharpness": True,
+            }
             if r["operation"] == "capabilities"
             else {"error": "Queue storage unavailable"}
         ),
@@ -936,6 +1042,8 @@ def test_picker_pause_does_not_exclude_a_reel_candidate(
     from final_cut.reel import make_preview
 
     editor = Mock()
+    editor.inventory.return_value = {"clips": [{"id": CLIP, "fps": "24"}]}
+    editor.catalog_host = None
     shot = Shot(clip=CLIP, first=0, end=24)
     editor.coverage.inspect.return_value = {
         "status": "complete",
@@ -1039,3 +1147,122 @@ def test_expired_picker_restores_grant_before_queue_storage_recovers(tmp_path: P
     picker.fail_choice = jobs.fail_choice
     picker.cancel_reel(ticket)
     assert jobs.status(ticket, receipt["job"])["stage"] == "Picker expired"
+
+
+def test_unmeasured_focus_is_reported_as_a_measurement_failure(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from unittest.mock import Mock
+
+    from final_cut.protocol import HighlightReel
+    from final_cut.reel import make_preview
+
+    shot = Shot(clip=CLIP, first=0, end=24)
+    editor = Mock()
+    editor.catalog_host = None
+    editor.inventory.return_value = {"fps": "24", "clips": [{"id": CLIP}]}
+    editor.coverage.sweep = None
+    editor.coverage.inspect.return_value = {
+        "status": "complete",
+        "motion_audio": {"candidates": [shot.model_dump()]},
+    }
+    monkeypatch.setattr("final_cut.stability.screen", Mock(return_value=([shot], "local_motion")))
+    monkeypatch.setattr(
+        "final_cut.video_tasks.focus_ranges", Mock(side_effect=ValueError("Decode failed"))
+    )
+    result = make_preview(
+        editor,
+        CLIP,
+        HighlightReel(operation="highlight_reel", seconds=1, grant=CLIP),
+        Mock(),
+        Mock(),
+        threading.Event(),
+    )
+    assert result and "sharpness could not be measured" in result["stage"]
+    assert result["focus_unmeasured_ranges"] == 1
+
+
+def test_additional_screening_stops_at_the_last_evidence_slot(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from unittest.mock import Mock
+
+    from final_cut.protocol import HighlightReel
+    from final_cut.reel import make_preview
+    from task_library.video import Span
+
+    # Nine distinct short candidates initially yield 63 reviewable pieces.
+    candidates = [Shot(clip=f"{i:032x}", first=0, end=175) for i in range(12)]
+    editor = Mock()
+    editor.catalog_host = None
+    editor.inventory.return_value = {"fps": "24", "clips": [{"id": s.clip} for s in candidates]}
+    editor.coverage.inspect.return_value = {
+        "status": "complete",
+        "motion_audio": {"candidates": [s.model_dump() for s in candidates[:9]]},
+    }
+    screen = Mock(side_effect=lambda editor, grant, shot, native: ([shot], "local_motion"))
+    monkeypatch.setattr("final_cut.stability.screen", screen)
+    focus = []
+    for first in range(0, 175, 25):
+        focus.extend([Span(first, first + 24, "usable"), Span(first + 24, first + 25, "excluded")])
+    monkeypatch.setattr(
+        "final_cut.video_tasks.focus_ranges", Mock(return_value=(focus, "subject_regions"))
+    )
+    execute = Mock(
+        side_effect=[
+            *[{"evidence_id": f"{i:032x}"} for i in range(63)],
+            {
+                "additional_frames_needed": 1,
+                "additional_candidates": [s.model_dump() for s in candidates[9:]],
+            },
+            {"evidence_id": f"{63:032x}"},
+            {
+                "additional_frames_needed": 0,
+                "shots": [candidates[0].model_copy(update={"end": 1})],
+                "shot_reasons": [],
+            },
+            {"preview": "receipt"},
+        ]
+    )
+    progress = Mock()
+    result = make_preview(
+        editor,
+        CLIP,
+        HighlightReel(operation="highlight_reel", seconds=1, grant=CLIP),
+        execute,
+        progress,
+        threading.Event(),
+    )
+    assert result and result["preview"] == "receipt"
+    assert screen.call_count == 10
+    labels = [call.args[0] for call in progress.call_args_list]
+    assert "Checking camera stability · 10 ranges from 10 clips considered" in labels
+    assert "Choosing highlights · 64 excerpts from 10 clips" in labels
+    assert "Rendering preview · 1 shot from 1 clip" in labels
+
+
+async def test_catalog_folder_is_available_without_a_reel_or_an_open_chat(tmp_path: Path) -> None:
+    server = create_server(tmp_path / "paired.sock")
+    methods = {tool.name for tool in await server.list_tools()}
+    assert "catalog_folder" in methods
+
+
+def test_reel_honors_editorial_sequence_for_opening_and_ending(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import subprocess
+
+    from final_cut.observations import rank
+
+    shots = [Shot(clip=f"{i:032x}", first=0, end=60) for i in range(3)]
+    decisions = {
+        "0": {"quality": "strong", "reason": "clear_action", "position": 1},
+        "1": {"quality": "usable", "reason": "natural_sound", "position": 2},
+        "2": {"quality": "usable", "reason": "complete_beat", "position": 0},
+    }
+    monkeypatch.setattr(
+        subprocess,
+        "run",
+        lambda *a, **kw: subprocess.CompletedProcess([], 0, json.dumps(decisions)),
+    )
+    assert [i for i, _ in rank(tmp_path, [{}] * 3, shots, 180, "End quietly.")] == [2, 0, 1]

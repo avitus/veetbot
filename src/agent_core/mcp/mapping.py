@@ -136,6 +136,8 @@ def map_discovered_tools(
             classification = (config.side_effect, config.risk, config.idempotency)
             if paired_editor and remote.name in {
                 "inventory",
+                "list_analyzers",
+                "analyze_range",
                 "excerpt",
                 "recommend",
                 "review_excerpts",
@@ -167,6 +169,7 @@ def map_discovered_tools(
                         else config.maximum_output_bytes
                     ),
                     allow_parallel=False,
+                    prevent_replay_after_dispatch=paired_editor and remote.name == "analyze_range",
                     target_kind="mcp",
                     output_trust=TrustLevel.EXTERNAL_UNTRUSTED,
                     source=ToolSource.MCP,

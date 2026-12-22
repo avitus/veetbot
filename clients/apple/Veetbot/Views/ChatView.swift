@@ -500,7 +500,7 @@ public struct ChatView: View {
             }
             #if os(macOS)
             ForEach(unlinkedEditReceipts, id: \.self) { receipt in
-                EditJobProgressView(receipt: receipt)
+                EditJobProgressAction(receipt: receipt)
                     .padding(.top, VeetSpace.s3)
             }
             #endif
@@ -560,8 +560,7 @@ public struct ChatView: View {
         var shown = Set(state.timeline.filter { $0.role == .assistant && !$0.isStreaming }
             .flatMap { EditJobReceipt.find(in: $0.copyableMarkdown) })
         return state.tools.compactMap { activity in
-            guard activity.name.hasPrefix("mcp.final_cut."), activity.status == .completed,
-                  let result = activity.result, let receipt = EditJobReceipt.from(result),
+            guard let receipt = EditJobReceipt.from(activity),
                   shown.insert(receipt).inserted else { return nil }
             return receipt
         }
@@ -1205,6 +1204,7 @@ private struct RunFailureCard: View {
 /// the gesture text selection uses (ADR-0122).
 private struct TimelineBubble: View {
     let item: TimelineItem
+    @Environment(\.inspectorReveal) private var inspectorReveal
     let openArtifact: (UUID) -> Void
     let selectText: (MessageTextSelection) -> Void
     @Environment(\.appTextSize) private var textSize
@@ -1320,13 +1320,28 @@ private struct TimelineBubble: View {
             ForEach(Array(item.content.enumerated()), id: \.offset) { _, block in
                 switch block {
                 case .text(let text):
-                    MarkdownContentView(text: text)
                     #if os(macOS)
                     if item.role == .assistant && !item.isStreaming {
-                        ForEach(EditJobReceipt.find(in: text), id: \.self) { receipt in
-                            EditJobProgressView(receipt: receipt)
+                        let receipts = EditJobReceipt.find(in: text)
+                        MarkdownContentView(text: text)
+                            .environment(\.openURL, OpenURLAction { url in
+                                guard let inspectorReveal, receipts.contains(where: { $0.url == url }) else {
+                                    return .systemAction
+                                }
+                                inspectorReveal.progress(url)
+                                return .handled
+                            })
+                        if !receipts.isEmpty {
+                            let links = inspectorReveal == nil ? [] : Set(MarkdownContentParser.parse(text).flatMap(\.linkDestinations))
+                            ForEach(receipts.filter { !links.contains($0.url) }, id: \.self) { receipt in
+                                EditJobProgressAction(receipt: receipt)
+                            }
                         }
+                    } else {
+                        MarkdownContentView(text: text)
                     }
+                    #else
+                    MarkdownContentView(text: text)
                     #endif
                 case .image(let artifactID, let mediaType, _):
                     artifactButton("Image · \(mediaType)", id: artifactID)
@@ -1397,115 +1412,3 @@ private final class TranscriptProbe {
     var contentHeight: CGFloat = 0
     var viewportHeight: CGFloat = 0
 }
-
-#if os(macOS)
-/// A progress receipt can only address the editing worker on this Mac.
-struct EditJobReceipt: Hashable {
-    let url: URL
-
-    static func find(in text: String) -> [Self] {
-        let pattern = #"http://127\.0\.0\.1:59381/[0-9a-f]{32}/[0-9a-f]{32}/progress\.json(?=$|[\s)>\]])"#
-        guard let regex = try? NSRegularExpression(pattern: pattern) else { return [] }
-        let source = text as NSString
-        var seen = Set<URL>()
-        return regex.matches(in: text, range: NSRange(location: 0, length: source.length))
-            .compactMap { match in
-                guard let url = URL(string: source.substring(with: match.range)),
-                      seen.insert(url).inserted else { return nil }
-                return Self(url: url)
-            }
-    }
-
-    static func from(_ result: ToolResultView) -> Self? {
-        if let link = result.structured?["progress_url"]?.stringValue { return find(in: link).first }
-        for case .text(let text) in result.content {
-            if let object = try? JSONSerialization.jsonObject(with: Data(text.utf8)) as? [String: Any],
-               let link = object["progress_url"] as? String { return find(in: link).first }
-        }
-        return nil
-    }
-
-    func preview(version: String?) -> URL? {
-        guard let version, version.utf8.count == 32,
-              version.utf8.allSatisfy({ (48...57).contains($0) || (97...102).contains($0) })
-        else { return nil }
-        return url.deletingLastPathComponent().deletingLastPathComponent()
-            .appendingPathComponent(version).appendingPathComponent("preview.mp4")
-    }
-}
-
-private struct EditJobProgress: Decodable {
-    let stage: String
-    let status: String
-    let done: Int
-    let total: Int
-    let gap_count: Int
-    let version: String?
-
-    var terminal: Bool { ["complete", "gaps", "failed"].contains(status) }
-}
-
-private final class LocalEditRedirectPolicy: NSObject, URLSessionTaskDelegate {
-    func urlSession(
-        _ session: URLSession, task: URLSessionTask,
-        willPerformHTTPRedirection response: HTTPURLResponse, newRequest request: URLRequest,
-        completionHandler: @escaping @Sendable (URLRequest?) -> Void
-    ) { completionHandler(nil) }
-}
-
-private struct EditJobProgressView: View {
-    let receipt: EditJobReceipt
-    @State private var progress: EditJobProgress?
-    @State private var unavailable = false
-
-    var body: some View {
-        VStack(alignment: .leading) {
-            if unavailable {
-                Text("Progress unavailable. Check the editing Mac and selected folder.")
-            } else if let progress {
-                Text(progress.stage)
-                if progress.total > 1 {
-                    ProgressView(value: Double(progress.done), total: Double(progress.total))
-                    Text("\(progress.done) of \(progress.total) ranges processed · \(progress.gap_count) gaps")
-                } else if !progress.terminal {
-                    ProgressView().controlSize(.small)
-                }
-                if progress.status == "complete", let url = receipt.preview(version: progress.version) {
-                    Link("Play verified preview", destination: url)
-                }
-            } else {
-                Text("Checking the editing Mac…")
-            }
-        }
-        .task(id: receipt) {
-            let configuration = URLSessionConfiguration.ephemeral
-            configuration.timeoutIntervalForRequest = 4
-            configuration.httpShouldSetCookies = false
-            configuration.urlCredentialStorage = nil
-            configuration.connectionProxyDictionary = [:]
-            let session = URLSession(configuration: configuration, delegate: LocalEditRedirectPolicy(), delegateQueue: nil)
-            defer { session.invalidateAndCancel() }
-            while !Task.isCancelled {
-                do {
-                    let (data, response) = try await session.data(from: receipt.url)
-                    let code = (response as? HTTPURLResponse)?.statusCode
-                    if code == 404 {
-                        unavailable = true
-                        return
-                    }
-                    guard code == 200 else { throw URLError(.badServerResponse) }
-                    let update = try JSONDecoder().decode(EditJobProgress.self, from: data)
-                    try Task.checkCancellation()
-                    progress = update
-                    unavailable = false
-                    if update.terminal { return }
-                } catch {
-                    if Task.isCancelled { return }
-                    unavailable = true
-                }
-                try? await Task.sleep(for: .seconds(unavailable ? 15 : 3))
-            }
-        }
-    }
-}
-#endif

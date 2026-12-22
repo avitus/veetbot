@@ -1,6 +1,7 @@
 """A curated site's protected state and intended account are both required."""
 
 import asyncio
+import secrets
 from contextlib import suppress
 from datetime import timedelta
 from pathlib import Path
@@ -84,6 +85,7 @@ async def test_slow_lease_verification_does_not_block_other_profiles(
         run_id=RUN_ID,
         attempt_number=1,
         deadline_at=NOW + timedelta(minutes=1),
+        acquisition_id=secrets.token_urlsafe(32),
     )
     pending = asyncio.create_task(
         sessions.acquire(
@@ -93,6 +95,7 @@ async def test_slow_lease_verification_does_not_block_other_profiles(
             run_id=RUN_ID,
             attempt_number=1,
             deadline_at=NOW + timedelta(minutes=1),
+            acquisition_id=secrets.token_urlsafe(32),
         )
     )
     try:
@@ -108,6 +111,7 @@ async def test_slow_lease_verification_does_not_block_other_profiles(
                     run_id=RUN_ID,
                     attempt_number=1,
                     deadline_at=NOW + timedelta(minutes=1),
+                    acquisition_id=secrets.token_urlsafe(32),
                 ),
                 0.2,
             )
@@ -134,7 +138,12 @@ async def test_slow_lease_verification_does_not_block_other_profiles(
         pending.cancel()
         with suppress(asyncio.CancelledError, BrowserProviderError):
             await pending
-        await sessions.close(lease.lease_ref)
+        if finish == "expire":
+            # The observed lease expired, so its browser stopped unsaved (ADR-0387).
+            with pytest.raises(BrowserProviderError, match="profile_not_saved"):
+                await sessions.close(lease.lease_ref)
+        else:
+            await sessions.close(lease.lease_ref)
     assert all(runtime.closed for runtime in runtimes)
     # No cancelled verification can leave an admission slot occupied.
     for number in range(3):
@@ -152,6 +161,7 @@ async def test_slow_lease_verification_does_not_block_other_profiles(
             run_id=RUN_ID,
             attempt_number=1,
             deadline_at=times[0] + timedelta(minutes=1),
+            acquisition_id=secrets.token_urlsafe(32),
         )
 
 
@@ -192,6 +202,7 @@ async def test_saved_session_with_wrong_account_is_refused_before_a_lease(tmp_pa
             run_id=RUN_ID,
             attempt_number=1,
             deadline_at=NOW + timedelta(minutes=1),
+            acquisition_id=secrets.token_urlsafe(32),
         )
     assert all(runtime.closed for runtime in runtimes)
 
@@ -258,6 +269,7 @@ async def test_saved_session_verification_uses_its_configured_budget(
             run_id=RUN_ID,
             attempt_number=1,
             deadline_at=NOW + timedelta(seconds=0.02 if bound == "lease" else 60),
+            acquisition_id=secrets.token_urlsafe(32),
         )
         if finishes:
             lease = await asyncio.wait_for(acquisition, 35)
@@ -283,6 +295,7 @@ async def test_saved_session_verification_uses_its_configured_budget(
                 run_id=RUN_ID,
                 attempt_number=1,
                 deadline_at=NOW + timedelta(minutes=1),
+                acquisition_id=secrets.token_urlsafe(32),
             )
             await sessions.close(lease.lease_ref)
     finally:
@@ -393,6 +406,7 @@ async def test_curated_verification_requires_unique_complete_account_and_protect
             run_id=RUN_ID,
             attempt_number=1,
             deadline_at=NOW + timedelta(minutes=1),
+            acquisition_id=secrets.token_urlsafe(32),
         )
         assert lease.lease_ref
         assert await sessions.authentication_status(ceremony_id, principal()) == status

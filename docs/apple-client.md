@@ -122,7 +122,10 @@ access (Read-only, Direct messages, or Asks before each call) through `POST /v1/
 or from a pasted configuration; signs in to it in the app through
 `POST /v1/mcp-servers/{id}/sign-in` and an authentication session that returns
 on the `veetbot://mcp-sign-in` callback; signs out; and removes it after a
-confirmation. New chats use a server once it is ready. The group needs
+confirmation. A Built in row that signs in, the Scale VP bridge (ADR-0384),
+offers only Sign in again: it shows a data-use notice, and Continue starts the
+same sign-in with `data_use_confirmed`. A `superseded` outcome says that
+another sign-in finished later and is the one in use. New chats use a server once it is ready. The group needs
 `settings.read` and `settings.write`; a server without the routes says the
 feature is not enabled. Integration keys (ADR-0275) lists each saved key by
 label, origin and authentication scheme, never its value, with Copy reference,
@@ -656,6 +659,16 @@ A pause that names no saved login offers Open Website Access instead, and a
 pause that no longer waits for a verified sign-in adds I've signed in; Stop
 task ends the run.
 
+On the Mac, Chat’s Activity panel shows the objective, completed step count and
+individual step statuses when the run publishes a task plan. Select a local
+editing progress link in a reply to open the job in Activity, including when
+the panel is closed. The panel also finds jobs in completed editing tool
+results and saved assistant replies. People chats show the same progress and
+preview inline. Activity shows the latest job by default and lets you select earlier jobs
+in the conversation. The selected job reports its stage independently of the
+chat run. A review with a known range count shows a progress bar, and a
+completed render offers playback of the verified preview.
+
 While a browser call runs, its activity line names the current phase (Open
 page, Wait for page, Read page, Send action and the like) with the elapsed
 seconds, from transient `tool.call.progress` frames (ADR-0306). A script
@@ -995,7 +1008,10 @@ View in People and Message details kept beside the sender. A forwarded copy belo
 that sender's note folds behind **Show earlier replies**, including the reader's
 `Forwarded from` attribution and dashed `Forwarded message` headers. Its nested
 replies and disclaimers remain available in that expansion. A forward
-without a note stays visible. The reading text leaves a sender's signature out
+without a note stays visible. When plain text and HTML carry the same earlier
+reply, a blank quoted line separates its paragraphs. Details present only in
+plain text stay with that reply, so its other paragraphs appear once.
+The reading text leaves a sender's signature out
 at every quote level; Show original still shows it, and People takes the
 sender's title and phone number from it (ADR-0336). Two or more messages
 follow as a conversation (ADR-0301; MagicPath peaceful-flood-7871): the owner's
@@ -1040,7 +1056,11 @@ Refine draft button shows a spinner and "Refining…", with the current
 preparation step beneath it, until the new draft arrives.
 The reading view keeps the reply choices, Reply and Draft with Veetbot
 (Continue reply and Use Veetbot draft once a draft exists), at the bottom edge,
-and Discuss in Chat below the conversation while no reply is open. The Email learning, Draft history, pending-approval review and unsubscribe sheets
+and Discuss in Chat below the conversation while no reply is open. If Email
+refreshes the same conversation while Draft with Veetbot looks for a saved
+reply, the original press continues. If new mail or a changed draft arrives
+during the lookup, the reader asks you to review the change before drafting.
+The Email learning, Draft history, pending-approval review and unsubscribe sheets
 share `EmailSheetHeader` (a display-face title and a quiet way out); the
 Subscriptions census takes the same row and capsule styles.
 A compact mailbox-status disclosure retains

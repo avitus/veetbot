@@ -21,23 +21,23 @@ limits:
   default_output_reserve: 8192
   max_tool_count: 128
 models:
-  - id: claude-opus-5
-    display_name: Claude Opus 5
+  - id: claude-opus-5-5
+    display_name: Claude Opus 5.5
     aliases: [opus]
     reasoning_efforts: [low, medium, high, xhigh, max]
     limits:
       context_window_tokens: 1000000
       max_output_tokens: 128000
     pricing:
-      input_per_mtok: "5.00"
-      cached_input_per_mtok: "0.50"
-      cache_write_per_mtok: "6.25"
-      cache_write_1h_per_mtok: "10.00"
-      output_per_mtok: "25.00"
+      input_per_mtok: "4.00"
+      cached_input_per_mtok: "0.20"
+      cache_write_per_mtok: "5.00"
+      cache_write_1h_per_mtok: "8.00"
+      output_per_mtok: "20.00"
       reasoning_per_mtok: null
       reasoning_priced_separately: false
       source: docs_snapshot
-      effective_at: "2026-08-03T00:00:00Z"
+      effective_at: "2026-12-12T00:00:00Z"
   - id: claude-fable-5-1
     display_name: Claude Fable 5.1
     aliases: [fable, anthropic-default]

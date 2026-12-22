@@ -16,7 +16,7 @@ import uuid
 import xml.etree.ElementTree as ET
 from _thread import LockType
 from collections import Counter
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from fractions import Fraction
 from pathlib import Path
 from typing import Any
@@ -25,6 +25,8 @@ from urllib.parse import unquote, urlsplit
 from final_cut import media
 from final_cut.coverage import FolderCoverage
 from final_cut.plan import Change, Clip, Handle, Shot, revised, timeline, validate
+from final_cut.progress import quantity
+from final_cut.recovery import link_before_publication
 
 DTD = Path(
     "/Applications/Final Cut Pro.app/Contents/Frameworks/Interchange.framework/"
@@ -39,7 +41,11 @@ REVIEW_CACHE_RANGES = 2048
 MAX_FOLDER_CLIPS = 1024
 
 
-class ReelSelectionPendingError(ValueError):
+class FolderSelectionPendingError(ValueError):
+    """A picker is temporarily fencing the previous folder grant."""
+
+
+class ReelSelectionPendingError(FolderSelectionPendingError):
     """An earlier queued job can resume when a reel's temporary picker releases the grant."""
 
 
@@ -78,7 +84,13 @@ def check_deadline(deadline: float | None) -> None:
         raise TimeoutError("Folder selection expired.")
 
 
-def write_json(path: Path, value: Any, *, deadline: float | None = None) -> None:
+def write_json(
+    path: Path,
+    value: Any,
+    *,
+    deadline: float | None = None,
+    recovery: tuple[str, str] | None = None,
+) -> None:
     with contextlib.ExitStack() as cleanup:
         with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as output:
             cleanup.callback(Path(output.name).unlink, missing_ok=True)
@@ -86,6 +98,8 @@ def write_json(path: Path, value: Any, *, deadline: float | None = None) -> None
             output.flush()
             os.fsync(output.fileno())
         check_deadline(deadline)
+        if recovery is not None:
+            link_before_publication(*recovery, Path(output.name))
         os.replace(output.name, path)
 
 
@@ -218,6 +232,7 @@ def balance_ending(shots: list[Shot], reviewed: Shot, fps: Fraction) -> None:
 class Editor:
     def __init__(self, state: Path, port: int, model: Path | None = None) -> None:
         self.state = state
+        self.catalog_host: str | None = None
         self.port = port
         self.model = model
         self.coverage = FolderCoverage(self)
@@ -338,6 +353,7 @@ class Editor:
                     "dev": info.st_dev,
                     "ino": info.st_ino,
                     "share_notes": share_notes,
+                    "catalog_notes_host": self.catalog_host if share_notes else None,
                 },
             )
             try:
@@ -356,7 +372,7 @@ class Editor:
     def check_selection(self) -> None:
         pending, reel = self.pending_selection()
         if pending and self.recorded_grant() != pending:
-            error = ReelSelectionPendingError if reel else ValueError
+            error = ReelSelectionPendingError if reel else FolderSelectionPendingError
             raise error("Folder selection is incomplete. Ask to select the footage folder again.")
 
     def active(self, grant: str | None = None) -> str:
@@ -386,7 +402,9 @@ class Editor:
         finally:
             os.close(fd)
 
-    def inventory(self, expected_grant: str | None = None) -> dict[str, Any]:
+    def inventory(
+        self, expected_grant: str | None = None, *, progress: Callable[[str], None] | None = None
+    ) -> dict[str, Any]:
         self.check_selection()
         grant = self.active(expected_grant)
         project = self.state / grant
@@ -412,17 +430,21 @@ class Editor:
             return InventoryTimeoutError(len(clips), advanced)
 
         with self.directory(grant) as (fd, _):
-            names = sorted(os.listdir(fd))
+            names = sorted(
+                name
+                for name in os.listdir(fd)
+                if not name.startswith(".")
+                and Path(name).suffix.lower() in {".mov", ".mp4", ".m4v"}
+            )
             for index, name in enumerate(names):
                 if time.monotonic() >= deadline:
                     raise checkpoint_timeout(set(names[index:]))
                 self.active(grant)
-                if name.startswith(".") or Path(name).suffix.lower() not in {
-                    ".mov",
-                    ".mp4",
-                    ".m4v",
-                }:
-                    continue
+                if progress:
+                    progress(
+                        f"Scanning footage · file {index + 1} of {len(names)}, "
+                        f"{quantity(len(clips), 'clip')} found"
+                    )
                 try:
                     info = os.stat(name, dir_fd=fd, follow_symlinks=False)
                     if not stat.S_ISREG(info.st_mode):
@@ -444,6 +466,8 @@ class Editor:
                 if len(clips) >= MAX_FOLDER_CLIPS:
                     raise FolderTooLargeError()
                 clips[c.id] = c
+            if progress:
+                progress(f"Scanning footage · {quantity(len(clips), 'clip')} found")
         # Give a folder a common editing grid, retaining native originals when possible.
         rates = Counter(c.fps for c in clips.values())
         rate = max(rates, key=lambda r: (rates[r], Fraction(r))) if rates else "30"
@@ -549,6 +573,53 @@ class Editor:
                 reviewed.add(shot.clip)
         return len(reviewed)
 
+    def _write_excerpt(
+        self, fd: int, c: Clip, shot: Shot, work: Path, *, analyze: bool, sheet: bool = True
+    ) -> None:
+        fps = Fraction(c.fps)
+        with (
+            media.inspection_clip(fd, c, shot, work) as (review_clip, local_shot),
+            media.edit_source(fd, review_clip) as source,
+        ):
+            media.render(fd, [local_shot], {c.id: review_clip}, work / "excerpt.mp4", proxy=True)
+            if sheet:
+                media.sheet(
+                    source.fileno(),
+                    c,
+                    local_shot.first,
+                    local_shot.end,
+                    work / "sheet.jpg",
+                    shot.first - local_shot.first,
+                )
+        if analyze:
+            from final_cut.observations import observations
+
+            notes = observations(work, self.model, shot.first, fps, bool(c.channels))
+            write_json(work / "notes.json", notes)
+            write_json(work / "range.json", shot.model_dump())
+
+    @contextlib.contextmanager
+    def catalog_excerpt(self, grant: str, shot: Shot, *, analyze: bool) -> Iterator[Path]:
+        """Use a reviewed excerpt or disposable scratch space for whole-folder analysis."""
+        clip = self.clips(grant)[shot.clip]
+        validate([shot], {clip.id: clip})
+        with (
+            self.directory(grant) as (fd, _),
+            media.source(fd, clip.name, clip.fingerprint, clip.source_ctime_ns),
+        ):
+            for kind in (True,) if analyze else (True, False):
+                cached = self.excerpt_directory(grant, shot, kind)
+                required = "notes.json" if analyze else "excerpt.mp4"
+                if (cached / required).is_file():
+                    yield cached
+                    return
+            scratch = self.state / grant / "catalog-scratch"
+            scratch.mkdir(exist_ok=True)
+            with tempfile.TemporaryDirectory(dir=scratch) as tmp:
+                work = Path(tmp)
+                self._write_excerpt(fd, clip, shot, work, analyze=analyze, sheet=analyze)
+                yield work
+
     @media.reply_budget(media.EXCERPT_TIMEOUT)
     def excerpt(self, grant: str, shot: Shot, analyze: bool) -> dict[str, Any]:
         clips = self.clips(grant)
@@ -566,31 +637,13 @@ class Editor:
                 check_review_capacity(project)
                 with tempfile.TemporaryDirectory(dir=project) as tmp:
                     work = Path(tmp)
-                    with (
-                        media.inspection_clip(fd, c, shot, work) as (review_clip, local_shot),
-                        media.edit_source(fd, review_clip) as source,
-                    ):
-                        media.render(
-                            fd, [local_shot], {c.id: review_clip}, work / "excerpt.mp4", proxy=True
-                        )
-                        media.sheet(
-                            source.fileno(),
-                            c,
-                            local_shot.first,
-                            local_shot.end,
-                            work / "sheet.jpg",
-                            shot.first - local_shot.first,
-                        )
-                    if analyze:
-                        from final_cut.observations import observations
-
-                        notes = observations(work, self.model, shot.first, fps, bool(c.channels))
-                        write_json(work / "notes.json", notes)
-                        write_json(work / "range.json", shot.model_dump())
+                    self._write_excerpt(fd, c, shot, work, analyze=analyze)
                     with self.grant_lock(grant, exclusive=True):
                         if not dest.exists():
                             check_review_capacity(project, review_size(work))
                             media.media_time_left()
+                            if analyze:
+                                link_before_publication("excerpts", dest.name, work / "range.json")
                             work.rename(dest)
         self.active(grant)
         result: dict[str, Any] = {
@@ -665,9 +718,25 @@ class Editor:
         order = rank(self.model, reviews, ranges, remaining, brief)
         selected: list[Shot] = []
         editorial_reasons = []
+        closing = order[-1][0] if screened is not None and len(order) > 1 else None
+        reserved = 0
+        if closing is not None:
+            last = ranges[closing]
+            reserved = min(last.end - last.first, remaining // 3)
         for index, editorial_reason in order:
             s = ranges[index]
-            n = min(remaining, s.end - s.first)
+            available = remaining if index == closing else remaining - reserved
+            n = min(available, s.end - s.first)
+            if n <= 0:
+                continue
+            if (
+                closing is not None
+                and index != closing
+                and s.clip == ranges[closing].clip
+                and s.first < ranges[closing].end
+                and ranges[closing].first < s.first + n
+            ):
+                continue
             end = s.first + n
             if any(
                 prior.clip == s.clip and prior.first < end and s.first < prior.end
@@ -735,16 +804,27 @@ class Editor:
         clips = self.clips(grant)
         fps = validate(shots, clips)
         project = self.state / grant
+        from final_cut.video_tasks import revisions
+
+        tasks = revisions() if stability_checked else {}
         if parent:
             previous = json.loads((project / parent / "plan.json").read_bytes())
             if previous.get("stability_checked"):
                 from final_cut.stability import check_revision
 
+                tasks = revisions() if previous.get("task_revisions") else {}
+                reusable = previous["shots"] if tasks == previous.get("task_revisions", {}) else []
                 check_revision(
-                    self, grant, shots, [Shot.model_validate(s) for s in previous["shots"]], clips
+                    self,
+                    grant,
+                    shots,
+                    [Shot.model_validate(s) for s in reusable],
+                    clips,
+                    focus=bool(tasks),
                 )
                 stability_checked = True
         plan = {
+            **({"task_revisions": tasks} if tasks else {}),
             **({"stability_checked": True} if stability_checked else {}),
             "schema": 2,
             "grant": grant,

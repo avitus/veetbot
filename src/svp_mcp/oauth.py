@@ -8,7 +8,7 @@ import json
 import secrets
 from dataclasses import dataclass
 from typing import Any
-from urllib.parse import urlencode
+from urllib.parse import urlencode, urlsplit
 
 import httpx
 
@@ -53,6 +53,36 @@ def _opaque(value: object) -> bool:
     )
 
 
+def opaque(value: object) -> bool:
+    """Whether a value is one printable token the service or the platform could have issued."""
+
+    return _opaque(value)
+
+
+def redirect_allowed(value: object) -> bool:
+    """A callback is absolute HTTPS, or plain HTTP on a loopback host for development."""
+
+    if not isinstance(value, str) or not 1 <= len(value) <= 2048 or not _opaque(value):
+        return False
+    try:
+        target = urlsplit(value)
+        host = target.hostname
+        _ = target.port
+    except ValueError:
+        return False
+    return (
+        host is not None
+        and target.username is None
+        and target.password is None
+        and not target.fragment
+        and "#" not in value
+        and (
+            target.scheme == "https"
+            or (target.scheme == "http" and host in {"127.0.0.1", "localhost", "::1"})
+        )
+    )
+
+
 def pkce() -> tuple[str, str]:
     """Return a fresh verifier and its S256 challenge."""
 
@@ -61,13 +91,15 @@ def pkce() -> tuple[str, str]:
     return verifier, base64.urlsafe_b64encode(digest).decode("ascii").rstrip("=")
 
 
-def authorization_url(client_id: str, *, state: str, challenge: str) -> str:
+def authorization_url(
+    client_id: str, *, state: str, challenge: str, redirect_uri: str = LOOPBACK_REDIRECT_URI
+) -> str:
     return f"{AUTHORIZATION_ENDPOINT}?{
         urlencode(
             {
                 'response_type': 'code',
                 'client_id': client_id,
-                'redirect_uri': LOOPBACK_REDIRECT_URI,
+                'redirect_uri': redirect_uri,
                 'scope': _SCOPE,
                 'state': state,
                 'code_challenge': challenge,
@@ -78,18 +110,57 @@ def authorization_url(client_id: str, *, state: str, challenge: str) -> str:
     }"
 
 
-def _post(http: httpx.Client, url: str, *, grant: bool, **body: Any) -> dict[str, Any]:
+# The token endpoint's error codes that end a grant itself (RFC 6749 section
+# 5.2): the refresh token is expired or revoked, or the client registration
+# behind it is gone. Every other refusal is about this one request.
+GRANT_ENDING_ERRORS = frozenset({"invalid_grant", "invalid_client"})
+_MAXIMUM_ERROR_BYTES = 4096
+
+
+def _token_error(response: httpx.Response) -> str | None:
+    """The OAuth error code of a refusal, read within a small bound; never its text."""
+
+    raw = bytearray()
+    for chunk in response.iter_bytes():
+        if len(raw) + len(chunk) > _MAXIMUM_ERROR_BYTES:
+            return None
+        raw.extend(chunk)
+    try:
+        payload: object = json.loads(raw)
+    except (ValueError, UnicodeError):
+        return None
+    error = payload.get("error") if isinstance(payload, dict) else None
+    return error if isinstance(error, str) else None
+
+
+def _post(
+    http: httpx.Client,
+    url: str,
+    *,
+    grant: bool,
+    ended_by: frozenset[str] | None = None,
+    **body: Any,
+) -> dict[str, Any]:
+    """POST to the authorization server.
+
+    With `ended_by`, a refused grant request is `svp.credential_rejected` only
+    when the server names one of those error codes; otherwise any 400, 401 or
+    403 to a grant request is.
+    """
     try:
         with http.stream("POST", url, follow_redirects=False, **body) as response:
             status = response.status_code
             if not 200 <= status < 300:
+                refused = grant and status in {400, 401, 403}
+                if refused and ended_by is not None:
+                    refused = _token_error(response) in ended_by
                 raise SvpError(
                     "svp.rate_limited"
                     if status == 429
                     else "svp.provider_unavailable"
                     if status >= 500
                     else "svp.credential_rejected"
-                    if grant and status in {400, 401, 403}
+                    if refused
                     else "svp.provider_rejected"
                 )
             raw = bytearray()
@@ -108,8 +179,11 @@ def _post(http: httpx.Client, url: str, *, grant: bool, **body: Any) -> dict[str
     return payload
 
 
-def register(http: httpx.Client) -> Client:
-    """Register one public client bound to the fixed loopback redirect; PKCE proves the sign-in."""
+def register(http: httpx.Client, redirect_uri: str = LOOPBACK_REDIRECT_URI) -> Client:
+    """Register one public client bound to one redirect; PKCE proves the sign-in.
+
+    The ceremony uses the fixed loopback redirect, a renewal the platform's callback.
+    """
 
     payload = _post(
         http,
@@ -117,7 +191,7 @@ def register(http: httpx.Client) -> Client:
         grant=False,
         json={
             "client_name": CLIENT_NAME,
-            "redirect_uris": [LOOPBACK_REDIRECT_URI],
+            "redirect_uris": [redirect_uri],
             "grant_types": ["authorization_code", "refresh_token"],
             "response_types": ["code"],
             "token_endpoint_auth_method": "none",
@@ -130,11 +204,18 @@ def register(http: httpx.Client) -> Client:
     return Client(str(client_id), None if client_secret is None else str(client_secret))
 
 
-def _grant(http: httpx.Client, client: Client, form: dict[str, str]) -> Grant:
+def _grant(
+    http: httpx.Client,
+    client: Client,
+    form: dict[str, str],
+    *,
+    ended_by: frozenset[str] | None = None,
+) -> Grant:
     payload = _post(
         http,
         TOKEN_ENDPOINT,
         grant=True,
+        ended_by=ended_by,
         data={
             **form,
             "client_id": client.client_id,
@@ -162,7 +243,14 @@ def _grant(http: httpx.Client, client: Client, form: dict[str, str]) -> Grant:
     )
 
 
-def exchange(http: httpx.Client, client: Client, *, code: str, verifier: str) -> Grant:
+def exchange(
+    http: httpx.Client,
+    client: Client,
+    *,
+    code: str,
+    verifier: str,
+    redirect_uri: str = LOOPBACK_REDIRECT_URI,
+) -> Grant:
     return _grant(
         http,
         client,
@@ -170,10 +258,17 @@ def exchange(http: httpx.Client, client: Client, *, code: str, verifier: str) ->
             "grant_type": "authorization_code",
             "code": code,
             "code_verifier": verifier,
-            "redirect_uri": LOOPBACK_REDIRECT_URI,
+            "redirect_uri": redirect_uri,
         },
     )
 
 
 def refresh(http: httpx.Client, client: Client, refresh_token: str) -> Grant:
-    return _grant(http, client, {"grant_type": "refresh_token", "refresh_token": refresh_token})
+    """Refresh a grant; only a grant-ending error code reports it refused (ADR-0384)."""
+
+    return _grant(
+        http,
+        client,
+        {"grant_type": "refresh_token", "refresh_token": refresh_token},
+        ended_by=GRANT_ENDING_ERRORS,
+    )

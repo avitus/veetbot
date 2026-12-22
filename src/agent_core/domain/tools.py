@@ -63,6 +63,7 @@ class ToolSpec(BaseModel):
     timeout_seconds: int
     maximum_output_bytes: int
     allow_parallel: bool
+    prevent_replay_after_dispatch: bool = Field(default=False, exclude_if=lambda value: not value)
     kind: ToolKind = ToolKind.CAPABILITY
     target_kind: str = "in_process"
     output_trust: TrustLevel
@@ -71,6 +72,15 @@ class ToolSpec(BaseModel):
     device_id: str | None = None
     deprecated: bool = False
     model_visible: bool = True
+
+    @property
+    def recovery_idempotency(self) -> IdempotencyClass:
+        """A private read can start local work that needs a definitive acknowledgement."""
+        return (
+            IdempotencyClass.NON_IDEMPOTENT
+            if self.prevent_replay_after_dispatch
+            else self.idempotency
+        )
 
 
 def deferred_definition_text(spec: ToolSpec) -> str:
@@ -172,10 +182,15 @@ class ToolExecutionContext:
     # Trusted runtime state, never a model argument.
     request_approval_id: UUID | None = None
     owner_call_brief: str | None = field(default=None, repr=False)
+    owner_call_expires_at: datetime | None = None
+    # The last dispatch gate compares this grant's seed with admitted owner inputs.
+    owner_call_seed_sequence: int | None = None
     # The event-loop time at which the pipeline stops this call. `timeout_seconds`
     # was measured before the call's pre-effect work, so a tool that must finish
     # inside the limit counts down to this instead. Trusted runtime state.
     monotonic_deadline: float | None = None
+    # Owner-authorized previews bind the executing transport to the admitted catalog.
+    required_mcp_catalog_hash: str | None = None
 
 
 class ToolOutcomeStatus(StrEnum):

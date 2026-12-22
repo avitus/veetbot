@@ -8,6 +8,7 @@ import json
 import re
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
+from importlib.resources import files as resources
 from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
@@ -91,25 +92,43 @@ def _regression(source: str, module: str) -> bool:
         )
         if any(n not in safe_imports and not n.startswith("agent_core.domain.") for n in names):
             return False
-    # Keep simple local data flow from the component to a behavioral assertion.
+    result_names: set[str] = set()
+
+    def subject_value(node: ast.expr) -> bool:
+        if isinstance(node, ast.Name):
+            return node.id in result_names
+        if isinstance(node, (ast.Attribute, ast.Subscript)):
+            return subject_value(node.value)
+        if isinstance(node, ast.Call):
+            return (isinstance(node.func, ast.Name) and node.func.id in subject_names) or (
+                isinstance(node.func, ast.Attribute) and subject_value(node.func.value)
+            )
+        return False
+
     observed = False
     for statement in test.body:
         if isinstance(statement, ast.Assign):
-            if not all(isinstance(target, ast.Name) for target in statement.targets):
-                return False
-            derived = any(
-                isinstance(n, ast.Name) and n.id in subject_names for n in ast.walk(statement.value)
-            )
+            derived = subject_value(statement.value)
             for target in statement.targets:
-                if isinstance(target, ast.Name):
-                    if derived:
-                        subject_names.add(target.id)
-                    else:
-                        subject_names.discard(target.id)
+                if not isinstance(target, ast.Name) or target.id in subject_names:
+                    return False
+                if derived:
+                    result_names.add(target.id)
+                else:
+                    result_names.discard(target.id)
         elif isinstance(statement, ast.Assert):
-            observed |= any(
-                isinstance(n, ast.Name) and n.id in subject_names for n in ast.walk(statement.test)
-            )
+            condition = statement.test
+            if (
+                isinstance(condition, ast.Compare)
+                and len(condition.ops) == 1
+                and isinstance(condition.ops[0], (ast.Eq, ast.Is))
+                and subject_value(condition.left)
+            ):
+                try:
+                    ast.literal_eval(condition.comparators[0])
+                except (ValueError, TypeError):
+                    continue
+                observed = True
         elif not isinstance(statement, (ast.ImportFrom, ast.Import, ast.Expr)):
             return False
     return (
@@ -243,6 +262,129 @@ async def _component(tree: SourceTree, path: str) -> tuple[str, str, str] | None
     return None
 
 
+@dataclass(frozen=True)
+class ReviewedReplay:
+    """An offline regression and bounded edit reviewed together for a known failure."""
+
+    target: str
+    controls: str
+    fixture: str
+    digest: str
+    causes: tuple[str, ...]
+    green_count: int
+
+    def load(self) -> tuple[str, Replacement]:
+        folder = resources("agent_core.observability").joinpath("fixtures")
+        test = folder.joinpath(self.fixture + ".py.fixture").read_text(encoding="utf-8")
+        patch = folder.joinpath(self.fixture + ".patch.fixture").read_text(encoding="utf-8")
+        if hashlib.sha256((test + patch).encode()).hexdigest() != self.digest:
+            raise ValueError("Reviewed replay changed")
+        old, new = patch.removesuffix("\n").split("\n# --- replacement ---\n")
+        return test, Replacement(old=old, new=new)
+
+
+_REPLAYS = {
+    "mcp_session_unavailable": ReviewedReplay(
+        "agent_core/mcp/runtime.py",
+        "tests/unit/test_mcp_discovery_reuse.py",
+        "mcp_session",
+        "80fa1a0a1ea5153fdbd2c6946d695b1b23eb279693e24824e27ab4491a918a04",
+        ("MCPUnavailableError", "KeyError"),
+        1,
+    ),
+    "asyncpg_termination_cancelled": ReviewedReplay(
+        "agent_core/observability/logging.py",
+        "tests/unit/test_logging.py",
+        "asyncpg_termination",
+        "dc289072f14aa0afacb1861f6fdd07a8f255972b1f0ef0ea053bdef8f4b22db4",
+        ("CancelledError",),
+        3,
+    ),
+}
+
+
+def _replay_failed(red: CodeCheckResult, event: str, test_path: str, source: str) -> bool:
+    if red.exit_code != 1 or red.passed or red.timed_out:
+        return False
+    if event == "mcp_session_unavailable":
+        # The recorded deepest frame is the dictionary lookup. Pytest reports
+        # the public exception raised two lines later in the same method.
+        marker = 'raise MCPUnavailableError("tool.server_unreachable") from exc'
+        if source.count(marker) != 1:
+            return False
+        line = source.count("\n", 0, source.index(marker)) + 1
+        if f"src/agent_core/mcp/runtime.py:{line}: MCPUnavailableError" not in red.output:
+            return False
+        failure = "test_incident_regression"
+        summary = "1 failed"
+    elif event == "asyncpg_termination_cancelled":
+        if not re.search(
+            r"(?m)^E +AssertionError: expected closed asyncpg cancellation$", red.output
+        ):
+            return False
+        failure = "test_asyncpg_pool_termination_logging[cancelled-forced-close-confirmed]"
+        summary = "1 failed, 2 passed"
+    else:
+        return False
+    return bool(
+        re.search(rf"(?m)^FAILED {re.escape(test_path + '::' + failure)}(?: - .*|)$", red.output)
+        and re.search(rf"(?m)^{summary}(?:, \d+ warnings?)? in [^\n]+\Z", red.output.rstrip())
+    )
+
+
+@dataclass(frozen=True)
+class RepairInputs:
+    path: str
+    line: int
+    source: str
+    controls: str
+    examples: str
+    replay: ReviewedReplay | None = None
+
+
+async def inspect_repair_inputs(
+    incident: JournalIncident, tree: SourceTree
+) -> RepairInputs | RepairResult:
+    location = incident.deepest_location or incident.location or ""
+    path, _, line = location.rpartition(":")
+    if tree.release_id != incident.release_id:
+        return RepairResult("needs_investigation")
+    replay = _REPLAYS.get(incident.event)
+    if replay:
+        if incident.causes != replay.causes or incident.error_class != replay.causes[0]:
+            return RepairResult("needs_investigation")
+        try:
+            source = await tree.read_text(f"src/{replay.target}")
+            await tree.read_text(replay.controls)
+            _, patch = replay.load()
+        except (ValueError, OSError):
+            return RepairResult("insufficient_evidence")
+        if incident.event == "mcp_session_unavailable":
+            lines = source.splitlines()
+            if (
+                path != replay.target
+                or not line.isdecimal()
+                or not 1 <= int(line) <= len(lines)
+                or lines[int(line) - 1].strip() != "return self._sessions[session_id][server_id]"
+            ):
+                return RepairResult("needs_investigation")
+        elif location:
+            return RepairResult("needs_investigation")
+        if source.count(patch.old) != 1:
+            return RepairResult("insufficient_evidence")
+        anchor = source.count("\n", 0, source.index(patch.old)) + 1
+        return RepairInputs(replay.target, anchor, source, replay.controls, "", replay)
+    if not line.isdecimal() or incident.error_class not in ERRORS:
+        return RepairResult("needs_investigation")
+    component = await _component(tree, path)
+    if component is None:
+        return RepairResult("needs_investigation")
+    source, controls, examples = component
+    if len(source) > 64000 or int(line) not in range(1, len(source.splitlines()) + 1):
+        return RepairResult("insufficient_evidence")
+    return RepairInputs(path, int(line), source, controls, examples)
+
+
 async def prepare_incident_repair(
     incident: JournalIncident,
     *,
@@ -251,22 +393,14 @@ async def prepare_incident_repair(
     generate: Generate,
     tenant: str,
     case_id: UUID,
+    inputs: RepairInputs | None = None,
 ) -> RepairResult:
-    location = incident.deepest_location or incident.location or ""
-    path, _, line = location.rpartition(":")
-    if (
-        not line.isdecimal()
-        or incident.error_class not in ERRORS
-        or tree.release_id != incident.release_id
-    ):
-        return RepairResult("needs_investigation")
+    inspected = inputs or await inspect_repair_inputs(incident, tree)
+    if isinstance(inspected, RepairResult):
+        return inspected
+    path, line = inspected.path, inspected.line
+    source, controls, examples = inspected.source, inspected.controls, inspected.examples
     target = f"src/{path}"
-    component = await _component(tree, path)
-    if component is None:
-        return RepairResult("needs_investigation")
-    source, controls, examples = component
-    if len(source) > 64000 or int(line) not in range(1, len(source.splitlines()) + 1):
-        return RepairResult("insufficient_evidence")
     test_path = f"tests/unit/test_incident_{case_id.hex}.py"
     evidence = {
         "path": target,
@@ -288,44 +422,59 @@ async def prepare_incident_repair(
             check=CodeCheck(kind=CodeCheckKind.PYTEST, targets=(selected,)),
         )
 
-    try:
-        response = await generate(
-            "Write one deterministic, passing-after-repair behavioral pytest that reaches the "
-            "reported exception using valid synthetic inputs. Exercise actual public behavior. "
-            "Import the target module with from ... import. Use one zero-argument function "
-            "test_incident_regression with a meaningful assert. No fixtures, mocks, environmental "
-            'access, injected exceptions or deliberate failures. Return JSON {"test":"..."} only. '
-            "If the contract or evidence is insufficient return {}.",
-            json.dumps(evidence),
-        )
-        test = Regression.model_validate_json(response).test
-        if not _regression(test, module):
+    if inspected.replay:
+        test, patch = inspected.replay.load()
+        files: dict[str, str | None] = {test_path: test}
+        red = await check(files, test_path)
+        if not _replay_failed(red, incident.event, test_path, source):
+            return RepairResult("not_reproduced")
+    else:
+        try:
+            response = await generate(
+                "Write one deterministic, passing-after-repair behavioral pytest that reaches the "
+                "reported exception using valid synthetic inputs. Exercise actual public behavior. "
+                "Import the target module with from ... import. Use one zero-argument function "
+                "test_incident_regression. Compare the result or its field to an expected literal. "
+                "No fixtures, mocks, environmental "
+                "access, injected exceptions or deliberate failures. "
+                'Return JSON {"test":"..."} only. '
+                "If the contract or evidence is insufficient return {}.",
+                json.dumps(evidence),
+            )
+            test = Regression.model_validate_json(response).test
+            if not _regression(test, module):
+                return RepairResult("insufficient_evidence")
+        except (ValidationError, SyntaxError):
             return RepairResult("insufficient_evidence")
-    except (ValidationError, SyntaxError):
-        return RepairResult("insufficient_evidence")
-    files: dict[str, str | None] = {test_path: test}
-    red = await check(files, test_path)
-    site = rf"(?m)^(?:[^\n]*?/)?{re.escape(target)}:{line}: {re.escape(incident.error_class)}\s*$"
-    if not (
-        red.exit_code == 1
-        and not red.passed
-        and not red.timed_out
-        and re.search(site, red.output)
-        and f"FAILED {test_path}::test_incident_regression" in red.output
-        and re.search(r"(?m)^1 failed(?:, \d+ warnings?)? in ", red.output)
-    ):
-        return RepairResult("not_reproduced")
+        files = {test_path: test}
+        red = await check(files, test_path)
+        site = (
+            rf"(?m)^(?:[^\n]*?/)?{re.escape(target)}:{line}: {re.escape(incident.error_class)}\s*$"
+        )
+        if not (
+            red.exit_code == 1
+            and not red.passed
+            and not red.timed_out
+            and re.search(site, red.output)
+            and f"FAILED {test_path}::test_incident_regression" in red.output
+            and re.search(r"(?m)^1 failed(?:, \d+ warnings?)? in ", red.output)
+        ):
+            return RepairResult("not_reproduced")
     digest = hashlib.sha256(test.encode()).hexdigest()
     reproduced = RepairResult("fix_unverified", {test_path: test}, digest)
-    response = await generate(
-        "The test reproduced the incident at the reported source line. Diagnose the cause and "
-        "fix the implementation without changing tests, hiding the exception generally, or "
-        'changing unrelated behavior. Return JSON {"old":"exact unique source fragment",'
-        '"new":"replacement"} for one small fix to this file. Return {} if uncertain.',
-        json.dumps({**evidence, "regression": test}),
-    )
+    if not inspected.replay:
+        response = await generate(
+            "The test reproduced the incident at the reported source line. Diagnose the cause and "
+            "fix the implementation without changing tests, hiding the exception generally, or "
+            'changing unrelated behavior. Return JSON {"old":"exact unique source fragment",'
+            '"new":"replacement"} for one small fix to this file. Return {} if uncertain.',
+            json.dumps({**evidence, "regression": test}),
+        )
+        try:
+            patch = Replacement.model_validate_json(response)
+        except ValidationError:
+            return reproduced
     try:
-        patch = Replacement.model_validate_json(response)
         if source.count(patch.old) != 1 or patch.old == patch.new:
             return reproduced
         start = source.index(patch.old)
@@ -342,7 +491,8 @@ async def prepare_incident_repair(
     except (ValidationError, SyntaxError):
         return reproduced
     files[target] = updated
-    if _passed(await check(files, test_path)) != 1:
+    expected = inspected.replay.green_count if inspected.replay else 1
+    if _passed(await check(files, test_path)) != expected:
         return reproduced
     count = _passed(await check(files, controls))
     if not count:

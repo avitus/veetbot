@@ -996,3 +996,71 @@ existing requirement.
 - Whether the catalog should name the unit of a one-component series inline
   (`weight (kg)`) or after the count; the renderer above does the former and
   a change is a renderer change, not a contract change.
+
+## Project catalogs
+
+[ADR-0374](../adr/0374-project-tables.md) extends PostgreSQL owner installations
+with project tables alongside numeric series. Use `records.write_table` to create
+a named catalog and save keyed rows, and `records.read_table` to list catalogs,
+page through rows or read a key before correcting its fields.
+The records-enabled PostgreSQL general agent advertises both tools in its
+instructions and reaches them through `tool.call`. A new chat picks up the
+new agent version after release. The migration reserves the private
+`veetbot_projects` schema. If the worker and migration use different database
+roles, grant the owner-serving worker USAGE and CREATE in that schema. Existing
+catalogs also require SELECT, INSERT and UPDATE on each table. When an import
+role owns a catalog, its owner can grant those three privileges on that
+specific relation or transfer ownership to the worker.
+
+For a records-enabled deployment, the release checks preserved catalogs before
+it replaces the running browser profile service. The pinned revision and catalog layout
+must both pass inside the migration transaction. The browser service switches
+only after all database admission checks succeed. If a later step fails before
+the application switch, the outgoing release must verify its own database head
+before restarting run workers. An incompatible or unreachable database leaves
+the workers stopped and the staged release available to retry production delivery. A
+catalog refusal leaves the predecessor revision usable on this upgrade.
+At startup the process checks the configured owner's catalogs with its serving
+database role, including when records are enabled after deployment. If that
+check fails, chat and numeric records remain available. The process omits the
+two project-table tools until a restart after repair. Both checks require
+schema privileges, all three table grants, forced row security and the
+generated owner policy on each catalog they inspect. An imported relation must
+match the generated table's five non-null columns, binary-collated text primary
+key, JSONB fields, bigint revision and transaction-derived owner defaults. The
+check also refuses custom write constraints, enabled user triggers, rewrite
+rules and inheritance. PostgreSQL superusers
+and roles with BYPASSRLS bypass row policies. The chat adapter derives each
+relation name from the authenticated owner even when the database role is privileged.
+To diagnose a failure, connect as the owner-serving worker and run:
+
+```sql
+SELECT has_schema_privilege('veetbot_projects', 'USAGE') AS can_discover,
+       has_schema_privilege('veetbot_projects', 'CREATE') AS can_create;
+
+SELECT c.relname, pg_get_userbyid(c.relowner) AS table_owner,
+       has_table_privilege(c.oid, 'SELECT') AS can_read,
+       has_table_privilege(c.oid, 'INSERT') AS can_insert,
+       has_table_privilege(c.oid, 'UPDATE') AS can_update,
+       c.relrowsecurity, c.relforcerowsecurity, p.policyname, p.cmd,
+       p.roles, p.qual, p.with_check
+FROM pg_class c
+LEFT JOIN pg_policies p ON p.schemaname = 'veetbot_projects' AND p.tablename = c.relname
+WHERE c.relnamespace = 'veetbot_projects'::regnamespace AND c.relkind = 'r'
+ORDER BY c.relname, p.policyname;
+```
+
+Confirm both schema privileges and all five table booleans are true. Each
+relation should have exactly the `project_owner` policy for ALL commands and
+PUBLIC. Its predicate must match both the tenant and principal transaction
+settings. The generated policy inherits that predicate for writes through a
+null `with_check`. Reconcile unexpected ownership, grants or policies before
+activating the new roster.
+
+Revision zero requests an insert. An identical replay is harmless. A changed
+existing row requires a positive observed revision, including for imported
+data. A concurrent insert conflict rolls back the batch.
+
+Keep this schema in database backups. Downgrade refuses while it contains tables.
+The [deployment runbook](../deployment.md#preserve-project-catalogs-across-a-rollback)
+covers a rollback that preserves populated catalogs.

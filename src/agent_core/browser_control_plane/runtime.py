@@ -70,6 +70,7 @@ class StatefulBrowserRuntime(Protocol):
         *,
         on_stage: Callable[[BrowserVerificationStage], None],
         challenge_deadline: float | None = None,
+        settle_seconds: float | None = None,
     ) -> BrowserPageEvidence: ...
 
     def facts(self, revision: str) -> BrowserObservationFacts | None: ...
@@ -238,11 +239,15 @@ class HostedPlaywrightSessionRuntime:
         *,
         on_stage: Callable[[BrowserVerificationStage], None] = ignore_verification_stage,
         challenge_deadline: float | None = None,
+        settle_seconds: float | None = None,
     ) -> BrowserPageEvidence:
         """Load one confirmed page and report what it showed (ADR-0128)."""
         try:
             return await self._runtime.load_page_evidence(
-                url, on_stage=on_stage, challenge_deadline=challenge_deadline
+                url,
+                on_stage=on_stage,
+                challenge_deadline=challenge_deadline,
+                settle_seconds=settle_seconds,
             )
         except BrowserProviderError:
             raise

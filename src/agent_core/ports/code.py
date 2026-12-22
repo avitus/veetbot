@@ -18,6 +18,26 @@ from agent_core.domain.code import (
 )
 
 
+class RepairPreflightUnavailableError(Exception):
+    """Repository preparation failed before any ref update was dispatched."""
+
+
+class RepairRefRejectedError(RepairPreflightUnavailableError):
+    """GitHub explicitly rejected this ref request without applying it."""
+
+
+class RepairWriteUnconfirmedError(Exception):
+    """A screened write might still land. Only observe the ref from now on."""
+
+
+class PublishedRepairChangedError(Exception):
+    """The tested commit is in branch history and the current files have changed."""
+
+    def __init__(self, commit_sha: str) -> None:
+        super().__init__("A tested path changed on the review branch.")
+        self.commit_sha = commit_sha
+
+
 class SourcePathRefusedError(ValueError):
     """The path is outside tracked source, or names something private or generated."""
 

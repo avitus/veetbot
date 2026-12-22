@@ -1340,7 +1340,8 @@ against a credential the worker already holds. A refresh token would be a
 second long-lived secret to store, scope, rotate, and eventually leak,
 bought with nothing.
 
-**The user-delegated flow is for owner-added servers only.** MCP's
+**The user-delegated flow is for owner-added servers, and for renewing the
+Scale VP bridge (ADR-0384, below).** MCP's
 authorization specification describes an OAuth authorization-code flow with
 dynamic client registration, which is how a server asks a *human* for
 consent. It needs a browser redirect, a callback URL and a token store.
@@ -1895,7 +1896,8 @@ mcp_servers
 ```text
 mcp_server_authorizations                  -- ADR-0255, row-level security
   tenant_id, server_id  PK, FK mcp_servers ON DELETE CASCADE
-  metadata          JSONB NOT NULL    -- validated RFC 9728 / RFC 8414 discovery
+  metadata          JSONB NOT NULL    -- validated RFC 9728 / RFC 8414 discovery; a bridge's
+                                      -- may add sign_in_lifetime_seconds (ADR-0384)
   redirect_uri      TEXT NULL         -- the callback the client is registered for
   client_id         TEXT NULL
   client_secret_sealed, access_token_sealed, refresh_token_sealed  TEXT NULL
@@ -2458,8 +2460,8 @@ credentials refuses `SVP_CREDENTIAL_FILE`.
 for a confidential client registered before 2026-11-06. The package
 refuses a file that is linked, readable by group or other, larger than 64 KiB,
 or shaped differently, with `svp.credential_invalid`. Its directory must be
-writable by the service user, because the package creates a lock file and a
-replacement file beside it.
+writable by the service user, because the package creates a lock file, a
+replacement file and, after a renewal (ADR-0384), a receipt beside it.
 
 **Refresh at use, under a lock.** A token is used while it has more than
 sixty seconds left. Otherwise the package takes an exclusive advisory lock on
@@ -2512,7 +2514,7 @@ hundred operations. A failure the model cannot correct crosses the pipe as an
 error result holding one fixed code and `effect_status: not_applied`:
 `svp.credential_invalid`, `svp.credential_rejected`, `svp.rate_limited`,
 `svp.provider_rejected`, `svp.provider_unavailable`, `svp.response_invalid`,
-`svp.response_too_large` and `svp.specification_invalid`. Tokens and the
+`svp.response_too_large`, `svp.sign_in_ended` and `svp.specification_invalid`. Tokens and the
 client secret are never included, and request lines are kept out of the
 child's standard error.
 
@@ -2541,6 +2543,265 @@ if the service issued a refresh token and the API neither refused the token
 nor failed. It prints the path and the number of read operations, and nothing
 secret. A document that is missing or unusable is reported with its HTTP
 status after the grant is saved.
+
+**A sign-in lasts thirty days (ADR-0384).** The service ends a sign-in thirty
+days after it was made, however often the refresh token rotates. Three
+sign-ins ended on that day. A refresh after it is refused, and the bridge
+fails with `svp.sign_in_ended`, a code a refused refresh alone produces. A
+refresh counts as refused only when the token endpoint answers
+`invalid_grant` or `invalid_client`; any other refusal of it is
+`svp.provider_rejected` and leaves the sign-in standing. The
+model receives that code, whose fixed platform message says the sign-in has
+ended and that the owner renews it in Settings, on the `svp_read` row. The
+model reads the message for a failure's code, never the failure's detail, so
+the instruction has a code of its own. Where the Settings service is not
+composed, or offers no renewal for the row, the code reaches the model as
+`svp.sign_in_ended_ceremony`, whose message says the sign-in ceremony renews
+it, so the model never sends the owner to a renewal that is not there. One
+request the service refuses with
+`401` or `403` is still `svp.credential_rejected`, which reaches the model as
+`tool.server_unauthorized`. Every other bridge failure is unchanged.
+
+The runtime reports each `svp.sign_in_ended` to the Settings service, which
+appends a content-free `settings.mcp_servers.sign_in_refused` process event
+keyed by tenant, server and the recorded sign-in time, or `unrecorded` for a
+grant the ceremony made. The row reads `sign_in_required` while that event
+exists for the sign-in recorded. A renewal recorded later has a new time and
+so no refusal; a refusal whose call began at or before a recorded sign-in
+time is dropped, because that renewal replaced the grant refused. The report
+is best-effort and never changes the call's result. The bridge names the
+refused grant: its failure's structured content carries `signed_in_at`, the
+receipt time of the renewal that installed that grant, which is the sign-in
+time Settings records for it. Given one, the refusal is keyed by that sign-in
+alone and the call-time rule does not apply, so a refusal of a renewal not yet
+acknowledged shows once it is recorded, and a refusal of a replaced grant
+never marks its renewal. A grant no renewal made carries none and falls back
+to the rule above (ADR-0384).
+
+**Renewal from Settings (ADR-0384).**
+[ADR-0384](../adr/0384-renew-scale-vp-sign-in-from-settings.md) lets the owner
+renew the grant without the ceremony. When owner-added servers are also
+enabled, the row reports `authentication: sign_in` and the sign-in routes of
+*Owner-added servers* accept `svp_read`; access, removal and sign-out still
+answer `409`. Starting a renewal needs the owner's data-use confirmation, as
+the ceremony does: the request must carry `data_use_confirmed: true`, or it
+is `409` before the bridge is asked for anything. An existing grant does not
+show which account the browser will sign in as, and a different one changes
+what every authorized run reads, so each renewal is confirmed. The platform makes the state and the PKCE verifier and stores
+the state's hash and the sealed verifier exactly as it does for an owner-added
+server. Composition gives the Settings service this bridge only when the
+`svp_read` row is composed and the grant's path is configured; a role without
+the path offers no renewal. Everything that touches the service is the
+package's, run as a child that inherits only `SVP_MCP_CREDENTIAL_FILE` and
+reads one JSON object from standard input:
+
+| Command | Takes | Does | Answers |
+| --- | --- | --- | --- |
+| `python -m svp_mcp renew start` | `redirect_uri`, `client_id` or null, `state`, `challenge` | registers a public client for the redirect unless one is kept | `client_id`, `authorization_url`, `authorization_server` |
+| `python -m svp_mcp renew complete` | `redirect_uri`, `client_id`, `code`, `verifier`, `attempt`, `not_before` | exchanges the code, fetches the document with the new token, writes the receipt, replaces the state file | `attempt`, `renewed_at` |
+| `python -m svp_mcp renew status` | an empty object | reads the receipt and the state file under the lock | `attempt`, `renewed_at` (both null when no receipt names the grant in place), `sign_in_lifetime_seconds` |
+
+`authorization_server` holds the resource, the issuer, the three endpoints and
+`sign_in_lifetime_seconds`, thirty days, from the package's constants. A
+redirect is absolute HTTPS, or HTTP on a loopback host. Both commands refuse
+with `svp.credential_invalid` unless the state file exists and is valid, so a
+renewal replaces a grant the ceremony made and never makes the first one.
+`complete` takes the lock, reserves the replacement file, spends the code,
+and renames the new state into place only if the service issued a refresh
+token and the API answered the document request made with the new token with
+`200`. A refused token is `svp.credential_rejected`, an outage
+`svp.provider_unavailable`, a `429` `svp.rate_limited` and any other answer
+`svp.provider_rejected`; in each the file is as it was. The ceremony saves a
+grant whose document is merely missing, but a renewal has a working grant to
+lose and replaces it only on evidence that the new one reads. A registration that issues a secret is refused. A failure is the
+stable code alone on standard error with a non-zero exit. The adapter treats
+`arguments_invalid`, `credential_rejected`, `provider_rejected` and
+`response_invalid` as a refused sign-in and everything else, a timeout
+included, as an outage; the callback reports either as `outcome=failed`, and a
+start that fails is `502 mcp_server_unavailable`. The adapter also refuses an
+authorization URL that is not HTTPS at the reported authorization endpoint.
+
+Only the bridge completes this sign-in. The callback treats any row that is
+not owner-managed as its bridge's: a process composed without that bridge
+spends the state and answers `outcome=failed` without an exchange. The
+verifier of such an attempt is sealed under the context `bridge_verifier`, not
+`verifier`, so the ordinary path cannot open it. A release from before
+ADR-0384 opens verifiers only under `verifier`, so after a code-only rollback
+a pending attempt fails there before any token request.
+
+`attempt` is the hash of the attempt's state. The receipt, `<file>.renewal`,
+is owner-only and holds `renewals`: one or two entries, each exactly
+`attempt`, `renewed_at` and `grants`, where `grants` is one or two SHA-256
+digests, each of one grant's refresh and access tokens together. The service
+may return a refresh token it issued before, and a new sign-in or a rotation
+still brings a new access token, so the pair names a grant where the refresh
+token alone would not. A `complete` whose new grant is the one already in
+place is refused with `svp.response_invalid` before anything is written.
+
+`complete` writes the receipt before it renames the new state file into
+place: the entry that names the grant still in place, if there is one, and a
+new entry with the new grant's digest. A refresh that finds its own grant
+named there rewrites the receipt as that one entry with the old and the new
+digest before it renames the rotated state. `status` reports the entry whose
+`grants` include the digest of the tokens now in the state file. While the
+receipt can be written, a stop between the two writes of either operation
+therefore leaves the grant in place still described: a renewal that never
+installed its grant erases nothing and is never reported, and a grant
+installed any other way has no renewal.
+
+A renewal whose receipt cannot be written installs nothing: `complete` fails
+with `svp.credential_invalid` before it renames the state file, so every
+grant a renewal put in place has a receipt. A rotation is different, because
+there the grant matters more than its description: a rotation whose receipt
+cannot be written, on a full disk for one, goes ahead, and a release from
+before ADR-0384 rotates the grant without the receipt. Either leaves the
+grant in place undescribed, so `status` reports no renewal. The row already
+holds that renewal's time if its callback or a sweep recorded it before the
+rotation. If neither did, what happens depends on the row. A row with an earlier sign-in time keeps it, and the owner
+is warned and shown `sign_in_required` early, never late. A row with no
+sign-in time, which is a first renewal from Settings, has nothing to count
+from: no warning is sent, the status stays `ready`, and the owner learns that
+the sign-in ended only from the failed call. A renewal from Settings that is
+recorded ends either state.
+
+A grant put in place by the ceremony is the third undescribed case, and the
+row is deliberately left alone: the sweep cannot tell it from the two above,
+where the earlier time is the safe one to keep. After a ceremony that follows
+a Settings renewal, Settings therefore counts from the earlier renewal until
+the owner renews once more there ([deployment.md](../deployment.md)). The receipt is not part of the state
+file, whose members an earlier release checks exactly.
+
+If the platform never reads `complete`'s answer, because the child ran past
+its ninety seconds after replacing the file or the API stopped before its
+write, the row still names the attempt as the one being exchanged. The sweep
+below asks `status` once no attempt can still be running, five minutes after
+that exchange began, and the row follows the bridge. The wait is measured
+from the attempt's `settings.mcp_servers.renewal_started` event, not from the
+row's last change, so a sign-in begun in the meantime does not postpone it. The sweep reads the
+row, asks the bridge, and writes only if the row is still exactly as it was
+read: a renewal begun, recorded or refused in between leaves its answer
+possibly describing a grant already replaced, so it is dropped and the next
+sweep asks again. The renewal `status`
+reports is the grant authorized runs are using, so whenever its time differs
+from the row's `signed_in_at`, earlier or later, it is recorded at the
+receipt's time for the owner who began it, whichever attempt installed it. A lifetime that differs
+from the row's replaces it, which restores the member after a release from
+before ADR-0384 rewrote the row without it. An attempt still marked as
+exchanging is cleared. A completion whose answer is read is recorded at the
+receipt's time even if a later attempt has begun. In the callback the
+recorded sign-in only moves forward: the lock orders the grants,
+not the answers, so the answer of an older attempt can arrive after a newer
+renewal was recorded. It then changes neither the time nor the signer and
+appends no event, and the callback reports `superseded` instead of
+`signed_in`, so that owner is not told they are signed in while authorized
+runs use the other grant.
+
+"Later" is the bridge's ordering, not the wall clock's. Renewals are made one
+at a time under the lock, and `complete` dates a renewal at least a
+millisecond after two things: every renewal its receipt remembers, whether
+or not one of them still names the grant in place, and `not_before`, the
+sign-in time on the platform's row when the attempt's state was spent, or
+null when the row has none. The first survives a rotation that did not bring
+the receipt along; the second covers a grant in place that has no receipt at
+all, as after the ceremony. A host clock set back between two
+renewals therefore cannot make the successor look older than its predecessor
+or than the row; its recorded time is then ahead of the clock by at most that
+step, and so are the warnings counted from it.
+
+An answer says that its attempt installed a grant, not that the grant is
+still there. Before it records anything the callback asks `status` which
+renewal is in place. If the bridge names a different attempt, a later renewal
+has already replaced this one, recorded yet or not: nothing is recorded for
+it and the callback reports `superseded`. If `status` cannot be read, or
+names no renewal, the installation is not confirmed to be the grant in place,
+and an unconfirmed answer is treated like one never read: nothing is recorded,
+the callback reports `failed`, and the sweep records the attempt once the
+bridge names it. `signed_in` is therefore reported only for the attempt the
+bridge itself says is in place.
+
+One renewal is exchanged at a time. While an attempt's exchange is in flight,
+which is from the moment its state is spent until its callback records it or
+five minutes have passed, the callback of any other attempt for that server
+is refused with `failed` before the bridge is asked for anything; its state
+is spent like any other. Two grants are therefore not installed over each
+other, and the row's single exchange mark is never contested. Only an
+exchange abandoned for longer than that lets a second one start beside it,
+which is the case the next rule is for.
+
+The bridge is asked a moment before the row is written, and another renewal
+could install in that moment. So the record is made under the row's lock and
+only if no other attempt's code is being exchanged then. If one is, it may
+have installed already: nothing is recorded or claimed for this attempt, the
+callback reports `failed`, and the sweep records whichever grant the bridge
+names once both are done. `signed_in` therefore means that the bridge named
+this attempt and that, when the row was written, no other renewal had begun
+its exchange. A renewal that begins after that is a later event, and its own
+callback reports it.
+
+Because renewals are dated in strictly increasing order, an equal time is the
+same renewal. An answer that arrives after the sweep already recorded that
+attempt from its receipt is a repeat, not a replacement: it reports
+`signed_in`, changes nothing and appends no event.
+
+A recorded renewal belongs to the owner who authorized that attempt. When a
+bridge attempt's state is spent and its exchange begins, the callback appends
+a content-free `settings.mcp_servers.renewal_started` process event whose
+actor is that owner and whose derivation key ends in the attempt's hash. A
+renewal recorded by the sweep is signed in by the actor of the event for the
+attempt the receipt names, so a different owner who began a later attempt
+and never finished it does not take the sign-in or its alerts.
+
+Where no such event exists, the row supplies someone to alert. The row of a
+bridge keeps the owner who last began a renewal, through a refused or failed
+callback, until a renewal is recorded for them, and recording an older attempt
+leaves that owner in place while a different attempt has begun; a refused callback also leaves an earlier
+attempt's exchange mark in place. A renewal recorded by the sweep is signed in
+by that owner, else by whoever signed in before, else by the principal the
+process was composed for.
+
+The platform's row for `svp_read` holds the client id, `signed_in_at`,
+`signed_in_by` and, as its `metadata`, the description the bridge reported.
+Its token columns stay null. A sign-in ends at `signed_in_at` plus the
+metadata's `sign_in_lifetime_seconds`; a row without that member, which is
+every owner-added server's, has no known end. No column is added and the
+schema revision does not move. Processes already running adopt the new grant
+at their next token read: a holder remembers the device, inode, modification
+time and size of the file its cached token came from, checks them with one
+`stat` before each use, and reads the file again under the lock when they
+differ, or when the file is gone.
+
+**Telling the owner (ADR-0384).** The maintenance worker runs
+`sweep_sign_ins` hourly. It first brings each bridge's row in line with its
+bridge, as above. It then reads each row under its lock and holds it until
+the alert is queued, so a renewal recorded beside the scan is either seen by
+it or waits for it. A row whose sign-in ends within three days
+enqueues one `ops_alert` for `signed_in_by`, signal `mcp_sign_in`, reason
+`ops.mcp_sign_in.ending.<server_id>`; at or after that time it enqueues
+`ops.mcp_sign_in.ended.<server_id>` and the bridge's row reads
+`sign_in_required`. An owner-added server has no known lifetime and is never
+predicted: the refused refresh that signs it out enqueues the `ended` alert
+once the sign-out has committed, in a unit of work of its own. An outbox that
+cannot take the alert therefore never undoes the sign-out; the failure is
+logged as `MCP sign-in alert could not be queued` and Settings shows
+`sign_in_required` regardless. That alert is best-effort by decision: a
+process that stops between the two steps sends none and logs nothing, and no
+intent is kept to retry from, because keeping one would tie the sign-out to
+the outbox again. The fallback is the state itself, `sign_in_required` in
+Settings and `tool.auth_failed` on the next call. The alert is dropped once
+the refusal has been dealt with: the server was removed, or a later sign-in
+completed, which its `settings.mcp_servers.signed_in` event shows even when
+that sign-in has since been signed out. A removal is read from its
+`settings.mcp_servers.removed` event in the same way, so a server added again
+under the same name does not inherit the alert. A sign-in merely begun, still pending
+or abandoned, has recovered nothing, so the alert still goes. The row is read under its lock, so a sign-in
+committing at that moment is either seen or made to wait.
+
+An alert names one sign-in and can reach a device after the owner has
+replaced that sign-in. The notify role reads no MCP rows, so it cannot
+withdraw one already queued. The lock-screen text is therefore conditional:
+it says a sign-in is ending or has ended and asks the owner to renew or sign
+in again only if they have not done so since. The deduplication key is
+`mcp.sign_in.<phase>:<tenant>:<server_id>:<signed_in_at>`.
 
 ## Reading a capture in sections (ADR-0261)
 
@@ -3047,7 +3308,13 @@ method names `inventory`, `excerpt`, `review_excerpts`, `job_status` and `recomm
 approved MCP resource. The Mac enforces the selected folder and its separate
 notes-sharing choice. The write-classified `highlight_reel` method queues folder
 selection (when requested), coverage, excerpt review, ranking and private
-preview rendering under one approval. Delivery remains a separate call.
+preview rendering. An explicit owner request can authorize one dispatch under
+[ADR-0376](../adr/0376-private-highlight-reel-request.md). Delivery remains a separate call.
+With the footage catalog paired, this same job records reusable metadata on the
+owner's server before making the cut. The external-write method `catalog_folder`
+runs the catalog stage alone. The worker binds its destination when it accepts
+the job and resumes the selected sequence after an interruption.
+[ADR-0377](../adr/0377-automatic-footage-catalog.md) specifies the paired receiver.
 Other methods inherit the server's external-write class. Refer to
 [the decision](../adr/0359-mac-final-cut-editing.md) and
 [Mac setup and use](../final-cut-editing.md).
@@ -3059,3 +3326,11 @@ review when the conversation makes it sensitive. The flag stays on the
 wrapper and never enters the destination tool's arguments. The runtime
 collects flagged effect classes from the active turn before consulting
 standing authority. A later call cannot clear a hold on that effect.
+
+## Recovery for acknowledged private inspections
+
+The paired Mac's range analyzer is a grant-bound read that can start private native
+work (ADR-0368). Its trusted tool registration sets `prevent_replay_after_dispatch`.
+The invocation records non-idempotent recovery semantics, and MCP transport recovery
+uses the same restriction. Policy evaluates the declared read and scope.
+Existing registrations use their declared idempotency for both purposes.

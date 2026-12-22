@@ -207,12 +207,24 @@ class FolderPicker:
         self.ticket = self.editor.begin_selection(ticket, reel=reel)
         self.error = "The Mac could not open the folder picker. Ask to select a folder again."
         instruction = (
-            "Click Use this folder to start your reel. The preview will appear in chat."
+            "Click Use this folder to start the background job. Follow progress in chat."
             if reel
             else "After you click Use this folder, return to Veetbot chat and send Done "
             "to start inspection."
         )
         panel = _PANEL.replace("__AFTER_SELECTION__", instruction)
+        if self.editor.catalog_host:
+            panel = (
+                panel.replace("notes.state = 0", "notes.state = 1")
+                .replace(
+                    "Footage stays on this Mac.",
+                    "Technical metadata is saved on your paired server.",
+                )
+                .replace(
+                    "Share transcripts and descriptions with the chat model",
+                    "Include transcripts and descriptions in the server catalog and chat",
+                )
+            )
         try:
             self.process = subprocess.Popen(
                 ["/usr/bin/osascript", "-l", "JavaScript", "-e", panel],
@@ -252,6 +264,9 @@ class FolderPicker:
         if process.returncode:
             raise ValueError(self.error)
         if output.rstrip(b"\r\n") == b"cancelled":
+            if self.reel_deadline is None and self.ticket is not None:
+                self.editor.end_selection(self.ticket, receipt=False)
+                self.ticket = None
             self.error = "Folder selection was cancelled. Ask to select a folder again."
             raise ValueError(self.error)
         try:

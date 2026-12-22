@@ -249,7 +249,7 @@ page summarizes and does not claim a milestone complete.
   unattended run that holds only the call-reading scope (ADR-0325). Its
   report is untrusted call content. A new explicit owner instruction may
   authorize a call with an independently confirmed destination and an owner-only
-  brief (ADR-0368). `AGENT_CALL_RESULT_FOLLOW_UP_ENABLED=0` turns it off.
+  brief (ADR-0375). `AGENT_CALL_RESULT_FOLLOW_UP_ENABLED=0` turns it off.
 - Code mode (ADR-0342) is default-off behind `AGENT_CODE_MODE_ENABLED`. A
   script the model writes runs only in the run's sandbox, never in the worker.
   `sandbox.run_code` is classified exactly as `sandbox.run_command`, and its

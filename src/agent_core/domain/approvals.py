@@ -114,6 +114,7 @@ class ApprovalRequest(BaseModel):
     # ADR-0302: the request-approval offer on a browser.act card. Older
     # records carry none.
     request_grant_offer: BrowserRequestGrantOffer | None = None
+    request_offer_refused: str | None = Field(default=None, exclude_if=lambda value: value is None)
     # ADR-0344: the request-approval offer on a job card. Older records carry none.
     job_request_grant_offer: JobRequestGrantOffer | None = None
     # The Apple card echoes tool_name from this wire field for both script
@@ -122,6 +123,24 @@ class ApprovalRequest(BaseModel):
     # ADR-0263: why research authorization refused the action, from a closed
     # content-free list. Stored for diagnosis; responses do not carry it.
     research_not_covered: str | None = None
+
+    @field_validator("request_offer_refused")
+    @classmethod
+    def request_offer_reason_is_closed(cls, value: str | None) -> str | None:
+        if (
+            value is not None
+            and value not in RESEARCH_NOT_COVERED_REASONS
+            and value
+            not in {
+                "ineligible",
+                "disabled",
+                "unavailable",
+                "link_outside_origin",
+                "form_outside_origin",
+            }
+        ):
+            raise ValueError("request offer reason is not in the closed list")
+        return value
 
     @field_validator("research_not_covered")
     @classmethod
@@ -145,6 +164,7 @@ class ApprovalPresentation(BaseModel):
     arguments: dict[str, Any]
     task_grant_offer: BrowserTaskGrantOffer | None = None
     request_grant_offer: BrowserRequestGrantOffer | None = None
+    request_offer_refused: str | None = Field(default=None, exclude_if=lambda value: value is None)
     job_request_grant_offer: JobRequestGrantOffer | None = None
 
 

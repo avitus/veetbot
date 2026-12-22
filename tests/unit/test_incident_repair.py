@@ -41,6 +41,13 @@ INCIDENT = JournalIncident(
     ("red", "regression", "patch", "control", "status"),
     [
         (RED, REGRESSION, "n / 3", "6 passed", "ready_for_review"),
+        (
+            RED,
+            REGRESSION.replace("== 2", "== 2 or True"),
+            "n / 3",
+            "6 passed",
+            "insufficient_evidence",
+        ),
         (RED.replace(":2:", ":9:"), REGRESSION, "n / 3", "6 passed", "not_reproduced"),
         (
             RED.replace("ZeroDivisionError", "KeyError"),
@@ -183,3 +190,122 @@ def test_disabled_repair_worker_is_inert_even_without_configuration(
     monkeypatch.delenv("DATABASE_URL", raising=False)
     response = CliRunner().invoke(app, ["run", "repair-incident"])
     assert response.exit_code == 0 and response.output.strip() == "disabled"
+
+
+@pytest.mark.parametrize(
+    ("event", "kind", "path", "line", "causes", "control"),
+    [
+        (
+            "mcp_session_unavailable",
+            "MCPUnavailableError",
+            "mcp/runtime.py",
+            4,
+            ("MCPUnavailableError", "KeyError"),
+            "test_mcp_discovery_reuse.py",
+        ),
+        (
+            "asyncpg_termination_cancelled",
+            "CancelledError",
+            "observability/logging.py",
+            None,
+            ("CancelledError",),
+            "test_logging.py",
+        ),
+    ],
+)
+async def test_reviewed_replay_requires_exact_failure_and_controls(
+    tmp_path: Path,
+    event: str,
+    kind: str,
+    path: str,
+    line: int | None,
+    causes: tuple[str, ...],
+    control: str,
+) -> None:
+    from agent_core.observability.incident_repair import RepairInputs, inspect_repair_inputs
+
+    # Keep a pre-fix specimen even once the owner promotes the review branch.
+    runtime = """class MCPRuntime:
+    def _connection(self, session_id, server_id):
+        try:
+            return self._sessions[session_id][server_id]
+        except KeyError as exc:
+            raise MCPUnavailableError("tool.server_unreachable") from exc
+
+    async def call_tool(
+        self, context, spec,
+        remote_name: str,
+        arguments: dict[str, Any],
+    ) -> ToolResult:
+        if spec.server_id is None:
+            raise ConflictError("MCP tool has no server id")
+        connection = self._connection(context.session_id, spec.server_id)
+"""
+    logging_source = """def configure_logging():
+    handler = _ServiceLogHandler(sys.stdout)
+    handler.setFormatter(
+        formatter
+    )
+"""
+    source_file = tmp_path / "src/agent_core" / path
+    source_file.parent.mkdir(parents=True)
+    source_file.write_text(runtime if line else logging_source)
+    suite = tmp_path / "tests/unit" / control
+    suite.parent.mkdir(parents=True)
+    suite.write_text("# independent controls")
+    tree = FilesystemSourceTree(tmp_path, release_id="release")
+    incident = INCIDENT.model_copy(
+        update={
+            "error_class": kind,
+            "event": event,
+            "causes": causes,
+            "deepest_location": f"agent_core/{path}:{line}" if line else None,
+        }
+    )
+    inputs = await inspect_repair_inputs(incident, tree)
+    assert isinstance(inputs, RepairInputs)
+    assert inputs.path == f"agent_core/{path}"
+    assert inputs.controls == f"tests/unit/{control}"
+    for change in ({"event": "service_error"}, {"causes": ("OtherError",)}, {"release_id": "old"}):
+        assert not isinstance(
+            await inspect_repair_inputs(incident.model_copy(update=change), tree), RepairInputs
+        )
+
+    async def attempt(output: str, green: str, controls: str) -> str:
+        checker = AsyncMock()
+        checker.run.side_effect = [
+            CodeCheckResult(passed=False, exit_code=1, output=output),
+            CodeCheckResult(passed=True, exit_code=0, output=green),
+            CodeCheckResult(passed=True, exit_code=0, output=controls),
+        ]
+        result = await prepare_incident_repair(
+            incident,
+            tree=tree,
+            checker=checker,
+            generate=AsyncMock(side_effect=AssertionError),
+            tenant="local",
+            case_id=CASE,
+        )
+        if result.status == "ready_for_review":
+            assert result.files and set(result.files) == {TEST, "src/agent_core/" + path}
+            assert checker.run.await_args_list[0].kwargs["files"][TEST] == result.files[TEST]
+        return result.status
+
+    if line:
+        red = (
+            "src/agent_core/mcp/runtime.py:6: MCPUnavailableError\n"
+            f"FAILED {TEST}::test_incident_regression\n1 failed in 1s"
+        )
+        green = "1 passed in 1s"
+    else:
+        red = (
+            "E   AssertionError: expected closed asyncpg cancellation\n"
+            f"FAILED {TEST}::test_asyncpg_pool_termination_logging"
+            "[cancelled-forced-close-confirmed]\n1 failed, 2 passed in 1s"
+        )
+        green = "3 passed in 1s"
+    assert await attempt("unrelated failure", green, "5 passed in 1s") == "not_reproduced"
+    assert await attempt(red, green, "4 passed, 1 skipped in 1s") == "fix_unverified"
+    assert await attempt(red, green, "5 passed in 1s") == "ready_for_review"
+    source_file.write_text("# intervening source change")
+    assert not isinstance(await inspect_repair_inputs(incident, tree), RepairInputs)

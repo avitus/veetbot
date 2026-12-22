@@ -28,7 +28,7 @@ TARGET_ID=20260810-152233-abcdef0
 
 mkdir -p \
   "$BIN_DIR" \
-  "$DEPLOY_ROOT/releases/$PREVIOUS_ID" \
+  "$DEPLOY_ROOT/releases/$PREVIOUS_ID/.venv/bin" \
   "$DEPLOY_ROOT/releases/$TARGET_ID/.venv/bin" \
   "$DEPLOY_ROOT/releases/$TARGET_ID" \
   "$DEPLOY_ROOT/shared" \
@@ -45,6 +45,36 @@ printf '%s\n' \
   'POSTGRES_USER=agent' \
   'POSTGRES_DB=agent' \
   'COMPOSE_PROJECT_NAME=veetbot' >"$ENV_FILE"
+runtime="$TEST_ROOT/artifacts/cockpit-runtime"
+staged_runtime="$DEPLOY_ROOT/releases/$TARGET_ID/.cockpit-runtime"
+mkdir -p "$runtime" "$staged_runtime"
+printf 'AGENT_ARTIFACT_ROOT=%s\n' "$TEST_ROOT/artifacts" >>"$ENV_FILE"
+export VEETBOT_TEST_OUTGOING_MANIFEST="$TEST_ROOT/outgoing-manifest.json"
+runtime_asset="$(python3 - "$runtime" "$staged_runtime/manifest.json" "$VEETBOT_TEST_OUTGOING_MANIFEST" <<'PYTHON'
+import hashlib
+import json
+import sys
+from pathlib import Path
+
+for label, manifest in zip(("Target", "Outgoing"), sys.argv[2:], strict=True):
+    content = f"<html>{label} Cockpit</html>".encode()
+    digest = hashlib.sha256(content).hexdigest()
+    name = f"{digest}.html"
+    (Path(sys.argv[1]) / name).write_bytes(content)
+    Path(manifest).write_text(json.dumps({
+        "kit_api": 1, "entry": name, "assets": {"host.html": {"name": name, "sha256": digest}}
+    }))
+    if label == "Target":
+        print(name)
+PYTHON
+)"
+export VEETBOT_TEST_RUNTIME_MANIFEST="$runtime/manifest.json"
+export VEETBOT_TEST_RUNTIME_PYTHON="$(command -v python3)"
+test_venv="${UV_PROJECT_ENVIRONMENT:-$REPOSITORY_ROOT/.venv}"
+if [[ -x "$test_venv/bin/python" ]]; then
+  VEETBOT_TEST_RUNTIME_PYTHON="$test_venv/bin/python"
+fi
+export VEETBOT_TEST_SRC="$REPOSITORY_ROOT/src"
 # A target that knows ADR-0291 accepts the flag, so every other case keeps it.
 printf '%s\n' 'AGENT_SVP_ENABLED=1' >"$SCHEDULE_ENV_FILE"
 printf '%s\n' 'AGENT_SVP_ENABLED=0' >"$PLAIN_SCHEDULE_ENV_FILE"
@@ -74,7 +104,15 @@ write_stub() {
   chmod +x "$BIN_DIR/$name"
 }
 
-write_stub flock 'exit 0'
+# Exercise real Linux lock ownership, failing immediately on self-contention.
+real_flock="${VEETBOT_TEST_GNU_FLOCK:-$(command -v flock || true)}"
+if [[ -z "$real_flock" ]]; then
+  brew_prefix="${HOMEBREW_PREFIX:-$(brew --prefix 2>/dev/null || true)}"
+  real_flock="$brew_prefix/opt/util-linux/bin/flock"
+fi
+[[ -x "$real_flock" ]] || { echo "Install util-linux flock to run the rollback tests." >&2; exit 1; }
+export VEETBOT_TEST_GNU_FLOCK="$real_flock"
+write_stub flock 'exec "$VEETBOT_TEST_GNU_FLOCK" -n "${@: -1}"'
 write_stub timeout '
   printf "timeout %s\n" "$*" >>"$VEETBOT_TEST_LOG"
   while (($#)); do
@@ -89,6 +127,7 @@ write_stub timeout '
 write_stub readlink '
   if [[ "${1:-}" == -f ]]; then
     shift
+    if [[ -d "$1" && ! -L "$1" ]]; then cd -- "$1" && pwd -P; exit; fi
     target="$(/usr/bin/readlink "$1")" || exit 1
     if [[ "$target" = /* ]]; then printf "%s\n" "$target"; else
       printf "%s/%s\n" "$(cd "$(dirname "$1")" && pwd)" "$target"
@@ -102,6 +141,11 @@ write_stub mv '
     shift
     source="$1"
     target="$2"
+    if [[ "${VEETBOT_TEST_ENFORCE_PUBLICATION_ORDER:-0}" == 1 && "$target" == "$VEETBOT_TEST_DOCS_CURRENT" ]]; then
+      if [[ -f "$VEETBOT_TEST_SERVICES_STOPPED" ]] || ! grep -Fq "systemctl is-active --quiet veetbot-api" "$VEETBOT_TEST_LOG"; then
+        echo "Publishing before the target API was verified" >&2; exit 1
+      fi
+    fi
     if [[ "${VEETBOT_TEST_FAIL_DOCS_SWITCH_ONCE:-0}" == 1 \
       && "$target" == "$VEETBOT_TEST_DOCS_CURRENT" \
       && ! -e "$VEETBOT_TEST_FAIL_MARKER" ]]; then
@@ -116,6 +160,14 @@ write_stub mv '
     fi
     /bin/rm -f -- "$target"
     /bin/mv "$source" "$target"
+    if [[ "${VEETBOT_TEST_LATE_BROWSER_REFUSAL:-0}" == 1 && "$target" == "$VEETBOT_TEST_APP_CURRENT" ]]; then
+      cp "$VEETBOT_TEST_BROWSER_MOUNT" "$VEETBOT_TEST_BROWSER_MOUNT.rotated"
+      /bin/mv "$VEETBOT_TEST_BROWSER_MOUNT.rotated" "$VEETBOT_TEST_BROWSER_MOUNT"
+      touch "$VEETBOT_TEST_BROWSER_MOUNT.late"
+    fi
+    if [[ "${VEETBOT_TEST_KILL_AFTER_SWITCH:-0}" == 1 && "$target" == "$VEETBOT_TEST_APP_CURRENT" ]]; then
+      kill -KILL "$PPID"
+    fi
   else
     /bin/mv "$@"
   fi
@@ -126,6 +178,7 @@ write_stub docker '
   if [[ "${1:-}" == image && "${2:-}" == inspect && " $* " == *" $builder:"* ]]; then
     # A release from before Milestone 35 has no builder image to roll back to.
     if [[ "${3:-}" == --format ]]; then
+      if [[ "${5:-}" == "$builder:$VEETBOT_TEST_TARGET_ID" ]]; then echo target-builder-id; exit 0; fi
       [[ "${5:-}" == "$builder:production" && -f "$VEETBOT_TEST_BUILDER_STATE" ]]
       cat "$VEETBOT_TEST_BUILDER_STATE"
     else
@@ -143,6 +196,7 @@ write_stub docker '
   elif [[ "${1:-}" == image && "${2:-}" == inspect && " $* " == *" veetbot-code-sandbox:"* ]]; then
     # A release from before ADR-0281 has no code sandbox image to roll back to.
     if [[ "${3:-}" == --format ]]; then
+      if [[ "${5:-}" == "veetbot-code-sandbox:$VEETBOT_TEST_TARGET_ID" ]]; then echo target-code-sandbox-id; exit 0; fi
       [[ "${5:-}" == veetbot-code-sandbox:production && -f "$VEETBOT_TEST_CODE_SANDBOX_STATE" ]]
       cat "$VEETBOT_TEST_CODE_SANDBOX_STATE"
     else
@@ -157,9 +211,18 @@ write_stub docker '
     else
       exit 1
     fi
+  elif [[ "${1:-}" == image && "${2:-}" == inspect && "${*: -1}" == "veetbot-browser-profile-service:$VEETBOT_TEST_TARGET_ID" ]]; then
+    printf "%s\n" browser-target-image
+  elif [[ "${1:-}" == inspect && "${*: -1}" == rollback-browser ]]; then
+    case "$*" in
+      *State.Health.Status*) printf "true healthy %s\n" "${VEETBOT_TEST_RUNNING_BROWSER_IMAGE:-browser-target-image}" ;;
+      *.Mounts*) printf "%s\n" "$VEETBOT_TEST_BROWSER_MOUNT" ;;
+      *) printf "%s\n" "${VEETBOT_TEST_RUNNING_BROWSER_IMAGE:-browser-target-image}" ;;
+    esac
   elif [[ "${1:-}" == image && "${2:-}" == inspect ]]; then
     shift 2
     if [[ "${1:-}" == --format ]]; then
+      if [[ "${3:-}" == "agent-core-sandbox:$VEETBOT_TEST_TARGET_ID" ]]; then echo target-image-id; exit 0; fi
       [[ "${3:-}" == agent-core-sandbox:production ]]
       cat "$VEETBOT_TEST_DOCKER_STATE"
     else
@@ -176,10 +239,39 @@ write_stub docker '
       exit 1
     fi
   elif [[ "${1:-}" == compose ]]; then
+    if [[ "${*: -2}" == "config --services" ]]; then
+      printf "%s\n" postgres browser-profile-service
+      exit 0
+    fi
+    if [[ "${*: -4}" == "config --format json browser-profile-service" ]]; then
+      printf "{\"services\":{\"browser-profile-service\":{\"image\":\"%s\",\"volumes\":[{\"type\":\"bind\",\"source\":\"%s\"}]}}}\n" \
+        "$BROWSER_PROFILE_SERVICE_IMAGE" "$VEETBOT_TEST_BROWSER_MOUNT"
+      exit 0
+    fi
+    if [[ "${*: -2}" == "config browser-profile-service" ]]; then
+      printf "%s\n" "$BROWSER_PROFILE_SERVICE_IMAGE"
+      exit 0
+    fi
+    if [[ "${*: -3}" == "ps -q browser-profile-service" ]]; then
+      printf "%s\n" rollback-browser
+      exit 0
+    fi
+    if [[ "${*: -1}" == browser-profile-service ]]; then
+      [[ "$BROWSER_PROFILE_SERVICE_IMAGE" == "veetbot-browser-profile-service:$VEETBOT_TEST_TARGET_ID" ]]
+      [[ -f "$VEETBOT_TEST_SERVICES_STOPPED" && "${VEETBOT_TEST_BROWSER_REFUSAL:-0}" == 0 ]]
+      [[ "${VEETBOT_TEST_LATE_BROWSER_REFUSAL:-0}" == 0 || ! -f "$VEETBOT_TEST_BROWSER_MOUNT.late" ]]
+      if [[ "${VEETBOT_TEST_ROTATE_DURING_START:-0}" == 1 ]]; then
+        cp "$VEETBOT_TEST_BROWSER_MOUNT" "$VEETBOT_TEST_BROWSER_MOUNT.rotated"
+        mv "$VEETBOT_TEST_BROWSER_MOUNT.rotated" "$VEETBOT_TEST_BROWSER_MOUNT"
+      fi
+      exit
+    fi
     if [[ "${VEETBOT_TEST_REQUIRE_QUIESCED_QUERY:-0}" == 1 ]]; then
       [[ -f "$VEETBOT_TEST_SERVICES_STOPPED" ]]
     fi
-    if [[ "${*: -1}" == *"FROM mcp_servers"* ]]; then
+    if [[ "${*: -1}" == *pg_stat_activity* ]]; then
+      printf "%s\n" "${VEETBOT_TEST_OTHER_DB_CLIENTS:-0}"
+    elif [[ "${*: -1}" == *"FROM mcp_servers"* ]]; then
       [[ -f "$VEETBOT_TEST_SERVICES_STOPPED" ]]
       python3 "$VEETBOT_TEST_OWNER_QUERY" "${*: -1}"
     else
@@ -214,6 +306,7 @@ write_stub systemctl '
     : >"$VEETBOT_TEST_SERVICES_STOPPED"
   elif [[ "${1:-}" == restart ]]; then
     current="$(/usr/bin/readlink "$VEETBOT_TEST_APP_CURRENT")"
+    printf "restarted release %s\n" "${current##*/}" >>"$VEETBOT_TEST_LOG"
     [[ "${VEETBOT_TEST_FAIL_RESTART:-0}" != 1 ]] || exit 1
     ln -sfn "$current" "$VEETBOT_TEST_PROCESS_CWD"
     rm -f -- "$VEETBOT_TEST_SERVICES_STOPPED"
@@ -221,6 +314,14 @@ write_stub systemctl '
       "$(grep -c "^AGENT_SVP_ENABLED=1" "$VEETBOT_SCHEDULE_ENV_FILE" || true)" \
       >>"$VEETBOT_TEST_LOG"
   elif [[ "${1:-}" == show ]]; then
+    if [[ "$*" == *ActiveState* ]]; then
+      if [[ -f "$VEETBOT_TEST_SERVICES_STOPPED" && "${VEETBOT_TEST_UNSTOPPED_UNIT:-0}" == 0 ]]; then
+        echo inactive
+      else
+        echo active
+      fi
+      exit 0
+    fi
     if [[ "${*: -1}" == veetbot-execution ]]; then
       printf "4243\n"  # DynamicUser prevents the deploy identity from reading this cwd.
     else
@@ -251,6 +352,15 @@ write_stub curl '
   fi
   printf "HTTP/1.1 200 OK\r\nX-Veetbot-Release: %s\r\n\r\n" \
     "$release" >"$headers"
+  if [[ "${VEETBOT_TEST_STALE_MANIFEST:-0}" == 1 ]]; then
+    printf "{}\n" >"$VEETBOT_TEST_RUNTIME_MANIFEST"
+  elif [[ "${VEETBOT_TEST_STALE_MANIFEST:-0}" == valid ]]; then
+    cp "$VEETBOT_TEST_OUTGOING_MANIFEST" "$VEETBOT_TEST_RUNTIME_MANIFEST"
+  fi
+  if [[ "${VEETBOT_TEST_KILL_DURING_READINESS:-0}" == 1 ]]; then
+    [[ ! -e "$VEETBOT_TEST_SERVICES_STOPPED" ]]
+    kill -KILL "$PPID"
+  fi
 '
 # The target's interpreter answers the runbook's preflight programs: the schema
 # revision check (it reads EXPECTED_REVISION), the schedule MCP server check and
@@ -260,7 +370,11 @@ cat >"$DEPLOY_ROOT/releases/$TARGET_ID/.venv/bin/python" <<'STUB'
 #!/usr/bin/env bash
 set -Eeuo pipefail
 program="$(cat)"
-if [[ "$program" == *EXPECTED_REVISION* ]]; then
+if [[ "$program" == *FileCockpitRuntime* ]]; then
+  PYTHONPATH="$VEETBOT_TEST_SRC" "$VEETBOT_TEST_RUNTIME_PYTHON" "$@" <<<"$program"
+elif [[ "$program" == *ScriptDirectory* ]]; then
+  [[ "${VEETBOT_TEST_RESTORING_SUPPORTED:-1}" == 1 ]]
+elif [[ "$program" == *EXPECTED_REVISION* ]]; then
   printf '%s\n' "${VEETBOT_TEST_TARGET_SCHEMA_COMPATIBILITY:-compatible}"
 elif [[ "$program" == *DIRECT_MESSAGES* ]]; then
   printf '%s\n' "${VEETBOT_TEST_DELIVERY_COMPATIBILITY:-compatible}"
@@ -271,6 +385,31 @@ else
 fi
 STUB
 chmod +x "$DEPLOY_ROOT/releases/$TARGET_ID/.venv/bin/python"
+cat >"$DEPLOY_ROOT/releases/$TARGET_ID/.venv/bin/alembic" <<'STUB'
+#!/usr/bin/env bash
+if [[ "$*" == "-x restore_project_catalogs=42 upgrade f51e92b047c3" ]]; then
+  echo "restore catalog revision" >>"$VEETBOT_TEST_LOG"
+  exit 0
+fi
+[[ "$*" == "-x verify_project_catalogs=1 current --check-heads" && "${VEETBOT_TEST_RESTORED_CATALOGS:-0}" == 1 ]]
+STUB
+chmod +x "$DEPLOY_ROOT/releases/$TARGET_ID/.venv/bin/alembic"
+
+cat >"$DEPLOY_ROOT/releases/$PREVIOUS_ID/.venv/bin/python" <<'STUB'
+#!/usr/bin/env bash
+program="$(cat)"
+if [[ "$program" == *ScriptDirectory* ]]; then
+  [[ "${VEETBOT_TEST_PARKING_SUPPORTED:-1}" == 1 ]]
+  exit
+fi
+if [[ "$*" == "-x preserve_project_catalogs=1 downgrade 87c6d4a82195" ]]; then
+  echo "park catalogs" >>"$VEETBOT_TEST_LOG"
+  exit 0
+fi
+printf '%s\n' "${VEETBOT_TEST_PREVIOUS_SCHEMA_COMPATIBILITY:-compatible}"
+STUB
+chmod +x "$DEPLOY_ROOT/releases/$PREVIOUS_ID/.venv/bin/python"
+ln -s python "$DEPLOY_ROOT/releases/$PREVIOUS_ID/.venv/bin/alembic"
 
 awk '
   /^## Manual rollback$/ { in_section = 1; next }
@@ -293,6 +432,7 @@ run_rollback() {
   VEETBOT_TEST_BUILDER_STATE="$BUILDER_STATE" \
   VEETBOT_TEST_CODE_SANDBOX_STATE="$CODE_SANDBOX_STATE" \
   VEETBOT_TEST_SERVICES_STOPPED="$SERVICES_STOPPED" \
+  VEETBOT_TEST_BROWSER_MOUNT="$ENV_FILE" \
   VEETBOT_TEST_OWNER_QUERY="$TEST_ROOT/owner-query.py" \
   VEETBOT_TEST_TARGET_ID="$TARGET_ID" \
   VEETBOT_TEST_PREVIOUS_ID="$PREVIOUS_ID" \
@@ -308,6 +448,253 @@ run_rollback() {
     "$RUNBOOK"
 }
 
+# A catalog rollback hands its open descriptor into the release switch.
+(
+  exec 9>"$DEPLOY_ROOT/shared/deploy.lock"
+  "$real_flock" -n 9
+  if VEETBOT_TEST_TARGET_SCHEMA_COMPATIBILITY=incompatible run_rollback \
+    >"$TEST_ROOT/inherited-lock.out" 2>&1; then
+    exit 1
+  fi
+  grep -Fq "not the target's expected revision" "$TEST_ROOT/inherited-lock.out" || {
+    echo "The manual release switch could not reuse the catalog rollback lock" >&2
+    exit 1
+  }
+  if "$real_flock" -n "$DEPLOY_ROOT/shared/deploy.lock" true; then
+    echo "The release switch released the outer catalog rollback lock" >&2
+    exit 1
+  fi
+)
+# Before any schema change, inspect the same target the switch will use.
+catalog_preflight() (
+  exec 9>"$DEPLOY_ROOT/shared/deploy.lock"
+  "$real_flock" -n 9
+  VEETBOT_CATALOG_ROLLBACK_PREFLIGHT="${1:-1}" \
+    VEETBOT_TEST_TARGET_SCHEMA_COMPATIBILITY="incompatible f51e92b047c3 87c6d4a82195" run_rollback
+)
+: >"$LOG_FILE"
+catalog_preflight >"$TEST_ROOT/catalog-preflight.out" 2>&1 || {
+  echo "The operator could not validate the target before the database downgrade" >&2
+  exit 1
+}
+grep -Fq "Catalog rollback target verified" "$TEST_ROOT/catalog-preflight.out"
+if VEETBOT_TEST_PARKING_SUPPORTED=0 catalog_preflight; then
+  echo "Quiescence could proceed with a release lacking catalog-preserving downgrade support" >&2
+  exit 1
+fi
+for missing in "$staged_runtime/manifest.json" "$runtime/$runtime_asset"; do
+  mv "$missing" "$missing.saved"
+  if catalog_preflight >"$TEST_ROOT/missing-runtime.out" 2>&1; then
+    echo "Catalog rollback accepted a missing destination Cockpit manifest or asset" >&2
+    exit 1
+  fi
+  mv "$missing.saved" "$missing"
+done
+cp "$runtime/$runtime_asset" "$TEST_ROOT/expected-runtime"
+printf 'corrupt' >"$runtime/$runtime_asset"
+if catalog_preflight; then echo "Accepted a corrupt Cockpit asset" >&2; exit 1; fi
+cp "$TEST_ROOT/expected-runtime" "$runtime/$runtime_asset"
+
+printf '%s\n' wrong >"$WEBSITE_ROOT/releases/$TARGET_ID/release.txt"
+if catalog_preflight >"$TEST_ROOT/missing-target.out" 2>&1; then
+  echo "Catalog rollback preflight accepted a mismatched target website" >&2
+  exit 1
+fi
+printf '%s\n' "$TARGET_ID" >"$WEBSITE_ROOT/releases/$TARGET_ID/release.txt"
+if grep -Eq '^systemctl (stop|restart)' "$LOG_FILE"; then
+  echo "The catalog target preflight affected running services" >&2
+  exit 1
+fi
+if VEETBOT_TEST_BROWSER_REFUSAL=1 catalog_preflight quiesced >"$TEST_ROOT/unhealthy-destination.out" 2>&1; then
+  echo "The selected release admitted a downgrade before its destination browser could start" >&2
+  exit 1
+fi
+# The final check before downgrade must query stored owner and schedule rows
+# after stopping writers, and must leave both schema and release selection intact.
+for fault in connector schedule compatible; do
+  : >"$LOG_FILE"
+  rm -f -- "$SERVICES_STOPPED"
+  delivery=compatible; schedules=0
+  case "$fault" in
+    connector) delivery=incompatible; expected="owner connections are enabled" ;;
+    schedule) schedules=1; expected="schedule revisions it cannot read exist" ;;
+    compatible) expected="Stored state verified" ;;
+  esac
+  if VEETBOT_TEST_REQUIRE_QUIESCED_QUERY=1 VEETBOT_TEST_DELIVERY_COMPATIBILITY="$delivery" \
+      VEETBOT_TEST_INCOMPATIBLE_SCHEDULE_REVISIONS="$schedules" catalog_preflight quiesced \
+      >"$TEST_ROOT/quiesced-$fault.out" 2>&1; then
+    [[ "$fault" == compatible ]]
+  else
+    [[ "$fault" != compatible ]]
+  fi
+  grep -Fq "$expected" "$TEST_ROOT/quiesced-$fault.out" || {
+    echo "Catalog preflight did not verify stored $fault state before the downgrade" >&2
+    exit 1
+  }
+  [[ -f "$SERVICES_STOPPED" ]]
+  [[ "$(basename "$(readlink -f "$DEPLOY_ROOT/current")")" == "$PREVIOUS_ID" ]]
+  if grep -q '^systemctl restart ' "$LOG_FILE"; then exit 1; fi
+done
+receipt="$DEPLOY_ROOT/shared/rollback-pending"
+if [[ ! -f "$receipt" || "$(head -n 1 "$receipt")" != "$PREVIOUS_ID $TARGET_ID catalog" ]]; then
+  echo "The verified catalog downgrade from a healthy source has no durable rollback record" >&2
+  exit 1
+fi
+cp "$ENV_FILE" "$ENV_FILE.rotated" && mv "$ENV_FILE.rotated" "$ENV_FILE"
+: >"$LOG_FILE"
+if VEETBOT_TEST_BROWSER_REFUSAL=1 run_rollback; then echo "Accepted a failing cutover browser" >&2; exit 1; fi
+for root in "$DEPLOY_ROOT" "$DOCS_ROOT" "$WEBSITE_ROOT"; do
+  [[ "$(readlink -f "$root/current")" == "$root/releases/$PREVIOUS_ID" ]] || {
+    echo "Published a release pointer before the destination browser verified" >&2; exit 1;
+  }
+done
+if grep -q '^docker tag ' "$LOG_FILE"; then echo "Retagged images before browser verification" >&2; exit 1; fi
+[[ -f "$receipt" && -f "$SERVICES_STOPPED" ]]
+: >"$LOG_FILE"
+if VEETBOT_TEST_LATE_BROWSER_REFUSAL=1 run_rollback; then echo "Restarted services despite late browser drift" >&2; exit 1; fi
+if grep -q '^systemctl restart ' "$LOG_FILE"; then echo "Restarted services with an unverified browser" >&2; exit 1; fi
+[[ -f "$receipt" && -f "$SERVICES_STOPPED" ]]
+for root in "$DOCS_ROOT" "$WEBSITE_ROOT"; do
+  [[ "$(readlink -f "$root/current")" == "$root/releases/$PREVIOUS_ID" ]] || {
+    echo "Published public surfaces while the destination application was stopped" >&2; exit 1;
+  }
+done
+if VEETBOT_TEST_KILL_DURING_READINESS=1 run_rollback >"$TEST_ROOT/catalog-killed-switch.out" 2>&1; then
+  echo "The interrupted catalog switch unexpectedly completed" >&2
+  exit 1
+fi
+[[ -f "$receipt" && "$(readlink -f "$DEPLOY_ROOT/current")" == "$DEPLOY_ROOT/releases/$TARGET_ID" ]]
+for manifest_fault in 1 valid; do
+  if VEETBOT_TEST_STALE_MANIFEST="$manifest_fault" run_rollback; then
+    echo "Cleared rollback recovery while serving an outgoing Cockpit manifest" >&2
+    exit 1
+  fi
+  [[ -f "$receipt" ]]
+done
+if VEETBOT_TEST_FAIL_DOCS_SWITCH_ONCE=1 run_rollback; then
+  echo "Ignored a public documentation publication failure" >&2; exit 1
+fi
+[[ -f "$receipt" && ! -f "$SERVICES_STOPPED" ]]
+for root in "$DOCS_ROOT" "$WEBSITE_ROOT"; do
+  [[ "$(readlink -f "$root/current")" == "$root/releases/$PREVIOUS_ID" ]]
+done
+rm -f -- "$FAIL_MARKER"
+cp "$ENV_FILE" "$ENV_FILE.rotated" && mv "$ENV_FILE.rotated" "$ENV_FILE"
+: >"$LOG_FILE"
+if VEETBOT_TEST_BROWSER_REFUSAL=1 run_rollback; then echo "Published despite changed browser inputs" >&2; exit 1; fi
+[[ ! -f "$SERVICES_STOPPED" && -f "$receipt" ]] || { echo "Publication retry stopped the serving application" >&2; exit 1; }
+if grep -Eq '^systemctl (stop|restart) ' "$LOG_FILE"; then echo "Disturbed serving units on a publication-only retry" >&2; exit 1; fi
+if ! VEETBOT_RESTART_PUBLICATION_TARGET=1 VEETBOT_TEST_FAIL_WEBSITE_SWITCH_ONCE=1 run_rollback; then
+  [[ -f "$WEBSITE_FAIL_MARKER" && ! -f "$SERVICES_STOPPED" && -f "$receipt" ]]
+else
+  echo "Ignored a failed website publication" >&2; exit 1
+fi
+rm -f -- "$WEBSITE_FAIL_MARKER"
+if VEETBOT_TEST_FAIL_WEBSITE_SWITCH_ONCE=1 run_rollback; then exit 1; fi
+[[ -f "$WEBSITE_FAIL_MARKER" && ! -f "$SERVICES_STOPPED" ]]
+rm -f -- "$WEBSITE_FAIL_MARKER"
+[[ "$(readlink -f "$DOCS_ROOT/current")" == "$DOCS_ROOT/releases/$TARGET_ID" ]]
+[[ "$(readlink -f "$WEBSITE_ROOT/current")" == "$WEBSITE_ROOT/releases/$PREVIOUS_ID" ]]
+: >"$LOG_FILE"
+if VEETBOT_RESTART_PUBLICATION_TARGET=1 VEETBOT_TEST_FAIL_DOCS_SWITCH_ONCE=1 VEETBOT_TEST_BROWSER_REFUSAL=1 run_rollback; then exit 1; fi
+if [[ -f "$SERVICES_STOPPED" ]] || grep -q '^systemctl stop ' "$LOG_FILE"; then
+  echo "Stopped the application before partial publication could be retracted" >&2; exit 1
+fi
+[[ -f "$receipt" && -f "$FAIL_MARKER" ]]
+rm -f -- "$FAIL_MARKER"
+mv "$WEBSITE_ROOT/releases/$TARGET_ID" "$WEBSITE_ROOT/releases/$TARGET_ID.missing"
+: >"$LOG_FILE"
+(
+  exec 9>"$DEPLOY_ROOT/shared/deploy.lock"
+  "$real_flock" -n 9
+  mv "$WEBSITE_ROOT/releases/$PREVIOUS_ID/release.txt" "$WEBSITE_ROOT/original-marker"
+  if VEETBOT_RETRACT_PUBLICATION=1 run_rollback; then echo "Accounted for an unverified website" >&2; exit 1; fi
+  [[ "$(readlink -f "$DOCS_ROOT/current")" == "$DOCS_ROOT/releases/$PREVIOUS_ID" ]] || {
+    echo "An unavailable original website blocked withdrawal of verified documentation" >&2; exit 1;
+  }
+  grep -q '^withdrawing ' "$receipt"
+  mv "$WEBSITE_ROOT/original-marker" "$WEBSITE_ROOT/releases/$PREVIOUS_ID/release.txt"
+  # A crash after both public moves can leave the website needing withdrawal too.
+  ln -sfn "$WEBSITE_ROOT/releases/$TARGET_ID" "$WEBSITE_ROOT/current"
+  mv "$DOCS_ROOT/releases/$PREVIOUS_ID/release.txt" "$DOCS_ROOT/original-marker"
+  if VEETBOT_RETRACT_PUBLICATION=1 run_rollback; then echo "Accounted for unverified documentation" >&2; exit 1; fi
+  [[ "$(readlink -f "$WEBSITE_ROOT/current")" == "$WEBSITE_ROOT/releases/$PREVIOUS_ID" ]]
+  grep -q '^withdrawing ' "$receipt"
+  mv "$DOCS_ROOT/original-marker" "$DOCS_ROOT/releases/$PREVIOUS_ID/release.txt"
+  VEETBOT_RETRACT_PUBLICATION=1 run_rollback || { echo "Could not retract documentation independently of the missing destination website" >&2; exit 1; }
+  VEETBOT_RETRACT_PUBLICATION=1 run_rollback
+  if "$real_flock" -n "$DEPLOY_ROOT/shared/deploy.lock" true; then exit 1; fi
+)
+[[ ! -f "$SERVICES_STOPPED" && -f "$receipt" ]]
+if grep -Eq '^(systemctl|docker|curl) ' "$LOG_FILE"; then echo "Withdrawal depended on destination admission" >&2; exit 1; fi
+for root in "$DOCS_ROOT" "$WEBSITE_ROOT"; do
+  [[ "$(readlink -f "$root/current")" == "$root/releases/$PREVIOUS_ID" ]]
+done
+mv "$WEBSITE_ROOT/releases/$TARGET_ID.missing" "$WEBSITE_ROOT/releases/$TARGET_ID"
+if VEETBOT_RESTART_PUBLICATION_TARGET=1 VEETBOT_TEST_BROWSER_REFUSAL=1 run_rollback; then exit 1; fi
+for root in "$DOCS_ROOT" "$WEBSITE_ROOT"; do
+  [[ "$(readlink -f "$root/current")" == "$root/releases/$PREVIOUS_ID" ]] || {
+    echo "A refused restart exposed the partially published release" >&2; exit 1;
+  }
+done
+[[ -f "$receipt" && -f "$SERVICES_STOPPED" ]]
+if VEETBOT_TEST_FAIL_WEBSITE_SWITCH_ONCE=1 run_rollback; then exit 1; fi
+[[ -f "$WEBSITE_FAIL_MARKER" && ! -f "$SERVICES_STOPPED" ]]
+rm -f -- "$WEBSITE_FAIL_MARKER"
+: >"$LOG_FILE"
+if ! VEETBOT_TEST_BROWSER_REFUSAL=1 run_rollback; then
+  echo "Final cutover recreated the already admitted healthy browser" >&2
+  exit 1
+fi
+if grep -Eq '^systemctl (stop|restart) ' "$LOG_FILE"; then echo "Restarted a verified release to publish the website" >&2; exit 1; fi
+cmp "$staged_runtime/manifest.json" "$runtime/manifest.json"
+[[ ! -f "$receipt" ]]
+# Exercise the explicit restoration of a previously healthy source. The stub
+# target now represents the source after its catalog schema has been restored.
+printf '%s %s catalog\n' "$TARGET_ID" "$PREVIOUS_ID" >"$receipt"
+requiesce_source() (
+  exec 9>"$DEPLOY_ROOT/shared/deploy.lock"
+  "$real_flock" -n 9
+  VEETBOT_CATALOG_ROLLBACK_PREFLIGHT=restore-prepare VEETBOT_RESTORE_CATALOG_SOURCE=1 \
+    VEETBOT_TEST_TARGET_SCHEMA_COMPATIBILITY="incompatible 87c6d4a82195 f51e92b047c3" run_rollback
+)
+rm -f -- "$SERVICES_STOPPED"
+for missing in VEETBOT_TEST_TARGET_HAS_BUILDER VEETBOT_TEST_TARGET_HAS_CODE_SANDBOX; do
+  if (export "$missing=0"; requiesce_source); then echo "Prepared a source with missing runtime images" >&2; exit 1; fi
+  if (export "$missing=0"; VEETBOT_RESTORE_CATALOG_SOURCE=1 VEETBOT_TEST_RESTORED_CATALOGS=1 run_rollback); then
+    echo "Restored a source with missing runtime images" >&2; exit 1
+  fi
+  [[ ! -f "$SERVICES_STOPPED" && -f "$receipt" ]]
+done
+if VEETBOT_TEST_RESTORING_SUPPORTED=0 requiesce_source; then echo "Admitted a source without atomic catalog restoration" >&2; exit 1; fi
+[[ ! -f "$SERVICES_STOPPED" ]]
+if VEETBOT_TEST_UNSTOPPED_UNIT=1 requiesce_source; then echo "Accepted a running destination writer" >&2; exit 1; fi
+if VEETBOT_TEST_OTHER_DB_CLIENTS=1 requiesce_source; then echo "Accepted an independent database client" >&2; exit 1; fi
+if VEETBOT_TEST_BROWSER_REFUSAL=1 requiesce_source; then echo "Source restoration accepted an unavailable browser" >&2; exit 1; fi
+grep -Fxq source-probing "$receipt"
+if grep -Fxq "restore catalog revision" "$LOG_FILE"; then exit 1; fi
+requiesce_source || { echo "Could not verify renewed quiescence before restoring PostgreSQL" >&2; exit 1; }
+[[ -f "$SERVICES_STOPPED" && -f "$receipt" ]]
+grep -Eq '^source-ready [0-9a-f]{64}$' "$receipt"
+VEETBOT_RESTORE_CATALOG_OID=42 requiesce_source
+grep -Fxq "restore catalog revision" "$LOG_FILE"
+grep -Eq '^source-restored [0-9a-f]{64}$' "$receipt"
+if run_rollback; then echo "An ordinary rollback reversed the recorded direction" >&2; exit 1; fi
+if VEETBOT_RESTORE_CATALOG_SOURCE=1 VEETBOT_TEST_RESTORED_CATALOGS=0 run_rollback; then
+  echo "Resumed a source with unrestored catalogs" >&2
+  exit 1
+fi
+[[ -f "$receipt" ]]
+VEETBOT_RESTORE_CATALOG_SOURCE=1 VEETBOT_TEST_RESTORED_CATALOGS=1 run_rollback
+[[ ! -f "$receipt" ]]
+for pointer in "$DEPLOY_ROOT/current" "$DOCS_ROOT/current" "$WEBSITE_ROOT/current"; do
+  /bin/rm -f -- "$pointer"
+  ln -s "$(dirname "$pointer")/releases/$PREVIOUS_ID" "$pointer"
+done
+printf '%s\n' previous-image-id >"$DOCKER_STATE"
+printf '%s\n' previous-builder-id >"$BUILDER_STATE"
+printf '%s\n' previous-code-sandbox-id >"$CODE_SANDBOX_STATE"
+rm -f -- "$SERVICES_STOPPED"
 # A target whose expected schema revision is not the database's is refused
 # before any unit stops, and nothing is restored because nothing changed.
 : >"$LOG_FILE"
@@ -353,6 +740,23 @@ else
 fi
 grep -Fq 'Direct messages' "$TEST_ROOT/failed-restore.out"
 grep -Fq "Failed to restore release $PREVIOUS_ID" "$TEST_ROOT/failed-restore.out"
+: >"$LOG_FILE"
+
+# After a catalog-preserving downgrade the outgoing release can no longer serve.
+if VEETBOT_TEST_PREVIOUS_SCHEMA_COMPATIBILITY=incompatible VEETBOT_TEST_FAIL_DOCS_SWITCH_ONCE=1 \
+  run_rollback >"$TEST_ROOT/downgraded-fallback.out" 2>&1; then
+  echo "Rollback unexpectedly restarted a schema-incompatible fallback" >&2
+  exit 1
+else
+  [[ "$?" == 2 ]]
+fi
+grep -Fq 'Keep services stopped' "$TEST_ROOT/downgraded-fallback.out"
+[[ -f "$SERVICES_STOPPED" ]]
+if grep -Fxq "restarted release $PREVIOUS_ID" "$LOG_FILE"; then
+  echo "The schema-incompatible outgoing release restarted" >&2
+  exit 1
+fi
+rm -f -- "$FAIL_MARKER"
 : >"$LOG_FILE"
 
 # A legacy mapper treats delivery as a read even after the owner withdrew it.
@@ -406,7 +810,7 @@ if VEETBOT_TEST_TARGET_MCP_COMPATIBILITY=incompatible \
 fi
 grep -Fq 'tee '"$SCHEDULE_ENV_FILE" "$LOG_FILE"
 grep -Fxq 'AGENT_SVP_ENABLED=1' "$SCHEDULE_ENV_FILE"
-if grep -Fxq 'schedule flag at restart: 0' "$LOG_FILE"; then
+if [[ "$(grep '^schedule flag at restart:' "$LOG_FILE" | tail -n 1)" != "schedule flag at restart: 1" ]]; then
   printf 'the current release restarted without its schedule flag\n' >&2
   exit 1
 fi
@@ -510,7 +914,7 @@ fi
 # more than a minute to bind. The runbook waits for it instead of reverting on
 # the first refused connection.
 : >"$LOG_FILE"
-if ! VEETBOT_TEST_HEALTH_REFUSALS=120 run_rollback >"$TEST_ROOT/slow-start.out" 2>&1; then
+if ! VEETBOT_TEST_ENFORCE_PUBLICATION_ORDER=1 VEETBOT_TEST_HEALTH_REFUSALS=120 run_rollback >"$TEST_ROOT/slow-start.out" 2>&1; then
   tail -n 5 "$TEST_ROOT/slow-start.out" >&2
   printf 'rollback reverted while the restarted API was still starting\n' >&2
   exit 1
@@ -580,5 +984,100 @@ fi
 grep -Fxq 'schedule flag at restart: 0' "$LOG_FILE"
 grep -Fq 'Add AGENT_SVP_ENABLED=1 back' "$TEST_ROOT/schedule-flag-removed.out"
 [[ -z "$(find "$TEST_ROOT" -maxdepth 1 -name 'veetbot-schedule.env.rollback-*')" ]]
+
+# A failed selection is never a restartable fallback, even at the same database head.
+for pointer in "$DEPLOY_ROOT/current" "$DOCS_ROOT/current" "$WEBSITE_ROOT/current"; do
+  /bin/rm -f -- "$pointer"
+  ln -s "$(dirname "$pointer")/releases/$PREVIOUS_ID" "$pointer"
+done
+touch "$DEPLOY_ROOT/releases/$PREVIOUS_ID/.activation-pending" "$DEPLOY_ROOT/releases/$PREVIOUS_ID/.migration-attempt"
+: >"$LOG_FILE"
+if VEETBOT_TEST_DELIVERY_COMPATIBILITY=incompatible run_rollback >"$TEST_ROOT/pending-fallback.out" 2>&1; then
+  echo "Rollback accepted an incompatible destination" >&2
+  exit 1
+fi
+if grep -q '^systemctl restart ' "$LOG_FILE"; then
+  echo "Rollback restarted its incompletely activated fallback" >&2
+  exit 1
+fi
+[[ -f "$SERVICES_STOPPED" ]]
+if VEETBOT_TEST_RUNNING_BROWSER_IMAGE=abandoned-image run_rollback >"$TEST_ROOT/wrong-browser.out" 2>&1; then
+  echo "Rollback retired the selected candidate while its browser image was still serving" >&2
+  exit 1
+fi
+[[ -f "$DEPLOY_ROOT/shared/rollback-pending" && -f "$DEPLOY_ROOT/releases/$PREVIOUS_ID/.activation-pending" ]]
+if VEETBOT_TEST_KILL_AFTER_SWITCH=1 run_rollback >"$TEST_ROOT/killed-rollback.out" 2>&1; then
+  echo "Interrupted rollback unexpectedly succeeded" >&2
+  exit 1
+fi
+[[ "$(basename "$(readlink -f "$DEPLOY_ROOT/current")")" == "$TARGET_ID" ]]
+[[ -f "$DEPLOY_ROOT/releases/$PREVIOUS_ID/.activation-pending" ]]
+run_rollback >"$TEST_ROOT/resumed-rollback.out" 2>&1
+[[ ! -f "$DEPLOY_ROOT/releases/$PREVIOUS_ID/.activation-pending" ]]
+[[ ! -f "$DEPLOY_ROOT/releases/$PREVIOUS_ID/.migration-attempt" ]]
+[[ ! -e "$DEPLOY_ROOT/shared/rollback-pending" ]]
+
+# The database advanced while current stayed on the predecessor.
+candidate_id=20260810-152300-2222222
+candidate="$DEPLOY_ROOT/releases/$candidate_id"
+mkdir -p "$candidate/.venv/bin"
+cp "$DEPLOY_ROOT/releases/$PREVIOUS_ID/.venv/bin/python" "$candidate/.venv/bin/"
+ln -s python "$candidate/.venv/bin/alembic"
+touch "$candidate/.activation-pending"
+printf 'VEETBOT_RELEASE_ID=%s\n' "$candidate_id" >"$candidate/.release.env"
+printf '%s\n' "$TARGET_ID" >"$candidate/.migration-attempt"
+export VEETBOT_ABANDON_RELEASE_ID="$candidate_id"
+catalog_preflight >"$TEST_ROOT/unselected-preflight.out" 2>&1 || {
+  echo "Could not verify an unselected candidate against its serving predecessor and database" >&2
+  exit 1
+}
+[[ ! -e "$DEPLOY_ROOT/shared/rollback-pending" ]]
+printf '%s\n' "$PREVIOUS_ID" >"$candidate/.migration-attempt"
+if catalog_preflight; then echo "Accepted the wrong predecessor" >&2; exit 1; fi
+printf '%s\n' "$TARGET_ID" >"$candidate/.migration-attempt"
+if VEETBOT_TEST_PREVIOUS_SCHEMA_COMPATIBILITY=incompatible catalog_preflight; then
+  echo "Accepted a candidate incompatible with the committed database" >&2
+  exit 1
+fi
+if run_rollback; then echo "Retired an unverified candidate" >&2; exit 1; fi
+if VEETBOT_TEST_INCOMPATIBLE_SCHEDULE_REVISIONS=1 catalog_preflight quiesced; then
+  echo "Accepted an unreadable schedule before abandoning a candidate" >&2
+  exit 1
+fi
+[[ ! -e "$DEPLOY_ROOT/shared/rollback-pending" ]]
+# A failed backup at this point must leave the original candidate retryable.
+catalog_preflight prepare || { echo "Could not quiesce for backup before committing rollback" >&2; exit 1; }
+[[ ! -f "$DEPLOY_ROOT/shared/rollback-pending" && -f "$candidate/.migration-attempt" ]]
+[[ -f "$SERVICES_STOPPED" && "$(readlink -f "$DEPLOY_ROOT/current")" == "$DEPLOY_ROOT/releases/$TARGET_ID" ]]
+if VEETBOT_TEST_BROWSER_REFUSAL=1 catalog_preflight quiesced; then
+  echo "Abandoned the candidate without restoring the predecessor browser" >&2
+  exit 1
+fi
+grep -Fxq "probing $TARGET_ID $TARGET_ID $TARGET_ID" "$DEPLOY_ROOT/shared/rollback-pending"
+if VEETBOT_TEST_ROTATE_DURING_START=1 catalog_preflight quiesced; then
+  echo "Recorded a ready browser after its bind source changed during startup" >&2
+  exit 1
+fi
+grep -Fxq "probing $TARGET_ID $TARGET_ID $TARGET_ID" "$DEPLOY_ROOT/shared/rollback-pending"
+catalog_preflight quiesced
+grep -Eq "^ready [0-9a-f]{64} $TARGET_ID $TARGET_ID $TARGET_ID$" "$DEPLOY_ROOT/shared/rollback-pending"
+cp "$ENV_FILE" "$ENV_FILE.rotated" && mv "$ENV_FILE.rotated" "$ENV_FILE"
+if VEETBOT_PARK_AND_DOWNGRADE_CATALOGS=1 VEETBOT_TEST_BROWSER_REFUSAL=1 catalog_preflight quiesced; then
+  echo "Parked catalogs despite a browser refusal" >&2
+  exit 1
+fi
+if grep -Fxq "park catalogs" "$LOG_FILE"; then echo "Catalogs were parked before browser admission" >&2; exit 1; fi
+grep -Fxq "probing $TARGET_ID $TARGET_ID $TARGET_ID" "$DEPLOY_ROOT/shared/rollback-pending"
+catalog_preflight quiesced
+VEETBOT_PARK_AND_DOWNGRADE_CATALOGS=1 catalog_preflight quiesced
+grep -Fxq "park catalogs" "$LOG_FILE"
+cp "$ENV_FILE" "$ENV_FILE.rotated" && mv "$ENV_FILE.rotated" "$ENV_FILE"
+if VEETBOT_TEST_BROWSER_REFUSAL=1 run_rollback; then
+  echo "Reused the browser after its bound credential changed" >&2
+  exit 1
+fi
+unset VEETBOT_ABANDON_RELEASE_ID
+run_rollback
+[[ ! -e "$candidate/.migration-attempt" && ! -e "$DEPLOY_ROOT/shared/rollback-pending" ]]
 
 printf 'manual rollback tests passed\n'

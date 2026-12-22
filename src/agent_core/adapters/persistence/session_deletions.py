@@ -6,6 +6,7 @@ import asyncio
 from collections.abc import AsyncIterator, Sequence
 from contextlib import asynccontextmanager
 from datetime import datetime
+from functools import partial
 from typing import Any
 from uuid import UUID
 
@@ -30,7 +31,7 @@ from agent_core.adapters.persistence.people_erasure import (
     source_cleanup_receipts,
 )
 from agent_core.adapters.persistence.people_reference_index import reference_overlap
-from agent_core.adapters.persistence.postgres_call_erasure import erase_postgres_call
+from agent_core.adapters.persistence.postgres_call_erasure import prepare_postgres_call_erasure
 from agent_core.adapters.persistence.reconsolidation_sources import erase_sources, lock_owner
 from agent_core.adapters.persistence.records import InMemoryRecordStore
 from agent_core.adapters.persistence.sqlalchemy_models import (
@@ -69,6 +70,7 @@ from agent_core.domain.runs import TERMINAL_RUN_STATUSES
 from agent_core.domain.trajectory import ArtifactRef
 from agent_core.ports.memory import TraceStore
 from agent_core.ports.people import PeopleStore
+from agent_core.ports.repositories import PreparedCallErasure
 
 
 def _deletion_artifact_ref(artifact: ArtifactRef) -> ArtifactRef:
@@ -202,10 +204,16 @@ class PostgresSessionDeletionRepository:
         ):
             await self._people.put(receipt, expected_revision=0)
 
+    async def prepare_call_source_erasure(
+        self, principal: Principal, call_id: str, erased_at: datetime
+    ) -> PreparedCallErasure:
+        return await prepare_postgres_call_erasure(self._session, principal, call_id, erased_at)
+
     async def erase_call_source(
         self, principal: Principal, call_id: str, erased_at: datetime
     ) -> dict[str, int]:
-        return await erase_postgres_call(self._session, principal, call_id, erased_at)
+        erase = await self.prepare_call_source_erasure(principal, call_id, erased_at)
+        return await erase()
 
     async def erase_email_source(
         self,
@@ -720,6 +728,12 @@ class InMemorySessionDeletionRepository:
             return erase_memory_copies_locked(
                 self, principal, record_ids, erased_at, run_ids=run_ids
             )
+
+    async def prepare_call_source_erasure(
+        self, principal: Principal, call_id: str, erased_at: datetime
+    ) -> PreparedCallErasure:
+        # In-memory source erasure uses store mutexes independent of session admission.
+        return partial(self.erase_call_source, principal, call_id, erased_at)
 
     async def erase_call_source(
         self, principal: Principal, call_id: str, erased_at: datetime

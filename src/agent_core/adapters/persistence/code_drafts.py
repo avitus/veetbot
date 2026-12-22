@@ -3,17 +3,58 @@
 from __future__ import annotations
 
 import asyncio
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from datetime import datetime
 from typing import Any
 
-from sqlalchemy import insert, select, update
+from sqlalchemy import insert, select, text, update
 from sqlalchemy.exc import IntegrityError
-from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession
 
 from agent_core.adapters.persistence.sqlalchemy_models import CodeDraftRow
 from agent_core.domain.agents import Principal
 from agent_core.domain.code import CodeDraft, CodeDraftState, CodeProposal
 from agent_core.domain.errors import ConflictError, NotFoundError
+
+
+class ProposalSweepGuard:
+    """Serialize selection, external publication and settlement without a DB transaction."""
+
+    def __init__(self, engine: AsyncEngine | None) -> None:
+        self._engine = engine
+        self._memory = asyncio.Lock()
+
+    @asynccontextmanager
+    async def hold(self) -> AsyncIterator[bool]:
+        if self._engine is None:
+            if self._memory.locked():
+                yield False
+            else:
+                async with self._memory:
+                    yield True
+            return
+        # Session locks survive commits. Release the physical connection's lock
+        # before pool reuse, or discard the connection if cleanup was interrupted.
+        async with self._engine.connect() as connection:
+            await connection.execution_options(isolation_level="AUTOCOMMIT")
+            key = {"key": "veetbot:code-proposal-sweep"}
+            try:
+                acquired = bool(
+                    await connection.scalar(
+                        text("SELECT pg_try_advisory_lock(hashtextextended(:key, 0))"), key
+                    )
+                )
+                try:
+                    yield acquired
+                finally:
+                    if acquired:
+                        await connection.execute(
+                            text("SELECT pg_advisory_unlock(hashtextextended(:key, 0))"), key
+                        )
+            except BaseException:
+                await connection.invalidate()
+                raise
 
 
 def _conflict() -> ConflictError:

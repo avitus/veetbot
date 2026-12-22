@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import secrets
 from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
@@ -1160,6 +1161,7 @@ async def test_hosted_lease_spans_the_run_attempt_and_closes_when_the_run_ends(
             run_id=UUID("00000000-0000-0000-0000-0000000000e9"),
             attempt_number=1,
             deadline_at=harness.clock.now() + timedelta(minutes=1),
+            acquisition_id=secrets.token_urlsafe(32),
         )
 
     # The next run starts from the state the finished run sealed.

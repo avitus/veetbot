@@ -5,19 +5,23 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
-from collections.abc import Callable
+import logging
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta
 from pathlib import Path
+from typing import Any
 from uuid import UUID
 
 import httpx
 import pytest
 
 from agent_core.adapters.browser.hosted_provider import (
+    ACQUISITION_CEILING_SECONDS,
     HostedBrowserProvider,
     RunStateReader,
     SessionBoundHostedBrowserProvider,
+    _Unanswered,
 )
 from agent_core.adapters.browser.hosted_sessions import HostedBrowserSessionControlPlane
 from agent_core.adapters.credentials import MappingCredentialResolver
@@ -77,10 +81,21 @@ class FakeSessions:
     deadlines: list[datetime] = field(default_factory=list)
     renewals: list[datetime] = field(default_factory=list)
     closes: list[str] = field(default_factory=list)
+    released: list[str] = field(default_factory=list)
     sequence: list[int] = field(default_factory=list)
     act_started: asyncio.Event = field(default_factory=asyncio.Event)
     act_gate: asyncio.Event | None = None
     constraints: list[BrowserDispatchConstraint | None] = field(default_factory=list)
+
+    @property
+    def serving_instance(self) -> str | None:
+        return None
+
+    async def release_acquisition(
+        self, acquisition_id: str, *, issued_under: str | None = None
+    ) -> None:
+        del issued_under
+        self.released.append(acquisition_id)
 
     async def acquire(
         self,
@@ -91,6 +106,7 @@ class FakeSessions:
         run_id: UUID,
         attempt_number: int,
         deadline_at: datetime,
+        acquisition_id: str,
     ) -> BrowserLease:
         del owner, provider_ref
         self.acquisitions.append((profile_id, run_id, attempt_number))
@@ -178,11 +194,25 @@ class LossySessions:
 
     service: HostedProfileSessionService
     lose: set[str] = field(default_factory=set)
+    releases: list[str] = field(default_factory=list)
+    release_down: bool = False
+    # The instance the link last heard from, when a test sets one.
+    instance: str | None = None
+    # How a lost answer fails: by default as a link that dropped it.
+    lost_as: BrowserProviderError = field(
+        default_factory=lambda: BrowserProviderError(
+            "tool.browser.provider_unavailable", retryable=True
+        )
+    )
+
+    @property
+    def serving_instance(self) -> str | None:
+        return self.instance if self.instance is not None else self.service.serving_instance
 
     def _answer(self, operation: str) -> None:
         if operation in self.lose:
             self.lose.discard(operation)
-            raise BrowserProviderError("tool.browser.provider_unavailable", retryable=True)
+            raise self.lost_as
 
     async def acquire(
         self,
@@ -193,6 +223,7 @@ class LossySessions:
         run_id: UUID,
         attempt_number: int,
         deadline_at: datetime,
+        acquisition_id: str,
     ) -> BrowserLease:
         lease = await self.service.acquire(
             profile_id,
@@ -201,6 +232,7 @@ class LossySessions:
             run_id=run_id,
             attempt_number=attempt_number,
             deadline_at=deadline_at,
+            acquisition_id=acquisition_id,
         )
         self._answer("acquire")
         return lease
@@ -236,6 +268,17 @@ class LossySessions:
 
     async def close(self, lease_ref: str) -> None:
         await self.service.close(lease_ref)
+
+    async def release_acquisition(
+        self,
+        acquisition_id: str,
+        *,
+        issued_under: str | None = None,
+    ) -> None:
+        self.releases.append(acquisition_id)
+        if self.release_down:
+            raise BrowserProviderError("tool.browser.provider_unavailable", retryable=True)
+        await self.service.release_acquisition(acquisition_id, issued_under=issued_under)
 
 
 @dataclass
@@ -428,6 +471,333 @@ async def test_cancelled_navigation_does_not_retire_the_hosted_lease() -> None:
     assert sessions.sequence == [1]
 
 
+@dataclass
+class SlowAcquisitionSessions(FakeSessions):
+    """Hold acquisition open, as a slow browser start and account check do."""
+
+    started: asyncio.Event = field(default_factory=asyncio.Event)
+    gate: asyncio.Event = field(default_factory=asyncio.Event)
+    calls: int = 0
+    cancelled: int = 0
+    failures: list[BrowserProviderError] = field(default_factory=list)
+
+    async def acquire(
+        self,
+        profile_id: UUID,
+        owner: Principal,
+        provider_ref: str,
+        *,
+        run_id: UUID,
+        attempt_number: int,
+        deadline_at: datetime,
+        acquisition_id: str,
+    ) -> BrowserLease:
+        self.calls += 1
+        self.started.set()
+        try:
+            await self.gate.wait()
+        except asyncio.CancelledError:
+            self.cancelled += 1
+            raise
+        if self.failures:
+            raise self.failures.pop(0)
+        return await super().acquire(
+            profile_id,
+            owner,
+            provider_ref,
+            run_id=run_id,
+            attempt_number=attempt_number,
+            deadline_at=deadline_at,
+            acquisition_id=acquisition_id,
+        )
+
+
+async def _time_out_the_first_call(
+    provider: HostedBrowserProvider, sessions: SlowAcquisitionSessions
+) -> None:
+    """Start an acquisition and cancel its tool call, as the call's timeout does."""
+
+    call = asyncio.create_task(provider.bind_execution(call_at(NOW)))
+    await sessions.started.wait()
+    call.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await call
+
+
+async def _settled(sessions: SlowAcquisitionSessions) -> None:
+    """Let the acquisition no call is waiting for finish."""
+
+    sessions.gate.set()
+    for _ in range(10):
+        await asyncio.sleep(0)
+
+
+async def test_an_acquisition_outlives_the_tool_call_that_started_it() -> None:
+    """ADR-0387: the lease is the run attempt's, so a call's timeout keeps its start."""
+
+    sessions = SlowAcquisitionSessions()
+    provider = ready_provider(sessions)
+
+    await _time_out_the_first_call(provider, sessions)
+    assert sessions.cancelled == 0
+    assert provider.holds_lease
+
+    retry = asyncio.create_task(provider.bind_execution(call_at(NOW + timedelta(seconds=31))))
+    await asyncio.sleep(0)
+    sessions.gate.set()
+    await retry
+    await provider.navigate("https://example.org/lesson")
+
+    # The repeated call joined the browser already starting; it began no second one.
+    assert sessions.calls == 1
+    assert sessions.acquisitions == [(PROFILE_ID, RUN_ID, 1)]
+    assert sessions.closes == []
+
+
+async def test_a_run_that_ends_stops_the_acquisition_no_call_is_waiting_for() -> None:
+    sessions = SlowAcquisitionSessions()
+    provider = ready_provider(sessions)
+    await _time_out_the_first_call(provider, sessions)
+
+    await provider.release_run(RUN_ID)
+
+    assert sessions.cancelled == 1
+    assert not provider.holds_lease
+
+
+async def test_lease_upkeep_releases_a_lease_acquired_after_its_run_ended() -> None:
+    sessions = SlowAcquisitionSessions()
+    states = {RUN_ID: BrowserRunState.RUNNING}
+    provider = ready_provider(sessions, run_state=run_states(states))
+    await _time_out_the_first_call(provider, sessions)
+    await _settled(sessions)
+
+    await provider.maintain_leases()
+    assert sessions.released == []
+    states[RUN_ID] = BrowserRunState.ENDED
+    await provider.maintain_leases()
+
+    # Released by its name, as a late named lease is (ADR-0387).
+    assert len(sessions.released) == 1
+    assert sessions.closes == []
+    assert not provider.holds_lease
+
+
+async def test_a_failed_unattended_acquisition_does_not_fail_the_next_call() -> None:
+    sessions = SlowAcquisitionSessions(
+        failures=[BrowserProviderError("tool.browser.provider_unavailable", retryable=True)]
+    )
+    provider = ready_provider(sessions)
+    await _time_out_the_first_call(provider, sessions)
+    await _settled(sessions)
+
+    await provider.bind_execution(call_at(NOW + timedelta(seconds=31)))
+
+    assert sessions.calls == 2
+    assert sessions.acquisitions == [(PROFILE_ID, RUN_ID, 1)]
+
+
+async def test_a_new_run_attempt_replaces_the_acquisition_of_the_attempt_before() -> None:
+    sessions = SlowAcquisitionSessions()
+    provider = ready_provider(sessions)
+    await _time_out_the_first_call(provider, sessions)
+
+    sessions.gate.set()
+    await provider.bind_execution(replace(call_at(NOW), attempt_number=2))
+
+    assert sessions.cancelled == 1
+    assert sessions.acquisitions == [(PROFILE_ID, RUN_ID, 2)]
+
+
+async def test_another_run_waits_for_a_run_whose_browser_is_still_starting() -> None:
+    other = UUID("00000000-0000-0000-0000-0000000000e9")
+    sessions = SlowAcquisitionSessions()
+    states = {RUN_ID: BrowserRunState.RUNNING, other: BrowserRunState.RUNNING}
+    provider = ready_provider(sessions, run_state=run_states(states))
+    await _time_out_the_first_call(provider, sessions)
+
+    with pytest.raises(BrowserProviderError) as refused:
+        await provider.bind_execution(call_at(NOW, run_id=other))
+    assert refused.value.reason_code == "tool.browser.profile_unavailable"
+    assert sessions.cancelled == 0
+
+    states[RUN_ID] = BrowserRunState.ENDED
+    sessions.gate.set()
+    await provider.bind_execution(call_at(NOW, run_id=other))
+
+    assert sessions.cancelled == 1
+    assert sessions.acquisitions == [(PROFILE_ID, other, 1)]
+
+
+async def test_a_refused_acquisition_of_a_live_run_does_not_hold_the_profile() -> None:
+    """An acquisition the service refused holds nothing; one with no answer may (ADR-0387)."""
+
+    other = UUID("00000000-0000-0000-0000-0000000000e9")
+    sessions = SlowAcquisitionSessions(
+        failures=[BrowserProviderError("tool.browser.authentication_required", retryable=False)]
+    )
+    states = {RUN_ID: BrowserRunState.RUNNING, other: BrowserRunState.RUNNING}
+    provider = ready_provider(sessions, run_state=run_states(states))
+    await _time_out_the_first_call(provider, sessions)
+    await _settled(sessions)
+
+    await provider.bind_execution(call_at(NOW, run_id=other))
+
+    assert sessions.acquisitions == [(PROFILE_ID, other, 1)]
+
+
+async def test_a_joined_lease_that_expired_is_replaced() -> None:
+    sessions = SlowAcquisitionSessions()
+    clock = [NOW]
+    provider = ready_provider(sessions, now=lambda: clock[0])
+    await _time_out_the_first_call(provider, sessions)
+    await _settled(sessions)
+
+    # The won lease ran out before any call of its attempt came back for it.
+    clock[0] = NOW + LEASE_CAP + timedelta(minutes=1)
+    await provider.bind_execution(call_at(clock[0]))
+
+    assert sessions.acquisitions == [(PROFILE_ID, RUN_ID, 1), (PROFILE_ID, RUN_ID, 1)]
+    assert sessions.deadlines[-1] == clock[0] + LEASE_CAP
+
+
+async def test_the_acquisition_ceiling_fails_as_a_retryable_provider_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(
+        "agent_core.adapters.browser.hosted_provider.ACQUISITION_CEILING_SECONDS", 0.01
+    )
+    sessions = SlowAcquisitionSessions()
+    provider = ready_provider(sessions)
+
+    with pytest.raises(BrowserProviderError) as failed:
+        await provider.bind_execution(call_at(NOW))
+
+    assert failed.value.reason_code == "tool.browser.provider_unavailable"
+    assert failed.value.retryable
+    assert sessions.cancelled == 1
+
+
+async def test_a_cancelled_cleanup_leaves_a_won_lease_for_the_next_cleanup() -> None:
+    sessions = SlowAcquisitionSessions()
+    provider = ready_provider(sessions)
+    await _time_out_the_first_call(provider, sessions)
+    await _settled(sessions)
+
+    cleanup = asyncio.create_task(provider.release_run(RUN_ID))
+    await asyncio.sleep(0)
+    cleanup.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await cleanup
+    assert provider.holds_lease
+
+    await provider.release_run(RUN_ID)
+
+    # Released by its name, as a late named lease is (ADR-0387).
+    assert len(sessions.released) == 1
+    assert sessions.closes == []
+    assert not provider.holds_lease
+
+
+async def test_a_won_lease_that_expired_unclaimed_does_not_hold_the_profile() -> None:
+    other = UUID("00000000-0000-0000-0000-0000000000e9")
+    sessions = SlowAcquisitionSessions()
+    clock = [NOW]
+    states = {RUN_ID: BrowserRunState.RUNNING, other: BrowserRunState.RUNNING}
+    provider = ready_provider(sessions, now=lambda: clock[0], run_state=run_states(states))
+    await _time_out_the_first_call(provider, sessions)
+    await _settled(sessions)
+
+    clock[0] = NOW + LEASE_CAP + timedelta(minutes=1)
+    await provider.bind_execution(call_at(clock[0], run_id=other))
+
+    assert sessions.acquisitions == [(PROFILE_ID, RUN_ID, 1), (PROFILE_ID, other, 1)]
+
+
+async def test_a_session_switch_interrupted_in_cleanup_still_releases_the_old_lease() -> None:
+    """The retired provider stays reachable until its release is complete."""
+
+    second_profile = UUID("00000000-0000-0000-0000-0000000000e6")
+    sessions = SlowAcquisitionSessions()
+    selected = [PROFILE_ID]
+
+    async def load(owner: Principal, profile_id: UUID) -> BrowserProfile:
+        del owner
+        return profile().model_copy(update={"id": profile_id})
+
+    async def select(context: ToolExecutionContext) -> UUID:
+        del context
+        return selected[0]
+
+    provider = SessionBoundHostedBrowserProvider(
+        principal=principal(),
+        profiles=load,
+        profile_selector=select,
+        sessions=sessions,
+        now=lambda: NOW,
+    )
+    first = asyncio.create_task(provider.bind_execution(call_at(NOW)))
+    await sessions.started.wait()
+    first.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await first
+    await _settled(sessions)
+
+    selected[0] = second_profile
+    switching = asyncio.create_task(provider.bind_execution(call_at(NOW)))
+    await asyncio.sleep(0)
+    switching.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await switching
+    assert sessions.released == []
+
+    await provider.maintain_leases()
+
+    # Released by its name, as a late named lease is (ADR-0387).
+    assert len(sessions.released) == 1
+    assert sessions.closes == []
+
+
+async def test_a_session_switch_that_fails_keeps_the_old_provider_in_use() -> None:
+    """Only a switch whose replacement is installed retires the provider it leaves."""
+
+    second_profile = UUID("00000000-0000-0000-0000-0000000000e6")
+    sessions = FakeSessions()
+    selected = [PROFILE_ID]
+
+    async def load(owner: Principal, profile_id: UUID) -> BrowserProfile:
+        del owner
+        if profile_id == second_profile:
+            raise NotFoundError("browser profile not found")
+        return profile()
+
+    async def select(context: ToolExecutionContext) -> UUID:
+        del context
+        return selected[0]
+
+    states = {RUN_ID: BrowserRunState.RUNNING}
+    provider = SessionBoundHostedBrowserProvider(
+        principal=principal(),
+        profiles=load,
+        profile_selector=select,
+        sessions=sessions,
+        now=lambda: NOW,
+        run_state=run_states(states),
+    )
+    await provider.bind_execution(call_at(NOW))
+    await provider.navigate("https://example.org/lesson")
+
+    selected[0] = second_profile
+    with pytest.raises(BrowserProviderError):
+        await provider.bind_execution(call_at(NOW))
+    await provider.maintain_leases()
+
+    assert sessions.closes == []
+    selected[0] = PROFILE_ID
+    await provider.bind_execution(call_at(NOW))
+    assert sessions.acquisitions == [(PROFILE_ID, RUN_ID, 1)]
+
+
 async def test_navigation_required_keeps_the_ready_profile_lease_for_navigation() -> None:
     """Navigate after a blank-page read without reacquiring or closing the lease."""
 
@@ -541,6 +911,163 @@ async def test_hosted_provider_reattaches_when_the_acquire_answer_is_lost(
     assert observation.url == "https://example.org/lesson"
     assert len(hosted.runtimes) == 1
     assert hosted.runtimes[0].closed
+
+
+@pytest.mark.parametrize("ending", ["release_run", "lease_upkeep", "next_run"])
+async def test_a_lease_whose_acquire_answer_was_lost_is_released_when_its_attempt_ends(
+    tmp_path: Path, ending: str
+) -> None:
+    """No call of the attempt comes back for it, so no reference ever reaches the provider."""
+    hosted = await hosted_service(tmp_path)
+    states = {RUN_ID: BrowserRunState.RUNNING}
+    provider = ready_provider(hosted.sessions, now=hosted.now, run_state=run_states(states))
+    hosted.sessions.lose.add("acquire")
+    with pytest.raises(BrowserProviderError):
+        await provider.bind_execution(call_at(NOW))
+    assert provider.holds_lease
+
+    if ending == "release_run":
+        await provider.release_run(RUN_ID)
+    elif ending == "lease_upkeep":
+        states[RUN_ID] = BrowserRunState.ENDED
+        await provider.maintain_leases()
+    else:
+        states[RUN_ID] = BrowserRunState.ENDED
+        await provider.bind_execution(call_at(NOW, run_id=OTHER_RUN_ID))
+
+    assert hosted.runtimes[0].closed
+    assert provider.holds_lease is (ending == "next_run")
+
+
+async def test_another_run_never_releases_a_live_runs_unanswered_attempt(
+    tmp_path: Path,
+) -> None:
+    """The live run's lease may exist; only that run's own end may release it."""
+    hosted = await hosted_service(tmp_path)
+    states = {RUN_ID: BrowserRunState.RUNNING, OTHER_RUN_ID: BrowserRunState.RUNNING}
+    provider = ready_provider(hosted.sessions, now=hosted.now, run_state=run_states(states))
+    hosted.sessions.lose.add("acquire")
+    with pytest.raises(BrowserProviderError):
+        await provider.bind_execution(call_at(NOW))
+
+    with pytest.raises(BrowserProviderError) as refused:
+        await provider.bind_execution(call_at(NOW, run_id=OTHER_RUN_ID))
+    await provider.bind_execution(call_at(NOW))
+    observation = await provider.navigate("https://example.org/lesson")
+
+    assert refused.value.reason_code == "tool.browser.profile_unavailable"
+    assert observation.url == "https://example.org/lesson"
+    assert len(hosted.runtimes) == 1 and not hosted.runtimes[0].closed
+
+
+async def test_a_second_unanswered_acquisition_of_an_attempt_keeps_the_first(
+    tmp_path: Path,
+) -> None:
+    """The second joined the first's lease; releasing the first would close it."""
+    hosted = await hosted_service(tmp_path)
+    provider = ready_provider(hosted.sessions, now=hosted.now)
+    for _ in range(2):
+        hosted.sessions.lose.add("acquire")
+        with pytest.raises(BrowserProviderError):
+            await provider.bind_execution(call_at(NOW))
+
+    await provider.bind_execution(call_at(NOW))
+    observation = await provider.navigate("https://example.org/lesson")
+
+    assert observation.url == "https://example.org/lesson"
+    assert hosted.sessions.releases == []
+    assert len(hosted.runtimes) == 1 and not hosted.runtimes[0].closed
+
+
+async def test_an_owed_release_ends_once_the_service_could_no_longer_report_it(
+    tmp_path: Path,
+) -> None:
+    """A release the service cannot take is not owed forever, only while it could answer."""
+    hosted = await hosted_service(tmp_path)
+    provider = ready_provider(hosted.sessions, now=hosted.now)
+    hosted.sessions.lose.add("acquire")
+    with pytest.raises(BrowserProviderError):
+        await provider.bind_execution(call_at(NOW))
+    hosted.sessions.release_down = True
+    with pytest.raises(BrowserProviderError):
+        await provider.release_run(RUN_ID)
+    assert provider.holds_lease
+
+    hosted.clock[0] = NOW + timedelta(hours=1, seconds=1)
+    await provider.maintain_leases()
+    # The lease is gone, but a failed save of it is still reported for an hour.
+    assert provider.holds_lease
+    hosted.clock[0] = NOW + timedelta(hours=2, seconds=1)
+    await provider.maintain_leases()
+
+    assert not provider.holds_lease
+
+
+async def test_another_run_never_releases_a_live_runs_failed_unawaited_acquisition(
+    tmp_path: Path,
+) -> None:
+    """The acquisition failed after its tool call had already given up waiting."""
+    hosted = await hosted_service(tmp_path)
+    states = {RUN_ID: BrowserRunState.RUNNING, OTHER_RUN_ID: BrowserRunState.RUNNING}
+    provider = ready_provider(hosted.sessions, now=hosted.now, run_state=run_states(states))
+    release = asyncio.Event()
+    original = hosted.sessions.acquire
+
+    async def slow_then_lost(*args: Any, **kwargs: Any) -> BrowserLease:
+        await release.wait()
+        hosted.sessions.lose.add("acquire")
+        return await original(*args, **kwargs)
+
+    hosted.sessions.acquire = slow_then_lost  # type: ignore[method-assign]
+    call = asyncio.create_task(provider.bind_execution(call_at(NOW)))
+    await asyncio.sleep(0.05)
+    call.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await call
+    kept = provider._pending
+    assert kept is not None
+    release.set()
+    await asyncio.wait({kept.task})
+    assert kept.task.exception() is not None
+
+    with pytest.raises(BrowserProviderError) as refused:
+        await provider.bind_execution(call_at(NOW, run_id=OTHER_RUN_ID))
+
+    assert refused.value.reason_code == "tool.browser.profile_unavailable"
+    assert hosted.sessions.releases == []
+    assert not hosted.runtimes[0].closed
+
+
+async def test_a_later_unanswered_acquisition_extends_the_release_horizon(
+    tmp_path: Path,
+) -> None:
+    hosted = await hosted_service(tmp_path)
+    provider = ready_provider(hosted.sessions, now=hosted.now)
+    hosted.sessions.lose.add("acquire")
+    with pytest.raises(BrowserProviderError):
+        await provider.bind_execution(call_at(NOW))
+    hosted.clock[0] = NOW + timedelta(minutes=59)
+    hosted.sessions.lose.add("acquire")
+    with pytest.raises(BrowserProviderError):
+        await provider.bind_execution(call_at(hosted.now()))
+    hosted.clock[0] = NOW + timedelta(minutes=61)
+
+    await provider.release_run(RUN_ID)
+
+    assert len(hosted.sessions.releases) == 2
+    assert not provider.holds_lease
+
+
+async def test_an_unanswered_attempt_names_its_run_for_cross_session_release(
+    tmp_path: Path,
+) -> None:
+    hosted = await hosted_service(tmp_path)
+    provider = ready_provider(hosted.sessions, now=hosted.now)
+    hosted.sessions.lose.add("acquire")
+    with pytest.raises(BrowserProviderError):
+        await provider.bind_execution(call_at(NOW))
+
+    assert provider.lease_run_id == RUN_ID
 
 
 @pytest.mark.parametrize("failure", ["service_restart", "lost_answer"])
@@ -1226,3 +1753,762 @@ async def test_extraction_caches_new_facts_without_advancing_the_action_sequence
     snapshot = provider.snapshot()
     assert snapshot is not None and snapshot.facts is not None
     assert snapshot.facts.revision == "expanded"
+
+
+async def test_a_close_that_could_not_save_is_reported_once_and_never_retried(
+    tmp_path: Path,
+) -> None:
+    """The browser has stopped; only its state was lost, which no retry recovers."""
+    hosted = await hosted_service(tmp_path)
+    provider = ready_provider(hosted.sessions, now=hosted.now)
+    await provider.bind_execution(call_at(NOW))
+    await provider.navigate("https://example.org/lesson")
+    closes: list[str] = []
+    service_close = hosted.sessions.service.close
+
+    async def counted_close(lease_ref: str) -> None:
+        closes.append(lease_ref)
+        await service_close(lease_ref)
+
+    hosted.sessions.close = counted_close  # type: ignore[method-assign]
+
+    async def refused_write(*_args: object, **_kwargs: object) -> None:
+        raise OSError("disk full")
+
+    hosted.sessions.service._store.write = refused_write  # type: ignore[method-assign, assignment]
+
+    with pytest.raises(BrowserProviderError) as failed:
+        await provider.release_run(RUN_ID)
+    await provider.release_run(RUN_ID)
+
+    assert failed.value.reason_code == "tool.browser.profile_not_saved"
+    assert len(closes) == 1
+    assert not provider.holds_lease
+    assert hosted.runtimes[0].closed
+
+
+async def test_a_session_close_closes_every_binding_whatever_one_reports() -> None:
+    """A failed save in one session's browser never leaves another's browser open."""
+    from agent_core.adapters.browser.hosted_provider import _SessionBinding
+
+    closed: list[str] = []
+
+    @dataclass
+    class Binding:
+        name: str
+        error: Exception | None = None
+        holds_lease: bool = False
+        owes_report: bool = False
+
+        async def close(self) -> None:
+            closed.append(self.name)
+            if self.error is not None:
+                raise self.error
+
+    async def load(owner: Principal, profile_id: UUID) -> BrowserProfile:
+        del owner
+        return profile().model_copy(update={"id": profile_id})
+
+    async def select(context: ToolExecutionContext) -> UUID:
+        del context
+        return PROFILE_ID
+
+    provider = SessionBoundHostedBrowserProvider(
+        principal=principal(),
+        profiles=load,
+        profile_selector=select,
+        sessions=FakeSessions(),
+        now=lambda: NOW,
+    )
+    unsaved = BrowserProviderError("tool.browser.profile_not_saved", retryable=False)
+    provider._bindings = {
+        UUID(int=1): _SessionBinding(PROFILE_ID, Binding("a", unsaved), NOW),  # type: ignore[arg-type]
+        UUID(int=2): _SessionBinding(PROFILE_ID, Binding("b"), NOW),  # type: ignore[arg-type]
+    }
+
+    with pytest.raises(BrowserProviderError) as failed:
+        await provider.close()
+
+    assert failed.value.reason_code == "tool.browser.profile_not_saved"
+    assert closed == ["a", "b"]
+
+
+async def test_a_late_acquisition_no_call_adopted_is_released_by_name(tmp_path: Path) -> None:
+    """Its reference is never kept: a later binding that joins the lease would hold it too."""
+    hosted = await hosted_service(tmp_path)
+    provider = ready_provider(hosted.sessions, now=hosted.now)
+    release = asyncio.Event()
+    original = hosted.sessions.acquire
+    closes: list[str] = []
+
+    async def slow(*args: Any, **kwargs: Any) -> BrowserLease:
+        await release.wait()
+        return await original(*args, **kwargs)
+
+    async def counted_close(lease_ref: str) -> None:
+        closes.append(lease_ref)
+        await hosted.sessions.service.close(lease_ref)
+
+    hosted.sessions.acquire = slow  # type: ignore[method-assign]
+    hosted.sessions.close = counted_close  # type: ignore[method-assign]
+    call = asyncio.create_task(provider.bind_execution(call_at(NOW)))
+    await asyncio.sleep(0.05)
+    call.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await call
+    kept = provider._pending
+    assert kept is not None
+    release.set()
+    await asyncio.wait({kept.task})
+    assert kept.task.exception() is None
+
+    await provider.release_run(RUN_ID)
+
+    assert closes == []
+    assert len(hosted.sessions.releases) == 1
+    assert hosted.runtimes[0].closed
+
+
+@dataclass
+class FlakyCloseSessions(FakeSessions):
+    """A close that fails before reaching the service, while it is down."""
+
+    close_down: bool = False
+    calls: list[str] = field(default_factory=list)
+
+    async def acquire(self, profile_id: UUID, *args: Any, **kwargs: Any) -> BrowserLease:
+        self.calls.append(f"acquire:{profile_id}")
+        return await super().acquire(profile_id, *args, **kwargs)
+
+    async def close(self, lease_ref: str) -> None:
+        if self.close_down:
+            raise BrowserProviderError("tool.browser.provider_unavailable", retryable=True)
+        self.calls.append(f"close:{lease_ref}")
+        await super().close(lease_ref)
+
+
+async def test_switching_back_never_acquires_before_the_old_bindings_close_lands() -> None:
+    """A retired binding's owed close would close the lease a replacement joins."""
+    second_profile = UUID("00000000-0000-0000-0000-0000000000e6")
+    sessions = FlakyCloseSessions()
+    selected = [PROFILE_ID]
+
+    async def load(owner: Principal, profile_id: UUID) -> BrowserProfile:
+        del owner
+        return profile().model_copy(update={"id": profile_id})
+
+    async def select(context: ToolExecutionContext) -> UUID:
+        del context
+        return selected[0]
+
+    provider = SessionBoundHostedBrowserProvider(
+        principal=principal(),
+        profiles=load,
+        profile_selector=select,
+        sessions=sessions,
+        now=lambda: NOW,
+    )
+    await provider.bind_execution(call_at(NOW))
+    await provider.navigate("https://example.org/lesson")
+    first_lease = lease_ref(1)
+    sessions.close_down = True
+    selected[0] = second_profile
+    with pytest.raises(BrowserProviderError):
+        await provider.bind_execution(call_at(NOW))
+
+    selected[0] = PROFILE_ID
+    with pytest.raises(BrowserProviderError) as refused:
+        await provider.bind_execution(call_at(NOW))
+    assert refused.value.retryable
+    assert sessions.calls.count(f"acquire:{PROFILE_ID}") == 1
+
+    sessions.close_down = False
+    await provider.bind_execution(call_at(NOW))
+    landed = sessions.calls.index(f"close:{first_lease}")
+    assert landed < len(sessions.calls) - 1
+    assert sessions.calls[-1] == f"acquire:{PROFILE_ID}"
+
+
+async def test_a_cancelled_session_close_keeps_every_unfinished_binding() -> None:
+    """Cleanup interrupted midway still owns what it did not finish."""
+    from agent_core.adapters.browser.hosted_provider import _SessionBinding
+
+    blocked = asyncio.Event()
+
+    @dataclass
+    class Binding:
+        name: str
+        block: bool = False
+        holds_lease: bool = True
+
+        async def close(self) -> None:
+            if self.block:
+                blocked.set()
+                await asyncio.Event().wait()
+            self.holds_lease = False
+
+    async def load(owner: Principal, profile_id: UUID) -> BrowserProfile:
+        del owner
+        return profile().model_copy(update={"id": profile_id})
+
+    async def select(context: ToolExecutionContext) -> UUID:
+        del context
+        return PROFILE_ID
+
+    provider = SessionBoundHostedBrowserProvider(
+        principal=principal(),
+        profiles=load,
+        profile_selector=select,
+        sessions=FakeSessions(),
+        now=lambda: NOW,
+    )
+    first, second = Binding("a", block=True), Binding("b")
+    provider._bindings = {
+        UUID(int=1): _SessionBinding(PROFILE_ID, first, NOW),  # type: ignore[arg-type]
+        UUID(int=2): _SessionBinding(PROFILE_ID, second, NOW),  # type: ignore[arg-type]
+    }
+    closing = asyncio.create_task(provider.close())
+    await blocked.wait()
+    closing.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await closing
+
+    assert provider._retiring == [first, second]  # type: ignore[comparison-overlap]
+
+
+async def test_an_acquisition_may_be_answered_for_as_long_as_the_worker_waits() -> None:
+    """A browser start outlasts the client's ordinary read timeout (ADR-0387)."""
+    reads: dict[str, float | None] = {}
+
+    async def service(request: httpx.Request) -> httpx.Response:
+        timeout = request.extensions["timeout"]
+        reads[request.url.path.rsplit(":", 1)[1]] = timeout["read"]
+        if request.url.path.endswith(":acquire"):
+            return httpx.Response(
+                200,
+                json={
+                    "lease_ref": "lease-reference-" + "r" * 32,
+                    "expires_at": (NOW + timedelta(minutes=5)).isoformat(),
+                },
+            )
+        page = {"url": "https://example.org/lesson", "revision": "revision-1", "elements": []}
+        return httpx.Response(200, json=page)
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(service), timeout=httpx.Timeout(30.0, connect=5.0)
+    ) as client:
+        provider = ready_provider(
+            HostedBrowserSessionControlPlane(
+                base_url="https://browser.example.test",
+                credentials=MappingCredentialResolver({"browser_profile_control_plane": "test"}),
+                client=client,
+            ),
+            now=lambda: NOW,
+        )
+        await provider.bind_execution(call_at(NOW))
+        await provider.navigate("https://example.org/lesson")
+
+    acquire_read = reads["acquire"]
+    assert acquire_read is not None
+    assert acquire_read >= ACQUISITION_CEILING_SECONDS
+    assert reads["navigate"] == 30.0
+
+
+async def test_a_reattached_attempt_still_releases_the_names_that_went_unanswered(
+    tmp_path: Path,
+) -> None:
+    """A later name winning proves nothing of an earlier request still on its way."""
+    hosted = await hosted_service(tmp_path)
+    provider = ready_provider(hosted.sessions, now=hosted.now)
+    hosted.sessions.lose.add("acquire")
+    with pytest.raises(BrowserProviderError):
+        await provider.bind_execution(call_at(NOW))
+    unanswered = provider._owed.uncertain
+    assert unanswered is not None
+    earlier = unanswered.acquisition_ids
+
+    await provider.bind_execution(call_at(NOW))
+    await provider.release_run(RUN_ID)
+
+    assert set(earlier) <= set(hosted.sessions.releases)
+    assert not provider.holds_lease
+
+
+async def test_an_answer_the_worker_could_not_read_still_releases_its_name(
+    tmp_path: Path,
+) -> None:
+    """An unreadable answer is no refusal: the service may have published a lease."""
+    hosted = await hosted_service(tmp_path)
+    provider = ready_provider(hosted.sessions, now=hosted.now)
+    hosted.sessions.lost_as = BrowserProviderError("tool.browser.output_invalid", retryable=False)
+    hosted.sessions.lose.add("acquire")
+    with pytest.raises(BrowserProviderError):
+        await provider.bind_execution(call_at(NOW))
+
+    await provider.release_run(RUN_ID)
+
+    assert len(hosted.sessions.releases) == 1
+    assert hosted.sessions.service._leases == {}
+
+
+async def test_a_release_is_still_asked_while_the_service_can_report_its_save(
+    tmp_path: Path,
+) -> None:
+    """Past the lease's own hour the service still holds a failed save's outcome."""
+    hosted = await hosted_service(tmp_path)
+    provider = ready_provider(hosted.sessions, now=hosted.now)
+    hosted.sessions.lose.add("acquire")
+    with pytest.raises(BrowserProviderError):
+        await provider.bind_execution(call_at(NOW))
+    hosted.clock[0] = NOW + timedelta(minutes=61)
+
+    await provider.release_run(RUN_ID)
+
+    assert len(hosted.sessions.releases) == 1
+
+
+async def test_a_release_given_up_unanswered_is_reported_as_unconfirmed(
+    tmp_path: Path,
+) -> None:
+    """Ending the retries is no confirmation: the save is reported unconfirmed."""
+    hosted = await hosted_service(tmp_path)
+    provider = ready_provider(hosted.sessions, now=hosted.now)
+    hosted.sessions.lose.add("acquire")
+    with pytest.raises(BrowserProviderError):
+        await provider.bind_execution(call_at(NOW))
+    hosted.sessions.release_down = True
+    with pytest.raises(BrowserProviderError):
+        await provider.release_run(RUN_ID)
+    hosted.clock[0] = NOW + timedelta(hours=2, seconds=1)
+
+    with pytest.raises(BrowserProviderError) as given_up:
+        await provider.release_run(RUN_ID)
+
+    assert given_up.value.reason_code == "tool.browser.profile_not_saved"
+    assert not provider.holds_lease
+    sent = len(hosted.sessions.releases)
+    # Reported once and gone: the next cleanup asks the service nothing more.
+    await provider.release_run(RUN_ID)
+    assert len(hosted.sessions.releases) == sent
+
+
+async def test_a_blocked_close_never_hides_a_release_given_up_unanswered(
+    tmp_path: Path,
+) -> None:
+    """The unconfirmed save is reported even while a close by reference fails."""
+    hosted = await hosted_service(tmp_path)
+    provider = ready_provider(hosted.sessions, now=hosted.now)
+    hosted.sessions.lose.add("acquire")
+    with pytest.raises(BrowserProviderError):
+        await provider.bind_execution(call_at(NOW))
+    hosted.sessions.release_down = True
+    with pytest.raises(BrowserProviderError):
+        await provider.release_run(RUN_ID)
+
+    closes: list[str] = []
+
+    async def refused_once(lease_ref: str) -> None:
+        closes.append(lease_ref)
+        if len(closes) == 1:
+            raise BrowserProviderError("tool.browser.provider_unavailable", retryable=True)
+
+    hosted.sessions.close = refused_once  # type: ignore[method-assign]
+    synthetic = "synthetic-lease-ref-" + "z" * 32
+    provider._unclosed.append(synthetic)
+    hosted.clock[0] = NOW + timedelta(hours=2, seconds=1)
+
+    with pytest.raises(BrowserProviderError) as given_up:
+        await provider.release_run(RUN_ID)
+
+    assert given_up.value.reason_code == "tool.browser.profile_not_saved"
+    assert closes == [synthetic]
+    assert provider._owed.unreleased == []
+    sent = len(hosted.sessions.releases)
+    # The close is retried on its own; the expired release is never sent again.
+    await provider.release_run(RUN_ID)
+    assert closes == [synthetic, synthetic]
+    assert len(hosted.sessions.releases) == sent
+
+
+async def test_a_failing_release_never_hides_a_release_given_up_unanswered(
+    tmp_path: Path,
+) -> None:
+    """Another name's release still failing keeps its place, and the report stands."""
+    hosted = await hosted_service(tmp_path)
+    provider = ready_provider(hosted.sessions, now=hosted.now)
+    expired = _Unanswered(RUN_ID, 1, ("acquisition-x-" + "x" * 32,), NOW)
+    fresh = _Unanswered(RUN_ID, 1, ("acquisition-y-" + "y" * 32,), NOW + timedelta(hours=2))
+    provider._owed.unreleased.extend([expired, fresh])
+    hosted.sessions.release_down = True
+    hosted.clock[0] = NOW + timedelta(hours=2, seconds=1)
+
+    with pytest.raises(BrowserProviderError) as given_up:
+        await provider.release_run(RUN_ID)
+
+    assert given_up.value.reason_code == "tool.browser.profile_not_saved"
+    assert [entry.acquisition_ids for entry in provider._owed.unreleased] == [fresh.acquisition_ids]
+
+
+async def test_a_retired_close_still_owed_is_landed_before_the_profile_is_acquired() -> None:
+    """An unconfirmed save is reported, but the page's close by reference is still owed."""
+    second_profile = UUID("00000000-0000-0000-0000-0000000000e6")
+    sessions = FlakyCloseSessions()
+    selected = [PROFILE_ID]
+
+    async def load(owner: Principal, profile_id: UUID) -> BrowserProfile:
+        del owner
+        return profile().model_copy(update={"id": profile_id})
+
+    async def select(context: ToolExecutionContext) -> UUID:
+        del context
+        return selected[0]
+
+    provider = SessionBoundHostedBrowserProvider(
+        principal=principal(),
+        profiles=load,
+        profile_selector=select,
+        sessions=sessions,
+        now=lambda: NOW,
+    )
+    await provider.bind_execution(call_at(NOW))
+    await provider.navigate("https://example.org/lesson")
+    sessions.close_down = True
+    selected[0] = second_profile
+    with pytest.raises(BrowserProviderError):
+        await provider.bind_execution(call_at(NOW))
+    retired = provider._retiring[0]
+    assert retired._unclosed
+
+    async def unconfirmed(*, strict: bool = True) -> None:
+        del strict
+        raise BrowserProviderError("tool.browser.profile_not_saved", retryable=False)
+
+    retired.close = unconfirmed  # type: ignore[method-assign]
+    selected[0] = PROFILE_ID
+    with pytest.raises(BrowserProviderError) as refused:
+        await provider.bind_execution(call_at(NOW))
+
+    assert refused.value.reason_code == "tool.browser.provider_unavailable"
+    assert refused.value.retryable
+    assert sessions.calls.count(f"acquire:{PROFILE_ID}") == 1
+    assert retired in provider._retiring
+
+
+async def test_releasing_an_earlier_name_never_closes_the_page_a_retry_adopted(
+    tmp_path: Path,
+) -> None:
+    """A delayed earlier request may join the adopted lease; its release spares it."""
+    hosted = await hosted_service(tmp_path)
+    provider = ready_provider(hosted.sessions, now=hosted.now)
+    original = hosted.sessions.acquire
+    resume = asyncio.Event()
+    delayed: list[asyncio.Task[BrowserLease]] = []
+
+    async def lost_then_delayed(*args: Any, **kwargs: Any) -> BrowserLease:
+        hosted.sessions.acquire = original  # type: ignore[method-assign]
+
+        async def arrives_late() -> BrowserLease:
+            await resume.wait()
+            return await hosted.sessions.service.acquire(*args, **kwargs)
+
+        delayed.append(asyncio.create_task(arrives_late()))
+        raise BrowserProviderError("tool.browser.provider_unavailable", retryable=True)
+
+    hosted.sessions.acquire = lost_then_delayed  # type: ignore[method-assign]
+    with pytest.raises(BrowserProviderError):
+        await provider.bind_execution(call_at(NOW))
+    await provider.bind_execution(call_at(NOW))
+    resume.set()
+    await asyncio.wait_for(delayed[0], timeout=2)
+
+    await provider.maintain_leases()
+
+    observation = await provider.navigate("https://example.org/lesson")
+    assert observation.url == "https://example.org/lesson"
+    assert hosted.sessions.releases
+
+
+def test_the_browser_proxy_waits_for_an_acquisition_as_long_as_the_worker() -> None:
+    """The proxy in front of the service must not end a start the worker still awaits."""
+    import re
+
+    from agent_core.adapters.browser.hosted_sessions import ACQUISITION_READ_SECONDS
+
+    nginx = (Path(__file__).resolve().parents[2] / "nginx/veetbot.conf").read_text()
+    browser = nginx.split("live/browser.veetbot.com/fullchain.pem;", 1)[1].split("\nserver {", 1)[0]
+    assert "location = /v1/browser-sessions:acquire {" in browser
+    acquire = browser.split("location = /v1/browser-sessions:acquire {", 1)[1].split("\n    }", 1)[
+        0
+    ]
+    read = re.search(r"proxy_read_timeout (\d+)s;", acquire)
+    assert read is not None
+    assert int(read.group(1)) > ACQUISITION_READ_SECONDS
+    assert "proxy_pass http://127.0.0.1:8081;" in acquire
+    assert "proxy_buffering off;" in acquire
+    catch_all = browser.split("    location / {", 1)[1]
+    assert "proxy_read_timeout 45s;" in catch_all
+
+
+async def test_each_released_name_says_which_instance_it_was_sent_to(tmp_path: Path) -> None:
+    """The service judges an unknown name by the instance it was sent to, name by name."""
+    hosted = await hosted_service(tmp_path)
+    provider = ready_provider(hosted.sessions, now=hosted.now)
+    sent: list[tuple[str, str | None]] = []
+    original = hosted.sessions.service.release_acquisition
+
+    async def recorded(acquisition_id: str, **kwargs: Any) -> None:
+        sent.append((acquisition_id, kwargs.get("issued_under")))
+        await original(acquisition_id, **kwargs)
+
+    hosted.sessions.service.release_acquisition = recorded  # type: ignore[method-assign]
+    hosted.sessions.instance = "instance-one"
+    hosted.sessions.lose.add("acquire")
+    with pytest.raises(BrowserProviderError):
+        await provider.bind_execution(call_at(NOW))
+    hosted.clock[0] = NOW + timedelta(minutes=2)
+    hosted.sessions.instance = "instance-two"
+    hosted.sessions.lose.add("acquire")
+    with pytest.raises(BrowserProviderError):
+        await provider.bind_execution(call_at(hosted.now()))
+
+    await provider.release_run(RUN_ID)
+
+    assert [under for _name, under in sent] == ["instance-one", "instance-two"]
+    assert len({name for name, _under in sent}) == 2
+
+
+async def test_an_expired_binding_reports_a_release_given_up_before_it_is_forgotten(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Pruning another session's ended binding never drops an unreported unsaved result."""
+    sessions = FakeSessions()
+    clock = [NOW]
+
+    async def load(owner: Principal, profile_id: UUID) -> BrowserProfile:
+        del owner, profile_id
+        return profile()
+
+    async def select(context: ToolExecutionContext) -> UUID:
+        del context
+        return PROFILE_ID
+
+    provider = SessionBoundHostedBrowserProvider(
+        principal=principal(),
+        profiles=load,
+        profile_selector=select,
+        sessions=sessions,
+        now=lambda: clock[0],
+    )
+    await provider.bind_execution(call_at(NOW))
+    ended = provider._bindings[SESSION_ID]
+    await ended.provider.close()
+    ended.provider._owed.unreleased.append(
+        _Unanswered(RUN_ID, 1, ("acquisition-x-" + "x" * 32,), NOW)
+    )
+    clock[0] = NOW + timedelta(hours=2, seconds=1)
+    assert not ended.provider.holds_lease
+
+    with caplog.at_level(logging.WARNING):
+        await provider.bind_execution(
+            call_at(clock[0], session_id=UUID("00000000-0000-0000-0000-0000000000e7"))
+        )
+
+    assert "browser_profile_not_saved" in caplog.messages
+    assert SESSION_ID not in provider._bindings
+    assert ended.provider._owed.unreleased == []
+
+
+def _session_bound(
+    sessions: BrowserSessionControlPlane,
+    now: Callable[[], datetime],
+    run_state: RunStateReader | None = None,
+) -> SessionBoundHostedBrowserProvider:
+    async def load(owner: Principal, profile_id: UUID) -> BrowserProfile:
+        del owner, profile_id
+        return profile()
+
+    async def select(context: ToolExecutionContext) -> UUID:
+        del context
+        return PROFILE_ID
+
+    return SessionBoundHostedBrowserProvider(
+        principal=principal(),
+        profiles=load,
+        profile_selector=select,
+        sessions=sessions,
+        now=now,
+        run_state=run_state,
+    )
+
+
+async def test_an_ended_binding_with_a_lost_acquisition_releases_it_before_it_is_forgotten(
+    tmp_path: Path,
+) -> None:
+    """A binding past its hour still owes the name whose answer was lost."""
+    hosted = await hosted_service(tmp_path)
+
+    async def unreadable(run_id: UUID) -> BrowserRunState:
+        del run_id
+        raise RuntimeError("run state unavailable")
+
+    provider = _session_bound(hosted.sessions, hosted.now, run_state=unreadable)
+    hosted.sessions.lose.add("acquire")
+    with pytest.raises(BrowserProviderError):
+        await provider.bind_execution(call_at(NOW))
+    ended = provider._bindings[SESSION_ID].provider
+    assert ended._owed.uncertain is not None
+    hosted.sessions.lose.discard("acquire")
+    hosted.clock[0] = NOW + timedelta(hours=1, seconds=1)
+    assert not ended.holds_lease
+
+    await provider.bind_execution(
+        call_at(
+            hosted.clock[0],
+            session_id=UUID("00000000-0000-0000-0000-0000000000e9"),
+            run_id=OTHER_RUN_ID,
+        )
+    )
+
+    assert len(hosted.sessions.releases) == 1
+    assert SESSION_ID not in provider._bindings
+
+
+async def test_a_binding_refreshed_while_it_settles_stays_bound() -> None:
+    """A call of the ended session renews its binding mid-settlement: it is kept."""
+    sessions = FakeSessions()
+    clock = [NOW]
+    provider = _session_bound(sessions, lambda: clock[0])
+    await provider.bind_execution(call_at(NOW))
+    ended = provider._bindings[SESSION_ID]
+    await ended.provider.close()
+    ended.provider._owed.unreleased.append(
+        _Unanswered(RUN_ID, 1, ("acquisition-x-" + "x" * 32,), NOW)
+    )
+    clock[0] = NOW + timedelta(hours=2, seconds=1)
+
+    original = ended.provider._settle_locked
+
+    async def renewed_while_settling(*, strict: bool) -> None:
+        ended.deadline_at = clock[0] + timedelta(minutes=5)
+        await original(strict=strict)
+
+    ended.provider._settle_locked = renewed_while_settling  # type: ignore[method-assign]
+    await provider.bind_execution(
+        call_at(clock[0], session_id=UUID("00000000-0000-0000-0000-0000000000e9"))
+    )
+
+    assert provider._bindings.get(SESSION_ID) is ended
+
+
+async def test_settling_an_ended_binding_never_closes_the_browser_its_renewal_acquired() -> None:
+    """Renewed after it was chosen for settlement, its new lease is left alone."""
+    sessions = FakeSessions()
+    clock = [NOW]
+    provider = _session_bound(sessions, lambda: clock[0])
+    await provider.bind_execution(call_at(NOW))
+    ended = provider._bindings[SESSION_ID]
+    await ended.provider.close()
+    clock[0] = NOW + timedelta(hours=2, seconds=1)
+    selected_until = ended.deadline_at
+    # The session's own call renews it, and its provider acquires a new lease,
+    # before the settlement chosen earlier runs; the old release is still owed.
+    await provider.bind_execution(call_at(clock[0], run_id=OTHER_RUN_ID))
+    assert ended.provider._lease is not None
+    ended.provider._owed.unreleased.append(
+        _Unanswered(RUN_ID, 1, ("acquisition-x-" + "x" * 32,), NOW)
+    )
+    closed_before = list(sessions.closes)
+
+    await provider._settle_then_forget(SESSION_ID, ended, selected_until)
+
+    assert sessions.closes == closed_before
+    assert ended.provider._lease is not None
+    assert provider._bindings.get(SESSION_ID) is ended
+
+
+async def test_session_shutdown_keeps_a_provider_that_still_owes_a_report() -> None:
+    """A release failing at its deadline is still reported by a later pass."""
+    sessions = FakeSessions()
+    clock = [NOW]
+    provider = _session_bound(sessions, lambda: clock[0])
+    await provider.bind_execution(call_at(NOW))
+    bound = provider._bindings[SESSION_ID].provider
+    await bound.close()
+    clock[0] = NOW + timedelta(hours=2, seconds=1)
+
+    async def failed_at_its_deadline() -> None:
+        # The release was sent in time and failed after it: still queued.
+        bound._owed.unreleased.append(_Unanswered(RUN_ID, 1, ("acquisition-x-" + "x" * 32,), NOW))
+        raise BrowserProviderError("tool.browser.provider_unavailable", retryable=True)
+
+    bound.close = failed_at_its_deadline  # type: ignore[method-assign]
+    with pytest.raises(BrowserProviderError):
+        await provider.close()
+
+    assert not bound.holds_lease
+    assert bound in provider._retiring
+
+
+@dataclass
+class RetriedThenRefusedSessions(SlowAcquisitionSessions):
+    """The first send's answer is lost; the retry reaches an instance that refuses it."""
+
+    sends: list[str] = field(default_factory=list)
+
+    async def acquire(
+        self,
+        profile_id: UUID,
+        owner: Principal,
+        provider_ref: str,
+        *,
+        run_id: UUID,
+        attempt_number: int,
+        deadline_at: datetime,
+        acquisition_id: str,
+    ) -> BrowserLease:
+        del profile_id, owner, provider_ref, run_id, attempt_number, deadline_at
+        assert acquisition_id is not None
+        self.sends.append(acquisition_id)
+        if len(self.sends) == 1:
+            # The first instance may have published a lease before the link dropped.
+            raise BrowserProviderError("tool.browser.provider_unavailable", retryable=True)
+        raise BrowserProviderError("tool.browser.profile_unavailable", retryable=False)
+
+
+async def test_a_retry_refused_after_a_lost_answer_still_owes_the_first_send() -> None:
+    """A refusal of the retry proves nothing about the send whose answer was lost."""
+    sessions = RetriedThenRefusedSessions()
+
+    async def retry_once(
+        acquire: Callable[[], Awaitable[BrowserLease]], context: ToolExecutionContext
+    ) -> BrowserLease:
+        del context
+        try:
+            return await acquire()
+        except BrowserProviderError as error:
+            if not error.retryable:
+                raise
+            return await acquire()
+
+    async def load(owner: Principal, profile_id: UUID) -> BrowserProfile:
+        del owner, profile_id
+        return profile()
+
+    provider = HostedBrowserProvider(
+        principal=principal(),
+        profile_id=PROFILE_ID,
+        allowed_origins=("https://example.org",),
+        profiles=load,
+        sessions=sessions,
+        now=lambda: NOW,
+        acquire_session=retry_once,
+    )
+
+    with pytest.raises(BrowserProviderError) as refused:
+        await provider.bind_execution(call_at(NOW))
+    assert refused.value.reason_code == "tool.browser.profile_unavailable"
+    assert len(sessions.sends) == 2
+
+    assert provider.owes_report
+    await provider.close()
+    assert sessions.released == sessions.sends[:1]

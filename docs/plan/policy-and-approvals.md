@@ -401,7 +401,7 @@ joined by dots, of which the last is the action. The four `browser.` scopes
 have three; the other forty-eight have exactly two.
 
 A closed list needs no grammar, so the grammar exists for the one
-contributor the list cannot enumerate. `tool-system.md:1468` takes an MCP
+contributor the list cannot enumerate. `tool-system.md:1469` takes an MCP
 tool's `required_scopes` from server configuration — the operator declares
 them, never the server — and an operator-declared string is outside a
 closed set by construction. The rule is therefore that an entry is legal
@@ -700,6 +700,11 @@ constraint. The isolated browser repeats ordinary-interaction checks before
 sending an effect. Named consequences, untrusted inputs and denials remain
 excluded. The authorization receipt is independent of compiled policy, like
 existing standing grants; setting the flag to `0` restores ordinary approvals.
+[ADR-0386](../adr/0386-owner-read-navigation.md) preserves navigation in
+owner research after reads. The pinned tool must have `READ_ONLY` idempotency
+and a `NONE`, `WORKSPACE_READ` or `NETWORK_READ` effect. A separately
+authorized code-mode wrapper also qualifies. The browser rechecks the
+narrower click restriction live. Other actions keep their own approvals.
 ADR-0300 scopes the Chase activity-view exception to known read controls and valid
 filter dates on that exact view; bookkeeping does not grant general browser access.
 
@@ -1313,7 +1318,9 @@ waiting to be discovered. Responses carry `action_summary`, `tool_name`,
 for `browser.act` the optional `task_grant_offer`, `task_grant_id`, and
 `task_grant_not_covered` (ADR-0129); they do not carry the rule that fired.
 The stored record also keeps `research_not_covered`, the closed reason that
-research authorization refused the action (ADR-0263), which responses omit.
+research authorization refused the action (ADR-0263), and
+`request_offer_refused`, the reason the browser card could not offer a
+request approval (ADR-0386). Responses omit both codes.
 
 **What the card says (ADR-0260).** `action_summary` is a plain-English
 headline. A tool's presenter writes it, and a tool without one, or whose
@@ -1786,6 +1793,12 @@ The same check covers an explicitly referenced, visible plain-text draft. A depl
 requirement. The approval floor for other methods on the same server still
 applies. Each automatic decision records its authority on the invocation.
 
-[ADR-0368](../adr/0368-explicit-call-to-confirmed-recipient.md) also accepts one
+[ADR-0375](../adr/0375-explicit-call-to-confirmed-recipient.md) also accepts one
 explicit immediate call in owner Chat with an independently bound destination
 and the current owner message as the entire outbound brief.
+
+[ADR-0376](../adr/0376-private-highlight-reel-request.md) accepts the owner's direct
+highlight reel request for new private draft rows and one preview on the paired Mac.
+[ADR-0377](../adr/0377-automatic-footage-catalog.md) includes private metadata
+writes to the Mac's operator-paired catalog in that job. The standalone catalog
+method inherits the connector's write approval.

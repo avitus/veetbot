@@ -2,10 +2,10 @@
 
 import re
 from collections.abc import Callable
-from datetime import datetime, timedelta
+from datetime import datetime
 
 from agent_core.application.named_call_request import (
-    confirmed_recipient,
+    confirmed_recipient_expiry,
     ordinary_call,
     owner_instruction,
     requested_recipient,
@@ -13,7 +13,12 @@ from agent_core.application.named_call_request import (
 from agent_core.application.owner_request_authorization import reserve_owner_request_receipt
 from agent_core.domain.agents import Principal, owned_by
 from agent_core.domain.argument_views import approval_argument_view
-from agent_core.domain.calls import owner_call_arguments, same_phone_number
+from agent_core.domain.calls import (
+    EXPLICIT_CALL_CONSENT_WINDOW,
+    OWNER_CALL_AUTHORIZATION_KIND,
+    owner_call_arguments,
+    same_phone_number,
+)
 from agent_core.domain.errors import NotFoundError
 from agent_core.domain.job_request_grants import session_is_owner_chat
 from agent_core.domain.policies import (
@@ -30,7 +35,6 @@ from agent_core.domain.runs import Run, RunKind
 from agent_core.domain.sessions import SESSION_SCHEDULE_ID_METADATA_KEY
 from agent_core.ports.persistence import UnitOfWorkFactory
 
-OWNER_CALL_AUTHORIZATION_KIND = "owner_call_request"
 START_CALL_TOOL_NAME = "mcp.bland_call.start_call"
 CALL_SCOPE = "mcp.bland_call.use"
 SCHEDULE_CREATE_TOOL_NAME = "schedule.create"
@@ -135,7 +139,7 @@ class OwnerCallAuthorizer:
                     and owned_by(self._explicit_call_owner, principal)
                     and "approval.resolve" in principal.scopes
                     and session_is_owner_chat(session.metadata)
-                    and seed.created_at + timedelta(minutes=30) > self._now()
+                    and seed.created_at + EXPLICIT_CALL_CONSENT_WINDOW > self._now()
                 ):
                     return refused
                 instruction = owner_instruction(seed, principal)
@@ -152,12 +156,20 @@ class OwnerCallAuthorizer:
                 )
                 if latest != seed:
                     return refused
+                expires_at = seed.created_at + EXPLICIT_CALL_CONSENT_WINDOW
                 if recipient.number is not None:
                     if not same_phone_number(number, recipient.number):
                         return refused
-                elif recipient.name is None or not await confirmed_recipient(
-                    uow, principal, recipient.name, number, seed.created_at
-                ):
+                elif recipient.name is not None:
+                    history_expiry = await confirmed_recipient_expiry(
+                        uow, principal, recipient.name, number, seed.created_at
+                    )
+                    if history_expiry is None:
+                        return refused
+                    expires_at = min(expires_at, history_expiry)
+                else:
+                    return refused
+                if self._now() >= expires_at:
                     return refused
                 receipt = await reserve_owner_request_receipt(
                     uow, principal, action, "call", seed.sequence
@@ -170,6 +182,7 @@ class OwnerCallAuthorizer:
                     authorization_kind=OWNER_CALL_AUTHORIZATION_KIND,
                     authorization_ref=str(receipt.id),
                     owner_call_brief=instruction,
+                    owner_call_expires_at=expires_at,
                     authorization_view=approval_argument_view(
                         owner_call_arguments(action.arguments, instruction)
                     ),

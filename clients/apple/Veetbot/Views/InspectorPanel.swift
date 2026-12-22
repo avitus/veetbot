@@ -238,6 +238,7 @@ extension View {
 struct InspectorRunCard: View {
     let summary: InspectorRunSummary
     var facts: [(label: String, value: String)] = []
+    var showsIndeterminateProgress = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: VeetSpace.s1) {
@@ -250,6 +251,10 @@ struct InspectorRunCard: View {
                     .veetType(.meta)
                     .foregroundColor(AppTheme.inkSoft)
                     .fixedSize(horizontal: false, vertical: true)
+            }
+            if showsIndeterminateProgress && summary.tone == .active {
+                ProgressView().progressViewStyle(.linear).tint(AppTheme.teal)
+                    .accessibilityLabel("Task in progress")
             }
             if !facts.isEmpty {
                 HairlineDivider().padding(.vertical, VeetSpace.s1)

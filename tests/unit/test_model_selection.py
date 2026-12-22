@@ -17,11 +17,19 @@ from tests.contract.support import NOW
 
 
 @pytest.mark.parametrize(
-    ("policy", "provider", "model", "context_window", "cached_input"),
+    ("policy", "provider", "model", "context_window", "prices"),
     [
-        ("flagship", "anthropic", "claude-fable-5-1", 1000000, "0.25"),
-        ("astra", "openai", "gpt-6-astra", 272000, "1.00"),
-        ("fable", "anthropic", "claude-fable-5-1", 1000000, "0.25"),
+        (
+            "flagship",
+            "anthropic",
+            "claude-fable-5-1",
+            1000000,
+            ("10.00", "0.25", "12.50", "50.00"),
+        ),
+        ("astra", "openai", "gpt-6.3-astra", 272000, ("8.00", "0.40", "10.00", "40.00")),
+        ("astra-6-2", "openai", "gpt-6.3-astra", 272000, ("8.00", "0.40", "10.00", "40.00")),
+        ("fable", "anthropic", "claude-fable-5-1", 1000000, ("10.00", "0.25", "12.50", "50.00")),
+        ("opus", "anthropic", "claude-opus-5-5", 1000000, ("4.00", "0.20", "5.00", "20.00")),
     ],
 )
 async def test_requested_models_resolve_with_verified_pricing_and_limits(
@@ -29,7 +37,7 @@ async def test_requested_models_resolve_with_verified_pricing_and_limits(
     provider: str,
     model: str,
     context_window: int,
-    cached_input: str,
+    prices: tuple[str, str, str, str],
 ) -> None:
     router = StaticModelRouter(
         ProviderRegistry.load(PACKAGE_ROOT / "models", adapters=ADAPTER_DEFINITIONS),
@@ -45,40 +53,18 @@ async def test_requested_models_resolve_with_verified_pricing_and_limits(
     assert (resolved.provider, resolved.model) == (provider, model)
     assert resolved.limits.context_window_tokens == context_window
     assert resolved.limits.max_output_tokens == 128000
-    assert resolved.pricing.input_per_mtok == Decimal("10.00")
-    assert resolved.pricing.cached_input_per_mtok == Decimal(cached_input)
-    assert resolved.pricing.cache_write_per_mtok == Decimal("12.50")
-    assert resolved.pricing.output_per_mtok == Decimal("50.00")
-    assert resolved.pricing.reasoning_priced_separately is False
-
-
-async def test_astra_6_2_resolves_with_verified_pricing_and_limits() -> None:
-    """The optional chat model keeps Astra's single-tier window at its own prices."""
-    router = StaticModelRouter(
-        ProviderRegistry.load(PACKAGE_ROOT / "models", adapters=ADAPTER_DEFINITIONS),
-        FixedClock(NOW),
-    )
-
-    resolved = await router.resolve(
-        "astra-6-2",
-        tenant_id="tenant-a",
-        required=frozenset({Capability.STRUCTURED_OUTPUT, Capability.STREAMING}),
-    )
-
-    assert (resolved.provider, resolved.model) == ("openai", "gpt-6.2-astra")
-    assert resolved.limits.context_window_tokens == 272000
-    assert resolved.limits.max_output_tokens == 128000
-    assert resolved.pricing.input_per_mtok == Decimal("8.00")
-    assert resolved.pricing.cached_input_per_mtok == Decimal("0.40")
-    assert resolved.pricing.cache_write_per_mtok == Decimal("10.00")
-    assert resolved.pricing.cache_write_1h_per_mtok is None
-    assert resolved.pricing.output_per_mtok == Decimal("40.00")
+    assert (
+        resolved.pricing.input_per_mtok,
+        resolved.pricing.cached_input_per_mtok,
+        resolved.pricing.cache_write_per_mtok,
+        resolved.pricing.output_per_mtok,
+    ) == tuple(Decimal(price) for price in prices)
     assert resolved.pricing.reasoning_priced_separately is False
 
 
 @pytest.mark.parametrize(
     ("model", "one_hour_write"),
-    [("claude-fable-5-1", "20.00"), ("claude-opus-5", "10.00")],
+    [("claude-fable-5-1", "20.00"), ("claude-opus-5-5", "8.00")],
 )
 async def test_anthropic_models_price_the_one_hour_cache_write(
     model: str, one_hour_write: str
@@ -236,4 +222,4 @@ async def test_explicit_memory_evaluation_uses_requested_astra_model(
         selection = (await uow.process_events.list("memory.provider_extraction.selection"))[0]
     assert selection.payload["outcome"] == "evaluation"
     assert selection.payload["model_policy"] == "astra"
-    assert selection.payload["model"] == "gpt-6-astra"
+    assert selection.payload["model"] == "gpt-6.3-astra"

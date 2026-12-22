@@ -9,6 +9,7 @@ import logging
 import os
 import signal
 import socket
+import sys
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterable, Mapping, Sequence
 from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass, field, replace
@@ -96,6 +97,7 @@ from agent_core.adapters.live_events import (
     InMemoryLiveEventBroadcaster,
     PostgresLiveEventBroadcaster,
 )
+from agent_core.adapters.mcp.bridge_sign_in import SubprocessBridgeSignIn
 from agent_core.adapters.mcp.calls import BlandCallProvider
 from agent_core.adapters.mcp.memory import InMemoryMCPServerRepository
 from agent_core.adapters.mcp.oauth import HTTPMCPOAuthGateway
@@ -135,6 +137,7 @@ from agent_core.adapters.persistence.cockpit import (
 from agent_core.adapters.persistence.code_drafts import (
     InMemoryCodeDraftRepository,
     PostgresCodeDraftRepository,
+    ProposalSweepGuard,
 )
 from agent_core.adapters.persistence.database import (
     assert_schema_revision,
@@ -154,7 +157,7 @@ from agent_core.adapters.persistence.device_channel import (
 from agent_core.adapters.persistence.dreaming import PostgresDreamingSchedule
 from agent_core.adapters.persistence.email import InMemoryEmailStore, PostgresEmailStore
 from agent_core.adapters.persistence.folder_repositories import PostgresFolderStore
-from agent_core.adapters.persistence.incident_repair import read_repair_review, run_repair_tick
+from agent_core.adapters.persistence.incident_repair import review_repair_case, run_repair_tick
 from agent_core.adapters.persistence.integration_secrets import (
     InMemoryIntegrationSecretStore,
     PostgresIntegrationSecretStore,
@@ -205,6 +208,10 @@ from agent_core.adapters.persistence.notifications import (
 from agent_core.adapters.persistence.people import InMemoryPeopleStore, PostgresPeopleStore
 from agent_core.adapters.persistence.persona_repositories import (
     PostgresPersonaStore,
+)
+from agent_core.adapters.persistence.project_tables import (
+    PostgresProjectTables,
+    serving_project_catalogs_ready,
 )
 from agent_core.adapters.persistence.projections import (
     PostgresSessionHistoryRepository,
@@ -734,7 +741,11 @@ from agent_core.model import NON_ROUTED_MODEL_POLICIES
 from agent_core.model.registry import ProviderRegistry, StaticModelRouter
 from agent_core.model.streaming import collect_turn
 from agent_core.observability.browser import BrowserOperationReport
-from agent_core.observability.incident_repair import RepairResult, prepare_incident_repair
+from agent_core.observability.incident_repair import (
+    RepairInputs,
+    RepairResult,
+    prepare_incident_repair,
+)
 from agent_core.observability.journal import (
     JournalFailure,
     JournalIncident,
@@ -775,7 +786,12 @@ from agent_core.ports.embeddings import LocalEmbeddingProvider as LocalEmbedding
 from agent_core.ports.jobs import JobRunner, JobScreen
 from agent_core.ports.judgment import JudgmentProvider
 from agent_core.ports.live_events import LiveEventBroadcaster
-from agent_core.ports.mcp import MCPClientFactory, MCPOAuthGateway, MCPServerRepository
+from agent_core.ports.mcp import (
+    MCPBridgeSignIn,
+    MCPClientFactory,
+    MCPOAuthGateway,
+    MCPServerRepository,
+)
 from agent_core.ports.media import MediaGenerationProvider
 from agent_core.ports.memory import MemoryCandidateExtractor
 from agent_core.ports.models import ModelProvider
@@ -788,6 +804,7 @@ from agent_core.ports.persistence import (
     UnitOfWorkFactory,
 )
 from agent_core.ports.policies import PolicyEngine, StandingAuthorizer
+from agent_core.ports.project_tables import ProjectTables
 from agent_core.ports.skills import SkillPackageStore, SkillRepository
 from agent_core.ports.tools import DeviceChannel
 from agent_core.ports.unsubscribe import OneClickTransport
@@ -902,6 +919,7 @@ from agent_core.tools.people import (
     PeopleHistoryTool,
     PeopleSearchTool,
 )
+from agent_core.tools.project_tables import ProjectTableTool
 from agent_core.tools.records import (
     RecordsAppendTool,
     RecordsCreateSeriesTool,
@@ -1092,10 +1110,12 @@ class _CockpitMaintenance:
         builder: WidgetBuilder,
         owner_names: tuple[str, ...],
         profiles: CockpitProfiles,
+        publication_guard: ProposalSweepGuard,
         repair_screen: CodeScreen | None = None,
         feed_sources: Sequence[PlatformFeedSource] = (),
     ) -> None:
         self._settings = settings
+        self._publication_guard = publication_guard
         self._repair_screen = repair_screen
         self._feed_sources = tuple(feed_sources)
         self._uow_factory = uow_factory
@@ -1219,13 +1239,16 @@ class _CockpitMaintenance:
                     drafts=drafts,
                     screen=self._repair_screen,
                     owner_names=self._owner_names,
+                    clock=self._clock,
+                    reconcile=publisher.reconcile_repair,
                     push=publisher.push_repair,
                 )
             code_proposals = CodeProposalWorker(
                 uow_factory=self._uow_factory,
                 clock=self._clock,
                 publisher=publisher,
-                publish_repair=repair.publish if repair else None,
+                repair=repair,
+                publication_guard=self._publication_guard.hold,
             )
 
         async def flush_packages() -> int:
@@ -1433,19 +1456,11 @@ DEFAULT_AGENT_INSTRUCTIONS = (
     "mcp.gmail_read.save_attachment through tool.call (each account's read server has one) "
     "with the message id, its zero-based attachment_index and filename from get_thread; it "
     "asks the owner first, and your reply carries the file. "
-    "When a schedule, job or widget fails, find the cause before answering, "
+    "For MCP cleanup errors or a failing schedule, job or widget, find the cause before answering, "
     "never asking the owner for errors you can read: call run.inspect through tool.call, and "
     "cockpit.read's diagnostics for a widget. A tile showing Paused is the device's watchdog, "
     "not a paused schedule. Where enabled, code.read, code.draft, code.test and code.propose "
     "read your source, then change, test and propose it for the owner's review. "
-    "For an owner-requested MCP cleanup diagnosis, inspect incidents. Use the release-matched "
-    "sandbox_case draft and code.read to design a small offline lifecycle experiment. Write the "
-    "pytest with code.draft. Run a control and a one-change regression via code.test. "
-    "Collect the cancellation initiator and first-party cause chain. Distinguish a sandbox trigger "
-    "from its attribution in production. Retain the failing draft and report its check receipt. "
-    "For an owner-requested repair, run tests/unit/test_mcp_http_cleanup_diagnosis.py on the "
-    "unchanged base first. Fix the product code in a draft, then rerun the same regression, "
-    "both controls and the affected lifecycle tests. Report the checked draft and its results. "
     "When the owner asks you to learn from or remember a named "
     "website, proactively retain useful separate observations with memory.learn after reading "
     "it. Use observations with call_id and an exact 8-512 character quote; omit claim and "
@@ -1852,16 +1867,25 @@ def _release_check_sandbox(socket: Path, release: str) -> SandboxManager:
     )
 
 
-async def operator_repair_review(case_id: UUID | None) -> str:
+async def operator_repair_review(
+    case_id: UUID | None,
+    *,
+    close_unconfirmed: bool = False,
+    withdraw: bool = False,
+) -> str:
     """List or inspect this owner's repair outcomes without a model or execution socket."""
+    if close_unconfirmed and withdraw:
+        raise ConflictError("Choose either withdrawal or closure of an unconfirmed publication.")
     settings = load_reliability_settings()
     engine = create_engine(settings.database_url)
     try:
-        return await read_repair_review(
+        return await review_repair_case(
             create_session_factory(engine),
             principal=Principal(tenant_id=settings.tenant_id, principal_id=settings.principal_id),
             tree=FilesystemSourceTree(Path.cwd(), release_id=settings.release_id),
             case_id=case_id,
+            close_at=system_clock().now() if close_unconfirmed or withdraw else None,
+            withdraw=withdraw,
             events_factory=PostgresProcessEventRepository,
             drafts_factory=PostgresCodeDraftRepository,
         )
@@ -1890,7 +1914,9 @@ async def operator_incident_repair() -> str:
     engine = create_engine(settings.database_url)
     try:
 
-        async def prepare(claim: ProcessEvent, incident: JournalIncident) -> RepairResult:
+        async def prepare(
+            claim: ProcessEvent, incident: JournalIncident, inputs: RepairInputs
+        ) -> RepairResult:
             step = 0
 
             async def generate(instruction: str, evidence: str) -> str:
@@ -1904,7 +1930,7 @@ async def operator_incident_repair() -> str:
                     PACKAGE_ROOT / "models", adapters=ADAPTER_DEFINITIONS
                 )
                 resolved = await StaticModelRouter(registry, clock).resolve(
-                    "astra-6-2", tenant_id=principal.tenant_id
+                    PRODUCTION_MODEL_POLICY, tenant_id=principal.tenant_id
                 )
                 provider = OpenAIResponsesProvider(api_key=key, max_internal_attempts=1)
                 step += 1
@@ -1949,6 +1975,7 @@ async def operator_incident_repair() -> str:
                 generate=generate,
                 tenant=principal.tenant_id,
                 case_id=UUID(claim.payload["case_id"]),
+                inputs=inputs,
             )
 
         await assert_schema_revision(engine)
@@ -1958,6 +1985,7 @@ async def operator_incident_repair() -> str:
                 principal=principal,
                 release=settings.release_id,
                 prepare=prepare,
+                tree=tree,
                 events_factory=PostgresProcessEventRepository,
                 drafts_factory=PostgresCodeDraftRepository,
                 outbox_factory=lambda session: PostgresNotificationOutbox(session, clock),
@@ -3576,6 +3604,8 @@ async def build_surface_worker(
 
 async def _compose(
     *,
+    project_tables: ProjectTables | None,
+    publication_guard: ProposalSweepGuard,
     storage: Literal["memory", "postgres"],
     recall_schema_sha256: str | None,
     settings: Settings,
@@ -3656,6 +3686,7 @@ async def _compose(
     job_runner_override: JobRunner | None = None,
     job_screen_override: JobScreen | None = None,
     mcp_oauth_gateway: MCPOAuthGateway | None = None,
+    mcp_bridge_sign_ins: Mapping[str, MCPBridgeSignIn] | None = None,
 ) -> tuple[Composition, list[ModelProvider]]:
     """Assemble the complete runtime graph for one selected storage backend."""
 
@@ -3910,6 +3941,7 @@ async def _compose(
             )
         cockpit_maintenance = _CockpitMaintenance(
             settings,
+            publication_guard=publication_guard,
             uow_factory=uow_factory,
             clock=clock,
             ids=ids,
@@ -4015,6 +4047,7 @@ async def _compose(
             assert cockpit_builder is not None
             cockpit_maintenance = _CockpitMaintenance(
                 settings,
+                publication_guard=publication_guard,
                 uow_factory=uow_factory,
                 clock=clock,
                 ids=ids,
@@ -5195,6 +5228,11 @@ async def _compose(
         registry.register(RecordsAppendTool(records_service, records_zone))
         registry.register(RecordsQueryTool(records_service, records_zone))
         registry.register(RecordsDeleteTool(records_service, records_zone))
+        if project_tables is not None:
+            for write in (False, True):
+                registry.register(
+                    ProjectTableTool(project_tables, uow_factory, principal, write=write)
+                )
         registry.register(RecordsImportTool(records_service, records_zone))
     if cockpit_toolset is not None:
         registry.register(PreviousCockpitReadTool(cockpit_toolset))
@@ -5245,6 +5283,12 @@ async def _compose(
                 ),
                 callback_url=settings.mcp_oauth_callback_url,
                 tenant_id=principal.tenant_id,
+                bridges=(
+                    _bridge_sign_ins(settings, effective_mcp_configs)
+                    if mcp_bridge_sign_ins is None
+                    else mcp_bridge_sign_ins
+                ),
+                owner_principal_id=principal.principal_id,
             )
         call_service = (
             None
@@ -5277,6 +5321,7 @@ async def _compose(
             access_tokens=owner_mcp_servers,
             owner_servers_enabled=settings.mcp_servers_enabled,
             final_cut_socket=settings.final_cut_socket,
+            sign_in_refusals=owner_mcp_servers,
         )
         skill_catalogs = SkillCatalogService(
             uow_factory,
@@ -5542,6 +5587,7 @@ async def _compose(
                     mcp_runtime.magicpath_catalog,
                     owner=principal,
                     connector_message=mcp_runtime.direct_message,
+                    paired_reel=mcp_runtime.paired_reel,
                     native_sms_confirmation=any(
                         row.tool_name == "device.sms.send" and row in DEFAULT_RULESET.tool_rules
                         for row in ruleset.tool_rules
@@ -6949,6 +6995,9 @@ async def _compose(
                     sweep_folder_proposals=(
                         folder_proposal_pass.run_once if folder_proposal_pass is not None else None
                     ),
+                    sweep_mcp_sign_ins=(
+                        owner_mcp_servers.sweep_sign_ins if owner_mcp_servers is not None else None
+                    ),
                     sweep_conversation_titles=(
                         title_pass.run_once if title_pass is not None else None
                     ),
@@ -7059,6 +7108,25 @@ async def _compose(
             with suppress(BaseException):
                 await provider.close()
         raise
+
+
+def _bridge_sign_ins(
+    settings: Settings, configs: Iterable[MCPServerConfig]
+) -> dict[str, MCPBridgeSignIn]:
+    """The first-party bridges whose sign-in Settings can renew (ADR-0384)."""
+
+    grant_file = settings.credentials.get("svp_read")
+    if grant_file is None or not any(
+        config.server_id == "svp_read" and config.operator_configured for config in configs
+    ):
+        return {}
+    return {
+        "svp_read": SubprocessBridgeSignIn(
+            command=(sys.executable, "-m", "svp_mcp"),
+            # The child is told where its grant is and inherits nothing else.
+            environment={"SVP_MCP_CREDENTIAL_FILE": grant_file.get_secret_value()},
+        )
+    }
 
 
 def _sdk_mcp_clients(
@@ -7434,6 +7502,7 @@ async def build(
     mcp_client_factory: MCPClientFactory | None = None,
     mcp_scripts: Mapping[str, ScriptedMCPServer] | None = None,
     mcp_oauth_gateway: MCPOAuthGateway | None = None,
+    mcp_bridge_sign_ins: Mapping[str, MCPBridgeSignIn] | None = None,
     credential_resolver: CredentialResolver | None = None,
     principal: Principal | None = None,
     policy_profile: str = "default",
@@ -7766,6 +7835,14 @@ async def build(
     media_enabled = (
         media_provider_override is not None or "tensorscale" in effective_settings.credentials
     )
+    project_table_tools = ("records.write_table", "records.read_table")
+    catalogs_available = False
+    if storage == "postgres" and effective_settings.records_enabled:
+        catalogs_available = await serving_project_catalogs_ready(
+            effective_settings.database_url, effective_principal
+        )
+        if not catalogs_available:
+            logger.warning("project_table_tools_unavailable")
     default_enabled_tools = [
         "math.calculate",
         "conversation.ask_user",
@@ -7852,6 +7929,7 @@ async def build(
         ),
         *(
             [
+                *(project_table_tools if catalogs_available else ()),
                 RecordsListTool.spec.name,
                 RecordsQueryTool.spec.name,
                 RecordsAppendTool.spec.name,
@@ -7895,6 +7973,7 @@ async def build(
             SCHEDULE_CANCEL_TOOL_NAME,
             SUBSCRIPTIONS_TOOL_NAME,
             UNSUBSCRIBE_TOOL_NAME,
+            *project_table_tools,
             # Declaring or deleting a series and the reviewed import are rare and
             # ask the owner first, so they wait in the index; listing, querying and
             # appending stay direct. A refused append names records.import.
@@ -7916,6 +7995,8 @@ async def build(
         if name in default_enabled_tools
     ]
     agent_tools = enabled_tools if enabled_tools is not None else default_enabled_tools
+    if enabled_tools is not None and not catalogs_available:
+        agent_tools = [name for name in enabled_tools if name not in project_table_tools]
     agent = AgentSpec(
         id=DEFAULT_AGENT_ID if storage == "postgres" else effective_ids.new_id(),
         version=(
@@ -7925,7 +8006,29 @@ async def build(
         ),
         name="Milestone 9 Agent",
         instructions=DEFAULT_AGENT_INSTRUCTIONS
+        + (
+            " Keep reusable keyed collections such as clip metadata in private PostgreSQL project "
+            "tables. Choose a table when the project will need later lookups or corrections. "
+            "For a new catalog, call records.write_table through tool.call with table and rows, "
+            "each with key and fields. Submit the write so the tool can collect any required "
+            "approval. Use records.read_table to find existing catalogs or read back saved rows. "
+            "Verify the write before reporting counts. Keep missing source fields unknown."
+            if {"records.read_table", "records.write_table"}.issubset(agent_tools)
+            else ""
+        )
         + (CODE_MODE_AGENT_INSTRUCTIONS if SANDBOX_RUN_CODE_TOOL_NAME in agent_tools else "")
+        + (
+            " For a highlight reel, submit the brief once to mcp.final_cut.highlight_reel. "
+            "The paired Mac handles its configured footage catalog, editorial sequence and "
+            "verified preview while chat is closed. Link its progress receipt. Use the current "
+            "grant or open the picker when asked to choose footage. The reel job owns the steps "
+            "in the editing skill. Use mcp.final_cut.catalog_folder for catalog-only "
+            "work. For explicitly requested draft tables, append and read back highlight_reels "
+            "and highlight_shots with the project tools. "
+            "Use artifact.read_capture directly for large results."
+            if final_cut_rows and set(project_table_tools).issubset(agent_tools)
+            else ""
+        )
         + (
             " When asked to create a skill, draft it for the owner to review in chat. Show a "
             "single copyable code block with /skill create NAME on the first line, then the "
@@ -8197,6 +8300,10 @@ async def build(
                 )
                 one_click_transport = HttpOneClickTransport(unsubscribe_proxy.url)
         composition, model_providers = await _compose(
+            project_tables=PostgresProjectTables(engine)
+            if catalogs_available and engine is not None
+            else None,
+            publication_guard=ProposalSweepGuard(engine),
             storage=storage,
             recall_schema_sha256=recall_schema_sha256,
             settings=effective_settings,
@@ -8254,6 +8361,7 @@ async def build(
             mcp_clients=mcp_client_factory,
             mcp_scripts=mcp_scripts,
             mcp_oauth_gateway=mcp_oauth_gateway,
+            mcp_bridge_sign_ins=mcp_bridge_sign_ins,
             credential_resolver=effective_credential_resolver,
             mcp_server_configs=effective_mcp_servers,
             web_search_provider=web_search_provider,

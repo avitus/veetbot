@@ -87,11 +87,20 @@ extension VeetbotAPIClient {
     }
 
     /// Starts the authorization-code flow; each call stores a fresh state, so
-    /// it is not retried.
-    public func beginMCPServerSignIn(_ serverID: String) async throws -> MCPSignInStart {
+    /// it is not retried. A built-in server's renewal carries the owner's
+    /// data-use confirmation; an owner-added server's sign-in has no body.
+    public func beginMCPServerSignIn(
+        _ serverID: String, dataUseConfirmed: Bool = false
+    ) async throws -> MCPSignInStart {
         do {
             return try await transport.send(
-                TransportRequest(method: .post, path: try mcpServerPath(serverID) + "/sign-in")
+                TransportRequest(
+                    method: .post,
+                    path: try mcpServerPath(serverID) + "/sign-in",
+                    body: dataUseConfirmed
+                        ? try JSONEncoder.server.encode(BeginMCPSignInBody(dataUseConfirmed: true))
+                        : nil
+                )
             )
         } catch {
             throw mcpItemCompatibilityError(from: error) ?? error

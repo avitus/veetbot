@@ -727,19 +727,20 @@ struct WorkingStatePanel: View {
 /// Mac right panel.
 struct WorkingStateDetails: View {
     let state: WorkingStateView
+    var includesPlan = true
 
     var body: some View {
         VStack(alignment: .leading, spacing: 9) {
-            if let objective = state.objective {
+            if includesPlan, let objective = state.objective {
                 DetailBlock(title: "Objective", text: objective)
             }
-            if !state.tasks.isEmpty {
+            if includesPlan, !state.tasks.isEmpty {
                 VStack(alignment: .leading, spacing: 5) {
                     Text("Tasks")
                         .veetType(.meta, weight: .semibold)
                         .foregroundColor(AppTheme.inkSoft)
                     ForEach(state.tasks) { task in
-                        Label(task.description, systemImage: icon(for: task.status))
+                        Label(task.description, systemImage: task.progressSymbol)
                             .veetType(.ui)
                     }
                 }
@@ -760,8 +761,10 @@ struct WorkingStateDetails: View {
         }
         .frame(maxWidth: .infinity, alignment: .leading)
     }
+}
 
-    private func icon(for status: String) -> String {
+private extension TaskStateView {
+    var progressSymbol: String {
         switch status {
         case ServerContractIdentifier.taskCompleted: return "checkmark.circle.fill"
         case ServerContractIdentifier.taskInProgress: return "arrow.triangle.2.circlepath"
@@ -770,6 +773,39 @@ struct WorkingStateDetails: View {
         }
     }
 }
+
+#if os(macOS)
+struct TaskPlanProgressView: View {
+    let state: WorkingStateView
+
+    var body: some View {
+        let completed = state.tasks.filter { $0.status == ServerContractIdentifier.taskCompleted }.count
+        VStack(alignment: .leading, spacing: VeetSpace.s2) {
+            if let objective = state.objective {
+                Text(objective).veetType(.ui, weight: .semibold)
+            }
+            ProgressView(value: Double(completed), total: Double(state.tasks.count)) {
+                Text("\(completed) of \(state.tasks.count) steps complete").veetType(.meta)
+            }
+            .tint(AppTheme.teal)
+            ForEach(state.tasks) { task in
+                HStack(alignment: .firstTextBaseline, spacing: VeetSpace.s2) {
+                    Image(systemName: task.progressSymbol)
+                        .foregroundColor(task.status == ServerContractIdentifier.taskBlocked ? AppTheme.amberText : AppTheme.tealText)
+                        .accessibilityHidden(true)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(task.description).veetType(.ui)
+                        Text(task.status.replacingOccurrences(of: "_", with: " ").capitalized)
+                            .veetType(.meta).foregroundColor(AppTheme.inkSoft)
+                    }
+                }
+                .accessibilityElement(children: .combine)
+            }
+        }
+        .inspectorCard()
+    }
+}
+#endif
 
 private struct ToolResultContent: View {
     let toolName: String

@@ -507,10 +507,25 @@ nav:
       - "ADR-0365 — Bounded stale workflow extraction recovery": adr/0365-bounded-stale-workflow-extraction-recovery.md
       - "ADR-0366 — Investigate recurring service errors": adr/0366-recurring-error-investigations.md
       - "ADR-0367 — Report an outbound call in the chat that requested it": adr/0367-call-summaries-in-browser-bound-chats.md
-      - "ADR-0368 — An explicit call request can name a previously confirmed recipient": adr/0368-explicit-call-to-confirmed-recipient.md
+      - "ADR-0368 — Repository task library": adr/0368-repository-task-library.md
       - "ADR-0369 — Bounded browser collection labels": adr/0369-bounded-browser-collection-labels.md
       - "ADR-0370 — Reproduce MCP cleanup failures in the release sandbox": adr/0370-mcp-cleanup-sandbox-replay.md
       - "ADR-0371 — Extraction privacy across pinned scopes": adr/0371-extraction-privacy-across-pinned-scopes.md
       - "ADR-0372 — Prepare tested incident repairs for owner review": adr/0372-unattended-incident-repair.md
       - "ADR-0373 — Review verified repairs on dev-veetbot": adr/0373-github-repair-review.md
+      - "ADR-0374 — Store working project catalogs in PostgreSQL": adr/0374-project-tables.md
+      - "ADR-0375 — An explicit call request can name a previously confirmed recipient": adr/0375-explicit-call-to-confirmed-recipient.md
+      - "ADR-0376 — An explicit highlight reel request covers the private draft and preview": adr/0376-private-highlight-reel-request.md
+      - "ADR-0377 — Catalog the selected footage before assembling the highlight reel": adr/0377-automatic-footage-catalog.md
+      - "ADR-0378 — Recover individual excerpt reviews within the reel job": adr/0378-reel-excerpt-recovery.md
+      - "ADR-0379 — Astra moves to GPT-6.3 and Opus to Claude Opus 5.5": adr/0379-astra-6-3-and-opus-5-5.md
+      - "ADR-0380 — Bound visible row counts in reviewed browser workflows": adr/0380-browser-workflow-row-counts.md
+      - "ADR-0381 — Require distinct keys in reviewed browser extractions": adr/0381-browser-workflow-distinct-rows.md
+      - "ADR-0382 — Wait for readiness before reviewed browser extraction": adr/0382-browser-workflow-extraction-readiness.md
+      - "ADR-0383 — Recheck readiness in reviewed browser extraction results": adr/0383-recheck-browser-extraction-readiness.md
+      - "ADR-0384 — The Scale VP sign-in is renewed from Settings, and the owner is told before it ends": adr/0384-renew-scale-vp-sign-in-from-settings.md
+      - "ADR-0385 — Hosted Linux jobs run on CircleCI gen 2 resource classes": adr/0385-hosted-linux-jobs-run-on-gen2-classes.md
+      - "ADR-0386 — Keep navigation available during an owner’s read-only request": adr/0386-owner-read-navigation.md
+      - "ADR-0387 — A started browser acquisition outlives the tool call that began it": adr/0387-acquisition-outlives-its-tool-call.md
+      - "ADR-0388 — The account shown decides when a page never goes quiet": adr/0388-account-decides-on-a-busy-page.md
   - Changelog: changelog.md

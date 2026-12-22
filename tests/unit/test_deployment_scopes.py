@@ -71,3 +71,28 @@ def test_scope_generation_refuses_missing_duplicate_or_unsafe_assignments(tmp_pa
         )
         assert result.returncode != 0
         assert result.stdout == ""
+
+
+def test_repair_publisher_is_disabled_on_rollback_to_an_incompatible_release() -> None:
+    ops = ROOT / "deploy" / "ops"
+    dropin = ops / "incident-repair-publisher.conf"
+    assert dropin.is_file(), "Maintenance needs a release-bound publisher opt-in"
+    assert dropin.read_text().splitlines() == [
+        "[Service]",
+        "EnvironmentFile=/etc/veetbot/incident-repair-publisher-off.env",
+        "EnvironmentFile=-/opt/veetbot/current/deploy/ops/incident-repair-publisher.env",
+    ]
+    assert (
+        ops / "incident-repair-publisher-off.env"
+    ).read_text().strip() == "AGENT_CODE_PROPOSALS_ENABLED=0"
+    assert (
+        "AGENT_CODE_PROPOSALS_ENABLED=1"
+        in (ops / "incident-repair-publisher.env").read_text().splitlines()
+    )
+
+
+def test_repair_timers_skip_releases_without_their_commands() -> None:
+    for name in ("veetbot-incident-repair.service", "veetbot-mcp-cleanup-replay.service"):
+        unit = Path("deploy/systemd") / name
+        condition = f"ConditionPathExists=/opt/veetbot/current/{unit}"
+        assert condition in (ROOT / unit).read_text().splitlines()

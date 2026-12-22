@@ -103,13 +103,25 @@ import Testing
     }
 
     @Test
+    func testMCPRowsComeOnlyFromTheInstalledConnection() throws {
+        let source = try settingsSource()
+
+        #expect(source.contains("makeAPIClient: { [weak model] in model?.settledAPIClient }"))
+        #expect(source.contains(".task(id: SettledConnection(generation: model.connectionGeneration, settled: !model.isReconfiguring))"))
+        #expect(source.contains("if model.isConfigured && !embedded && !model.isReconfiguring { await mcpSettings.load() }"))
+    }
+
+    @Test
     func testTheNotReadyGuardAppliesToBothSignInModes() throws {
         let source = try settingsSource()
         let section = try websiteAccessSection()
 
         #expect(source.contains("private var websiteAccessBlocked: Bool"))
-        #expect(source.contains("(model.browserAuthentication.map { $0.status != .ready } ?? false)"))
+        #expect(source.contains("|| WebsiteSignInGate.blocksNewSignIn(model.browserAuthentication)\n    }"))
         #expect(section.components(separatedBy: ".disabled(websiteAccessBlocked)").count == 3)
+        // Add website itself stays closed while the open login blocks, and says why.
+        #expect(section.contains("disabled: model.isManagingWebsiteAccess\n                        || WebsiteSignInGate.blocksNewSignIn(model.browserAuthentication)"))
+        #expect(source.contains("Text(WebsiteSignInGate.blockedMessage)"))
     }
 
     @Test(arguments: [

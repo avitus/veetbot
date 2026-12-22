@@ -1177,3 +1177,58 @@ def test_research_approved_off_activity_never_gains_the_activity_exemption() -> 
     )
     assert not coverage.covered
     assert coverage.reason == "sensitive_path"
+
+
+@pytest.mark.parametrize(
+    ("role", "label", "element", "covered"),
+    [
+        ("link", "Chapter 1", facts(), True),
+        ("tab", "Results", facts(), True),
+        ("button", "Next page", facts(), True),
+        ("button", "Show more", facts(), True),
+        ("button", "Confirm", facts(), False),
+        ("link", "Delete", facts(), False),
+        ("link", "Buy now", facts(), False),
+        ("link", "Send message", facts(), False),
+        ("link", "Next", facts(download=True), False),
+        ("link", "Next", facts(labels_truncated=True), False),
+        (
+            "link",
+            "Next",
+            facts(form_target=BrowserTargetFacts(same_origin=True, sensitive_path=False)),
+            False,
+        ),
+        ("link", "Next", facts(link_target=BrowserTargetFacts(same_origin=False)), False),
+        (
+            "link",
+            "Next",
+            facts(link_target=BrowserTargetFacts(same_origin=True, sensitive_path=True)),
+            False,
+        ),
+        ("link", "Next", facts(field_kind=BrowserFieldKind.PASSWORD), False),
+    ],
+)
+def test_mixed_read_only_navigation_rechecks_the_live_control(
+    role: str, label: str, element: BrowserElementFacts, covered: bool
+) -> None:
+    constraint = BrowserDispatchConstraint(
+        grant_kind="research",
+        navigation_only=True,
+        origins=(ORIGIN,),
+        not_after=NOW + timedelta(minutes=1),
+        consequence_ceiling="unknown",
+        max_text_characters=256,
+    )
+    result = dispatch_constraint_coverage(
+        constraint,
+        action=click(),
+        page_url=LESSON,
+        role=role,
+        labels=[label],
+        facts=element,
+        option_texts=(),
+        runtime_origins=[ORIGIN],
+        now=NOW,
+        disabled=False,
+    )
+    assert result.covered is covered, result.reason

@@ -43,6 +43,12 @@ from agent_core.domain.browser_task_grants import (
     BrowserTaskGrantOffer,
     TaskGrantNotCovered,
 )
+from agent_core.domain.calls import (
+    CALL_AWAITING_ADMISSION,
+    CALL_DISPATCH_INTERRUPTED,
+    OWNER_CALL_AUTHORIZATION_KIND,
+    CallRecord,
+)
 from agent_core.domain.captures import (
     CAPTURE_METADATA_KEY,
     CAPTURE_READER_TOOL_NAME,
@@ -88,6 +94,7 @@ from agent_core.domain.memory import (
     lexical_tokens,
 )
 from agent_core.domain.messages import (
+    AssistantMessage,
     ContentPart,
     FileReferencePart,
     TextPart,
@@ -428,6 +435,15 @@ def _active_turn_facts(checkpoint: RunCheckpoint) -> AuthorizationTurn:
     return AuthorizationTurn(
         newest_user_trust=newest_user_trust,
         tool_names=frozenset(names),
+        read_only_tools=frozenset(
+            name
+            for name in names
+            if (pinned := checkpoint.pinned_tool_specs.get(name)) is not None
+            and pinned.name == name
+            and pinned.idempotency is IdempotencyClass.READ_ONLY
+            and pinned.side_effect
+            in {SideEffectClass.NONE, SideEffectClass.WORKSPACE_READ, SideEffectClass.NETWORK_READ}
+        ),
         owner_texts=owner_texts,
         conversation_untrusted=conversation_untrusted,
         review_effects=frozenset(review_effects),
@@ -443,6 +459,67 @@ def _unwrapped_call_name(call: ToolCallItem) -> str:
         return TOOL_CALL_TOOL_NAME
     name = wrapper.get("name")
     return name if isinstance(name, str) and name else TOOL_CALL_TOOL_NAME
+
+
+def _project_table_sources_only(checkpoint: RunCheckpoint) -> bool:
+    """Prove all visible inputs are owner text, project tables or their own captures."""
+    if (
+        checkpoint.replaced_through_sequence > 0
+        or checkpoint.compacted_summary is not None
+        or checkpoint.context_origin_trust is not TrustLevel.USER
+    ):
+        return False
+    calls: dict[str, tuple[str, int]] = {}
+    captures: set[str] = set()
+    owner_index = -1
+    catalog_read = False
+    for index, item in enumerate(checkpoint.conversation):
+        if isinstance(item, UserMessage):
+            if item.trust is not TrustLevel.USER or any(
+                not isinstance(part, TextPart) for part in item.content
+            ):
+                return False
+            owner_index = index
+            catalog_read = False
+        if isinstance(item, (AssistantMessage, ToolCallItem)) and (
+            item.request_context_trust is not TrustLevel.USER
+        ):
+            return False
+        if isinstance(item, ToolCallItem):
+            name = _unwrapped_call_name(item)
+            if name == CAPTURE_READER_TOOL_NAME:
+                args = item.arguments
+                if item.name == TOOL_CALL_TOOL_NAME:
+                    wrapped = args.get("arguments")
+                    if not isinstance(wrapped, dict):
+                        return False
+                    args = wrapped
+                artifact = args.get("artifact")
+                if (
+                    not isinstance(artifact, str)
+                    or artifact.removeprefix("artifact:") not in captures
+                ):
+                    return False
+            elif name not in {"records.read_table", "records.write_table"}:
+                return False
+            if item.call_id in calls:
+                return False
+            calls[item.call_id] = (name, index)
+        if isinstance(item, ToolResultItem):
+            if item.call_id not in calls:
+                return False
+            source, proposed_at = calls[item.call_id]
+            if source == "records.read_table" and not item.is_error:
+                if 0 <= owner_index < proposed_at:
+                    catalog_read = True
+                # The builtin emits text. Only the executor adds a typed file
+                # reference when it stores an oversized catalog result.
+                captures.update(
+                    str(part.artifact_id)
+                    for part in (item.context_content or item.content)
+                    if isinstance(part, FileReferencePart)
+                )
+    return catalog_read
 
 
 def _private_mailbox_server(checkpoint: RunCheckpoint, name: str) -> str | None:
@@ -1246,6 +1323,39 @@ class ToolPipeline:
             return persisted
         return decision
 
+    async def _undispatched_call_failure(
+        self, invocation: ToolInvocation, principal: Principal
+    ) -> ToolFailure | None:
+        if invocation.tool_name != "mcp.bland_call.start_call":
+            return None
+        async with self._uow_factory() as uow, uow.calls.lock(principal):
+            record = await uow.calls.get(principal, "dispatch", str(invocation.id))
+            if record is not None and record.payload.get("status") == CALL_AWAITING_ADMISSION:
+                # Retire atomically so a delayed sender cannot claim it after recovery.
+                record = await uow.calls.put(
+                    record.model_copy(
+                        update={
+                            "revision": record.revision + 1,
+                            "updated_at": self._clock.now(),
+                            "payload": {
+                                **record.payload,
+                                "status": "not_dispatched",
+                                "reason": CALL_DISPATCH_INTERRUPTED,
+                            },
+                        }
+                    ),
+                    expected_revision=record.revision,
+                )
+        reason = record.undispatched_reason if record is not None else None
+        if reason is None:
+            return None
+        return ToolFailure(
+            kind=ToolFailureKind.UPSTREAM_ERROR,
+            reason_code=reason,
+            detail=message_for(reason),
+            retryable=reason == CALL_DISPATCH_INTERRUPTED,
+        )
+
     async def _execute_once(
         self,
         *,
@@ -1284,7 +1394,7 @@ class ToolPipeline:
                 tool_version=tool.spec.version,
                 tool_source=tool.spec.source,
                 server_id=tool.spec.server_id,
-                idempotency_class=tool.spec.idempotency,
+                idempotency_class=tool.spec.recovery_idempotency,
                 side_effect=tool.spec.side_effect,
                 risk=tool.spec.risk,
                 status=ToolInvocationStatus.PROPOSED,
@@ -1379,6 +1489,15 @@ class ToolPipeline:
         if recovery is ToolRecoveryAction.RETURN_OUTCOME:
             raise ConflictError("terminal tool invocation has no persisted outcome")
         if recovery is ToolRecoveryAction.MARK_UNCERTAIN:
+            if settled := await self._undispatched_call_failure(invocation, principal):
+                return await self._finish(
+                    run,
+                    call,
+                    tool,
+                    invocation,
+                    ToolResult(ok=False, content=[], failure=settled),
+                    lease,
+                )
             outcome = ToolOutcome(
                 status=ToolOutcomeStatus.UNCERTAIN,
                 action=call.name,
@@ -1658,6 +1777,14 @@ class ToolPipeline:
         effect_guard = asyncio.Lock()
         effect_authorized = False
 
+        owner_call_seed = (
+            run.seed_event_sequence
+            if tool.spec.name == "mcp.bland_call.start_call"
+            and standing_authorization is not None
+            and standing_authorization.authorization_kind == OWNER_CALL_AUTHORIZATION_KIND
+            else None
+        )
+
         async def mark_effect_sent() -> None:
             nonlocal invocation, effect_authorized
             async with effect_guard:
@@ -1673,6 +1800,29 @@ class ToolPipeline:
                     deep=True,
                 )
                 async with self._uow_factory() as uow:
+                    if pending.tool_name == "mcp.bland_call.start_call":
+                        # The same commit as the watermark proves this call is still unsent.
+                        async with uow.calls.lock(principal):
+                            dispatch_key = str(pending.id)
+                            if await uow.calls.get(principal, "dispatch", dispatch_key) is None:
+                                await uow.calls.put(
+                                    CallRecord(
+                                        tenant_id=principal.tenant_id,
+                                        principal_id=principal.principal_id,
+                                        kind="dispatch",
+                                        key=dispatch_key,
+                                        revision=1,
+                                        payload={
+                                            "active": False,
+                                            "status": CALL_AWAITING_ADMISSION,
+                                            "run_id": str(run.id),
+                                            "session_id": str(run.session_id),
+                                        },
+                                        created_at=marked_at,
+                                        updated_at=marked_at,
+                                    ),
+                                    expected_revision=0,
+                                )
                     invocation = await uow.invocations.transition(
                         pending.id,
                         ToolInvocationStatus.RUNNING,
@@ -1806,7 +1956,17 @@ class ToolPipeline:
                 if standing_authorization is not None and standing_authorization.allowed
                 else None
             ),
+            required_mcp_catalog_hash=(
+                tool.spec.version
+                if standing_authorization is not None
+                and standing_authorization.reason_code == "owner.request.highlight_reel"
+                else None
+            ),
             request_approval_id=_job_request_approval_id(standing_authorization),
+            owner_call_seed_sequence=owner_call_seed,
+            owner_call_expires_at=(
+                standing_authorization.owner_call_expires_at if standing_authorization else None
+            ),
             owner_call_brief=(
                 standing_authorization.owner_call_brief if standing_authorization else None
             ),
@@ -1955,10 +2115,12 @@ class ToolPipeline:
                     validate_output(result.structured, tool.spec.output_schema)
             except TimeoutError:
                 media_generation = tool.spec.name in {"image.generate", "video.generate"}
+                settled = await self._undispatched_call_failure(invocation, principal)
                 timeout_uncertain = (
                     invocation.effect_sent_at is not None
                     and invocation.idempotency_class is IdempotencyClass.NON_IDEMPOTENT
                     and not media_generation
+                    and settled is None
                 )
                 browser_uncertain = timeout_uncertain and browser_operation
                 result = ToolResult(
@@ -1983,6 +2145,8 @@ class ToolPipeline:
                         retryable=not (media_generation or timeout_uncertain),
                     ),
                 )
+                if settled is not None and settled.reason_code != CALL_DISPATCH_INTERRUPTED:
+                    result = ToolResult(ok=False, content=[], failure=settled)
             except WorkspaceEscape:
                 result = ToolResult(
                     ok=False,
@@ -2031,6 +2195,19 @@ class ToolPipeline:
                         retryable=False,
                     ),
                 )
+        if (
+            result.failure is not None
+            and invocation.tool_name == "mcp.bland_call.start_call"
+            and result.failure.kind is not ToolFailureKind.TIMEOUT
+        ):
+            # A tool can fail before its interceptor is reached. Close its unsent
+            # entry as well; preserve specific transport and validation errors.
+            settled = await self._undispatched_call_failure(invocation, principal)
+            if settled is not None and (
+                result.failure.kind is ToolFailureKind.OUTCOME_UNKNOWN
+                or result.failure.external_text == settled.reason_code
+            ):
+                result = ToolResult(ok=False, content=[], failure=settled)
         prepared_update = _PreparedContextUpdate()
         if result.ok:
             try:
@@ -2317,6 +2494,10 @@ class ToolPipeline:
         turn = _active_turn_facts(checkpoint)
         if action.side_effect in turn.review_effects:
             return None
+        if action.name == "records.write_table":
+            turn = turn.model_copy(
+                update={"project_table_sources_only": _project_table_sources_only(checkpoint)}
+            )
         mailbox = _private_mailbox_server(checkpoint, action.name)
         if mailbox is not None:
             turn = turn.model_copy(update={"private_mailbox_server": mailbox})
@@ -2427,6 +2608,7 @@ class ToolPipeline:
         approval_arguments = dict(invocation.normalized_arguments)
         offer: BrowserTaskGrantOffer | None = None
         request_offer: BrowserRequestGrantOffer | None = None
+        request_offer_refused: str | None = None
         job_request_offer: JobRequestGrantOffer | None = None
         not_covered = _task_grant_not_covered(standing)
         in_session = getattr(tool, "approval_view_in_session", None)
@@ -2447,6 +2629,7 @@ class ToolPipeline:
                 approval_arguments = dict(presentation.arguments)
                 offer = presentation.task_grant_offer
                 request_offer = presentation.request_grant_offer
+                request_offer_refused = presentation.request_offer_refused
                 job_request_offer = presentation.job_request_grant_offer
             elif approval_view is not None:
                 action_summary, approval_arguments = await approval_view(
@@ -2500,6 +2683,7 @@ class ToolPipeline:
             created_at=now,
             task_grant_offer=offer,
             request_grant_offer=request_offer,
+            request_offer_refused=request_offer_refused,
             job_request_grant_offer=job_request_offer,
             script_request_grant_offer=script_request_offer,
             task_grant_not_covered=not_covered,
@@ -2678,7 +2862,7 @@ class ToolPipeline:
                 or not tool.spec.required_scopes.issubset(principal.scopes)
                 or tool.spec.side_effect not in read_only_effects
                 or not tool.spec.allow_parallel
-                or tool.spec.idempotency is not IdempotencyClass.READ_ONLY
+                or tool.spec.recovery_idempotency is not IdempotencyClass.READ_ONLY
             ):
                 return False
         return True

@@ -200,6 +200,7 @@ test-apple-ui-macos:
 		-only-testing:VeetbotUITests/ConversationNavigationUITests/testMainWindowSizePersistsAcrossApplicationRestart \
 		-only-testing:VeetbotUITests/ConversationNavigationUITests/testTaskApprovalWebsitesCanBeAddedAndRemovedInSettings \
 		-only-testing:VeetbotUITests/ConversationNavigationUITests/testSelectAndRemoveWritableFolderInSettings \
+		-only-testing:VeetbotUITests/ConversationNavigationUITests/testSettingsStatusAndSharedControls \
 		-only-testing:VeetbotUITests/ConversationNavigationUITests/testChatApprovalCollapsesAfterApproval \
 		-only-testing:VeetbotUITests/ConversationNavigationUITests/testChatApprovalLoadedApprovedStartsCollapsed \
 		-only-testing:VeetbotUITests/ConversationNavigationUITests/testBrowserChatApprovalCollapsesAfterTaskApproval \
@@ -260,6 +261,8 @@ test-apple-ui-macos:
 		-only-testing:VeetbotUITests/ConversationNavigationUITests/testSuspectedSpamNotSpamClearsTheFlag \
 		-only-testing:VeetbotUITests/ConversationNavigationUITests/testSuspectedSpamReportSpamRemovesTheConversation \
 		-only-testing:VeetbotUITests/ConversationNavigationUITests/testChatPanelHoldsTheRunAndRevealsAWorkStripsCalls \
+		-only-testing:VeetbotUITests/ConversationNavigationUITests/testReelProgressLinkOpensActivityInACollapsedPanel \
+		-only-testing:VeetbotUITests/ConversationNavigationUITests/testActivityShowsProgressForAChatTaskPlan \
 		-only-testing:VeetbotUITests/ConversationNavigationUITests/testPanelWidthPersistsAcrossApplicationRestart \
 		-only-testing:VeetbotUITests/ConversationNavigationUITests/testBriefingAboutAWindowTallIsDrawnAfterAShortReport \
 		-only-testing:VeetbotUITests/ConversationNavigationUITests/testEmailReadingViewCanRevealOriginal \

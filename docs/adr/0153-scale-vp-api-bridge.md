@@ -3,7 +3,9 @@
 - Status: Proposed (drafted at the repository owner's request, 2026-10-05)
 - Date: 2026-10-05
 - Related: ADR-0021, ADR-0071, ADR-0097, ADR-0131
-- Amended by: ADR-0291, under which a schedule may name this server
+- Amended by: ADR-0291, under which a schedule may name this server; ADR-0384,
+  under which the grant is renewed from Settings and the 2026-11 refusal is
+  traced to the service ending each sign-in after thirty days
 - Repaired 2026-11-06: the ceremony registers a public client (see Consequences)
 - Detailed design: `docs/plan/tool-system.md`
 

@@ -364,6 +364,15 @@ def test_a_request_constraint_has_no_prefix_and_a_text_cap() -> None:
         constraint(card_activity_only=True)
 
 
+def test_card_activity_and_read_navigation_never_combine() -> None:
+    """ADR-0386: card activity is refused after an outside read (ADR-0300)."""
+    research = {"grant_kind": "research", "origins": ("https://secure.chase.com",)}
+    assert constraint(**research, card_activity_only=True).card_activity_only
+    assert constraint(**research, navigation_only=True).navigation_only
+    with pytest.raises(ValueError):
+        constraint(**research, card_activity_only=True, navigation_only=True)
+
+
 def test_a_request_constraint_without_free_text_serializes_as_before() -> None:
     assert "free_text" not in constraint().model_dump(mode="json")
 

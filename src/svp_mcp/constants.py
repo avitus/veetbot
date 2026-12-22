@@ -39,6 +39,9 @@ LOOPBACK_REDIRECT_URI: Final = f"http://{LOOPBACK_REDIRECT_HOST}:{LOOPBACK_REDIR
 CREDENTIAL_VARIABLE: Final = "SVP_MCP_CREDENTIAL_FILE"
 
 EXPIRY_SKEW_SECONDS: Final = 60
+# The service ends a sign-in thirty days after it was made, however often its
+# refresh token rotates: three sign-ins ended on that day (ADR-0384).
+GRANT_LIFETIME_SECONDS: Final = 30 * 86_400
 DEFAULT_EXPIRY_SECONDS: Final = 300
 MAXIMUM_TOKEN_BYTES: Final = 65_536
 MAXIMUM_STATE_BYTES: Final = 65_536
@@ -63,6 +66,7 @@ STABLE_FAILURE_CODES: Final = frozenset(
         "svp.rate_limited",
         "svp.response_invalid",
         "svp.response_too_large",
+        "svp.sign_in_ended",
         "svp.specification_invalid",
     }
 )

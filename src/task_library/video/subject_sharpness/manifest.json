@@ -1,0 +1,1 @@
+{"inputs":"video.gray8.v1","outputs":"video.spans.v1","description":"Measure subject detail on source frames and identify persistent softness and focus recovery."}

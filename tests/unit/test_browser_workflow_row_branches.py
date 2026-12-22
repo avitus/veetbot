@@ -132,6 +132,8 @@ class RowProvider(FakeBrowserProvider):
             "act": ["Closed"],
             "neither": ["Pending"],
             "both": ["Ready", "Closed"],
+            "over_maximum": ["Closed", "Other"],
+            "repeated_key": ["Closed", "Other", "Other"],
             "duplicate_success": ["Ready", "Ready"],
             "duplicate_failure": ["Closed", "Closed"],
             "empty": [],
@@ -185,6 +187,7 @@ class RowProvider(FakeBrowserProvider):
         ("neither", "insufficient_evidence", None),
         ("empty", "insufficient_evidence", None),
         ("both", "unverified", None),
+        ("over_maximum", "insufficient_evidence", None),
         ("duplicate_success", "unverified", None),
         ("duplicate_failure", "unverified", None),
         ("invalid", "unverified", None),
@@ -204,7 +207,9 @@ class RowProvider(FakeBrowserProvider):
 async def test_only_exclusive_positive_rows_choose_a_branch(
     monkeypatch: pytest.MonkeyPatch, mode: str, status: str, choice: str | None
 ) -> None:
-    catalog = row_branch_catalog(action=mode == "act")
+    catalog = row_branch_catalog(action=mode in {"act", "over_maximum"})
+    if mode == "over_maximum":
+        catalog["recipes"][0]["steps"][1]["maximum_rows"] = 1
     catalog["recipes"][0]["steps"][1]["require_complete"] = mode in {
         "incomplete",
         "source_limit",

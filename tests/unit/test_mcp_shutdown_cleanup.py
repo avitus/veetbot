@@ -167,3 +167,95 @@ async def test_cancelled_shutdown_preserves_active_transport_ownership() -> None
             await asyncio.gather(calling, closing, return_exceptions=True)
             await app.mcp.close()
         assert not factory.clients[0].entered
+
+
+async def test_reel_reconnect_waits_for_retained_cleanup(tmp_path: Path) -> None:
+    """A failed admission, subsequent probes and execution share one retiring transport."""
+    from dataclasses import replace
+    from uuid import uuid4
+
+    from agent_core.domain.errors import MCPServerUnavailableError
+    from agent_core.domain.mcp import MCPRemoteTool, ScriptedMCPResponse
+    from tests.unit.test_mcp_idle_lifecycle import context
+
+    discovery = MCPDiscovery(
+        tools=(
+            MCPRemoteTool(name="highlight_reel", input_schema={"type": "object", "properties": {}}),
+        )
+    )
+    script = ScriptedMCPServer(
+        name="final_cut",
+        discovery=discovery,
+        responses=(ScriptedMCPResponse(name="highlight_reel"),),
+    )
+    closing, release = asyncio.Event(), asyncio.Event()
+    created: list[ScriptedMCPClient] = []
+
+    class SlowFailure(ScriptedMCPClient):
+        async def discover(self) -> MCPDiscovery:
+            raise MCPTransportError
+
+        async def __aexit__(self, *arguments: Any) -> None:
+            closing.set()
+            await release.wait()
+            await super().__aexit__(*arguments)
+
+    def factory(
+        config: MCPServerConfig, credential: SecretValue | None, environment: dict[str, str]
+    ) -> ScriptedMCPClient:
+        client_type = SlowFailure if len(created) == 1 else ScriptedMCPClient
+        created.append(client_type(script, credential, environment))
+        return created[-1]
+
+    settings = replace(_settings(), final_cut_socket=str(tmp_path / "edit.sock"))
+    async with build(settings=settings, mcp_client_factory=factory) as app:
+        session = await app.sessions.create()
+        # Both sessions pin the catalog before connectivity is lost (ADR-0131).
+        waiting_session = await app.sessions.create()
+        spec = app.mcp._registry.get("mcp.final_cut.highlight_reel", tenant_id="local").spec
+        await app.mcp.release_session_transports(session)
+
+        async def failed_probe() -> None:
+            async with app.mcp.paired_reel(session, spec.version) as ready:
+                assert not ready
+
+        app.mcp._connect_timeout_seconds = 2
+        first_probe = asyncio.create_task(failed_probe())
+        try:
+            await asyncio.wait_for(closing.wait(), timeout=1)
+            assert not first_probe.done()
+            async with app.mcp.paired_reel(waiting_session, spec.version) as ready:
+                assert not ready
+            assert len(created) == 2
+            await first_probe
+            app.mcp._connect_timeout_seconds = 0.05
+            async with app.mcp.paired_reel(session, spec.version) as ready:
+                assert not ready
+            refused = await app.mcp.call_tool(context(app, session), spec, "highlight_reel", {})
+            assert not refused.ok and len(created) == 2
+            async with app.mcp.paired_reel(waiting_session, spec.version) as ready:
+                assert not ready
+            assert len(created) == 2
+            fresh = uuid4()
+            await app.mcp.prepare(fresh, app.principal)
+            assert fresh not in app.mcp._prepared
+            assert "final_cut" not in app.mcp._attempted.get(fresh, set())
+            with pytest.raises(MCPServerUnavailableError, match="retry"):
+                await app.sessions.create()
+            assert len(created) == 2
+        finally:
+            release.set()
+            await first_probe
+            async with asyncio.timeout(2):
+                while app.mcp._preparation_cleanup_tasks:
+                    await asyncio.sleep(0.01)
+        result = await app.mcp.call_tool(context(app, session), spec, "highlight_reel", {})
+        assert result.ok and len(created) == 3
+        async with app.mcp.paired_reel(waiting_session, spec.version) as ready:
+            assert ready
+        await app.mcp.prepare(fresh, app.principal)
+        async with app.mcp.paired_reel(fresh, spec.version) as ready:
+            assert ready
+        recovered = await app.sessions.create()
+        async with app.mcp.paired_reel(recovered, spec.version) as ready:
+            assert ready

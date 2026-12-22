@@ -588,7 +588,18 @@ run cannot take a live lease whose run still needs it and is refused as
 `tool.browser.profile_unavailable`. Later calls of the attempt, including one
 resumed after its approval, reuse the lease while it outlives the call; the
 provider drops a lease the service no longer honours or does not answer for,
-and an expired lease is replaced.
+and an expired lease is replaced. The acquisition is the attempt's as well
+(ADR-0387): a call that ends while it is in flight, as its timeout ends it,
+leaves the request running, and the attempt's next call waits for that request
+instead of sending another. The provider ends it when the run ends, when
+another attempt needs the profile, and sixty seconds after it started, which
+fails as retryable `tool.browser.provider_unavailable`; a lease that arrives
+unclaimed is released with the run by its acquisition's name, and one that
+would expire within the call that claims it is replaced. A kept acquisition
+that failed, or whose lease expired unclaimed, holds nothing. A session that
+switches profiles keeps the provider it left reachable by upkeep, run release
+and close until that provider has closed its lease and reported every save it
+owes.
 
 Every hosted browser is headed and shares one container, so the service
 admits at most three at once (ADR-0145): each lease and each remote ceremony
@@ -610,21 +621,78 @@ Every navigate, observe, and act request authenticates the service caller and
 revalidates the complete lease tuple, expiry, revocation fence, allowed origins,
 and operation sequence before browser dispatch. Action also revalidates the
 page revision. Closing a healthy lease seals the browser runtime's storage state
-back into the encrypted profile before releasing exclusivity. A failed or
+back into the encrypted profile before releasing exclusivity: until that write
+completes, a new lease or sign-in ceremony for the profile is refused as for a
+pending lease, so none can be overwritten by it. The close runs as the
+service's own task, so a cancelled request leaves it running and a retried
+close waits for it. Reading the storage state is bounded to thirty seconds; a
+close that cannot read it in time closes the lease unsealed. The write and the
+browser's shutdown are never cut short: each that outlasts thirty seconds is
+logged as stalled, and the profile stays reserved, its browser counted against
+capacity, until the browser has stopped (ADR-0387). A close, release or
+revocation still waiting after twenty-five seconds is answered `503
+tool.browser.provider_unavailable` while its close runs on, and a retry waits
+for the same close; waiting for the service lock counts against that bound. A
+sign-in's browser stops as the service's own task, outside the lock, with its
+profile reserved until it has stopped. Every teardown, expiry included, lets an
+operation already admitted on the lease finish first. Revocation ends a
+browser start at once. A seal that fails, as when
+the store refuses the write of a profile revoked meanwhile, still stops the
+browser. A failed or
 expired lease is closed without sealing its state or accepting client-supplied
-profile bytes, however late the close arrives. The orchestration caller can
-never upload, download, or name a filesystem path for profile material.
+profile bytes, however late the close arrives.
+
+Each lease has its own reference, derived from a random value and the lease's
+scope, so a close retried after its acknowledgement was lost never closes a
+later lease of the same run attempt. Each acquisition carries a name, a random
+`acquisition_id` that only its caller holds, which the service records on the
+lease it answers with. A caller whose acquisition answer never arrived holds no
+reference; once that attempt's run has ended or given the provider up, it
+releases the acquisition by its name. The service closes only the lease that
+name holds (an acquisition that joins a live lease is one more name holding it,
+the lease closing once the last is released) and answers once that close has
+finished. A close saves the profile only if some operation used the lease, and
+answers `409 tool.browser.profile_not_saved`, as does a retry of it for two
+hours from the stop, however many other saves fail meanwhile, when that save
+failed or missed its deadline. Only a close on record as kept confirms a save,
+never a used browser expiry or revocation stopped unsaved, and a release of a
+name the instance has not seen is answered as not saved unless its
+`issued_under` is the token that instance sends in
+`X-Veetbot-Browser-Instance`, which changes when it forgets, once its two hours
+are over, one of its at most 4,096 owned, admitted names (a new name past that
+bound is refused, retryably); a close with no record, as after a restart, is
+answered as not saved. A repeat of a named acquisition may carry, as
+`issued_under`, the token last heard before the name was first sent, and an
+instance that never saw the name refuses it unless the token is its own, while
+the worker keeps that name owed, since the lost first answer may have published
+a lease elsewhere; a repeated release keeps the name no longer than two hours
+from its first release. A repeat of an acquisition name still in flight is
+answered `503`. A refusal worth retrying, such as a browser that never started,
+is answered `503`. Expiry and revocation stop a browser, unsaved, through the
+same tracked close; an acquisition of that name still in flight publishes none,
+and an unknown name sent under the answering instance is answered as released.
+At most 256 releases are remembered, each for its hour and never displaced:
+past that, a release of a name the service never admitted is answered `503` and
+stays owed, while an admitted name is closed, fenced and told its outcome. A
+lease answers to at most 32 names, all kept for reporting a failed save, and a
+worker reports a release it gives up on after two hours unanswered as not
+saved. A browser that has not started in sixty seconds is stopped and its
+acquisition fails as retryable (ADR-0387). The service owns the shutdown of a
+browser that published no lease, so a cancelled acquisition never cuts it
+short, and revocation waits for it. The orchestration caller can never upload,
+download, or name a filesystem path for profile material.
 
 Revocation first persists the encrypted revocation fence and then synchronously
 closes every live runtime for that profile. New operations fail from the fence
 even if a stale process retains a lease reference. Deletion requires that fence,
-closes any residual runtime, deletes encrypted material, and invalidates any
+persisting it first when the profile was not yet revoked so that no browser or
+sign-in starts while deletion waits, closes any residual runtime, deletes encrypted material, and invalidates any
 authentication ceremony. Lease references are stored only as keyed hashes in
 service memory, compared in constant time, bounded to 128 characters, and never
 logged.
 
 The data-plane HTTP surface consists only of acquire, renew, navigate,
-observe, act, upload, and close. It uses the same authenticate-before-buffering
+observe, act, upload, close, and release-acquisition. It uses the same authenticate-before-buffering
 boundary, 64-KiB JSON ceiling (7 MiB only for image upload), generic error
 responses, and exact idempotency
 rules as lifecycle. Acquire, renew, and close are idempotent for the same
@@ -1016,14 +1084,16 @@ watched for at least three seconds longer than the control's page, each from its
 it keeps looking until then, a form or a move away there ends `session_signed_out`, and too
 little time left ends `session_unconfirmed`. A new document on the signed-in copy restarts
 its age. A configured site definition neither waits
-nor looks again (ADR-0297). A fetch or XHR event stream with HTTP 200 and media
+nor looks again (ADR-0297). Its signed-in copy waits at most three seconds for
+its requests, then is read until the configured account shows; its control keeps
+the full wait (ADR-0388). A fetch or XHR event stream with HTTP 200 and media
 type `text/event-stream` instead counts as established when its response
 headers arrive (ADR-0147); its continuing body does not hold the wait open.
 The media type is case-insensitive and may have parameters. An unanswered
 stream, another status or media type, and every ordinary application request
 still wait for completion. A visible sign-in challenge, disallowed origin, or path
 outside the confirmed page is already negative evidence; background work on
-that signed-out page does not hold verification open. A possible signed-in
+that signed-out page does not hold verification open. Without a site definition, a possible signed-in
 page whose application requests never settle fails verification at the
 overall deadline. Request listeners are removed on every
 exit, including cancellation; no request URL or content becomes a diagnostic.
@@ -1199,10 +1269,11 @@ that origin and nonsensitive paths. Unknown ordinary controls are permitted;
 named consequences still need approval. Each action records `browser_research`
 authority and a profile/generation/source reference, with a deadline-bound
 `research` dispatch constraint. No grant is created. Child runs and untrusted
-inputs cannot use this permission, nor can a turn that called a non-browser tool
-since the owner's message (ADR-0129 G5); profile, revision, effect and budget checks
-remain. Composition requires the default bounded-scroll rule with approval
-otherwise; custom unconditional approval or deny rules retain their behavior.
+inputs cannot use this permission. ADR-0129 G5 restricts turns that called
+a non-browser tool since the owner's message, subject to the exceptions
+below. Profile, revision, effect and budget checks remain. Composition
+requires the default bounded-scroll rule with approval otherwise. Custom
+unconditional approval or deny rules retain their behavior.
 ADR-0263 narrows G5's non-browser tools. Two calls do not count:
 `conversation.ask_user` once its result has `user` or `platform` trust (the
 owner's answer, or the server-authored sign-in resumption), and `artifact.export`,
@@ -1212,6 +1283,20 @@ dashboard has a narrower permission for named navigation, date filters and searc
 after run bookkeeping; the isolated browser checks the same view and controls
 again and disallows document navigation and pings during that action. Other site
 paths, named consequences and other non-browser tools remain excluded.
+[ADR-0386](../adr/0386-owner-read-navigation.md) permits navigation after
+pinned reads and separately checked `sandbox.run_code` calls in the
+configured owner's interactive chat. Both the worker and the browser apply
+`navigation_only` to clicks on links, tabs and paging or expansion buttons.
+They exclude forms, typing, downloads and named consequences. Only this
+constraint admits the exact inert anchor placeholders listed in the ADR.
+The runtime also limits routed requests to GET and HEAD, blocks pings and
+checks fetch and XHR against the document fence during the action, at the
+first URL and at every redirect hop. Fetch and XHR from embedded frames
+are refused until the action ends, because a frame in its own process escapes
+the hop check. A request keeps the fence it started under, so a redirect
+answered after the action is still checked against that action. The guard
+starts with a browser's first such action. The card
+activity permission stays closed after an outside read.
 A refusal names a closed,
 content-free reason, `browser.research.<reason>`. The approval record keeps it
 as `research_not_covered`.
@@ -1477,7 +1562,8 @@ profile, provider reference, run, attempt and requested lease expiry; a lost
 response reattaches to the existing lease. Exponential backoff with jitter waits
 0.25–0.5 seconds, then 0.5–1 second. All attempts and sleeps share the original
 tool/run deadlines and cancellation; no exhausted deadline permits another
-attempt. Authentication, profile contention/revocation, invalid responses and
+attempt. A started attempt is not cut at the call deadline: the provider keeps
+it for the run attempt within its own bounds (ADR-0387). Authentication, profile contention/revocation, invalid responses and
 permanent failures stop immediately. Content-free acquisition diagnostics retain
 each attempt. This policy wraps only acquisition and never replays navigation,
 observation, actions, uploads, renewal or closure. Existing invocation accounting
@@ -1557,6 +1643,7 @@ The stable reason-code family includes:
 - `tool.browser.navigation_cancelled`
 - `tool.browser.navigation_required`
 - `tool.browser.profile_unavailable`
+- `tool.browser.profile_not_saved`
 - `tool.browser.authentication_required`
 - `tool.browser.needs_user`
 - `tool.browser.page_changed`
@@ -1936,6 +2023,11 @@ shadow coverage as version 1. Version-1 providers remain unchanged. Canonical
 snapshots, ordinary page text, controls and action facts remain intact. This
 keeps older workers compatible while the browser service is upgraded first,
 including when application promotion fails and older workers continue running.
+Workers likewise advertise `X-Veetbot-Browser-Read-Navigation: 1` to receive
+the `inert_link` and `read_navigation` facts (ADR-0386), which the service
+otherwise omits. A worker sends `navigation_only` only after a page's facts
+carry `read_navigation`; with an older service the click keeps its ordinary
+approval.
 
 ### Deterministic collection extraction (ADR-0161)
 
@@ -2208,7 +2300,11 @@ remote sign-in compare isolated signed-in and empty-session loads. A configured
 site must show the intended account and protected state only in the signed-in
 load. Stored configured sessions undergo another protected-page and account
 check within the configured verification budget (30 seconds by default), clamped
-to the remaining lease lifetime, before lease publication. The enclosing tool/run
+to the remaining lease lifetime, before lease publication. This lease check, like the
+signed-in copy of a sign-in, waits at most three seconds for the page's requests. If some are still open, the page is
+read until it shows the exact ready and account evidence, and a sign-in or security
+challenge, another path or another origin refuses it; the budget still bounds the
+whole check. The signed-out control keeps the full wait (ADR-0388). The enclosing tool/run
 deadlines still apply. Wrong accounts and public-page matches fail closed.
 Lease startup and protected-page verification reserve capacity and exclude other
 acquisitions for that profile without holding the service-wide admission lock.
@@ -2368,6 +2464,30 @@ Generation changes restart the unfinished read through
 the existing workflow binding checks. Both calls spend the existing workflow and
 run budgets, and final reporting retains the extraction's bounded coverage.
 
+[ADR-0382](../adr/0382-browser-workflow-extraction-readiness.md) lets an
+extraction declare `wait_before_extract`. Its existing preliminary read uses
+the reviewed `wait_for` condition, including on a stale retry or restart after
+verified sign-in. Preflight checks the literal wait against the pinned tool.
+Only `satisfied` permits extraction at the final observed revision. A declared
+failure stops as `observed_failure`, and missing or conflicting evidence stops
+as `unverified`. The wait retains the five-second and 21-read bounds. Even a
+typed-row wait cannot complete the step or select a branch. The separate
+extraction must pass its own acceptance checks. No additional workflow call
+or retry allowance is introduced. Omission or null preserves existing recipe
+identity and behavior. Configured waits bind the definition.
+
+[ADR-0383](../adr/0383-recheck-browser-extraction-readiness.md) adds the
+extraction-only strict boolean `recheck_readiness`. True requires
+`wait_before_extract` and binds the recipe definition. Omission or false
+preserves existing behavior and identity. Before applying row requirements
+or branching, evaluate the same condition once against the bounded observation
+that returned the valid extraction, including on a stale retry. Ignore earlier
+evidence and any condition flag on the extraction. A declared failure alone
+stops as `observed_failure`. Missing, ambiguous or conflicting evidence stops
+as `unverified`. A typed-row recheck requires matching collection kind, index,
+ordered field definitions and row limit, and disallows a zero maximum.
+Use the extraction's validated scope. This adds no read, polling or retry.
+
 [ADR-0365](../adr/0365-bounded-stale-workflow-extraction-recovery.md) adds the
 extraction-only strict boolean `retry_stale`, default false. A failed extraction
 with `tool.browser.page_changed` may receive one fresh ordinary observation and
@@ -2396,6 +2516,27 @@ These are local acceptance checks, not tool arguments. Completeness covers only
 the selected visible collection in the pinned scope, not hidden/virtualized data,
 website truth or semantic row uniqueness. Empty collections may satisfy a zero
 minimum. No public tool schema or deployed recipe changes.
+
+[ADR-0380](../adr/0380-browser-workflow-row-counts.md) adds an optional
+extraction-only `maximum_rows`, a strict integer from `minimum_rows` through
+`row_limit`. Equal minimum and maximum require an exact visible count. A
+maximum of zero requires a complete empty collection and excludes positive
+row predicates. Any maximum requires complete coverage even with
+`require_complete: false`. Excess rows or incomplete coverage stop as
+`insufficient_evidence` before row matching, branching or later actions,
+including after stale-read recovery. The capture limit stays unchanged.
+Null or omitted maxima preserve legacy identities. Configured maxima bind
+the reviewed definition.
+
+[ADR-0381](../adr/0381-browser-workflow-distinct-rows.md) adds the optional
+extraction-only `distinct_by` list. Select one to eight distinct required
+fields by exact name. Each tuple of extracted typed values must be unique
+across the complete visible collection, even with `require_complete: false`.
+Strings compare exactly and equal numeric values match. After schema checks,
+duplicates or incomplete coverage stop as `insufficient_evidence` before row
+predicates, branches or later actions, including after stale-read recovery.
+No rows are removed. Empty results still follow the minimum count requirement.
+The list binds the reviewed recipe. Omission or null preserves its identity.
 
 [ADR-0354](../adr/0354-verify-expected-browser-extraction-rows.md) adds an optional
 extraction-only `expected_row`: one to eight required typed fields with values,
@@ -2526,7 +2667,8 @@ URL structure are mandatory; post IDs deduplicate evidence. Up to six empty or
 stale-read retries wait one second and recheck bounds before dispatch. A home
 navigation that only timed out is repeated at most twice, likewise bounded: the
 first call also acquires and verifies the signed-in browser, which can leave the
-page load too little of its allowance. Exhausted startup recovery stays final.
+page load too little of its allowance. A repeat joins the browser the call
+before it was starting (ADR-0387). Exhausted startup recovery stays final.
 The empty home shell cannot complete collection. A window of only unseen unlinked articles
 (an ad, or an incomplete or ambiguous link walk) is scrolled past, never reread;
 excerpt digests recognize it. Repeated content ends with an explicit

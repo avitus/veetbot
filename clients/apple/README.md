@@ -86,9 +86,21 @@ where any range can be selected.
 Settings shows one group at a time — Connection, Models, Website access, MCP
 servers, Integration keys, Notifications, Appearance, SMS integration (iOS), Folder access (Mac) and
 Data & privacy —
-from a sidebar on Mac and iPad and a list on iPhone. The Connect or Update Connection action sits in
-the Connection card, while device-local text-size and font-style controls save
-automatically and apply immediately throughout the client. The Models card reads
+from a sidebar on Mac and iPad and a list on iPhone. The A2 Settings components
+share page headers, status counts, rows, fields and edit sheets. The Connection
+page owns Connect or Update Connection. Device-local text-size and font-style controls save
+automatically and apply immediately throughout the client.
+
+Website access and MCP servers put **Needs attention** before **Ready**. Counts
+come from the server's reported states. A ready row does not guarantee that a
+remote service will accept the next request. Expand a row for details and
+management actions. A built-in server that supports sign-in renewal still
+requires confirmation before sign-in starts. **Add website** offers local and
+remote sign-in. The new-chat default, the website used by the current chat
+and task approvals remain separate. Expand an integration key to copy its
+reference, replace it or delete it. Saved key values cannot be read back.
+
+The Models page reads
 and writes the server's `/v1/settings/models` resource (scopes `settings.read`
 and `settings.write`): a chat model and reasoning effort, and a memory-formation
 model and effort limited to the combinations the server offers. Each picker change

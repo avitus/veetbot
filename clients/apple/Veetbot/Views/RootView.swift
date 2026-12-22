@@ -1492,9 +1492,9 @@ enum MainWindowConfiguration {
 enum SettingsWindowConfiguration {
     static let frameName: NSWindow.FrameAutosaveName = "VeetbotSettingsWindow"
     static let storageKey = "veetbot.settingsWindow.contentSize"
-    // The group sidebar (232 pt) sits beside each group's page.
+    // The group sidebar (260 pt) sits beside each group's page.
     static let minimumSize = NSSize(width: 720, height: 480)
-    static let initialSize = NSSize(width: 920, height: 680)
+    static let initialSize = NSSize(width: 1040, height: 756)
     static let maximumSize = NSSize(width: 10_000, height: 10_000)
 
     @MainActor

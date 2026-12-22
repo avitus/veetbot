@@ -85,6 +85,8 @@ class AssistantMessage(BaseModel):
     content: list[ContentPart]
     item_index: int = 0
     trust: TrustLevel = TrustLevel.EXTERNAL_UNTRUSTED
+    # Runtime provenance for retained output. Older history has no source evidence.
+    request_context_trust: TrustLevel | None = Field(default=None, exclude_if=lambda v: v is None)
     source_event_sequence: int | None = Field(default=None, ge=1)
 
 
@@ -96,6 +98,8 @@ class ToolCallItem(BaseModel):
     arguments: dict[str, Any]
     raw_arguments: str
     parse_error: str | None = None
+    # Runtime provenance for retained output. Older history has no source evidence.
+    request_context_trust: TrustLevel | None = Field(default=None, exclude_if=lambda v: v is None)
     source_event_sequence: int | None = Field(default=None, ge=1)
 
 

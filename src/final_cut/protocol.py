@@ -15,6 +15,17 @@ class Capabilities(Strict):
     operation: Literal["capabilities"]
 
 
+class ListAnalyzers(Strict):
+    operation: Literal["list_analyzers"]
+
+
+class AnalyzeRange(Strict):
+    operation: Literal["analyze_range"]
+    grant: Handle
+    task: Annotated[str, Field(pattern=r"^[a-z][a-z0-9_]*[.][a-z][a-z0-9_]*$", max_length=100)]
+    shot: Shot
+
+
 class Select(Strict):
     operation: Literal["select"]
 
@@ -43,6 +54,7 @@ class Recommend(Strict):
 
 
 class HighlightReel(Strict):
+    catalog_only: bool = False
     operation: Literal["highlight_reel"]
     receipt_id: Handle | None = None
     grant: Handle | None = None
@@ -58,6 +70,12 @@ class ReviewExcerpts(Strict):
 
 class JobStatus(Strict):
     operation: Literal["job_status"]
+    grant: Handle
+    job: Handle
+
+
+class RetryPublication(Strict):
+    operation: Literal["retry_publication"]
     grant: Handle
     job: Handle
 
@@ -85,6 +103,8 @@ class Handoff(Strict):
 
 Request = Annotated[
     Capabilities
+    | ListAnalyzers
+    | AnalyzeRange
     | Select
     | Inventory
     | Excerpt
@@ -94,7 +114,8 @@ Request = Annotated[
     | Handoff
     | ReviewExcerpts
     | HighlightReel
-    | JobStatus,
+    | JobStatus
+    | RetryPublication,
     Field(discriminator="operation"),
 ]
 REQUEST = TypeAdapter[Request](Request)

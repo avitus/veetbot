@@ -110,3 +110,10 @@ async def clone_recall_database() -> AsyncIterator[str]:
                 await connection.execute(text(f'DROP DATABASE "{name}" WITH (FORCE)'))
     finally:
         await engine.dispose()
+
+
+@asynccontextmanager
+async def cloned_migration_database() -> AsyncIterator[tuple[str, dict[str, str]]]:
+    """Give migration subprocesses only the scratch clone created for this context."""
+    async with clone_recall_database() as url:
+        yield url, {**os.environ, "DATABASE_URL": url}

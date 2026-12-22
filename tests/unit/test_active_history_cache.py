@@ -194,7 +194,7 @@ def _only_whole_items_deleted(prefix: list[dict[str, Any]], created: list[dict[s
 async def test_replayed_reasoning_keeps_the_prefix_gpt_6_2_created_it_under(
     monkeypatch: pytest.MonkeyPatch, carried: bool, volatile: str
 ) -> None:
-    """GPT-6.2 drops a reasoning item when content before it is inserted or edited.
+    """From GPT-6.2 the API drops a reasoning item when content before it is inserted or edited.
 
     Deleting whole earlier items is allowed. Each replayed item must therefore
     follow only rows the request that produced it already sent, byte for byte.
@@ -203,8 +203,8 @@ async def test_replayed_reasoning_keeps_the_prefix_gpt_6_2_created_it_under(
     model = await StaticModelRouter(
         ProviderRegistry.load(PACKAGE_ROOT / "models", adapters=ADAPTER_DEFINITIONS),
         FixedClock(NOW),
-    ).resolve("astra-6-2", tenant_id="tenant-a")
-    assert model.model == "gpt-6.2-astra"
+    ).resolve("astra", tenant_id="tenant-a")
+    assert model.model == "gpt-6.3-astra"
     await planner.plan(session(), agent(), principal(), model)
     active = _second_run()
     # Every item the runtime appends is read from its recorded event (loop.py).

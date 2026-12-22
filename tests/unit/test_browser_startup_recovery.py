@@ -17,8 +17,16 @@ from agent_core.domain.browser_diagnostics import collect_browser_diagnostics
 from agent_core.domain.errors import RunCancelledError
 from agent_core.domain.runs import CancelReason
 from agent_core.runtime.cancellation import RunCancellationToken
+from agent_core.tools.browser_navigate import BrowserNavigateTool
 from tests.contract.support import NOW
-from tests.unit.test_hosted_browser_provider import CLICK, call_at, hosted_service, ready_provider
+from tests.unit.test_hosted_browser_provider import (
+    CLICK,
+    SlowAcquisitionSessions,
+    call_at,
+    hosted_service,
+    lease_ref,
+    ready_provider,
+)
 
 
 class RecoveryClock(FixedClock):
@@ -154,8 +162,7 @@ async def test_cancellation_prevents_another_acquisition(when: str) -> None:
     assert attempts == (0 if when == "before" else 1)
 
 
-@pytest.mark.parametrize("stop", ["timeout", "cancel"])
-async def test_inflight_acquisition_is_cancelled_without_retry(stop: str) -> None:
+async def test_cancelling_the_call_cancels_its_inflight_acquisition_without_retry() -> None:
     clock = RecoveryClock()
     started, closed = asyncio.Event(), asyncio.Event()
     attempts = 0
@@ -170,23 +177,72 @@ async def test_inflight_acquisition_is_cancelled_without_retry(stop: str) -> Non
             closed.set()
         raise AssertionError("unreachable")
 
-    context = (
-        replace(call_at(NOW), deadline_at=NOW + timedelta(seconds=0.05))
-        if stop == "timeout"
-        else call_at(NOW)
-    )
-
     async def run() -> None:
-        with pytest.raises(TimeoutError if stop == "timeout" else asyncio.CancelledError):
-            await BrowserStartupRecovery(clock)(acquire, context)
+        with pytest.raises(asyncio.CancelledError):
+            await BrowserStartupRecovery(clock)(acquire, call_at(NOW))
 
     task = asyncio.create_task(run())
     await started.wait()
-    if stop == "cancel":
-        task.cancel()
-    # The harness timeout must not count as the application's expected timeout.
+    task.cancel()
     await asyncio.wait_for(task, 1)
     assert closed.is_set() and attempts == 1 and not clock.sleeps
+
+
+@pytest.mark.parametrize("outcome", ["lease", "transient"])
+async def test_the_call_deadline_starts_no_attempt_but_does_not_cut_one_short(
+    outcome: str,
+) -> None:
+    """ADR-0387: the provider, not this policy, decides how long a started attempt may run."""
+
+    clock = RecoveryClock()
+    context = replace(call_at(NOW), deadline_at=NOW + timedelta(seconds=0.05))
+    lease = BrowserLease(lease_ref="lease-reference-" + "0" * 32, expires_at=NOW)
+    attempts = 0
+
+    async def acquire() -> BrowserLease:
+        nonlocal attempts
+        attempts += 1
+        # Longer, in real and in clock time, than the call that started it.
+        await asyncio.sleep(0.15)
+        clock.advance(timedelta(seconds=1))
+        if outcome == "transient":
+            raise BrowserProviderError("tool.browser.provider_unavailable", retryable=True)
+        return lease
+
+    if outcome == "lease":
+        assert await BrowserStartupRecovery(clock)(acquire, context) is lease
+    else:
+        with pytest.raises(BrowserProviderError):
+            await BrowserStartupRecovery(clock)(acquire, context)
+    assert attempts == 1 and not clock.sleeps
+
+
+async def test_a_navigation_that_timed_out_while_the_browser_started_is_met_by_that_browser() -> (
+    None
+):
+    """ADR-0387: the production failure of 2026-12-17, with the recovery policy installed."""
+
+    sessions = SlowAcquisitionSessions()
+    provider = ready_provider(sessions)
+    provider._acquire_session = BrowserStartupRecovery(RecoveryClock())
+    tool = BrowserNavigateTool(provider)
+    home = {"url": "https://example.org/home"}
+
+    # The executor ends a tool call at its timeout by cancelling it.
+    with pytest.raises(TimeoutError):
+        async with asyncio.timeout(0.05):
+            await tool.execute(home, call_at(NOW))
+    assert sessions.cancelled == 0
+
+    repeated = asyncio.create_task(tool.execute(home, call_at(NOW + timedelta(seconds=31))))
+    await asyncio.sleep(0)
+    sessions.gate.set()
+    result = await repeated
+
+    assert result.ok
+    assert sessions.calls == 1
+    await provider.close()
+    assert sessions.closes == [lease_ref(1)]
 
 
 @pytest.mark.parametrize("lost", ["acquire", "navigate", "act"])

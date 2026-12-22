@@ -143,6 +143,7 @@ final class InspectorModel: ObservableObject {
     @Published private(set) var revealedActivityID: String?
     /// Counts reveals, so choosing the same strip again scrolls to it again.
     @Published private(set) var revealCount = 0
+    @Published private(set) var selectedProgressURL: URL?
     @Published var selectedArtifactID: UUID?
     /// The correspondent the Context card shows; nil shows the latest sender.
     @Published private(set) var sender: PeopleLookup?
@@ -239,6 +240,14 @@ final class InspectorModel: ObservableObject {
         revealCount += 1
     }
 
+    func showProgress(_ url: URL) {
+        open[.chat] = true
+        chatTab = .activity
+        selectedProgressURL = url
+        revealedActivityID = nil
+        revealCount += 1
+    }
+
     /// A file chip in the transcript or a result: its preview in Artifacts.
     func openArtifact(_ id: UUID) {
         open[.chat] = true
@@ -283,6 +292,7 @@ final class InspectorModel: ObservableObject {
 /// and files open in the viewer sheet.
 struct InspectorReveal: Equatable {
     let activity: (String) -> Void
+    let progress: (URL) -> Void
     let artifact: (UUID) -> Void
     let message: (EmailMessageView) -> Void
     let attachments: () -> Void
@@ -294,6 +304,7 @@ struct InspectorReveal: Equatable {
     @MainActor
     init(_ model: InspectorModel) {
         activity = { [weak model] in model?.revealActivity($0) }
+        progress = { [weak model] in model?.showProgress($0) }
         artifact = { [weak model] in model?.openArtifact($0) }
         message = { [weak model] in model?.showMessage($0) }
         attachments = { [weak model] in model?.revealAttachments() }
@@ -382,7 +393,7 @@ enum ToolLedgerGroups {
     }
 
     /// The request's first line, shortened to a heading.
-    private static func title(of message: TimelineItem) -> String? {
+    static func title(of message: TimelineItem) -> String? {
         let line = message.text.split(whereSeparator: \.isNewline).first.map(String.init)?
             .trimmingCharacters(in: .whitespaces) ?? ""
         guard !line.isEmpty else { return nil }

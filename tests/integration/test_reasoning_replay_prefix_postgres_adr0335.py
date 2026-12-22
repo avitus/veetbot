@@ -1,12 +1,12 @@
 """A tool loop keeps its replayed reasoning on the real wire, from PostgreSQL (ADR-0335).
 
 Guards ADR-0335's first consequence end to end: "Between two steps the only
-changes before the replayed reasoning are whole items leaving." GPT-6.2 drops
-a replayed reasoning item when anything before it was inserted or edited
+changes before the replayed reasoning are whole items leaving." From GPT-6.2 the
+API drops a replayed reasoning item when anything before it was inserted or edited
 since the request that produced it, without an error.
 
 The unit suite proves the renderer and a checkpoint assembled by hand. Here a
-chat on the GPT-6.2 Astra policy runs a two-call tool loop through the durable
+chat on the shipped Astra policy runs a two-call tool loop through the durable
 worker, its conversation is persisted to and read back from the PostgreSQL
 event log (which assigns the sequences the nonces derive from), and the
 serialized Responses requests are compared as the provider would see them.
@@ -60,7 +60,7 @@ def _reasoning_then_tool(step: int, expression: str) -> list[dict[str, Any]]:
             "type": "response.completed",
             "response": {
                 "id": f"resp-{step}",
-                "model": "gpt-6.2-astra",
+                "model": "gpt-6.3-astra",
                 "status": "completed",
                 "usage": {
                     "input_tokens": 20,
@@ -153,7 +153,7 @@ async def test_only_whole_items_leave_before_the_replayed_reasoning_across_tool_
             build(
                 settings=database_settings(),
                 storage="postgres",
-                model_policy="astra-6-2",
+                model_policy="astra",
                 model_provider_overrides={"openai": provider},
                 enabled_tools=["math.calculate"],
             ) as composition,
@@ -174,7 +174,7 @@ async def test_only_whole_items_leave_before_the_replayed_reasoning_across_tool_
 
     assert run.json()["status"] == RunStatus.COMPLETED.value, run.text
     first, second, third = wire.requests
-    assert first["model"] == second["model"] == third["model"] == "gpt-6.2-astra"
+    assert first["model"] == second["model"] == third["model"] == "gpt-6.3-astra"
     # Each step replays the reasoning of the step before it, ahead of its call.
     for request, reasoning, call in (
         (second, "reasoning-1", "call-1"),

@@ -116,7 +116,7 @@ class JobMCPReads:
             or spec.deprecated
             or not spec.model_visible
             or not spec.required_scopes <= principal.scopes
-            or not _plainly_reads(spec.side_effect, spec.risk, spec.idempotency)
+            or not _plainly_reads(spec.side_effect, spec.risk, spec.recovery_idempotency)
         ):
             raise _refused()
         try:

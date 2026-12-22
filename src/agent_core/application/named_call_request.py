@@ -10,7 +10,7 @@ from agent_core.application.calling import RETENTION
 from agent_core.application.owner_request_authorization import owner_message_instruction
 from agent_core.domain.agents import Principal
 from agent_core.domain.approvals import ApprovalStatus
-from agent_core.domain.calls import same_phone_number
+from agent_core.domain.calls import owner_dial_number, same_phone_number
 from agent_core.domain.errors import NotFoundError
 from agent_core.domain.events import EventEnvelope
 from agent_core.domain.ordinary_message import message_needs_review
@@ -29,7 +29,6 @@ _FAMILY = re.compile(
     re.IGNORECASE,
 )
 _NAME = re.compile(r"[A-Z][^\W\d_]*(?:[-'\u2019][^\W\d_]+)*(?: [A-Z][^\W\d_]*){0,3}")
-_LITERAL_NUMBER = re.compile(r"\+?[\d(][\d ().-]{6,}\d")
 _DEICTIC = {"him", "her", "them", "me", "us", "it", "there", "someone", "the", "my", "that", "this"}
 
 
@@ -46,10 +45,11 @@ def requested_recipient(instruction: str) -> CallRecipient | None:
     if match is None:
         return None
     name = match["name"]
-    if _LITERAL_NUMBER.fullmatch(name):
-        return CallRecipient(None, name)
+    if literal := owner_dial_number(name):
+        return CallRecipient(None, literal)
     name, separator, number = name.partition(" at ")
-    if separator and not _LITERAL_NUMBER.fullmatch(number):
+    normalized = owner_dial_number(number) if separator else None
+    if separator and normalized is None:
         return None
     if _FAMILY.fullmatch(name):
         label = name.casefold().removeprefix("my ")
@@ -58,7 +58,7 @@ def requested_recipient(instruction: str) -> CallRecipient | None:
         label = name.casefold()
     else:
         return None
-    return CallRecipient(label, number or None)
+    return CallRecipient(label, normalized)
 
 
 def owner_instruction(event: EventEnvelope, principal: Principal) -> str:
@@ -92,21 +92,21 @@ def ordinary_call(instruction: str) -> bool:
     )
 
 
-async def confirmed_recipient(
+async def confirmed_recipient_expiry(
     uow: RepositoryUnitOfWork,
     principal: Principal,
     name: str,
     number: str,
     before: datetime,
-) -> bool:
-    """Use retained dispatch metadata, an owner-resolved card and its own source message."""
+) -> datetime | None:
+    """Return the last expiry supported by unambiguous, owner-approved call evidence."""
     dispatches = await uow.calls.list(
         principal, "dispatch", created_since=before - RETENTION, limit=65
     )
     if len(dispatches) == 65:
-        return False
+        return None
     expected = hashlib.sha256(number.encode()).hexdigest()
-    matched = False
+    latest_expiry: datetime | None = None
     for row in dispatches:
         if row.created_at > before or not row.payload.get("provider_call_id"):
             continue
@@ -114,10 +114,15 @@ async def confirmed_recipient(
         if (
             card is None
             or card.status is not ApprovalStatus.APPROVED
+            or card.resolved_at is None
+            or card.resolved_at > before
             or card.tool_name != "mcp.bland_call.start_call"
             or (card.tenant_id, card.principal_id, card.resolved_by)
             != (principal.tenant_id, principal.principal_id, principal.principal_id)
         ):
+            continue
+        expires_at = min(card.resolved_at, row.created_at) + RETENTION
+        if expires_at <= before:
             continue
         try:
             seed = await uow.events.latest_before(
@@ -137,7 +142,7 @@ async def confirmed_recipient(
         except NotFoundError:
             continue
         if recipient.number is not None and not same_phone_number(number, recipient.number):
-            return False
+            return None
         if seed.sequence != previous.seed_event_sequence or previous.parent_run_id is not None:
             continue
         calls = [
@@ -151,8 +156,8 @@ async def confirmed_recipient(
             card.arguments.get("phone_number") != number
             or row.payload.get("recipient_hash") != expected
         ):
-            return False
+            return None
         retained = await uow.calls.get(principal, "call", str(row.payload["provider_call_id"]))
         if retained is not None and not retained.payload.get("erased"):
-            matched = True
-    return matched
+            latest_expiry = expires_at if latest_expiry is None else max(latest_expiry, expires_at)
+    return latest_expiry

@@ -15,6 +15,7 @@ import stat
 import subprocess
 import sys
 import threading
+import time
 from _thread import LockType
 from collections.abc import Iterator
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -22,13 +23,16 @@ from pathlib import Path
 from typing import Any
 
 from final_cut import media
+from final_cut.catalog import CatalogStoppedError, FootageCatalog
 from final_cut.coverage import inventory_ids
 from final_cut.editor import (
     MAX_FOLDER_CLIPS,
     Editor,
+    FolderSelectionPendingError,
     FolderTooLargeError,
     InventoryTimeoutError,
     ReelSelectionPendingError,
+    preview_verified,
 )
 from final_cut.jobs import EditJobs
 from final_cut.picker import FolderPicker
@@ -36,6 +40,7 @@ from final_cut.plan import Shot, revised
 from final_cut.protocol import (
     EDITING_PROTOCOL,
     REQUEST,
+    AnalyzeRange,
     Capabilities,
     Cut,
     Excerpt,
@@ -43,8 +48,10 @@ from final_cut.protocol import (
     HighlightReel,
     Inventory,
     JobStatus,
+    ListAnalyzers,
     Recommend,
     Request,
+    RetryPublication,
     ReviewExcerpts,
     Revision,
     Select,
@@ -60,13 +67,19 @@ def dispatch(
     media_lock: LockType | None = None,
     acknowledgement: contextlib.ExitStack | None = None,
 ) -> dict[str, Any]:
+    if isinstance(request, ListAnalyzers):
+        from final_cut.video_tasks import installed
+
+        return {"tasks": installed()}
     if isinstance(request, Capabilities):
         return {
             "editing_protocol": EDITING_PROTOCOL,
             "highlight_reel": True,
+            "footage_catalog": bool(editor.catalog_host),
             "stability_screening": True,
+            "subject_sharpness": True,
         }
-    if isinstance(request, HighlightReel):
+    if isinstance(request, (HighlightReel, RetryPublication)):
         raise ValueError("Use the editing queue for this operation.")
     if isinstance(request, (Select, Inventory)):
         with picker.lock:
@@ -86,9 +99,30 @@ def dispatch(
         return _dispatch_media(editor, request)
 
 
+def excerpt_failure(exc: Exception) -> tuple[bool, str]:
+    """Describe the failed tool without exposing paths, command arguments or stderr."""
+    cause = exc.__cause__ or exc
+    timed_out = str(exc) == media.EXCERPT_TIMEOUT or isinstance(cause, subprocess.TimeoutExpired)
+    step = "Excerpt review"
+    if isinstance(cause, (subprocess.CalledProcessError, subprocess.TimeoutExpired)):
+        args = cause.cmd
+        if isinstance(args, list):
+            if args[:3] == ["nice", "-n", "10"]:
+                args = args[3:]
+            if args:
+                step = {
+                    "ffmpeg": "Media decoding or rendering",
+                    "ffprobe": "Media inspection",
+                    "whisper": "Speech analysis",
+                    "mlx_vlm.generate": "Audiovisual model",
+                }.get(Path(args[0]).name, step)
+    return timed_out, f"{step} timed out." if timed_out else f"{step} failed."
+
+
 def _dispatch_media(
     editor: Editor,
     request: Inventory
+    | AnalyzeRange
     | Recommend
     | Cut
     | Revision
@@ -99,6 +133,11 @@ def _dispatch_media(
     *,
     screened: tuple[Shot, ...] | None = None,
 ) -> dict[str, Any]:
+    if isinstance(request, AnalyzeRange):
+        from final_cut.video_tasks import run_range
+
+        with media.reply_budget("Video analysis timed out."):
+            return run_range(editor, request.grant, request.task, request.shot)
     if isinstance(request, Inventory):
         try:
             inventory = editor.inventory()
@@ -122,6 +161,7 @@ def _dispatch_media(
             }
         return {
             "editing_protocol": EDITING_PROTOCOL,
+            "footage_catalog": bool(editor.catalog_host),
             "coverage": editor.coverage.inspect(inventory),
             **inventory,
         }
@@ -180,8 +220,11 @@ def _dispatch_media(
                     ) or isinstance(exc.__cause__, (OSError, subprocess.SubprocessError))
                     if retryable and attempt < 3 and str(exc) != media.EXCERPT_TIMEOUT:
                         continue
+                    timed_out, reason = excerpt_failure(exc)
                     return {
                         "status": "excerpt_gap",
+                        "timed_out": timed_out,
+                        "reason": reason,
                         "clip": request.shot.clip,
                         "first": request.shot.first,
                         "end": request.shot.end,
@@ -366,14 +409,33 @@ def serve(editor: Editor, endpoint: Path) -> None:
         else:
             return None
         with media_lock:
-            return make_preview(
-                editor,
-                grant,
-                request,
-                lambda r, checked: _dispatch_media(editor, r, screened=checked),
-                stage,
-                stopping,
-            )
+            try:
+                retained = jobs.pending_catalog_edit(job)
+                if retained is not None:
+                    outcome, publication = retained
+                    if not editor.catalog_host or not preview_verified(
+                        editor.state / grant / outcome["version"]
+                    ):
+                        return {
+                            "stage": "The saved preview could not be verified. Start a new reel."
+                        }
+                    catalog = FootageCatalog(editor, grant, editor.catalog_host, stopping, stage)
+                    outcome["catalog_edit"] = catalog.publish_edit(publication)
+                    return outcome
+                return make_preview(
+                    editor,
+                    grant,
+                    request,
+                    lambda r, checked: _dispatch_media(editor, r, screened=checked),
+                    stage,
+                    stopping,
+                    job=job,
+                    retain_edit=lambda result, edit: jobs.retain_catalog_edit(
+                        job, grant, result, edit
+                    ),
+                )
+            except CatalogStoppedError:
+                return None
 
     @contextlib.contextmanager
     def handle_request(request: Request) -> Iterator[dict[str, Any]]:
@@ -390,6 +452,8 @@ def serve(editor: Editor, endpoint: Path) -> None:
         elif isinstance(request, HighlightReel):
             with jobs.submission(request) as receipt:
                 yield receipt
+        elif isinstance(request, RetryPublication):
+            yield jobs.retry_publication(request.grant, request.job)
         elif isinstance(request, JobStatus):
             yield jobs.status(request.grant, request.job)
         elif isinstance(request, ReviewExcerpts) or (
@@ -415,7 +479,11 @@ def serve(editor: Editor, endpoint: Path) -> None:
                 request = REQUEST.validate_json(line)
                 with handle_request(request) as result:
                     grant = getattr(request, "grant", None) or result.get("grant")
-                    if grant:
+                    # A repair reply only acknowledges queue admission. It contains no
+                    # folder data and remains accurate if the picker opens after commit.
+                    if isinstance(request, RetryPublication):
+                        self.connection.settimeout(2)
+                    elif grant:
                         lock = (
                             editor.receipt_lock
                             if isinstance(request, (HighlightReel, JobStatus))
@@ -433,7 +501,7 @@ def serve(editor: Editor, endpoint: Path) -> None:
                 # Input validation and system exceptions can contain paths or arguments.
                 message = (
                     str(exc)
-                    if type(exc) is ValueError
+                    if type(exc) is ValueError or isinstance(exc, FolderSelectionPendingError)
                     else "The Mac declined or could not complete this operation."
                 )
                 result = {"error": message}
@@ -468,16 +536,37 @@ def serve(editor: Editor, endpoint: Path) -> None:
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("action", choices=("serve", "select", "revoke", "cleanup-analysis"))
+    parser.add_argument(
+        "action", choices=("serve", "select", "revoke", "cleanup-analysis", "retry-publication")
+    )
     parser.add_argument(
         "--state", type=Path, default=Path.home() / "Library/Application Support/Veetbot/Edit"
     )
     parser.add_argument("--port", type=int, default=59381)
     parser.add_argument("--model", type=Path)
+    parser.add_argument("--catalog-host", help="Paired SSH alias for the footage catalog receiver.")
+    parser.add_argument("--grant", help="Folder grant from the editing receipt to repair.")
+    parser.add_argument("--job", help="Job from the editing receipt to repair.")
     args = parser.parse_args()
     os.umask(0o077)
     editor = Editor(args.state, args.port, args.model)
-    if args.action == "revoke":
+    editor.catalog_host = args.catalog_host
+    if args.action == "retry-publication":
+        from final_cut.connection import EditorConnectionError, exchange
+
+        if not args.grant or not args.job:
+            parser.error("A publication retry requires --grant and --job from the receipt.")
+        try:
+            request = RetryPublication(
+                operation="retry_publication", grant=args.grant, job=args.job
+            )
+            reply = exchange(editor.state / "editor.sock", request, time.monotonic() + 10)
+        except (ValueError, EditorConnectionError) as exc:
+            parser.exit(1, f"Could not request catalog publication: {exc}\n")
+        if "error" in reply:
+            parser.exit(1, f"{reply['error']}\n")
+        print(f"Catalog publication status: {reply['status']}")
+    elif args.action == "revoke":
         editor.revoke()
     elif args.action == "cleanup-analysis":
         from final_cut.stability import cleanup_analysis

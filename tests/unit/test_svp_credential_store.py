@@ -15,8 +15,14 @@ from urllib.parse import parse_qsl
 import httpx
 import pytest
 
-from svp_mcp.credential import CredentialStore, create_state_file, read_state
-from svp_mcp.errors import SvpError
+from svp_mcp.credential import (
+    CredentialStore,
+    create_state_file,
+    grant_mark,
+    read_state,
+    write_receipt,
+)
+from svp_mcp.errors import SvpError, SvpSignInEndedError
 
 NOW = 1_800_000_000.0
 SECRET = "-".join(("client", "value"))
@@ -45,7 +51,15 @@ def _file(directory: Path, state: object, mode: int = 0o600) -> Path:
 class Server:
     """A token endpoint that rotates the refresh token on every use."""
 
-    def __init__(self, *, rotate: bool = True, status: int = 200, delay: float = 0.0) -> None:
+    def __init__(
+        self,
+        *,
+        rotate: bool = True,
+        status: int = 200,
+        delay: float = 0.0,
+        error: str = "invalid_grant",
+    ) -> None:
+        self.error = error
         self.forms: list[dict[str, str]] = []
         self.rotate = rotate
         self.status = status
@@ -55,7 +69,10 @@ class Server:
         self.forms.append(dict(parse_qsl(request.content.decode("ascii"))))
         time.sleep(self.delay)
         if self.status != 200:
-            return httpx.Response(self.status, json={"error_description": "private diagnostic"})
+            return httpx.Response(
+                self.status,
+                json={"error": self.error, "error_description": "private diagnostic"},
+            )
         number = len(self.forms) + 1
         grant: dict[str, object] = {
             "access_token": f"access-{number}",
@@ -141,6 +158,55 @@ def test_a_rejected_current_token_forces_one_refresh(tmp_path: Path) -> None:
     assert len(server.forms) == 1
 
 
+def _replace(path: Path, state: dict[str, Any]) -> None:
+    """Publish a new grant the way a renewal does: a new file renamed over the old one."""
+    replacement = path.with_name("replacement.tmp")
+    replacement.write_text(json.dumps(state), encoding="utf-8")
+    os.chmod(replacement, 0o600)
+    os.replace(replacement, path)
+
+
+def test_a_warm_store_adopts_a_replaced_grant_at_its_next_read(tmp_path: Path) -> None:
+    server = Server()
+    path = _file(tmp_path, _state())
+    store = _store(path, server)
+    assert store.access_token() == "access-1"
+
+    _replace(path, _state(client_id="client-2", refresh_token="refresh-9", access_token="access-9"))
+
+    # The cached token is still live, and the grant it came from is gone.
+    assert store.access_token() == "access-9"
+    assert server.forms == []
+
+
+def test_an_unchanged_grant_is_read_once(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import svp_mcp.credential as credential
+
+    reads: list[Path] = []
+    read = credential.read_state
+
+    def counted(path: Path) -> dict[str, Any]:
+        reads.append(path)
+        return read(path)
+
+    monkeypatch.setattr(credential, "read_state", counted)
+    store = _store(_file(tmp_path, _state()), Server())
+
+    assert [store.access_token() for _ in range(3)] == ["access-1"] * 3
+    assert len(reads) == 1
+
+
+def test_a_grant_that_disappears_is_refused_not_served_from_memory(tmp_path: Path) -> None:
+    path = _file(tmp_path, _state())
+    store = _store(path, Server())
+    assert store.access_token() == "access-1"
+
+    path.unlink()
+
+    with pytest.raises(SvpError, match=r"^svp\.credential_invalid$"):
+        store.access_token()
+
+
 def test_concurrent_holders_share_one_rotation(tmp_path: Path) -> None:
     server = Server(delay=0.05)
     path = _file(tmp_path, _state(expires_at=NOW - 1))
@@ -160,17 +226,25 @@ def test_concurrent_holders_share_one_rotation(tmp_path: Path) -> None:
 
 
 @pytest.mark.parametrize(
-    ("status", "code"),
-    [(400, "svp.credential_rejected"), (503, "svp.provider_unavailable")],
+    ("status", "error", "code"),
+    [
+        # A refused grant ends the sign-in, which no retry or other request mends (ADR-0384).
+        (400, "invalid_grant", "svp.sign_in_ended"),
+        (401, "invalid_client", "svp.sign_in_ended"),
+        # A refusal of this one request leaves the sign-in standing.
+        (400, "invalid_request", "svp.provider_rejected"),
+        (403, "access_denied", "svp.provider_rejected"),
+        (503, "server_error", "svp.provider_unavailable"),
+    ],
 )
 def test_a_failed_refresh_leaves_the_grant_untouched(
-    tmp_path: Path, status: int, code: str
+    tmp_path: Path, status: int, error: str, code: str
 ) -> None:
     path = _file(tmp_path, _state(expires_at=NOW - 1))
     before = path.read_bytes()
 
     with pytest.raises(SvpError) as caught:
-        _store(path, Server(status=status)).access_token()
+        _store(path, Server(status=status, error=error)).access_token()
 
     assert str(caught.value) == code
     assert path.read_bytes() == before
@@ -247,3 +321,19 @@ def test_the_ceremony_file_is_created_private_and_never_overwritten(tmp_path: Pa
     with pytest.raises(SvpError, match=r"^svp\.credential_invalid$"):
         create_state_file(path, _state(refresh_token="refresh-2"))
     assert read_state(path)["refresh_token"] == "refresh-1"
+
+
+@pytest.mark.parametrize("renewed", [True, False], ids=["renewed-grant", "ceremony-grant"])
+def test_a_refused_grant_names_the_renewal_that_installed_it(tmp_path: Path, renewed: bool) -> None:
+    state = _state(expires_at=NOW - 1)
+    path = _file(tmp_path, state)
+    if renewed:
+        assert write_receipt(
+            path,
+            [{"attempt": "attempt-1", "renewed_at": NOW - 600.5, "grants": [grant_mark(state)]}],
+        )
+
+    with pytest.raises(SvpSignInEndedError) as caught:
+        _store(path, Server(status=400)).access_token()
+
+    assert caught.value.renewed_at == (NOW - 600.5 if renewed else None)

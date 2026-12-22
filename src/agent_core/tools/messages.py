@@ -49,11 +49,26 @@ TOOL_MESSAGES: dict[str, str] = {
         "use memory.learn with exact source evidence when available."
     ),
     "tool.output_invalid": "The tool returned data outside its declared contract.",
+    "bland.owner_request_expired": (
+        "The 30-minute permission to place this call expired. A new owner request is needed."
+    ),
+    "bland.owner_request_superseded": "A newer owner message stopped the call before dispatch.",
+    "bland.busy": "Another call is already active.",
+    "bland.dispatch_rejected": "The call was not placed.",
+    "bland.dispatch_interrupted": "The call was interrupted before it reached the provider.",
     "tool.timeout": "The tool did not finish within its allowed time.",
     "tool.internal_error": "The tool could not complete because of an internal error.",
     "tool.outcome_unknown": "The outcome of this call is unknown. Do not repeat it.",
     "tool.server_unreachable": "The tool server is unavailable. Continue without this call.",
     "tool.server_unauthorized": "The tool server rejected its credential and is unavailable.",
+    "svp.sign_in_ended": (
+        "The Scale VP sign-in has ended, so Scale VP data cannot be read. Tell the owner to "
+        "renew it in Settings, under MCP servers, with Sign in on the svp_read row."
+    ),
+    "svp.sign_in_ended_ceremony": (
+        "The Scale VP sign-in has ended, so Scale VP data cannot be read. Tell the owner it "
+        "must be renewed by running the Scale VP sign-in ceremony again on the server."
+    ),
     "final_cut.worker_update_required": (
         "The connected Mac worker and hosted editing connector need matching background-job "
         "support. Update and restart the Mac editing worker. The edit was not submitted."
@@ -292,6 +307,8 @@ TOOL_MESSAGES: dict[str, str] = {
         "from it. Call records.import instead: the owner reviews every value on an "
         "approval card before it is saved."
     ),
+    "records.owner_chat_required": "Open an owner chat to access project tables.",
+    "records.table_request_invalid": "Check the table name, row key and revision.",
     "records.invalid_arguments": (
         "An argument has an invalid shape or value; check the observed time or window "
         "edge format and the component names."

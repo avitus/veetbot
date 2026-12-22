@@ -19,7 +19,7 @@ architectural decisions; ADR-0061 records the authorization.
 The deployment page states the risk plainly: the single-server failure domain
 has "no required cloud firewall, off-host database, backup, restore rehearsal,
 monitoring, load balancer, rolling deployment, or high availability. Loss of
-the Droplet may mean unrecoverable data loss" (deployment.md:1819-1822). ADR-0046
+the Droplet may mean unrecoverable data loss" (deployment.md:2507-2510). ADR-0046
 accepted that at launch as an explicit decision, not a claim that the controls
 lack value. Milestone 15 converts "unrecoverable" into "recoverable within the
 backup window" and makes the owner aware when production degrades, and it
@@ -611,7 +611,9 @@ one failing regression at the recorded file, line and exception class, one pass
 of the identical test with the source edit, and a passing component suite with
 at least one test and no skips. Code and journal text stay out of push payloads.
 
-A claim lasts 25 minutes, with up to three attempts per case and 12 claims per
+The worker checks the released source and control suite before reserving a claim.
+Cases outside the supported components receive a disposition without consuming
+the model and sandbox quota. A claim lasts 25 minutes, with up to three attempts per case and 12 claims per
 owner in a rolling day. Failures to reach a dependency can retry after expiry.
 A newer claim fences out an old result. A release change closes the pending case.
 Draft and terminal verification receipt commit together. Inconclusive outcomes

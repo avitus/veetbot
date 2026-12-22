@@ -717,7 +717,7 @@ provider default. Parse `input_tokens_details.cache_write_tokens` into the
 normalized write class and charge it instead of ordinary input, never in
 addition. Missing write usage retains the legacy zero default.
 
-GPT-6.2 Astra shares that profile, at its own prices. From GPT-6.2 the
+GPT-6.3 Astra is the shipped Astra model (ADR-0379). From GPT-6.2 the
 Responses API also removes a replayed reasoning item from the input when
 content before it was inserted or edited since the request that produced it;
 deleting whole earlier items and appending after it are allowed. The adapter
@@ -1140,7 +1140,7 @@ set, and the narrowing is inside the profile hash, so a run's
 
 `ProviderPin.registry_version` and the `model_calls` column of the same name
 are declared as strings above with no format. The format mirrors
-`policy_version` at `policy-and-approvals.md:915` because it answers the
+`policy_version` at `policy-and-approvals.md:920` because it answers the
 same question about a different ruleset.
 
 ```text
@@ -1639,7 +1639,7 @@ renames are.
 
 `engineering-plan.md:722` defaults `ProviderReasoningItem.trust_level` to
 `TrustLevel.PLATFORM`. That is the highest trust tier in the system, and
-`policy-and-approvals.md:1120-1149` maps trust tiers to policy restrictiveness,
+`policy-and-approvals.md:1125-1154` maps trust tiers to policy restrictiveness,
 so on its face this hands model-generated content the same standing as
 platform configuration. That is backwards: reasoning is model output, and
 `AssistantMessage` correctly defaults to `TrustLevel.EXTERNAL_UNTRUSTED`.

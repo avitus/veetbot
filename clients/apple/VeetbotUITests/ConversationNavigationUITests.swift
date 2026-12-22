@@ -561,6 +561,53 @@ final class ConversationNavigationUITests: XCTestCase {
         attachEmailScreenshot("Chat right panel")
     }
 
+    func testActivityShowsProgressForAChatTaskPlan() {
+        app.launchArguments.append("--ui-testing-task-plan")
+        app.launchEnvironment["VEETBOT_UI_TEST_OPEN_SESSION"] = "00000000-0000-0000-0000-000000000123"
+        app.launchEnvironment["VEETBOT_UI_TEST_MAIN_WINDOW_FRAME"] = "1400,860"
+        app.launch()
+        XCTAssertTrue(app.staticTexts["Historical answer loaded"].waitForExistence(timeout: 10))
+        let panel = app.descendants(matching: .any)["inspector.chat"]
+        if !panel.exists { app.buttons["inspector.toggle"].click() }
+        let input = app.descendants(matching: .any)["chat.composer"]
+        input.click()
+        input.typeText("Prepare the briefing")
+        app.buttons["Send"].click()
+        XCTAssertTrue(panel.staticTexts["Prepare the briefing"].waitForExistence(timeout: 10))
+        XCTAssertTrue(panel.progressIndicators["1 of 2 steps complete"].exists)
+    }
+
+    func testReelProgressLinkOpensActivityInACollapsedPanel() throws {
+        let completionFile = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: completionFile) }
+        app.launchEnvironment["VEETBOT_UI_TEST_EDIT_COMPLETE"] = completionFile.path
+        app.launchArguments.append("--ui-testing-edit-progress")
+        app.launchEnvironment["VEETBOT_UI_TEST_OPEN_SESSION"] = "00000000-0000-0000-0000-000000000123"
+        app.launchEnvironment["VEETBOT_UI_TEST_MAIN_WINDOW_FRAME"] = "1000,800"
+        app.launch()
+        let panel = app.descendants(matching: .any)["inspector.chat"]
+        let link = app.staticTexts["Track the reel"]
+        XCTAssertTrue(link.waitForExistence(timeout: 10))
+        if panel.exists { app.buttons["inspector.hide"].click() }
+        link.click()
+        XCTAssertTrue(panel.waitForExistence(timeout: 5))
+        XCTAssertTrue(panel.descendants(matching: .any)["inspector.chat.editProgress"].exists)
+        XCTAssertTrue(panel.staticTexts["2 of 5 ranges processed"].waitForExistence(timeout: 5))
+        app.buttons["inspector.hide"].click()
+        try Data("publishing".utf8).write(to: completionFile, options: .atomic)
+        link.click()
+        XCTAssertTrue(panel.staticTexts["Completed steps"].waitForExistence(timeout: 5))
+        XCTAssertTrue(panel.staticTexts["Scanned folder"].waitForExistence(timeout: 5))
+        let savedCount = panel.staticTexts["7 clips"]
+        XCTAssertTrue(savedCount.exists)
+        XCTAssertTrue(panel.staticTexts["Saving the verified edit"].waitForExistence(timeout: 12))
+        XCTAssertTrue(panel.descendants(matching: .any)["Play verified preview"].firstMatch.exists)
+        try Data().write(to: completionFile, options: .atomic)
+        XCTAssertTrue(panel.staticTexts["Preview ready"].waitForExistence(timeout: 12))
+        XCTAssertTrue(savedCount.exists)
+        XCTAssertTrue(panel.descendants(matching: .any)["Play verified preview"].firstMatch.exists)
+    }
+
     /// The width the owner drags the panel to is kept for the next launch.
     func testPanelWidthPersistsAcrossApplicationRestart() {
         app.launchEnvironment["VEETBOT_UI_TEST_MAIN_WINDOW_FRAME"] = "1400,860"
@@ -2556,6 +2603,67 @@ final class ConversationNavigationUITests: XCTestCase {
     }
     #endif
 
+    func testSettingsStatusAndSharedControls() {
+        app.launch()
+        #if os(macOS)
+        let settings = app.buttons["sidebar.settings"]
+        XCTAssertTrue(settings.waitForExistence(timeout: 10))
+        settings.click()
+        #else
+        openSidebarDestination(identifier: "sidebar.settings")
+        #endif
+        func capture(_ name: String) {
+            let attachment = XCTAttachment(screenshot: app.screenshot())
+            attachment.name = "Settings " + name
+            attachment.lifetime = .keepAlways
+            add(attachment)
+        }
+        openSettingsGroup("connection")
+        let eye = app.buttons["settings.token.visibility"]
+        XCTAssertTrue(eye.waitForExistence(timeout: 5))
+        capture("Connection")
+        #if os(macOS)
+        // The Settings window remembers its size. At the minimum height the
+        // token row is below the fold, even though it exists in the AX tree.
+        let page = app.scrollViews["settings.detail"]
+        XCTAssertTrue(page.waitForExistence(timeout: 5))
+        for _ in 0..<6 where !page.frame.insetBy(dx: 0, dy: 8).contains(eye.frame) {
+            page.scroll(byDeltaX: 0, deltaY: -160)
+            waitForSettledFrame(of: eye, stableFor: 5)
+        }
+        XCTAssertTrue(eye.isHittable)
+        #endif
+        activate(eye)
+        XCTAssertTrue(eye.wait(for: \.label, toEqual: "Hide token", timeout: 5), eye.debugDescription)
+        activate(eye)
+
+        openSettingsGroup("mcpServers")
+        let renewal = app.buttons["mcp-servers.sign-in.svp_read"]
+        XCTAssertTrue(renewal.waitForExistence(timeout: 10))
+        let ready = app.buttons["mcp-servers.details.calendar_read"]
+        XCTAssertTrue(ready.waitForExistence(timeout: 5))
+        XCTAssertLessThan(renewal.frame.minY, ready.frame.minY)
+        capture("MCP servers")
+        activate(renewal)
+        XCTAssertTrue(app.buttons["mcp-servers.renew.confirm.svp_read"].waitForExistence(timeout: 5))
+        XCTAssertFalse(app.buttons["mcp-servers.remove.svp_read"].exists)
+        activate(app.buttons["mcp-servers.renew.cancel.svp_read"])
+
+        openSettingsGroup("integrationKeys")
+        let addKey = app.buttons["Add key"]
+        XCTAssertTrue(addKey.waitForExistence(timeout: 5))
+        activate(addKey)
+        let hasOrigin = app.textFields["integration-keys.origin"].waitForExistence(timeout: 5)
+        capture("Add key")
+        XCTAssertTrue(hasOrigin)
+        activate(app.buttons["Close sheet"].firstMatch)
+        XCTAssertTrue(app.textFields["integration-keys.origin"].waitForNonExistence(timeout: 5))
+
+        openSettingsGroup("appearance")
+        XCTAssertTrue(app.staticTexts["The quick brown fox meets a helpful bot."].waitForExistence(timeout: 5))
+        capture("Appearance")
+    }
+
     func testTaskApprovalWebsitesCanBeAddedAndRemovedInSettings() {
         app.launch()
         #if os(macOS)
@@ -2628,7 +2736,7 @@ final class ConversationNavigationUITests: XCTestCase {
         #if os(macOS)
         let confirm = app.sheets.buttons["Add website"].firstMatch
         #else
-        let confirm = app.buttons.matching(NSPredicate(format: "label == %@ AND identifier != %@", "Add website", "task-scopes.add")).firstMatch
+        let confirm = app.buttons.matching(NSPredicate(format: "label == %@ AND identifier != %@ AND identifier != %@", "Add website", "task-scopes.add", "website-access.add")).firstMatch
         #endif
         XCTAssertTrue(confirm.waitForExistence(timeout: 5))
         activate(confirm)
@@ -3961,11 +4069,15 @@ final class ConversationNavigationUITests: XCTestCase {
         XCTAssertTrue(app.staticTexts["Settings"].waitForExistence(timeout: 5))
         openSettingsGroup("websiteAccess")
 
-        let websiteAccess = app.staticTexts["Website Access"]
+        let websiteAccess = app.staticTexts["Website access"].firstMatch
         scrollUntilVisible(websiteAccess)
         XCTAssertTrue(websiteAccess.exists)
 
+        let addWebsite = app.buttons["website-access.add"]
+        XCTAssertTrue(addWebsite.waitForExistence(timeout: 5))
+        activate(addWebsite)
         let website = app.textFields["website-access.url"]
+        XCTAssertTrue(website.waitForExistence(timeout: 5))
         scrollUntilVisible(website)
         XCTAssertTrue(website.exists)
         XCTAssertFalse(app.textFields["website-access.origin"].exists)

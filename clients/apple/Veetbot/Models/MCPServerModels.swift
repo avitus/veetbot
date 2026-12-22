@@ -167,7 +167,7 @@ extension MCPServerManager: Codable {
 }
 
 /// One server as `/v1/mcp-servers` shows it. Operator rows have no URL and
-/// are read-only here.
+/// are read-only here, except that one may offer its sign-in for renewal.
 public struct MCPServerView: Codable, Identifiable, Hashable, Sendable {
     public let serverID: String
     public let url: String?
@@ -188,6 +188,10 @@ public struct MCPServerView: Codable, Identifiable, Hashable, Sendable {
     }
 
     public var usesSignIn: Bool { authentication == .signIn }
+
+    /// A built-in row whose sign-in the owner renews here and never signs out
+    /// of: the Scale VP bridge keeps its own grant (ADR-0384).
+    public var renewsSignIn: Bool { !isOwnerManaged && usesSignIn }
 
     enum CodingKeys: String, CodingKey {
         case url, access, authentication, status
@@ -257,12 +261,24 @@ struct UpdateMCPServerAccessBody: Encodable, Equatable {
     let access: MCPServerAccess
 }
 
+/// Sent only when the owner confirmed the data-use notice of a built-in
+/// server's renewal (ADR-0384).
+struct BeginMCPSignInBody: Encodable, Equatable {
+    let dataUseConfirmed: Bool
+
+    enum CodingKeys: String, CodingKey {
+        case dataUseConfirmed = "data_use_confirmed"
+    }
+}
+
 // MARK: - The sign-in callback
 
 public enum MCPSignInOutcome: Hashable, Sendable {
     case signedIn
     case failed
     case expired
+    /// The sign-in installed a grant that a later one has already replaced (ADR-0384).
+    case superseded
     case unknown(String?)
 
     init(rawValue: String?) {
@@ -270,6 +286,7 @@ public enum MCPSignInOutcome: Hashable, Sendable {
         case "signed_in": self = .signedIn
         case "failed": self = .failed
         case "expired": self = .expired
+        case "superseded": self = .superseded
         default: self = .unknown(rawValue)
         }
     }

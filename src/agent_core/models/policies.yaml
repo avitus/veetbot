@@ -9,18 +9,22 @@ model_policies:
     model: anthropic-default
   astra:
     provider: openai
-    model: gpt-6-astra
+    model: gpt-6.3-astra
+  # Retired choice (ADR-0379): chats created on it keep working on Astra.
   astra-6-2:
     provider: openai
-    model: gpt-6.2-astra
+    model: gpt-6.3-astra
   fable:
     provider: anthropic
     model: claude-fable-5-1
+  opus:
+    provider: anthropic
+    model: claude-opus-5-5
   local:
     provider: ollama
     model: local-small
 # The chat models the owner may choose in the client (ADR-0119).
-selectable_chat_policies: [astra, astra-6-2, fable, balanced]
+selectable_chat_policies: [astra, fable, balanced]
 request_defaults:
   timeout_seconds: 600
   stream_idle_seconds: 60

@@ -7,8 +7,8 @@ import hashlib
 import json
 import logging
 import re
-from collections.abc import Awaitable, Callable, Iterable
-from contextlib import AsyncExitStack, suppress
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterable
+from contextlib import AsyncExitStack, asynccontextmanager, suppress
 from dataclasses import dataclass, field, replace
 from datetime import datetime
 from math import isfinite
@@ -20,6 +20,7 @@ from agent_core.domain.agents import Principal
 from agent_core.domain.credentials import CredentialRef, SecretValue
 from agent_core.domain.errors import (
     ConflictError,
+    MCPServerUnavailableError,
     MCPTransportError,
     MCPUnauthorizedError,
     MCPUnavailableError,
@@ -63,9 +64,20 @@ from agent_core.mcp.configuration import (
     is_paired_final_cut,
 )
 from agent_core.mcp.mapping import MCPMappingReport, map_discovered_tools
+from agent_core.mcp.svp_failures import (
+    SIGN_IN_ENDED,
+    SIGN_IN_ENDED_CEREMONY,
+    refused_sign_in,
+    svp_failure,
+)
 from agent_core.ports.credentials import CredentialResolver
 from agent_core.ports.determinism import Clock, IdFactory
-from agent_core.ports.mcp import MCPAccessTokens, MCPClient, MCPClientFactory
+from agent_core.ports.mcp import (
+    MCPAccessTokens,
+    MCPClient,
+    MCPClientFactory,
+    MCPSignInRefusals,
+)
 from agent_core.ports.persistence import RepositoryUnitOfWork, UnitOfWorkFactory
 from agent_core.ports.tools import ToolRegistry
 
@@ -116,6 +128,7 @@ class _Connection:
     discovery: MCPDiscovery
     report: MCPMappingReport
     last_used_at: datetime
+    live_catalog_hash: str | None = None
     lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     withdrawn_tools: frozenset[str] = frozenset()
     available_resources: frozenset[str] | None = None
@@ -131,6 +144,7 @@ class _Connection:
 class _DisconnectedServer:
     config: MCPServerConfig
     reason_code: str
+    cleanup_pending: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -223,6 +237,7 @@ class MCPRuntime:
         access_tokens: MCPAccessTokens | None = None,
         owner_servers_enabled: bool = False,
         final_cut_socket: str | None = None,
+        sign_in_refusals: MCPSignInRefusals | None = None,
     ) -> None:
         """Share bounded preparation capacity across this runtime's sessions."""
         if not isfinite(idle_timeout_seconds) or idle_timeout_seconds <= 0:
@@ -265,6 +280,8 @@ class MCPRuntime:
         self._email_draft_interceptor = email_draft_interceptor
         # ADR-0255: owner-added rows, and the sealed sign-ins their tokens come from.
         self._access_tokens = access_tokens
+        # ADR-0384: who is told that a first-party bridge's sign-in has ended.
+        self._sign_in_refusals = sign_in_refusals
         self._owner_servers_enabled = owner_servers_enabled
         self._final_cut_socket = final_cut_socket
         self._sessions: dict[UUID, dict[str, _Connection]] = {}
@@ -277,7 +294,9 @@ class MCPRuntime:
         self._registration_owners: dict[_RegistrationKey, set[UUID]] = {}
         self._deferred_events: set[UUID] = set()
         self._pending_events: dict[UUID, list[NewEvent]] = {}
-        self._preparation_cleanup_tasks: dict[asyncio.Task[bool | None], MCPClient] = {}
+        self._preparation_cleanup_tasks: dict[
+            asyncio.Task[bool | None], tuple[MCPServerConfig, MCPClient]
+        ] = {}
 
     def _lock(self, session_id: UUID) -> asyncio.Lock:
         lock = self._locks.get(session_id)
@@ -410,6 +429,32 @@ class MCPRuntime:
             return DirectMessage(recipient, body, "connector", connector=server)
         return None
 
+    @asynccontextmanager
+    async def paired_reel(self, session_id: UUID, version: str | None) -> AsyncIterator[bool]:
+        """Lease the live editing catalog until the caller commits its receipt."""
+        connection = self._sessions.get(session_id, {}).get("final_cut")
+        if (
+            connection is None
+            or not is_paired_final_cut(connection.config, self._final_cut_socket)
+            or connection.report.catalog_hash != version
+            or not any(item.remote_name == "highlight_reel" for item in connection.report.accepted)
+        ):
+            yield False
+            return
+        async with connection.lock:
+            if self._closing or connection.closed or connection.unavailable_reason is not None:
+                yield False
+                return
+            if connection.client is None:
+                # Admission is a probe. An approved call can retry a failed handshake.
+                await self._reconnect(connection)
+            yield (
+                not self._closing
+                and not connection.closed
+                and connection.client is not None
+                and connection.live_catalog_hash == version
+            )
+
     def magicpath_catalog(self, session_id: UUID, tool_name: str) -> str | None:
         """Verify the exact remote method and endpoint pinned for this chat."""
         connection = self._sessions.get(session_id, {}).get("magicpath")
@@ -452,15 +497,12 @@ class MCPRuntime:
         with suppress(BaseException):
             task.result()
 
-    async def _close_preparation_client(self, client: MCPClient) -> None:
+    async def _close_preparation_client(self, config: MCPServerConfig, client: MCPClient) -> None:
         cleanup = asyncio.create_task(client.__aexit__(None, None, None))
-        try:
-            async with asyncio.timeout(self._connect_timeout_seconds):
-                await asyncio.shield(cleanup)
-        except BaseException:
-            self._preparation_cleanup_tasks[cleanup] = client
-            cleanup.add_done_callback(self._preparation_cleanup_finished)
-            raise
+        self._preparation_cleanup_tasks[cleanup] = (config, client)
+        cleanup.add_done_callback(self._preparation_cleanup_finished)
+        async with asyncio.timeout(self._connect_timeout_seconds):
+            await asyncio.shield(cleanup)
 
     async def _drain_preparation_cleanups(self) -> None:
         """Bound graceful draining, then stop transports before cancelling exit wrappers."""
@@ -472,8 +514,8 @@ class MCPRuntime:
             self._preparation_cleanup_finished(task)
         targets = [
             (task, client)
-            for task in pending
-            if (client := self._preparation_cleanup_tasks.get(task)) is not None
+            for task, (_, client) in self._preparation_cleanup_tasks.items()
+            if task in pending
         ]
         results = await asyncio.gather(
             *(client.force_close() for _, client in targets), return_exceptions=True
@@ -511,6 +553,7 @@ class MCPRuntime:
             client=discovered.client,
             discovery=discovered.discovery,
             report=discovered.report,
+            live_catalog_hash=discovered.report.catalog_hash,
             last_used_at=self._clock.now(),
             handshake_ms=discovered.handshake_ms,
         )
@@ -560,6 +603,11 @@ class MCPRuntime:
             if config.transport is MCPTransport.STDIO:
                 await capacity.enter_async_context(self._stdio_preparation_slots)
             await capacity.enter_async_context(self._preparation_slots)
+            if is_paired_final_cut(config, self._final_cut_socket) and any(
+                retiring == config and not task.done()
+                for task, (retiring, _) in self._preparation_cleanup_tasks.items()
+            ):
+                return _DisconnectedServer(config, "tool.server_unreachable", cleanup_pending=True)
             client: MCPClient | None = None
             entered: MCPClient | None = None
             started_at = self._clock.now()
@@ -578,14 +626,14 @@ class MCPRuntime:
                 target = entered or client
                 if target is not None:
                     with suppress(Exception):
-                        await self._close_preparation_client(target)
+                        await self._close_preparation_client(config, target)
                 return _DisconnectedServer(config, "tool.auth_failed")
             except (MCPTransportError, TimeoutError):
                 self._forget(config)
                 target = entered or client
                 if target is not None:
                     with suppress(Exception):
-                        await self._close_preparation_client(target)
+                        await self._close_preparation_client(config, target)
                 return _DisconnectedServer(config, "tool.server_unreachable")
             except BaseException as exc:
                 if isinstance(exc, Exception):
@@ -593,7 +641,7 @@ class MCPRuntime:
                 target = entered or client
                 if target is not None:
                     with suppress(BaseException):
-                        await self._close_preparation_client(target)
+                        await self._close_preparation_client(config, target)
                 raise
             try:
                 report = map_discovered_tools(
@@ -603,7 +651,7 @@ class MCPRuntime:
                 if isinstance(exc, Exception):
                     self._forget(config)
                 with suppress(BaseException):
-                    await self._close_preparation_client(entered)
+                    await self._close_preparation_client(config, entered)
                 raise
             if discovery.resources:
                 resource_name = f"mcp.{config.server_id}.read_resource"
@@ -706,6 +754,7 @@ class MCPRuntime:
                 self._unregister_session(session_id, keep=earlier)
                 raise
             connections: dict[str, _Connection] = {}
+            deferred_servers: set[str] = set()
             # Catalog generations and events commit together, in configured order (ADR-0131).
             writes: list[_Connection | tuple[str, dict[str, Any]]] = []
             try:
@@ -713,6 +762,9 @@ class MCPRuntime:
                     raise MCPUnavailableError("tool.server_unreachable")
                 for result in prepared:
                     if isinstance(result, _DisconnectedServer):
+                        if result.cleanup_pending:
+                            deferred_servers.add(result.config.server_id)
+                            continue
                         writes.append(
                             (
                                 "mcp.server.disconnected",
@@ -770,9 +822,11 @@ class MCPRuntime:
                 raise
             self._sessions.setdefault(session_id, {}).update(connections)
             self._attempted.setdefault(session_id, set()).update(
-                result.config.server_id for result in prepared
+                result.config.server_id
+                for result in prepared
+                if result.config.server_id not in deferred_servers
             )
-            if server_ids is None:
+            if server_ids is None and not deferred_servers:
                 self._prepared.add(session_id)
             self._principals[session_id] = principal
             if self._maintenance_task is None:
@@ -899,6 +953,11 @@ class MCPRuntime:
             raise MCPUnavailableError("tool.server_unreachable")
 
         async def operation() -> MCPCallResult:
+            if (
+                context.required_mcp_catalog_hash is not None
+                and context.required_mcp_catalog_hash != connection.live_catalog_hash
+            ):
+                raise MCPUnavailableError("tool.withdrawn")
             if spec.server_id in {"bland_read", "bland_call"}:
                 if self._call_interceptor is None:
                     return MCPCallResult(
@@ -1020,12 +1079,11 @@ class MCPRuntime:
             raise MCPTransportError
         return connection.client
 
-    async def _reconnect(self, connection: _Connection) -> None:
+    async def _reconnect(self, connection: _Connection) -> _DisconnectedServer | None:
         """Refresh transport availability while retaining the original advertisement."""
         replacement = await self._prepare_server(connection.session_id, connection.config)
         if isinstance(replacement, _DisconnectedServer):
-            connection.unavailable_reason = replacement.reason_code
-            return
+            return replacement
         current = {tool.remote_name: tool.spec for tool in replacement.report.accepted}
         connection.withdrawn_tools = frozenset(
             tool.remote_name
@@ -1038,6 +1096,7 @@ class MCPRuntime:
             resource.uri for resource in replacement.discovery.resources
         )
         connection.client = replacement.client
+        connection.live_catalog_hash = replacement.report.catalog_hash
         # Every handshake is recorded with its duration, including this one (ADR-0131).
         await self._event(
             connection.session_id, "mcp.server.connected", self._connected_payload(replacement)
@@ -1052,6 +1111,8 @@ class MCPRuntime:
                     "new_catalog_hash": replacement.report.catalog_hash,
                 },
             )
+
+        return None
 
     async def _invoke(
         self,
@@ -1090,9 +1151,13 @@ class MCPRuntime:
             try:
                 if connection.client is None:
                     await check_access()
-                    await self._reconnect(connection)
-                if connection.unavailable_reason is not None:
-                    return self._unavailable(connection.unavailable_reason)
+                    failure = await self._reconnect(connection)
+                    if failure is not None:
+                        if not failure.cleanup_pending:
+                            connection.unavailable_reason = failure.reason_code
+                        return self._unavailable(
+                            failure.reason_code, retryable=failure.cleanup_pending
+                        )
                 if remote_name in connection.withdrawn_tools or (
                     resource_uri is not None
                     and connection.available_resources is not None
@@ -1115,6 +1180,7 @@ class MCPRuntime:
     ) -> ToolResult:
         if connection.unavailable_reason is not None:
             return self._unavailable(connection.unavailable_reason)
+        called_at = self._clock.now()
         try:
             result = await operation()
         except MCPUnauthorizedError:
@@ -1148,12 +1214,47 @@ class MCPRuntime:
                     and is_email_server_id(connection.config.server_id)
                 ),
             )
-        return self._result(result, spec)
+        outcome = self._result(result, spec)
+        if outcome.failure is not None and outcome.failure.reason_code == SIGN_IN_ENDED:
+            await self._report_sign_in_refused(
+                connection.config, called_at, refused_sign_in(result)
+            )
+            if self._sign_in_refusals is None or not self._sign_in_refusals.renews_in_settings(
+                connection.config.server_id
+            ):
+                # Settings cannot renew it here, so the model must not send the owner there.
+                outcome = outcome.model_copy(
+                    update={
+                        "failure": outcome.failure.model_copy(
+                            update={"reason_code": SIGN_IN_ENDED_CEREMONY}
+                        )
+                    }
+                )
+        return outcome
+
+    async def _report_sign_in_refused(
+        self, config: MCPServerConfig, called_at: datetime, grant_signed_in_at: datetime | None
+    ) -> None:
+        """Have Settings show the ended sign-in; the call fails the same way if it cannot."""
+        if self._sign_in_refusals is None:
+            return
+        try:
+            await self._sign_in_refusals.sign_in_refused(
+                config.tenant_id,
+                config.server_id,
+                called_at=called_at,
+                grant_signed_in_at=grant_signed_in_at,
+            )
+        except Exception:
+            logger.exception(
+                "MCP sign-in refusal could not be recorded", extra={"server_id": config.server_id}
+            )
 
     @staticmethod
     def _non_idempotent_effect(spec: ToolSpec) -> bool:
         return (
-            spec.idempotency not in {IdempotencyClass.READ_ONLY, IdempotencyClass.IDEMPOTENT}
+            spec.recovery_idempotency
+            not in {IdempotencyClass.READ_ONLY, IdempotencyClass.IDEMPOTENT}
             and spec.side_effect is not SideEffectClass.NONE
         )
 
@@ -1239,7 +1340,8 @@ class MCPRuntime:
             },
         )
         if (
-            spec.idempotency not in {IdempotencyClass.READ_ONLY, IdempotencyClass.IDEMPOTENT}
+            spec.recovery_idempotency
+            not in {IdempotencyClass.READ_ONLY, IdempotencyClass.IDEMPOTENT}
             and spec.side_effect is not SideEffectClass.NONE
             and not safe_to_retry
         ):
@@ -1329,6 +1431,9 @@ class MCPRuntime:
             calendar_error = calendar_failure(result, spec)
             if calendar_error is not None:
                 return ToolResult(ok=False, content=[], failure=calendar_error)
+            svp_error = svp_failure(result, spec)
+            if svp_error is not None:
+                return ToolResult(ok=False, content=[], failure=svp_error)
             gmail_code = MCPRuntime._gmail_failure_code(result)
             if gmail_code == "gmail.outcome_unknown":
                 return MCPRuntime._outcome_unknown("MCP server could not determine the outcome")
@@ -1368,7 +1473,7 @@ class MCPRuntime:
                         detail="MCP server reported a normalized provider failure",
                         retryable=(
                             (
-                                spec.idempotency
+                                spec.recovery_idempotency
                                 in {IdempotencyClass.READ_ONLY, IdempotencyClass.IDEMPOTENT}
                                 or effect_status == "not_applied"
                             )
@@ -1427,6 +1532,20 @@ class MCPRuntime:
         principal: Principal,
     ) -> list[CatalogEntry]:
         await self.prepare(session_id, principal)
+        if session_id not in self._prepared:
+            # A skill catalog freezes its entries. Give retiring transports a bounded
+            # chance to settle before asking the caller to retry that snapshot.
+            pending = {
+                task
+                for task, (config, _) in self._preparation_cleanup_tasks.items()
+                if config.tenant_id == principal.tenant_id
+                and is_paired_final_cut(config, self._final_cut_socket)
+            }
+            if pending:
+                await asyncio.wait(pending, timeout=self._connect_timeout_seconds)
+            await self.prepare(session_id, principal)
+            if session_id not in self._prepared:
+                raise MCPServerUnavailableError("The editing connection is closing. Please retry.")
         candidates: dict[str, list[CatalogEntry]] = {}
         for server_id, connection in sorted(self._sessions.get(session_id, {}).items()):
             for prompt in connection.discovery.prompts:
@@ -1525,7 +1644,7 @@ class MCPRuntime:
         client = connection.client
         if client is not None:
             try:
-                await self._close_preparation_client(client)
+                await self._close_preparation_client(connection.config, client)
             except Exception as exc:
                 logger.exception(
                     "mcp_connection_close_failed",
@@ -1540,6 +1659,7 @@ class MCPRuntime:
                 )
             finally:
                 connection.client = None
+                connection.live_catalog_hash = None
 
     async def release_session_transports(self, session_id: UUID) -> None:
         """Release idle execution resources without forgetting session pins or auth state."""
@@ -1650,7 +1770,7 @@ class MCPRuntime:
             return False
         if discovered.client is not None:
             try:
-                await self._close_preparation_client(discovered.client)
+                await self._close_preparation_client(config, discovered.client)
             except Exception as exc:
                 # The catalog is already remembered; one stuck close must not stop the rest.
                 logger.warning(

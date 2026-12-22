@@ -2,12 +2,16 @@
 
 from __future__ import annotations
 
+from datetime import datetime
 from types import TracebackType
 from typing import Any, Protocol, Self
 
 from agent_core.domain.credentials import SecretValue
 from agent_core.domain.mcp import (
     MCPAuthorizationMetadata,
+    MCPBridgeRenewal,
+    MCPBridgeSignInStart,
+    MCPBridgeStatus,
     MCPCallResult,
     MCPClientRegistration,
     MCPDiscovery,
@@ -125,6 +129,63 @@ class MCPOAuthGateway(Protocol):
         *,
         refresh_token: str,
     ) -> MCPTokenGrant: ...
+
+
+class MCPBridgeSignIn(Protocol):
+    """A first-party bridge that renews its own grant (ADR-0384).
+
+    The platform holds the single-use state and the PKCE verifier and receives
+    the authorization code; the bridge exchanges it and keeps every token.
+    Failures are `MCPGrantRejectedError` or `MCPServerUnavailableError`.
+    """
+
+    async def start(
+        self, *, redirect_uri: str, client_id: str | None, state: str, challenge: str
+    ) -> MCPBridgeSignInStart: ...
+
+    async def complete(
+        self,
+        *,
+        redirect_uri: str,
+        client_id: str,
+        code: str,
+        verifier: str,
+        attempt: str,
+        not_before: datetime | None,
+    ) -> MCPBridgeRenewal:
+        """Renew under the caller's name for this attempt; only its receipt comes back.
+
+        The renewal is dated after ``not_before``, the sign-in the caller last
+        recorded, so that record only moves forward whatever the host clock says.
+        """
+        ...
+
+    async def status(self) -> MCPBridgeStatus:
+        """The renewal behind the grant in place, for a caller that missed an answer."""
+        ...
+
+
+class MCPSignInRefusals(Protocol):
+    """Where the runtime reports a first-party bridge whose grant was refused (ADR-0384)."""
+
+    async def sign_in_refused(
+        self,
+        tenant_id: str,
+        server_id: str,
+        *,
+        called_at: datetime,
+        grant_signed_in_at: datetime | None = None,
+    ) -> None:
+        """Record an ended sign-in; `called_at` is when the refused call began.
+
+        `grant_signed_in_at` is the sign-in of the refused grant, when the bridge
+        names it: the refusal is held against that sign-in alone.
+        """
+        ...
+
+    def renews_in_settings(self, server_id: str) -> bool:
+        """Whether the owner can renew this server's ended sign-in from Settings."""
+        ...
 
 
 class MCPAccessTokens(Protocol):

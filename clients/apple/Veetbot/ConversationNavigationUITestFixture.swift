@@ -12,6 +12,15 @@ enum ConversationNavigationUITestFixture {
     static let revisedPageID = "00000000-0000-0000-0000-000000000A02"
     static let revisedPage = "<!doctype html><p>Revised critical line diagram</p>"
     static let artifactSVG = #"<svg xmlns="http://www.w3.org/2000/svg" width="100" height="100"><rect width="100" height="100" fill="green"/></svg>"#
+    static let editProgressPath = "/11111111111111111111111111111111/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/progress.json"
+    static var isEditProgress: Bool { ProcessInfo.processInfo.arguments.contains("--ui-testing-edit-progress") }
+
+    static func configureEditingSessionIfRequested(_ configuration: URLSessionConfiguration) {
+        if isEditProgress && ProcessInfo.processInfo.arguments.contains(launchArgument) {
+            configuration.protocolClasses = [ConversationNavigationUITestURLProtocol.self]
+        }
+    }
+
     static var isMarkdownArtifact: Bool { ProcessInfo.processInfo.arguments.contains("--ui-testing-markdown-artifact") }
     static var isHTMLArtifact: Bool { ProcessInfo.processInfo.arguments.contains("--ui-testing-html-artifact") }
     static var artifactName: String {
@@ -503,6 +512,18 @@ private final class ConversationNavigationUITestURLProtocol: URLProtocol {
         var stagedFrames: [String] = []
         var stagedInterval = 0.01
         switch (request.httpMethod, url.path) {
+        case ("GET", ConversationNavigationUITestFixture.editProgressPath) where ConversationNavigationUITestFixture.isEditProgress:
+            let completionFile = ProcessInfo.processInfo.environment["VEETBOT_UI_TEST_EDIT_COMPLETE"]
+            let marker = completionFile.flatMap { try? String(contentsOfFile: $0, encoding: .utf8) }
+            statusCode = 200
+            switch marker {
+            case nil:
+                body = #"{"status":"running","stage":"Reviewing excerpts","done":2,"total":5,"completed_steps":[{"title":"Scanned folder","detail":"7 clips"}],"gap_count":0}"#
+            case "publishing":
+                body = #"{"status":"queued","stage":"Saving the verified edit","done":5,"total":5,"completed_steps":[{"title":"Scanned folder","detail":"7 clips"}],"gap_count":0,"version":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}"#
+            default:
+                body = #"{"status":"complete","stage":"Preview ready","done":5,"total":5,"completed_steps":[{"title":"Scanned folder","detail":"7 clips"}],"gap_count":0,"version":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}"#
+            }
         case ("GET", "/v1/calls/\(ConversationNavigationUITestFixture.callResultID)"):
             statusCode = 200
             body = Self.callResultJSON
@@ -1029,10 +1050,13 @@ private final class ConversationNavigationUITestURLProtocol: URLProtocol {
             let filePart = ProcessInfo.processInfo.arguments.contains("--ui-testing-artifact")
                 ? ",{\"type\":\"file\",\"artifact_id\":\"\(ConversationNavigationUITestFixture.artifactID)\",\"media_type\":\"\(ConversationNavigationUITestFixture.artifactMediaType)\",\"filename\":\"\(ConversationNavigationUITestFixture.artifactName)\"}"
                 : ""
+            let answer = ConversationNavigationUITestFixture.isEditProgress
+                ? "[Track the reel](http://127.0.0.1:59381\(ConversationNavigationUITestFixture.editProgressPath))"
+                : "Historical answer loaded"
             body = """
                 {"items":[
                   {"sequence":1,"role":"user","content":[{"type":"text","text":"Historical question"}]},
-                  {"sequence":2,"role":"assistant","content":[{"type":"text","text":"Historical answer loaded"}\(filePart)]}
+                  {"sequence":2,"role":"assistant","content":[{"type":"text","text":"\(answer)"}\(filePart)]}
                 ],"next_cursor":null}
                 """
         case (
@@ -1059,6 +1083,15 @@ private final class ConversationNavigationUITestURLProtocol: URLProtocol {
                 data: {"run_id":"\(Self.runID)"}
 
                 """
+        case ("GET", "/v1/runs/\(Self.runID)/events")
+        where ProcessInfo.processInfo.arguments.contains("--ui-testing-task-plan"):
+            statusCode = 200
+            body = """
+                id: 100
+                event: context.working_state.updated
+                data: {"working_state":{"objective":"Prepare the briefing","constraints":[],"tasks":[{"task_id":"collect","description":"Gather the notes","status":"completed","source_event_ids":[1],"trust_level":"platform","updated_at":"2026-12-05T12:00:00Z"},{"task_id":"write","description":"Write the briefing","status":"in_progress","source_event_ids":[1],"trust_level":"platform","updated_at":"2026-12-05T12:00:00Z"}],"established_facts":[],"open_questions":[],"next_action":null}}
+                """ + "\n\n"
+            holdOpen = true
         case ("GET", "/v1/runs/\(Self.runID)/events")
         where ProcessInfo.processInfo.arguments.contains("--ui-testing-streamed-answer"):
             statusCode = 200
@@ -1295,6 +1328,25 @@ private final class ConversationNavigationUITestURLProtocol: URLProtocol {
                 statusCode = 422
                 body = #"{"error":{"code":"schedule_validation_error","message":"The fixture rejected the schedule definition.","details":{"reason":"schedule.fixture_rejected"},"request_id":"ui-test"}}"#
             }
+        case ("GET", "/v1/mcp-servers"):
+            statusCode = 200
+            body = """
+                {"servers":[
+                    {"server_id":"calendar_read","managed_by":"operator","access":"read_only","authentication":"operator","status":"ready"},
+                    {"server_id":"svp_read","managed_by":"operator","access":"read_only","authentication":"sign_in","status":"sign_in_required"},
+                    {"server_id":"gmail_read","managed_by":"operator","access":"read_only","authentication":"operator","status":"ready"},
+                    {"server_id":"gmail_write","managed_by":"operator","access":"changes","authentication":"operator","status":"ready"},
+                    {"server_id":"gmail_send","managed_by":"operator","access":"changes","authentication":"operator","status":"ready"},
+                    {"server_id":"bland_read","managed_by":"operator","access":"read_only","authentication":"operator","status":"ready"},
+                    {"server_id":"bland_call","managed_by":"operator","access":"changes","authentication":"operator","status":"ready"},
+                    {"server_id":"docs","url":"https://docs.example/mcp","managed_by":"owner","access":"read_only","authentication":"sign_in","status":"ready"},
+                    {"server_id":"tickets","url":"https://tickets.example/mcp","managed_by":"owner","access":"changes","authentication":"sign_in","status":"ready"},
+                    {"server_id":"notes","url":"https://notes.example/mcp","managed_by":"owner","access":"changes","authentication":"sign_in","status":"ready"}
+                ]}
+                """
+        case ("GET", "/v1/integration-secrets"):
+            statusCode = 200
+            body = #"{"secrets":[]}"#
         case ("GET", "/v1/settings/models"):
             statusCode = 200
             body = Self.modelSettingsLock.withLock { Self.modelSettingsJSON }

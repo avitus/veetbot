@@ -58,6 +58,11 @@ async def _read_base(tree: SourceTree, path: str) -> str | None:
 
 async def complete_draft_diff(tree: SourceTree, draft: CodeDraft) -> list[str]:
     """A unified diff of the draft against the release, every line whole."""
+    if draft.base_release != tree.release_id:
+        message = f"The tested diff needs release {draft.base_release}."
+        if draft.proposal and draft.proposal.commit_sha:
+            message += f" Review commit {draft.proposal.commit_sha} on {draft.proposal.branch}."
+        raise CodeDraftRefusedError("code.draft_stale", message)
     lines: list[str] = []
     for path in sorted(draft.files):
         base = await _read_base(tree, path)

@@ -1,5 +1,6 @@
 """A verified account dashboard survives bare-origin navigation and its retries."""
 
+import secrets
 from datetime import timedelta
 from pathlib import Path
 
@@ -76,6 +77,7 @@ async def test_verified_entrypoint_survives_fresh_leases(tmp_path: Path, request
             run_id=RUN_ID,
             attempt_number=attempt,
             deadline_at=NOW + timedelta(minutes=1),
+            acquisition_id=secrets.token_urlsafe(32),
         )
         try:
             assert runtimes[-1].evidence_urls == [HOME]
@@ -113,6 +115,7 @@ async def test_explicit_navigation_is_not_rewritten(tmp_path: Path, suffix: str)
         run_id=RUN_ID,
         attempt_number=1,
         deadline_at=NOW + timedelta(minutes=1),
+        acquisition_id=secrets.token_urlsafe(32),
     )
     try:
         assert (await sessions.navigate(lease.lease_ref, ORIGIN + suffix)).url == ORIGIN + suffix
@@ -133,6 +136,7 @@ async def test_unconfigured_profile_keeps_bare_origin_navigation(tmp_path: Path)
         run_id=RUN_ID,
         attempt_number=1,
         deadline_at=NOW + timedelta(minutes=1),
+        acquisition_id=secrets.token_urlsafe(32),
     )
     try:
         assert (await sessions.navigate(lease.lease_ref, ORIGIN)).url == ORIGIN

@@ -52,6 +52,22 @@ async def extract_browser_session(
 
 
 class BrowserSessionControlPlane(Protocol):
+    """One isolated service's leases, each acquisition named by its caller (ADR-0387).
+
+    The caller makes `acquisition_id`, a random value only it holds, for each
+    acquisition. Releasing it takes that name's hold off the lease it was
+    answered with, closing the lease once no other name holds it, and keeps an
+    acquisition of that name still in flight from publishing one.
+    `issued_under` is the instance token the caller last heard from when it
+    sent the name: an unknown name sent under the instance now answering held
+    nothing and is answered as released; one sent under any other, or under
+    none known, may have held a lease another instance saw, so its save is
+    reported as unconfirmed.
+    """
+
+    @property
+    def serving_instance(self) -> str | None: ...
+
     async def acquire(
         self,
         profile_id: UUID,
@@ -61,7 +77,12 @@ class BrowserSessionControlPlane(Protocol):
         run_id: UUID,
         attempt_number: int,
         deadline_at: datetime,
+        acquisition_id: str,
     ) -> BrowserLease: ...
+
+    async def release_acquisition(
+        self, acquisition_id: str, *, issued_under: str | None = None
+    ) -> None: ...
 
     async def navigate(self, lease_ref: str, url: str) -> BrowserSessionPage: ...
 
@@ -110,3 +131,7 @@ class BrowserAuthenticationControlPlane(Protocol):
         ceremony_id: UUID,
         principal: Principal,
     ) -> BrowserAuthenticationView: ...
+
+
+# The response header naming the service instance that answered (ADR-0387).
+BROWSER_INSTANCE_HEADER = "X-Veetbot-Browser-Instance"

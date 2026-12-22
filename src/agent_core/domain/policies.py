@@ -173,6 +173,7 @@ class StandingAuthorization(BaseModel):
     # which use of the grant this was, and the approval view of the action.
     dispatch_constraint: BrowserDispatchConstraint | None = None
     owner_call_brief: str | None = Field(default=None, max_length=4000, repr=False)
+    owner_call_expires_at: datetime | None = None
     use_ordinal: int | None = Field(default=None, ge=1)
     authorization_view: dict[str, Any] | None = None
 
@@ -180,6 +181,8 @@ class StandingAuthorization(BaseModel):
     def allowed_authority_has_auditable_evidence(self) -> StandingAuthorization:
         if self.allowed and (self.authorization_kind is None or self.authorization_ref is None):
             raise ValueError("allowed standing authority requires audit evidence")
+        if (self.owner_call_brief is None) != (self.owner_call_expires_at is None):
+            raise ValueError("an explicit call brief requires its consent deadline")
         if not self.allowed and (
             self.dispatch_constraint is not None
             or self.owner_call_brief is not None
@@ -202,12 +205,15 @@ class AuthorizationTurn(BaseModel):
 
     newest_user_trust: TrustLevel
     tool_names: frozenset[str] = frozenset()
+    # ADR-0386: only the executor's pinned read classifications count.
+    read_only_tools: frozenset[str] = frozenset()
     # ADR-0213: the owner's own words anywhere in the conversation, and whether
     # any earlier or current item came from outside the owner.
     owner_texts: tuple[str, ...] = ()
     conversation_untrusted: bool = False
     # ADR-0363: the executor checked the chat's sources for this mailbox operation.
     private_mailbox_server: str | None = None
+    project_table_sources_only: bool = False
     # A contextual risk flagged by a tool.call in this owner turn can only restrict consent.
     review_effects: frozenset[SideEffectClass] = frozenset()
 

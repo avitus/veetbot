@@ -53,7 +53,34 @@ struct ChatInspectorPanel: View {
 
     @ViewBuilder
     private func activity(groups: [ToolLedgerGroup], calls: Int) -> some View {
-        InspectorSection(title: "Now") {
+        let jobs = ConversationEditJob.collect(from: state.activityTimeline)
+        if let job = jobs.first(where: { $0.id == inspector.selectedProgressURL }) ?? jobs.last {
+            VStack(alignment: .leading, spacing: VeetSpace.s2) {
+                Text("Editing on this Mac").veetType(.label)
+                if jobs.count > 1 {
+                    Picker("Editing task", selection: Binding(get: { job.id }, set: inspector.showProgress)) {
+                        ForEach(Array(jobs.enumerated()), id: \.element.id) { index, item in
+                            Text("\(index + 1). \(item.title)").tag(item.id)
+                        }
+                    }
+                    .labelsHidden().pickerStyle(.menu)
+                } else if job.title != "Editing on this Mac" {
+                    Text(job.title).veetType(.ui, weight: .semibold)
+                }
+                EditJobProgressView(receipt: job.receipt)
+                    .id(job.id)
+            }
+            .inspectorCard()
+            .id("editing-progress")
+            .accessibilityElement(children: .contain)
+            .accessibilityIdentifier("inspector.chat.editProgress")
+        }
+        if let plan = state.workingState, !plan.tasks.isEmpty {
+            InspectorSection(title: "Task progress") {
+                TaskPlanProgressView(state: plan)
+            }
+        }
+        InspectorSection(title: "Chat run") {
             InspectorRunCard(
                 summary: InspectorRunSummary.chat(
                     runStatus: state.runStatus,
@@ -66,13 +93,15 @@ struct ChatInspectorPanel: View {
                         reasoningTitle: state.reasoningTitle
                     )
                 ),
-                facts: [("Tool calls", "\(calls)")]
+                facts: [("Tool calls", "\(calls)")],
+                showsIndeterminateProgress: state.workingState?.tasks.isEmpty ?? true
             )
             .accessibilityIdentifier("inspector.chat.run")
         }
-        if let workingState = state.workingState {
+        if let workingState = state.workingState,
+           workingState.tasks.isEmpty || !workingState.establishedFacts.isEmpty || workingState.nextAction != nil {
             InspectorSection(title: "Working notes") {
-                WorkingStateDetails(state: workingState)
+                WorkingStateDetails(state: workingState, includesPlan: workingState.tasks.isEmpty)
                     .inspectorCard()
                     .accessibilityElement(children: .contain)
                     .accessibilityIdentifier("inspector.chat.notes")
@@ -119,7 +148,12 @@ struct ChatInspectorPanel: View {
     /// moment. The jump is not animated: after an animated scroll macOS 26
     /// hit-tests the old positions (see EmailThreadScreen's reply jump).
     private func reveal(in groups: [ToolLedgerGroup], _ proxy: ScrollViewProxy) {
-        guard inspector.chatTab == .activity, let id = inspector.revealedActivityID,
+        guard inspector.chatTab == .activity else { return }
+        if inspector.revealedActivityID == nil, inspector.selectedProgressURL != nil {
+            DispatchQueue.main.async { proxy.scrollTo("editing-progress", anchor: .top) }
+            return
+        }
+        guard let id = inspector.revealedActivityID,
             let group = ToolLedgerGroups.group(containing: id, in: groups)
         else { return }
         DispatchQueue.main.async { proxy.scrollTo(group.id, anchor: .top) }
