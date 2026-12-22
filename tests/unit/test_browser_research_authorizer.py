@@ -305,6 +305,146 @@ async def test_owner_script_and_table_read_keep_navigation_for_a_whole_collectio
         assert result.authorization_view["element_name"] == f"Volume {index}"
 
 
+@pytest.mark.parametrize(
+    ("kind", "allowed"),
+    [("placeholder_link", True), ("typing", False), ("unknown_button", False)],
+)
+async def test_saving_what_was_read_keeps_only_navigation_for_the_next_entry(
+    kind: str, allowed: bool
+) -> None:
+    """A collection is read and saved in turns. A save, including one refused for
+    its arguments before it ran, puts nothing into the page, so the next entry's
+    link stays open while typing and unknown buttons still ask (ADR-0386)."""
+    from unittest.mock import Mock
+
+    from agent_core.tools.executor import _active_turn_facts
+    from agent_core.tools.project_tables import ProjectTableTool
+    from agent_core.tools.sandbox_run_code import SandboxRunCodeTool
+    from tests.unit.test_active_turn_facts import call, checkpoint, user
+
+    source = checkpoint(
+        user("Get every entry and add them to the database."),
+        call("tool.call", {"name": "records.read_table", "arguments": {}}, 0),
+        call("tool.call", {"name": "records.write_table", "arguments": {}}, 1),
+        call("sandbox.run_code", {}, 2),
+    )
+    for write in (False, True):
+        spec = ProjectTableTool(Mock(), Mock(), owner(), write=write).spec
+        source.pinned_tool_specs[spec.name] = spec
+    source.pinned_tool_specs["sandbox.run_code"] = SandboxRunCodeTool.spec
+
+    page = snapshot(
+        role={"placeholder_link": "link", "typing": "textbox", "unknown_button": "button"}[kind],
+        name="Volume 2",
+        facts=BrowserElementFacts(field_kind=BrowserFieldKind.TEXT)
+        if kind == "typing"
+        else BrowserElementFacts(
+            field_kind=BrowserFieldKind.NONE,
+            inert_link=True,
+            link_target=BrowserTargetFacts(same_origin=False),
+        )
+        if kind == "placeholder_link"
+        else None,
+    )
+    h = await harness(page=page, with_grant=False)
+    principal = owner().model_copy(update={"scopes": {"browser.profile.read", "approval.resolve"}})
+    current = run()
+    async with h.uow_factory() as uow:
+        await uow.runs.create(current)
+        seed = await uow.events.append(
+            NewEvent(
+                session_id=SESSION,
+                run_id=RUN,
+                event_type="user.message.created",
+                actor_type="principal",
+                actor_id=principal.principal_id,
+                payload={"content": "Get every entry and add them to the database."},
+            )
+        )
+    action = proposed()
+    if kind == "typing":
+        action = proposed(
+            {
+                "kind": "type",
+                "expected_revision": "revision-7",
+                "ref": "revision-7:0",
+                "value": "saved value",
+            }
+        )
+    result = await BrowserResearchAuthorizer(
+        bookkeeping_owner=owner(),
+        provider=h.provider,
+        uow_factory=h.uow_factory,
+        policy=h.policy,
+        now=lambda: WHEN,
+    ).authorize(
+        action=action,
+        decision=decision(),
+        principal=principal,
+        run=current.model_copy(update={"seed_event_sequence": seed.sequence}),
+        agent_version=current.agent_version,
+        action_deadline=WHEN + timedelta(seconds=30),
+        turn=_active_turn_facts(source),
+    )
+    assert result.allowed is allowed, result.reason_code
+    if allowed:
+        assert result.dispatch_constraint is not None
+        assert result.dispatch_constraint.navigation_only
+    else:
+        assert result.reason_code == "browser.research.turn_not_browser_only"
+
+
+@pytest.mark.parametrize("opened_by", ["principal", "scheduler"])
+async def test_the_owners_reply_in_a_scheduled_chat_can_open_links_after_a_script(
+    opened_by: str,
+) -> None:
+    """ADR-0389: who wrote the request decides, not who started the chat. The
+    schedule's own run keeps the narrower rule ADR-0386 gave it."""
+    from tests.unit.test_browser_task_grant_authorizer import PROFILE
+
+    h = await harness(
+        page=snapshot(role="link", name="34m"),
+        metadata={"browser_profile_id": str(PROFILE), "schedule_id": str(UUID(int=9))},
+        with_grant=False,
+    )
+    principal = owner().model_copy(update={"scopes": {"browser.profile.read", "approval.resolve"}})
+    current = run()
+    async with h.uow_factory() as uow:
+        await uow.runs.create(current)
+        seed = await uow.events.append(
+            NewEvent(
+                session_id=SESSION,
+                run_id=RUN,
+                event_type="user.message.created",
+                actor_type=opened_by,
+                actor_id=principal.principal_id,
+                payload={"content": "What is new in my feed?"},
+            )
+        )
+    result = await BrowserResearchAuthorizer(
+        bookkeeping_owner=owner(),
+        provider=h.provider,
+        uow_factory=h.uow_factory,
+        policy=h.policy,
+        now=lambda: WHEN,
+    ).authorize(
+        action=proposed(),
+        decision=decision(),
+        principal=principal,
+        run=current.model_copy(update={"seed_event_sequence": seed.sequence}),
+        agent_version=current.agent_version,
+        action_deadline=WHEN + timedelta(seconds=30),
+        turn=AuthorizationTurn(
+            newest_user_trust=TrustLevel.USER,
+            tool_names=frozenset({"browser.observe", "sandbox.run_code"}),
+        ),
+    )
+    assert result.allowed is (opened_by == "principal"), result.reason_code
+    if result.allowed:
+        assert result.dispatch_constraint is not None
+        assert result.dispatch_constraint.navigation_only
+
+
 @pytest.mark.parametrize("page_kind", ["unknown_button", "card", "older_service"])
 @pytest.mark.parametrize("mixed_read", [True, False])
 async def test_a_navigation_refusal_is_stored_in_words_an_earlier_release_reads(
@@ -369,7 +509,6 @@ async def test_a_navigation_refusal_is_stored_in_words_an_earlier_release_reads(
         turn=AuthorizationTurn(
             newest_user_trust=TrustLevel.USER,
             tool_names=frozenset(names),
-            read_only_tools=frozenset({"records.read"}),
         ),
     )
     expected = "turn_not_browser_only" if mixed_read else "link_outside_prefix"

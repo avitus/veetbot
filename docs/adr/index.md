@@ -61,6 +61,7 @@ title: Architecture Decisions
 - [ADR-0386: Keep navigation available during an owner’s read-only request (Proposed)](0386-owner-read-navigation.md)
 - [ADR-0387: A started browser acquisition outlives the tool call that began it (Proposed)](0387-acquisition-outlives-its-tool-call.md)
 - [ADR-0388: The account shown decides when a page never goes quiet (Accepted)](0388-account-decides-on-a-busy-page.md)
+- [ADR-0389: Contained actions follow the owner's request (Proposed)](0389-contained-actions-follow-the-owners-request.md)
 
 ADRs record deliberate architectural decisions. They are canonical Markdown. A
 material architectural change requires a new ADR; requirements in the

@@ -250,9 +250,10 @@ by the detailed-design document the routing table in `AGENTS.md` names.
   makes through `agent_core.execution.tool_sdk` re-enters the ordinary tool
   pipeline over the sandbox bridge.
 - One approval can cover a request: `agent_core.application.browser_request_grants`
-  (ADR-0302), `script_request_grants` (ADR-0342) and `job_request_grants`
-  (ADR-0344) each authorize later actions of one kind until the run ends or
-  reads the owner's next message.
+  (ADR-0302) and `job_request_grants` (ADR-0344) each authorize later actions of
+  one kind until the run ends or reads the owner's next message.
+  `script_request_grants` starts a script in the owner's own turn without a card
+  (ADR-0342 decision 14).
 - `agent_core.domain.pending_inputs` and the runtime's step boundary let a
   follow-up message steer the run already working behind
   `AGENT_RUN_STEERING_ENABLED` (ADR-0324), and

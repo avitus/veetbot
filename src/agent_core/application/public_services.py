@@ -184,7 +184,6 @@ from agent_core.domain.runs import (
     RunStatus,
 )
 from agent_core.domain.script_request_grants import (
-    SCRIPT_REQUEST_GRANT_CREATED_EVENT,
     SCRIPT_REQUEST_GRANT_DURATION,
 )
 from agent_core.domain.sessions import (
@@ -2584,7 +2583,9 @@ class PublicApprovalService:
                 or not run_allows_job_request_grant(run, session, principal)
             ):
                 raise _request_grant_unavailable(approval_id)
-            created_event = SCRIPT_REQUEST_GRANT_CREATED_EVENT
+            # A script card approves only its script. An earlier release would read
+            # its grant event as permission for later ones (ADR-0342 decision 14).
+            created_event: str | None = None
             if isinstance(offer, MagicPathRequestGrantOffer):
                 if await magicpath_login(uow, principal) != offer.signed_in_at:
                     raise _request_grant_unavailable(approval_id)
@@ -2638,10 +2639,10 @@ class PublicApprovalService:
         principal: Principal,
         run: Run,
         approval_id: UUID,
-        created_event: str,
+        created_event: str | None,
         grant: dict[str, object],
     ) -> UUID | None:
-        """Record an applied allow-for-request and its grant in the caller's
+        """Record an applied allow-for-request and any grant in the caller's
         unit of work, and resume the run that waited on it. Returns the run to
         dispatch once that unit of work has committed."""
 
@@ -2650,6 +2651,8 @@ class PublicApprovalService:
             "resolution": ApprovalResolutionType.APPROVE_FOR_REQUEST.value,
         }
         for event_type, payload in (("approval.resolved", resolved), (created_event, grant)):
+            if event_type is None:
+                continue
             await uow.events.append(
                 NewEvent(
                     session_id=run.session_id,

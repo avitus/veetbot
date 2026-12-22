@@ -4,6 +4,7 @@ import asyncio
 from collections.abc import AsyncIterator
 from dataclasses import replace
 from importlib.resources import files
+from pathlib import Path
 from typing import Any, cast
 
 import pytest
@@ -26,7 +27,7 @@ from agent_core.execution.manager import SandboxManager
 from agent_core.tools.artifact_build import ArtifactBuildTool
 from agent_core.tools.artifact_read_guide import ArtifactReadGuideTool
 from agent_core.tools.registry import StaticToolRegistry
-from tests.contract.support import tool_context
+from tests.contract.support import networked_sandbox, tool_context
 from tests.integration.m2_support import memory_settings
 from tests.unit.test_artifact_export_content import _RecordingWriter
 from tests.unit.test_web_tools import FakeWebProvider
@@ -68,12 +69,32 @@ def turns() -> list[ScriptedTurn]:
     ]
 
 
+async def test_a_build_after_an_outside_read_needs_no_card_while_the_sandbox_is_offline() -> None:
+    async with build(
+        settings=memory_settings(),
+        script=FakeModelScript(turns=turns()),
+        enabled_tools=["web.search", "artifact.read_guide", "artifact.build"],
+        web_search_provider_override=FakeWebProvider(),
+    ) as composition:
+        run_id = await composition.runs.submit("Create the infographic.")
+        assert await composition.approvals.list_pending(run_id=run_id) == []
+        assert (await composition.runs.get(run_id)).status is RunStatus.COMPLETED
+        assert len(cast(FakeExecutionEnvironment, composition.sandbox.adapter).commands) == 1
+        [use] = [
+            event.payload
+            for event in await composition.runs.events(run_id)
+            if event.event_type == "tool.call.authorized" and "authorization_kind" in event.payload
+        ]
+    assert use["authorization_kind"] == "owner_chat_script"
+
+
 async def test_one_approval_survives_empty_workspace_and_attaches_before_cleanup(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     script = FakeModelScript(turns=turns())
     async with build(
-        settings=memory_settings(),
+        # ADR-0389: the card remains where the run's sandbox has a network.
+        settings=replace(memory_settings(), config_dir=networked_sandbox(tmp_path)),
         script=script,
         enabled_tools=["web.search", "artifact.read_guide", "artifact.build"],
         web_search_provider_override=FakeWebProvider(),
@@ -143,9 +164,9 @@ async def test_one_approval_survives_empty_workspace_and_attaches_before_cleanup
         assert len(adapter.commands) == 1
 
 
-async def test_denied_build_never_stages_or_executes() -> None:
+async def test_denied_build_never_stages_or_executes(tmp_path: Path) -> None:
     async with build(
-        settings=memory_settings(),
+        settings=replace(memory_settings(), config_dir=networked_sandbox(tmp_path)),
         script=FakeModelScript(turns=turns()),
         enabled_tools=["web.search", "artifact.read_guide", "artifact.build"],
         web_search_provider_override=FakeWebProvider(),
