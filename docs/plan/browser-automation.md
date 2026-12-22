@@ -594,13 +594,12 @@ leaves the request running, and the attempt's next call waits for that request
 instead of sending another. The provider ends it when the run ends, when
 another attempt needs the profile, and sixty seconds after it started, which
 fails as retryable `tool.browser.provider_unavailable`; a lease that arrives
-unclaimed is released with the run by its acquisition's name, or, when the
-service took no name, left to its expiry, since that image hands a resumed
-worker of the same attempt the same reference, and one that would expire within the
-call that claims it is replaced. A kept acquisition that failed, or whose lease
-expired unclaimed, holds nothing. A session that switches profiles keeps the
-provider it left reachable by upkeep, run release and close until that
-provider has closed its lease and reported every save it owes.
+unclaimed is released with the run by its acquisition's name, and one that
+would expire within the call that claims it is replaced. A kept acquisition
+that failed, or whose lease expired unclaimed, holds nothing. A session that
+switches profiles keeps the provider it left reachable by upkeep, run release
+and close until that provider has closed its lease and reported every save it
+owes.
 
 Every hosted browser is headed and shares one container, so the service
 admits at most three at once (ADR-0145): each lease and each remote ceremony
@@ -645,48 +644,43 @@ profile bytes, however late the close arrives.
 
 Each lease has its own reference, derived from a random value and the lease's
 scope, so a close retried after its acknowledgement was lost never closes a
-later lease of the same run attempt. Each acquisition may carry a name, a
-random `acquisition_id` that only its caller holds, which the service records on
-the lease it answers with. A caller whose acquisition answer never arrived holds
-no reference; once that attempt's run has ended or given the provider up, it
-releases the acquisition by its name. The service closes only the lease that name
-holds (an acquisition that joins a live lease is one more name holding it, the
-lease closing once the last is released, and an unnamed one leaves no name
-holding it and keeps the page by its reference, so no later name's release
-closes it; a release that names, as `keep_lease_ref`, the
-lease its caller still uses only takes the name's hold off that lease) and answers once
-that close has finished. A close saves the profile only if some operation used
-the lease, and answers `409 tool.browser.profile_not_saved`, as does a retry of
-it for two hours from the stop, however many other saves fail meanwhile, when
-that save failed or missed its deadline; the retry is told only by a worker
-sending `X-Veetbot-Browser-Close-Outcome: 1`, and an older worker's retry is
-answered as closed. To that worker only a close on record as kept confirms a
-save, never a used browser expiry or revocation stopped unsaved, and a release
-of a name the instance has not seen is answered as not saved unless its
-`issued_under` is the token that instance sends in `X-Veetbot-Browser-Instance`,
-which changes when it forgets, once its two hours are over, one of its at most
-4,096 owned, admitted names (a new name past that bound is refused, retryably),
-and a worker told `404` by a rolled-back image reports a name it sent under a
-token as not saved, as it does a close answered by an image that names no
-instance once it has heard one; a close with no record, as after a restart, is answered as not saved. A repeat of a
-named acquisition may carry, as `issued_under`, the token last heard before the
-name was first sent, and an instance that never saw the name refuses it
-unless the token is its own, while the worker keeps that name owed, since the
-lost first answer may have published a lease elsewhere; a repeated release keeps the name no longer than
-two hours from its first release. A repeat of an acquisition name still in flight is
-answered `503`. A
-refusal worth retrying, such as a browser that never started, is answered `503`. Expiry and revocation stop
-a browser, unsaved, through the same tracked close; an acquisition of that name still in flight publishes
-none, and an unknown name sent under the answering instance is answered as released. At most 256 releases are
-remembered, each for its hour and never displaced: past that, a release of a
-name the service never admitted is answered `503` and stays owed, while an
-admitted name is closed, fenced and told its outcome. A lease answers to at
-most 32 names, all kept for reporting a failed save, and a worker reports a
-release it gives up on after two hours unanswered as not saved. A browser that has not started in sixty seconds is
-stopped and its acquisition fails as retryable (ADR-0387). The service owns
-the shutdown of a browser that published no lease, so a cancelled acquisition
-never cuts it short, and revocation waits for it. The orchestration caller can
-never upload, download, or name a filesystem path for profile material.
+later lease of the same run attempt. Each acquisition carries a name, a random
+`acquisition_id` that only its caller holds, which the service records on the
+lease it answers with. A caller whose acquisition answer never arrived holds no
+reference; once that attempt's run has ended or given the provider up, it
+releases the acquisition by its name. The service closes only the lease that
+name holds (an acquisition that joins a live lease is one more name holding it,
+the lease closing once the last is released) and answers once that close has
+finished. A close saves the profile only if some operation used the lease, and
+answers `409 tool.browser.profile_not_saved`, as does a retry of it for two
+hours from the stop, however many other saves fail meanwhile, when that save
+failed or missed its deadline. Only a close on record as kept confirms a save,
+never a used browser expiry or revocation stopped unsaved, and a release of a
+name the instance has not seen is answered as not saved unless its
+`issued_under` is the token that instance sends in
+`X-Veetbot-Browser-Instance`, which changes when it forgets, once its two hours
+are over, one of its at most 4,096 owned, admitted names (a new name past that
+bound is refused, retryably); a close with no record, as after a restart, is
+answered as not saved. A repeat of a named acquisition may carry, as
+`issued_under`, the token last heard before the name was first sent, and an
+instance that never saw the name refuses it unless the token is its own, while
+the worker keeps that name owed, since the lost first answer may have published
+a lease elsewhere; a repeated release keeps the name no longer than two hours
+from its first release. A repeat of an acquisition name still in flight is
+answered `503`. A refusal worth retrying, such as a browser that never started,
+is answered `503`. Expiry and revocation stop a browser, unsaved, through the
+same tracked close; an acquisition of that name still in flight publishes none,
+and an unknown name sent under the answering instance is answered as released.
+At most 256 releases are remembered, each for its hour and never displaced:
+past that, a release of a name the service never admitted is answered `503` and
+stays owed, while an admitted name is closed, fenced and told its outcome. A
+lease answers to at most 32 names, all kept for reporting a failed save, and a
+worker reports a release it gives up on after two hours unanswered as not
+saved. A browser that has not started in sixty seconds is stopped and its
+acquisition fails as retryable (ADR-0387). The service owns the shutdown of a
+browser that published no lease, so a cancelled acquisition never cuts it
+short, and revocation waits for it. The orchestration caller can never upload,
+download, or name a filesystem path for profile material.
 
 Revocation first persists the encrypted revocation fence and then synchronously
 closes every live runtime for that profile. New operations fail from the fence
@@ -1090,14 +1084,16 @@ watched for at least three seconds longer than the control's page, each from its
 it keeps looking until then, a form or a move away there ends `session_signed_out`, and too
 little time left ends `session_unconfirmed`. A new document on the signed-in copy restarts
 its age. A configured site definition neither waits
-nor looks again (ADR-0297). A fetch or XHR event stream with HTTP 200 and media
+nor looks again (ADR-0297). Its signed-in copy waits at most three seconds for
+its requests, then is read until the configured account shows; its control keeps
+the full wait (ADR-0388). A fetch or XHR event stream with HTTP 200 and media
 type `text/event-stream` instead counts as established when its response
 headers arrive (ADR-0147); its continuing body does not hold the wait open.
 The media type is case-insensitive and may have parameters. An unanswered
 stream, another status or media type, and every ordinary application request
 still wait for completion. A visible sign-in challenge, disallowed origin, or path
 outside the confirmed page is already negative evidence; background work on
-that signed-out page does not hold verification open. A possible signed-in
+that signed-out page does not hold verification open. Without a site definition, a possible signed-in
 page whose application requests never settle fails verification at the
 overall deadline. Request listeners are removed on every
 exit, including cancellation; no request URL or content becomes a diagnostic.
@@ -2304,7 +2300,11 @@ remote sign-in compare isolated signed-in and empty-session loads. A configured
 site must show the intended account and protected state only in the signed-in
 load. Stored configured sessions undergo another protected-page and account
 check within the configured verification budget (30 seconds by default), clamped
-to the remaining lease lifetime, before lease publication. The enclosing tool/run
+to the remaining lease lifetime, before lease publication. This lease check, like the
+signed-in copy of a sign-in, waits at most three seconds for the page's requests. If some are still open, the page is
+read until it shows the exact ready and account evidence, and a sign-in or security
+challenge, another path or another origin refuses it; the budget still bounds the
+whole check. The signed-out control keeps the full wait (ADR-0388). The enclosing tool/run
 deadlines still apply. Wrong accounts and public-page matches fail closed.
 Lease startup and protected-page verification reserve capacity and exclude other
 acquisitions for that profile without holding the service-wide admission lock.

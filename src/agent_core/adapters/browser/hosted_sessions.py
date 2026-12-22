@@ -87,14 +87,6 @@ class BrowserSessionObservation(BrowserObservation):
         return BrowserSnapshot(observation=observation, facts=self.facts)
 
 
-class _RequestNotTakenError(BrowserProviderError):
-    """The service answered 400 or 404: it did nothing with the request."""
-
-    def __init__(self, status: int) -> None:
-        super().__init__("tool.browser.provider_unavailable", retryable=False)
-        self.status = status
-
-
 # An acquisition may take as long as the worker waits for it, a browser start
 # of up to sixty seconds and its verification included, so its read timeout
 # outlasts the client's ordinary one; the worker's own ceiling ends it first.
@@ -120,9 +112,6 @@ class HostedBrowserSessionControlPlane:
         self._serving_instance: str | None = None
         # The token last heard before each name was first sent (ADR-0387).
         self._first_sent_under: OrderedDict[str, str | None] = OrderedDict()
-        # Leases an image naming no instance issued: its own close of one is
-        # taken as it always was, whatever token other work heard (ADR-0387).
-        self._issued_unnamed_instance: OrderedDict[str, None] = OrderedDict()
 
     @property
     def serving_instance(self) -> str | None:
@@ -143,7 +132,6 @@ class HostedBrowserSessionControlPlane:
         payload: Mapping[str, object],
         response_model: type[BaseModel] | None,
         idempotency_key: str | None = None,
-        answered_under: list[str | None] | None = None,
         read_seconds: float | None = None,
     ) -> BaseModel | None:
         """Send once, admit bounded diagnostics, and preserve JSON or streamed result semantics."""
@@ -159,8 +147,6 @@ class HostedBrowserSessionControlPlane:
             "Content-Type": "application/json",
             "X-Veetbot-Browser-Region-Coverage": "2",
             "X-Veetbot-Browser-Read-Navigation": "1",
-            # It reports a failed save once and never retries it (ADR-0387).
-            "X-Veetbot-Browser-Close-Outcome": "1",
         }
         if has_browser_progress_listener():
             headers["Accept"] = PROGRESS_MEDIA_TYPE
@@ -184,8 +170,6 @@ class HostedBrowserSessionControlPlane:
             ) as response:
                 status = response.status_code
                 instance = response.headers.get(BROWSER_INSTANCE_HEADER)
-                if answered_under is not None:
-                    answered_under.append(instance or None)
                 if instance:
                     # The instance that answered, sent with each name (ADR-0387).
                     self._serving_instance = instance
@@ -204,8 +188,6 @@ class HostedBrowserSessionControlPlane:
                 if status in {408, 425, 429} or status >= 500:
                     _admit_diagnostics(body)
                     raise BrowserProviderError("tool.browser.provider_unavailable", retryable=True)
-                if status in {400, 404}:
-                    raise _RequestNotTakenError(status)
                 if not 200 <= status < 300:
                     raise BrowserProviderError("tool.browser.provider_unavailable", retryable=False)
                 if response_model is None:
@@ -236,63 +218,35 @@ class HostedBrowserSessionControlPlane:
         run_id: UUID,
         attempt_number: int,
         deadline_at: datetime,
-        acquisition_id: str | None = None,
+        acquisition_id: str,
     ) -> BrowserLease:
-        payload: dict[str, object] = {
-            "profile_id": str(profile_id),
-            "provider_ref": provider_ref,
-            "run_id": str(run_id),
-            "attempt_number": attempt_number,
-            "deadline_at": deadline_at.isoformat(),
-            **self._principal_payload(principal),
-        }
-        key = f"browser-session:{profile_id}:{run_id}:{attempt_number}:acquire"
-        if acquisition_id is not None:
-            named = _private_ref_digest(acquisition_id)
-            if named in self._first_sent_under:
-                # A repeat names the instance its name was first sent under, so
-                # an instance that never saw it binds it to no lease of its own.
-                first_sent_under = self._first_sent_under[named]
-            else:
-                first_sent_under = None
-                self._first_sent_under[named] = self._serving_instance
-                while len(self._first_sent_under) > FIRST_SENT_NAMES_LIMIT:
-                    self._first_sent_under.popitem(last=False)
-            try:
-                result = await self._post(
-                    "/v1/browser-sessions:acquire",
-                    payload={
-                        **payload,
-                        "acquisition_id": acquisition_id,
-                        **({} if first_sent_under is None else {"issued_under": first_sent_under}),
-                    },
-                    response_model=BrowserLease,
-                    idempotency_key=key,
-                    read_seconds=ACQUISITION_READ_SECONDS,
-                )
-            except _RequestNotTakenError as refused:
-                if refused.status != 400:
-                    raise
-                # A service from before named acquisitions refuses the field and
-                # acquired nothing: ask again unnamed, as it expects. Each request
-                # asks named first, so a restored image is named again (ADR-0387).
-            else:
-                assert isinstance(result, BrowserLease)
-                return result.model_copy(update={"acquired_by_name": True})
-        answered_under: list[str | None] = []
+        named = _private_ref_digest(acquisition_id)
+        if named in self._first_sent_under:
+            # A repeat names the instance its name was first sent under, so
+            # an instance that never saw it binds it to no lease of its own.
+            first_sent_under = self._first_sent_under[named]
+        else:
+            first_sent_under = None
+            self._first_sent_under[named] = self._serving_instance
+            while len(self._first_sent_under) > FIRST_SENT_NAMES_LIMIT:
+                self._first_sent_under.popitem(last=False)
         result = await self._post(
             "/v1/browser-sessions:acquire",
-            payload=payload,
+            payload={
+                "profile_id": str(profile_id),
+                "provider_ref": provider_ref,
+                "run_id": str(run_id),
+                "attempt_number": attempt_number,
+                "deadline_at": deadline_at.isoformat(),
+                "acquisition_id": acquisition_id,
+                **({} if first_sent_under is None else {"issued_under": first_sent_under}),
+                **self._principal_payload(principal),
+            },
             response_model=BrowserLease,
-            idempotency_key=key,
+            idempotency_key=f"browser-session:{profile_id}:{run_id}:{attempt_number}:acquire",
             read_seconds=ACQUISITION_READ_SECONDS,
-            answered_under=answered_under,
         )
         assert isinstance(result, BrowserLease)
-        if answered_under and answered_under[0] is None:
-            self._issued_unnamed_instance[_private_ref_digest(result.lease_ref)] = None
-            while len(self._issued_unnamed_instance) > FIRST_SENT_NAMES_LIMIT:
-                self._issued_unnamed_instance.popitem(last=False)
         return result
 
     async def navigate(self, lease_ref: str, url: str) -> BrowserSessionObservation:
@@ -403,55 +357,27 @@ class HostedBrowserSessionControlPlane:
     @browser_phase_call("cleanup", "orchestrator")
     async def close(self, lease_ref: str) -> None:
         digest = _private_ref_digest(lease_ref)
-        # A lease an image naming no instance issued is closed by that image
-        # as before; only one a named image issued needs its outcome.
-        heard = None if digest in self._issued_unnamed_instance else self._serving_instance
-        answered_under: list[str | None] = []
         await self._post(
             "/v1/browser-sessions:close",
             payload={"lease_ref": lease_ref},
             response_model=None,
             idempotency_key=f"browser-session:{digest}:close",
-            answered_under=answered_under,
         )
-        if heard is not None and answered_under and answered_under[0] is None:
-            # A service that named its instance answered before, and this close
-            # was answered by an image that names none: rolled back past the
-            # outcome contract, its 204 confirms no save (ADR-0387).
-            raise BrowserProviderError("tool.browser.profile_not_saved", retryable=False)
 
     @browser_phase_call("cleanup", "orchestrator")
     async def release_acquisition(
-        self,
-        acquisition_id: str,
-        *,
-        keep_lease_ref: str | None = None,
-        issued_under: str | None = None,
+        self, acquisition_id: str, *, issued_under: str | None = None
     ) -> None:
         digest = _private_ref_digest(acquisition_id)
-        try:
-            await self._post(
-                "/v1/browser-sessions:release-acquisition",
-                payload={
-                    "acquisition_id": acquisition_id,
-                    **({} if keep_lease_ref is None else {"keep_lease_ref": keep_lease_ref}),
-                    **({} if issued_under is None else {"issued_under": issued_under}),
-                },
-                response_model=None,
-                idempotency_key=f"browser-session:{digest}:release",
-            )
-        except _RequestNotTakenError as refused:
-            if refused.status != 404:
-                raise
-            if issued_under is not None:
-                # The name went to a service that named its instance, so it
-                # took names: the image answering now was rolled back past it,
-                # and whatever that service owed for the name is unconfirmed.
-                raise BrowserProviderError(
-                    "tool.browser.profile_not_saved", retryable=False
-                ) from refused
-            # A service without the route holds no lease by name, so there is
-            # nothing to release: its leases end by expiry, as before ADR-0387.
+        await self._post(
+            "/v1/browser-sessions:release-acquisition",
+            payload={
+                "acquisition_id": acquisition_id,
+                **({} if issued_under is None else {"issued_under": issued_under}),
+            },
+            response_model=None,
+            idempotency_key=f"browser-session:{digest}:release",
+        )
 
     async def begin_authentication(
         self,

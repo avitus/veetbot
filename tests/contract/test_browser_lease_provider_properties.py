@@ -92,18 +92,14 @@ class _RecordingClient(HostedBrowserSessionControlPlane):
         self.sent_after_settled: list[str] = []
         self.sent_names: list[str] = []
 
-    async def acquire(self, *args: Any, acquisition_id: str | None = None, **kwargs: Any) -> Any:
-        if acquisition_id is not None:
-            self.sent_names.append(acquisition_id)
+    async def acquire(self, *args: Any, acquisition_id: str, **kwargs: Any) -> Any:
+        self.sent_names.append(acquisition_id)
         return await super().acquire(*args, acquisition_id=acquisition_id, **kwargs)
 
     async def release_acquisition(self, acquisition_id: str, **kwargs: Any) -> None:
         if acquisition_id in self.settled:
             self.sent_after_settled.append(acquisition_id)
-        event(
-            "an owed release was sent"
-            + (", keeping the adopted lease" if kwargs.get("keep_lease_ref") else "")
-        )
+        event("an owed release was sent")
         try:
             await super().release_acquisition(acquisition_id, **kwargs)
         except BrowserProviderError as error:

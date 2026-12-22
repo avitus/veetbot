@@ -7,6 +7,7 @@ import hashlib
 import json
 import logging
 import re
+import secrets
 import time
 from collections.abc import Callable, Coroutine
 from contextlib import suppress
@@ -113,6 +114,7 @@ class FakeSessionRuntime:
     # runtime started with a session, and the failures a scenario injects.
     scenario: HandoffScenario | None = None
     evidence_urls: list[str] = field(default_factory=list)
+    settle_limits: list[float | None] = field(default_factory=list)
     challenge_deadlines: list[float | None] = field(default_factory=list)
     later_looks: list[str] = field(default_factory=list)
     later_look_requests: list[tuple[float, float]] = field(default_factory=list)
@@ -220,8 +222,10 @@ class FakeSessionRuntime:
         *,
         on_stage: Callable[[BrowserVerificationStage], None] = ignore_verification_stage,
         challenge_deadline: float | None = None,
+        settle_seconds: float | None = None,
     ) -> BrowserPageEvidence:
         self.evidence_urls.append(url)
+        self.settle_limits.append(settle_seconds)
         self.challenge_deadlines.append(challenge_deadline)
         scenario = self.scenario or HandoffScenario()
         if scenario.gate is not None:
@@ -362,6 +366,7 @@ async def test_hosted_session_lease_is_scoped_exclusive_and_seals_server_side(
         run_id=RUN_ID,
         attempt_number=1,
         deadline_at=NOW + timedelta(minutes=10),
+        acquisition_id=secrets.token_urlsafe(32),
     )
     replay = await sessions.acquire(
         PROFILE_ID,
@@ -370,6 +375,7 @@ async def test_hosted_session_lease_is_scoped_exclusive_and_seals_server_side(
         run_id=RUN_ID,
         attempt_number=1,
         deadline_at=NOW + timedelta(minutes=10),
+        acquisition_id=secrets.token_urlsafe(32),
     )
     with pytest.raises(ConflictError):
         await sessions.acquire(
@@ -379,6 +385,7 @@ async def test_hosted_session_lease_is_scoped_exclusive_and_seals_server_side(
             run_id=UUID("00000000-0000-0000-0000-0000000000f6"),
             attempt_number=1,
             deadline_at=NOW + timedelta(minutes=10),
+            acquisition_id=secrets.token_urlsafe(32),
         )
 
     observed = await sessions.navigate(lease.lease_ref, "https://example.org/lesson")
@@ -412,6 +419,7 @@ async def test_a_run_attempt_lease_runs_in_a_headed_browser(tmp_path: Path) -> N
         run_id=RUN_ID,
         attempt_number=1,
         deadline_at=NOW + timedelta(minutes=10),
+        acquisition_id=secrets.token_urlsafe(32),
     )
 
     assert runtimes[0].headed is True
@@ -427,6 +435,7 @@ async def test_revocation_fences_and_closes_live_lease(tmp_path: Path) -> None:
         run_id=RUN_ID,
         attempt_number=1,
         deadline_at=NOW + timedelta(minutes=10),
+        acquisition_id=secrets.token_urlsafe(32),
     )
 
     await lifecycle.revoke(PROFILE_ID, principal(), PROVIDER_REF)
@@ -447,6 +456,7 @@ async def test_expired_lease_fails_without_sealing_client_material(tmp_path: Pat
         run_id=RUN_ID,
         attempt_number=1,
         deadline_at=NOW + timedelta(seconds=1),
+        acquisition_id=secrets.token_urlsafe(32),
     )
     times[0] = NOW + timedelta(seconds=2)
 
@@ -469,6 +479,7 @@ async def test_expired_lease_waits_for_an_active_operation_before_closing(
         run_id=RUN_ID,
         attempt_number=1,
         deadline_at=NOW + timedelta(seconds=1),
+        acquisition_id=secrets.token_urlsafe(32),
     )
     runtime = runtimes[-1]
     runtime.observe_started = asyncio.Event()
@@ -501,6 +512,7 @@ async def test_repeated_acquire_for_the_same_attempt_reattaches_to_its_live_leas
         run_id=RUN_ID,
         attempt_number=1,
         deadline_at=NOW + timedelta(minutes=15),
+        acquisition_id=secrets.token_urlsafe(32),
     )
     times[0] = NOW + timedelta(seconds=40)
 
@@ -511,6 +523,7 @@ async def test_repeated_acquire_for_the_same_attempt_reattaches_to_its_live_leas
         run_id=RUN_ID,
         attempt_number=1,
         deadline_at=times[0] + timedelta(minutes=15),
+        acquisition_id=secrets.token_urlsafe(32),
     )
 
     assert retried == first
@@ -523,6 +536,7 @@ async def test_repeated_acquire_for_the_same_attempt_reattaches_to_its_live_leas
             run_id=RUN_ID,
             attempt_number=2,
             deadline_at=times[0] + timedelta(minutes=15),
+            acquisition_id=secrets.token_urlsafe(32),
         )
 
 
@@ -536,6 +550,7 @@ async def test_reattaching_to_a_lease_continues_its_action_sequence(tmp_path: Pa
         run_id=RUN_ID,
         attempt_number=1,
         deadline_at=NOW + timedelta(minutes=15),
+        acquisition_id=secrets.token_urlsafe(32),
     )
     await sessions.act(
         lease.lease_ref,
@@ -555,6 +570,7 @@ async def test_reattaching_to_a_lease_continues_its_action_sequence(tmp_path: Pa
         run_id=RUN_ID,
         attempt_number=1,
         deadline_at=times[0] + timedelta(minutes=15),
+        acquisition_id=secrets.token_urlsafe(32),
     )
 
     assert lease.sequence == 0
@@ -573,6 +589,7 @@ async def test_closing_an_expired_lease_does_not_seal_its_state(tmp_path: Path) 
         run_id=RUN_ID,
         attempt_number=1,
         deadline_at=NOW + timedelta(seconds=1),
+        acquisition_id=secrets.token_urlsafe(32),
     )
     # A used lease, whose close saves the browser state (ADR-0387).
     await sessions.navigate(lease.lease_ref, "https://example.org/lesson")
@@ -590,6 +607,7 @@ async def test_closing_an_expired_lease_does_not_seal_its_state(tmp_path: Path) 
         run_id=UUID("00000000-0000-0000-0000-0000000000f6"),
         attempt_number=1,
         deadline_at=times[0] + timedelta(minutes=5),
+        acquisition_id=secrets.token_urlsafe(32),
     )
 
     assert runtimes[0].closed is True
@@ -609,6 +627,7 @@ async def test_lease_renews_in_fifteen_minute_steps_for_at_most_an_hour(
         run_id=RUN_ID,
         attempt_number=1,
         deadline_at=NOW + timedelta(minutes=15),
+        acquisition_id=secrets.token_urlsafe(32),
     )
 
     times[0] = NOW + timedelta(minutes=10)
@@ -640,6 +659,7 @@ async def test_lease_renewal_is_refused_once_the_profile_is_revoked(tmp_path: Pa
         run_id=RUN_ID,
         attempt_number=1,
         deadline_at=NOW + timedelta(minutes=15),
+        acquisition_id=secrets.token_urlsafe(32),
     )
 
     await lifecycle.revoke(PROFILE_ID, principal(), PROVIDER_REF)
@@ -1085,6 +1105,7 @@ async def lease_for(
         run_id=UUID(int=profile_id.int + 0x100),
         attempt_number=1,
         deadline_at=NOW + timedelta(minutes=10),
+        acquisition_id=secrets.token_urlsafe(32),
     )
 
 
@@ -1823,6 +1844,7 @@ async def test_open_or_verifying_device_ceremonies_exclude_leases_and_begins(
             run_id=RUN_ID,
             attempt_number=1,
             deadline_at=NOW + timedelta(minutes=10),
+            acquisition_id=secrets.token_urlsafe(32),
         )
 
     with pytest.raises(ConflictError):
@@ -2019,6 +2041,7 @@ async def test_sweep_closes_expired_runtimes_without_traffic(tmp_path: Path) -> 
         run_id=RUN_ID,
         attempt_number=1,
         deadline_at=times[0] + timedelta(minutes=1),
+        acquisition_id=secrets.token_urlsafe(32),
     )
     lease_runtime = runtimes[-1]
     times[0] += timedelta(minutes=2)
@@ -2483,6 +2506,7 @@ async def test_navigate_observe_and_act_carry_the_facts_of_their_revision(
         run_id=RUN_ID,
         attempt_number=1,
         deadline_at=NOW + timedelta(minutes=10),
+        acquisition_id=secrets.token_urlsafe(32),
     )
     runtime = runtimes[0]
     runtime.known_facts = {"revision-1": many_facts("revision-1", 1)}
@@ -2515,6 +2539,7 @@ async def test_facts_beyond_64_kib_are_dropped_in_element_order(tmp_path: Path) 
         run_id=RUN_ID,
         attempt_number=1,
         deadline_at=NOW + timedelta(minutes=10),
+        acquisition_id=secrets.token_urlsafe(32),
     )
     everything = many_facts("revision-1", 256)
     runtimes[0].known_facts = {"revision-1": everything}
@@ -2542,6 +2567,7 @@ async def test_a_closing_lease_keeps_the_profile_until_its_seal_is_written(
         run_id=UUID("00000000-0000-0000-0000-0000000000a1"),
         attempt_number=1,
         deadline_at=NOW + timedelta(minutes=5),
+        acquisition_id=secrets.token_urlsafe(32),
     )
     # A used lease, whose close saves the browser state (ADR-0387).
     await sessions.navigate(lease.lease_ref, "https://example.org/lesson")
@@ -2570,6 +2596,7 @@ async def test_a_closing_lease_keeps_the_profile_until_its_seal_is_written(
             run_id=UUID("00000000-0000-0000-0000-0000000000a2"),
             attempt_number=1,
             deadline_at=NOW + timedelta(minutes=5),
+            acquisition_id=secrets.token_urlsafe(32),
         )
 
     release.set()
@@ -2594,6 +2621,7 @@ async def test_a_cancelled_close_still_finishes_and_frees_its_profile(
         run_id=UUID("00000000-0000-0000-0000-0000000000a1"),
         attempt_number=1,
         deadline_at=NOW + timedelta(minutes=5),
+        acquisition_id=secrets.token_urlsafe(32),
     )
     # A used lease, whose close saves the browser state (ADR-0387).
     await sessions.navigate(lease.lease_ref, "https://example.org/lesson")
@@ -2668,6 +2696,7 @@ async def _leased(
         run_id=UUID("00000000-0000-0000-0000-0000000000a1"),
         attempt_number=1,
         deadline_at=NOW + timedelta(minutes=5),
+        acquisition_id=secrets.token_urlsafe(32),
     )
     # A used lease, whose close saves the browser state (ADR-0387).
     await sessions.navigate(lease.lease_ref, "https://example.org/lesson")
@@ -2745,6 +2774,7 @@ async def test_a_retried_close_never_closes_a_later_lease_of_the_same_attempt(
         run_id=UUID("00000000-0000-0000-0000-0000000000a1"),
         attempt_number=1,
         deadline_at=NOW + timedelta(minutes=5),
+        acquisition_id=secrets.token_urlsafe(32),
     )
 
     await sessions.close(first.lease_ref)
@@ -3172,7 +3202,7 @@ async def test_forgetting_a_name_by_time_changes_the_instance_token(tmp_path: Pa
 async def test_a_release_by_an_earlier_name_waits_for_the_close_running_on_its_lease(
     tmp_path: Path,
 ) -> None:
-    """An unnamed caller's close is running: the earlier name hears its outcome."""
+    """Another holder's close is running: the earlier name hears its outcome."""
     lifecycle, sessions, _runtimes, _times = services(tmp_path)
     await provision(lifecycle)
     writing, refuse = asyncio.Event(), asyncio.Event()
@@ -3184,16 +3214,9 @@ async def test_a_release_by_an_earlier_name_waits_for_the_close_running_on_its_l
 
     sessions._store.write = slow_refused_write  # type: ignore[method-assign, assignment]
     await _acquire_named(sessions, NAME_A)
-    unnamed = await sessions.acquire(
-        PROFILE_ID,
-        principal(),
-        PROVIDER_REF,
-        run_id=RELEASED_RUN,
-        attempt_number=1,
-        deadline_at=NOW + timedelta(minutes=5),
-    )
-    await sessions.navigate(unnamed.lease_ref, "https://example.org/x")
-    closing = asyncio.create_task(sessions.close(unnamed.lease_ref))
+    joined = await _acquire_named(sessions, NAME_B)
+    await sessions.navigate(joined.lease_ref, "https://example.org/x")
+    closing = asyncio.create_task(sessions.close(joined.lease_ref))
     try:
         await asyncio.wait_for(writing.wait(), timeout=5)
         releasing = asyncio.create_task(
@@ -3245,10 +3268,10 @@ async def test_a_name_never_answers_to_a_second_lease(tmp_path: Path) -> None:
     assert len(runtimes) == 1
 
 
-async def test_an_unnamed_join_never_hides_a_failed_save_from_the_name_it_joined(
+async def test_a_later_join_never_hides_a_failed_save_from_the_name_it_joined(
     tmp_path: Path,
 ) -> None:
-    """The unnamed caller keeps the page; the earlier name still hears its outcome."""
+    """The later holder closes the page; the earlier name still hears its outcome."""
     lifecycle, sessions, _runtimes, _times = services(tmp_path)
     await provision(lifecycle)
 
@@ -3257,17 +3280,10 @@ async def test_an_unnamed_join_never_hides_a_failed_save_from_the_name_it_joined
 
     sessions._store.write = refused_write  # type: ignore[method-assign, assignment]
     await _acquire_named(sessions, NAME_A)
-    unnamed = await sessions.acquire(
-        PROFILE_ID,
-        principal(),
-        PROVIDER_REF,
-        run_id=RELEASED_RUN,
-        attempt_number=1,
-        deadline_at=NOW + timedelta(minutes=5),
-    )
-    await sessions.navigate(unnamed.lease_ref, "https://example.org/x")
+    joined = await _acquire_named(sessions, NAME_B)
+    await sessions.navigate(joined.lease_ref, "https://example.org/x")
     with pytest.raises(BrowserProviderError):
-        await sessions.close(unnamed.lease_ref)
+        await sessions.close(joined.lease_ref)
 
     with pytest.raises(BrowserProviderError) as told:
         await sessions.release_acquisition(NAME_A, issued_under=sessions.serving_instance)
@@ -3301,7 +3317,7 @@ async def test_a_late_join_by_an_earlier_name_never_takes_the_page_from_its_hold
     adopted = await _acquire_named(sessions, NAME_B)
     await _acquire_named(sessions, NAME_A)
 
-    # The retired worker never heard an answer, so it names no lease to keep.
+    # The retired worker never heard an answer, so it knows no reference to it.
     await sessions.release_acquisition(NAME_A, issued_under=sessions.serving_instance)
 
     observation = await sessions.navigate(adopted.lease_ref, "https://example.org/lesson")
@@ -3642,51 +3658,6 @@ async def test_a_start_that_publishes_nothing_never_strands_revocation(
     assert runtimes[0].closed
     assert sessions._starting == {}
     assert PROFILE_ID not in sessions._pending_acquisitions
-
-
-async def test_an_unnamed_join_takes_the_lease_from_the_name_before_it(tmp_path: Path) -> None:
-    """Releasing the earlier name never closes a lease an unnamed acquisition joined."""
-    lifecycle, sessions, runtimes, _times = services(tmp_path)
-    await provision(lifecycle)
-    first = await _acquire_named(sessions, NAME_A)
-    joined = await sessions.acquire(
-        PROFILE_ID,
-        principal(),
-        PROVIDER_REF,
-        run_id=RELEASED_RUN,
-        attempt_number=1,
-        deadline_at=NOW + timedelta(minutes=5),
-    )
-    assert joined.lease_ref == first.lease_ref
-    assert not joined.acquired_by_name
-
-    await sessions.release_acquisition(NAME_A)
-
-    assert not runtimes[0].closed
-    await sessions.navigate(joined.lease_ref, "https://example.org/x")
-
-
-async def test_a_named_join_never_takes_the_page_from_an_unnamed_holder(tmp_path: Path) -> None:
-    """Releasing a name that joined an unnamed caller's lease leaves that caller its page."""
-    lifecycle, sessions, runtimes, _times = services(tmp_path)
-    await provision(lifecycle)
-    unnamed = await sessions.acquire(
-        PROFILE_ID,
-        principal(),
-        PROVIDER_REF,
-        run_id=RELEASED_RUN,
-        attempt_number=1,
-        deadline_at=NOW + timedelta(minutes=5),
-    )
-    joined = await _acquire_named(sessions, NAME_A)
-    assert joined.lease_ref == unnamed.lease_ref
-
-    await sessions.release_acquisition(NAME_A, issued_under=sessions.serving_instance)
-
-    assert not runtimes[0].closed
-    await sessions.navigate(unnamed.lease_ref, "https://example.org/x")
-    await sessions.close(unnamed.lease_ref)
-    assert runtimes[0].closed
 
 
 async def test_a_full_seen_table_refuses_a_new_name_and_forgets_none(
@@ -4079,6 +4050,7 @@ async def test_a_cancel_shares_one_answer_bound_with_the_expiry_it_runs(
         run_id=RUN_ID,
         attempt_number=1,
         deadline_at=NOW + timedelta(minutes=1),
+        acquisition_id=secrets.token_urlsafe(32),
     )
     ceremony = await sessions.begin_authentication(
         PROFILE_ID, principal(), PROVIDER_REF, login_url="https://example.org/login"
@@ -4173,8 +4145,6 @@ async def test_a_close_retried_after_a_restart_never_reports_a_save_it_cannot_co
     with pytest.raises(BrowserProviderError) as retried:
         await restarted.close(lease.lease_ref)
     assert retried.value.reason_code == "tool.browser.profile_not_saved"
-    # A worker from before ADR-0387 never asked for the outcome: closed, as it was.
-    await restarted.close(lease.lease_ref, repeat_unsaved=False)
 
 
 @pytest.mark.parametrize("stop", ["expiry", "revocation"])
@@ -4204,8 +4174,6 @@ async def test_a_browser_stopped_without_saving_is_never_reported_as_saved(
     else:
         # Nothing reached the page, so there was nothing to save.
         await sessions.close(lease.lease_ref)
-    # A worker from before ADR-0387 never asked for the outcome: closed, as it was.
-    await sessions.close(lease.lease_ref, repeat_unsaved=False)
 
 
 async def test_a_name_released_after_a_restart_never_reports_a_save_it_cannot_confirm(

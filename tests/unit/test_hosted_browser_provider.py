@@ -6,7 +6,6 @@ import asyncio
 import hashlib
 import json
 import logging
-import secrets
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta
@@ -82,10 +81,21 @@ class FakeSessions:
     deadlines: list[datetime] = field(default_factory=list)
     renewals: list[datetime] = field(default_factory=list)
     closes: list[str] = field(default_factory=list)
+    released: list[str] = field(default_factory=list)
     sequence: list[int] = field(default_factory=list)
     act_started: asyncio.Event = field(default_factory=asyncio.Event)
     act_gate: asyncio.Event | None = None
     constraints: list[BrowserDispatchConstraint | None] = field(default_factory=list)
+
+    @property
+    def serving_instance(self) -> str | None:
+        return None
+
+    async def release_acquisition(
+        self, acquisition_id: str, *, issued_under: str | None = None
+    ) -> None:
+        del issued_under
+        self.released.append(acquisition_id)
 
     async def acquire(
         self,
@@ -96,6 +106,7 @@ class FakeSessions:
         run_id: UUID,
         attempt_number: int,
         deadline_at: datetime,
+        acquisition_id: str,
     ) -> BrowserLease:
         del owner, provider_ref
         self.acquisitions.append((profile_id, run_id, attempt_number))
@@ -212,7 +223,7 @@ class LossySessions:
         run_id: UUID,
         attempt_number: int,
         deadline_at: datetime,
-        acquisition_id: str | None = None,
+        acquisition_id: str,
     ) -> BrowserLease:
         lease = await self.service.acquire(
             profile_id,
@@ -262,15 +273,12 @@ class LossySessions:
         self,
         acquisition_id: str,
         *,
-        keep_lease_ref: str | None = None,
         issued_under: str | None = None,
     ) -> None:
         self.releases.append(acquisition_id)
         if self.release_down:
             raise BrowserProviderError("tool.browser.provider_unavailable", retryable=True)
-        await self.service.release_acquisition(
-            acquisition_id, keep_lease_ref=keep_lease_ref, issued_under=issued_under
-        )
+        await self.service.release_acquisition(acquisition_id, issued_under=issued_under)
 
 
 @dataclass
@@ -482,6 +490,7 @@ class SlowAcquisitionSessions(FakeSessions):
         run_id: UUID,
         attempt_number: int,
         deadline_at: datetime,
+        acquisition_id: str,
     ) -> BrowserLease:
         self.calls += 1
         self.started.set()
@@ -499,49 +508,8 @@ class SlowAcquisitionSessions(FakeSessions):
             run_id=run_id,
             attempt_number=attempt_number,
             deadline_at=deadline_at,
+            acquisition_id=acquisition_id,
         )
-
-
-@dataclass
-class NamedSlowAcquisitionSessions(SlowAcquisitionSessions):
-    """A slow acquisition from a service that takes names, as the current one does."""
-
-    released: list[str] = field(default_factory=list)
-
-    @property
-    def serving_instance(self) -> str | None:
-        return None
-
-    async def acquire(
-        self,
-        profile_id: UUID,
-        owner: Principal,
-        provider_ref: str,
-        *,
-        run_id: UUID,
-        attempt_number: int,
-        deadline_at: datetime,
-        acquisition_id: str | None = None,
-    ) -> BrowserLease:
-        lease = await super().acquire(
-            profile_id,
-            owner,
-            provider_ref,
-            run_id=run_id,
-            attempt_number=attempt_number,
-            deadline_at=deadline_at,
-        )
-        return lease.model_copy(update={"acquired_by_name": acquisition_id is not None})
-
-    async def release_acquisition(
-        self,
-        acquisition_id: str,
-        *,
-        keep_lease_ref: str | None = None,
-        issued_under: str | None = None,
-    ) -> None:
-        del keep_lease_ref, issued_under
-        self.released.append(acquisition_id)
 
 
 async def _time_out_the_first_call(
@@ -598,7 +566,7 @@ async def test_a_run_that_ends_stops_the_acquisition_no_call_is_waiting_for() ->
 
 
 async def test_lease_upkeep_releases_a_lease_acquired_after_its_run_ended() -> None:
-    sessions = NamedSlowAcquisitionSessions()
+    sessions = SlowAcquisitionSessions()
     states = {RUN_ID: BrowserRunState.RUNNING}
     provider = ready_provider(sessions, run_state=run_states(states))
     await _time_out_the_first_call(provider, sessions)
@@ -661,12 +629,12 @@ async def test_another_run_waits_for_a_run_whose_browser_is_still_starting() -> 
     assert sessions.acquisitions == [(PROFILE_ID, other, 1)]
 
 
-async def test_a_failed_acquisition_of_a_live_run_does_not_hold_the_profile() -> None:
-    """Only an acquisition still in flight, or the lease it won, is the run's."""
+async def test_a_refused_acquisition_of_a_live_run_does_not_hold_the_profile() -> None:
+    """An acquisition the service refused holds nothing; one with no answer may (ADR-0387)."""
 
     other = UUID("00000000-0000-0000-0000-0000000000e9")
     sessions = SlowAcquisitionSessions(
-        failures=[BrowserProviderError("tool.browser.provider_unavailable", retryable=True)]
+        failures=[BrowserProviderError("tool.browser.authentication_required", retryable=False)]
     )
     states = {RUN_ID: BrowserRunState.RUNNING, other: BrowserRunState.RUNNING}
     provider = ready_provider(sessions, run_state=run_states(states))
@@ -711,7 +679,7 @@ async def test_the_acquisition_ceiling_fails_as_a_retryable_provider_error(
 
 
 async def test_a_cancelled_cleanup_leaves_a_won_lease_for_the_next_cleanup() -> None:
-    sessions = NamedSlowAcquisitionSessions()
+    sessions = SlowAcquisitionSessions()
     provider = ready_provider(sessions)
     await _time_out_the_first_call(provider, sessions)
     await _settled(sessions)
@@ -750,7 +718,7 @@ async def test_a_session_switch_interrupted_in_cleanup_still_releases_the_old_le
     """The retired provider stays reachable until its release is complete."""
 
     second_profile = UUID("00000000-0000-0000-0000-0000000000e6")
-    sessions = NamedSlowAcquisitionSessions()
+    sessions = SlowAcquisitionSessions()
     selected = [PROFILE_ID]
 
     async def load(owner: Principal, profile_id: UUID) -> BrowserProfile:
@@ -1787,86 +1755,6 @@ async def test_extraction_caches_new_facts_without_advancing_the_action_sequence
     assert snapshot.facts.revision == "expanded"
 
 
-async def test_a_service_that_takes_no_acquisition_name_still_serves_the_worker() -> None:
-    """A browser-service image rolled back alone answers the name with 400 (ADR-0387)."""
-    paths: list[str] = []
-
-    async def service(request: httpx.Request) -> httpx.Response:
-        body = json.loads(request.content)
-        paths.append(request.url.path)
-        if request.url.path.endswith(":acquire"):
-            if "acquisition_id" in body:
-                return httpx.Response(
-                    400, json={"error": {"code": "invalid_request", "message": "x"}}
-                )
-            return httpx.Response(
-                200,
-                json={"lease_ref": "lease-reference-" + "r" * 32, "expires_at": NOW.isoformat()},
-            )
-        if request.url.path.endswith(":release-acquisition"):
-            return httpx.Response(404, json={"error": {"code": "not_found", "message": "x"}})
-        page = {"url": "https://example.org/lesson", "revision": "revision-1", "elements": []}
-        return httpx.Response(200, json=page)
-
-    async with httpx.AsyncClient(transport=httpx.MockTransport(service)) as client:
-        provider = ready_provider(
-            HostedBrowserSessionControlPlane(
-                base_url="https://browser.example.test",
-                credentials=MappingCredentialResolver({"browser_profile_control_plane": "test"}),
-                client=client,
-            ),
-            now=lambda: NOW - timedelta(minutes=1),
-        )
-        await provider.bind_execution(call_at(NOW - timedelta(minutes=1)))
-        observation = await provider.navigate("https://example.org/lesson")
-        sessions = provider._sessions
-        assert isinstance(sessions, HostedBrowserSessionControlPlane)
-        await sessions.release_acquisition("acquisition-" + "z" * 32)
-
-    assert observation.url == "https://example.org/lesson"
-    assert [path.rsplit(":", 1)[1] for path in paths[:2]] == ["acquire", "acquire"]
-
-
-async def test_a_restored_service_gets_named_acquisitions_again() -> None:
-    """The fallback is per request, so a name-capable image is named once it is back."""
-    legacy = [True]
-    named: list[bool] = []
-
-    async def service(request: httpx.Request) -> httpx.Response:
-        body = json.loads(request.content)
-        if "acquisition_id" in body and legacy[0]:
-            return httpx.Response(400, json={"error": {"code": "invalid_request", "message": "x"}})
-        named.append("acquisition_id" in body)
-        return httpx.Response(
-            200,
-            json={"lease_ref": "lease-reference-" + "r" * 32, "expires_at": NOW.isoformat()},
-        )
-
-    async with httpx.AsyncClient(transport=httpx.MockTransport(service)) as client:
-        sessions = HostedBrowserSessionControlPlane(
-            base_url="https://browser.example.test",
-            credentials=MappingCredentialResolver({"browser_profile_control_plane": "test"}),
-            client=client,
-        )
-
-        async def acquire() -> None:
-            await sessions.acquire(
-                PROFILE_ID,
-                principal(),
-                "provider-reference-" + "p" * 32,
-                run_id=RUN_ID,
-                attempt_number=1,
-                deadline_at=NOW + timedelta(minutes=5),
-                acquisition_id=secrets.token_urlsafe(32),
-            )
-
-        await acquire()
-        legacy[0] = False
-        await acquire()
-
-    assert named == [False, True]
-
-
 async def test_a_close_that_could_not_save_is_reported_once_and_never_retried(
     tmp_path: Path,
 ) -> None:
@@ -1979,63 +1867,6 @@ async def test_a_late_acquisition_no_call_adopted_is_released_by_name(tmp_path: 
     assert closes == []
     assert len(hosted.sessions.releases) == 1
     assert hosted.runtimes[0].closed
-
-
-async def test_a_late_unnamed_answer_from_a_rolled_back_service_is_left_to_its_expiry() -> None:
-    """That image hands a resumed worker the same reference: closing it could stop its page."""
-    paths: list[str] = []
-    bodies: list[dict[str, object]] = []
-    answer, retried = asyncio.Event(), asyncio.Event()
-    lease_ref = "lease-reference-" + "r" * 32
-
-    async def service(request: httpx.Request) -> httpx.Response:
-        body = json.loads(request.content)
-        paths.append(request.url.path.rsplit(":", 1)[1])
-        bodies.append(body)
-        if request.url.path.endswith(":acquire"):
-            if "acquisition_id" in body:
-                return httpx.Response(
-                    400, json={"error": {"code": "invalid_request", "message": "x"}}
-                )
-            retried.set()
-            await answer.wait()
-            return httpx.Response(
-                200,
-                json={
-                    "lease_ref": lease_ref,
-                    "expires_at": (NOW + timedelta(minutes=5)).isoformat(),
-                },
-            )
-        if request.url.path.endswith(":release-acquisition"):
-            return httpx.Response(404, json={"error": {"code": "not_found", "message": "x"}})
-        return httpx.Response(204)
-
-    async with httpx.AsyncClient(transport=httpx.MockTransport(service)) as client:
-        provider = ready_provider(
-            HostedBrowserSessionControlPlane(
-                base_url="https://browser.example.test",
-                credentials=MappingCredentialResolver({"browser_profile_control_plane": "test"}),
-                client=client,
-            ),
-            now=lambda: NOW,
-        )
-        call = asyncio.create_task(provider.bind_execution(call_at(NOW)))
-        waiting = asyncio.create_task(retried.wait())
-        done, _ = await asyncio.wait({waiting, call}, timeout=2)
-        assert waiting in done, "the unnamed retry was never sent"
-        call.cancel()
-        with pytest.raises(asyncio.CancelledError):
-            await call
-        kept = provider._pending
-        assert kept is not None
-        answer.set()
-        await asyncio.wait({kept.task})
-        assert kept.task.exception() is None
-
-        await provider.release_run(RUN_ID)
-
-    assert "close" not in paths
-    assert not provider.holds_lease
 
 
 @dataclass
@@ -2619,7 +2450,7 @@ async def test_session_shutdown_keeps_a_provider_that_still_owes_a_report() -> N
 
 
 @dataclass
-class RetriedThenRefusedSessions(NamedSlowAcquisitionSessions):
+class RetriedThenRefusedSessions(SlowAcquisitionSessions):
     """The first send's answer is lost; the retry reaches an instance that refuses it."""
 
     sends: list[str] = field(default_factory=list)
@@ -2633,7 +2464,7 @@ class RetriedThenRefusedSessions(NamedSlowAcquisitionSessions):
         run_id: UUID,
         attempt_number: int,
         deadline_at: datetime,
-        acquisition_id: str | None = None,
+        acquisition_id: str,
     ) -> BrowserLease:
         del profile_id, owner, provider_ref, run_id, attempt_number, deadline_at
         assert acquisition_id is not None

@@ -98,7 +98,7 @@ class _AcquireRequest(_LifecycleRequest):
     run_id: UUID
     attempt_number: int = Field(ge=1)
     deadline_at: AwareDatetime
-    acquisition_id: str | None = Field(default=None, min_length=32, max_length=128)
+    acquisition_id: str = Field(min_length=32, max_length=128)
     # Sent only on a repeat of a named request: the instance token last heard
     # before the name was first sent (ADR-0387).
     issued_under: str | None = Field(default=None, min_length=1, max_length=64)
@@ -108,9 +108,6 @@ class _ReleaseAcquisitionRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     acquisition_id: str = Field(min_length=32, max_length=128)
-    # The lease the caller still uses, which the release must not close even
-    # if this name has since joined it (ADR-0387).
-    keep_lease_ref: str | None = Field(default=None, min_length=32, max_length=128)
     # When the caller first sent this name, so a restarted service can tell a
     # name an earlier instance may have held from one it never could have.
     issued_under: str | None = Field(default=None, min_length=1, max_length=64)
@@ -662,12 +659,7 @@ def create_profile_service_app(
             rejected = _require_idempotency(request, expected)
             if rejected is not None:
                 return rejected
-            # Only a worker that reports a failed save once is told it again
-            # on a retry (ADR-0387); an older one clears its queue on a retry.
-            await sessions.close(
-                payload.lease_ref,
-                repeat_unsaved=request.headers.get("X-Veetbot-Browser-Close-Outcome") == "1",
-            )
+            await sessions.close(payload.lease_ref)
             return Response(status_code=204)
 
         @app.post("/v1/browser-sessions:release-acquisition", status_code=204, response_model=None)
@@ -679,9 +671,7 @@ def create_profile_service_app(
             if rejected is not None:
                 return rejected
             await sessions.release_acquisition(
-                payload.acquisition_id,
-                keep_lease_ref=payload.keep_lease_ref,
-                issued_under=payload.issued_under,
+                payload.acquisition_id, issued_under=payload.issued_under
             )
             return Response(status_code=204)
 

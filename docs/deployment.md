@@ -769,28 +769,26 @@ reports at its source.
 ### Browser profile service host prerequisites
 
 Reviewed site/account definitions are optional (ADR-0175). Set
-`BROWSER_PROFILE_VERIFICATION_FILE` in the host environment to an absolute private
-JSON file, owned by uid 65532 with mode 0600 and no symlink. The release validates
-that path before replacing containers and adds
+`BROWSER_PROFILE_VERIFICATION_FILE` in the host environment to an absolute
+private JSON file, owned by uid 65532 with mode 0600 and no symlink. The
+release validates that path before replacing containers and adds
 `deploy/docker-compose.browser-verification.yml` after the production overlay.
 Only the profile service receives this read-only file. The service rejects
-oversized or invalid catalogs at startup. Empty or unset host configuration keeps
-the existing differential verification; the overlay must then be omitted.
-Catalogs contain account identities and profile bindings: keep them outside Git,
-use synthetic identities in fixtures, and qualify both the authenticated and
-empty-session page before activation. A valid saved session must pass without a
-prompt; an expired or wrong-account session must stop before a lease is issued.
-Changing a bind-mounted file or this setting requires container recreation.
-Preserve the same overlay when manually recreating a configured service. Rolling
-application units back does not replace the browser-service container; an explicit
-browser-image rollback must preserve a catalog supported by that image or disable
-the catalog deliberately before recreation. Workers name each browser acquisition
-(ADR-0387); a browser image from before that refuses the name, and the worker asks
-that request again unnamed, so such a rollback keeps browsing working, and naming
-resumes without a worker restart once a newer image is back. Until the next release,
-a lease whose acquisition answer was lost then waits for its expiry, at most an
-hour, instead of being released; one whose answer arrived after its tool call gave
-up is closed by its reference.
+oversized or invalid catalogs at startup. Empty or unset host configuration
+keeps the existing differential verification; the overlay must then be omitted.
+Catalogs contain account identities and profile bindings: keep them outside
+Git, use synthetic identities in fixtures, and qualify both the authenticated
+and empty-session page before activation. A valid saved session must pass
+without a prompt; an expired or wrong-account session must stop before a lease
+is issued. Changing a bind-mounted file or this setting requires container
+recreation. Preserve the same overlay when manually recreating a configured
+service. Rolling application units back does not replace the browser-service
+container; an explicit browser-image rollback must preserve a catalog supported
+by that image or disable the catalog deliberately before recreation. Workers
+and the browser service share one lease contract (ADR-0387) with no
+compatibility for an older peer: a rollback past the release that changed that
+contract must restore both, since authenticated browsing fails while they
+differ.
 
 The reviewed morning X briefing has a separate default-off application switch,
 `BROWSER_FEED_WORKFLOW_ENABLED=1` (ADR-0176). Before enabling it in the application
@@ -1563,6 +1561,14 @@ release cannot serve project-table requests while the schema is parked.
    to roll forward while `veetbot_projects_parked` exists.
 
 ## Manual rollback
+
+This block does not replace or check the browser-service container. A worker and
+a browser service from different sides of the release that dropped older lease
+peers (ADR-0387, amended 2026-12-20) cannot work together. When the target is on
+the other side, restore the matching browser-service image too, then open a page
+with a saved login before calling the rollback complete. A login change whose save
+was still outstanding across the switch is unconfirmed, even when cleanup reports
+no error, and that site may ask for a new sign-in.
 
 Schema-head equality is not enough for versioned JSONB discriminators: once any
 schedule revision has a `definition.cadence.kind` of `MONTHLY` or `YEARLY`, a

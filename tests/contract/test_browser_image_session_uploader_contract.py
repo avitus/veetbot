@@ -1,6 +1,7 @@
 """Image transfer crosses the authenticated session service once, in sequence."""
 
 import hashlib
+import secrets
 from datetime import timedelta
 from pathlib import Path
 from unittest.mock import AsyncMock
@@ -44,6 +45,7 @@ async def test_hosted_image_upload_contract(
         run_id=RUN_ID,
         attempt_number=1,
         deadline_at=NOW + timedelta(minutes=10),
+        acquisition_id=secrets.token_urlsafe(32),
     )
     sent = AsyncMock(
         return_value=BrowserObservation(url="https://example.org/compose", revision="r2")
