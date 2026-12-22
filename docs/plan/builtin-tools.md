@@ -2215,13 +2215,11 @@ Its input is `code`, Python source of 1 byte to 64 KiB, and an optional
 `timeout_seconds` of 1 to 300. The approval card, when a policy asks for one,
 shows the first line of the source. The default policy matrix does not change:
 `code_execution` is allowed on an isolated target. The default profile's
-untrusted-input rule still applies. A script written in a turn the owner
-opened, before the turn has read outside content, counts as Veetbot's own
-work and runs without an approval (ADR-0342, the owner's decision of
-2026-11-22). After the turn has read a web page, a message, a knowledge
-passage or an earlier script's output, the next script asks, and its card
-offers one approval for the rest of the request's scripts (ADR-0342 decision
-11, the owner's decision of 2026-11-23).
+untrusted-input rule still applies to what a script does. Starting a script in
+a turn the owner opened needs no approval, whatever the turn has read
+(ADR-0342 decision 14, the owner's decision of 2026-12-22). A script in a turn
+someone else opened asks, and so does one in a schedule's own run unless the
+schedule was approved for scripts.
 `sandbox.run_command` has no such rule and asks for whatever the model wrote.
 [tool-system.md](tool-system.md) states the rule. The tool is registered only
 when `AGENT_CODE_MODE_ENABLED` is on. On, it takes the place of

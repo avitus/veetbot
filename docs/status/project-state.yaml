@@ -1,3 +1,6 @@
+# ADR-0342 decision 14: On 2026-12-22 the owner decided that a script in the
+# owner's own chat starts without an approval, whatever the turn has read. What
+# a script does is still checked call by call. Implemented offline; not deployed.
 # ADR-0388: On 2026-12-22 the owner reported the X briefing still failing: the
 # lease check waited for page requests that never finish. At a configured site,
 # lease checks and sign-ins now decide on the account shown after three seconds.

@@ -199,9 +199,9 @@ added. ADR-0344 also accepts it for a `job.manage`, `job.run` or
 approval then covers that one job's covered changes for the rest of its run,
 as specified in [cockpit.md](cockpit.md), and requires `jobs.run` instead of
 `browser.grant.write`. ADR-0342 decision 11 also accepts it for a
-`sandbox.run_code` approval that carries a `script_request_grant_offer`; the
-approval then lets the later scripts of its run start without a card, as
-specified in [tool-system.md](tool-system.md#code-mode-adr-0342), and
+`sandbox.run_code` approval that carries a `script_request_grant_offer`. Only a
+card stored before decision 14 carries one, and the approval covers that
+script, as specified in [tool-system.md](tool-system.md#code-mode-adr-0342). It
 requires `approval.resolve` alone.
 
 `APPROVE_FOR_TASK` (ADR-0129, accepted by the owner 2026-09-25) is valid only
@@ -401,7 +401,7 @@ joined by dots, of which the last is the action. The four `browser.` scopes
 have three; the other forty-eight have exactly two.
 
 A closed list needs no grammar, so the grammar exists for the one
-contributor the list cannot enumerate. `tool-system.md:1469` takes an MCP
+contributor the list cannot enumerate. `tool-system.md:1470` takes an MCP
 tool's `required_scopes` from server configuration — the operator declares
 them, never the server — and an operator-declared string is outside a
 closed set by construction. The rule is therefore that an entry is legal

@@ -424,9 +424,8 @@ from agent_core.application.schedule_script_approvals import (
 )
 from agent_core.application.schedule_service import ScheduleService
 from agent_core.application.script_request_grants import (
-    ScriptRequestGrantAuthorizer,
+    OwnerChatScriptAuthorizer,
     ScriptRequestGrantResolution,
-    ScriptRequestOffers,
 )
 from agent_core.application.services import (
     ApprovalService as PublicApprovalServiceContract,
@@ -5670,10 +5669,8 @@ async def _compose(
                 )
             )
         if settings.code_mode_enabled:
-            # ADR-0342 decision 11: one approval for the scripts of a request.
-            standing_authorizers.append(
-                ScriptRequestGrantAuthorizer(uow_factory=uow_factory, now=clock.now)
-            )
+            # ADR-0342 decision 14: a script in the owner's own turn needs no card.
+            standing_authorizers.append(OwnerChatScriptAuthorizer(uow_factory=uow_factory))
             # ADR-0342 decision 13: a schedule's scripts, approved once at setup.
             standing_authorizers.append(ScheduleScriptAuthorizer(uow_factory=uow_factory))
         standing_authorizer = (
@@ -5775,9 +5772,6 @@ async def _compose(
             approval_expiry_seconds=dict(ruleset.approval_expiry_seconds),
             standing_authorizer=standing_authorizer,
             magicpath_request_offer=magicpath_grants.offer if magicpath_grants else None,
-            script_request_offer=(
-                ScriptRequestOffers(uow_factory).offer if settings.code_mode_enabled else None
-            ),
             job_model_factory=job_model_factory,
             delegations=delegation_materializer,
             before_effect=guard_email_effect,

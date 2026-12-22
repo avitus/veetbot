@@ -10,14 +10,9 @@ unit and gate suites stop at an in-memory composition:
 - "Identity, output and trust" and "Budget": only what the script prints
   returns to the model, bridged calls count against the run's tool-call
   count, and the orchestration-only step is given back.
-- "Approval" and decision 11, with docs/plan/http-api-and-streaming.md
-  "Approvals": the card raised by outside content carries
-  `script_request_grant_offer`; `approve_for_request` with
-  `request_grant: {"tool_name": "sandbox.run_code"}` needs only
-  `approval.resolve`, refuses a missing or different echo and leaves the card
-  pending, is safe to retry, and lets the later scripts of the same run start
-  under the one approval after a worker restart.
-
+- "Approval" and decision 14: later scripts of the owner's request start
+  without a card although earlier output is outside content, and each start
+  is recorded with the authority it ran under.
 - docs/plan/event-log-and-persistence.md "Projections": a call a script made
   is recorded but adds nothing to the session's history, so a run that
   reloads its conversation after an approval can go on. Production runs
@@ -38,7 +33,7 @@ from uuid import UUID
 import httpx
 import pytest
 
-from agent_core.bootstrap import Composition, build
+from agent_core.bootstrap import build
 from agent_core.config import Settings
 from agent_core.domain.execution import SANDBOX_RUN_CODE_TOOL_NAME
 from agent_core.domain.messages import (
@@ -55,8 +50,9 @@ from tests.integration.m2_support import database_settings
 pytestmark = pytest.mark.integration
 
 TIME_TOOL = "system.current_time"
-TOOLS = [SANDBOX_RUN_CODE_TOOL_NAME, TIME_TOOL]
-GRANT_KIND = "script_request_grant"
+WRITE_TOOL = "demo.external_write"
+TOOLS = [SANDBOX_RUN_CODE_TOOL_NAME, TIME_TOOL, WRITE_TOOL]
+OWNER_CHAT_KIND = "owner_chat_script"
 
 # The model is shown `system_current_time`, never the dotted name (decision 12).
 SHOWN_SPELLING_SCRIPT = """\
@@ -169,176 +165,51 @@ async def test_a_clean_script_reaches_tools_by_shown_name_and_returns_only_what_
     ]
 
 
-async def _park_on_the_second_script(
-    composition: Composition, client: httpx.AsyncClient, key: str
-) -> tuple[UUID, dict[str, Any]]:
-    """Run a first script, which starts unasked, to the card the second raises."""
-    run_id = await _ask(client, "Work it out with scripts.", key)
-    assert await run_worker_once(composition, f"{key}-parker")
-    parked = await client.get(f"/v1/runs/{run_id}")
-    assert parked.json()["status"] == RunStatus.WAITING_FOR_APPROVAL.value, parked.text
-    [card] = await _pending(client, run_id)
-    assert card["tool_name"] == SANDBOX_RUN_CODE_TOOL_NAME
-    assert card["arguments"]["code"] == "print('second')"
-    return run_id, card
-
-
-async def test_one_approval_over_http_covers_the_later_scripts_after_a_restart() -> None:
-    """The owner allows the request once; no later script of the run shows a card."""
-    first_claim = FakeModelScript(
-        turns=[_script_turn("first", "print('first')"), _script_turn("second", "print('second')")]
-    )
-    async with _build(first_claim) as composition, api_client(composition) as client:
-        run_id, card = await _park_on_the_second_script(composition, client, "code-mode-grant")
-        approval_id = card["id"]
-        assert card["script_request_grant_offer"] == {
-            "tool_name": SANDBOX_RUN_CODE_TOOL_NAME,
-            "duration_seconds": 7200,
-            "summary": card["script_request_grant_offer"]["summary"],
-        }
-        assert card["script_request_grant_offer"]["summary"]
-        resolve = f"/v1/approvals/{approval_id}/resolve"
-        echo = {"tool_name": SANDBOX_RUN_CODE_TOOL_NAME}
-
-        # Validation: the decision needs its echo, the echo belongs to no other
-        # decision, and it names exactly one offer and only the script tool.
-        for malformed in (
-            {"decision": "approve_for_request"},
-            {"decision": "approve_once", "request_grant": echo},
-            {"decision": "approve_for_request", "request_grant": {**echo, "job_slug": "radar"}},
-            {
-                "decision": "approve_for_request",
-                "request_grant": {"tool_name": "sandbox.run_command"},
-            },
-        ):
-            refused = await client.post(resolve, json=malformed)
-            assert refused.status_code == 400, refused.text
-            assert refused.json()["error"]["code"] == "malformed_request"
-        # An offer this card does not carry is unavailable, and the card stays pending.
-        other = await client.post(
-            resolve,
-            json={"decision": "approve_for_request", "request_grant": {"job_slug": "radar"}},
-        )
-        assert other.status_code == 409, other.text
-        assert other.json()["error"]["details"]["reason"] == "request_grant_unavailable"
-        # Authorization: the resolution needs approval.resolve.
-        reader = composition.principal.model_copy(
-            update={"scopes": composition.principal.scopes - {"approval.resolve"}}
-        )
-        async with api_client(composition, principal=reader) as unscoped:
-            refused = await unscoped.post(
-                resolve, json={"decision": "approve_for_request", "request_grant": echo}
-            )
-        assert refused.status_code == 403, refused.text
-        assert [item["id"] for item in await _pending(client, run_id)] == [approval_id]
-
-        allowed = await client.post(
-            resolve, json={"decision": "approve_for_request", "request_grant": echo}
-        )
-        assert allowed.status_code == 200, allowed.text
-        assert allowed.json()["decision"] == "approve_for_request"
-        # A client's retry is safe; a change of mind is not silent.
-        retried = await client.post(
-            resolve, json={"decision": "approve_for_request", "request_grant": echo}
-        )
-        assert retried.status_code == 200, retried.text
-        assert retried.json()["resolved_at"] == allowed.json()["resolved_at"]
-        changed = await client.post(resolve, json={"decision": "deny"})
-        assert changed.status_code == 409, changed.text
-        assert changed.json()["error"]["details"]["reason"] == "approval_already_resolved"
-
-    after_restart = FakeModelScript(
-        turns=[
-            _script_turn("third", "print('third')"),
-            _script_turn("fourth", "print('fourth')"),
-            _final("All four scripts ran."),
-        ]
-    )
-    async with _build(after_restart) as composition, api_client(composition) as client:
-        assert await run_worker_once(composition, "code-mode-grant-resumer")
-        run = (await client.get(f"/v1/runs/{run_id}")).json()
-        assert run["status"] == RunStatus.COMPLETED.value, run["failure"]
-        assert await _pending(client, run_id) == []
-        frames = await _frames(client, run_id)
-        events = await composition.runs.events(run_id)
-
-    # One card for four scripts: the first needed none and the grant covered
-    # the third and fourth.
-    assert [event for event, _ in frames].count("approval.requested") == 1
-    printed = [
-        data["result_item"]["content"][0]["text"]
-        for event, data in frames
-        if event == "tool.call.completed"
-    ]
-    assert printed == ["first\n", "second\n", "third\n", "fourth\n"]
-    assert run["tool_call_count"] == 4
-    # The approval is the grant, recorded once, and each use names it.
-    created = [event for event in events if event.event_type == "script.request_grant.created"]
-    assert len(created) == 1
-    assert created[0].payload["approval_id"] == approval_id
-    uses = [
-        event.payload
-        for event in events
-        if event.event_type == "tool.call.authorized"
-        and event.payload.get("authorization_kind") == GRANT_KIND
-    ]
-    assert [use["authorization_ref"] for use in uses] == [approval_id, approval_id]
-    assert [use["name"] for use in uses] == [SANDBOX_RUN_CODE_TOOL_NAME] * 2
-
-
-async def test_approving_a_script_once_over_http_leaves_the_next_script_asking() -> None:
-    """Approve once covers the script on the card and nothing after it."""
+async def test_later_scripts_of_the_owners_request_show_no_card() -> None:
+    """Three scripts, each after the last one's output, and no approval."""
     model = FakeModelScript(
         turns=[
             _script_turn("first", "print('first')"),
             _script_turn("second", "print('second')"),
             _script_turn("third", "print('third')"),
-            _final("Done."),
+            _final("All three scripts ran."),
         ]
     )
     async with _build(model) as composition, api_client(composition) as client:
-        run_id, card = await _park_on_the_second_script(composition, client, "code-mode-once")
-        once = await client.post(
-            f"/v1/approvals/{card['id']}/resolve", json={"decision": "approve_once"}
-        )
-        assert once.status_code == 200, once.text
-        assert await run_worker_once(composition, "code-mode-once-second")
-        parked = await client.get(f"/v1/runs/{run_id}")
-        assert parked.json()["status"] == RunStatus.WAITING_FOR_APPROVAL.value, parked.text
-        [next_card] = await _pending(client, run_id)
-        assert next_card["id"] != card["id"]
-        assert next_card["arguments"]["code"] == "print('third')"
-        assert next_card["script_request_grant_offer"] is not None
-
-        denied = await client.post(
-            f"/v1/approvals/{next_card['id']}/resolve",
-            json={"decision": "deny", "reason": "Two scripts are enough."},
-        )
-        assert denied.status_code == 200, denied.text
-        assert await run_worker_once(composition, "code-mode-once-denied")
+        run_id = await _ask(client, "Work it out with scripts.", "code-mode-no-card")
+        assert await run_worker_once(composition, "code-mode-no-card")
         run = (await client.get(f"/v1/runs/{run_id}")).json()
+        assert run["status"] == RunStatus.COMPLETED.value, run["failure"]
+        assert await _pending(client, run_id) == []
         events = await composition.runs.events(run_id)
 
-    # The denied script never ran and the run still reached its answer.
-    assert run["status"] == RunStatus.COMPLETED.value, run["failure"]
-    assert [
-        event.payload["call_id"] for event in events if event.event_type == "tool.call.completed"
-    ] == ["first", "second"]
-    assert not [event for event in events if event.event_type == "script.request_grant.created"]
-    assert not [
-        event
+    assert not [event for event in events if event.event_type == "approval.requested"]
+    # The first script's source is Veetbot's own; output makes the later two outside content.
+    uses = [
+        (event.payload["call_id"], event.payload["authorization_ref"])
         for event in events
         if event.event_type == "tool.call.authorized"
-        and event.payload.get("authorization_kind") == GRANT_KIND
+        and event.payload.get("authorization_kind") == OWNER_CHAT_KIND
     ]
+    assert uses == [("second", str(run_id)), ("third", str(run_id))]
 
 
 async def test_a_run_goes_on_after_an_approval_that_follows_a_scripts_tool_calls() -> None:
-    """A script calls a tool, the next script asks, and the run still answers."""
+    """Scripts call tools, a direct change asks, and the run still answers."""
     model = FakeModelScript(
         turns=[
             _script_turn("first", 'tools.system_current_time(timezone="UTC")\nprint("first")'),
             _script_turn("second", 'tools.system_current_time(timezone="UTC")\nprint("second")'),
+            ScriptedTurn(
+                tool_calls=[
+                    ScriptedToolCall(
+                        name=WRITE_TOOL,
+                        arguments={"destination": "demo", "content": "total"},
+                        call_id="write",
+                    )
+                ],
+                stop_reason=StopReason.TOOL_USE,
+            ),
             _script_turn("third", "print('third')"),
             _final("All three scripts ran."),
         ]
@@ -349,12 +220,9 @@ async def test_a_run_goes_on_after_an_approval_that_follows_a_scripts_tool_calls
         parked = await client.get(f"/v1/runs/{run_id}")
         assert parked.json()["status"] == RunStatus.WAITING_FOR_APPROVAL.value, parked.text
         [card] = await _pending(client, run_id)
+        assert card["tool_name"] == WRITE_TOOL
         allowed = await client.post(
-            f"/v1/approvals/{card['id']}/resolve",
-            json={
-                "decision": "approve_for_request",
-                "request_grant": {"tool_name": SANDBOX_RUN_CODE_TOOL_NAME},
-            },
+            f"/v1/approvals/{card['id']}/resolve", json={"decision": "approve_once"}
         )
         assert allowed.status_code == 200, allowed.text
         # The resumed worker reloads the conversation from the session's history.
@@ -373,4 +241,4 @@ async def test_a_run_goes_on_after_an_approval_that_follows_a_scripts_tool_calls
     assert [data["name"] for event, data in frames if event == "tool.call.completed"].count(
         TIME_TOOL
     ) == 2
-    assert run["tool_call_count"] == 5
+    assert run["tool_call_count"] == 6
