@@ -527,4 +527,5 @@ nav:
       - "ADR-0385 — Hosted Linux jobs run on CircleCI gen 2 resource classes": adr/0385-hosted-linux-jobs-run-on-gen2-classes.md
       - "ADR-0386 — Keep navigation available during an owner’s read-only request": adr/0386-owner-read-navigation.md
       - "ADR-0387 — A started browser acquisition outlives the tool call that began it": adr/0387-acquisition-outlives-its-tool-call.md
+      - "ADR-0388 — A lease check decides on the account a page shows, not on network quiet": adr/0388-lease-check-decides-on-the-account.md
   - Changelog: changelog.md

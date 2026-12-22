@@ -2298,7 +2298,11 @@ remote sign-in compare isolated signed-in and empty-session loads. A configured
 site must show the intended account and protected state only in the signed-in
 load. Stored configured sessions undergo another protected-page and account
 check within the configured verification budget (30 seconds by default), clamped
-to the remaining lease lifetime, before lease publication. The enclosing tool/run
+to the remaining lease lifetime, before lease publication. This lease check waits
+at most three seconds for the page's requests. If some are still open, the page is
+read until it shows the exact ready and account evidence, and a sign-in or security
+challenge, another path or another origin refuses it; the budget still bounds the
+whole check (ADR-0388). Sign-in verification keeps the full wait. The enclosing tool/run
 deadlines still apply. Wrong accounts and public-page matches fail closed.
 Lease startup and protected-page verification reserve capacity and exclude other
 acquisitions for that profile without holding the service-wide admission lock.

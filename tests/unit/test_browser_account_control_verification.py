@@ -11,7 +11,7 @@ from pydantic import ValidationError
 
 from agent_core.browser_control_plane.configuration import load_profile_service_settings
 from agent_core.browser_control_plane.models import ProfileStoreIntegrityError
-from agent_core.browser_control_plane.sessions import DeviceSessionRejected
+from agent_core.browser_control_plane.sessions import LEASE_SETTLE_SECONDS, DeviceSessionRejected
 from agent_core.browser_control_plane.verification import BrowserVerificationCatalog
 from agent_core.domain.browser import (
     BrowserAuthenticationStatus,
@@ -21,6 +21,7 @@ from agent_core.domain.browser import (
     BrowserLabelSource,
     BrowserObservation,
     BrowserObservationFacts,
+    BrowserPageEvidence,
     BrowserProviderError,
     BrowserVerificationStage,
 )
@@ -355,6 +356,125 @@ async def test_a_lease_check_that_does_not_finish_says_where_it_stopped(
     assert len(stopped) == 1
     assert isinstance(stopped[0], tuple) and stopped[0][0] == "settle"
     assert all(runtime.closed for runtime in runtimes)
+
+
+async def acquire_from_a_busy_page(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    readings: list[BrowserObservation],
+    later: BrowserPageEvidence | None = None,
+) -> tuple[list[FakeSessionRuntime], list[int]]:
+    """Seal a session, then lease it while its page's requests never finish (ADR-0388)."""
+
+    monkeypatch.setattr(
+        FakeSessionRuntime,
+        "facts",
+        lambda self, revision: private_facts().model_copy(update={"revision": revision}),
+    )
+    scenario = HandoffScenario(with_observation=observed())
+    lifecycle, sessions, runtimes, _times = services(
+        tmp_path, scenario=scenario, verification=catalog(), verification_seconds=1.5
+    )
+    await provision(lifecycle)
+    ceremony_id, capability = await begin_device(sessions)
+    await sessions.accept_device_session(ceremony_id, capability, device_handoff())
+    scenario.with_session = BrowserPageEvidence(
+        on_allowed_origin=True, path="/home", challenge_visible=False, settled=False
+    )
+    scenario.with_session_later = later
+    reads: list[int] = []
+
+    async def observe(self: FakeSessionRuntime) -> BrowserObservation:
+        del self
+        reads.append(len(reads))
+        return readings[min(len(reads), len(readings)) - 1]
+
+    monkeypatch.setattr(FakeSessionRuntime, "observe", observe)
+    try:
+        await sessions.acquire(
+            PROFILE_ID,
+            principal(),
+            PROVIDER_REF,
+            run_id=RUN_ID,
+            attempt_number=1,
+            deadline_at=NOW + timedelta(minutes=1),
+            acquisition_id=secrets.token_urlsafe(32),
+        )
+    finally:
+        # Only the lease's own load may stop waiting for the network.
+        assert [runtime.settle_limits for runtime in runtimes[:2]] == [[None], [None]]
+        assert runtimes[2].settle_limits == [LEASE_SETTLE_SECONDS]
+    return runtimes, reads
+
+
+async def test_a_lease_accepts_its_account_on_a_page_whose_requests_never_finish(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """ADR-0388: X keeps a request open, so the account it shows decides."""
+
+    runtimes, reads = await acquire_from_a_busy_page(tmp_path, monkeypatch, readings=[observed()])
+
+    assert len(reads) == 1
+    assert not runtimes[-1].closed
+
+
+async def test_a_busy_page_is_read_until_its_account_appears(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """ADR-0388: an account not drawn yet is no proof of a signed-out session."""
+
+    loading = observed().model_copy(update={"text": "Loading", "elements": ()})
+    runtimes, reads = await acquire_from_a_busy_page(
+        tmp_path, monkeypatch, readings=[loading, observed()]
+    )
+
+    assert len(reads) == 2
+    assert not runtimes[-1].closed
+
+
+async def test_a_busy_page_that_never_shows_its_account_is_unavailable(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """ADR-0388: without the account no lease opens, and the owner is not asked to sign in."""
+
+    caplog.set_level(logging.WARNING, logger="agent_core.browser_control_plane.sessions")
+    loading = observed().model_copy(update={"text": "Loading", "elements": ()})
+    with pytest.raises((TimeoutError, BrowserProviderError)) as refused:
+        await acquire_from_a_busy_page(tmp_path, monkeypatch, readings=[loading])
+
+    assert "authentication_required" not in str(refused.value)
+    stopped = [
+        record.args
+        for record in caplog.records
+        if record.msg == "lease verification did not finish (%s) after %.1f s"
+    ]
+    assert len(stopped) == 1
+    assert isinstance(stopped[0], tuple) and stopped[0][0] == "settle"
+
+
+@pytest.mark.parametrize(
+    "later",
+    [
+        BrowserPageEvidence(on_allowed_origin=True, path="/home", challenge_visible=True),
+        BrowserPageEvidence(on_allowed_origin=True, path="/log-in", challenge_visible=False),
+        BrowserPageEvidence(on_allowed_origin=False, path="/", challenge_visible=False),
+        BrowserPageEvidence(
+            on_allowed_origin=True,
+            path="/home",
+            challenge_visible=False,
+            security_challenge_seen=True,
+        ),
+    ],
+    ids=["challenge", "moved", "left", "security_challenge"],
+)
+async def test_a_busy_page_that_turns_signed_out_is_refused(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, later: BrowserPageEvidence
+) -> None:
+    """ADR-0388: an account drawn before the page asks to sign in opens no lease."""
+
+    with pytest.raises(BrowserProviderError, match="authentication_required"):
+        await acquire_from_a_busy_page(tmp_path, monkeypatch, readings=[observed()], later=later)
 
 
 @pytest.mark.parametrize("mode", ["device", "remote"])

@@ -178,6 +178,8 @@ class BrowserPageEvidence(BaseModel):
     security_challenge_seen: bool = False
     # How long the page had been loaded when this was read (ADR-0297).
     observed_seconds: float = Field(default=0.0, ge=0.0)
+    # False when a bounded wait ended with the page's requests still open (ADR-0388).
+    settled: bool = True
 
 
 class BrowserVerificationStage(StrEnum):

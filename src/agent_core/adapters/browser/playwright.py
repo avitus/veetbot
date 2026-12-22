@@ -1114,6 +1114,7 @@ class PythonPlaywrightRuntime:
         *,
         on_stage: Callable[[BrowserVerificationStage], None] = ignore_verification_stage,
         challenge_deadline: float | None = None,
+        settle_seconds: float | None = None,
     ) -> BrowserPageEvidence:
         """Load one page and report where it landed and whether it asks to sign in.
 
@@ -1126,10 +1127,15 @@ class PythonPlaywrightRuntime:
         ``on_stage`` hears each stage as it begins. The service's deadline
         arrives here as a cancellation, which cannot say where it landed, so
         the stage reported last is where an unfinished load stopped.
+
+        ``settle_seconds`` bounds the wait for the application's requests. When it
+        ends first the evidence says ``settled=False``, and the caller must decide
+        on what the page shows (ADR-0388). Without it the wait has no bound here.
         """
         page = self._current_page()
         self._disallowed_navigation = False
         self._security_challenge_seen = False
+        settled = True
         with _verification_requests(page) as wait_for_application:
             on_stage(BrowserVerificationStage.NAVIGATE)
             try:
@@ -1161,7 +1167,14 @@ class PythonPlaywrightRuntime:
                     # the signed-out control open. A possible positive result
                     # must still wait for its application's session decision.
                     on_stage(BrowserVerificationStage.SETTLE)
-                    await wait_for_application()
+                    if settle_seconds is None:
+                        await wait_for_application()
+                    else:
+                        try:
+                            async with asyncio.timeout(settle_seconds):
+                                await wait_for_application()
+                        except TimeoutError:
+                            settled = False
                     on_stage(BrowserVerificationStage.REINSPECT)
                     challenge_visible = await self._sign_in_challenge_visible(page)
                     if not challenge_visible and challenge_deadline is not None:
@@ -1173,7 +1186,8 @@ class PythonPlaywrightRuntime:
                     "tool.browser.provider_unavailable",
                     retryable=True,
                 ) from exc
-            return self._page_evidence_now(page, challenge_visible, self._evidence_loaded_at)
+            evidence = self._page_evidence_now(page, challenge_visible, self._evidence_loaded_at)
+            return evidence.model_copy(update={"settled": settled})
 
     def _page_evidence_now(
         self, page: Page, challenge_visible: bool, loaded_at: float | None

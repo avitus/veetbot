@@ -66,6 +66,10 @@ MAXIMUM_LEASE_LIFETIME_SECONDS = MAXIMUM_BROWSER_LEASE_LIFETIME_SECONDS
 AUTHENTICATION_CEREMONY_SECONDS = 5 * 60
 # A device handoff's two verification loads end within this budget (ADR-0128).
 DEVICE_VERIFICATION_SECONDS = 30.0
+# How long a lease check waits for the page's requests before it decides on the
+# account the page shows (ADR-0388). A live feed may keep one open for good.
+LEASE_SETTLE_SECONDS = 3.0
+_ACCOUNT_POLL_SECONDS = 0.5
 # The signed-out control stops looking for a sign-in form this long before the
 # check's limit, which leaves the time to read the session it is checking (ADR-0297).
 SIGNED_OUT_CONTROL_RESERVE_SECONDS = 5.0
@@ -445,6 +449,7 @@ class BrowserSessionRuntime(Protocol):
         *,
         on_stage: Callable[[BrowserVerificationStage], None],
         challenge_deadline: float | None = None,
+        settle_seconds: float | None = None,
     ) -> BrowserPageEvidence: ...
 
     def facts(self, revision: str) -> BrowserObservationFacts | None: ...
@@ -707,13 +712,23 @@ class HostedProfileSessionService:
                 evidence = await runtime.load_page_evidence(
                     definition.origin + definition.protected_path,
                     on_stage=load.enter,
+                    settle_seconds=LEASE_SETTLE_SECONDS,
                 )
-                load.enter(BrowserVerificationStage.CAPTURE)
+                # Until the account shows, a busy page is still settling.
+                load.enter(
+                    BrowserVerificationStage.CAPTURE
+                    if evidence.settled
+                    else BrowserVerificationStage.SETTLE
+                )
                 if (
                     not evidence.on_allowed_origin
                     or evidence.challenge_visible
                     or evidence.security_challenge_seen
-                    or not await self._confirms_site(definition, runtime)
+                    or not await (
+                        self._confirms_site(definition, runtime)
+                        if evidence.settled
+                        else self._confirms_busy_site(definition, runtime)
+                    )
                 ):
                     raise BrowserProviderError(
                         "tool.browser.authentication_required", retryable=False
@@ -1670,6 +1685,31 @@ class HostedProfileSessionService:
     ) -> bool:
         observation = await runtime.observe()
         return definition.confirms(observation, runtime.facts(observation.revision))
+
+    async def _confirms_busy_site(
+        self, definition: BrowserSiteVerification, runtime: BrowserSessionRuntime
+    ) -> bool:
+        """Whether a page whose requests never finish shows the account (ADR-0388).
+
+        Its account may not be drawn yet, so a reading without it is no answer and
+        the caller's budget bounds the wait. The last word is a fresh look for a
+        sign-in, so an account drawn before the page signs out does not pass.
+        """
+        url = definition.origin + definition.protected_path
+        while True:
+            confirmed = await self._confirms_site(definition, runtime)
+            now = asyncio.get_running_loop().time()
+            evidence = await runtime.look_again_by(url, observed_seconds=0.0, deadline=now)
+            if (
+                not evidence.on_allowed_origin
+                or evidence.path.rstrip("/") != definition.protected_path.rstrip("/")
+                or evidence.challenge_visible
+                or evidence.security_challenge_seen
+            ):
+                return False
+            if confirmed:
+                return True
+            await asyncio.sleep(_ACCOUNT_POLL_SECONDS)
 
     async def cancel_authentication(
         self,

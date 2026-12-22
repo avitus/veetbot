@@ -114,6 +114,7 @@ class FakeSessionRuntime:
     # runtime started with a session, and the failures a scenario injects.
     scenario: HandoffScenario | None = None
     evidence_urls: list[str] = field(default_factory=list)
+    settle_limits: list[float | None] = field(default_factory=list)
     challenge_deadlines: list[float | None] = field(default_factory=list)
     later_looks: list[str] = field(default_factory=list)
     later_look_requests: list[tuple[float, float]] = field(default_factory=list)
@@ -221,8 +222,10 @@ class FakeSessionRuntime:
         *,
         on_stage: Callable[[BrowserVerificationStage], None] = ignore_verification_stage,
         challenge_deadline: float | None = None,
+        settle_seconds: float | None = None,
     ) -> BrowserPageEvidence:
         self.evidence_urls.append(url)
+        self.settle_limits.append(settle_seconds)
         self.challenge_deadlines.append(challenge_deadline)
         scenario = self.scenario or HandoffScenario()
         if scenario.gate is not None:

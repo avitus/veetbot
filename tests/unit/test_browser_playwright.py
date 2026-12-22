@@ -1807,6 +1807,29 @@ async def test_a_load_cancelled_while_its_application_settles_last_reported_sett
     ]
 
 
+async def test_a_bounded_settle_reports_a_page_whose_requests_never_finish() -> None:
+    """ADR-0388: a lease check stops waiting for the network and says it did."""
+
+    class PendingEvidencePage(FakeEvidencePage):
+        async def goto(self, url: str, *, wait_until: str, timeout: int) -> None:
+            await super().goto(url, wait_until=wait_until, timeout=timeout)
+            request = FakeNavigationRequest(url, resource_type="fetch")
+            for handler in self.handlers["request"]:
+                handler(request)
+
+    learn = "https://www.duolingo.com/learn"
+    async with asyncio.timeout(5):
+        busy = await evidence_runtime(PendingEvidencePage()).load_page_evidence(
+            learn, settle_seconds=0.6
+        )
+        quiet = await evidence_runtime(FakeEvidencePage()).load_page_evidence(
+            learn, settle_seconds=5
+        )
+
+    assert not busy.settled
+    assert quiet.settled
+
+
 async def test_page_evidence_normalizes_other_load_failures() -> None:
     page = FakeEvidencePage()
     page.failure = PlaywrightError("net::ERR_CONNECTION_RESET at https://www.duolingo.com/learn")
