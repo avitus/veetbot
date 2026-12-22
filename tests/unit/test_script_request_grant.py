@@ -345,7 +345,9 @@ async def test_every_other_script_still_needs_its_own_authority(case: str) -> No
 # Resolution.
 
 
-async def test_approve_for_request_approves_once_and_records_the_script_grant() -> None:
+async def test_a_stored_offer_approves_its_script_and_leaves_no_wider_grant() -> None:
+    """ADR-0342 decision 14: an earlier release would read the grant event as
+    permission for every later script, so a rollback must not find one."""
     subject = await world()
 
     view = await subject.service().resolve(
@@ -359,11 +361,9 @@ async def test_approve_for_request_approves_once_and_records_the_script_grant() 
     assert view.status == "APPROVED"
     assert view.decision is ApprovalResolutionType.APPROVE_FOR_REQUEST
     assert view.script_request_grant_offer == offer()
-    created = await subject.events(SCRIPT_REQUEST_GRANT_CREATED_EVENT)
-    assert [item["approval_id"] for item in created] == [str(APPROVAL)]
-    stored = await subject.stored()
-    assert stored.resolved_at is not None
-    assert created[0]["expires_at"] == (stored.resolved_at + timedelta(hours=2)).isoformat()
+    assert await subject.events(SCRIPT_REQUEST_GRANT_CREATED_EVENT) == []
+    [resolved] = await subject.events("approval.resolved")
+    assert resolved["approval_id"] == str(APPROVAL)
     assert subject.dispatcher.resumed == [RUN]
     # A retry of the same allow returns the stored view.
     again = await subject.service().resolve(
@@ -374,7 +374,7 @@ async def test_approve_for_request_approves_once_and_records_the_script_grant() 
         request_grant=ECHO,
     )
     assert again.decision is ApprovalResolutionType.APPROVE_FOR_REQUEST
-    assert len(await subject.events(SCRIPT_REQUEST_GRANT_CREATED_EVENT)) == 1
+    assert len(await subject.events("approval.resolved")) == 1
 
 
 @pytest.mark.parametrize(

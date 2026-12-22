@@ -288,13 +288,16 @@ The owner prefers no new external dependency unless one is necessary.
       profile that asks before any code execution.
     - It covers starting a script. Each call a script makes is still decided
       by policy under its own trust, so a write, a send or a delete asks.
-    - Each start is recorded on `tool.call.authorized` with
-      `authorization_kind: "owner_chat_script"` and the run id. The policy
+    - A start this rule allows is recorded on `tool.call.authorized` with
+      `authorization_kind: "owner_chat_script"` and the run id. A script that
+      policy already allows needs no such authority and records none. The policy
       profile, the trust overlay and `policy_version` do not change.
     - The request approval of decision 11 has nothing left to cover, so its
       authorizer and its offer are removed. A card stored with an offer
       before this change can still be resolved with `approve_for_request`
-      while it is pending. That approves the script on the card.
+      while it is pending. That approves the script on the card and writes no
+      `script.request_grant.created`, which an earlier release would read after
+      a rollback as permission for the run's later scripts.
     - ADR-0389 extends this to `sandbox.run_command` and `artifact.build`, and
       limits it to a sandbox with no network.
 
@@ -487,8 +490,11 @@ The work is cut into four slices.
 - With decision 14, a page the owner's chat read can shape a script that
   starts without the owner seeing its source. The script reaches its run's
   sandbox workspace, which has no network and no credentials, and what the
-  tools it may call return without asking. It cannot send, change or delete
-  anything without the card that action always raises. The owner accepted this.
+  tools it may call return without asking. It cannot send a message, change or
+  delete anything without the card that action always raises. A web read can
+  still carry data in its address: policy allows `web.fetch` to any public host
+  without a card, from a script or directly, whatever the turn has read. The
+  owner accepted this.
 - Decision 9 removes a card that guarded code execution inside the sandbox.
   After it, the isolation of the sandbox and the policy on each bridged call
   are the controls on a script written in a clean turn. Origin trust resets

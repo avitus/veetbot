@@ -3130,7 +3130,8 @@ one approval per request of decision 11:
   extends it to `sandbox.run_command` and `artifact.build`.
 - No new card carries an offer for scripts. A card stored with
   `script_request_grant_offer` before this change can still be resolved with
-  `approve_for_request` while it is pending, which approves that script.
+  `approve_for_request` while it is pending, which approves that script and
+  records no grant event.
 - The authorizer is composed only while the sandbox's `egress.mode` is `deny`
   and the profile allows self-approval. With a network, a script could send
   what the turn read, so the card remains.

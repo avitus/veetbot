@@ -262,7 +262,8 @@ page summarizes and does not claim a milestone complete.
   does not see first; what it can change is still limited by the checks above.
   `sandbox.run_command` and `artifact.build` follow the same rule. It holds only
   while the sandbox's egress mode is `deny`; with a network the card remains
-  (ADR-0389).
+  (ADR-0389). A web read needs no card in a script or outside one, and its
+  address can carry data to a public host.
 - A schedule's scripts can be approved once, at setup (ADR-0342 decision 13),
   behind the default-off `AGENT_SCHEDULE_SCRIPTS_ENABLED`. The approval is
   stored on the schedule revision and shown on the setup card. In that
