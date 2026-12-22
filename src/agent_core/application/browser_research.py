@@ -115,8 +115,9 @@ class BrowserResearchAuthorizer:
             return _refused("ineligible_run")
         if turn is None or turn.newest_user_trust is not TrustLevel.USER:
             return _refused("untrusted_turn")
-        # ADR-0386: a read or a separately authorized script can precede
-        # navigation, never typing what it read into the page.
+        # ADR-0386: after any other tool, only navigation stays covered. The page
+        # names a link's destination, so the click carries nothing that tool read
+        # or wrote; typing would.
         bookkeeping = not turn_is_browser_only(turn)
         other = (
             turn.tool_names
@@ -126,8 +127,6 @@ class BrowserResearchAuthorizer:
                 "system.current_time",
             }
         )
-        if other - turn.read_only_tools - {"sandbox.run_code"}:
-            return _refused("turn_not_browser_only")
         if self._now() >= action_deadline:
             return _refused("deadline_passed")
         try:
@@ -189,7 +188,7 @@ class BrowserResearchAuthorizer:
             and owned_by(self._bookkeeping_owner, principal)
             and "approval.resolve" in principal.scopes
             and seed.actor_type == "principal"
-            and session_is_owner_chat(session.metadata)
+            and session_is_owner_chat(session.metadata, owner_opened_run=True)
         ):
             return _refused("turn_not_browser_only")
         covered = task_grant_coverage(

@@ -1312,11 +1312,14 @@ async def test_task_grants_flag_off_composes_nothing(research: bool) -> None:
     from agent_core.application.browser_request_grants import BrowserRequestGrantAuthorizer
     from agent_core.application.browser_research import BrowserResearchAuthorizer
     from agent_core.application.owner_request_authorization import OwnerRequestAuthorizer
+    from agent_core.application.script_request_grants import OwnerChatScriptAuthorizer
 
     assert isinstance(standing, CompositeStandingAuthorizer)
     expected = [OwnerRequestAuthorizer, BrowserFollowConsentAuthorizer]
     if research:
         expected.extend([BrowserResearchAuthorizer, BrowserRequestGrantAuthorizer])
+    # ADR-0389: the offline sandbox's own rule rides on no browser flag.
+    expected.append(OwnerChatScriptAuthorizer)
     assert [type(authorizer) for authorizer in standing._authorizers] == expected
     assert not any(
         isinstance(authorizer, BrowserTaskGrantAuthorizer) for authorizer in standing._authorizers

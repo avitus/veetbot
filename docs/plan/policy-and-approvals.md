@@ -199,9 +199,9 @@ added. ADR-0344 also accepts it for a `job.manage`, `job.run` or
 approval then covers that one job's covered changes for the rest of its run,
 as specified in [cockpit.md](cockpit.md), and requires `jobs.run` instead of
 `browser.grant.write`. ADR-0342 decision 11 also accepts it for a
-`sandbox.run_code` approval that carries a `script_request_grant_offer`; the
-approval then lets the later scripts of its run start without a card, as
-specified in [tool-system.md](tool-system.md#code-mode-adr-0342), and
+`sandbox.run_code` approval that carries a `script_request_grant_offer`. Only a
+card stored before decision 14 carries one, and the approval covers that
+script, as specified in [tool-system.md](tool-system.md#code-mode-adr-0342). It
 requires `approval.resolve` alone.
 
 `APPROVE_FOR_TASK` (ADR-0129, accepted by the owner 2026-09-25) is valid only
@@ -401,7 +401,7 @@ joined by dots, of which the last is the action. The four `browser.` scopes
 have three; the other forty-eight have exactly two.
 
 A closed list needs no grammar, so the grammar exists for the one
-contributor the list cannot enumerate. `tool-system.md:1469` takes an MCP
+contributor the list cannot enumerate. `tool-system.md:1470` takes an MCP
 tool's `required_scopes` from server configuration — the operator declares
 them, never the server — and an operator-declared string is outside a
 closed set by construction. The rule is therefore that an entry is legal
@@ -701,10 +701,10 @@ sending an effect. Named consequences, untrusted inputs and denials remain
 excluded. The authorization receipt is independent of compiled policy, like
 existing standing grants; setting the flag to `0` restores ordinary approvals.
 [ADR-0386](../adr/0386-owner-read-navigation.md) preserves navigation in
-owner research after reads. The pinned tool must have `READ_ONLY` idempotency
-and a `NONE`, `WORKSPACE_READ` or `NETWORK_READ` effect. A separately
-authorized code-mode wrapper also qualifies. The browser rechecks the
-narrower click restriction live. Other actions keep their own approvals.
+owner research after any other tool, including a save of what was read. Each
+such tool passes its own policy check, and the click carries nothing from it.
+The browser rechecks the narrower click restriction live. Other actions keep
+their own approvals.
 ADR-0300 scopes the Chase activity-view exception to known read controls and valid
 filter dates on that exact view; bookkeeping does not grant general browser access.
 
@@ -1802,3 +1802,19 @@ highlight reel request for new private draft rows and one preview on the paired 
 [ADR-0377](../adr/0377-automatic-footage-catalog.md) includes private metadata
 writes to the Mac's operator-paired catalog in that job. The standalone catalog
 method inherits the connector's write approval.
+
+### Contained actions (ADR-0389)
+
+[ADR-0389](../adr/0389-contained-actions-follow-the-owners-request.md)
+sets two rules for work that changes nothing outside the run:
+
+- `sandbox.run_code`, `sandbox.run_command` and `artifact.build` start without
+  a card in the owner's own turn when outside content is the only reason to
+  ask. The rule exists only while `sandbox/limits.yaml` sets
+  `egress.mode: deny` and the profile allows self-approval. Every call a script
+  makes is decided under its own trust, so a write, a send or a delete asks.
+- `workspace.write_text`, MagicPath canvas reads and ADR-0386 navigation test
+  who wrote the message that opened the run, read from the run's seed event. An
+  owner's reply in a chat a schedule started qualifies. A run the schedule
+  opened does not. Sends, calls, mailbox changes, record tables and job
+  changes do not use this rule.

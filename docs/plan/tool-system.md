@@ -643,8 +643,9 @@ work, and both leave the turn's origin taint in force.
   `USER`.
 - `sandbox.run_code` (ADR-0342): when the newest user message is the owner's
   and the turn's origin trust is `USER` or `MEMORY`. A turn that has read an
-  external or knowledge result is neither, so its next script asks. So does a
-  script after an earlier script's result, which is `EXTERNAL_UNTRUSTED`.
+  external or knowledge result, or an earlier script's result, is neither. Its
+  next script keeps the untrusted label, and in the owner's own chat it starts
+  under a standing authority instead ("Approval" in Code mode).
   Recalled memory does not make a script ask. A script can read and change
   the sandbox workspace of its own run directly, before any check; that
   workspace has no network and no credentials and is destroyed with the
@@ -3105,42 +3106,39 @@ of the script's source (see `argument_trust` above):
   outside content, runs without an approval. Recalled memory in the context
   does not change this.
 - Once the turn has read a web page, a message, a knowledge passage or an
-  earlier script's output, the next script asks. The card says the chat has
-  read outside content.
+  earlier script's output, the source is outside content. Since 2026-12-22 a
+  script still starts without an approval there, as described next.
 - A turn opened by anyone but the owner always asks.
 - Every tool call a script makes is still decided by itself. A write, a send
   or a delete asks exactly as it does when the model calls it directly.
 
-The owner decided on 2026-11-23 that one approval covers every script in a
-request (ADR-0342 decision 11):
+The owner decided on 2026-12-22 that a script in the owner's own turn needs no
+approval, whatever the turn has read (ADR-0342 decision 14). This replaces the
+one approval per request of decision 11:
 
-- A script card raised only because the turn read outside content carries
-  `script_request_grant_offer` and shows "Allow for this request". The run
-  must be a top-level interactive run of the owner's own chat, in a turn
-  whose newest message is the owner's.
-- Resolving the card with `approve_for_request` and
-  `request_grant: {"tool_name": "sandbox.run_code"}` approves that script and
-  appends `script.request_grant.created`. The approval is the grant.
-- A standing authorizer then lets each later `sandbox.run_code` call of the
-  same run start without a card, when outside content is its only reason to
-  ask. Each use is recorded on `tool.call.authorized` with
-  `authorization_kind: "script_request_grant"` and the approval id.
-- The grant ends with the run, after two hours, when the run reads a
-  follow-up from the owner, or when the agent version or policy version
-  differs from the approval's. Any refusal falls back to an ordinary card.
-  The cutoff for a follow-up is the run reading it, not the service
-  accepting it, as for the website and job grants (ADR-0324). A run reads
-  follow-ups before a model step that can call tools, so a script the model
-  asked for before the follow-up existed can still start under the grant,
-  and no script it asks for after reading the follow-up can.
-- It covers starting a script. It never covers a call a script makes, a
-  profile that asks before any code execution, or `sandbox.run_command`.
-- The authorizer, the offer and the resolution are composed only while
-  `AGENT_CODE_MODE_ENABLED` is on.
+- A standing authorizer lets a `sandbox.run_code` call start without a card
+  when outside content is its only reason to ask. The run must be a top-level
+  interactive run of the owner's own chat, and its newest message the owner's.
+- A chat a schedule opened counts once the owner writes in it. A schedule's
+  own run, found through the stored occurrence link, does not; the setup
+  approval below governs it.
+- Each use is recorded on `tool.call.authorized` with
+  `authorization_kind: "owner_chat_script"` and the run id.
+- It covers starting a script. It never covers a call a script makes or a
+  profile that asks before any code execution.
+- [ADR-0389](../adr/0389-contained-actions-follow-the-owners-request.md)
+  extends it to `sandbox.run_command` and `artifact.build`.
+- No new card carries an offer for scripts. A card stored with
+  `script_request_grant_offer` before this change can still be resolved with
+  `approve_for_request` while it is pending, which approves that script and
+  records no grant event.
+- The authorizer is composed only while the sandbox's `egress.mode` is `deny`
+  and the profile allows self-approval. With a network, a script could send
+  what the turn read, so the card remains.
 
-`tests/unit/test_code_mode_approval.py` covers the rule and each case that
-still asks. `tests/unit/test_script_request_grant.py` covers the offer, the
-resolution, the coverage and the end of the grant.
+`tests/unit/test_code_mode_approval.py` covers scripts after outside content
+and a change that still asks. `tests/unit/test_script_request_grant.py` covers
+who is eligible, and the resolution of a stored offer.
 
 The owner decided on 2026-11-24 that a schedule's scripts are approved once,
 when the schedule is set up (ADR-0342 decision 13). A scheduled run has

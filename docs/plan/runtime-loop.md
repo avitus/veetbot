@@ -1505,7 +1505,7 @@ Among them are `run.input.dropped` and `run.input.promoted` (ADR-0324,
 [below](#follow-ups-to-a-working-run-adr-0324)), and
 `job.request_grant.created` (ADR-0344) and `script.request_grant.created`
 (ADR-0342 decision 11), each appended with `approval.resolved` as the browser
-one is.
+one is. Since ADR-0342 decision 14 the script one is no longer written.
 
 Two of the original eighteen were declared after this consolidation was written and
 never folded into it. `mcp.server.reauthenticated` sits in the same

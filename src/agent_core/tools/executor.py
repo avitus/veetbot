@@ -118,7 +118,6 @@ from agent_core.domain.policies import (
     TrustLevel,
 )
 from agent_core.domain.runs import Run, RunCheckpoint, Step
-from agent_core.domain.script_request_grants import ScriptRequestGrantOffer
 from agent_core.domain.skills import LoadedSkillBody, skill_draft_call_id
 from agent_core.domain.tool_output import content_bytes, output_excerpt
 from agent_core.domain.tools import (
@@ -435,15 +434,6 @@ def _active_turn_facts(checkpoint: RunCheckpoint) -> AuthorizationTurn:
     return AuthorizationTurn(
         newest_user_trust=newest_user_trust,
         tool_names=frozenset(names),
-        read_only_tools=frozenset(
-            name
-            for name in names
-            if (pinned := checkpoint.pinned_tool_specs.get(name)) is not None
-            and pinned.name == name
-            and pinned.idempotency is IdempotencyClass.READ_ONLY
-            and pinned.side_effect
-            in {SideEffectClass.NONE, SideEffectClass.WORKSPACE_READ, SideEffectClass.NETWORK_READ}
-        ),
         owner_texts=owner_texts,
         conversation_untrusted=conversation_untrusted,
         review_effects=frozenset(review_effects),
@@ -668,7 +658,8 @@ def _argument_trust(
         return dict.fromkeys(arguments, TrustLevel.INTERNAL_TOOL)
     # ADR-0342: a script written in a turn the owner opened, before the turn
     # read any outside content, is Veetbot's own work on that request. Recalled
-    # memory does not change that. The script can read and change its run's
+    # memory does not change that. A later script of the same turn is allowed by
+    # the standing authority of decision 14. The script can read and change its run's
     # sandbox workspace directly, which has no network and no credentials;
     # every tool call it makes is judged under that call's own trust.
     if (
@@ -989,11 +980,6 @@ class ToolPipeline:
         maximum_skill_body_tokens: int = 6_000,
         approval_expiry_seconds: Mapping[RiskLevel, int] | None = None,
         standing_authorizer: StandingAuthorizer | None = None,
-        script_request_offer: Callable[
-            [str, PolicyDecision, Run, Principal, AuthorizationTurn | None],
-            Awaitable[ScriptRequestGrantOffer | None],
-        ]
-        | None = None,
         magicpath_request_offer: Callable[
             [str, dict[str, Any], PolicyDecision, Run, Principal, AuthorizationTurn | None],
             Awaitable[MagicPathRequestGrantOffer | None],
@@ -1048,7 +1034,6 @@ class ToolPipeline:
         )
         self._standing_authorizer = standing_authorizer
         self._make_magicpath_request_offer = magicpath_request_offer
-        self._make_script_request_offer = script_request_offer
         self._delegations = delegations
         self._before_effect = before_effect
         self._job_model_factory = job_model_factory
@@ -2567,18 +2552,14 @@ class ToolPipeline:
         run: Run,
         principal: Principal,
         turn: AuthorizationTurn | None,
-    ) -> ScriptRequestGrantOffer | MagicPathRequestGrantOffer | None:
+    ) -> MagicPathRequestGrantOffer | None:
         """Build a tool-name offer for the card, falling back to ordinary approval."""
 
-        make = self._make_script_request_offer
+        make = self._make_magicpath_request_offer
+        if make is None or tool.spec.name not in MAGICPATH_TOOLS:
+            return None
         try:
-            if tool.spec.name in MAGICPATH_TOOLS and self._make_magicpath_request_offer is not None:
-                return await self._make_magicpath_request_offer(
-                    tool.spec.name, arguments, decision, run, principal, turn
-                )
-            if make is None or tool.spec.name != SANDBOX_RUN_CODE_TOOL_NAME:
-                return None
-            return await make(tool.spec.name, decision, run, principal, turn)
+            return await make(tool.spec.name, arguments, decision, run, principal, turn)
         except (RunCancelledError, BudgetExceededError, DatabaseCapacityError):
             raise
         except Exception:

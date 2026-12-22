@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import asyncio
+from dataclasses import replace
+from pathlib import Path
 
 from agent_core.bootstrap import build
 from agent_core.domain.agents import Principal
@@ -11,6 +13,7 @@ from agent_core.domain.messages import FakeModelScript, ScriptedToolCall, Script
 from agent_core.domain.runs import RunStatus
 from agent_core.domain.tools import ToolInvocationStatus
 from agent_core.runtime.worker import DurableWorker
+from tests.contract.support import networked_sandbox
 from tests.integration.m2_support import database_settings
 
 
@@ -75,7 +78,11 @@ async def test_approval_resumes_after_worker_and_composition_restart() -> None:
     assert invocations[0].structured_result["byte_count"] == 12
 
 
-async def test_sandbox_approval_resumes_on_a_different_worker_composition() -> None:
+async def test_sandbox_approval_resumes_on_a_different_worker_composition(
+    tmp_path: Path,
+) -> None:
+    # ADR-0389: the sandbox tool still asks where the sandbox has a network.
+    settings = replace(database_settings(), config_dir=networked_sandbox(tmp_path))
     proposed = FakeModelScript(
         turns=[
             ScriptedTurn(
@@ -90,9 +97,7 @@ async def test_sandbox_approval_resumes_on_a_different_worker_composition() -> N
             )
         ]
     )
-    async with build(
-        settings=database_settings(), storage="postgres", script=proposed
-    ) as composition:
+    async with build(settings=settings, storage="postgres", script=proposed) as composition:
         run_id = await composition.runs.submit("run an isolated calculation")
         first_worker = DurableWorker(
             uow_factory=composition.uow_factory,
@@ -107,9 +112,7 @@ async def test_sandbox_approval_resumes_on_a_different_worker_composition() -> N
     resumed_script = FakeModelScript(
         turns=[ScriptedTurn(text="sandbox complete", stop_reason=StopReason.END_TURN)]
     )
-    async with build(
-        settings=database_settings(), storage="postgres", script=resumed_script
-    ) as composition:
+    async with build(settings=settings, storage="postgres", script=resumed_script) as composition:
         approval = (await composition.approvals.list_pending(run_id=run_id))[0]
         await composition.approvals.resolve(approval.id, ApprovalResolutionType.APPROVE_ONCE)
         second_worker = DurableWorker(
