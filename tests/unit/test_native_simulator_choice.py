@@ -2,6 +2,12 @@
 
 from __future__ import annotations
 
+import json
+from pathlib import Path
+
+import pytest
+
+from tests.native import test_email_m26, test_email_unsubscribe_native_m31
 from tests.native_simulators import newest_simulator
 
 RUNTIME = "com.apple.CoreSimulator.SimRuntime.iOS-{}"
@@ -40,3 +46,38 @@ def test_the_newest_runtime_wins_and_unavailable_devices_are_skipped() -> None:
     }
     assert newest_simulator(inventory, "iPad") == "new"
     assert newest_simulator({"devices": {}}, "iPhone") is None
+
+
+@pytest.mark.parametrize(
+    ("module", "journey"),
+    [
+        (test_email_m26, "test_email_native_layouts"),
+        (test_email_unsubscribe_native_m31, "test_unsubscribe_native_journeys"),
+    ],
+)
+def test_simulator_journeys_keep_results_without_waiting_for_sysdiagnose(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, module: object, journey: str
+) -> None:
+    inventory = [device(family, family, family) for family in ("iPhone", "iPad")]
+    commands: list[list[str]] = []
+
+    def record(args: list[str], env: dict[str, str], **kwargs: object) -> str:
+        if "simctl" in args:
+            return json.dumps({"devices": {RUNTIME.format("27-0"): inventory}})
+        if args[0] == "xcodebuild":
+            commands.append(args)
+            return ""
+        count = sum(arg.startswith("-only-testing:") for arg in commands[-1])
+        return json.dumps(
+            {"passedTests": count, "failedTests": 0, "skippedTests": 0, "expectedFailures": 0}
+        )
+
+    monkeypatch.setattr(module, "native_command", record)
+    monkeypatch.setattr(module, "macos_journeys_unavailable", lambda env: "simulator test")
+    with pytest.raises(pytest.skip.Exception, match="simulator test"):
+        getattr(module, journey)({}, tmp_path)
+    assert len(commands) == 2
+    for args in commands:
+        assert "-resultBundlePath" in args
+        assert "-collect-test-diagnostics" in args
+        assert args[args.index("-collect-test-diagnostics") + 1] == "never"

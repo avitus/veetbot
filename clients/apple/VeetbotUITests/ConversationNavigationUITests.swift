@@ -2197,14 +2197,12 @@ final class ConversationNavigationUITests: XCTestCase {
         XCTAssertTrue(app.buttons["email.unsubscribe.confirm"].waitForExistence(timeout: 5))
         activate(app.buttons["email.unsubscribe.confirm"])
 
-        let status = element("email.subscription.detail.status")
-        let restored = expectation(
-            for: NSPredicate(
-                format: "label == %@ OR value == %@",
-                "This request did not complete. Try again, report the sender as spam, or keep it.",
-                "This request did not complete. Try again, report the sender as spam, or keep it."),
-            evaluatedWith: status)
-        wait(for: [restored], timeout: Self.subscriptionSettleTimeout)
+        // The census refresh replaces the pending status. Resolve the identifier
+        // and its final text together on each accessibility snapshot.
+        let statusID = "email.subscription.detail.status"
+        let restored = texts("This request did not complete. Try again, report the sender as spam, or keep it.")
+            .matching(identifier: statusID).firstMatch
+        XCTAssertTrue(restored.waitForExistence(timeout: Self.subscriptionSettleTimeout), app.debugDescription)
         XCTAssertTrue(texts("Unsubscribe failed").firstMatch.exists)
         XCTAssertFalse(texts("Unsubscribed").firstMatch.exists, "A refused request must never read as a success")
         XCTAssertTrue(subscriptionAction("tryAgain").exists)
@@ -2215,7 +2213,7 @@ final class ConversationNavigationUITests: XCTestCase {
         let unkeep = subscriptionAction("unkeep")
         XCTAssertTrue(unkeep.waitForExistence(timeout: 10))
         XCTAssertTrue(texts("Kept").firstMatch.exists)
-        XCTAssertFalse(status.exists, "A settled decision clears the earlier error")
+        XCTAssertFalse(element(statusID).exists, "A settled decision clears the earlier error")
         activate(unkeep)
         XCTAssertTrue(unsubscribe.waitForExistence(timeout: 10), "Stopping keeping restores the sender's actions")
         XCTAssertTrue(subscriptionAction("keep").exists)

@@ -35,6 +35,7 @@ from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import aliased
 from sqlalchemy.sql import ColumnElement
+from sqlalchemy.sql.selectable import CTE
 
 from agent_core.adapters.memory.reconsolidation_index import ReconsolidationIndex
 from agent_core.adapters.persistence.people_attribution import (
@@ -1209,11 +1210,17 @@ class PostgresPeopleStore:
             .where(links.c.payload["belief_id"].astext == cast(MemoryRow.id, Text))
             .correlate(MemoryRow)
         )
-        permitted = select(visible.c.entity_id)
+        permitted = (
+            select(1)
+            .select_from(visible)
+            .where(visible.c.entity_id == links.c.entity_id)
+            .correlate(links)
+            .offset(0)
+        )
         invalid = assigned.where(
             or_(
                 links.c.payload["unresolved"].astext == "true",
-                ~links.c.entity_id.in_(permitted),
+                ~exists(permitted),
             )
         )
         focal = (
@@ -1235,7 +1242,65 @@ class PostgresPeopleStore:
             )
             .correlate(MemoryRow)
         )
-        return or_(~exists(assigned), and_(~exists(invalid), exists(focal)))
+        # Fence correlated checks so the planner probes the indexed belief
+        # and entity IDs instead of hashing all owner assignments three times.
+        allowed = or_(
+            ~exists(assigned.offset(0)),
+            and_(exists(focal.offset(0)), ~exists(invalid.offset(0))),
+        )
+        if query.known_at is not None or query.include_ids is not None:
+            return allowed
+
+        # Start broad current reads from IDs alone. Ordinary unlinked facts
+        # and every possible focal link still face the complete check above
+        # before ranking. Stale or hidden focal links cannot grant access.
+
+        # A first revision is current unless its head has advanced. Leave
+        # every ambiguous case for the full predicate, including changed
+        # assignments and links whose dependencies are no longer visible.
+        revised = select(PeopleHeadRow.id).where(
+            PeopleHeadRow.tenant_id == owner.tenant_id,
+            PeopleHeadRow.principal_id == owner.principal_id,
+            PeopleHeadRow.revision > 1,
+        )
+        hidden = self._hidden_heads(owner, Sensitivity.RESTRICTED)
+        belief = PeopleRevisionRow.payload["belief_id"].astext
+        assignments = select(belief).where(
+            PeopleRevisionRow.tenant_id == owner.tenant_id,
+            PeopleRevisionRow.principal_id == owner.principal_id,
+            PeopleRevisionRow.kind.in_(kinds),
+            PeopleRevisionRow.revision == 1,
+            PeopleRevisionRow.entity_id.not_in(revised.union_all(select(hidden.c.id))),
+            PeopleRevisionRow.payload["superseded_by"].astext.is_(None),
+            belief.is_not(None),
+            *temporal,
+        )
+        focal_ids = (
+            select(cast(belief, PGUUID))
+            .join(
+                PeopleLinkRow,
+                and_(
+                    PeopleLinkRow.tenant_id == PeopleRevisionRow.tenant_id,
+                    PeopleLinkRow.principal_id == PeopleRevisionRow.principal_id,
+                    PeopleLinkRow.entity_id == PeopleRevisionRow.entity_id,
+                    PeopleLinkRow.revision == PeopleRevisionRow.revision,
+                ),
+            )
+            .where(
+                PeopleRevisionRow.kind.in_(kinds),
+                PeopleLinkRow.tenant_id == owner.tenant_id,
+                PeopleLinkRow.principal_id == owner.principal_id,
+                PeopleLinkRow.role == "person",
+                PeopleLinkRow.target_id.in_(query.people_scope),
+            )
+        )
+        candidate = aliased(MemoryRow)
+        unlinked = select(candidate.id).where(
+            candidate.tenant_id == owner.tenant_id,
+            candidate.principal_id == owner.principal_id,
+            cast(candidate.id, Text).not_in(assignments),
+        )
+        return and_(MemoryRow.id.in_(unlinked.union_all(focal_ids)), allowed)
 
     @asynccontextmanager
     async def lock(self, principal: Principal) -> AsyncIterator[None]:
@@ -1245,21 +1310,8 @@ class PostgresPeopleStore:
         await self._session.execute(select(func.pg_advisory_xact_lock(number)))
         yield
 
-    def _query(
-        self,
-        principal: Principal,
-        ceiling: Sensitivity,
-        known_at: datetime | None,
-        at_revision: int | None = None,
-    ) -> Select[tuple[PeopleRevisionRow]]:
-        latest = aliased(PeopleRevisionRow)
-        maximum = select(func.max(latest.revision)).where(
-            latest.tenant_id == PeopleRevisionRow.tenant_id,
-            latest.principal_id == PeopleRevisionRow.principal_id,
-            latest.entity_id == PeopleRevisionRow.entity_id,
-        )
-        if known_at is not None:
-            maximum = maximum.where(latest.recorded_at <= known_at)
+    @staticmethod
+    def _hidden_heads(principal: Principal, ceiling: Sensitivity) -> CTE:
         # Compute the current forbidden dependency closure once, starting from
         # hidden heads and following incoming current links. A per-candidate
         # forward recursive walk prevents PostgreSQL from bounding page work.
@@ -1296,6 +1348,24 @@ class PostgresPeopleStore:
                 & (target.revision == following.revision),
             )
         )
+        return hidden
+
+    def _query(
+        self,
+        principal: Principal,
+        ceiling: Sensitivity,
+        known_at: datetime | None,
+        at_revision: int | None = None,
+    ) -> Select[tuple[PeopleRevisionRow]]:
+        latest = aliased(PeopleRevisionRow)
+        maximum = select(func.max(latest.revision)).where(
+            latest.tenant_id == PeopleRevisionRow.tenant_id,
+            latest.principal_id == PeopleRevisionRow.principal_id,
+            latest.entity_id == PeopleRevisionRow.entity_id,
+        )
+        if known_at is not None:
+            maximum = maximum.where(latest.recorded_at <= known_at)
+        hidden = self._hidden_heads(principal, ceiling)
         forbidden = (
             select(PeopleLinkRow.entity_id, PeopleLinkRow.revision)
             .join(hidden, hidden.c.id == PeopleLinkRow.target_id)

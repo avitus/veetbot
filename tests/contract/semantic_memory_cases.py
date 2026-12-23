@@ -445,3 +445,48 @@ async def people_identity_precedes_dense_limit(
 
 
 SCENARIOS.append(people_identity_precedes_dense_limit)
+
+
+async def current_people_assignment_moves_without_losing_unlinked_facts(
+    factory: UnitOfWorkFactory,
+) -> None:
+    """The ID shortlist must neither revive old links nor discard ordinary facts."""
+    from agent_core.domain.people import Person, PersonMemoryLink
+
+    owner = principal()
+    fields: dict[str, Any] = {
+        "tenant_id": owner.tenant_id,
+        "principal_id": owner.principal_id,
+        "created_at": NOW,
+        "updated_at": NOW,
+    }
+    first, second = UUID(int=9400), UUID(int=9401)
+    async with factory() as uow:
+        for person_id in (first, second):
+            await uow.people.put(
+                Person(id=person_id, display_name="Robin", **fields), expected_revision=0
+            )
+        for i in (1, 2):
+            await uow.memories.upsert_belief(
+                memory(belief_id=700 + i, statement=f"Robin preference {i}").model_copy(
+                    update={"store_position": i}
+                )
+            )
+        assigned, ordinary = UUID(int=701), UUID(int=702)
+        link = PersonMemoryLink(id=UUID(int=9402), person_id=first, belief_id=assigned, **fields)
+        await uow.people.put(link, expected_revision=0)
+        await uow.people.put(
+            link.model_copy(update={"person_id": second, "revision": 2}), expected_revision=1
+        )
+        for scope, expected in (
+            ((), {ordinary}),
+            ((first,), {ordinary}),
+            ((second,), {ordinary, assigned}),
+        ):
+            query = recall_query(text="Robin preference").model_copy(update={"people_scope": scope})
+            assert {row.id for row in await uow.memories.query(query)} == expected
+            scoped = query.model_copy(update={"include_ids": (assigned,)})
+            assert {row.id for row in await uow.memories.query(scoped)} == expected & {assigned}
+
+
+SCENARIOS.append(current_people_assignment_moves_without_losing_unlinked_facts)

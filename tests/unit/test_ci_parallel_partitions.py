@@ -47,7 +47,10 @@ def test_the_simulator_ui_job_runs_once_per_device_on_its_own_executor() -> None
         for command in commands
     )
     assert {
-        "skip_verified_tree": {"job": "apple-ios-<< parameters.device >>", "inputs": APPLE_INPUTS}
+        "skip_verified_tree": {
+            "job": "apple-ios-<< parameters.device >>",
+            "inputs": APPLE_INPUTS + " tests/native_simulators.py",
+        }
     } in job["steps"]
     assert {"record_verified_tree": {"job": "apple-ios-<< parameters.device >>"}} in job["steps"]
     assert {"store_apple_test_results": {"platform": "ios-<< parameters.device >>"}} in job["steps"]

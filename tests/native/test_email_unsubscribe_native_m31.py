@@ -18,7 +18,7 @@ from pathlib import Path
 import pytest
 
 from tests.native_mac_vm import macos_journeys_unavailable, run_macos_journeys
-from tests.native_simulators import newest_simulator
+from tests.native_simulators import newest_simulator, simulator_journey_command
 
 ROOT = Path(__file__).resolve().parents[2]
 pytestmark = pytest.mark.integration
@@ -158,29 +158,7 @@ def test_unsubscribe_native_journeys(apple_environment: dict[str, str], tmp_path
             run_macos_journeys(list(JOURNEYS), bundle, apple_environment)
         else:
             native_command(
-                [
-                    "xcodebuild",
-                    "test",
-                    "-quiet",
-                    "-project",
-                    "clients/apple/Veetbot.xcodeproj",
-                    "-scheme",
-                    "Veetbot",
-                    "-destination",
-                    destination,
-                    "-resultBundlePath",
-                    str(bundle),
-                    *[
-                        f"-only-testing:VeetbotUITests/ConversationNavigationUITests/{case}"
-                        for case in JOURNEYS
-                    ],
-                    "CODE_SIGN_STYLE=Manual",
-                    "CODE_SIGN_IDENTITY=-",
-                    "CODE_SIGNING_REQUIRED=NO",
-                    "CODE_SIGN_ENTITLEMENTS=",
-                    "PROVISIONING_PROFILE_SPECIFIER=",
-                    "DEVELOPMENT_TEAM=",
-                ],
+                simulator_journey_command(destination, bundle, JOURNEYS),
                 apple_environment,
                 timeout=1200,
             )

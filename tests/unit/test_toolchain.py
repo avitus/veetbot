@@ -3312,3 +3312,67 @@ def test_milestones_page_requires_open_items_for_in_progress(
     monkeypatch.setattr(check_docs, "errors", [])
     check_docs.check_milestones_page()
     assert any("milestone 1" in e and "open_items" in e for e in check_docs.errors)
+
+
+def test_iphone_shard_runs_ios_package_cases() -> None:
+    config = yaml.safe_load((ROOT / ".circleci/config.yml").read_text())
+    job = config["jobs"]["apple-ios-device"]
+    commands = "\n".join(_run_command(step) for step in job["steps"] if "run" in step)
+    assert "make test-apple-ios-package" in commands
+    assert "CIRCLE_NODE_INDEX" in commands
+    recipe = _make_recipe((ROOT / "Makefile").read_text(), "test-apple-ios-package")
+    assert "iOS Simulator" in recipe
+    assert "-scheme VeetbotAppleClient" in recipe
+
+
+def test_live_targets_separate_private_replays_and_require_passes() -> None:
+    makefile = (ROOT / "Makefile").read_text()
+    providers = _make_recipe(makefile, "test-live")
+    assert "run_live_tests.py providers" in providers
+    assert "-eq 5" not in providers
+    replay = _make_recipe(makefile, "test-live-replay")
+    assert "run_live_tests.py replay" in replay
+
+
+@pytest.mark.parametrize("outcome", ["skipped", "missing", "passed"])
+def test_nightly_requires_every_live_case(monkeypatch: pytest.MonkeyPatch, outcome: str) -> None:
+    from scripts import run_live_tests
+
+    def simulate(args: list[str], *, plugins: list[Any]) -> int:
+        # A successful pytest status alone also covers skipped or deselected cases.
+        cases = [
+            "test_judgment_provider_live.py::test_typesafe_one_call_smoke",
+            "test_model_providers_m3.py::test_vendor_one_call_smoke[anthropic]",
+            "test_model_providers_m3.py::test_vendor_one_call_smoke[openai]",
+            *(
+                f"test_recall_audit_replay.py::test_synthetic_recall[{name}]"
+                for name in (
+                    "garden-explicit",
+                    "training-implicit",
+                    "portfolio-implicit",
+                    "mother-implicit",
+                    "mother-planning",
+                )
+            ),
+        ]
+        for case in cases:
+            last = case == cases[-1]
+            if last and outcome == "missing":
+                continue
+            passed = not last or outcome == "passed"
+            plugins[0].pytest_runtest_logreport(
+                SimpleNamespace(
+                    nodeid=f"tests/live/{case}", when="call", passed=passed, skipped=not passed
+                )
+            )
+        return 0
+
+    monkeypatch.setattr(pytest, "main", simulate)
+    assert run_live_tests.main("providers") == (0 if outcome == "passed" else 1)
+
+
+def test_people_load_target_selects_the_opt_in_diagnostic() -> None:
+    recipe = _make_recipe((ROOT / "Makefile").read_text(), "test-people-load")
+    assert "RUN_PEOPLE_LOAD_TESTS=1" in recipe
+    assert "tests/integration/test_people_load_m28.py" in recipe
+    assert "VEETBOT_TEST_DATABASE_DISPOSABLE=1" not in recipe

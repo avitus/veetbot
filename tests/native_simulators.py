@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
+from pathlib import Path
 from typing import Any
 
 
@@ -22,3 +24,29 @@ def newest_simulator(inventory: dict[str, Any], family: str) -> str | None:
         and not device.get("deviceTypeIdentifier", "").rsplit(".", 1)[-1].startswith("iPhone-Duo")
     ]
     return max(candidates)[1] if candidates else None
+
+
+def simulator_journey_command(destination: str, bundle: Path, cases: Sequence[str]) -> list[str]:
+    """Keep the XCTest bundle without waiting for Xcode 27's simulator sysdiagnose."""
+    return [
+        "xcodebuild",
+        "test",
+        "-quiet",
+        "-project",
+        "clients/apple/Veetbot.xcodeproj",
+        "-scheme",
+        "Veetbot",
+        "-destination",
+        destination,
+        "-resultBundlePath",
+        str(bundle),
+        "-collect-test-diagnostics",
+        "never",
+        *[f"-only-testing:VeetbotUITests/ConversationNavigationUITests/{case}" for case in cases],
+        "CODE_SIGN_STYLE=Manual",
+        "CODE_SIGN_IDENTITY=-",
+        "CODE_SIGNING_REQUIRED=NO",
+        "CODE_SIGN_ENTITLEMENTS=",
+        "PROVISIONING_PROFILE_SPECIFIER=",
+        "DEVELOPMENT_TEAM=",
+    ]

@@ -420,7 +420,7 @@ jobs:
       - checkout
       - skip_verified_tree:
           job: apple-ios-<< parameters.device >>
-          inputs: clients/apple Makefile .circleci/config.yml scripts/ios_ui_shard.py
+          inputs: clients/apple Makefile .circleci/config.yml scripts/ios_ui_shard.py tests/native_simulators.py
       - run:
           name: Apple client << parameters.device >> UI tests
           command: >-
@@ -428,6 +428,12 @@ jobs:
             IOS_UI_SHARD="$CIRCLE_NODE_INDEX/$CIRCLE_NODE_TOTAL"
             APPLE_TEST_RESULTS_DIR="$PWD/build/apple-test-results"
             make test-apple-ui-ios
+      - run:
+          name: Exercise iOS-only package cases once
+          command: |
+            if [[ "<< parameters.device >>" == iphone && "$CIRCLE_NODE_INDEX" == 0 ]]; then
+              APPLE_TEST_RESULTS_DIR="$PWD/build/apple-test-results" make test-apple-ios-package
+            fi
       - record_verified_tree:
           job: apple-ios-<< parameters.device >>
       - store_apple_test_results:
@@ -536,7 +542,11 @@ jobs:
       - install_uv
       - run:
           name: Live provider tests
+          environment:
+            PYTEST_ADDOPTS: "--junitxml=test-results/live/providers.xml"
           command: make test-live
+      - store_test_results:
+          path: test-results/live
 
   package-release:
     docker:
