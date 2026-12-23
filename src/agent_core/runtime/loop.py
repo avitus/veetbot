@@ -136,6 +136,7 @@ class RunContext:
     prepare_recall: RecallPreparation | None = None
     recall_permit: RecallExecutionPermit | None = None
     recall_elapsed_time: Callable[[], float] | None = None
+    feed_report_workflow: dict[str, Any] | None = None
 
 
 class CheckpointContext(Protocol):
@@ -236,6 +237,7 @@ async def build_with_pressure(context: RunContext, step: Step) -> ModelRequest:
         )
         await prepare_recall(context)
         model_input = context.checkpoint
+        report = None
         if (
             model_input.working_state.get("browser_workflow_report_only")
             and model_input.working_state.get("browser_workflow", {}).get("report")
@@ -243,7 +245,8 @@ async def build_with_pressure(context: RunContext, step: Step) -> ModelRequest:
         ):
             from agent_core.runtime.browser_feed import feed_report_checkpoint
 
-            model_input = feed_report_checkpoint(model_input)
+            report = feed_report_checkpoint(model_input)
+            model_input = report.checkpoint
         with recall_phase(context.recall_permit):
             assembled = await context.context_builder.assemble(
                 context.run,
@@ -275,6 +278,9 @@ async def build_with_pressure(context: RunContext, step: Step) -> ModelRequest:
                 },
             )
         if pressure.fits:
+            context.feed_report_workflow = (
+                report.workflow_for(assembled.request) if report else None
+            )
             return assembled.request
         if not pressure.compactable or step.compactions >= context.max_compactions_per_step:
             await _append_event(
@@ -1350,7 +1356,10 @@ async def _invoke_model(
         )
         attempt_request = (
             _synthesis_only_request(
-                request, synthesis_reserve, context.checkpoint.working_state.get("browser_workflow")
+                request,
+                synthesis_reserve,
+                context.feed_report_workflow
+                or context.checkpoint.working_state.get("browser_workflow"),
             )
             if synthesis_reserve is not None
             else request

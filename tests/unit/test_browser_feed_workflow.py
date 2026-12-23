@@ -748,7 +748,10 @@ def test_feed_report_names_the_reason_collection_stopped() -> None:
     assert "say why collection stopped" in text
     partial = feed_report_control({"status": "insufficient_evidence", "feed": {}})
     assert "without enough linked-post evidence" in partial
-    verified = feed_report_control({"status": "verified", "feed": {"post_ids": ["1"] * 6}})
+    verified = feed_report_control(
+        {"status": "verified", "feed": {"post_ids": [str(i) for i in range(1, 7)]}}
+    )
+    assert "Collection outcome: verified; unique linked posts: 6" in verified
     assert "ran out of" not in verified
 
 
@@ -840,6 +843,78 @@ async def test_final_report_has_no_tools_and_only_current_feed_evidence(
     assert all(item.source_event_sequence is not None for item in results)
     assert "Your Home Timeline" not in captured[0].model_dump_json()
     assert all(f"Observed post {i}:" in captured[0].model_dump_json() for i in range(6))
+
+
+@pytest.mark.parametrize("delimiter", ["?", "#"])
+async def test_briefing_recounts_legacy_links_before_reporting(
+    monkeypatch: pytest.MonkeyPatch, delimiter: str
+) -> None:
+    from agent_core.domain.messages import UserMessage
+    from agent_core.runtime import browser_feed
+
+    class LegacyFeed(FeedProvider):
+        async def extract(self, request: BrowserExtractionRequest) -> BrowserObservation:
+            observed = await super().extract(request)
+            if self.reads != 1:
+                return observed
+            return BrowserObservation.model_validate_json(
+                observed.model_dump_json().replace("/status/100", "/status/100" + delimiter)
+            )
+
+    # The earlier worker counted the first window with the old URL rules.
+    provider = LegacyFeed()
+    current = browser_feed._post_id
+
+    def during_upgrade(url: str) -> str | None:
+        return current(url.rstrip("?#") if provider.reads == 1 else url)
+
+    monkeypatch.setattr(browser_feed, "_post_id", during_upgrade)
+    captured = capture_feed_reports(monkeypatch)
+    async with feed_app(provider) as app:
+        session = await app.services.sessions.create(
+            app.principal, "general", {}, browser_profile_id=PROFILE_ID
+        )
+        await app.runs.submit(INTENT, session.id)
+    [report] = captured
+    assert len(provider.actions) == 1 and provider.reads == 2
+    assert report.tool_choice == "none"
+    assert "Observed post 0:" not in report.model_dump_json()
+    control = report.conversation[-1]
+    assert isinstance(control, UserMessage)
+    text = " ".join(part.text for part in control.content if isinstance(part, TextPart))
+    assert "unique linked posts: 5" in text
+    assert "Collection outcome: insufficient_evidence" in text
+    assert "fewer than six qualifying posts remain in this report" in text
+    assert "observed set: 101, 102, 103, 104, 105." in text
+
+
+async def test_briefing_does_not_count_results_replaced_by_budget_pointers(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from agent_core.context.builder import BudgetedContextBuilder
+    from agent_core.domain.context import ContextPlan
+    from agent_core.domain.messages import ConversationItem
+
+    truncate = BudgetedContextBuilder._truncate_tool_results
+
+    def tiny_budget(
+        self: BudgetedContextBuilder, items: list[ConversationItem], plan: ContextPlan
+    ) -> tuple[list[ConversationItem], set[int]]:
+        budget = plan.budget.model_copy(update={"tool_result_tokens": 1})
+        return truncate(self, items, plan.model_copy(update={"budget": budget}))
+
+    monkeypatch.setattr(BudgetedContextBuilder, "_truncate_tool_results", tiny_budget)
+    captured = capture_feed_reports(monkeypatch)
+    async with feed_app(FeedProvider()) as app:
+        session = await app.services.sessions.create(
+            app.principal, "general", {}, browser_profile_id=PROFILE_ID
+        )
+        await app.runs.submit(INTENT, session.id)
+    [report] = captured
+    rendered = report.model_dump_json()
+    assert "tool result truncated" in rendered and "Observed post" not in rendered
+    assert "unique linked posts: 0" in rendered
+    assert "Collection outcome: insufficient_evidence" in rendered
 
 
 async def test_briefing_filters_mixed_rows_without_changing_checkpoint_evidence(

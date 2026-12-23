@@ -2747,7 +2747,12 @@ contribute rows. Each post ID contributes its first qualifying excerpt, explicit
 truncation flag and same-row URL. Other browser results carry an empty list.
 This keeps call/result pairs, event references and external-untrusted labels
 while excluding page text, duplicate rows and old-account observations. The
-checkpoint and event log retain the original results. The briefing cites
+checkpoint and event log retain the original results. The reporting control
+lists and counts only qualifying posts in results that reached the request
+intact. If revalidation of an older checkpoint or replacement of a result
+with a budget pointer leaves fewer than six, a verified collection reports
+`insufficient_evidence`. Other stop reasons still stand. Reporting never
+restarts collection or replays a scroll. The briefing cites
 observed links and describes an observed-feed sample. Six posts verify collection
 but do not establish a trend. Summarize two or three recurring topics only when
 the evidence supports them. Acknowledge fewer topics or omitted evidence without
