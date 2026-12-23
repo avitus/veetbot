@@ -803,22 +803,22 @@ empty must report insufficient evidence. Clearing the switch disables recipe
 selection; an already suspended recipe fails closed instead of changing its
 definition. No production schedule or profile is rewritten by deployment.
 
-**Rolling back browser recipes.** Before enabling `recheck_precondition`
+**Changing browser recipes.** Enabling or disabling `recheck_precondition`
 ([ADR-0390](adr/0390-recheck-browser-action-preconditions.md)) or
-`recheck_branch` ([ADR-0391](adr/0391-recheck-browser-branches-before-actions.md)),
-upgrade every worker that can claim the recipe. The shipped catalog omits
-both fields. Older workers reject either field even when set to false.
-Enabling a check changes the recipe digest recorded at run start.
+`recheck_branch` ([ADR-0391](adr/0391-recheck-browser-branches-before-actions.md))
+changes the recipe digest. Runs started under the previous digest cannot
+resume under the new one. The shipped catalog omits both fields.
 
-Before reverting a recipe definition or rolling back workers, stop new
-submissions for the affected recipes, including scheduled submissions.
+Before enabling either check, changing a definition or rolling back workers,
+stop new submissions for affected recipes, including scheduled submissions.
 Let outstanding runs finish on the matching version, including runs waiting
-for approval or sign-in. If a rollback cannot wait, cancel affected runs and
+for approval or sign-in. If the change cannot wait, cancel those runs and
 check the outcome of any dispatched action before starting a replacement.
-Restore the target release's matching `runtime/browser-workflows.yaml` with
-its workers. Removing the new fields restores catalog compatibility only.
-An older worker refuses a checkpoint bound to an enabled check. Never edit
-the checkpoint or replay a potentially completed action to bypass that refusal.
+Upgrade all workers before enabling a check. Older workers reject even an
+explicit false value. On rollback restore the target workers and matching
+`runtime/browser-workflows.yaml` together. Never edit a checkpoint or
+replay a potentially completed action to bypass a binding conflict.
+Resume submissions once all workers use the intended catalog.
 
 The browser service mounts `/tmp` as a 512 MiB, memory-backed filesystem with
 `noexec,nosuid,nodev`, inside the container memory limit.
