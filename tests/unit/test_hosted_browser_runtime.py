@@ -95,6 +95,7 @@ class FakeStatefulRuntime:
         on_stage: Callable[[BrowserVerificationStage], None] = ignore_verification_stage,
         challenge_deadline: float | None = None,
         settle_seconds: float | None = None,
+        empty_session: bool = False,
     ) -> BrowserPageEvidence:
         on_stage(BrowserVerificationStage.NAVIGATE)
         return BrowserPageEvidence(
@@ -313,6 +314,7 @@ async def test_hosted_runtime_forwards_page_evidence_and_normalizes_failures() -
             on_stage: Callable[[BrowserVerificationStage], None] = ignore_verification_stage,
             challenge_deadline: float | None = None,
             settle_seconds: float | None = None,
+            empty_session: bool = False,
         ) -> BrowserPageEvidence:
             self.settle_limits.append(settle_seconds)
             if self.error is not None:
@@ -322,6 +324,7 @@ async def test_hosted_runtime_forwards_page_evidence_and_normalizes_failures() -
                 on_stage=on_stage,
                 challenge_deadline=challenge_deadline,
                 settle_seconds=settle_seconds,
+                empty_session=empty_session,
             )
 
     low_level = FailingEvidenceRuntime()

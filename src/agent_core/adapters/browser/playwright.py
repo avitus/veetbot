@@ -1117,6 +1117,7 @@ class PythonPlaywrightRuntime:
         on_stage: Callable[[BrowserVerificationStage], None] = ignore_verification_stage,
         challenge_deadline: float | None = None,
         settle_seconds: float | None = None,
+        empty_session: bool = False,
     ) -> BrowserPageEvidence:
         """Load one page and report where it landed and whether it asks to sign in.
 
@@ -1172,11 +1173,11 @@ class PythonPlaywrightRuntime:
                     await page.wait_for_load_state("networkidle", timeout=idle_ms)
             try:
                 on_stage(BrowserVerificationStage.INSPECT)
-                # Only the generic empty-session load waits for a form. A public
-                # invitation must not end that wait before the form appears.
-                wait_for_form = challenge_deadline is not None
+                # A public invitation cannot end the empty browser's wait
+                # for application requests. Configured sites get this wait
+                # too, but only generic controls continue polling afterward.
                 challenge_visible = await self._verification_challenge(
-                    page, wait_for_form=wait_for_form
+                    page, wait_for_form=empty_session or challenge_deadline is not None
                 )
                 confirmed_path = (urlsplit(url).path or "/").removesuffix("/") or "/"
                 if self._on_confirmed_page(page, confirmed_path) and not challenge_visible:
@@ -1195,7 +1196,7 @@ class PythonPlaywrightRuntime:
                             settled = False
                     on_stage(BrowserVerificationStage.REINSPECT)
                     challenge_visible = await self._verification_challenge(
-                        page, wait_for_form=wait_for_form
+                        page, wait_for_form=challenge_deadline is not None
                     )
                     if not challenge_visible and challenge_deadline is not None:
                         challenge_visible = await self._challenge_by(

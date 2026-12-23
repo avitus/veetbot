@@ -223,6 +223,7 @@ class FakeSessionRuntime:
         on_stage: Callable[[BrowserVerificationStage], None] = ignore_verification_stage,
         challenge_deadline: float | None = None,
         settle_seconds: float | None = None,
+        empty_session: bool = False,
     ) -> BrowserPageEvidence:
         self.evidence_urls.append(url)
         self.settle_limits.append(settle_seconds)

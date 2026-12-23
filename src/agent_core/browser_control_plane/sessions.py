@@ -450,6 +450,7 @@ class BrowserSessionRuntime(Protocol):
         on_stage: Callable[[BrowserVerificationStage], None],
         challenge_deadline: float | None = None,
         settle_seconds: float | None = None,
+        empty_session: bool = False,
     ) -> BrowserPageEvidence: ...
 
     def facts(self, revision: str) -> BrowserObservationFacts | None: ...
@@ -1619,6 +1620,7 @@ class HostedProfileSessionService:
                     origins,
                     page,
                     _VerificationLoad("without_session"),
+                    empty_session=True,
                     challenge_deadline=_control_deadline(definition, limit),
                 )
             ),
@@ -1937,6 +1939,7 @@ class HostedProfileSessionService:
                     origins,
                     page,
                     progress[1],
+                    empty_session=True,
                     challenge_deadline=_control_deadline(definition, limit),
                 )
             ),
@@ -2307,6 +2310,7 @@ async def _page_evidence(
     *,
     challenge_deadline: float | None = None,
     settle_seconds: float | None = None,
+    empty_session: bool = False,
 ) -> BrowserPageEvidence:
     try:
         # Both loads use the browser a lease will use, so the control is fair (ADR-0145).
@@ -2317,6 +2321,7 @@ async def _page_evidence(
             on_stage=progress.enter,
             challenge_deadline=challenge_deadline,
             settle_seconds=settle_seconds,
+            empty_session=empty_session,
         )
     except Exception:
         # The deadline arrives as a cancellation, which is not a failure of this load.

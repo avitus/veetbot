@@ -635,6 +635,65 @@ async def test_a_pending_image_does_not_prevent_the_site_from_verifying_the_sess
             assert status.status is BrowserAuthenticationStatus.CANCELLED
 
 
+async def test_configured_control_waits_for_the_form_behind_an_invitation(tmp_path: Path) -> None:
+    """A pending application fetch supplies the signed-out form after network idle times out."""
+    require_real_browser()
+    requested = asyncio.Event()
+    release = asyncio.Event()
+
+    class ConfiguredSite(MembersSite):
+        async def learn(self, request: Request) -> Response:
+            if request.cookies.get("session") == self.token:
+                return HTMLResponse(f"<h1>Account: Owner</h1><p>{MEMBERS_TEXT}</p>")
+            return HTMLResponse(
+                "<h2>Sign in or create account</h2>"
+                "<script>fetch('/form').then(r=>r.text()).then(html=>document.body.innerHTML=html)</script>"
+            )
+
+        async def form(self, request: Request) -> Response:
+            del request
+            requested.set()
+            await release.wait()
+            return HTMLResponse("<input type='password'>")
+
+    members = ConfiguredSite()
+    members.app.routes.append(Route("/form", members.form))
+    async with local_https_site(members.app) as site:
+        catalog = BrowserVerificationCatalog.model_validate(
+            {
+                "sites": [
+                    {
+                        "id": "lesson-account",
+                        "version": 1,
+                        "profile_id": str(PROFILE_ID),
+                        "origin": site.origin,
+                        "protected_path": "/learn",
+                        "ready": {"kind": "text", "text": MEMBERS_TEXT},
+                        "account": {
+                            "kind": "region",
+                            "region_kind": "heading",
+                            "text": "Account: Owner",
+                        },
+                    }
+                ]
+            }
+        )
+        async with profile_service(site, tmp_path / "profiles", verification=catalog) as service:
+            checking = asyncio.create_task(
+                hand_off(service, cookie=await signed_in_cookie(members), confirmed_path="/learn")
+            )
+            try:
+                async with asyncio.timeout(20):
+                    await requested.wait()
+                completed, _ = await asyncio.wait({checking}, timeout=6)
+                assert not completed, "An invitation ended the check before the form arrived"
+            finally:
+                release.set()
+                response, _ = await checking
+            assert response.status_code == 200, response.text
+            assert response.json() == {"status": "ready"}
+
+
 async def test_an_invitation_before_a_late_form_still_verifies_a_session(tmp_path: Path) -> None:
     """A heading can appear before the control renders a genuine sign-in form."""
     require_real_browser()

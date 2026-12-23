@@ -919,10 +919,13 @@ paragraph with the same words does not count. An invitation alone on the
 confirmed page can also appear beside public content. If that is the only
 prompt in the empty-session browser and it stays at or below the confirmed
 path, both device and remote verification return an unconfirmed result and
-preserve the saved profile. A generic empty-session check keeps watching
-within its existing deadline for an actual credential prompt. A configured
-site still compares the empty browser's account and readiness markers after
-an allowed redirect that showed only an invitation.
+preserve the saved profile. An invitation alone does not end the empty
+browser's wait for application requests. Both checks inspect the page
+again when those requests settle. A generic check can then keep watching
+for a form within its existing deadline. A configured site proceeds to its
+account check without extra polling and still compares the empty browser's
+account and readiness markers after an allowed redirect that showed only
+an invitation.
 A security interstitial in either verification browser makes the comparison
 unconfirmed, including configured-site checks. Passing a bot check alone is
 not proof of authentication; a blocked empty-session control supplies no such
