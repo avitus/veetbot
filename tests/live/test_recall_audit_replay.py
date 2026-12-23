@@ -5,6 +5,7 @@ import os
 import re
 from pathlib import Path
 from typing import Any
+from unittest.mock import Mock
 
 import pytest
 
@@ -57,7 +58,15 @@ async def test_synthetic_recall(case: str) -> None:
             SystemMessage(content=[TextPart(text=f"Memory snapshot: {context}")]),
             UserMessage(content=[TextPart(text=question)]),
         ],
-        tools=[MemorySearchTool.spec],
+        tools=[
+            MemorySearchTool(
+                Mock(),
+                model_planning=True,
+                overview_enabled=True,
+                retain_automatic=True,
+                retain_search_history=True,
+            ).spec
+        ],
         maximum_output_tokens=1200,
         maximum_provider_attempts=1,
         timeout_seconds=90,

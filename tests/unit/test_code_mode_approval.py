@@ -320,9 +320,15 @@ def test_the_rule_names_one_tool() -> None:
 
 
 @pytest.mark.parametrize("approve", [True, False])
-@pytest.mark.parametrize("outside_first", [True, False])
+@pytest.mark.parametrize(
+    ("outside_first", "slow_commit"), [(True, False), (False, False), (False, True)]
+)
 async def test_script_deadline_preserves_an_unanswered_bridge_approval(
-    tmp_path: Path, approve: bool, outside_first: bool
+    tmp_path: Path,
+    approve: bool,
+    outside_first: bool,
+    slow_commit: bool,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     from tests.unit.test_code_mode import _Script as StableScript
 
@@ -355,6 +361,15 @@ async def test_script_deadline_preserves_an_unanswered_bridge_approval(
             update={"timeout_seconds": 5 if outside_first else 1, "output_schema": None}
         )
         registered.implementation = script
+        if slow_commit:
+            request_approval = built.tool_pipeline._request_approval
+
+            async def delayed_reply(*args: Any, **kwargs: Any) -> Any:
+                approval = await request_approval(*args, **kwargs)
+                await asyncio.sleep(2)
+                return approval
+
+            monkeypatch.setattr(built.tool_pipeline, "_request_approval", delayed_reply)
         run_id = await built.runs.submit("Collect the entries and save them.")
         waiting = await built.runs.get(run_id)
         [card] = await built.approvals.list_pending(run_id=run_id)

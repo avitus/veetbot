@@ -460,3 +460,41 @@ async def test_real_personal_feed_workflow_reads_scrolls_and_finishes_without_wr
                     assert f"/status/{post_id}" in report
         finally:
             await runtime.close()
+
+
+@pytest.mark.parametrize(
+    "css",
+    [
+        "html {overflow-y:scroll}",
+        "body {height:40px;overflow:auto}",
+        "div {height:0;overflow:clip;overflow-clip-margin:40px}",
+        "div {width:0;overflow:clip;overflow-clip-margin:40px}",
+        "div {height:0;overflow:hidden} article {position:absolute;top:0}",
+        "div {height:0;overflow:hidden} article {position:fixed;top:0}",
+    ],
+)
+async def test_article_retains_visible_area_after_document_scroll(css: str) -> None:
+    async def home(request: Request) -> Response:
+        del request
+        return html(
+            "<style>body {margin:0} main {height:100vh;position:relative} "
+            "article {height:20px;width:100px} " + css + "</style>"
+            '<section style="height:200vh"></section>'
+            "<main><div><article>Visible</article></div></main>",
+            script="window.scrollTo(0, innerHeight * 2)",
+        )
+
+    async with browsing([Route("/", home)]) as (site, runtime):
+        first = await runtime.navigate(site.url("/"))
+        assert await runtime._current_page().evaluate(
+            "document.elementFromPoint(5, 5).matches('article')"
+        )
+        observed = await runtime.extract(
+            BrowserExtractionRequest(
+                expected_revision=first.revision,
+                kind="articles",
+                fields=[BrowserExtractionField(name="excerpt", column=0, type="string")],
+            )
+        )
+        assert observed.extraction is not None
+        assert [row.cells[0].text for row in observed.extraction.rows] == ["Visible"]

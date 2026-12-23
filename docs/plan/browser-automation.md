@@ -2709,8 +2709,10 @@ runs. Index selects a visible main region; columns 0 and 1 are a bounded visible
 article excerpt and its unique visible timestamp link. Only articles intersecting
 the viewport qualify, with scope `main_document_viewport_articles`. The article
 box must retain positive area after intersection with the window and the
-overflow clips of its composed ancestors, including scroll panes above the
-selected main region. Fully clipped and nested articles consume no row slot.
+applicable overflow clips, including scroll panes above the selected main
+region. Viewport overflow applies once. Positioned boxes can escape intermediate
+clips, and an overflow clip margin can extend a visible edge. Nesting still
+follows all composed ancestors. Fully clipped and nested articles consume no row slot.
 Partly visible articles remain eligible. This geometric check cannot establish
 whether another element covers the article.
 

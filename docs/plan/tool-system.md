@@ -1783,8 +1783,10 @@ For an offline `sandbox.run_code` invocation authorized without a separate
 script card, polling stops before the next poll would exceed the enclosing
 tool or requested command deadline. The bridge stops accepting work and the
 outer invocation records the pending approval before the run suspends.
-Resume rechecks script authority and consumes that marker before starting
-the script. An interrupted execution without the marker remains uncertain.
+If a deadline interrupts dispatch after the inner approval commits, the
+executor uses that call's idempotency key to recover the saved wait. A timeout
+alone cannot authorize a restart. Resume rechecks authority and consumes the
+marker before execution. Interruption without a marker remains uncertain.
 Past it, the sandbox is torn down and the run suspends properly; when the
 approval resolves, the script is **re-executed from the beginning** and every
 call before the approval point hits deduplication and returns its recorded

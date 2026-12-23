@@ -181,11 +181,18 @@ EXTRACTION_SCRIPT = (
         return {text, text_truncated: truncated};
     };
     const literal = value => value === null ? null : {text: String(value), text_truncated: false};
+    // Out-of-flow boxes escape clips between them and their containing block.
+    // Keep walking those ancestors for nesting and budget checks.
+    const clipParent = (element, style) =>
+        style.position === 'absolute' || style.position === 'fixed'
+            ? element.offsetParent : composedParent(element);
     const articleInViewport = article => {
         const box = article.getBoundingClientRect();
         let left = Math.max(0, box.left), right = Math.min(innerWidth, box.right);
         let top = Math.max(0, box.top), bottom = Math.min(innerHeight, box.bottom);
         if (left >= right || top >= bottom) return false;
+        let clip = clipParent(article, getComputedStyle(article));
+        const root = getComputedStyle(document.documentElement);
         // A pane can clip the whole article even when its box is inside the window.
         // Follow slots and hosts, including scroll containers above the selected main.
         for (let parent = composedParent(article); parent; parent = composedParent(parent)) {
@@ -195,22 +202,31 @@ EXTRACTION_SCRIPT = (
             }
             result.row_nodes++;
             if (parent.matches('article,[role="article"]')) return false;
+            if (parent !== clip || parent === document.documentElement) continue;
             const style = getComputedStyle(parent);
+            clip = clipParent(parent, style);
+            // Root overflow and propagated body overflow use the viewport above.
+            if (parent === document.body && root.overflowX === 'visible'
+                && root.overflowY === 'visible' && root.contain === 'none'
+                && style.contain === 'none') continue;
             if (style.display === 'contents' || style.display === 'inline'
                 || style.overflowX === 'visible' && style.overflowY === 'visible') continue;
             const bounds = parent.getBoundingClientRect();
+            const margin = parseFloat(style.overflowClipMargin) || 0;
             // Client dimensions exclude borders and scrollbars. Compare in viewport pixels.
             if (style.overflowX !== 'visible') {
                 const scale = parent.offsetWidth ? bounds.width / parent.offsetWidth : 1;
                 const x = bounds.left + parent.clientLeft * scale;
-                left = Math.max(left, x);
-                right = Math.min(right, x + parent.clientWidth * scale);
+                const extra = style.overflowX === 'clip' ? margin * scale : 0;
+                left = Math.max(left, x - extra);
+                right = Math.min(right, x + parent.clientWidth * scale + extra);
             }
             if (style.overflowY !== 'visible') {
                 const scale = parent.offsetHeight ? bounds.height / parent.offsetHeight : 1;
                 const y = bounds.top + parent.clientTop * scale;
-                top = Math.max(top, y);
-                bottom = Math.min(bottom, y + parent.clientHeight * scale);
+                const extra = style.overflowY === 'clip' ? margin * scale : 0;
+                top = Math.max(top, y - extra);
+                bottom = Math.min(bottom, y + parent.clientHeight * scale + extra);
             }
             if (left >= right || top >= bottom) return false;
         }

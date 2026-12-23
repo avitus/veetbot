@@ -1135,6 +1135,7 @@ class ToolPipeline:
         lease: WorkerLease | None,
         parallel_group: UUID | None,
         batch_results: Sequence[ToolResultItem] = (),
+        pending_bridge_keys: set[str] | None = None,
     ) -> ToolResultItem:
         # Recovery re-enters a whole pending batch for accounting and control
         # updates. Early refusals have no invocation row to deduplicate them;
@@ -1252,6 +1253,8 @@ class ToolPipeline:
             )
 
         key = _idempotency_key(run, step, call, tool, arguments_hash)
+        if pending_bridge_keys is not None:
+            pending_bridge_keys.add(key)
         result_item = await self._execute_once(
             run=run,
             checkpoint=checkpoint,
@@ -1269,6 +1272,8 @@ class ToolPipeline:
             progress=progress,
             batch_results=batch_results,
         )
+        if pending_bridge_keys is not None:
+            pending_bridge_keys.discard(key)
         if not result_item.is_error and tuple(progress) == PIPELINE_STEP_SEQUENCE:
             self._completed_traces.append(
                 PipelineTrace(
@@ -1855,6 +1860,8 @@ class ToolPipeline:
         # the batch's in the trust of each later bridge call (ADR-0277).
         bridge_results: list[ToolResultItem] = []
         bridge_approval: UUID | None = None
+        pending_bridge_keys: set[str] = set()
+        execution_timed_out = False
         can_suspend_script = offline_script and not approval_granted
         hold_deadline = monotonic_deadline
         if can_suspend_script and "timeout_seconds" in arguments:
@@ -1935,6 +1942,7 @@ class ToolPipeline:
                         lease=lease,
                         parallel_group=None,
                         batch_results=(*batch_results, *bridge_results),
+                        pending_bridge_keys=pending_bridge_keys if can_suspend_script else None,
                     )
                     break
                 except ApprovalRequiredError as pending:
@@ -2153,6 +2161,7 @@ class ToolPipeline:
                 if result.ok:
                     validate_output(result.structured, tool.spec.output_schema)
             except TimeoutError:
+                execution_timed_out = True
                 media_generation = tool.spec.name in {"image.generate", "video.generate"}
                 settled = await self._undispatched_call_failure(invocation, principal)
                 timeout_uncertain = (
@@ -2234,6 +2243,29 @@ class ToolPipeline:
                         retryable=False,
                     ),
                 )
+        # A deadline can interrupt dispatch after the inner transaction commits,
+        # before it raises ApprovalRequiredError. Recover only this script's
+        # unfinished calls, and only a durable wait, never an uncertain effect.
+        if (
+            bridge_approval is None
+            and pending_bridge_keys
+            and (
+                execution_timed_out
+                or (result.structured is not None and result.structured.get("timed_out") is True)
+            )
+        ):
+            token.raise_if_cancelled()
+            async with self._uow_factory() as uow:
+                for inner_key in sorted(pending_bridge_keys):
+                    inner = await uow.invocations.find_by_idempotency_key(run.id, inner_key)
+                    if (
+                        inner is not None
+                        and inner.status is ToolInvocationStatus.WAITING_FOR_APPROVAL
+                        and inner.suspended_kind == "approval"
+                        and inner.suspended_ref
+                    ):
+                        bridge_approval = UUID(inner.suspended_ref)
+                        break
         if bridge_approval is not None:
             token.raise_if_cancelled()
             async with self._uow_factory() as uow:
