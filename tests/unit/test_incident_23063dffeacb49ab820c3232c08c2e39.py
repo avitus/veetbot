@@ -1,15 +1,25 @@
+import json
+from dataclasses import replace
 from unittest.mock import AsyncMock
 from uuid import UUID
 
 import pytest
 
 from agent_core.bootstrap import build
+from agent_core.config import DeploymentMode
+from agent_core.domain.runs import RunStatus
 from agent_core.domain.tools import ToolFailureKind
+from agent_core.observability.journal import investigate, journal_failure
+from agent_core.observability.logging import configure_logging
 from tests.gates.test_tool_m8 import _server, _settings
+from tests.unit.test_logging import restored_logging as restored_logging
 from tests.unit.test_mcp_discovery_reuse import START, _context, _Factory
 
 
-async def test_incident_regression(monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.usefixtures("restored_logging")
+async def test_incident_regression(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
     factory = _Factory()
     async with build(
         settings=_settings(),
@@ -33,11 +43,31 @@ async def test_incident_regression(monkeypatch: pytest.MonkeyPatch) -> None:
         for client in factory.clients:
             monkeypatch.setattr(client, "call_tool", dispatch)
 
-        result = await tool.execute({"value": "refresh"}, _context(app, second))
+        context = _context(app, second)
+        configure_logging(DeploymentMode.PRODUCTION, release_id="20261210-160616-2d8462a")
+        capsys.readouterr()
+        records = []
+        for attempt in (context, replace(context, run_id=UUID(int=43), invocation_id=UUID(int=44))):
+            result = await tool.execute({"value": "refresh"}, attempt)
+            assert not result.ok
+            assert result.failure is not None
+            assert result.failure.kind == ToolFailureKind.TRANSPORT
+            assert result.failure.reason_code == "tool.server_unreachable"
+            assert not result.failure.retryable
 
-        assert not result.ok
-        assert result.failure is not None
-        assert result.failure.kind == ToolFailureKind.TRANSPORT
-        assert result.failure.reason_code == "tool.server_unreachable"
+            (line,) = capsys.readouterr().out.splitlines()
+            assert "refresh" not in line
+            record = journal_failure(line.encode(), attempt.tenant_id)
+            assert record and record.event == "mcp_session_unavailable"
+            assert record.run_id == attempt.run_id
+            assert record.causes == ("MCPUnavailableError", "KeyError")
+            assert json.loads(line)["tool_invocation_id"] == str(attempt.invocation_id)
+            records.append(record)
+
         assert factory.started == before
         dispatch.assert_not_called()
+        outcomes = {item.run_id: RunStatus.COMPLETED for item in records}
+        assert not investigate(records[:1], outcomes)
+        (incident,) = investigate(records, outcomes)
+        assert incident.event == "mcp_session_unavailable"
+        assert incident.occurrences == 2

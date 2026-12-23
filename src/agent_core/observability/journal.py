@@ -118,8 +118,11 @@ def _event_name(row: dict[str, object]) -> str:
         return "asyncpg_termination_cancelled"
     frames = row.get("error_frames")
     if (
-        row.get("logger") == "agent_core.tools.executor"
-        and name == "tool_execution_failed"
+        (row.get("logger"), name)
+        in (
+            ("agent_core.tools.executor", "tool_execution_failed"),
+            ("agent_core.mcp.runtime", "mcp_session_unavailable"),
+        )
         and row.get("error_class") == "MCPUnavailableError"
         and isinstance(frames, list)
     ):
