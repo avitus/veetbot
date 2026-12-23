@@ -1674,7 +1674,9 @@ class HostedProfileSessionService:
             raise DeviceSessionRejected("session_unconfirmed")
         if (
             without_session.on_allowed_origin
-            and not without_session.challenge_visible
+            # The control may have returned from a login redirect since the
+            # first reading. An invitation cannot waive the account comparison.
+            and (not without_session.challenge_visible or without_session.account_heading_only)
             and await self._confirms_site(definition, signed_out)
         ):
             raise DeviceSessionRejected("session_unconfirmed")

@@ -635,6 +635,30 @@ async def test_a_pending_image_does_not_prevent_the_site_from_verifying_the_sess
             assert status.status is BrowserAuthenticationStatus.CANCELLED
 
 
+async def test_an_invitation_before_a_late_form_still_verifies_a_session(tmp_path: Path) -> None:
+    """A heading can appear before the control renders a genuine sign-in form."""
+    require_real_browser()
+
+    class LateSignInSite(MembersSite):
+        async def learn(self, request: Request) -> Response:
+            if request.cookies.get("session") == self.token:
+                return await super().learn(request)
+            return HTMLResponse(
+                b"<h2>Sign in or create account</h2>" + bytes(_late_form_page().body)
+            )
+
+    members = LateSignInSite()
+    async with (
+        local_https_site(members.app) as site,
+        profile_service(site, tmp_path / "profiles") as service,
+    ):
+        response, _ = await hand_off(
+            service, cookie=await signed_in_cookie(members), confirmed_path="/learn"
+        )
+        assert response.status_code == 200, response.text
+        assert response.json() == {"status": "ready"}
+
+
 async def test_an_account_invitation_cannot_authorize_replacing_a_saved_session(
     tmp_path: Path,
 ) -> None:

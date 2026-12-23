@@ -1172,7 +1172,12 @@ class PythonPlaywrightRuntime:
                     await page.wait_for_load_state("networkidle", timeout=idle_ms)
             try:
                 on_stage(BrowserVerificationStage.INSPECT)
-                challenge_visible = await self._sign_in_challenge_visible(page)
+                # Only the generic empty-session load waits for a form. A public
+                # invitation must not end that wait before the form appears.
+                wait_for_form = challenge_deadline is not None
+                challenge_visible = await self._verification_challenge(
+                    page, wait_for_form=wait_for_form
+                )
                 confirmed_path = (urlsplit(url).path or "/").removesuffix("/") or "/"
                 if self._on_confirmed_page(page, confirmed_path) and not challenge_visible:
                     # A challenge or a different path is already negative
@@ -1189,10 +1194,15 @@ class PythonPlaywrightRuntime:
                         except TimeoutError:
                             settled = False
                     on_stage(BrowserVerificationStage.REINSPECT)
-                    challenge_visible = await self._sign_in_challenge_visible(page)
+                    challenge_visible = await self._verification_challenge(
+                        page, wait_for_form=wait_for_form
+                    )
                     if not challenge_visible and challenge_deadline is not None:
                         challenge_visible = await self._challenge_by(
-                            page, confirmed_path=confirmed_path, deadline=challenge_deadline
+                            page,
+                            confirmed_path=confirmed_path,
+                            deadline=challenge_deadline,
+                            wait_for_form=True,
                         )
             except (PlaywrightError, TimeoutError) as exc:
                 raise BrowserProviderError(
@@ -1255,7 +1265,13 @@ class PythonPlaywrightRuntime:
             current_path == confirmed_path or current_path.startswith(confirmed_path + "/")
         )
 
-    async def _challenge_by(self, page: Page, *, confirmed_path: str, deadline: float) -> bool:
+    async def _verification_challenge(self, page: Page, *, wait_for_form: bool) -> bool:
+        visible = await self._sign_in_challenge_visible(page)
+        return visible and not (wait_for_form and self._account_heading_only)
+
+    async def _challenge_by(
+        self, page: Page, *, confirmed_path: str, deadline: float, wait_for_form: bool = False
+    ) -> bool:
         """Whether a signed-out page asks to sign in by ``deadline`` (ADR-0297).
 
         Chase draws its framed form after its requests go quiet. Only the signed-out
@@ -1268,7 +1284,7 @@ class PythonPlaywrightRuntime:
             await asyncio.sleep(_CHALLENGE_POLL_SECONDS)
             # A page redrawing between polls is not an answer, so ask again.
             with suppress(PlaywrightError):
-                if await self._sign_in_challenge_visible(page):
+                if await self._verification_challenge(page, wait_for_form=wait_for_form):
                     return True
         return False
 
