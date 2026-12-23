@@ -2731,12 +2731,15 @@ async def test_a_started_seal_write_keeps_the_profile_until_it_lands(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """A write no cancellation can stop is fenced by keeping the profile reserved."""
-    sessions, _runtimes, lease = await _leased(tmp_path)
+    sessions, runtimes, lease = await _leased(tmp_path)
     store = sessions._store
     writing, landed = asyncio.Event(), asyncio.Event()
     original = store.write
+    writes = 0
 
     async def slow_write(identity: Any, material: bytes) -> Any:
+        nonlocal writes
+        writes += 1
         writing.set()
         await landed.wait()
         return await original(identity, material)
@@ -2753,8 +2756,10 @@ async def test_a_started_seal_write_keeps_the_profile_until_it_lands(
             PROFILE_ID, principal(), PROVIDER_REF, login_url="https://example.org/login"
         )
     landed.set()
-    for _ in range(20):
-        await asyncio.sleep(0)
+    # A retry joins the service-owned close, including the real store I/O.
+    await asyncio.wait_for(sessions.close(lease.lease_ref), timeout=2)
+    assert writes == 1
+    assert runtimes[0].closed
     ceremony = await sessions.begin_authentication(
         PROFILE_ID, principal(), PROVIDER_REF, login_url="https://example.org/login"
     )

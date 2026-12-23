@@ -44,9 +44,9 @@ from agent_core.domain.people_views import CreatePerson
 from agent_core.domain.runs import RunStatus
 from agent_core.runtime.worker import MaintenanceWorker
 from tests.contract.memory_fixtures import memory
+from tests.integration.journey_support import api_client
 from tests.integration.m2_support import database_settings
 from tests.integration.test_golden_journeys import (
-    _client,
     _run_worker,
     _run_worker_on_wall_clock,
     _tool_names,
@@ -84,7 +84,7 @@ async def test_postgres_people_tools_in_a_chat_run_recover_from_a_non_person_id(
     clock = FixedClock(NOW)
     async with build(settings=_settings(), storage="postgres", clock=clock) as api:
         owner = api.principal
-        async with _client(api) as client:
+        async with api_client(api) as client:
             session_id = await _new_chat(client)
         service = PublicPeopleService(api.uow_factory, api.clock)
         cheryl = await service.create(
@@ -209,7 +209,7 @@ async def test_postgres_people_tools_in_a_chat_run_recover_from_a_non_person_id(
     async with (
         build(settings=_settings(), storage="postgres", script=script, clock=clock) as worker,
         build(settings=_settings(), storage="postgres", clock=clock) as api,
-        _client(api) as client,
+        api_client(api) as client,
     ):
         run_id = await _say(client, session_id, "Call my mom, Cheryl at 10am", "g4-call-mom")
         # Tool deadlines heartbeat on the domain clock; a fixed one expires them.
@@ -251,7 +251,7 @@ async def test_postgres_a_sister_named_in_chat_is_formed_with_her_relationship()
     chat_script = FakeModelScript(turns=[ScriptedTurn(text="Noted.")])
     async with (
         build(settings=_settings(), storage="postgres", script=chat_script, clock=clock) as chat,
-        _client(chat) as client,
+        api_client(chat) as client,
     ):
         session_id = await _new_chat(client)
         run_id = await _say(client, session_id, text, "g4-sister")
@@ -337,7 +337,7 @@ async def test_postgres_a_sister_named_in_chat_is_formed_with_her_relationship()
         build(
             settings=_settings(), storage="postgres", script=formation_script, clock=clock
         ) as former,
-        _client(former) as client,
+        api_client(former) as client,
     ):
         await cast(MaintenanceWorker, former.maintenance_factory()).run_once()
         listing = await client.get("/v1/people", params={**CEILING, "text": "Maya"})

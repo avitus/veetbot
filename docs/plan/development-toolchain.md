@@ -89,10 +89,9 @@ silently-skipped test into an error. It matters more here than in most
 projects, because Section 20.4's live tests are defined by a marker and
 a missing marker means a test that quietly never runs.
 
-Three dependency groups, because Section 25 has three audiences: `dev`
+The three dependency groups serve the audiences in Section 25, with `dev`
 for someone editing the code, `test` for CI, and `docs` for the
-documentation build. `uv sync` installs the default set; `uv sync
---group test` is what job 1 installs.
+documentation build. CI installs the locked project through `make install`.
 
 ## Structured logging
 
@@ -376,7 +375,8 @@ scripts/run_apple_ui_macos_vm.sh /bin/sh -c 'make test-apple-ui-macos && make te
 
 Linux Python, browser, website and Cockpit tests use
 `scripts/run_in_linux_container.sh <command>`. Its image includes the locked
-Python dependencies, Chromium/WebKit with Xvfb, Node/npm, Pandoc and the Docker CLI.
+Python dependencies, Chromium/WebKit with Xvfb, Node/npm, FFmpeg, FFprobe,
+Pandoc and the Docker CLI.
 Use a local Docker context backed by a dedicated test VM for Docker-dependent
 tests. Explicitly grant that runner access to the VM's Docker daemon:
 
@@ -417,15 +417,28 @@ must never be used for this workflow.
 
 ### Tests with additional prerequisites
 
+Review `pytest -rs` output alongside the [milestone census](../status/milestones.md#at-a-glance).
+A skip is a collected test whose prerequisites were missing. A placeholder
+has no executable check yet. A test outside normal discovery may still be
+run by a dedicated gate or platform job.
+
+The December 22 audit found no unconditional pytest skips or expected failures.
+The eleven source-recovery cases in `tests/contract/source_recovery_cases.py`
+run through both repository adapters. The twelve reviewed release cases below
+require explicit selection. The nightly live job can finish with skips when
+credentials are absent. Check case results before claiming provider coverage.
+
 | Tests | When they run |
 | --- | --- |
 | Provider and typed-judgment smokes in `tests/live` | Explicit `RUN_LIVE_MODEL_TESTS=1` and credentials for the selected provider. The recall replay also requires the private capture directory and its OpenAI key. |
 | Milestone 33 reviewed release (`tests/gates/general_memory_recall_m33.py`) | Select this file explicitly and supply `VEETBOT_M33_GATE_INPUTS`. Its twelve cases verify reviewed release evidence outside routine pytest discovery. |
+| Media decoding, camera timing, clip scoring and the PostgreSQL catalog-to-render journey | FFmpeg and FFprobe. Each static and integration node checks both executables before test discovery and installs the distribution package if needed. |
+| Native stabilization round trip and process ownership | The round trip needs Final Cut Pro and FFmpeg on the editing Mac. The process check requires macOS process birth timestamps. Linux skips both. |
 | People representative-first-page load check | Disposable PostgreSQL and `RUN_PEOPLE_LOAD_TESTS=1`. |
 | PostgreSQL integration and real-browser tests | A disposable database or installed Chromium in their respective partitions. Skips count as missing browser evidence in the required lane. |
 | Native Email, Unsubscribe, Folders, and Cockpit acceptance | Xcode and the target device or VM. Six navigation cases check wide layouts and skip on an iPhone. Two hosted-board Swift tests require the built Cockpit runtime. The macOS CI job runs `make cockpit-runtime-build` before Swift tests, requires a nonempty manifest, and includes `cockpit` and the npm installer in its verification key. |
 | SVP credential persistence and deploy-identity calling permission checks | A non-root process that respects directory permissions. |
-| iOS-only branches of the Swift package tests (three composer Return-key cases, and the iOS side of a few layout and sign-in cases) | Never: the package tests run through `swift test` on macOS only, so `#if os(iOS)` unit code is not compiled in any lane. |
+| iOS-only branches of the Swift package tests (three composer Return-key cases, and the iOS side of a few layout and sign-in cases) | No current lane compiles these branches. The iPhone and iPad jobs run UI tests. Only macOS runs the Swift package tests. |
 | Owner procedure TLS floor check | An OpenSSL executable capable of serving the legacy TLS version under test. |
 | Duplicate and stale release-evidence fixtures | An artifact in the bundled evidence directory. A separate test requires a nonempty bundle. |
 

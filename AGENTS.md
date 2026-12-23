@@ -24,9 +24,7 @@ Also read `docs/plan/milestone-map.md` when a gate could move, and `docs/plan/re
 
 ## Reading lanes
 
-The order above is lane A, the default. Two narrower lanes exist. The floor is
-set by what the diff can invalidate, never by its size; `reading_lane_errors`
-in `scripts/architecture_checks.py` derives the minimum lane from changed paths.
+Lane A is the default. `reading_lane_errors` in `scripts/architecture_checks.py` derives the minimum from changed paths.
 
 - **Lane A — the full order.** New behavior, and any change touching policy,
   ports, memory, or execution code, specs under `docs/plan/`, gate or contract
@@ -111,16 +109,14 @@ checks it per commit; no trailer means lane A.
 Run Apple, Linux, database and Docker tests in the [local sandboxes](docs/plan/development-toolchain.md#local-test-sandboxes).
 Report an unavailable sandbox. Never test on the host desktop. Use Chunk only at the owner's request.
 Register real-browser modules in `tests/browser_partition.py` for required CI.
-
+Use `tests/integration/journey_support.py` for HTTP journeys. Run PostgreSQL separately from `make check`.
+Check gate references and fixtures before deduplicating. Report skips and unbound gates separately.
 Run focused tests, lint, typecheck and docs-check while iterating. Run full hosted CI once on the final head
-before merging (step 4, ADR-0257). Keep `make check` as the fallback. Never run sidecar `make check` while iterating.
+before merging (step 4, ADR-0257). Keep `make check` as fallback. Never run sidecar `make check` while iterating.
 Before each commit report stage durations, total wall time, overlap and slowest checks. Label estimates.
-
-Use `make docs-check` for standalone docs verification. Run `make citations-fix` before final verification and
-review its diff. The ledger reports missing or ambiguous text for human review. Write `file.md:LINE` or
-`file.md:LO-HI`; `make docs-check` rejects prose line numbers in specs.
-
-Extend this section and `make check` as formatting, lint, typing and tests land. Verify commands exist.
+Run `make citations-fix` before final verification and review its diff and unresolved ledger entries.
+Use `make docs-check` for standalone docs verification. In specs cite `file.md:LINE` or `file.md:LO-HI`.
+Extend this section and `make check` as checks land. Verify commands exist.
 
 ## Test-driven development
 

@@ -150,7 +150,7 @@ def test_the_local_container_is_linux_x86_64_with_a_private_display() -> None:
     assert "uv==0.13.9" in image
 
 
-def test_browser_dry_run_is_independent_of_parent_make_settings(
+def test_mac_defaults_to_parallel_container_even_with_parent_make_settings(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setenv(HOST_OVERRIDE, "1")
@@ -165,13 +165,6 @@ def test_browser_dry_run_is_independent_of_parent_make_settings(
     assert "scripts/run_in_linux_container.sh" in commands
     assert "BROWSER_TEST_WORKERS=8" in commands
     assert "playwright install" not in commands
-
-
-def test_a_mac_defaults_to_the_local_container_with_parallel_workers() -> None:
-    commands = _dry_run("test-browser", "HOST_OS=Darwin")
-
-    assert "scripts/run_in_linux_container.sh" in commands
-    assert "BROWSER_TEST_WORKERS=8" in commands
 
 
 def test_linux_runs_the_browser_partition_in_place() -> None:

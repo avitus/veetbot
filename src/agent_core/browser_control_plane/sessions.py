@@ -2463,12 +2463,6 @@ def _tells_the_session_apart(
         raise DeviceSessionRejected("session_unconfirmed")
 
 
-async def _close_ceremony_runtime(state: _CeremonyState) -> None:
-    if state.runtime is not None:
-        with suppress(Exception):
-            await state.runtime.close()
-
-
 def _ceremony_capability() -> str:
     """256 random bits: a restarted service never issues one again (ADR-0128 D3)."""
 

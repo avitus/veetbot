@@ -191,7 +191,7 @@ INDEX (session_id) WHERE status NOT IN (...)` constrains the `runs` table to one
 non-terminal run per session, which is a statement about runs and not about
 appenders. The second is that a session therefore has only one appender. It does
 not — the submit handler appends the user message from its own transaction,
-alongside the run insert (`http-api-and-streaming.md:1035`), while a worker may
+alongside the run insert (`http-api-and-streaming.md:1037`), while a worker may
 be appending to the same session. That is safe, and it is safe because both
 writers allocate the same way, not because either the index or the one-active-run
 default forbids the concurrency.
@@ -471,7 +471,7 @@ trustworthy.
    (`bootstrap-and-composition.md:1319-1327`) run over every message body,
    every tool argument, and every tool result, and a match is replaced with
    `[redacted:<rule_name>]`. The key-name families the log-redaction
-   processor already uses (`development-toolchain.md:154-156`) run over
+   processor already uses (`development-toolchain.md:153-155`) run over
    structured tool arguments and results, where a value's key is better
    evidence than the value's shape. A tenant may add patterns; it may not
    remove one.

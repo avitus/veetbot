@@ -30,6 +30,18 @@ commands:
           paths:
             - ~/.cache/uv
 
+  install_media_tools:
+    steps:
+      - run:
+          name: Require the video fixture tools
+          command: |
+            if ! command -v ffmpeg || ! command -v ffprobe; then
+              sudo apt-get update
+              sudo apt-get install -y --no-install-recommends ffmpeg
+            fi
+            ffmpeg -version
+            ffprobe -version
+
   skip_verified_tree:
     # Halt a verification job whose identity already passed it, on any branch
     # (ADR-0114, ADR-0257). The identity is the source tree, so a merge that
@@ -203,6 +215,7 @@ jobs:
           command: |
             [[ "$CIRCLE_NODE_INDEX" != 3 ]] && exit 0
             make client-build
+      - install_media_tools
       - run:
           name: Static tests
           command: circleci testsuite run "static"
@@ -285,6 +298,7 @@ jobs:
       - run:
           name: Migrations
           command: make migrate
+      - install_media_tools
       - run:
           name: Integration tests
           command: circleci testsuite run "integration"

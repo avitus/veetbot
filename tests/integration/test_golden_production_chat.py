@@ -27,12 +27,10 @@ from pathlib import Path
 from typing import Any, cast
 from uuid import UUID
 
-import httpx
 from pydantic import SecretStr
 
 from agent_core.adapters.mcp.scripted import ScriptedMCPClientFactory
 from agent_core.adapters.models.fake import FakeModelProvider
-from agent_core.api import create_app
 from agent_core.bootstrap import Composition, build
 from agent_core.config import Settings, load_settings
 from agent_core.domain.mcp import (
@@ -66,6 +64,7 @@ from tests.gates.test_email_m18 import (
 )
 from tests.gates.test_email_unsubscribe_m31 import Transport
 from tests.integration.disposable_database import disposable_database_url
+from tests.integration.journey_support import api_client
 from tests.unit.test_svp_composition import _discovery as svp_discovery
 from tests.unit.test_web_tools import FakeWebProvider
 
@@ -177,22 +176,6 @@ async def _process(
         yield composition, factory, model
 
 
-@asynccontextmanager
-async def _client(composition: Composition) -> AsyncIterator[httpx.AsyncClient]:
-    app = create_app(
-        composition.services,
-        composition.settings,
-        composition.principal,
-        composition.new_request_id,
-        composition.readiness_probe,
-    )
-    transport = httpx.ASGITransport(
-        app=app, client=("127.0.0.1", 43106), raise_app_exceptions=False
-    )
-    async with httpx.AsyncClient(transport=transport, base_url="http://agent.test") as client:
-        yield client
-
-
 async def _restarted_worker_step(
     settings: Settings, turn: ScriptedTurn, worker_id: str
 ) -> tuple[int, list[ModelRequest]]:
@@ -260,7 +243,10 @@ async def test_production_chat_survives_restarts_through_clarifications_approval
     tmp_path: Path,
 ) -> None:
     settings = _production_settings(tmp_path)
-    async with _process(settings) as (api, _factory, _model), _client(api) as client:
+    async with (
+        _process(settings) as (api, _factory, _model),
+        api_client(api, client_address=("127.0.0.1", 43106)) as client,
+    ):
         created = await client.post("/v1/sessions", json={"agent_id": "general", "metadata": {}})
         assert created.status_code == 201, created.text
         session_id = UUID(created.json()["id"])

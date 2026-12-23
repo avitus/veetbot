@@ -27,6 +27,7 @@ from agent_core.domain.errors import (
     NotFoundError,
 )
 from agent_core.domain.events import NewEvent
+from agent_core.domain.failures import log_failure
 from agent_core.domain.magicpath_request_grants import MAGICPATH_ENDPOINT, MAGICPATH_TOOLS
 from agent_core.domain.mcp import (
     MCPAuthScheme,
@@ -945,7 +946,21 @@ class MCPRuntime:
     ) -> ToolResult:
         if spec.server_id is None:
             raise ConflictError("MCP tool has no server id")
-        connection = self._connection(context.session_id, spec.server_id)
+        try:
+            connection = self._connection(context.session_id, spec.server_id)
+        except MCPUnavailableError as exc:
+            log_failure(
+                logger,
+                "mcp_session_unavailable",
+                exc,
+                phase="tool",
+                diagnostic_id=str(self._ids.new_id()),
+                tenant_id=context.tenant_id,
+                run_id=str(context.run_id),
+                session_id=str(context.session_id),
+                tool_invocation_id=str(context.invocation_id),
+            )
+            return self._unavailable(exc.reason_code)
         if connection.config.tenant_id != context.tenant_id:
             raise MCPUnavailableError("tool.server_unreachable")
 

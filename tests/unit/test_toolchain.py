@@ -1133,6 +1133,26 @@ def test_compose_has_one_healthy_postgres_service() -> None:
     assert set(compose["volumes"]) == {"agent-pgdata"}
 
 
+def test_media_fixtures_have_decoders_before_static_and_integration_tests() -> None:
+    """Every shard can receive a video fixture, including the catalog-to-render journey."""
+    config = yaml.safe_load((ROOT / ".circleci/config.yml").read_text(encoding="utf-8"))
+    for job in ("static", "integration"):
+        steps = config["jobs"][job]["steps"]
+        run = next(
+            i
+            for i, step in enumerate(steps)
+            if isinstance(step, dict)
+            and "run" in step
+            and f'circleci testsuite run "{job}"' in step["run"]["command"]
+        )
+        assert "install_media_tools" in steps[:run], job
+    install = config["commands"]["install_media_tools"]["steps"][0]["run"]["command"]
+    for tool in ("ffmpeg", "ffprobe"):
+        assert f"{tool} -version" in install
+    image = (ROOT / "deploy/browser-test.Dockerfile").read_text(encoding="utf-8")
+    assert "ffmpeg" in image.split()
+
+
 def test_only_the_ci_integration_job_marks_its_database_disposable() -> None:
     """CI's database URL equals the shared local one, so the opt-in, not the URL,
     is what lets the integration suite erase it."""
