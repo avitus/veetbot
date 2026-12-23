@@ -547,6 +547,7 @@ class PythonPlaywrightRuntime:
         self._disallowed_navigation = False
         self._evidence_loaded_at: float | None = None
         self._security_challenge_seen = False
+        self._account_heading_only = False
         self._document_loaded_at: float | None = None
         self._dismissed_beforeunload = False
         self._document_session: CDPSession | None = None
@@ -1137,6 +1138,7 @@ class PythonPlaywrightRuntime:
         page = self._current_page()
         self._disallowed_navigation = False
         self._security_challenge_seen = False
+        self._account_heading_only = False
         settled = True
         with _verification_requests(page) as wait_for_application:
             on_stage(BrowserVerificationStage.NAVIGATE)
@@ -1208,6 +1210,7 @@ class PythonPlaywrightRuntime:
             on_allowed_origin=_origin_allowed(page.url, self._allowed_origins),
             path=(urlsplit(page.url).path or "/")[:4096],
             challenge_visible=challenge_visible,
+            account_heading_only=challenge_visible and self._account_heading_only,
             security_challenge_seen=self._security_challenge_seen,
             observed_seconds=0.0 if loaded_at is None else max(0.0, now - loaded_at),
         )
@@ -2065,14 +2068,13 @@ class PythonPlaywrightRuntime:
 
     async def _sign_in_challenge_visible(self, page: Page) -> bool:
         """Report a password, one-time-code, CAPTCHA, passkey, MFA, or consent prompt."""
+        self._account_heading_only = False
         headings = page.locator(SECURITY_CHALLENGE_HEADINGS)
         # Read the current matches together. Reacquiring a locator by index can
         # wait for navigation on every fragment change, even on the same document.
         if await headings.evaluate_all(NAMED_CHALLENGE_SCRIPT, SECURITY_CHALLENGE_TEXT):
             # A later redirect cannot turn a security challenge into session evidence.
             self._security_challenge_seen = True
-            return True
-        if await headings.evaluate_all(NAMED_CHALLENGE_SCRIPT, ACCOUNT_SIGN_IN_TEXT):
             return True
         intervention = page.locator(
             f"{_CREDENTIAL_FIELDS},"
@@ -2095,7 +2097,13 @@ class PythonPlaywrightRuntime:
         prompts = page.locator(REMEMBERED_SIGN_IN_CONTROLS)
         if await prompts.evaluate_all(NAMED_CHALLENGE_SCRIPT, REMEMBERED_SIGN_IN_TEXT):
             return True
-        return await _credential_field_in_frame(page)
+        if await _credential_field_in_frame(page):
+            return True
+        # Check invitations last so a heading cannot mask a real credential prompt.
+        self._account_heading_only = bool(
+            await headings.evaluate_all(NAMED_CHALLENGE_SCRIPT, ACCOUNT_SIGN_IN_TEXT)
+        )
+        return self._account_heading_only
 
     async def authentication_status(self) -> BrowserAuthenticationStatus:
         page = self._current_page()

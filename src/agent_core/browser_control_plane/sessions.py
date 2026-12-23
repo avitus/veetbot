@@ -1665,8 +1665,7 @@ class HostedProfileSessionService:
         if definition is None:
             _decide(with_session, without_session, confirmed_path=urlsplit(page).path)
             return
-        if with_session.security_challenge_seen or without_session.security_challenge_seen:
-            raise DeviceSessionRejected("session_unconfirmed")
+        _require_comparable_pages(with_session, without_session, urlsplit(page).path)
         if (
             not with_session.on_allowed_origin
             or with_session.challenge_visible
@@ -2448,14 +2447,26 @@ def _decide(
         raise DeviceSessionRejected("session_unconfirmed")
 
 
+def _require_comparable_pages(
+    with_session: BrowserPageEvidence,
+    without_session: BrowserPageEvidence,
+    confirmed_path: str,
+) -> None:
+    if with_session.security_challenge_seen or without_session.security_challenge_seen:
+        raise DeviceSessionRejected("session_unconfirmed")
+    if without_session.account_heading_only and _stays(
+        without_session, _normalized_path(confirmed_path)
+    ):
+        raise DeviceSessionRejected("session_unconfirmed")
+
+
 def _tells_the_session_apart(
     with_session: BrowserPageEvidence,
     without_session: BrowserPageEvidence,
     confirmed_path: str,
 ) -> None:
     """ADR-0128 section 4.4: what each load showed, however long it was watched."""
-    if with_session.security_challenge_seen or without_session.security_challenge_seen:
-        raise DeviceSessionRejected("session_unconfirmed")
+    _require_comparable_pages(with_session, without_session, confirmed_path)
     confirmed = _normalized_path(confirmed_path)
     if with_session.challenge_visible or not _stays(with_session, confirmed):
         raise DeviceSessionRejected("session_signed_out")

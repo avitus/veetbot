@@ -635,6 +635,45 @@ async def test_a_pending_image_does_not_prevent_the_site_from_verifying_the_sess
             assert status.status is BrowserAuthenticationStatus.CANCELLED
 
 
+async def test_an_account_invitation_cannot_authorize_replacing_a_saved_session(
+    tmp_path: Path,
+) -> None:
+    require_real_browser()
+
+    class PublicSite(MembersSite):
+        public = False
+
+        async def learn(self, request: Request) -> Response:
+            invitation = "<h2>Sign in or create an account</h2>"
+            if not self.public:
+                if request.cookies.get("session") == self.token:
+                    return HTMLResponse(f"<h1>{MEMBERS_TEXT}</h1>")
+                return HTMLResponse(f"{invitation}<input type='password'>")
+            banner = "" if "session" in request.cookies else invitation
+            return HTMLResponse(f"<main>{banner}<p>Public catalog</p></main>")
+
+    members = PublicSite()
+    async with (
+        local_https_site(members.app) as site,
+        profile_service(site, tmp_path / "profiles") as service,
+    ):
+        cookie = await signed_in_cookie(members)
+        accepted, _ = await hand_off(service, cookie=cookie, confirmed_path="/learn")
+        assert accepted.status_code == 200, accepted.text
+        (profile,) = (tmp_path / "profiles").glob("*.profile")
+        sealed = hashlib.sha256(profile.read_bytes()).digest()
+
+        members.public = True
+        response, ceremony_id = await hand_off(
+            service, cookie={**cookie, "value": "unverified"}, confirmed_path="/learn"
+        )
+        assert response.status_code == 422, response.text
+        assert response.json()["error"]["code"] == "session_unconfirmed"
+        status = await service.sessions.authentication_status(ceremony_id, OWNER)
+        assert status.status is BrowserAuthenticationStatus.CANCELLED
+        assert hashlib.sha256(profile.read_bytes()).digest() == sealed
+
+
 async def test_a_security_blocked_control_cannot_prove_a_session(tmp_path: Path) -> None:
     """An anti-bot clearance cookie is not proof of an authenticated account."""
     require_real_browser()

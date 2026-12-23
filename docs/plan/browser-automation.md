@@ -915,7 +915,11 @@ text do not trigger these checks; the checks never interact with the challenge.
 A visible heading that reads **Sign in or create account** or **Sign in or
 create an account** also interrupts automation and counts as a sign-in prompt
 during verification, even before the site asks for a password. A link or a
-paragraph with the same words does not count.
+paragraph with the same words does not count. An invitation alone on the
+confirmed page can also appear beside public content. If that is the only
+prompt in the empty-session browser and it stays at or below the confirmed
+path, both device and remote verification return an unconfirmed result and
+preserve the saved profile. This also applies to configured sites.
 A security interstitial in either verification browser makes the comparison
 unconfirmed, including configured-site checks. Passing a bot check alone is
 not proof of authentication; a blocked empty-session control supplies no such
