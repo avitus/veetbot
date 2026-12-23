@@ -298,13 +298,11 @@ install. Export builds, rendered-route tests, installer regressions, and lint
 still run every time. Dependency reuse assumes local package contents have not
 been manually modified; force an install when repairing such modifications.
 
-`make test` and `make test-fast` differ, and the difference is
-deliberate. `test` is what a developer runs when they want the whole
-suite that can run locally, including database integration but excluding live and browser-image tests;
-`test-fast` runs the Python static and contract partitions, while the required
-browser partition is a separate dependency of `check`. Naming them apart is what stops the
-integration suite from being quietly deleted from `check` the first
-time a laptop has no Docker.
+`make test` selects Python tests other than live and browser-image cases.
+It includes database integration and needs the disposable database.
+`make test-fast` runs the static and contract partitions. `make check`
+adds the required browser partition and the other checks above. Run
+`make test-integration` separately for the PostgreSQL partition.
 
 Integration tests use a disposable database, and a run must say so. The
 per-test fixture clears prior synthetic application records before migration

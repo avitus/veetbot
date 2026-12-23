@@ -2213,6 +2213,11 @@ app shows a sign-in card in place of a question card (ADR-0280). This also
 applies when an approved action resumes or a workflow encounters the prompt.
 The runtime records the pending sign-in call ID in the checkpoint so a model's
 question cannot select the card by copying the wording or the call ID prefix.
+For a pending sign-in saved before this marker existed, resume checks the
+unbound wait and its profile generation against the saved episode. It restores
+the marker only for the exact question in the run's runtime-authored browser
+recovery event. A later memory preparation does not change the pending call.
+The usual ceremony, expiry and authority checks still apply.
 
 For small model budgets, retain coverage scope/version, limit flags and omission
 counts inline. Scan counters stay in the canonical artifact with

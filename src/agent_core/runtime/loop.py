@@ -1229,6 +1229,47 @@ async def prepare_browser_connection_question(context: RunContext) -> None:
     await checkpoint(context, "browser_recovery")
 
 
+async def _restore_sign_in_marker(context: RunContext) -> None:
+    """Verify a pre-marker worker's pending question against its own checkpoint event."""
+    saved = context.checkpoint
+    working = saved.working_state
+    raw = working.get("browser_auth_wait")
+    if raw is None or "browser_auth_call_id" in working or len(saved.pending_tool_calls) != 1:
+        return
+    call = saved.pending_tool_calls[0]
+    wait = BrowserAuthenticationWait.model_validate(raw)
+    if (
+        wait.question_id is not None
+        or working.get("browser_auth_episode") != f"{wait.profile_id}:{wait.generation}"
+        or call.get("name") != "conversation.ask_user"
+        or not str(call.get("call_id")).startswith("browser-recovery:")
+    ):
+        return
+    # The same recovery trigger is also used for connection questions. Neither
+    # the prefix nor a leftover wait alone proves the runtime authored this call.
+    cursor = saved.last_event_sequence + 1
+    async with context.uow_factory() as uow:
+        while True:
+            event = await uow.events.latest_before(
+                context.run.session_id,
+                cursor,
+                "run.checkpointed",
+                context.principal,
+                run_id=context.run.id,
+            )
+            if event is None or event.actor_type != "runtime":
+                return
+            if event.payload.get("trigger") == "memory_preparation":
+                cursor = event.sequence
+                continue
+            if (
+                event.payload.get("trigger") == "browser_recovery"
+                and event.payload.get("runtime_tool_call") == call
+            ):
+                working["browser_auth_call_id"] = call["call_id"]
+            return
+
+
 async def suspend_for_question(context: RunContext, error: UserInputRequiredError) -> RunOutcome:
     """Publish the same question and sign-in metadata on initial and resumed dispatch."""
     pending = next(
@@ -1244,6 +1285,7 @@ async def suspend_for_question(context: RunContext, error: UserInputRequiredErro
     question = pending["arguments"]["question"] if pending else "The run is waiting for user input."
     state = _record_open_question(context.checkpoint, question, context.add_open_question)
     working = context.checkpoint.working_state
+    await _restore_sign_in_marker(context)
     working["outstanding_question_id"] = str(error.question_id)
     suspension: dict[str, Any] = {
         "kind": "user",

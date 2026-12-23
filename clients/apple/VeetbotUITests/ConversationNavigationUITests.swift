@@ -561,7 +561,10 @@ final class ConversationNavigationUITests: XCTestCase {
         attachEmailScreenshot("Chat right panel")
     }
 
-    func testWebsiteSignInWaitShowsNoAnswerRequest() {
+    func testWebsiteSignInWaitShowsNoAnswerRequest() throws {
+        let checkpoint = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: checkpoint) }
+        app.launchEnvironment["VEETBOT_UI_TEST_SIGN_IN_STEP"] = checkpoint.path
         app.launchArguments.append("--ui-testing-sign-in-wait")
         app.launchEnvironment["VEETBOT_UI_TEST_OPEN_SESSION"] = "00000000-0000-0000-0000-000000000123"
         app.launchEnvironment["VEETBOT_UI_TEST_MAIN_WINDOW_FRAME"] = "1400,860"
@@ -582,9 +585,11 @@ final class ConversationNavigationUITests: XCTestCase {
         XCTAssertTrue((summary.value as? String)?.contains("Waiting for you to sign in") == true,
                       summary.debugDescription)
         attachEmailScreenshot("Website sign-in wait")
+        try Data("resume".utf8).write(to: checkpoint, options: .atomic)
         XCTAssertTrue(app.staticTexts["Sign-in verified. Resuming…"].waitForExistence(timeout: 12))
         XCTAssertFalse(app.buttons["sign-in-card.sign-in"].exists)
         XCTAssertFalse(app.buttons["sign-in-card.stop"].exists)
+        try Data("claim".utf8).write(to: checkpoint, options: .atomic)
         XCTAssertTrue(app.staticTexts["Sign-in verified. Task resumed."].waitForExistence(timeout: 12))
         attachEmailScreenshot("Website task resumed")
     }

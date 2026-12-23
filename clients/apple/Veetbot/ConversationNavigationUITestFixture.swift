@@ -278,6 +278,7 @@ enum ConversationNavigationUITestFixture {
 }
 
 private final class ConversationNavigationUITestURLProtocol: URLProtocol {
+    private var signInTimer: DispatchSourceTimer?
     private var pendingResponse: DispatchWorkItem?
     private var stagedDeliveries: [DispatchWorkItem] = []
     private static let emailLock = NSLock()
@@ -509,6 +510,7 @@ private final class ConversationNavigationUITestURLProtocol: URLProtocol {
         let body: String
         let statusCode: Int
         var holdOpen = false
+        var signInFrames: [(step: String, frame: String)] = []
         var stagedFrames: [String] = []
         var stagedInterval = 0.01
         switch (request.httpMethod, url.path) {
@@ -1091,12 +1093,10 @@ private final class ConversationNavigationUITestURLProtocol: URLProtocol {
                 event: run.waiting_for_user
                 data: {"run_id":"\(Self.runID)","question_id":"00000000-0000-0000-0000-000000000401","suspension":{"kind":"user","sign_in":{"browser_profile_id":"00000000-0000-0000-0000-000000000402","origin":"https://example.org","expires_at":"2099-09-25T12:15:00Z"}}}
                 """ + "\n\n"
-            stagedFrames = [
-                "id: 101\nevent: browser.authentication.resumed\ndata: {\"run_id\":\"\(Self.runID)\",\"question_id\":\"00000000-0000-0000-0000-000000000401\"}\n\n",
-                "id: 102\nevent: run.claimed\ndata: {\"run_id\":\"\(Self.runID)\"}\n\n",
-                "id: 103\nevent: run.completed\ndata: {\"run_id\":\"\(Self.runID)\"}\n\n",
+            signInFrames = [
+                ("resume", "id: 101\nevent: browser.authentication.resumed\ndata: {\"run_id\":\"\(Self.runID)\",\"question_id\":\"00000000-0000-0000-0000-000000000401\"}\n\n"),
+                ("claim", "id: 102\nevent: run.claimed\ndata: {\"run_id\":\"\(Self.runID)\"}\n\n"),
             ]
-            stagedInterval = 8
             holdOpen = true
         case ("GET", "/v1/runs/\(Self.runID)/events")
         where ProcessInfo.processInfo.arguments.contains("--ui-testing-task-plan"):
@@ -1490,6 +1490,26 @@ private final class ConversationNavigationUITestURLProtocol: URLProtocol {
             }
         }
         pendingResponse = deliver
+        if !signInFrames.isEmpty {
+            // Keep the stream parked while XCTest reads accessibility or captures the screen.
+            guard let path = ProcessInfo.processInfo.environment["VEETBOT_UI_TEST_SIGN_IN_STEP"] else {
+                client?.urlProtocol(self, didFailWithError: URLError(.badURL))
+                return
+            }
+            deliver.perform()
+            let timer = DispatchSource.makeTimerSource(queue: .main)
+            timer.schedule(deadline: .now(), repeating: .milliseconds(100))
+            timer.setEventHandler { [weak self] in
+                guard let self, let next = signInFrames.first,
+                      (try? String(contentsOfFile: path, encoding: .utf8)) == next.step else { return }
+                signInFrames.removeFirst()
+                if signInFrames.isEmpty { self.signInTimer?.cancel() }
+                self.client?.urlProtocol(self, didLoad: Data(next.frame.utf8))
+            }
+            signInTimer = timer
+            timer.resume()
+            return
+        }
         if !stagedFrames.isEmpty {
             // A replay reaches the client a few frames at a time, as large tool
             // results do over the network, so the view lays out between them.
@@ -1530,6 +1550,8 @@ private final class ConversationNavigationUITestURLProtocol: URLProtocol {
     }
 
     override func stopLoading() {
+        signInTimer?.cancel()
+        signInTimer = nil
         pendingResponse?.cancel()
         pendingResponse = nil
         stagedDeliveries.forEach { $0.cancel() }
