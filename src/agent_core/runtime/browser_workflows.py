@@ -1108,8 +1108,14 @@ class BrowserWorkflowRunner:
                     and current.retry_stale
                     and state["phase"] in {"read", "before_extract"}
                 )
-            if not owns_stale_read:
-                await recover_browser_failure(context, step, calls, results)
+            # The feed queues its own final observation after an inconclusive
+            # scroll. Keep sign-in recovery available throughout that pass.
+            feed_recovery = state.get("phase") == "feed_scroll" or state.get("feed", {}).get(
+                "uncertain_scroll", False
+            )
+            await recover_browser_failure(
+                context, step, calls, results, allow_refresh=not (owns_stale_read or feed_recovery)
+            )
         except UserInputRequiredError:
             state["suspended_at"] = context.clock.now().isoformat()
             raise

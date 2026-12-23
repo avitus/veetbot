@@ -130,16 +130,16 @@ async def advance_feed(
         feed["uncertain_scroll"] = True
         await queue(context, state, "feed_read", "browser.observe", {})
         return
-    if observed is None:
-        if phase != "feed_scroll" and _retryable_read(result) and feed["retries"] < 6:
+    if observed is None or observed.url != HOME or observed.interruption is not None:
+        # The one final pass may add evidence, but cannot settle the scroll or retry.
+        if feed["uncertain_scroll"]:
+            await stop(context, state, "uncertain_scroll")
+        elif observed is None and _retryable_read(result) and feed["retries"] < 6:
             feed["retries"] += 1
             await context.clock.sleep(1)
             await queue(context, state, "feed_read", "browser.observe", {})
         else:
             await stop(context, state, "insufficient_evidence")
-        return
-    if observed.url != HOME or observed.interruption is not None:
-        await stop(context, state, "insufficient_evidence")
         return
     if phase == "feed_before_scroll":
         if feed["scrolls"] >= 3:

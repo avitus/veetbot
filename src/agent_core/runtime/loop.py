@@ -1022,7 +1022,12 @@ async def _record_denials(
 
 
 async def recover_browser_failure(
-    context: RunContext, step: Step, calls: list[ToolCallItem], results: list[ToolResultItem]
+    context: RunContext,
+    step: Step,
+    calls: list[ToolCallItem],
+    results: list[ToolResultItem],
+    *,
+    allow_refresh: bool = True,
 ) -> None:
     """Queue a separate bounded read or owner question, never an action replay."""
     failures: set[str] = set()
@@ -1098,7 +1103,7 @@ async def recover_browser_failure(
         "tool.browser.page_changed",
         "tool.browser.element_not_found",
     }:
-        if any(call.call_id.startswith("browser-recovery:") for call in calls):
+        if not allow_refresh or any(call.call_id.startswith("browser-recovery:") for call in calls):
             return
         name, counter, maximum = "browser.observe", "browser_recovery_reads", 3
         arguments = {}

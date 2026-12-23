@@ -336,6 +336,13 @@ from eight extractions to two and the changing timestamp case from four to
 two. Both stopped with insufficient evidence after one scroll. A delayed
 feed still reached six linked posts. These fixtures used a local site.
 
+The W4/W6 recovery repair enforces [ADR-0176](adr/0176-reviewed-x-feed-briefing.md)
+when the browser loses a scroll response. On 2026-12-22 a local Chromium
+fixture invalidated the final extraction revision after an actual scroll.
+The repair reduced follow-up observations from ten to one and retained the
+three previously linked posts. A successful final extraction brought the
+sample to six. Both cases reported the uncertain scroll without replaying it.
+
 ### Production diagnosis — 2026-10-18
 
 A read-only inspection of retained October 11–18 production records found 12

@@ -144,7 +144,7 @@ async def test_incomplete_article_link_scan_cannot_claim_a_unique_permalink() ->
         assert observed.extraction.rows[0].cells[0].status == "missing"
 
 
-@pytest.mark.parametrize("mode", ["delayed", "unlinked", "changing_time"])
+@pytest.mark.parametrize("mode", ["delayed", "unlinked", "changing_time", "lost", "lost_stale"])
 async def test_real_personal_feed_workflow_reads_scrolls_and_finishes_without_writes(
     mode: str,
 ) -> None:
@@ -156,6 +156,7 @@ async def test_real_personal_feed_workflow_reads_scrolls_and_finishes_without_wr
         BrowserAction,
         BrowserDispatchConstraint,
         BrowserObservation,
+        BrowserProviderError,
     )
     from agent_core.domain.runs import RunStatus
     from tests.real_browser_support import (
@@ -180,7 +181,7 @@ async def test_real_personal_feed_workflow_reads_scrolls_and_finishes_without_wr
         for i in range(16)
     )
 
-    if mode != "delayed":
+    if mode in {"unlinked", "changing_time"}:
         link = '<a href="/author/status/123"><time>1m</time></a>' if mode == "changing_time" else ""
         posts = f'<article style="height:5000px">A tall post{link}</article>'
 
@@ -213,15 +214,21 @@ async def test_real_personal_feed_workflow_reads_scrolls_and_finishes_without_wr
         await runtime.start(site.proxy_url, (site.origin,))
 
         class Provider(FeedProvider):
+            reads_after_scroll = 0
+
             async def navigate(self, url: str) -> BrowserObservation:
                 self.navigations.append(url)
                 return await runtime.navigate(url)
 
             async def observe(self) -> BrowserObservation:
+                if self.actions:
+                    self.reads_after_scroll += 1
                 return await runtime.observe()
 
             async def extract(self, request: BrowserExtractionRequest) -> BrowserObservation:
                 self.reads += 1
+                if mode == "lost_stale" and self.actions:
+                    await runtime.observe()  # Retire the requested revision before extraction.
                 if mode == "changing_time" and self.actions:
                     await (
                         runtime._current_page()
@@ -234,7 +241,10 @@ async def test_real_personal_feed_workflow_reads_scrolls_and_finishes_without_wr
                 self, action: BrowserAction, *, constraint: BrowserDispatchConstraint | None = None
             ) -> BrowserObservation:
                 self.actions.append(action)
-                return await runtime.act(action, constraint=constraint)
+                observed = await runtime.act(action, constraint=constraint)
+                if mode in {"lost", "lost_stale"}:
+                    raise BrowserProviderError("tool.browser.outcome_unknown", retryable=False)
+                return observed
 
         provider = Provider()
         try:
@@ -253,6 +263,13 @@ async def test_real_personal_feed_workflow_reads_scrolls_and_finishes_without_wr
                     assert state["status"] == "verified", state.get("feed")
                     assert len(state["feed"]["post_ids"]) >= 6
                     assert 1 <= len(provider.actions) <= 3
+                elif mode in {"lost", "lost_stale"}:
+                    assert provider.reads_after_scroll == 1
+                    assert provider.reads == 2
+                    assert len(provider.actions) == 1
+                    assert state["status"] == "uncertain_scroll"
+                    assert len(state["feed"]["post_ids"]) == (6 if mode == "lost" else 3)
+                    assert state["feed"]["retries"] == 0
                 else:
                     assert state["status"] == "insufficient_evidence"
                     assert state["feed"]["post_ids"] == (["123"] if mode == "changing_time" else [])

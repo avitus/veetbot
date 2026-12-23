@@ -263,6 +263,73 @@ async def test_feed_failures_stop_bounded_without_mutation_replay(problem: str) 
         assert not await app.approvals.list_pending(run_id=run_id)
 
 
+@pytest.mark.parametrize(
+    "stage,failure",
+    [
+        ("scroll", "page_changed"),
+        ("read", "page_changed"),
+        ("read", "provider_unavailable"),
+        ("read", "redirect"),
+        ("extract", "page_changed"),
+        ("extract", "provider_unavailable"),
+        ("extract", "redirect"),
+    ],
+)
+async def test_lost_scroll_allows_only_one_final_evidence_pass(stage: str, failure: str) -> None:
+    from agent_core.domain.messages import ToolCallItem
+    from agent_core.runtime.browser_feed import feed_report_control
+
+    class Provider(FeedProvider):
+        async def act(
+            self, action: BrowserAction, *, constraint: BrowserDispatchConstraint | None = None
+        ) -> BrowserObservation:
+            self.actions.append(action)
+            if stage == "scroll":
+                raise BrowserProviderError("tool.browser.page_changed", retryable=False)
+            raise BrowserProviderError("tool.browser.outcome_unknown", retryable=False)
+
+        def fail(self, observed: BrowserObservation) -> BrowserObservation:
+            if failure == "redirect":
+                return observed.model_copy(update={"url": "https://x.com/explore"})
+            raise BrowserProviderError(f"tool.browser.{failure}", retryable=False)
+
+        async def observe(self) -> BrowserObservation:
+            observed = await super().observe()
+            return self.fail(observed) if self.actions and stage == "read" else observed
+
+        async def extract(self, request: BrowserExtractionRequest) -> BrowserObservation:
+            observed = await super().extract(request)
+            return self.fail(observed) if self.actions and stage == "extract" else observed
+
+    provider = Provider()
+    async with feed_app(provider) as app:
+        session = await app.services.sessions.create(
+            app.principal, "general", {}, browser_profile_id=PROFILE_ID
+        )
+        run_id = await app.runs.submit(INTENT, session.id)
+        run = await app.runs.get(run_id)
+        async with app.uow_factory() as uow:
+            checkpoint = await uow.checkpoints.latest(run_id)
+        assert run.status is RunStatus.COMPLETED
+        assert checkpoint is not None
+        state = checkpoint.working_state["browser_workflow"]
+        calls = [item for item in checkpoint.conversation if isinstance(item, ToolCallItem)]
+        names = [call.name for call in calls]
+        assert names[names.index("browser.act") + 1 :] == ["browser.observe"] * (
+            1 if stage == "read" else 2
+        )
+        assert state["status"] == "uncertain_scroll"
+        assert "scroll's outcome was unknown" in feed_report_control(state)
+        assert state["feed"]["retries"] == 0
+        windows = 2 if stage == "scroll" else 1
+        assert state["feed"]["post_ids"] == [str(100 + i) for i in range(3 * windows)]
+        extractions = [call.call_id for call in calls if "extract" in call.arguments]
+        assert state["feed"]["evidence_call_ids"] == extractions[:windows]
+        assert state["calls"] == run.tool_call_count
+        assert len(provider.actions) == 1
+        assert checkpoint.working_state["browser_workflow_report_only"]
+
+
 class UnlinkedTopProvider(FeedProvider):
     """The first window holds one tall post or ad whose link walk supplies no link."""
 
@@ -503,7 +570,7 @@ async def test_stale_extraction_recovers_with_fresh_evidence() -> None:
         assert len(provider.actions) == 1
 
 
-@pytest.mark.parametrize("phase", ["navigate", "extract", "scroll"])
+@pytest.mark.parametrize("phase", ["navigate", "extract", "scroll", "final_extract"])
 async def test_verified_authentication_resumes_without_reply_or_replaying_scroll(
     phase: str,
 ) -> None:
@@ -529,6 +596,7 @@ async def test_verified_authentication_resumes_without_reply_or_replaying_scroll
         async def extract(self, request: BrowserExtractionRequest) -> BrowserObservation:
             if self.reads:
                 self.interrupt_once("extract")
+                self.interrupt_once("final_extract")
             return await super().extract(request)
 
         async def act(
@@ -536,6 +604,8 @@ async def test_verified_authentication_resumes_without_reply_or_replaying_scroll
         ) -> BrowserObservation:
             observed = await super().act(action, constraint=constraint)
             self.interrupt_once("scroll")
+            if phase == "final_extract":
+                raise BrowserProviderError("tool.browser.outcome_unknown", retryable=False)
             return observed
 
     provider = Provider()
@@ -583,7 +653,9 @@ async def test_verified_authentication_resumes_without_reply_or_replaying_scroll
             after = await uow.checkpoints.latest(run_id)
         assert after is not None
         state = after.working_state["browser_workflow"]
-        assert state["status"] == ("uncertain_scroll" if phase == "scroll" else "verified")
+        assert state["status"] == (
+            "uncertain_scroll" if phase in {"scroll", "final_extract"} else "verified"
+        )
         assert not set(old_evidence) & set(state["feed"]["evidence_call_ids"])
         assert len(provider.actions) == (2 if phase == "extract" else 1)
         events = await app.runs.events(run_id)

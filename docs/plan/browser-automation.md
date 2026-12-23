@@ -2717,9 +2717,12 @@ briefing that the visible feed repeated. A previously unlinked excerpt can
 still supply evidence when a qualifying new post ID appears.
 At most three bounded scrolls use one unique fresh
 Account menu control as an anchor, through normal policy and effect accounting.
-A lost scroll response permits read-only collection followed by an uncertain
-stop, never another scroll. Authentication uses verified same-run resumption;
-generation changes clear captured post IDs, restart home navigation and exclude
+A lost scroll response permits one final observation and, on the exact home
+page, at most one article extraction against that revision. Neither generic
+recovery nor feed retries may add reads to this pass. Even if the read fails,
+the page changes or the sample reaches six posts, stop as `uncertain_scroll`
+without another scroll. Authentication uses verified same-run resumption.
+Generation changes clear captured post IDs, restart home navigation and exclude
 earlier evidence, while retaining the retry/scroll ceilings and possible-effect
 state. Calls, steps, cancellation and deadlines remain inside the ordinary run
 budget and the recipe's 180-second ceiling. That ceiling bounds the workflow's
