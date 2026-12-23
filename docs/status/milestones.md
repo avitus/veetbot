@@ -266,8 +266,16 @@ functionality or release. None of the thirty-six `gate.people.*` registry
 entries is bound to an executable check yet; every one still points at the
 pending check. Production delivery still follows exact-head CI/review.
 
+The December 23 synthetic load test missed the 200 ms target for adding
+People context to recall. The 95th percentile was 1,265 ms with concurrent
+browser tests and 1,193 ms when the recall measurement ran alone. The
+PostgreSQL plan scanned 100,000 assignments to return ten memories. A fix
+must preserve identity and visibility checks before candidate limits
+([ADR-0197](../adr/0197-people-semantic-query-narrowing.md)).
+
 - [ ] Bind each of the thirty-six gate.people.* registry entries to an executable check; every one still points at the pending check
 - [ ] Review complete temporal/source-erasure gate coverage and worst-case initial-fence latency
+- [ ] Bring additional People recall latency below 200 ms at p95 and repeat the controlled load test without competing jobs
 - [ ] Finish native accessibility, load/contention and signed restore verification
 - [ ] Independently reviewed labels, version-bound quality and private owner evaluation evidence
 - [ ] Private quality evaluation of the generated correspondence summaries that ADR-0126 activated ahead of it

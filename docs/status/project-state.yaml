@@ -2025,11 +2025,23 @@ milestones:
     open_items:
     - Bind each of the thirty-six gate.people.* registry entries to an executable check; every one still points at the pending check
     - Review complete temporal/source-erasure gate coverage and worst-case initial-fence latency
+    - Bring additional People recall latency below 200 ms at p95 and repeat the controlled load test without competing jobs
     - Finish native accessibility, load/contention and signed restore verification
     - Independently reviewed labels, version-bound quality and private owner evaluation evidence
     - Private quality evaluation of the generated correspondence summaries that ADR-0126 activated ahead of it
     - Exact-head hosted CI and explicitly authorized review and production delivery evidence
     evidence:
+    - check: Synthetic People load on 2026-12-23 at b7b49a7f
+      outcome: pending
+      detail: >-
+        tests/integration/test_people_load_m28.py missed its additional recall
+        target on PostgreSQL 16.16 in a four-CPU ARM64 Linux sandbox. With
+        10,000 people, 100,000 beliefs and 1,000,000 participant links, the
+        additional p95 was 1,265 ms. Warm directory and history p95 were
+        32.4 and 6.7 ms. Queuing an import added 3.5% to Chat p95 with no
+        provider calls. Chromium tests shared the VM. Repeating just the
+        paired recall measurements after those tests ended gave 1,193 ms
+        at p95. This is local diagnostic evidence only.
     - check: gate registry status at e55551fa
       outcome: pending
       detail: >-
@@ -3770,7 +3782,7 @@ readiness:
   implementable_from_corpus: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35]
   documents_required_before_coding_reaches_them: []
 
-last_updated: '2026-12-23T07:13:32Z'
+last_updated: '2026-12-23T08:34:34Z'
 last_reviewed_commit: 4353278f
 
 # ADR-0363: The owner authorized fewer approval cards in interactive Chat on

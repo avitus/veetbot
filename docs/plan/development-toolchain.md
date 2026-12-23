@@ -494,6 +494,12 @@ Linux, CI included, runs them in place. A browser case collected on a Mac host
 skips, which this gate counts as unpassed. `test-browser-cases` writes no
 baseline report. `VEETBOT_BROWSER_ON_HOST=1` runs either on the Mac deliberately.
 
+In a native ARM64 Linux sandbox, Chromium can crash on the 9,000-level
+nested DOM fixture with an 8 MiB process stack. If this happens, run
+`(ulimit -s 32768 && make test-browser)` inside the sandbox when its hard
+limit allows it. This confines the 32 MiB stack setting to the test run.
+Keep the full fixture and the 8,192-node traversal bound.
+
 `make check` includes `test-browser`, which depends on `browser-install`.
 Hosted CI runs a separate browser job and packaging depends on
 it. The job runs on a four-CPU gen 2 runner with `BROWSER_TEST_WORKERS=4` (ADR-0322, ADR-0385);
