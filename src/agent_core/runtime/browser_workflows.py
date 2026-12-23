@@ -244,7 +244,7 @@ def _supports_recipe(
     return True
 
 
-def _observation(result: ToolResultItem | None) -> BrowserObservation | None:
+def workflow_observation(result: ToolResultItem | None) -> BrowserObservation | None:
     if result is None or result.is_error:
         return None
     for part in result.content[:1]:
@@ -549,7 +549,7 @@ class BrowserWorkflowRunner:
                 ),
                 None,
             )
-            observed = _observation(result)
+            observed = workflow_observation(result)
             # The bounds admit dispatch and new calls. An observation an admitted call
             # already returned is still read; _queue refuses whatever it would need next.
             if bounded and observed is None:

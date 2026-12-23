@@ -235,10 +235,19 @@ async def build_with_pressure(context: RunContext, step: Step) -> ModelRequest:
             context.run.seed_event_sequence
         )
         await prepare_recall(context)
+        model_input = context.checkpoint
+        if (
+            model_input.working_state.get("browser_workflow_report_only")
+            and model_input.working_state.get("browser_workflow", {}).get("report")
+            == "x_home_briefing"
+        ):
+            from agent_core.runtime.browser_feed import feed_report_checkpoint
+
+            model_input = feed_report_checkpoint(model_input)
         with recall_phase(context.recall_permit):
             assembled = await context.context_builder.assemble(
                 context.run,
-                context.checkpoint,
+                model_input,
                 context.agent,
                 context.principal,
             )

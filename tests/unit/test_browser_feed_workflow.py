@@ -20,7 +20,13 @@ from agent_core.domain.browser import (
 )
 from agent_core.domain.browser_extraction import BrowserExtractionRequest
 from agent_core.domain.browser_workflows import BrowserWorkflowCatalog
-from agent_core.domain.messages import FakeModelScript, ScriptedTurn, TextPart, ToolResultItem
+from agent_core.domain.messages import (
+    FakeModelScript,
+    ModelRequest,
+    ScriptedTurn,
+    TextPart,
+    ToolResultItem,
+)
 from agent_core.domain.runs import RunStatus
 from tests.unit.test_browser_composition import GRANT_NOW, PROFILE_ID
 from tests.unit.test_browser_tools import FakeBrowserProvider
@@ -573,6 +579,7 @@ async def test_stale_extraction_recovers_with_fresh_evidence() -> None:
 @pytest.mark.parametrize("phase", ["navigate", "extract", "scroll", "final_extract"])
 async def test_verified_authentication_resumes_without_reply_or_replaying_scroll(
     phase: str,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     from datetime import timedelta
     from typing import cast
@@ -608,6 +615,7 @@ async def test_verified_authentication_resumes_without_reply_or_replaying_scroll
                 raise BrowserProviderError("tool.browser.outcome_unknown", retryable=False)
             return observed
 
+    captured = capture_feed_reports(monkeypatch)
     provider = Provider()
     async with feed_app(provider) as app:
         session = await app.services.sessions.create(
@@ -657,6 +665,11 @@ async def test_verified_authentication_resumes_without_reply_or_replaying_scroll
             "uncertain_scroll" if phase in {"scroll", "final_extract"} else "verified"
         )
         assert not set(old_evidence) & set(state["feed"]["evidence_call_ids"])
+        assert len(captured) == 1
+        for item in captured[0].conversation:
+            if isinstance(item, ToolResultItem) and item.call_id in old_evidence:
+                assert "Observed post" not in item.model_dump_json()
+        assert "Observed post" in captured[0].model_dump_json()
         assert len(provider.actions) == (2 if phase == "extract" else 1)
         events = await app.runs.events(run_id)
         assert sum(event.event_type == "run.waiting_for_user" for event in events) == 1
@@ -785,15 +798,11 @@ async def test_long_schedule_intent_is_matched_exactly_by_digest(
         assert len(provider.actions) == 1
 
 
-async def test_final_report_has_no_tools_and_only_current_feed_evidence(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
+def capture_feed_reports(monkeypatch: pytest.MonkeyPatch) -> list[ModelRequest]:
     import agent_core.runtime.loop as loop
-    from agent_core.domain.messages import ModelRequest, UserMessage
-    from agent_core.domain.policies import TrustLevel
 
     original = loop._synthesis_only_request
-    captured = []
+    captured: list[ModelRequest] = []
 
     def capture(
         request: ModelRequest, dimension: str, workflow: dict[str, Any] | None = None
@@ -803,6 +812,16 @@ async def test_final_report_has_no_tools_and_only_current_feed_evidence(
         return result
 
     monkeypatch.setattr(loop, "_synthesis_only_request", capture)
+    return captured
+
+
+async def test_final_report_has_no_tools_and_only_current_feed_evidence(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from agent_core.domain.messages import UserMessage
+    from agent_core.domain.policies import TrustLevel
+
+    captured = capture_feed_reports(monkeypatch)
     async with feed_app(FeedProvider()) as app:
         session = await app.services.sessions.create(
             app.principal, "general", {}, browser_profile_id=PROFILE_ID
@@ -819,6 +838,76 @@ async def test_final_report_has_no_tools_and_only_current_feed_evidence(
     assert results and all(item.trust is TrustLevel.EXTERNAL_UNTRUSTED for item in results)
     # ADR-0258: each workflow read names the event a working-state fact cites.
     assert all(item.source_event_sequence is not None for item in results)
+    assert "Your Home Timeline" not in captured[0].model_dump_json()
+    assert all(f"Observed post {i}:" in captured[0].model_dump_json() for i in range(6))
+
+
+async def test_briefing_filters_mixed_rows_without_changing_checkpoint_evidence(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import json
+
+    from agent_core.context.history import validate_tool_pairs
+
+    class Provider(FeedProvider):
+        async def extract(self, request: BrowserExtractionRequest) -> BrowserObservation:
+            observed = await super().extract(request)
+            extraction = observed.extraction
+            assert extraction is not None
+            first, second, third = extraction.rows
+            partial = first.cells[0].model_copy(update={"status": "truncated", "value": None})
+            missing = third.cells[1].model_copy(
+                update={"status": "missing", "value": None, "text": ""}
+            )
+            rows = (
+                first.model_copy(
+                    update={"cells": (partial, first.cells[1]), "schema_valid": False}
+                ),
+                second.model_copy(update={"cells": (second.cells[0], first.cells[1])}),
+                third.model_copy(
+                    update={"cells": (third.cells[0], missing), "schema_valid": False}
+                ),
+            )
+            return observed.model_copy(
+                update={"extraction": extraction.model_copy(update={"rows": rows})}
+            )
+
+    captured = capture_feed_reports(monkeypatch)
+    async with feed_app(Provider()) as app:
+        session = await app.services.sessions.create(
+            app.principal, "general", {}, browser_profile_id=PROFILE_ID
+        )
+        run_id = await app.runs.submit(INTENT, session.id)
+        async with app.uow_factory() as uow:
+            saved = await uow.checkpoints.latest(run_id)
+    assert saved is not None
+    assert (
+        "Observed post 1:" in saved.model_dump_json()
+        and "Observed post 2:" in saved.model_dump_json()
+    )
+    assert len(captured) == 1
+    request = captured[0]
+    validate_tool_pairs(request.conversation)
+    assert "Observed post 1:" not in request.model_dump_json()
+    assert "Observed post 2:" not in request.model_dump_json()
+    feed = saved.working_state["browser_workflow"]["feed"]
+    assert feed["post_ids"] == ["100", "103", "106", "109"]
+    results = {
+        item.call_id: item for item in request.conversation if isinstance(item, ToolResultItem)
+    }
+    for window, call_id in enumerate(feed["evidence_call_ids"]):
+        item = results[call_id]
+        assert isinstance(item.content[0], TextPart)
+        opening, payload, closing = item.content[0].text.split("\n")
+        assert opening.startswith('<untrusted trust="external_untrusted"')
+        assert closing.startswith("</untrusted:")
+        assert json.loads(payload) == [
+            {
+                "excerpt": f"Observed post {3 * window}: agent tooling and model serving.",
+                "truncated": True,
+                "url": f"https://x.com/author/status/{100 + 3 * window}",
+            }
+        ]
 
 
 @pytest.mark.parametrize("startup_failures", [0, 1, 2, 3])

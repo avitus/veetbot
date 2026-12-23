@@ -191,6 +191,7 @@ async def test_incomplete_article_link_scan_cannot_claim_a_unique_permalink() ->
 )
 async def test_real_personal_feed_workflow_reads_scrolls_and_finishes_without_writes(
     mode: str,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     import json
 
@@ -209,9 +210,15 @@ async def test_real_personal_feed_workflow_reads_scrolls_and_finishes_without_wr
         require_real_browser,
     )
     from tests.unit.test_browser_composition import PROFILE_ID
-    from tests.unit.test_browser_feed_workflow import INTENT, FeedProvider, feed_app
+    from tests.unit.test_browser_feed_workflow import (
+        INTENT,
+        FeedProvider,
+        capture_feed_reports,
+        feed_app,
+    )
 
     require_real_browser()
+    captured = capture_feed_reports(monkeypatch)
     effects: list[bool] = []
     posts = "".join(
         f'<article style="height:260px"><p>Post {i}: '
@@ -234,7 +241,8 @@ async def test_real_personal_feed_workflow_reads_scrolls_and_finishes_without_wr
         base = '<base href="https://elsewhere.test/">' if mode == "foreign_base" else ""
         return html(
             base + '<button aria-label="Account menu" style="position:fixed;bottom:5px">'
-            "Fixture Owner @fixture</button><main><h1>Your Home Timeline</h1>"
+            "Fixture Owner @fixture</button><aside>SIDEBAR_CANARY</aside>"
+            "<main><h1>Your Home Timeline</h1>"
             '<div id="posts">Loading</div></main>',
             script='setTimeout(()=>document.getElementById("posts").innerHTML='
             + json.dumps(posts)
@@ -329,5 +337,13 @@ async def test_real_personal_feed_workflow_reads_scrolls_and_finishes_without_wr
                     assert state["feed"]["windows"] == 2
                 assert not await app.approvals.list_pending(run_id=run_id)
                 assert effects == []
+                assert len(captured) == 1
+                report = captured[0].model_dump_json()
+                assert "SIDEBAR_CANARY" in checkpoint.model_dump_json()
+                assert "SIDEBAR_CANARY" not in report
+                if mode == "foreign_base":
+                    assert "Inference serving costs" not in report
+                for post_id in state["feed"]["post_ids"]:
+                    assert f"/status/{post_id}" in report
         finally:
             await runtime.close()

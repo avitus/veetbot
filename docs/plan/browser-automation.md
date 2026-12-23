@@ -2736,11 +2736,18 @@ own activity: time the run spends suspended for sign-in does not count against
 it, while the run deadline still does.
 
 Final synthesis has no tools. It uses only qualifying rows from current-generation
-extraction calls, keeps their external-untrusted status, cites observed links and
-describes an observed-feed sample. Six posts verify collection, not the existence
-of two or three trends: fewer supported topics or omitted evidence must be stated
-honestly, without public-trend substitutions. The synthetic fixture suite covers
-the recipe; production activation requires the qualified private account catalog,
+extraction calls. Before context budgeting, the runtime makes a temporary copy
+of each browser result for the briefing. Only the selected extraction calls
+contribute rows. Each post ID contributes its first qualifying excerpt, explicit
+truncation flag and same-row URL. Other browser results carry an empty list.
+This keeps call/result pairs, event references and external-untrusted labels
+while excluding page text, duplicate rows and old-account observations. The
+checkpoint and event log retain the original results. The briefing cites
+observed links and describes an observed-feed sample. Six posts verify collection
+but do not establish a trend. Summarize two or three recurring topics only when
+the evidence supports them. Acknowledge fewer topics or omitted evidence without
+substituting public trends. The synthetic fixture suite covers the recipe.
+Production activation requires the qualified private account catalog,
 the matching browser/application release and a successful live scheduled briefing.
 
 ## Owner continuation and specific Follow consent (ADR-0172)

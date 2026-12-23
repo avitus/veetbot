@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import re
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
@@ -10,7 +11,9 @@ from typing import Any
 
 from agent_core.domain.browser import BrowserObservation
 from agent_core.domain.browser_workflows import BrowserWorkflowStep
-from agent_core.domain.messages import TextPart, ToolResultItem
+from agent_core.domain.messages import ConversationItem, TextPart, ToolCallItem, ToolResultItem
+from agent_core.domain.policies import TrustLevel
+from agent_core.domain.runs import RunCheckpoint
 from agent_core.runtime.loop import RunContext
 
 type Queue = Callable[[RunContext, dict[str, Any], str, str, dict[str, Any]], Awaitable[None]]
@@ -25,7 +28,7 @@ FIELDS = [
 
 @dataclass
 class _FeedWindow:
-    post_ids: list[str] = field(default_factory=list)
+    posts: dict[str, dict[str, str | bool]] = field(default_factory=dict)
     digests: list[str] = field(default_factory=list)
     unlinked: set[str] = field(default_factory=set)
 
@@ -56,15 +59,56 @@ def _feed_window(observed: BrowserObservation) -> _FeedWindow:
             post_id = _post_id(link.text)
         digest = hashlib.sha256(excerpt.text.encode()).hexdigest()[:16]
         window.digests.append(digest)
-        if post_id is None:
+        if post_id is None or link is None:
             window.unlinked.add(digest)
         else:
-            window.post_ids.append(post_id)
+            window.posts.setdefault(
+                post_id,
+                {
+                    "excerpt": excerpt.text,
+                    "truncated": excerpt.status == "truncated",
+                    "url": link.text,
+                },
+            )
     return window
 
 
 def post_ids(observed: BrowserObservation) -> list[str]:
-    return _feed_window(observed).post_ids
+    return list(_feed_window(observed).posts)
+
+
+def feed_report_checkpoint(checkpoint: RunCheckpoint) -> RunCheckpoint:
+    """Limit the briefing input before budgeting, leaving durable tool evidence intact."""
+    from agent_core.runtime.browser_workflows import workflow_observation
+
+    workflow = checkpoint.working_state["browser_workflow"]
+    feed = workflow.get("feed", {})
+    remaining = set(feed.get("post_ids", []))
+    evidence = set(feed.get("evidence_call_ids", []))
+    browser_calls = {
+        item.call_id
+        for item in checkpoint.conversation
+        if isinstance(item, ToolCallItem)
+        and item.name in {"browser.navigate", "browser.observe", "browser.act"}
+    }
+    conversation: list[ConversationItem] = []
+    for item in checkpoint.conversation:
+        if not isinstance(item, ToolResultItem) or item.call_id not in browser_calls:
+            conversation.append(item)
+            continue
+        rows = []
+        if item.call_id in evidence and item.trust is TrustLevel.EXTERNAL_UNTRUSTED:
+            observed = workflow_observation(item)
+            if observed is not None and observed.url == HOME and observed.interruption is None:
+                for post_id, row in _feed_window(observed).posts.items():
+                    if post_id in remaining:
+                        rows.append(row)
+                        remaining.remove(post_id)
+        # Keep every call paired with its same-trust result and event receipt.
+        # An empty list withholds page text even from unselected and old-account calls.
+        content = [TextPart(text=json.dumps(rows, ensure_ascii=False, separators=(",", ":")))]
+        conversation.append(item.model_copy(update={"content": content, "context_content": None}))
+    return checkpoint.model_copy(update={"conversation": conversation})
 
 
 def _retryable_read(result: ToolResultItem | None) -> bool:
@@ -176,9 +220,7 @@ async def advance_feed(
         await stop(context, state, "insufficient_evidence")
         return
     window = _feed_window(observed)
-    fresh = [
-        post_id for post_id in dict.fromkeys(window.post_ids) if post_id not in feed["post_ids"]
-    ]
+    fresh = [post_id for post_id in window.posts if post_id not in feed["post_ids"]]
     feed["post_ids"] = (feed["post_ids"] + fresh)[:12]
     if fresh:
         feed["evidence_call_ids"].append(state["call_id"])

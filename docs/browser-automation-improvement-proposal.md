@@ -350,6 +350,13 @@ reported a verified sample from relative links that led off-site. It now
 reports insufficient evidence and retains no post IDs from those links.
 Different spellings of the same eligible destination still supply one link.
 
+The W3/W6 briefing repair limits the browser results sent to the model to
+linked excerpts from the current account. In local Chromium fixtures on
+2026-12-22, unrelated sidebar text previously reached all six final requests.
+It now stays out of those requests while the checkpoint retains it. Workflow
+tests also cover sign-in, duplicate post IDs, unlinked rows and truncated
+excerpts. The change adds no browser calls or approvals.
+
 ### Production diagnosis — 2026-10-18
 
 A read-only inspection of retained October 11–18 production records found 12
