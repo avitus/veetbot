@@ -200,14 +200,16 @@ EXTRACTION_SCRIPT = (
                 // The link and timestamp must belong to this visible article.
                 if (anchor && article.contains(anchor) && visible(anchor)) {
                     const raw = anchor.getAttribute('href') || '';
-                    if (raw.length <= 256) {
-                        try {
-                            const url = new URL(raw, document.location.href);
-                            if (url.protocol === 'https:' && url.origin === location.origin
-                                && !url.username && !url.password && !url.search && !url.hash
-                                && url.href.length <= 256) links.add(url.href);
-                        } catch (_) { /* An invalid link supplies no evidence. */ }
-                    }
+                    // A rejected second timestamp cannot make the first one unique.
+                    if (raw.length > 256 || !raw.trim()) return [excerpt, null];
+                    try {
+                        const url = new URL(raw, anchor.baseURI);
+                        // Exact serialization also excludes empty query and fragment markers.
+                        if (url.protocol !== 'https:' || url.origin !== location.origin
+                            || url.href !== url.origin + url.pathname || url.href.length > 256)
+                            return [excerpt, null];
+                        links.add(url.href);
+                    } catch (_) { return [excerpt, null]; }
                 }
             }
             child = advance(child, article, !skip);

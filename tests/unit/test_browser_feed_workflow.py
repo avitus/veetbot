@@ -20,7 +20,13 @@ from agent_core.domain.browser import (
 )
 from agent_core.domain.browser_extraction import BrowserExtractionRequest
 from agent_core.domain.browser_workflows import BrowserWorkflowCatalog
-from agent_core.domain.messages import FakeModelScript, ScriptedTurn, TextPart, ToolResultItem
+from agent_core.domain.messages import (
+    FakeModelScript,
+    ModelRequest,
+    ScriptedTurn,
+    TextPart,
+    ToolResultItem,
+)
 from agent_core.domain.runs import RunStatus
 from tests.unit.test_browser_composition import GRANT_NOW, PROFILE_ID
 from tests.unit.test_browser_tools import FakeBrowserProvider
@@ -211,6 +217,8 @@ async def test_briefing_waits_for_posts_collects_links_and_reports_without_promp
 
 @pytest.mark.parametrize("problem", ["empty", "repeated", "ambiguous", "redirect", "lost_scroll"])
 async def test_feed_failures_stop_bounded_without_mutation_replay(problem: str) -> None:
+    from agent_core.runtime.browser_feed import feed_report_control
+
     class Provider(FeedProvider):
         def _observation(self, url: str) -> BrowserObservation:
             observed = super()._observation(url)
@@ -256,8 +264,76 @@ async def test_feed_failures_stop_bounded_without_mutation_replay(problem: str) 
             else "insufficient_evidence"
         )
         assert provider.reads <= 7
+        assert ("feed repeated" in feed_report_control(state)) == (problem == "repeated")
         assert len(provider.actions) == int(problem in {"repeated", "lost_scroll"})
         assert not await app.approvals.list_pending(run_id=run_id)
+
+
+@pytest.mark.parametrize(
+    "stage,failure",
+    [
+        ("scroll", "page_changed"),
+        ("read", "page_changed"),
+        ("read", "provider_unavailable"),
+        ("read", "redirect"),
+        ("extract", "page_changed"),
+        ("extract", "provider_unavailable"),
+        ("extract", "redirect"),
+    ],
+)
+async def test_lost_scroll_allows_only_one_final_evidence_pass(stage: str, failure: str) -> None:
+    from agent_core.domain.messages import ToolCallItem
+    from agent_core.runtime.browser_feed import feed_report_control
+
+    class Provider(FeedProvider):
+        async def act(
+            self, action: BrowserAction, *, constraint: BrowserDispatchConstraint | None = None
+        ) -> BrowserObservation:
+            self.actions.append(action)
+            if stage == "scroll":
+                raise BrowserProviderError("tool.browser.page_changed", retryable=False)
+            raise BrowserProviderError("tool.browser.outcome_unknown", retryable=False)
+
+        def fail(self, observed: BrowserObservation) -> BrowserObservation:
+            if failure == "redirect":
+                return observed.model_copy(update={"url": "https://x.com/explore"})
+            raise BrowserProviderError(f"tool.browser.{failure}", retryable=False)
+
+        async def observe(self) -> BrowserObservation:
+            observed = await super().observe()
+            return self.fail(observed) if self.actions and stage == "read" else observed
+
+        async def extract(self, request: BrowserExtractionRequest) -> BrowserObservation:
+            observed = await super().extract(request)
+            return self.fail(observed) if self.actions and stage == "extract" else observed
+
+    provider = Provider()
+    async with feed_app(provider) as app:
+        session = await app.services.sessions.create(
+            app.principal, "general", {}, browser_profile_id=PROFILE_ID
+        )
+        run_id = await app.runs.submit(INTENT, session.id)
+        run = await app.runs.get(run_id)
+        async with app.uow_factory() as uow:
+            checkpoint = await uow.checkpoints.latest(run_id)
+        assert run.status is RunStatus.COMPLETED
+        assert checkpoint is not None
+        state = checkpoint.working_state["browser_workflow"]
+        calls = [item for item in checkpoint.conversation if isinstance(item, ToolCallItem)]
+        names = [call.name for call in calls]
+        assert names[names.index("browser.act") + 1 :] == ["browser.observe"] * (
+            1 if stage == "read" else 2
+        )
+        assert state["status"] == "uncertain_scroll"
+        assert "scroll's outcome was unknown" in feed_report_control(state)
+        assert state["feed"]["retries"] == 0
+        windows = 2 if stage == "scroll" else 1
+        assert state["feed"]["post_ids"] == [str(100 + i) for i in range(3 * windows)]
+        extractions = [call.call_id for call in calls if "extract" in call.arguments]
+        assert state["feed"]["evidence_call_ids"] == extractions[:windows]
+        assert state["calls"] == run.tool_call_count
+        assert len(provider.actions) == 1
+        assert checkpoint.working_state["browser_workflow_report_only"]
 
 
 class UnlinkedTopProvider(FeedProvider):
@@ -317,6 +393,8 @@ async def test_unlinked_top_post_is_scrolled_past_instead_of_reread() -> None:
 
 
 async def test_unlinked_window_that_never_moves_stops_bounded() -> None:
+    from agent_core.runtime.browser_feed import feed_report_control
+
     provider = UnlinkedTopProvider(stuck=True)
     async with feed_app(provider) as app:
         session = await app.services.sessions.create(
@@ -331,7 +409,91 @@ async def test_unlinked_window_that_never_moves_stops_bounded() -> None:
         assert state["status"] == "insufficient_evidence"
         assert state["feed"]["post_ids"] == []
         assert len(provider.actions) == 1
-        assert provider.reads <= 8
+        assert provider.reads == 2
+        assert state["feed"]["retries"] == 0
+        assert state["feed"]["windows"] == 2
+        assert "feed repeated" in feed_report_control(state)
+
+
+@pytest.mark.parametrize(
+    "mode,reads,scrolls,retries,ids",
+    [
+        ("changed_time", 2, 1, 0, ["100"]),
+        ("lost_link", 2, 1, 0, ["100"]),
+        ("empty_then_repeat", 3, 1, 1, ["100"]),
+        ("mixed_repeat", 2, 1, 0, ["100"]),
+        ("mixed_new", 3, 2, 0, ["100"]),
+        ("gained_link", 3, 2, 0, ["100"]),
+        ("new_id", 3, 2, 0, ["100", "101"]),
+    ],
+)
+async def test_feed_progress_uses_linked_ids_and_unlinked_excerpts(
+    mode: str,
+    reads: int,
+    scrolls: int,
+    retries: int,
+    ids: list[str],
+) -> None:
+    """Only a fresh post ID or a new unlinked excerpt merits another scroll."""
+    from agent_core.adapters.browser.extraction import extracted_observation
+    from agent_core.runtime.browser_feed import feed_report_control
+
+    class Provider(FeedProvider):
+        async def extract(self, request: BrowserExtractionRequest) -> BrowserObservation:
+            self.reads += 1
+            observed = await self.observe()
+            first = self.reads == 1
+            age = self.reads if mode in {"changed_time", "mixed_repeat", "mixed_new"} else 1
+            post_id = 101 if mode == "new_id" and not first else 100
+            linked = not ((mode == "gained_link" and first) or (mode == "lost_link" and not first))
+            rows = [
+                [
+                    {"text": f"Post {age}m", "text_truncated": False},
+                    {"text": f"https://x.com/author/status/{post_id}", "text_truncated": False}
+                    if linked
+                    else None,
+                ]
+            ]
+            if mode == "mixed_repeat" or (mode == "mixed_new" and not first):
+                rows.append([{"text": "Unlinked ad", "text_truncated": False}, None])
+            if mode == "empty_then_repeat" and self.reads == 2:
+                rows = []
+            raw = {
+                "status": "extracted",
+                "source_name": "Home",
+                "rows": rows,
+                "source_nodes": 2,
+                "source_scan_limit_reached": False,
+                "row_nodes": len(rows),
+                "row_scan_limit_reached": False,
+                "omitted_rows": 0,
+            }
+            result = extracted_observation(raw, request, observed.revision)
+            return observed.model_copy(update={"extraction": result})
+
+    provider = Provider()
+    async with feed_app(provider) as app:
+        session = await app.services.sessions.create(
+            app.principal, "general", {}, browser_profile_id=PROFILE_ID
+        )
+        run_id = await app.runs.submit(INTENT, session.id)
+        assert (await app.runs.get(run_id)).status is RunStatus.COMPLETED
+        async with app.uow_factory() as uow:
+            checkpoint = await uow.checkpoints.latest(run_id)
+        assert checkpoint is not None
+        state = checkpoint.working_state["browser_workflow"]
+        assert state["status"] == "insufficient_evidence"
+        assert provider.reads == reads
+        assert len(provider.actions) == scrolls
+        assert state["feed"]["retries"] == retries
+        assert state["feed"]["windows"] == reads - retries
+        assert state["feed"]["post_ids"] == ids
+        assert len(state["feed"]["evidence_call_ids"]) == len(ids)
+        report = feed_report_control(state)
+        assert "feed repeated" in report
+        assert "Unlinked ad" not in report and "Post 1m" not in report
+        assert checkpoint.working_state["browser_workflow_report_only"]
+        assert not await app.approvals.list_pending(run_id=run_id)
 
 
 class SlowStartProvider(FeedProvider):
@@ -414,9 +576,10 @@ async def test_stale_extraction_recovers_with_fresh_evidence() -> None:
         assert len(provider.actions) == 1
 
 
-@pytest.mark.parametrize("phase", ["navigate", "extract", "scroll"])
+@pytest.mark.parametrize("phase", ["navigate", "extract", "scroll", "final_extract"])
 async def test_verified_authentication_resumes_without_reply_or_replaying_scroll(
     phase: str,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     from datetime import timedelta
     from typing import cast
@@ -440,6 +603,7 @@ async def test_verified_authentication_resumes_without_reply_or_replaying_scroll
         async def extract(self, request: BrowserExtractionRequest) -> BrowserObservation:
             if self.reads:
                 self.interrupt_once("extract")
+                self.interrupt_once("final_extract")
             return await super().extract(request)
 
         async def act(
@@ -447,8 +611,11 @@ async def test_verified_authentication_resumes_without_reply_or_replaying_scroll
         ) -> BrowserObservation:
             observed = await super().act(action, constraint=constraint)
             self.interrupt_once("scroll")
+            if phase == "final_extract":
+                raise BrowserProviderError("tool.browser.outcome_unknown", retryable=False)
             return observed
 
+    captured = capture_feed_reports(monkeypatch)
     provider = Provider()
     async with feed_app(provider) as app:
         session = await app.services.sessions.create(
@@ -494,8 +661,15 @@ async def test_verified_authentication_resumes_without_reply_or_replaying_scroll
             after = await uow.checkpoints.latest(run_id)
         assert after is not None
         state = after.working_state["browser_workflow"]
-        assert state["status"] == ("uncertain_scroll" if phase == "scroll" else "verified")
+        assert state["status"] == (
+            "uncertain_scroll" if phase in {"scroll", "final_extract"} else "verified"
+        )
         assert not set(old_evidence) & set(state["feed"]["evidence_call_ids"])
+        assert len(captured) == 1
+        for item in captured[0].conversation:
+            if isinstance(item, ToolResultItem) and item.call_id in old_evidence:
+                assert "Observed post" not in item.model_dump_json()
+        assert "Observed post" in captured[0].model_dump_json()
         assert len(provider.actions) == (2 if phase == "extract" else 1)
         events = await app.runs.events(run_id)
         assert sum(event.event_type == "run.waiting_for_user" for event in events) == 1
@@ -574,7 +748,10 @@ def test_feed_report_names_the_reason_collection_stopped() -> None:
     assert "say why collection stopped" in text
     partial = feed_report_control({"status": "insufficient_evidence", "feed": {}})
     assert "without enough linked-post evidence" in partial
-    verified = feed_report_control({"status": "verified", "feed": {"post_ids": ["1"] * 6}})
+    verified = feed_report_control(
+        {"status": "verified", "feed": {"post_ids": [str(i) for i in range(1, 7)]}}
+    )
+    assert "Collection outcome: verified; unique linked posts: 6" in verified
     assert "ran out of" not in verified
 
 
@@ -624,15 +801,11 @@ async def test_long_schedule_intent_is_matched_exactly_by_digest(
         assert len(provider.actions) == 1
 
 
-async def test_final_report_has_no_tools_and_only_current_feed_evidence(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
+def capture_feed_reports(monkeypatch: pytest.MonkeyPatch) -> list[ModelRequest]:
     import agent_core.runtime.loop as loop
-    from agent_core.domain.messages import ModelRequest, UserMessage
-    from agent_core.domain.policies import TrustLevel
 
     original = loop._synthesis_only_request
-    captured = []
+    captured: list[ModelRequest] = []
 
     def capture(
         request: ModelRequest, dimension: str, workflow: dict[str, Any] | None = None
@@ -642,6 +815,16 @@ async def test_final_report_has_no_tools_and_only_current_feed_evidence(
         return result
 
     monkeypatch.setattr(loop, "_synthesis_only_request", capture)
+    return captured
+
+
+async def test_final_report_has_no_tools_and_only_current_feed_evidence(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from agent_core.domain.messages import UserMessage
+    from agent_core.domain.policies import TrustLevel
+
+    captured = capture_feed_reports(monkeypatch)
     async with feed_app(FeedProvider()) as app:
         session = await app.services.sessions.create(
             app.principal, "general", {}, browser_profile_id=PROFILE_ID
@@ -658,6 +841,179 @@ async def test_final_report_has_no_tools_and_only_current_feed_evidence(
     assert results and all(item.trust is TrustLevel.EXTERNAL_UNTRUSTED for item in results)
     # ADR-0258: each workflow read names the event a working-state fact cites.
     assert all(item.source_event_sequence is not None for item in results)
+    assert "Your Home Timeline" not in captured[0].model_dump_json()
+    assert all(f"Observed post {i}:" in captured[0].model_dump_json() for i in range(6))
+
+
+async def test_replayed_feed_without_event_receipts_counts_intact_results_after_the_prefix(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from agent_core.domain.runs import RunCheckpoint
+    from agent_core.runtime import browser_feed
+
+    project = browser_feed.feed_report_checkpoint
+
+    def replay(saved: RunCheckpoint) -> browser_feed.FeedReport:
+        conversation = [
+            item.model_copy(update={"source_event_sequence": None})
+            if isinstance(item, ToolResultItem)
+            else item
+            for item in saved.conversation
+        ]
+        return project(saved.model_copy(update={"conversation": conversation}))
+
+    monkeypatch.setattr(browser_feed, "feed_report_checkpoint", replay)
+    captured = capture_feed_reports(monkeypatch)
+    async with feed_app(FeedProvider()) as app:
+        session = await app.services.sessions.create(
+            app.principal, "general", {}, browser_profile_id=PROFILE_ID
+        )
+        await app.runs.submit(INTENT, session.id)
+    [report] = captured
+    assert int(report.metadata["region_a_items"]) > 0
+    rendered = report.model_dump_json()
+    assert all(f"Observed post {i}:" in rendered for i in range(6))
+    assert "Collection outcome: verified; unique linked posts: 6" in rendered
+
+
+@pytest.mark.parametrize("delimiter", ["?", "#"])
+async def test_briefing_recounts_legacy_links_before_reporting(
+    monkeypatch: pytest.MonkeyPatch, delimiter: str
+) -> None:
+    from agent_core.domain.messages import UserMessage
+    from agent_core.runtime import browser_feed
+
+    class LegacyFeed(FeedProvider):
+        async def extract(self, request: BrowserExtractionRequest) -> BrowserObservation:
+            observed = await super().extract(request)
+            if self.reads != 1:
+                return observed
+            return BrowserObservation.model_validate_json(
+                observed.model_dump_json().replace("/status/100", "/status/100" + delimiter)
+            )
+
+    # The earlier worker counted the first window with the old URL rules.
+    provider = LegacyFeed()
+    current = browser_feed._post_id
+
+    def during_upgrade(url: str) -> str | None:
+        return current(url.rstrip("?#") if provider.reads == 1 else url)
+
+    monkeypatch.setattr(browser_feed, "_post_id", during_upgrade)
+    captured = capture_feed_reports(monkeypatch)
+    async with feed_app(provider) as app:
+        session = await app.services.sessions.create(
+            app.principal, "general", {}, browser_profile_id=PROFILE_ID
+        )
+        await app.runs.submit(INTENT, session.id)
+    [report] = captured
+    assert len(provider.actions) == 1 and provider.reads == 2
+    assert report.tool_choice == "none"
+    assert "Observed post 0:" not in report.model_dump_json()
+    control = report.conversation[-1]
+    assert isinstance(control, UserMessage)
+    text = " ".join(part.text for part in control.content if isinstance(part, TextPart))
+    assert "unique linked posts: 5" in text
+    assert "Collection outcome: insufficient_evidence" in text
+    assert "fewer than six qualifying posts remain in this report" in text
+    assert "observed set: 101, 102, 103, 104, 105." in text
+
+
+async def test_briefing_does_not_count_results_replaced_by_budget_pointers(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from agent_core.context.builder import BudgetedContextBuilder
+    from agent_core.domain.context import ContextPlan
+    from agent_core.domain.messages import ConversationItem
+
+    truncate = BudgetedContextBuilder._truncate_tool_results
+
+    def tiny_budget(
+        self: BudgetedContextBuilder, items: list[ConversationItem], plan: ContextPlan
+    ) -> tuple[list[ConversationItem], set[int]]:
+        budget = plan.budget.model_copy(update={"tool_result_tokens": 1})
+        return truncate(self, items, plan.model_copy(update={"budget": budget}))
+
+    monkeypatch.setattr(BudgetedContextBuilder, "_truncate_tool_results", tiny_budget)
+    captured = capture_feed_reports(monkeypatch)
+    async with feed_app(FeedProvider()) as app:
+        session = await app.services.sessions.create(
+            app.principal, "general", {}, browser_profile_id=PROFILE_ID
+        )
+        await app.runs.submit(INTENT, session.id)
+    [report] = captured
+    rendered = report.model_dump_json()
+    assert "tool result truncated" in rendered and "Observed post" not in rendered
+    assert "unique linked posts: 0" in rendered
+    assert "Collection outcome: insufficient_evidence" in rendered
+
+
+async def test_briefing_filters_mixed_rows_without_changing_checkpoint_evidence(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import json
+
+    from agent_core.context.history import validate_tool_pairs
+
+    class Provider(FeedProvider):
+        async def extract(self, request: BrowserExtractionRequest) -> BrowserObservation:
+            observed = await super().extract(request)
+            extraction = observed.extraction
+            assert extraction is not None
+            first, second, third = extraction.rows
+            partial = first.cells[0].model_copy(update={"status": "truncated", "value": None})
+            missing = third.cells[1].model_copy(
+                update={"status": "missing", "value": None, "text": ""}
+            )
+            rows = (
+                first.model_copy(
+                    update={"cells": (partial, first.cells[1]), "schema_valid": False}
+                ),
+                second.model_copy(update={"cells": (second.cells[0], first.cells[1])}),
+                third.model_copy(
+                    update={"cells": (third.cells[0], missing), "schema_valid": False}
+                ),
+            )
+            return observed.model_copy(
+                update={"extraction": extraction.model_copy(update={"rows": rows})}
+            )
+
+    captured = capture_feed_reports(monkeypatch)
+    async with feed_app(Provider()) as app:
+        session = await app.services.sessions.create(
+            app.principal, "general", {}, browser_profile_id=PROFILE_ID
+        )
+        run_id = await app.runs.submit(INTENT, session.id)
+        async with app.uow_factory() as uow:
+            saved = await uow.checkpoints.latest(run_id)
+    assert saved is not None
+    assert (
+        "Observed post 1:" in saved.model_dump_json()
+        and "Observed post 2:" in saved.model_dump_json()
+    )
+    assert len(captured) == 1
+    request = captured[0]
+    validate_tool_pairs(request.conversation)
+    assert "Observed post 1:" not in request.model_dump_json()
+    assert "Observed post 2:" not in request.model_dump_json()
+    feed = saved.working_state["browser_workflow"]["feed"]
+    assert feed["post_ids"] == ["100", "103", "106", "109"]
+    results = {
+        item.call_id: item for item in request.conversation if isinstance(item, ToolResultItem)
+    }
+    for window, call_id in enumerate(feed["evidence_call_ids"]):
+        item = results[call_id]
+        assert isinstance(item.content[0], TextPart)
+        opening, payload, closing = item.content[0].text.split("\n")
+        assert opening.startswith('<untrusted trust="external_untrusted"')
+        assert closing.startswith("</untrusted:")
+        assert json.loads(payload) == [
+            {
+                "excerpt": f"Observed post {3 * window}: agent tooling and model serving.",
+                "truncated": True,
+                "url": f"https://x.com/author/status/{100 + 3 * window}",
+            }
+        ]
 
 
 @pytest.mark.parametrize("startup_failures", [0, 1, 2, 3])
@@ -829,6 +1185,10 @@ async def test_cancelling_during_feed_read_stops_before_scroll() -> None:
         "https://other.example/author/status/1",
         "https://x.com/author",
         "https://x.com/author/status/1?token=secret",
+        "https://x.com/author/status/1?",
+        "https://x.com/author/status/1#",
+        "https://x.com/author/status/1\n2",
+        " https://x.com/author/status/1",
         "https://" + "fixture:fixture@x.com/author/status/1",
     ],
 )
@@ -860,6 +1220,26 @@ async def test_malformed_or_non_post_links_never_count_as_feed_evidence(url: str
         update={"extraction": extracted.model_copy(update={"rows": (row,)})}
     )
     assert post_ids(observed) == []
+
+
+async def test_feed_rejects_a_link_value_that_disagrees_with_the_extracted_url() -> None:
+    from agent_core.runtime.browser_feed import FIELDS, post_ids
+
+    observed = await FeedProvider().extract(
+        BrowserExtractionRequest.model_validate(
+            {"kind": "articles", "expected_revision": "before", "fields": FIELDS, "row_limit": 3}
+        )
+    )
+    extracted = observed.extraction
+    assert extracted is not None
+    first, *rest = extracted.rows
+    excerpt, link = first.cells
+    changed = link.model_copy(update={"value": "https://x.com/other/status/999"})
+    row = first.model_copy(update={"cells": (excerpt, changed)})
+    observed = observed.model_copy(
+        update={"extraction": extracted.model_copy(update={"rows": (row, *rest)})}
+    )
+    assert post_ids(observed) == ["101", "102"]
 
 
 @pytest.mark.parametrize("change", ["legacy", "mixed", "selector", "oversized", "foreign_revision"])

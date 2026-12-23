@@ -1893,6 +1893,7 @@ class PublicRunService:
         checkpoint.working_state["context"] = state.model_dump(mode="json")
         checkpoint.working_state.pop("outstanding_question_id", None)
         checkpoint.working_state.pop("outstanding_question_text", None)
+        checkpoint.working_state.pop("browser_auth_call_id", None)
         browser_wait = checkpoint.working_state.pop("browser_auth_wait", None)
         if not verified_browser_connection:
             # A real answer (including "cancel") must reach the model. It also

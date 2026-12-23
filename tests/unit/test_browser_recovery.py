@@ -2,7 +2,7 @@
 
 import asyncio
 from pathlib import Path
-from typing import Literal, cast
+from typing import Any, Literal, cast
 from uuid import UUID
 
 import pytest
@@ -37,6 +37,7 @@ async def test_verified_browser_authentication_resumes_once(
     *,
     settings: Settings | None = None,
     storage: Literal["memory", "postgres"] = "memory",
+    legacy_crash: bool = False,
 ) -> None:
     from datetime import timedelta
 
@@ -45,7 +46,7 @@ async def test_verified_browser_authentication_resumes_once(
         BrowserAuthenticationStatus,
         BrowserProfileStatus,
     )
-    from tests.unit.test_browser_composition import PROFILE_ID, seed_browser_authority
+    from tests.unit.test_browser_composition import GRANT_NOW, PROFILE_ID, seed_browser_authority
 
     class FreshLeaseBrowser(InterruptedBrowser):
         async def navigate(self, url: str) -> BrowserObservation:
@@ -61,6 +62,7 @@ async def test_verified_browser_authentication_resumes_once(
     async with build(
         settings=settings or load_settings({**base_environment(), "SANDBOX_MECHANISM": "fake"}),
         storage=storage,
+        fixed_clock_at=GRANT_NOW if legacy_crash else None,
         script=FakeModelScript(turns=[navigation(), ScriptedTurn(text="Read fresh evidence.")]),
         sequential_ids=True,
         enabled_tools=["browser.navigate", "browser.observe", "conversation.ask_user"],
@@ -81,6 +83,32 @@ async def test_verified_browser_authentication_resumes_once(
                 clock=composition.clock,
                 worker_id="browser-continuation-fixture",
             )
+            if legacy_crash:
+                from agent_core.adapters.determinism import FixedClock
+                from agent_core.runtime import loop
+
+                class WorkerLostError(BaseException):
+                    """Simulate process loss outside the executor's Exception handler."""
+
+                save = loop.checkpoint
+
+                async def old_save(context: loop.RunContext, trigger: str, **kwargs: Any) -> None:
+                    if trigger == "browser_recovery":
+                        context.checkpoint.working_state.pop("browser_auth_call_id")
+                        await save(context, trigger, **kwargs)
+                        raise WorkerLostError
+                    await save(context, trigger, **kwargs)
+
+                with pytest.MonkeyPatch.context() as patch:
+                    patch.setattr(loop, "checkpoint", old_save)
+                    with pytest.raises(WorkerLostError):
+                        await worker.run_once()
+                assert isinstance(composition.clock, FixedClock)
+                composition.clock.advance(timedelta(seconds=31))
+                async with composition.uow_factory() as uow:
+                    assert uow.queue is not None
+                    assert await uow.queue.reclaim_expired(1) == 1
+                composition.clock.advance(timedelta(seconds=2))  # retry backoff
             assert await worker.run_once()
         async with composition.uow_factory() as uow:
             checkpoint = await uow.checkpoints.latest(run_id)
@@ -89,6 +117,12 @@ async def test_verified_browser_authentication_resumes_once(
             assert wait is not None, "browser interruptions have no durable verified-resume binding"
             assert wait["profile_id"] == str(PROFILE_ID)
             assert wait["question_id"] == checkpoint.working_state["outstanding_question_id"]
+            if legacy_crash:
+                events = await composition.runs.events(run_id)
+                [waiting] = [e for e in events if e.event_type == "run.waiting_for_user"]
+                assert waiting.payload["suspension"]["sign_in"]["browser_profile_id"] == str(
+                    PROFILE_ID
+                )
             assert "reply" not in checkpoint.working_state["outstanding_question_text"]
             profile = await uow.browser_profiles.get(PROFILE_ID, composition.principal)
             now = checkpoint.created_at
@@ -476,11 +510,14 @@ async def test_sign_in_questions_are_bounded_even_when_owner_replies_without_sig
 
 
 @pytest.mark.parametrize("during_poll", [False, True])
+@pytest.mark.parametrize("bound", [False, True])
 async def test_sign_in_after_an_approved_action_suspends_and_cancellation_never_replays(
     during_poll: bool,
+    bound: bool,
 ) -> None:
     from agent_core.domain.approvals import ApprovalResolutionType
     from agent_core.domain.browser import BrowserAction, BrowserDispatchConstraint
+    from tests.unit.test_browser_composition import PROFILE_ID, seed_browser_authority
 
     class AfterClick(FakeBrowserProvider):
         async def act(
@@ -531,7 +568,15 @@ async def test_sign_in_after_an_approved_action_suspends_and_cancellation_never_
         ) as composition,
         _client(composition) as client,
     ):
-        run_id = await composition.runs.submit("Continue my task.")
+        session_id = None
+        if bound:
+            await seed_browser_authority(composition)
+            session_id = (
+                await composition.services.sessions.create(
+                    composition.principal, "general", {}, browser_profile_id=PROFILE_ID
+                )
+            ).id
+        run_id = await composition.runs.submit("Continue my task.", session_id)
         approval = (await composition.approvals.list_pending(run_id=run_id))[0]
         await composition.approvals.resolve(approval.id, ApprovalResolutionType.APPROVE_ONCE)
         view = await client.get(f"/v1/runs/{run_id}")
@@ -540,6 +585,18 @@ async def test_sign_in_after_an_approved_action_suspends_and_cancellation_never_
             state = await uow.checkpoints.latest(run_id)
         assert state is not None
         assert [c["name"] for c in state.pending_tool_calls] == ["conversation.ask_user"]
+        events = await composition.runs.events(run_id)
+        waiting = [e for e in events if e.event_type == "run.waiting_for_user"]
+        assert len(waiting) == 1
+        sign_in = waiting[0].payload["suspension"]["sign_in"]
+        if bound:
+            assert sign_in == {
+                "browser_profile_id": str(PROFILE_ID),
+                "origin": "https://example.org",
+                "expires_at": state.working_state["browser_auth_wait"]["expires_at"],
+            }
+        else:
+            assert sign_in == {}
         async with composition.uow_factory() as uow:
             invocations = await uow.invocations.list_for_run(run_id, composition.principal)
         assert invocations[0].status is ToolInvocationStatus.UNCERTAIN
@@ -693,8 +750,36 @@ async def test_reply_is_refused_once_the_run_deadline_arrives(
     assert result.failure.reason is FailureReason.DEADLINE_EXCEEDED
 
 
-async def test_model_authored_question_carries_no_sign_in_marker() -> None:
+@pytest.mark.parametrize("call_id", ["ask", "browser-recovery:imitated", "browser-recovery:stale"])
+async def test_model_authored_question_carries_no_sign_in_marker(
+    call_id: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """Only the runtime's own sign-in pause is marked; the model cannot claim one."""
+    if call_id == "browser-recovery:stale":
+        from datetime import timedelta
+
+        from agent_core.domain.browser import BrowserAuthenticationWait
+        from agent_core.runtime import loop
+        from tests.unit.test_browser_composition import PROFILE_ID
+
+        save = loop.checkpoint
+
+        async def stale_wait(context: loop.RunContext, trigger: str, **kwargs: Any) -> None:
+            # Older workers could save a wait before checking the interruption cap.
+            if trigger == "tool_pending":
+                now = context.clock.now()
+                context.checkpoint.working_state.update(
+                    browser_auth_episode=f"{PROFILE_ID}:1",
+                    browser_auth_wait=BrowserAuthenticationWait(
+                        profile_id=PROFILE_ID,
+                        generation=1,
+                        started_at=now,
+                        expires_at=now + timedelta(minutes=15),
+                    ).model_dump(mode="json"),
+                )
+            await save(context, trigger, **kwargs)
+
+        monkeypatch.setattr(loop, "checkpoint", stale_wait)
     async with build(
         settings=load_settings({**base_environment(), "SANDBOX_MECHANISM": "fake"}),
         script=FakeModelScript(
@@ -704,7 +789,7 @@ async def test_model_authored_question_carries_no_sign_in_marker() -> None:
                         ScriptedToolCall(
                             name="conversation.ask_user",
                             arguments={"question": "Which account?"},
-                            call_id="ask",
+                            call_id=call_id,
                         )
                     ],
                     stop_reason=StopReason.TOOL_USE,
@@ -716,6 +801,11 @@ async def test_model_authored_question_carries_no_sign_in_marker() -> None:
     ) as composition:
         run_id = await composition.runs.submit("Read my account.")
         events = await composition.runs.events(run_id)
+        if call_id == "browser-recovery:stale":
+            async with composition.uow_factory() as uow:
+                saved = await uow.checkpoints.latest(run_id)
+                assert saved is not None
+                assert saved.working_state["browser_auth_wait"]["question_id"] is None
     waiting = [e for e in events if e.event_type == "run.waiting_for_user"]
     assert len(waiting) == 1
     assert "sign_in" not in waiting[0].payload["suspension"]

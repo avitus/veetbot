@@ -234,6 +234,7 @@ public final class RunStateReducer: ObservableObject {
     @Published public private(set) var approvals: [ApprovalView] = []
     @Published public private(set) var workingState: WorkingStateView?
     @Published public private(set) var clarifyingQuestion: ClarifyingQuestionPrompt?
+    @Published private(set) var resumedAfterSignIn = false
     @Published public private(set) var runStatus: RunStatus?
     @Published public private(set) var activeRunID: UUID?
     @Published public private(set) var reasoningActive = false
@@ -264,6 +265,7 @@ public final class RunStateReducer: ObservableObject {
         approvals = snapshot.approvals
         workingState = snapshot.workingState
         clarifyingQuestion = snapshot.clarifyingQuestion
+        resumedAfterSignIn = snapshot.resumedAfterSignIn
         runStatus = snapshot.runStatus
         activeRunID = snapshot.activeRunID
         reasoningActive = snapshot.reasoningActive
@@ -326,6 +328,7 @@ public final class RunStateReducer: ObservableObject {
     }
 
     public func reset() {
+        resumedAfterSignIn = false
         lastTaskGrantEvent = nil
         timeline = []
         tools = []
@@ -368,6 +371,9 @@ public final class RunStateReducer: ObservableObject {
 
     /// Apply an authoritative point read without carrying progress across run transitions.
     public func seed(run: RunView) {
+        if activeRunID != run.id || (run.status != .queued && run.status != .running) {
+            resumedAfterSignIn = false
+        }
         if activeRunID != run.id || run.status != .running { clearBrowserProgress() }
         let historicalDeadline = activeRunID == run.id && runStatus == .cancelled
             && run.status == .cancelled && failure?.reason == .deadlineExceeded
@@ -388,8 +394,19 @@ public final class RunStateReducer: ObservableObject {
         }
     }
 
+    /// Only an accepted answer retires its own card. The stream may already
+    /// have advanced to another question or finished while the reply was in flight.
+    func acceptedAnswer(questionID: UUID, runID: UUID, status: RunStatus) {
+        guard activeRunID == runID, clarifyingQuestion?.questionID == questionID else { return }
+        clarifyingQuestion = nil
+        begin(runID: runID, status: status)
+    }
+
     /// Begin or refresh a run, retaining live progress only for the same running task.
     public func begin(runID: UUID, status: RunStatus) {
+        if activeRunID != runID || (status != .queued && status != .running) {
+            resumedAfterSignIn = false
+        }
         if activeRunID != runID || status != .running { clearBrowserProgress() }
         activeRunID = runID
         runStatus = status
@@ -535,8 +552,24 @@ public final class RunStateReducer: ObservableObject {
         let previousRunID = activeRunID
         defer {
             if activeRunID != previousRunID || runStatus != .running { clearBrowserProgress() }
+            if resumedAfterSignIn && (activeRunID != previousRunID || (runStatus != .queued && runStatus != .running)) {
+                resumedAfterSignIn = false
+            }
         }
         let runID = frame.data["run_id"]?.stringValue.flatMap(UUID.init(uuidString:))
+        // The server has requeued this question's run. A saved login alone
+        // does not mean the task resumed, and a worker may not have claimed it yet.
+        if frame.event == "browser.authentication.resumed" {
+            guard let runID, runID == activeRunID, runStatus == .waitingForUser,
+                let prompt = clarifyingQuestion, prompt.runID == runID,
+                frame.data["question_id"]?.stringValue.flatMap(UUID.init(uuidString:)) == prompt.questionID
+            else { return }
+            clarifyingQuestion = nil
+            endReasoning()
+            runStatus = .queued
+            resumedAfterSignIn = true
+            return
+        }
         // Streamed frames arrive many times a second; publish only what changed.
         if let runID, runID != activeRunID { activeRunID = runID }
         if let event = Self.taskGrantEvent(from: frame) { lastTaskGrantEvent = event }
@@ -1091,7 +1124,7 @@ public enum ConversationStatus {
 public enum RunActivity {
     public static func label(
         isSending: Bool, runStatus: RunStatus?, awaitingApproval: Bool = false,
-        reasoningActive: Bool, reasoningTitle: String?
+        reasoningActive: Bool, reasoningTitle: String?, resumedAfterSignIn: Bool = false
     ) -> String? {
         if isSending { return "Sending…" }
         let working =
@@ -1099,6 +1132,9 @@ public enum RunActivity {
             || (runStatus == .waitingForApproval && !awaitingApproval)
         guard working else { return nil }
         if let reasoningTitle { return "Thinking: \(reasoningTitle)" }
+        if resumedAfterSignIn && !reasoningActive {
+            return runStatus == .queued ? "Sign-in verified. Resuming…" : "Sign-in verified. Task resumed."
+        }
         return reasoningActive ? "Reasoning…" : "Working…"
     }
 }

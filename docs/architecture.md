@@ -270,6 +270,14 @@ by the detailed-design document the routing table in `AGENTS.md` names.
   against a copy and `agent memory health` reads the per-trace recall summary
   (ADR-0338).
 
-Milestone 15, operational hardening, is authorized and adds nothing to this
-page until its implementation lands. Each workstream's status and open items
-are in `docs/status/project-state.yaml`.
+## Operational diagnostics
+
+The [reliability check](plan/operational-hardening.md#automatic-journal-investigations-adr-0366)
+reads run outcomes and a bounded journal sample. It commits database alarms
+before correlating journal entries. A journal failure leaves those alarms
+intact and makes the check report failure. Incident investigation and repair
+run separately. The publisher sends verified drafts to `dev-veetbot` for
+owner review. Publishing a draft never promotes it to production.
+
+This path depends on the application database. [Milestone 15](status/milestones.md#milestone-15-operational-hardening)
+still requires an independent outage channel and a restore rehearsal.

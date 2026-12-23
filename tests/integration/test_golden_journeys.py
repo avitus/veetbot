@@ -3,8 +3,6 @@
 from __future__ import annotations
 
 import json
-from collections.abc import AsyncIterator
-from contextlib import asynccontextmanager
 from copy import deepcopy
 from dataclasses import replace as dataclasses_replace
 from datetime import UTC, datetime, timedelta
@@ -43,27 +41,8 @@ from agent_core.policy.scopes import PLATFORM_SCOPES
 from agent_core.runtime.worker import DurableWorker, MaintenanceWorker
 from agent_core.scheduling.worker import ScheduleWorker
 from tests.contract.model_fixtures import openai_text_events
+from tests.integration.journey_support import api_client
 from tests.integration.m2_support import database_settings, memory_settings
-
-
-@asynccontextmanager
-async def _client(composition: Composition) -> AsyncIterator[httpx.AsyncClient]:
-    from agent_core.api import create_app
-
-    app = create_app(
-        composition.services,
-        composition.settings,
-        composition.principal,
-        composition.new_request_id,
-        composition.readiness_probe,
-    )
-    transport = httpx.ASGITransport(
-        app=app,
-        client=("127.0.0.1", 43105),
-        raise_app_exceptions=False,
-    )
-    async with httpx.AsyncClient(transport=transport, base_url="http://agent.test") as client:
-        yield client
 
 
 async def _run_worker(composition: Composition, worker_id: str) -> None:
@@ -389,7 +368,7 @@ async def test_final_message_is_delivered_through_the_swift_api_sse_path() -> No
             storage="postgres",
             script=script,
         ) as worker_composition,
-        _client(api_composition) as client,
+        api_client(api_composition) as client,
     ):
         created = await client.post(
             "/v1/sessions",
@@ -575,7 +554,7 @@ async def test_approval_parks_resolves_and_resumes_through_the_public_api() -> N
             storage="postgres",
             script=script,
         ) as worker_composition,
-        _client(api_composition) as client,
+        api_client(api_composition) as client,
     ):
         created = await client.post(
             "/v1/sessions",
@@ -667,7 +646,7 @@ async def test_created_schedule_fires_and_its_run_executes_to_completion() -> No
             script=script,
             fixed_clock_at=now,
         ) as composition,
-        _client(composition) as client,
+        api_client(composition) as client,
     ):
         async with composition.uow_factory() as uow:
             await uow.agents.put(
@@ -758,7 +737,7 @@ async def test_implicitly_formed_memory_is_browsable_through_the_read_api() -> N
     script = FakeModelScript(turns=[ScriptedTurn(text="Thanks for telling me.")])
     async with (
         build(settings=settings, storage="postgres", script=script, clock=clock) as composition,
-        _client(composition) as client,
+        api_client(composition) as client,
     ):
         run_id = await composition.runs.submit("I have an Apple Watch and a BMW X3.")
         await _run_worker(composition, "golden-memory-former")
@@ -835,7 +814,7 @@ async def test_run_produced_artifact_downloads_through_the_public_api(tmp_path: 
     settings = dataclasses_replace(database_settings(), artifact_root=tmp_path / "artifacts")
     async with (
         build(settings=settings, storage="postgres", script=script) as composition,
-        _client(composition) as client,
+        api_client(composition) as client,
     ):
         created = await client.post(
             "/v1/sessions",
@@ -991,7 +970,7 @@ async def test_a_schedule_made_in_chat_runs_while_away_and_its_result_reaches_th
         build_notification_worker(
             settings=_notification_role_settings(tmp_path), transport=transport, clock=clock
         ) as notifier,
-        _client(composition) as client,
+        api_client(composition) as client,
     ):
         registered = await client.post(
             "/v1/devices",
@@ -1143,7 +1122,7 @@ async def test_a_fact_formed_in_one_chat_informs_the_first_answer_of_the_next() 
         build(
             settings=database_settings(), storage="postgres", script=second_script, clock=clock
         ) as worker,
-        _client(api) as client,
+        api_client(api) as client,
     ):
         created = await client.post("/v1/sessions", json={"agent_id": "general", "metadata": {}})
         assert created.status_code == 201, created.text
@@ -1224,7 +1203,7 @@ async def test_a_file_dropped_into_chat_reaches_the_provider_and_answers_a_later
                 model_policy="balanced",
                 model_provider_overrides={"openai": provider},
             ) as composition,
-            _client(composition) as client,
+            api_client(composition) as client,
         ):
             created = await client.post(
                 "/v1/sessions", json={"agent_id": "general", "metadata": {}}

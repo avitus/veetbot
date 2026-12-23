@@ -82,7 +82,7 @@ const features = [
   },
   {
     title: "Which clips belong in the highlight reel?",
-    body: "On a Mac set up for Final Cut, choose a folder of footage and tell Veetbot what to look for. It can suggest moments for a rough cut that you can review and refine.",
+    body: "Choose a footage folder on your paired Mac and describe the moments you want. You can close the chat while Veetbot prepares a preview, then come back to review the cut.",
     icon: (
       <Icon>
         <rect x="3" y="4" width="18" height="16" rx="2" />

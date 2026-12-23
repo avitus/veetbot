@@ -587,15 +587,20 @@ for push delivery. A denied permission is separate from signing: a distributed
 macOS build must also contain the `com.apple.developer.aps-environment`
 entitlement, while iOS uses `aps-environment`.
 
-Deleting a row is an irreversible `Delete Everywhere` operation. The client
-first asks the server to delete the session and its associated conversation
-data, then removes the local history row and cached artifact bytes only after a
-successful response. A session with an active run returns `409`; the user must
-stop that run before deleting. The same principal may safely repeat a completed
-delete. Starting deletion fences in-flight reconciliation, and a successfully
-deleted identifier remains excluded from later stale responses. Other open
-clients remove the row on foreground reconciliation or their next active-phase
-poll. A server release that predates the history routes produces an explicit
+### Deleting a conversation
+
+Choose **Delete Everywhere** to remove a conversation from all your devices.
+If a task is still working, stop it and wait for it to finish stopping before
+you delete the chat. If the connection drops after you confirm, reconnect
+with the same account and retry the deletion. A successful deletion is
+permanent. Other devices refresh their history when they reconnect.
+
+The client removes the local row and cached files only after the server
+confirms deletion. It ignores older history responses that would restore the
+row. The server returns `409` for an active run. After deletion, a repeat by
+the same principal returns `204`, including after a restart. Other principals
+receive `404`. A delayed message retry cannot recreate the deleted chat.
+A server release that predates the history routes produces an explicit
 server-upgrade message during reconciliation or deletion rather than the generic
 unsupported-request response. Initial connection setup propagates that
 compatibility failure, or a reauthentication response, back to the settings
@@ -655,6 +660,13 @@ When a website signs the owner out during a run, the run pauses on a docked
 Sign-in needed card naming the website (ADR-0280), and the transcript shows
 "Waiting for you to sign in. See below." Sign in to that website opens the
 device sign-in, and the run continues on its own once the sign-in is verified.
+The Mac Activity panel points to the sign-in card. While the run waits for
+verification, the card offers sign-in and Stop task with no reply field.
+When the server reports `browser.authentication.resumed` for the same run
+and question, the card disappears immediately. The activity line says
+"Sign-in verified. Resuming…" until a worker claims the task, then
+"Sign-in verified. Task resumed." A saved login alone never dismisses a card.
+An accepted manual reply also clears its own card immediately.
 A pause that names no saved login offers Open Website Access instead, and a
 pause that no longer waits for a verified sign-in adds I've signed in; Stop
 task ends the run.

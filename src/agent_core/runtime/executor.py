@@ -95,10 +95,8 @@ from agent_core.runtime.loop import (
     RunContext,
     ToolDispatch,
     _fit_tool_batch,
-    _record_open_question,
     _record_refusals,
     apply_tool_evidence,
-    bind_browser_auth_question,
     checkpoint,
     guard_tool_turn,
     latest_tool_turn,
@@ -110,6 +108,7 @@ from agent_core.runtime.loop import (
     run_loop,
     settle_bridged_calls,
     step_number_at,
+    suspend_for_question,
     with_event_sequences,
 )
 from agent_core.runtime.scheduled_browser import (
@@ -994,47 +993,7 @@ class RunExecutor:
                     },
                 )
             except UserInputRequiredError as exc:
-                question = next(
-                    (
-                        str(call.get("arguments", {}).get("question"))
-                        for call in context.checkpoint.pending_tool_calls
-                        if isinstance(call, dict)
-                        and call.get("name") == "conversation.ask_user"
-                        and isinstance(call.get("arguments"), dict)
-                        and isinstance(call["arguments"].get("question"), str)
-                    ),
-                    "The run is waiting for user input.",
-                )
-                state = _record_open_question(
-                    context.checkpoint,
-                    question,
-                    self._add_open_question,
-                )
-                context.checkpoint.working_state["outstanding_question_id"] = str(exc.question_id)
-                bind_browser_auth_question(context.checkpoint, exc.question_id)
-                async with context.uow_factory() as uow:
-                    await uow.events.append(
-                        NewEvent(
-                            session_id=context.run.session_id,
-                            run_id=context.run.id,
-                            event_type="context.working_state.updated",
-                            actor_type="runtime",
-                            payload={
-                                "working_state": state.model_dump(mode="json"),
-                                "source": "runtime_question",
-                            },
-                        ),
-                        lease=context.lease,
-                    )
-                await checkpoint(context, "suspended")
-                outcome = RunOutcome(
-                    kind=OutcomeKind.SUSPENDED,
-                    suspension={
-                        "kind": "user",
-                        "question_id": str(exc.question_id),
-                        "invocation_id": str(exc.invocation_id),
-                    },
-                )
+                outcome = await suspend_for_question(context, exc)
             else:
                 outcome = task_outcome if task_outcome is not None else await run_loop(context)
         except RunCancelledError:

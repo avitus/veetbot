@@ -450,6 +450,7 @@ class BrowserSessionRuntime(Protocol):
         on_stage: Callable[[BrowserVerificationStage], None],
         challenge_deadline: float | None = None,
         settle_seconds: float | None = None,
+        empty_session: bool = False,
     ) -> BrowserPageEvidence: ...
 
     def facts(self, revision: str) -> BrowserObservationFacts | None: ...
@@ -1619,6 +1620,7 @@ class HostedProfileSessionService:
                     origins,
                     page,
                     _VerificationLoad("without_session"),
+                    empty_session=True,
                     challenge_deadline=_control_deadline(definition, limit),
                 )
             ),
@@ -1665,8 +1667,7 @@ class HostedProfileSessionService:
         if definition is None:
             _decide(with_session, without_session, confirmed_path=urlsplit(page).path)
             return
-        if with_session.security_challenge_seen or without_session.security_challenge_seen:
-            raise DeviceSessionRejected("session_unconfirmed")
+        _require_comparable_pages(with_session, without_session, urlsplit(page).path)
         if (
             not with_session.on_allowed_origin
             or with_session.challenge_visible
@@ -1675,7 +1676,9 @@ class HostedProfileSessionService:
             raise DeviceSessionRejected("session_unconfirmed")
         if (
             without_session.on_allowed_origin
-            and not without_session.challenge_visible
+            # The control may have returned from a login redirect since the
+            # first reading. An invitation cannot waive the account comparison.
+            and (not without_session.challenge_visible or without_session.account_heading_only)
             and await self._confirms_site(definition, signed_out)
         ):
             raise DeviceSessionRejected("session_unconfirmed")
@@ -1936,6 +1939,7 @@ class HostedProfileSessionService:
                     origins,
                     page,
                     progress[1],
+                    empty_session=True,
                     challenge_deadline=_control_deadline(definition, limit),
                 )
             ),
@@ -2306,6 +2310,7 @@ async def _page_evidence(
     *,
     challenge_deadline: float | None = None,
     settle_seconds: float | None = None,
+    empty_session: bool = False,
 ) -> BrowserPageEvidence:
     try:
         # Both loads use the browser a lease will use, so the control is fair (ADR-0145).
@@ -2316,6 +2321,7 @@ async def _page_evidence(
             on_stage=progress.enter,
             challenge_deadline=challenge_deadline,
             settle_seconds=settle_seconds,
+            empty_session=empty_session,
         )
     except Exception:
         # The deadline arrives as a cancellation, which is not a failure of this load.
@@ -2448,25 +2454,31 @@ def _decide(
         raise DeviceSessionRejected("session_unconfirmed")
 
 
+def _require_comparable_pages(
+    with_session: BrowserPageEvidence,
+    without_session: BrowserPageEvidence,
+    confirmed_path: str,
+) -> None:
+    if with_session.security_challenge_seen or without_session.security_challenge_seen:
+        raise DeviceSessionRejected("session_unconfirmed")
+    if without_session.account_heading_only and _stays(
+        without_session, _normalized_path(confirmed_path)
+    ):
+        raise DeviceSessionRejected("session_unconfirmed")
+
+
 def _tells_the_session_apart(
     with_session: BrowserPageEvidence,
     without_session: BrowserPageEvidence,
     confirmed_path: str,
 ) -> None:
     """ADR-0128 section 4.4: what each load showed, however long it was watched."""
-    if with_session.security_challenge_seen or without_session.security_challenge_seen:
-        raise DeviceSessionRejected("session_unconfirmed")
+    _require_comparable_pages(with_session, without_session, confirmed_path)
     confirmed = _normalized_path(confirmed_path)
     if with_session.challenge_visible or not _stays(with_session, confirmed):
         raise DeviceSessionRejected("session_signed_out")
     if not without_session.challenge_visible and _stays(without_session, confirmed):
         raise DeviceSessionRejected("session_unconfirmed")
-
-
-async def _close_ceremony_runtime(state: _CeremonyState) -> None:
-    if state.runtime is not None:
-        with suppress(Exception):
-            await state.runtime.close()
 
 
 def _ceremony_capability() -> str:

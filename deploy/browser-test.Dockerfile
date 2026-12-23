@@ -20,7 +20,7 @@ WORKDIR /work
 # layers stay cached between runs; the checkout itself is never copied in.
 COPY pyproject.toml uv.lock /work/
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends make git pandoc docker-cli \
+    && apt-get install -y --no-install-recommends make git pandoc docker-cli ffmpeg \
     && rm -rf /var/lib/apt/lists/*
 RUN python -m pip install --no-cache-dir pip==26.3 uv==0.13.9 \
     && uv sync --all-groups --no-install-project \

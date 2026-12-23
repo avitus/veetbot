@@ -19,20 +19,16 @@ criteria live in the [engineering plan](../plan/engineering-plan.md).
 
 ## At a glance
 
-State reviewed on 2026-11-23 against `main` at `df31c490` (pull request 264), whose application,
-proxy and TestFlight delivery jobs succeeded; `dev` is two commits ahead with ADR-0348. Milestone 14's completion was
-recorded on 2026-10-09. Of the thirty-six milestones (0 through 35),
-twenty-two are complete and fourteen are in progress; none is authorized but
-unstarted, and none completed since the 2026-11-18 review. Milestone 15's independent reliability repair under ADR-0205 reached
-`main` in pull requests 171 and 158. Milestone 32 has implemented components and
-registered gates; comparative quality and complete runtime/release evidence
-remain pending. Milestone 34 is delivered behind its flag and awaits owner
-activation. Milestone 18's account-bound bootstrap repair reached `main` in
-pull request 258, which closed that item.
+On December 22, 2026, the API, public site and documentation all served
+`20261223-011135-4353278` from [PR 295](https://github.com/avitus/veetbot/pull/295).
+Across milestones 0 through 35, **22 are complete and 14 are in progress**.
+The registry still has 91 placeholders across seven milestones. The table
+counts checks with an implementation, including those that require a separate
+release bundle or live acceptance. A check counts here even if it has yet to run.
 
 | Milestone | State | Gates with checks | What remains | Who acts |
 | --- | --- | --- | --- | --- |
-| 15 Operational hardening | In progress | 0/16 | All sixteen gates; the ADR-0205 reliability repair is delivered | Engineering, then owner |
+| 15 Operational hardening | In progress | 0/16 | All sixteen host gates remain open. The application monitor is running | Engineering, then owner |
 | 18 Email integration | In progress | 17/17 | Owner mailbox smoke and work-only draft smoke | Owner |
 | 21 Memory distillation | In progress | 31/31 | Final-head review; evidence for formation@11, which production selects; Sol/Astra study | Engineering; owner |
 | 24 SMS | In progress | 12/12 | Physical-iPhone verification | Owner |
@@ -44,10 +40,13 @@ pull request 258, which closed that item.
 | 31 Email unsubscribe | In progress | 22/23 | iPad detail layout, mailbox smoke; final-head review | Engineering; owner |
 | 32 Memory reconsolidation | In progress | 2/24 | Measured quality failures, remaining integrated gates and release evidence | Engineering |
 | 33 General memory recall | In progress | 12/12 | Production check of standing semantic recall; staged implementation and comparative activation evidence; reviewed release | Engineering; owner |
-| 34 Owner records | In progress | 10/10 | Production flag and the approval tool_rules entry | Owner |
-| 35 Cockpit | In progress | 14/23 | Gate 3 binding, build steps 10 and 11, owner activation | Engineering; owner |
+| 34 Owner records | In progress | 10/10 | Owner approval of the policy and renewed formation evidence | Owner |
+| 35 Cockpit | In progress | 14/23 | Gate 3 binding, build steps 10 and 11, publication and approval evidence | Engineering; owner |
 
-At that revision, 551 of the 642 registered gates had checks, as at the 2026-11-18 review. The other 91 referenced the pending placeholder. A bound check still needs passing evidence in its specified environment.
+Of 642 gates, 551 have checks. The remaining 91 belong to milestones 15 (16),
+26 (5), 27 (2), 28 (36), 31 (1), 32 (22) and 35 (9). See the
+[test prerequisites](../plan/development-toolchain.md#tests-with-additional-prerequisites)
+for cases that routine verification cannot exercise.
 
 ## Complete
 
@@ -105,14 +104,17 @@ The independent ADR-0205 repair adds safe failure references, worker backoff,
 cleanup isolation and scoped reliability reporting. Focused failure-injection
 and PostgreSQL regressions pass, and pull requests 171 (2026-10-17) and 158
 (2026-10-18) delivered it to production with hosted CI and every review thread
-resolved. All sixteen operational-hardening gates remain open, including
+resolved. The production timer is enabled. Its December 22 report at 11:10 pm
+PST recorded 35 completions and no failures in the preceding hour. The journal
+sample was available and untruncated. This application-level check depends on
+the database and notification service. All sixteen host gates remain open, including
 off-host backups, restore rehearsals, watchdogs and independent outage alerts.
 
 - [ ] Complete all sixteen Milestone 15 gates and reviewed production delivery
 - [ ] Implement encrypted off-host backups and verify restore rehearsals
 - [ ] Complete host health probes and an independent outage alert channel
 - [ ] Verify firewall, SSH, proxy, rollback and worker watchdog hardening
-- [ ] Measure production reliability and explicitly activate reviewed monitoring
+- [ ] Measure reliability over a sustained window and verify independent host alerts during an outage
 
 ### Milestone 25 — WhatsApp business surface
 
@@ -264,8 +266,16 @@ functionality or release. None of the thirty-six `gate.people.*` registry
 entries is bound to an executable check yet; every one still points at the
 pending check. Production delivery still follows exact-head CI/review.
 
+The December 23 synthetic load test missed the 200 ms target for adding
+People context to recall. The 95th percentile was 1,265 ms with concurrent
+browser tests and 1,193 ms when the recall measurement ran alone. The
+PostgreSQL plan scanned 100,000 assignments to return ten memories. A fix
+must preserve identity and visibility checks before candidate limits
+([ADR-0197](../adr/0197-people-semantic-query-narrowing.md)).
+
 - [ ] Bind each of the thirty-six gate.people.* registry entries to an executable check; every one still points at the pending check
 - [ ] Review complete temporal/source-erasure gate coverage and worst-case initial-fence latency
+- [ ] Bring additional People recall latency below 200 ms at p95 and repeat the controlled load test without competing jobs
 - [ ] Finish native accessibility, load/contention and signed restore verification
 - [ ] Independently reviewed labels, version-bound quality and private owner evaluation evidence
 - [ ] Private quality evaluation of the generated correspondence summaries that ADR-0126 activated ahead of it
@@ -382,8 +392,9 @@ The bounded owner trials had expired by 2026-11-02. On 2026-11-03 the owner
 directed that semantic recall be activated and stay on (ADR-0290), a standing
 admission bound to the local encoder that moves no gate. A later release that
 added a model turned it off in the owner's chats; the repair (ADR-0343) reached
-`main` in pull request 262 on 2026-11-23, and no production readback after it is
-recorded. The recall health report and stage timings (ADR-0338) and the stored
+`main` in pull request 262 on 2026-11-23. On December 22 the API, both workers
+and maintenance had the semantic index and knowledge flags enabled. Verifying
+the effective admission and retrieval path still requires runtime evidence. The recall health report and stage timings (ADR-0338) and the stored
 owner question set (ADR-0339) reached `main` in pull request 260. That set is a
 diagnostic, not gate evidence: on a production clone of 2026-11-23 it passes 99
 of 114 questions under the ADR-0346 scoring rule (pull request 264), and 103
@@ -406,9 +417,10 @@ catalog of the series in every request. The build sequence is implemented
 behind `AGENT_RECORDS_ENABLED`, off by default, and every gate's check is its
 test. It reached `main` with hosted CI and every review thread resolved in pull
 requests 186 (2026-10-23), 193 (2026-10-25) and 202 (2026-10-26), and runs in
-production behind the flag; activation is the owner's.
+production. On December 22 the API, both workers and maintenance all had
+`AGENT_RECORDS_ENABLED=1`. Policy approval remains open.
 
-- [ ] Owner: set AGENT_RECORDS_ENABLED in production and accept the records approval tool_rules entry with one formation-evidence regeneration on the new policy version
+- [ ] Owner: review the records approval tool_rules entry and regenerate formation evidence on the accepted policy version
 
 ### Milestone 35 — Cockpit mode and agent-authored widgets
 
@@ -435,8 +447,9 @@ sandbox and scheme handler, the stream held only while visible, the chrome,
 the detail panel and sheet, the Arrange sheet, and the release's runtime
 export. Gates 2, 4 through 9, 14 through 18 and 21 are bound. The Apple mode shell
 runs over three modes (build step 9): the switch reads Cockpit · Chat · Email
-at the top of each Mac left pane, and Cockpit shows its unavailable state.
-Every other gate is pending. Gate 3's production evidence exists: the release
+at the top of each Mac left pane. On December 22 the API, both workers,
+maintenance and scheduler had `AGENT_COCKPIT_ENABLED=1`. Publication and
+device acceptance still need evidence. Nine gates remain unbound. Gate 3's production evidence exists: the release
 script builds a reference widget under runsc before it promotes, and that
 canary first passed in the release of pull request 188 (2026-10-24); the
 registry entry still names the pending check.
@@ -445,7 +458,7 @@ registry entry still names the pending check.
 - [ ] Build step 10 remainder: the discuss intent, gate 20 across all three modes, gate 22 on the oldest supported iPad, and gate 19's preflight rebuild of live widgets
 - [ ] ADR-0273: Verify the fixture preview and a device failure report after releasing the production builder and Apple client.
 - [ ] The widget write approval view's preview image: the design calls for it, and the card so far carries only the whole diff
-- [ ] Activation: the owner's GitHub App, rulesets, credential and flag; the cockpit.widget.write tool_rules entry with one formation evidence regeneration on the new policy version (deferred here by the owner on 2026-10-24), which binds gate 10; the assistant's seed widgets; then the activation release (build steps 2 to 10 reached main in pull requests 186, 187, 188, 193, 195 and 200 by 2026-10-26)
+- [ ] Verify the GitHub App, rulesets, credentials and seed widgets end to end. Bind gate 10 after owner approval of the cockpit.widget.write rule and regeneration of formation evidence.
 
 ## Outside a milestone
 
@@ -454,10 +467,11 @@ ADRs, and specification-versus-code gaps found in completed milestones. It
 mirrors `open_items_outside_milestones` in
 [`project-state.yaml`](project-state.yaml).
 
+- [ ] HTTP API: reconcile ADR-0050 decision 4 (invalid_state) with the conflict code returned by the active-session delete route and asserted in test_api_runtime_m5.py. Preserve HTTP 409, active_run_exists and the run identifier.
 - [ ] Owner: install a macOS TestFlight build carrying ADR-0127 to ADR-0130 (merge a9b81420 or later) on every Mac
 - [ ] Owner: confirm production AUTH_SCOPES contains browser.profile.read, browser.profile.write, browser.grant.read and browser.grant.write
 - [ ] Owner: production acceptance of device sign-in (ADR-0128 V1, V3 and V4; V2 once the iOS build ships)
-- [ ] Owner: once a client build that decodes approve_for_task runs on every device, set BROWSER_TASK_GRANT_SCOPES=https://www.duolingo.com/lesson and BROWSER_TASK_GRANTS_ENABLED=1 for the API and workers
+- [ ] Owner: confirm every device decodes approve_for_task and verify the enabled task grant against the intended lesson scope on the API and workers
 - [ ] Owner: production acceptance of the task grant (ADR-0129 Validation): one approval runs a lesson while the banner counts actions and minutes; Stop brings the card back; an action outside the lesson, such as a payment or settings control, still asks and says why; activity rows the grant authorized show "Allowed by task permission" and what was clicked or typed. Then measure the budget of the first lesson in a new bound chat (ADR-0130)
 - [ ] Owner: keep BROWSER_PROFILE_DEVICE_SIGN_IN_ENABLED unset or true in production; to turn device sign-in off, set it to false in /etc/veetbot/veetbot.env and recreate the browser-profile-service container with the block in docs/deployment.md (a restart keeps the old value)
 - [ ] Tool system: the circuit-breaker section of tool-system.md specifies one counter keyed on name, arguments hash, outcome and reason, but runtime/loop.py keeps separate identical-denial and identical-call counters; change the code or propose an ADR that accepts two (found during ADR-0130)

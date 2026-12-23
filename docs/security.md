@@ -8,6 +8,21 @@ Security decisions follow the normative engineering plan. The platform treats
 authorization as deterministic application behavior: model output can propose
 an action but cannot authorize it.
 
+## Dependency verification
+
+Audit both npm lockfiles in the Linux test container with
+`npm --prefix website audit` and `npm --prefix cockpit audit`. Check the
+registry packages in `uv.lock` and the separate pinned plotting environment
+in `execution/visualization-requirements.txt` against the OSV database.
+
+The December 22 review raised the pypdf minimum to 7.2.0 for
+[PDF character map handling](https://github.com/advisories/GHSA-vxwm-8m4v-3m2w).
+Both Python environments still include Pillow 13.0.0. The
+[ImageMath advisory](https://github.com/advisories/GHSA-rr9w-vmjp-9cg9)
+lists no patched release at this review. First-party code uses no ImageMath
+division or modulo. Keep those operations away from untrusted images and
+update both locks when an upstream fix ships.
+
 ## Trust boundaries
 
 | Trust level | Sources |

@@ -312,6 +312,8 @@ async def test_saved_session_verification_uses_its_configured_budget(
         "truncated",
         "public",
         "no_success",
+        "invitation_control",
+        "invitation_redirect",
         "security_control",
         "security_session",
     ],
@@ -369,6 +371,14 @@ async def test_curated_verification_requires_unique_complete_account_and_protect
             scenario.without_session = blocked
         else:
             scenario.with_session = blocked
+    if case in {"invitation_control", "invitation_redirect"}:
+        scenario.without_session = BrowserPageEvidence(
+            on_allowed_origin=True,
+            path="/login" if case == "invitation_redirect" else "/current",
+            challenge_visible=True,
+            account_heading_only=True,
+        )
+        scenario.without_observation = observed
     if case == "public":
         scenario.without_session = None
         scenario.without_observation = observed

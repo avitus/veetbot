@@ -1,26 +1,30 @@
+# ADR-0391: Reviewed actions can require the selected observe branch to hold
+# in every target window. No deployed recipe, authority or gate moves.
+# ADR-0390: Reviewed actions can require the precondition in each target
+# observation before approval. No deployed recipe, authority or gate moves.
 # ADR-0389: On 2026-12-22 the owner asked for an end to repeated approvals of
 # read-only work they had requested. All offline sandbox code starts without a
 # card in the owner's own turn, and an owner's reply in a chat a schedule
-# started counts as theirs. Implemented offline; no production run has
-# exercised it. Proposed; no milestone or gate moves.
+# started counts as theirs. Delivered in pull request 296. Live use is
+# unverified. Proposed. No milestone or gate moves.
 # ADR-0342 decision 14: On 2026-12-22 the owner decided that a script in the
 # owner's own chat starts without an approval, whatever the turn has read. What
-# a script does is still checked call by call. Implemented offline; not deployed.
+# a script does is still checked call by call. Delivered in pull request 296.
 # ADR-0388: On 2026-12-22 the owner reported the X briefing still failing: the
 # lease check waited for page requests that never finish. At a configured site,
 # lease checks and sign-ins now decide on the account shown after three seconds.
-# Accepted by the owner. Implemented offline; no production run has exercised it.
+# Accepted by the owner. Delivered in pull request 294. Live use is unverified.
 # No milestone or gate moves.
 # ADR-0387: On 2026-12-17 the scheduled X briefing timed out three times
 # while its browser started. The owner asked for a fix. A started browser
 # acquisition now outlives the tool call that began it, and the same run
-# attempt's next call joins it. Implemented offline; no production run has
-# exercised it. Proposed; no milestone or gate moves.
+# attempt's next call joins it. Delivered in pull request 293. The later
+# busy-page failure led to ADR-0388. Proposed. No milestone or gate moves.
 # ADR-0385: On 2026-12-15 the owner asked that hosted CI switch to CircleCI
 # gen 2. Every Linux job keeps its size on a gen 2 class; macOS has none. One
 # hosted run passed on them on 2026-12-15: static, browser and contract ran
 # faster and cheaper, integration and sandbox dearer. The owner chose to
-# watch more runs before deciding. On dev since 2026-12-15, not on main.
+# watch more runs before deciding. On main in pull request 289.
 # Proposed; no milestone or gate moves.
 # ADR-0384: On 2026-12-14 the owner asked that the Scale VP token refresh
 # whenever it fails. Production showed the service ends each sign-in after
@@ -246,9 +250,8 @@
 # The owner chose rules in code: one memory per fact per message whatever the
 # wording, a quoted sentence is not the replier's statement, a restatement
 # renews the one memory, and an owner-run `agent memory merge-email-duplicates`
-# supersedes the stored copies. Sandbox tests only; pull request 260 delivered
-# it on 2026-11-21, and no production run of the merge command is recorded
-# here. No milestone or gate moves.
+# supersedes the stored copies. Pull request 260 delivered it on 2026-11-21.
+# The owner reported running the merge on 2026-11-22. No gate moves.
 # ADR-0340 (Accepted, 2026-11-20): the owner asked that email memories be kept
 # longer the more important the email is, and that email still form first-class
 # memories. Retention now follows the thread's importance (30 days, 90 days,
@@ -261,9 +264,8 @@
 # memory. Asked the same day, the owner chose retention by
 # importance for every sender, entry to the session-start summary only once a
 # memory is active, and no email memories sent to the dreaming provider.
-# Sandbox tests only; no real mailbox run. Pull request 260 delivered it on
-# 2026-11-21; no production run of `agent memory rerate-email` is recorded
-# here. No milestone or gate moves.
+# Pull request 260 delivered it on 2026-11-21. The owner reported running
+# the re-rating on 2026-11-22. Mailbox acceptance remains separate.
 # ADR-0339 (Proposed, 2026-11-20): the owner asked for a page on the server to
 # keep the recall question set current. The set moves from two files to the
 # database with full history; a default-off signed-in page and routes maintain
@@ -408,6 +410,9 @@
 # name concrete checks and 91 remain pending. No milestone completed and the
 # verified ceiling stays at 14. Milestone 18's account-bound bootstrap repair
 # reached main in pull request 258, closing that open item.
+# Review of milestones 0 through 35 on 2026-12-22 Pacific time. The API,
+# docs and public site served 20261223-011135-4353278 (PR 295). The registry
+# has 551 concrete checks and 91 placeholders. No milestone changes group.
 schema_version: 1
 
 project:
@@ -423,7 +428,7 @@ project:
   # ADR-0205 authorizes safe diagnostics, bounded recovery, failure isolation and
   # operational reliability reporting on the owner-requested reliability branch;
   # PR 171 (merged 2026-10-17) and PR 158 (merged 2026-10-18) delivered it.
-  # Production activation and the verified milestone ceiling are unchanged.
+  # The supplementary timer is active. The verified milestone ceiling is unchanged.
   current_milestone: 14
   # ADR-0205: independently authorized existing-app reliability repair; no M33
   # source, evaluation, migration or activation changes are included.
@@ -865,12 +870,18 @@ milestones:
     - 'Build step 10 remainder: the discuss intent, gate 20 across all three modes, gate 22 on the oldest supported iPad, and gate 19''s preflight rebuild of live widgets'
     - 'ADR-0273: Verify the fixture preview and a device failure report after releasing the production builder and Apple client.'
     - "The widget write approval view's preview image: the design calls for it, and the card so far carries only the whole diff"
-    - "Activation: the owner's GitHub App, rulesets, credential and flag; the cockpit.widget.write tool_rules entry with one formation evidence regeneration on the new policy version (deferred here by the owner on 2026-10-24), which binds gate 10; the assistant's seed widgets; then the activation release (build steps 2 to 10 reached main in pull requests 186, 187, 188, 193, 195 and 200 by 2026-10-26)"
+    - "Verify the GitHub App, rulesets, credentials and seed widgets end to end. Bind gate 10 after owner approval of the cockpit.widget.write rule and regeneration of formation evidence."
     deferred_scope:
     - Deterministic collectors that fetch outside data without a model run, and their egress allowlist
     - A browser or television rendering, WidgetKit, Lock Screen widgets and Live Activities
     - The assistant using MagicPath at runtime, webhook-driven import, and widgets that act
     evidence:
+    - check: Cockpit process configuration on 2026-12-22
+      outcome: enabled
+      detail: >-
+        On release 20261223-011135-4353278 the API, both workers, maintenance
+        and scheduler had AGENT_COCKPIT_ENABLED set to 1. The cockpit/widgets
+        branch exists. Neither observation verifies widget publication or gate 10.
     - check: the release's runsc builder canary in production (gate 3)
       outcome: passed_gate_binding_pending
       detail: >-
@@ -884,7 +895,7 @@ milestones:
         deploy-app has succeeded on every main merge since except pull
         requests 209 and 227, whose deploy-app jobs failed for causes this
         review did not establish, and pull request 191, whose merge carries no
-        deploy-app status; the latest is pull request 264's merge df31c490 on
+        deploy-app status; the latest at that review was pull request 264's merge df31c490 on
         2026-11-23.
         gate.cockpit.builder_offline_under_runsc still names
         tests/gates/pending.py::pending_gate in evals/gates/cockpit.yaml, so
@@ -2014,11 +2025,23 @@ milestones:
     open_items:
     - Bind each of the thirty-six gate.people.* registry entries to an executable check; every one still points at the pending check
     - Review complete temporal/source-erasure gate coverage and worst-case initial-fence latency
+    - Bring additional People recall latency below 200 ms at p95 and repeat the controlled load test without competing jobs
     - Finish native accessibility, load/contention and signed restore verification
     - Independently reviewed labels, version-bound quality and private owner evaluation evidence
     - Private quality evaluation of the generated correspondence summaries that ADR-0126 activated ahead of it
     - Exact-head hosted CI and explicitly authorized review and production delivery evidence
     evidence:
+    - check: Synthetic People load on 2026-12-23 at b7b49a7f
+      outcome: pending
+      detail: >-
+        tests/integration/test_people_load_m28.py missed its additional recall
+        target on PostgreSQL 16.16 in a four-CPU ARM64 Linux sandbox. With
+        10,000 people, 100,000 beliefs and 1,000,000 participant links, the
+        additional p95 was 1,265 ms. Warm directory and history p95 were
+        32.4 and 6.7 ms. Queuing an import added 3.5% to Chat p95 with no
+        provider calls. Chromium tests shared the VM. Repeating just the
+        paired recall measurements after those tests ended gave 1,193 ms
+        at p95. This is local diagnostic evidence only.
     - check: gate registry status at e55551fa
       outcome: pending
       detail: >-
@@ -2178,8 +2201,16 @@ milestones:
       - Implement encrypted off-host backups and verify restore rehearsals
       - Complete host health probes and an independent outage alert channel
       - Verify firewall, SSH, proxy, rollback and worker watchdog hardening
-      - Measure production reliability and explicitly activate reviewed monitoring
+      - Measure reliability over a sustained window and verify independent host alerts during an outage
     evidence:
+      - check: Production reliability timer and journal read on 2026-12-22
+        outcome: verified
+        detail: >-
+          The enabled timer was active on 20261223-011135-4353278. Its 23:10
+          PST report covered one hour with 35 completed runs, no failures,
+          internal errors or stale leases and an available, untruncated
+          24-hour journal sample. Pull request 295 delivered the MCP and
+          asyncpg incident repairs. This observation closes no host-level gate.
       - check: ADR-0205 reliability repair delivery
         outcome: delivered
         detail: >-
@@ -2187,10 +2218,8 @@ milestones:
           worker backoff, cleanup isolation and scoped reliability reporting to
           main, and pull request 158 (merged 2026-10-18) its bounded recovery
           follow-up; each passed hosted CI with every review thread resolved,
-          and production runs release 20261028-010041-3295faf, which carries
-          both. All sixteen operational-hardening gates still point at the
-          pending check, and monitoring activation remains a separate owner
-          step.
+          and release 20261028-010041-3295faf carried both. All sixteen
+          operational-hardening gates still point at the pending check.
   "16":
     title: Memory evaluation and lifecycle
     status: complete
@@ -3484,7 +3513,7 @@ milestones:
     design: docs/plan/owner-records.md
     adr: docs/adr/0239-owner-records-and-numeric-series.md
     gates_registered: 10
-    implementation_status: delivered_behind_flag_activation_pending
+    implementation_status: enabled_policy_approval_pending
     implementation_evidence:
       - tests/gates/test_records_m34.py
       - tests/unit/test_records_domain.py
@@ -3496,8 +3525,14 @@ milestones:
       - tests/gates/test_context_m7.py::test_prefix_stability
       - tests/unit/test_memory_formation.py::test_recorded_values_never_form_beliefs
     open_items:
-      - 'Owner: set AGENT_RECORDS_ENABLED in production and accept the records approval tool_rules entry with one formation-evidence regeneration on the new policy version'
+      - 'Owner: review the records approval tool_rules entry and regenerate formation evidence on the accepted policy version'
     evidence:
+      - check: Production records configuration on 2026-12-22
+        outcome: enabled
+        detail: >-
+          The API, worker, async worker and maintenance processes had
+          AGENT_RECORDS_ENABLED set to 1 on release 20261223-011135-4353278.
+          Approval policy acceptance and formation evidence are separate.
       - check: dev-to-main review, hosted CI and production delivery
         outcome: delivered
         detail: >-
@@ -3505,11 +3540,8 @@ milestones:
           2026-10-23), the default agent's records tools in pull request 193
           (merged 2026-10-25) and reviewed records.import in pull request 202
           (merged 2026-10-26); each passed hosted CI with every review thread
-          resolved, and production runs release 20261028-010041-3295faf, which
-          carries all three. AGENT_RECORDS_ENABLED stays off in production and
-          the approval tool_rules entry is deferred until the owner accepts one
-          formation-evidence regeneration, so activation remains with the
-          owner. Verified from GitHub and the public release endpoints on
+          resolved. Release 20261028-010041-3295faf carried all three with
+          the flag off at that time. Verified from GitHub and public endpoints on
           2026-10-27.
 
 # Open work that no active milestone owns: owner-only steps of non-milestone
@@ -3517,10 +3549,11 @@ milestones:
 # docs/status/milestones.md lists the same items, in the same order, under
 # "Outside a milestone".
 open_items_outside_milestones:
+- 'HTTP API: reconcile ADR-0050 decision 4 (invalid_state) with the conflict code returned by the active-session delete route and asserted in test_api_runtime_m5.py. Preserve HTTP 409, active_run_exists and the run identifier.'
 - 'Owner: install a macOS TestFlight build carrying ADR-0127 to ADR-0130 (merge a9b81420 or later) on every Mac'
 - 'Owner: confirm production AUTH_SCOPES contains browser.profile.read, browser.profile.write, browser.grant.read and browser.grant.write'
 - 'Owner: production acceptance of device sign-in (ADR-0128 V1, V3 and V4; V2 once the iOS build ships)'
-- 'Owner: once a client build that decodes approve_for_task runs on every device, set BROWSER_TASK_GRANT_SCOPES=https://www.duolingo.com/lesson and BROWSER_TASK_GRANTS_ENABLED=1 for the API and workers'
+- 'Owner: confirm every device decodes approve_for_task and verify the enabled task grant against the intended lesson scope on the API and workers'
 - 'Owner: production acceptance of the task grant (ADR-0129 Validation): one approval runs a lesson while the banner counts actions and minutes; Stop brings the card back; an action outside the lesson, such as a payment or settings control, still asks and says why; activity rows the grant authorized show "Allowed by task permission" and what was clicked or typed. Then measure the budget of the first lesson in a new bound chat (ADR-0130)'
 - 'Owner: keep BROWSER_PROFILE_DEVICE_SIGN_IN_ENABLED unset or true in production; to turn device sign-in off, set it to false in /etc/veetbot/veetbot.env and recreate the browser-profile-service container with the block in docs/deployment.md (a restart keeps the old value)'
 - 'Tool system: the circuit-breaker section of tool-system.md specifies one counter keyed on name, arguments hash, outcome and reason, but runtime/loop.py keeps separate identical-denial and identical-call counters; change the code or propose an ADR that accepts two (found during ADR-0130)'
@@ -3749,8 +3782,8 @@ readiness:
   implementable_from_corpus: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35]
   documents_required_before_coding_reaches_them: []
 
-last_updated: '2026-11-24T06:30:00Z'
-last_reviewed_commit: df31c490
+last_updated: '2026-12-23T08:34:34Z'
+last_reviewed_commit: 4353278f
 
 # ADR-0363: The owner authorized fewer approval cards in interactive Chat on
 # 2026-11-28, including single-use consent for ordinary sends. No gate moves.

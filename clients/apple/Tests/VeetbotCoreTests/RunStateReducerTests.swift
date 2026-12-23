@@ -359,6 +359,36 @@ import Testing
         #expect(reducer.timeline.count == count)
     }
 
+    @Test
+    func verifiedSignInRetiresOnlyTheMatchingCardBeforeTheWorkerStarts() {
+        let reducer = RunStateReducer()
+        let runID = UUID(), questionID = UUID()
+        reducer.begin(runID: runID, status: .running)
+        reducer.reduce(SSEFrame(id: 1, event: "run.waiting_for_user", data: [
+            "run_id": .string(runID.uuidString),
+            "question_id": .string(questionID.uuidString),
+            "suspension": .object(["sign_in": .object(["browser_profile_id": .string(UUID().uuidString)])]),
+        ]))
+        func resume(_ sequence: Int, run: UUID, question: UUID) {
+            reducer.reduce(SSEFrame(id: sequence, event: "browser.authentication.resumed", data: [
+                "run_id": .string(run.uuidString), "question_id": .string(question.uuidString),
+            ]))
+        }
+        resume(2, run: runID, question: UUID())
+        resume(3, run: UUID(), question: questionID)
+        reducer.acceptedAnswer(questionID: UUID(), runID: runID, status: .queued)
+        reducer.acceptedAnswer(questionID: questionID, runID: UUID(), status: .queued)
+        #expect(reducer.activeRunID == runID)
+        #expect(reducer.docksAttention)
+        resume(4, run: runID, question: questionID)
+        #expect(reducer.runStatus == .queued)
+        #expect(!reducer.docksAttention)
+        #expect(reducer.timeline.isEmpty)
+        reducer.reduce(SSEFrame(id: 5, event: "run.claimed", data: ["run_id": .string(runID.uuidString)]))
+        resume(6, run: runID, question: questionID)
+        #expect(reducer.runStatus == .running)
+    }
+
     /// ADR-0280: the runtime's sign-in pause is a sign-in card, not a question.
     @Test
     func signInPauseCarriesTheWaitingWebsite() throws {

@@ -19,8 +19,6 @@ exact-precision here and stay with the gate partition.
 
 from __future__ import annotations
 
-from collections.abc import AsyncIterator
-from contextlib import asynccontextmanager
 from dataclasses import replace
 from datetime import timedelta
 from decimal import Decimal
@@ -43,28 +41,11 @@ from agent_core.domain.records import Order, Window, canonical_value
 from agent_core.domain.runs import RunStatus
 from agent_core.runtime.worker import DurableWorker
 from tests.contract.support import NOW
+from tests.integration.journey_support import api_client
 from tests.integration.m2_support import database_settings
 
 COMPONENTS = [{"name": "systolic", "unit": "mmHg"}, {"name": "diastolic", "unit": "mmHg"}]
 READING = {"systolic": 120, "diastolic": 80}
-
-
-@asynccontextmanager
-async def _client(composition: Composition) -> AsyncIterator[httpx.AsyncClient]:
-    from agent_core.api import create_app
-
-    app = create_app(
-        composition.services,
-        composition.settings,
-        composition.principal,
-        composition.new_request_id,
-        composition.readiness_probe,
-    )
-    transport = httpx.ASGITransport(
-        app=app, client=("127.0.0.1", 43105), raise_app_exceptions=False
-    )
-    async with httpx.AsyncClient(transport=transport, base_url="http://agent.test") as client:
-        yield client
 
 
 async def _run_worker(composition: Composition, worker_id: str) -> None:
@@ -180,7 +161,7 @@ async def test_default_agent_tracks_a_series_through_the_api_and_the_worker(
         build(
             settings=settings, storage="postgres", script=script, clock=FixedClock(NOW)
         ) as composition,
-        _client(composition) as client,
+        api_client(composition) as client,
     ):
         created = await client.post("/v1/sessions", json={"agent_id": "general", "metadata": {}})
         assert created.status_code == 201, created.text

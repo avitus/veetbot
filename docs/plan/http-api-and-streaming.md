@@ -870,6 +870,8 @@ A non-terminal run makes deletion unsafe and returns `409 invalid_state` with
 cancel and observe termination first. A missing, cross-tenant, or differently
 owned live session returns `404`. A repeat by the principal who already deleted
 the session returns `204`, based on a content-free ownership tombstone.
+A delayed message submission to that deleted session returns `404`, even
+with the original `Idempotency-Key`. It cannot enqueue another run.
 
 The database transaction removes runs, events, checkpoints, projections,
 approvals, invocations, artifact metadata, session recall traces, session-bound

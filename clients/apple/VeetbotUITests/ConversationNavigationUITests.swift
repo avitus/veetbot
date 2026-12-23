@@ -561,6 +561,39 @@ final class ConversationNavigationUITests: XCTestCase {
         attachEmailScreenshot("Chat right panel")
     }
 
+    func testWebsiteSignInWaitShowsNoAnswerRequest() throws {
+        let checkpoint = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: checkpoint) }
+        app.launchEnvironment["VEETBOT_UI_TEST_SIGN_IN_STEP"] = checkpoint.path
+        app.launchArguments.append("--ui-testing-sign-in-wait")
+        app.launchEnvironment["VEETBOT_UI_TEST_OPEN_SESSION"] = "00000000-0000-0000-0000-000000000123"
+        app.launchEnvironment["VEETBOT_UI_TEST_MAIN_WINDOW_FRAME"] = "1400,860"
+        app.launch()
+        XCTAssertTrue(app.staticTexts["Historical answer loaded"].waitForExistence(timeout: 10))
+        let panel = app.descendants(matching: .any)["inspector.chat"]
+        if !panel.exists { app.buttons["inspector.toggle"].click() }
+        let input = app.descendants(matching: .any)["chat.composer"]
+        input.click()
+        input.typeText("Check my account")
+        app.buttons["Send"].click()
+        XCTAssertTrue(app.buttons["sign-in-card.sign-in"].waitForExistence(timeout: 10))
+        XCTAssertTrue(app.buttons["sign-in-card.stop"].exists)
+        XCTAssertFalse(app.buttons["sign-in-card.signed-in"].exists)
+        XCTAssertFalse(app.buttons["Answer"].exists)
+        XCTAssertFalse(app.textFields["Your answer"].exists)
+        let summary = panel.descendants(matching: .any)["inspector.chat.run"].firstMatch
+        XCTAssertTrue((summary.value as? String)?.contains("Waiting for you to sign in") == true,
+                      summary.debugDescription)
+        attachEmailScreenshot("Website sign-in wait")
+        try Data("resume".utf8).write(to: checkpoint, options: .atomic)
+        XCTAssertTrue(app.staticTexts["Sign-in verified. Resuming…"].waitForExistence(timeout: 12))
+        XCTAssertFalse(app.buttons["sign-in-card.sign-in"].exists)
+        XCTAssertFalse(app.buttons["sign-in-card.stop"].exists)
+        try Data("claim".utf8).write(to: checkpoint, options: .atomic)
+        XCTAssertTrue(app.staticTexts["Sign-in verified. Task resumed."].waitForExistence(timeout: 12))
+        attachEmailScreenshot("Website task resumed")
+    }
+
     func testActivityShowsProgressForAChatTaskPlan() {
         app.launchArguments.append("--ui-testing-task-plan")
         app.launchEnvironment["VEETBOT_UI_TEST_OPEN_SESSION"] = "00000000-0000-0000-0000-000000000123"

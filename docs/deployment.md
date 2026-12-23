@@ -803,6 +803,23 @@ empty must report insufficient evidence. Clearing the switch disables recipe
 selection; an already suspended recipe fails closed instead of changing its
 definition. No production schedule or profile is rewritten by deployment.
 
+**Changing browser recipes.** Enabling or disabling `recheck_precondition`
+([ADR-0390](adr/0390-recheck-browser-action-preconditions.md)) or
+`recheck_branch` ([ADR-0391](adr/0391-recheck-browser-branches-before-actions.md))
+changes the recipe digest. Runs started under the previous digest cannot
+resume under the new one. The shipped catalog omits both fields.
+
+Before enabling either check, changing a definition or rolling back workers,
+stop new submissions for affected recipes, including scheduled submissions.
+Let outstanding runs finish on the matching version, including runs waiting
+for approval or sign-in. If the change cannot wait, cancel those runs and
+check the outcome of any dispatched action before starting a replacement.
+Upgrade all workers before enabling a check. Older workers reject even an
+explicit false value. On rollback restore the target workers and matching
+`runtime/browser-workflows.yaml` together. Never edit a checkpoint or
+replay a potentially completed action to bypass a binding conflict.
+Resume submissions once all workers use the intended catalog.
+
 The browser service mounts `/tmp` as a 512 MiB, memory-backed filesystem with
 `noexec,nosuid,nodev`, inside the container memory limit.
 Playwright's Chromium places shared-memory files there. Device sign-in verifies

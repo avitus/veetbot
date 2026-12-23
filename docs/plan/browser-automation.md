@@ -912,6 +912,20 @@ link/button also counts as an unresolved sign-in (ADR-0316), in both ceremony
 verification and ordinary browser readiness. Remembering an account is not
 evidence of an authenticated session. Hidden controls and incidental article
 text do not trigger these checks; the checks never interact with the challenge.
+A visible heading that reads **Sign in or create account** or **Sign in or
+create an account** also interrupts automation and counts as a sign-in prompt
+during verification, even before the site asks for a password. A link or a
+paragraph with the same words does not count. An invitation alone on the
+confirmed page can also appear beside public content. If that is the only
+prompt in the empty-session browser and it stays at or below the confirmed
+path, both device and remote verification return an unconfirmed result and
+preserve the saved profile. An invitation alone does not end the empty
+browser's wait for application requests. Both checks inspect the page
+again when those requests settle. A generic check can then keep watching
+for a form within its existing deadline. A configured site proceeds to its
+account check without extra polling and still compares the empty browser's
+account and readiness markers after an allowed redirect that showed only
+an invitation.
 A security interstitial in either verification browser makes the comparison
 unconfirmed, including configured-site checks. Passing a bot check alone is
 not proof of authentication; a blocked empty-session control supplies no such
@@ -2205,7 +2219,15 @@ profile generation checks invalidate old leases, approvals and grants. Uncertain
 writes retain `tool.browser.outcome_unknown` and are never automatically resent. The
 sign-in question's `run.waiting_for_user` suspension carries `sign_in`, with
 `browser_profile_id`, `origin` and `expires_at` from the trusted wait when one exists, and the
-app shows a sign-in card in place of a question card (ADR-0280).
+app shows a sign-in card in place of a question card (ADR-0280). This also
+applies when an approved action resumes or a workflow encounters the prompt.
+The runtime records the pending sign-in call ID in the checkpoint so a model's
+question cannot select the card by copying the wording or the call ID prefix.
+For a pending sign-in saved before this marker existed, resume checks the
+unbound wait and its profile generation against the saved episode. It restores
+the marker only for the exact question in the run's runtime-authored browser
+recovery event. A later memory preparation does not change the pending call.
+The usual ceremony, expiry and authority checks still apply.
 
 For small model budgets, retain coverage scope/version, limit flags and omission
 counts inline. Scan counters stay in the canonical artifact with
@@ -2431,6 +2453,19 @@ authorization: actual dispatch still uses fresh target and revision checks.
 Pinned-capability preflight validates the readiness arguments, and omitted
 preconditions preserve existing recipe identities. No deployed recipe changes.
 
+[ADR-0390](../adr/0390-recheck-browser-action-preconditions.md) adds the
+action-only strict boolean `recheck_precondition`. True requires an existing
+`precondition` and binds the recipe definition. Omission or false preserves
+legacy behavior and identity. After the preliminary wait, check the condition
+against each target observation before selecting a region, requesting another
+window or proposing an action. Apply ADR-0350's projected evidence rules to
+the current window. A marker outside that window cannot satisfy the check.
+Typed-row conditions require a separate capture and are excluded for this
+option. Any navigation destination check runs first and remains independent.
+Declared failure alone stops as `observed_failure`. Missing, conflicting or
+ambiguous evidence stops as `unverified`. This adds no reads, retries or
+authority and leaves post-dispatch reconciliation unchanged.
+
 A successful, uninterrupted same-origin result with a declared positive failure
 condition ends an unbranched observe/action step as `observed_failure`, including
 read-only reconciliation after response loss. An action response already carrying
@@ -2590,6 +2625,19 @@ budgets. Omitted branch fields do not change legacy definition digests; branch
 changes do. The existing catalog is unchanged and no new site recipe is activated.
 This is bounded execution construction, not broader live workflow acceptance.
 
+[ADR-0391](../adr/0391-recheck-browser-branches-before-actions.md) adds the
+action-only strict boolean `recheck_branch`. True requires a reachable action
+whose incoming paths all branch directly from observe steps with predicates
+that can be evaluated in the target window. Typed rows are excluded. Verify
+the checkpointed source, outcome and destination against the recipe. Before
+using each initial, focused or continued target observation, require the same
+positive outcome under ADR-0350's projected evidence rules. A `failed` branch
+requires its declared failure evidence again. A changed outcome, inconclusive
+evidence or inconsistent branch record stops as `unverified` without rerouting,
+approval or dispatch. Action preconditions still apply. This adds no calls
+or retries. True binds the definition. Omission and false preserve existing
+behavior and recipe identity.
+
 Under [ADR-0315](../adr/0315-bounded-workflow-target-discovery.md), an action
 step with no enabled exact role/name match follows only its current result's
 advertised `next_observe`. A closed `after` request must name a returned control;
@@ -2659,27 +2707,43 @@ link walks each inspect at most 256 nodes. Excerpts retain 256 characters and
 explicit truncation; incomplete or ambiguous link walks supply no link. Hidden,
 editable, nested-article and frame content is excluded. Links must be public
 HTTPS on the document origin, without credentials, query or fragment. They are
-source evidence, not navigation/action authority or verified dates. Existing
-revision, row, byte, output-admission, trust and atomic-cleanup contracts apply.
+resolved against the anchor's document base before checking the origin and
+comparing destinations. Visible timestamp links must agree on one eligible
+URL. A blank or rejected destination, including an empty query or fragment,
+leaves the excerpt unlinked. Links supply no navigation or action authority
+and do not verify dates. Existing revision, row, byte, output-admission,
+trust and atomic-cleanup contracts apply.
 
 The finite `collect_feed` step is restricted to an X home navigation followed by
 collection; it cannot mix other actions into that recipe. It seeks six distinct
 linked excerpts from at most four windows of three articles, accepting explicitly
 partial excerpts but never missing/invalid links. Exact home location and X post
-URL structure are mandatory; post IDs deduplicate evidence. Up to six empty or
-stale-read retries wait one second and recheck bounds before dispatch. A home
+URL structure are mandatory. The extracted URL text and string value must
+agree exactly, without trimming or removing URL components. Post IDs
+deduplicate evidence. Up to six empty or stale-read retries wait one second
+and recheck bounds before dispatch. A home
 navigation that only timed out is repeated at most twice, likewise bounded: the
 first call also acquires and verifies the signed-in browser, which can leave the
 page load too little of its allowance. A repeat joins the browser the call
 before it was starting (ADR-0387). Exhausted startup recovery stays final.
-The empty home shell cannot complete collection. A window of only unseen unlinked articles
-(an ad, or an incomplete or ambiguous link walk) is scrolled past, never reread;
-excerpt digests recognize it. Repeated content ends with an explicit
-insufficient-evidence result. At most three bounded scrolls use one unique fresh
+The empty home shell cannot complete collection. Only an extraction with no
+usable excerpts can spend an empty-window retry. A linked post counts as
+progress only when its post ID is new, even if its timestamp or text changes.
+An unlinked article (an ad, or an incomplete or ambiguous link walk) can
+justify scrolling past it when its excerpt has not appeared before. Retain
+the bounded excerpt digests for both kinds of rows so a lost link alone
+cannot make a post new. A nonempty window with neither kind of progress
+stops immediately as `insufficient_evidence`. Only this stop tells the
+briefing that the visible feed repeated. A previously unlinked excerpt can
+still supply evidence when a qualifying new post ID appears.
+At most three bounded scrolls use one unique fresh
 Account menu control as an anchor, through normal policy and effect accounting.
-A lost scroll response permits read-only collection followed by an uncertain
-stop, never another scroll. Authentication uses verified same-run resumption;
-generation changes clear captured post IDs, restart home navigation and exclude
+A lost scroll response permits one final observation and, on the exact home
+page, at most one article extraction against that revision. Neither generic
+recovery nor feed retries may add reads to this pass. Even if the read fails,
+the page changes or the sample reaches six posts, stop as `uncertain_scroll`
+without another scroll. Authentication uses verified same-run resumption.
+Generation changes clear captured post IDs, restart home navigation and exclude
 earlier evidence, while retaining the retry/scroll ceilings and possible-effect
 state. Calls, steps, cancellation and deadlines remain inside the ordinary run
 budget and the recipe's 180-second ceiling. That ceiling bounds the workflow's
@@ -2687,11 +2751,23 @@ own activity: time the run spends suspended for sign-in does not count against
 it, while the run deadline still does.
 
 Final synthesis has no tools. It uses only qualifying rows from current-generation
-extraction calls, keeps their external-untrusted status, cites observed links and
-describes an observed-feed sample. Six posts verify collection, not the existence
-of two or three trends: fewer supported topics or omitted evidence must be stated
-honestly, without public-trend substitutions. The synthetic fixture suite covers
-the recipe; production activation requires the qualified private account catalog,
+extraction calls. Before context budgeting, the runtime makes a temporary copy
+of each browser result for the briefing. Only the selected extraction calls
+contribute rows. Each post ID contributes its first qualifying excerpt, explicit
+truncation flag and same-row URL. Other browser results carry an empty list.
+This keeps call/result pairs, event references and external-untrusted labels
+while excluding page text, duplicate rows and old-account observations. The
+checkpoint and event log retain the original results. The reporting control
+lists and counts only qualifying posts in results that reached the request
+intact. If revalidation of an older checkpoint or replacement of a result
+with a budget pointer leaves fewer than six, a verified collection reports
+`insufficient_evidence`. Other stop reasons still stand. Reporting never
+restarts collection or replays a scroll. The briefing cites
+observed links and describes an observed-feed sample. Six posts verify collection
+but do not establish a trend. Summarize two or three recurring topics only when
+the evidence supports them. Acknowledge fewer topics or omitted evidence without
+substituting public trends. The synthetic fixture suite covers the recipe.
+Production activation requires the qualified private account catalog,
 the matching browser/application release and a successful live scheduled briefing.
 
 ## Owner continuation and specific Follow consent (ADR-0172)

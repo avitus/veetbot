@@ -38,6 +38,8 @@ class BrowserWorkflowStep(BaseModel):
     delta_y: int | None = None
     postcondition: BrowserCondition | None = None
     precondition: BrowserCondition | None = None
+    recheck_precondition: bool = Field(default=False, strict=True)
+    recheck_branch: bool = Field(default=False, strict=True)
     target_region: BrowserRegionEvidence | None = None
     recheck_destination: bool = Field(default=False, strict=True)
     collection_kind: Literal["table", "list", "form"] | None = None
@@ -72,6 +74,8 @@ class BrowserWorkflowStep(BaseModel):
                 "delta_y",
                 "postcondition",
                 "precondition",
+                "recheck_precondition",
+                "recheck_branch",
                 "target_region",
                 "recheck_destination",
             },
@@ -114,6 +118,14 @@ class BrowserWorkflowStep(BaseModel):
         elif self.kind == "act":
             if not self.role or not self.name or self.postcondition is None:
                 raise ValueError("actions require a unique semantic target and postcondition")
+            if self.recheck_precondition:
+                if self.precondition is None:
+                    raise ValueError("rechecking action readiness requires a precondition")
+                if (
+                    self.precondition.evidence is not None
+                    and self.precondition.evidence.kind == "row"
+                ):
+                    raise ValueError("precondition rechecks require capture-local evidence")
             BrowserAction.model_validate(
                 {
                     "kind": self.action,
@@ -188,6 +200,23 @@ class BrowserWorkflowRecipe(BaseModel):
     def normalized_origin(cls, value: str) -> str:
         return normalize_browser_origin(value)
 
+    def branch_sources(self, index: int) -> set[int]:
+        """Find every reachable predecessor in the forward-only recipe."""
+        reachable = {0}
+        sources: set[int] = set()
+        for source, step in enumerate(self.steps[:index]):
+            if source not in reachable:
+                continue
+            destinations = (
+                {step.branches.satisfied, step.branches.failed}
+                if step.branches is not None
+                else {source + 1}
+            )
+            reachable.update(destinations)
+            if index in destinations:
+                sources.add(source)
+        return sources
+
     @model_validator(mode="after")
     def confined_recipe(self) -> BrowserWorkflowRecipe:
         import re
@@ -205,6 +234,18 @@ class BrowserWorkflowRecipe(BaseModel):
         ):
             raise ValueError("workflow navigation leaves its origin")
         for index, step in enumerate(self.steps):
+            if step.recheck_branch:
+                sources = self.branch_sources(index)
+                if not sources:
+                    raise ValueError("branch rechecks require a reachable action")
+                for source in sources:
+                    read = self.steps[source]
+                    if read.kind != "observe" or read.branches is None:
+                        raise ValueError("every path must branch directly from an observation")
+                    assert read.postcondition is not None
+                    evidence = read.postcondition.evidence
+                    if evidence is not None and evidence.kind == "row":
+                        raise ValueError("branch rechecks require capture-local evidence")
             if step.recheck_destination:
                 previous = self.steps[index - 1] if index else None
                 if (

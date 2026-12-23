@@ -316,6 +316,47 @@ lets a reviewed recipe check readiness again in the observation that returns
 the rows. If the ready marker disappears during a refresh, the workflow stops
 before choosing a branch or requesting approval. The check adds no browser calls.
 
+The W4/W6 continuation in [ADR-0390](adr/0390-recheck-browser-action-preconditions.md)
+lets a reviewed action require readiness throughout target discovery. If the
+page stops showing the expected account while the workflow looks for a
+button, the workflow stops before requesting approval or sending the action.
+
+The W4/W6 continuation in [ADR-0391](adr/0391-recheck-browser-branches-before-actions.md)
+lets a reviewed action check that the branch that selected it still applies.
+If a report becomes ready while the browser looks for the button to open it,
+the workflow can stop before asking for approval.
+
+The W4/W6 progress repair for the reviewed X briefing distinguishes an empty
+feed from a repeated window. An unchanged unlinked post no longer spends
+six empty-page retries. A changing timestamp on a known post no longer
+justifies further scrolling. New linked posts still count toward the six-post
+minimum, and a new unlinked article can still be scrolled past.
+In local Chromium fixtures on 2026-12-22, the stuck unlinked case dropped
+from eight extractions to two and the changing timestamp case from four to
+two. Both stopped with insufficient evidence after one scroll. A delayed
+feed still reached six linked posts. These fixtures used a local site.
+
+The W4/W6 recovery repair enforces [ADR-0176](adr/0176-reviewed-x-feed-briefing.md)
+when the browser loses a scroll response. On 2026-12-22 a local Chromium
+fixture invalidated the final extraction revision after an actual scroll.
+The repair reduced follow-up observations from ten to one and retained the
+three previously linked posts. A successful final extraction brought the
+sample to six. Both cases reported the uncertain scroll without replaying it.
+
+The W3/W6 article extraction repair checks where timestamp links resolve
+before counting them as feed evidence. In a local Chromium fixture on
+2026-12-22, a page set a different origin as its base. The briefing previously
+reported a verified sample from relative links that led off-site. It now
+reports insufficient evidence and retains no post IDs from those links.
+Different spellings of the same eligible destination still supply one link.
+
+The W3/W6 briefing repair limits the browser results sent to the model to
+linked excerpts from the current account. In local Chromium fixtures on
+2026-12-22, unrelated sidebar text previously reached all six final requests.
+It now stays out of those requests while the checkpoint retains it. Workflow
+tests also cover sign-in, duplicate post IDs, unlinked rows and truncated
+excerpts. The change adds no browser calls or approvals.
+
 ### Production diagnosis — 2026-10-18
 
 A read-only inspection of retained October 11–18 production records found 12

@@ -27,7 +27,17 @@ from tests.unit.test_config import base_environment
 
 
 @pytest.mark.parametrize(
-    "mode", ["delayed", "missing", "failure", "ambiguous", "lost_response", "replaced"]
+    "mode",
+    [
+        "delayed",
+        "missing",
+        "failure",
+        "ambiguous",
+        "lost_response",
+        "replaced",
+        "recheck_failure",
+        "recheck_outside",
+    ],
 )
 async def test_real_readiness_precedes_fresh_region_targeting(
     monkeypatch: pytest.MonkeyPatch, mode: str
@@ -69,6 +79,8 @@ async def test_real_readiness_precedes_fresh_region_targeting(
         recipe["steps"][0]["url"] = site.url("/account")
         recipe["steps"][1]["role"] = "button"
         recipe["steps"][1]["precondition"]["timeout_ms"] = 1500
+        if mode.startswith("recheck_"):
+            recipe["steps"][1]["recheck_precondition"] = True
         recipe["steps"][1]["target_region"] = {
             "kind": "region",
             "region_kind": "form",
@@ -85,6 +97,8 @@ async def test_real_readiness_precedes_fresh_region_targeting(
         )
 
         class Provider(FakeBrowserProvider):
+            expansions = 0
+
             async def navigate(self, url: str) -> BrowserObservation:
                 return await runtime.navigate(url)
 
@@ -107,9 +121,16 @@ async def test_real_readiness_precedes_fresh_region_targeting(
                         " document.querySelector('#ready').innerText = text; }, 100)",
                         text,
                     )
+                if mode == "recheck_failure" and "Account ready" in result.text:
+                    await (
+                        runtime._current_page()
+                        .locator("#ready")
+                        .evaluate("node => node.textContent = 'Account unavailable'")
+                    )
                 return result
 
             async def expand(self, request: BrowserObservationExpansion) -> BrowserObservation:
+                self.expansions += 1
                 return await runtime.expand(request)
 
             async def act(
@@ -152,6 +173,8 @@ async def test_real_readiness_precedes_fresh_region_targeting(
             ready = mode in {"delayed", "lost_response", "replaced"}
             assert len(approvals) == int(ready)
             assert provider.observation_count >= 2
+            if mode.startswith("recheck_"):
+                assert provider.expansions == int(mode == "recheck_outside")
             assert not effects and not provider.actions
             if mode == "replaced":
                 assert runtime._page is not None
@@ -166,7 +189,7 @@ async def test_real_readiness_precedes_fresh_region_targeting(
             assert saved is not None
             expected = (
                 "observed_failure"
-                if mode == "failure"
+                if mode in {"failure", "recheck_failure"}
                 else "verified"
                 if mode in {"delayed", "lost_response"}
                 else "unverified"
