@@ -430,7 +430,7 @@ credentials are absent. Check case results before claiming provider coverage.
 | --- | --- |
 | Provider and typed-judgment smokes in `tests/live` | Explicit `RUN_LIVE_MODEL_TESTS=1` and credentials for the selected provider. The recall replay also requires the private capture directory and its OpenAI key. |
 | Milestone 33 reviewed release (`tests/gates/general_memory_recall_m33.py`) | Select this file explicitly and supply `VEETBOT_M33_GATE_INPUTS`. Its twelve cases verify reviewed release evidence outside routine pytest discovery. |
-| Media decoding, camera timing, clip scoring and the PostgreSQL catalog-to-render journey | FFmpeg and FFprobe. Each static and integration node checks both executables before test discovery and installs the distribution package if needed. |
+| Media decoding, camera timing, clip scoring and the PostgreSQL catalog-to-render journey | FFmpeg and FFprobe. Each static and integration node verifies the SHA-256 of the pinned Linux x86-64 FFmpeg 8.1 build and checks for per-stream frame timing and MOV external-reference controls before test discovery. Ubuntu 22.04’s 4.4 package lacks both options. |
 | Native stabilization round trip and process ownership | The round trip needs Final Cut Pro and FFmpeg on the editing Mac. The process check requires macOS process birth timestamps. Linux skips both. |
 | People representative-first-page load check | Disposable PostgreSQL and `RUN_PEOPLE_LOAD_TESTS=1`. |
 | PostgreSQL integration and real-browser tests | A disposable database or installed Chromium in their respective partitions. Skips count as missing browser evidence in the required lane. |
@@ -493,6 +493,11 @@ worker's evidence, so a parallel run meets the same gate. With
 Linux, CI included, runs them in place. A browser case collected on a Mac host
 skips, which this gate counts as unpassed. `test-browser-cases` writes no
 baseline report. `VEETBOT_BROWSER_ON_HOST=1` runs either on the Mac deliberately.
+
+The hosted media tools come from the [November 2026 monthly build](https://github.com/FFmpeg-Builds/FFmpeg-Builds/releases/tag/autobuild-2026-11-30-12-45).
+Refresh the release, filename and digest together before its two-year
+retention ends. The binaries stay in the test job's temporary directory.
+Client packages and production images do not include them.
 
 In a native ARM64 Linux sandbox, Chromium can crash on the 9,000-level
 nested DOM fixture with an 8 MiB process stack. If this happens, run

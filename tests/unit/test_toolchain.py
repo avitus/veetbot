@@ -1149,6 +1149,11 @@ def test_media_fixtures_have_decoders_before_static_and_integration_tests() -> N
     install = config["commands"]["install_media_tools"]["steps"][0]["run"]["command"]
     for tool in ("ffmpeg", "ffprobe"):
         assert f"{tool} -version" in install
+    # Ubuntu 22.04 provides both commands but lacks the fixture options.
+    assert "-fps_mode" in install
+    assert "-enable_drefs" in install
+    assert "BASH_ENV" in install
+    assert install.index("sha256sum --check") < install.index("tar ")
     image = (ROOT / "deploy/browser-test.Dockerfile").read_text(encoding="utf-8")
     assert "ffmpeg" in image.split()
 
