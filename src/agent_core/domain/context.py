@@ -185,6 +185,10 @@ class ContextAssembly(BaseModel):
 
     request: ModelRequest
     pressure: ContextPressure
+    # Active results retained without budget truncation, before envelope rendering.
+    retained_tool_results: frozenset[tuple[str, int | None]] = Field(
+        default_factory=frozenset, exclude=True
+    )
 
 
 class TaskStatus(StrEnum):

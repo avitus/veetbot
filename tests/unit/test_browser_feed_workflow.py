@@ -845,6 +845,37 @@ async def test_final_report_has_no_tools_and_only_current_feed_evidence(
     assert all(f"Observed post {i}:" in captured[0].model_dump_json() for i in range(6))
 
 
+async def test_replayed_feed_without_event_receipts_counts_intact_results_after_the_prefix(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from agent_core.domain.runs import RunCheckpoint
+    from agent_core.runtime import browser_feed
+
+    project = browser_feed.feed_report_checkpoint
+
+    def replay(saved: RunCheckpoint) -> browser_feed.FeedReport:
+        conversation = [
+            item.model_copy(update={"source_event_sequence": None})
+            if isinstance(item, ToolResultItem)
+            else item
+            for item in saved.conversation
+        ]
+        return project(saved.model_copy(update={"conversation": conversation}))
+
+    monkeypatch.setattr(browser_feed, "feed_report_checkpoint", replay)
+    captured = capture_feed_reports(monkeypatch)
+    async with feed_app(FeedProvider()) as app:
+        session = await app.services.sessions.create(
+            app.principal, "general", {}, browser_profile_id=PROFILE_ID
+        )
+        await app.runs.submit(INTENT, session.id)
+    [report] = captured
+    assert int(report.metadata["region_a_items"]) > 0
+    rendered = report.model_dump_json()
+    assert all(f"Observed post {i}:" in rendered for i in range(6))
+    assert "Collection outcome: verified; unique linked posts: 6" in rendered
+
+
 @pytest.mark.parametrize("delimiter", ["?", "#"])
 async def test_briefing_recounts_legacy_links_before_reporting(
     monkeypatch: pytest.MonkeyPatch, delimiter: str

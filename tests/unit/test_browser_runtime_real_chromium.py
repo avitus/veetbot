@@ -543,16 +543,21 @@ async def test_visible_security_verification_is_a_challenge(operation: str) -> N
             assert refused.value.reason_code == "tool.browser.needs_user"
 
 
-async def test_sign_in_or_create_account_before_password_requires_the_owner() -> None:
-    """An email-first login must interrupt the task before the model asks for a reply."""
+@pytest.mark.parametrize(
+    "page",
+    [
+        "<main><h1>Sign in or create account</h1>"
+        "<form><label>Enter mobile number or email<input type='text'></label>"
+        "<button>Continue</button></form></main>",
+        "<main><h2>Sign in or create an account</h2><p>Public catalog</p></main>",
+    ],
+)
+async def test_sign_in_or_create_account_before_password_requires_the_owner(page: str) -> None:
+    """A visible account heading interrupts both checks even before a form appears."""
 
     async def login(request: Request) -> Response:
         del request
-        return html(
-            "<main><h1>Sign in or create account</h1>"
-            "<form><label>Enter mobile number or email<input type='text'></label>"
-            "<button>Continue</button></form></main>"
-        )
+        return html(page)
 
     async with browsing([Route("/signin", login)]) as (site, runtime):
         evidence = await runtime.load_page_evidence(site.url("/signin"))

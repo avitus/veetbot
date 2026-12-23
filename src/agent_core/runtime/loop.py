@@ -279,7 +279,7 @@ async def build_with_pressure(context: RunContext, step: Step) -> ModelRequest:
             )
         if pressure.fits:
             context.feed_report_workflow = (
-                report.workflow_for(assembled.request) if report else None
+                report.workflow_for(assembled.retained_tool_results) if report else None
             )
             return assembled.request
         if not pressure.compactable or step.compactions >= context.max_compactions_per_step:

@@ -13,7 +13,6 @@ from agent_core.domain.browser import BrowserObservation
 from agent_core.domain.browser_workflows import BrowserWorkflowStep
 from agent_core.domain.messages import (
     ConversationItem,
-    ModelRequest,
     TextPart,
     ToolCallItem,
     ToolResultItem,
@@ -87,19 +86,12 @@ def post_ids(observed: BrowserObservation) -> list[str]:
 @dataclass
 class FeedReport:
     checkpoint: RunCheckpoint
-    evidence: dict[str, tuple[ToolResultItem, list[str]]]
+    evidence: dict[tuple[str, int | None], list[str]]
 
-    def workflow_for(self, request: ModelRequest) -> dict[str, Any]:
+    def workflow_for(self, retained: frozenset[tuple[str, int | None]]) -> dict[str, Any]:
         """Count only projected results that survived the context budget intact."""
-        from agent_core.context.rendering import envelope_item
-
         workflow = self.checkpoint.working_state["browser_workflow"]
-        visible: dict[str, list[str]] = {}
-        for index, item in enumerate(request.conversation):
-            if isinstance(item, ToolResultItem) and item.call_id in self.evidence:
-                projected, ids = self.evidence[item.call_id]
-                if item == envelope_item(projected, index):
-                    visible[item.call_id] = ids
+        visible = {key[0]: ids for key, ids in self.evidence.items() if key in retained}
         ids = [post_id for group in visible.values() for post_id in group]
         feed = {**workflow.get("feed", {}), "post_ids": ids, "evidence_call_ids": list(visible)}
         return {**workflow, "feed": feed}
@@ -120,7 +112,7 @@ def feed_report_checkpoint(checkpoint: RunCheckpoint) -> FeedReport:
         and item.name in {"browser.navigate", "browser.observe", "browser.act"}
     }
     conversation: list[ConversationItem] = []
-    projected: dict[str, tuple[ToolResultItem, list[str]]] = {}
+    projected: dict[tuple[str, int | None], list[str]] = {}
     for item in checkpoint.conversation:
         if not isinstance(item, ToolResultItem) or item.call_id not in browser_calls:
             conversation.append(item)
@@ -141,7 +133,7 @@ def feed_report_checkpoint(checkpoint: RunCheckpoint) -> FeedReport:
         result = item.model_copy(update={"content": content, "context_content": None})
         conversation.append(result)
         if ids:
-            projected[item.call_id] = (result, ids)
+            projected[item.call_id, item.source_event_sequence] = ids
     return FeedReport(checkpoint.model_copy(update={"conversation": conversation}), projected)
 
 
