@@ -498,3 +498,33 @@ async def test_article_retains_visible_area_after_document_scroll(css: str) -> N
         )
         assert observed.extraction is not None
         assert [row.cells[0].text for row in observed.extraction.rows] == ["Visible"]
+
+
+@pytest.mark.parametrize("horizontal", [True, False])
+@pytest.mark.parametrize("outer", [True, False])
+async def test_reflected_pane_clips_at_the_transformed_padding_edge(
+    horizontal: bool, outer: bool
+) -> None:
+    async def home(request: Request) -> Response:
+        del request
+        reflection = "scaleX(-1)" if horizontal else "scaleY(-1)"
+        border = "left" if horizontal else "top"
+        offset = "margin-left" if horizontal else "margin-top"
+        return html(
+            f'<main style="width:120px;transform:{reflection if outer else "none"}">'
+            f'<div style="width:80px;height:80px;overflow:hidden;border-{border}:24px solid;'
+            f'transform:{"none" if outer else reflection}">'
+            f'<article style="width:20px;height:20px;{offset}:60px">Yes</article></div></main>'
+        )
+
+    async with browsing([Route("/", home)]) as (site, runtime):
+        first = await runtime.navigate(site.url("/"))
+        observed = await runtime.extract(
+            BrowserExtractionRequest(
+                expected_revision=first.revision,
+                kind="articles",
+                fields=[BrowserExtractionField(name="excerpt", column=0, type="string")],
+            )
+        )
+        assert observed.extraction is not None
+        assert [row.cells[0].text for row in observed.extraction.rows] == ["Yes"]

@@ -2711,7 +2711,8 @@ the viewport qualify, with scope `main_document_viewport_articles`. The article
 box must retain positive area after intersection with the window and the
 applicable overflow clips, including scroll panes above the selected main
 region. Viewport overflow applies once. Positioned boxes can escape intermediate
-clips, and an overflow clip margin can extend a visible edge. Nesting still
+clips, and an overflow clip margin can extend a visible edge. Reflections
+on the pane or its ancestors reverse the corresponding border insets. Nesting still
 follows all composed ancestors. Fully clipped and nested articles consume no row slot.
 Partly visible articles remain eligible. This geometric check cannot establish
 whether another element covers the article.

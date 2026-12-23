@@ -384,3 +384,64 @@ async def test_script_deadline_preserves_an_unanswered_bridge_approval(
         assert script.responses[-2]["status"] == ("succeeded" if approve else "denied")
         assert after.executions == 1
         assert run.tool_call_count == 4 + outside_first
+
+
+@pytest.mark.parametrize("before_park", [True, False])
+@pytest.mark.parametrize("approve", [True, False])
+async def test_bridge_decision_reaches_its_script_at_the_park_boundary(
+    tmp_path: Path, before_park: bool, approve: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from datetime import timedelta
+
+    from agent_core.adapters.determinism import FixedClock
+    from agent_core.domain.runs import RunLimits
+    from agent_core.runtime import executor
+    from tests.unit.test_code_mode import _Script as StableScript
+
+    clock = FixedClock(NOW)
+    write = _Probe(_spec("demo.write", side_effect=SideEffectClass.EXTERNAL_WRITE))
+    script = StableScript(["demo.write"])
+    model = FakeModelScript(
+        turns=[
+            _turn((SANDBOX_RUN_CODE_TOOL_NAME, "script")),
+            ScriptedTurn(text="Done.", stop_reason=StopReason.END_TURN),
+        ]
+    )
+    resolution = ApprovalResolutionType.APPROVE_ONCE if approve else ApprovalResolutionType.DENY
+    async with build(
+        settings=replace(_settings(tmp_path), code_mode_enabled=True),
+        script=model,
+        enabled_tools=[SANDBOX_RUN_CODE_TOOL_NAME, "demo.write"],
+        clock=clock,
+        limits=RunLimits(deadline_at=NOW + timedelta(minutes=5), synthesis_reserve_steps=1),
+    ) as built:
+        registry = cast(StaticToolRegistry, built.tool_pipeline._registry)
+        registry.register(write)
+        registered = cast(RegisteredTool, registry.get(SANDBOX_RUN_CODE_TOOL_NAME))
+        registered.spec = registered.spec.model_copy(
+            update={"timeout_seconds": 1, "output_schema": None}
+        )
+        registered.implementation = script
+        if before_park:
+            finalize = executor.finalize
+
+            async def decide_before_park(context: Any, outcome: Any) -> Any:
+                if outcome.suspension:
+                    [approval_id] = context.checkpoint.pending_approval_ids
+                    await built.approvals.resolve(approval_id, resolution)
+                return await finalize(context, outcome)
+
+            monkeypatch.setattr(executor, "finalize", decide_before_park)
+        run_id = await built.runs.submit("Save the total.")
+        if not before_park:
+            [card] = await built.approvals.list_pending(run_id=run_id)
+            clock.advance(timedelta(minutes=4, seconds=10))
+            await built.approvals.resolve(card.id, resolution)
+        result = await built.runs.get(run_id)
+        assert result.status is RunStatus.COMPLETED, result.failure
+        assert await built.approvals.list_pending(run_id=run_id) == []
+        assert [reply["status"] for reply in script.responses] == [
+            "suspended",
+            "succeeded" if approve else "denied",
+        ]
+        assert write.executions == int(approve)

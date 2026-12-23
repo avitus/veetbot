@@ -192,6 +192,7 @@ EXTRACTION_SCRIPT = (
         let top = Math.max(0, box.top), bottom = Math.min(innerHeight, box.bottom);
         if (left >= right || top >= bottom) return false;
         let clip = clipParent(article, getComputedStyle(article));
+        const ancestors = [];
         const root = getComputedStyle(document.documentElement);
         // A pane can clip the whole article even when its box is inside the window.
         // Follow slots and hosts, including scroll containers above the selected main.
@@ -202,9 +203,21 @@ EXTRACTION_SCRIPT = (
             }
             result.row_nodes++;
             if (parent.matches('article,[role="article"]')) return false;
-            if (parent !== clip || parent === document.documentElement) continue;
             const style = getComputedStyle(parent);
-            clip = clipParent(parent, style);
+            const applies = parent === clip;
+            ancestors.push({parent, style, applies});
+            if (applies) clip = clipParent(parent, style);
+        }
+        // Bounding rectangles lose the orientation of a reflected pane. Accumulate
+        // transforms from the outside in, including non-clipping ancestors.
+        let axes = new DOMMatrix();
+        for (const {parent, style, applies} of ancestors.reverse()) {
+            if (style.scale !== 'none') {
+                const [sx, sy = sx] = style.scale.split(' ').map(Number);
+                axes.scaleSelf(sx, sy);
+            }
+            if (style.transform !== 'none') axes.multiplySelf(new DOMMatrix(style.transform));
+            if (!applies || parent === document.documentElement) continue;
             // Root overflow and propagated body overflow use the viewport above.
             if (parent === document.body && root.overflowX === 'visible'
                 && root.overflowY === 'visible' && root.contain === 'none'
@@ -216,14 +229,18 @@ EXTRACTION_SCRIPT = (
             // Client dimensions exclude borders and scrollbars. Compare in viewport pixels.
             if (style.overflowX !== 'visible') {
                 const scale = parent.offsetWidth ? bounds.width / parent.offsetWidth : 1;
-                const x = bounds.left + parent.clientLeft * scale;
+                const x = axes.a < 0
+                    ? bounds.right - (parent.clientLeft + parent.clientWidth) * scale
+                    : bounds.left + parent.clientLeft * scale;
                 const extra = style.overflowX === 'clip' ? margin * scale : 0;
                 left = Math.max(left, x - extra);
                 right = Math.min(right, x + parent.clientWidth * scale + extra);
             }
             if (style.overflowY !== 'visible') {
                 const scale = parent.offsetHeight ? bounds.height / parent.offsetHeight : 1;
-                const y = bounds.top + parent.clientTop * scale;
+                const y = axes.d < 0
+                    ? bounds.bottom - (parent.clientTop + parent.clientHeight) * scale
+                    : bounds.top + parent.clientTop * scale;
                 const extra = style.overflowY === 'clip' ? margin * scale : 0;
                 top = Math.max(top, y - extra);
                 bottom = Math.min(bottom, y + parent.clientHeight * scale + extra);
