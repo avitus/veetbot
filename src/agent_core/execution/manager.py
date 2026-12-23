@@ -24,6 +24,7 @@ from agent_core.domain.execution import (
     WorkspaceProvenance,
 )
 from agent_core.execution.environment import build_sandbox_environment
+from agent_core.ports.determinism import Clock
 from agent_core.ports.execution import ExecutionEnvironment, WorkspaceHandle
 
 
@@ -122,6 +123,7 @@ class SandboxManager:
         image_digest: str | None = None,
         resolve_image_digest: Callable[[], Awaitable[str]] | None = None,
         limits: ResourceLimits,
+        clock: Clock | None = None,
         egress: EgressPolicy | None = None,
         parent_environment: Mapping[str, str] | None = None,
         passthrough_names: tuple[str, ...] = (),
@@ -129,6 +131,7 @@ class SandboxManager:
         purpose: SandboxPurpose = SandboxPurpose.RUN,
     ) -> None:
         self._environment = environment
+        self._clock = clock
         self._purpose = purpose
         self._image_digest = image_digest
         self._resolve_image_digest = resolve_image_digest
@@ -170,7 +173,18 @@ class SandboxManager:
                     raise ExecutionRejected("sandbox run has been released")
                 current = self._handles.get(key)
                 if current is not None:
-                    return current
+                    if self._clock is None or self._clock.now() < current.expires_at:
+                        return current
+                    # A run lease can outlive several disposable workspaces. The
+                    # service may already have collected this one. Retire it under
+                    # the provision lock, never retry an operation after dispatch.
+                    await self._destroy_matches(((key, current),))
+                    if (
+                        self._closing
+                        or run_id in self._released_runs
+                        or (run_id, lease_epoch) in self._released_leases
+                    ):
+                        raise ExecutionRejected("sandbox run has been released")
                 if self._image_digest is None:
                     if self._resolve_image_digest is None:
                         raise RuntimeError("sandbox image digest has no resolver")

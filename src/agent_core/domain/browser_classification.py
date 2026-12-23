@@ -689,6 +689,20 @@ def _read_navigation(
     )
 
 
+def _notebook_label(label: str) -> str:
+    """Disambiguate nouns in a book selector, preserving the rest for classification."""
+    title, byline, author = label.partition("By:")
+    if not byline or not author.strip() or not title.strip() or "By:" in author:
+        return label
+    # A subtitle, a title phrase, an imprint in parentheses and a first name.
+    title = re.sub(r"(\S:\s+A\s+)Report(?=\s+on\s+\S)", r"\1", title)
+    title = re.sub(r"(\S:\s+A\s+(?:[A-Za-z]+\s+)?)Account(?=\s+of\s+\S)", r"\1", title)
+    title = re.sub(r"(\bAmong\s+)Friends(?=:)", r"\1", title)
+    title = re.sub(r"(\([A-Za-z ]+ )Publishing(?=\)\s*$)", r"\1", title)
+    author = re.sub(r"(^\s*|\band\s+)Bill(?=\s+[A-Z][a-z])", r"\1", author)
+    return title + byline + author
+
+
 def task_grant_coverage(
     *,
     action: BrowserAction,
@@ -718,6 +732,21 @@ def task_grant_coverage(
     nothing the runtime then refuses, so no grant use is spent on a refusal.
     """
 
+    # ADR-0386. Only the navigation-only click on a Notebook selector can
+    # use the book reading. Keep dialog and target facts intact.
+    if (
+        navigation_only
+        and path_prefix is None
+        and action.kind is BrowserActionKind.CLICK
+        and role == "link"
+        and page_url == "https://read.amazon.com/notebook"
+        and facts is not None
+        and facts.inert_link
+    ):
+        labels = [_notebook_label(label) for label in labels]
+        facts = facts.model_copy(
+            update={"labels": {key: _notebook_label(text) for key, text in facts.labels.items()}}
+        )
     consequence = classify_browser_action(
         kind=action.kind, role=role, labels=labels, facts=facts, option_texts=option_texts
     )

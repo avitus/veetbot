@@ -650,3 +650,33 @@ async def test_the_tool_exists_only_when_code_mode_is_enabled(
 def test_the_setting_accepts_only_zero_or_one() -> None:
     with pytest.raises(ConfigurationError, match="AGENT_CODE_MODE_ENABLED must be 0 or 1"):
         load_settings({**base_environment(), "AGENT_CODE_MODE_ENABLED": "yes"})
+
+
+async def test_expired_sandbox_is_replaced_within_a_live_run(tmp_path: Path) -> None:
+    from datetime import timedelta
+
+    from agent_core.adapters.determinism import FixedClock
+    from tests.contract.support import NOW
+
+    clock = FixedClock(NOW)
+    async with build(settings=_settings(tmp_path), clock=clock) as built:
+        manager = built.sandbox
+        run_id = UUID(int=37)
+        workspace = manager.for_run("tenant-a", run_id, 1)
+        await workspace.write("old", b"first")
+        clock.advance(timedelta(seconds=300))
+        # Model the service having already collected the expired container.
+        assert await manager.reap(frozenset()) == 1
+        command = ExecutionCommand(
+            argv=("python",),
+            working_directory=PurePosixPath("."),
+            timeout_seconds=10,
+            stdin=b"second",
+            maximum_output_bytes=1024,
+        )
+        result = await manager.execute_for("tenant-a", run_id, 1, command)
+        assert result.stdout == b"second"
+        with pytest.raises(FileNotFoundError):
+            await workspace.read("old")
+        await workspace.write("new", b"second")
+        assert await workspace.read("new") == b"second"

@@ -317,3 +317,55 @@ def test_source_written_after_outside_content_stays_untrusted(
 
 def test_the_rule_names_one_tool() -> None:
     assert _trust(_checkpoint(), "sandbox.run_command") is TrustLevel.EXTERNAL_UNTRUSTED
+
+
+@pytest.mark.parametrize("approve", [True, False])
+@pytest.mark.parametrize("outside_first", [True, False])
+async def test_script_deadline_preserves_an_unanswered_bridge_approval(
+    tmp_path: Path, approve: bool, outside_first: bool
+) -> None:
+    from tests.unit.test_code_mode import _Script as StableScript
+
+    read = _Probe(_OUTSIDE_READ)
+    write = _Probe(_spec("demo.write", side_effect=SideEffectClass.EXTERNAL_WRITE))
+    script = StableScript(["demo.outside", "demo.write", "demo.after"])
+    after = _Probe(_spec("demo.after"))
+    turn = _turn((SANDBOX_RUN_CODE_TOOL_NAME, "script"))
+    if outside_first:
+        assert isinstance(turn.tool_calls[0].arguments, dict)
+        turn.tool_calls[0].arguments["timeout_seconds"] = 1
+    model = FakeModelScript(
+        turns=[
+            *([_turn(("demo.outside", "initial"))] if outside_first else []),
+            turn,
+            ScriptedTurn(text="Done.", stop_reason=StopReason.END_TURN),
+        ]
+    )
+    async with build(
+        settings=replace(_settings(tmp_path), code_mode_enabled=True),
+        script=model,
+        enabled_tools=[SANDBOX_RUN_CODE_TOOL_NAME, "demo.outside", "demo.write", "demo.after"],
+    ) as built:
+        registry = cast(StaticToolRegistry, built.tool_pipeline._registry)
+        registry.register(read)
+        registry.register(write)
+        registry.register(after)
+        registered = cast(RegisteredTool, registry.get(SANDBOX_RUN_CODE_TOOL_NAME))
+        registered.spec = registered.spec.model_copy(
+            update={"timeout_seconds": 5 if outside_first else 1, "output_schema": None}
+        )
+        registered.implementation = script
+        run_id = await built.runs.submit("Collect the entries and save them.")
+        waiting = await built.runs.get(run_id)
+        [card] = await built.approvals.list_pending(run_id=run_id)
+        assert card.tool_name == "demo.write"
+        assert (read.executions, write.executions, after.executions) == (1 + outside_first, 0, 0)
+        assert waiting.status is RunStatus.WAITING_FOR_APPROVAL, waiting.failure
+        resolution = ApprovalResolutionType.APPROVE_ONCE if approve else ApprovalResolutionType.DENY
+        await built.approvals.resolve(card.id, resolution)
+        run = await built.runs.get(run_id)
+        assert run.status is RunStatus.COMPLETED, run.failure
+        assert (read.executions, write.executions) == (1 + outside_first, int(approve))
+        assert script.responses[-2]["status"] == ("succeeded" if approve else "denied")
+        assert after.executions == 1
+        assert run.tool_call_count == 4 + outside_first

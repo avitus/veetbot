@@ -162,6 +162,7 @@ from agent_core.tools.validation import validate_and_normalize, validate_output
 logger = logging.getLogger(__name__)
 
 PIPELINE_STEP_SEQUENCE = tuple(range(1, 15))
+_BRIDGE_APPROVAL = "bridge_approval"
 # Builtins whose constructed target dials out; each kind is pinned at registration.
 _NETWORK_TARGET_KINDS = frozenset({"web_provider", "browser_provider", UNSUBSCRIBE_TARGET_KIND})
 
@@ -970,6 +971,7 @@ class ToolPipeline:
         policy: PolicyEngine | None = None,
         recovery_policy: PolicyEngine | None = None,
         workspace_factory: WorkspaceFactory | None = None,
+        offline_sandbox: bool = False,
         artifact_writers: ArtifactWriterProvider | None = None,
         credentials: CredentialResolver | None = None,
         current_principal: Principal | None = None,
@@ -1009,6 +1011,7 @@ class ToolPipeline:
         # for revalidation; it defaults to the primary engine.
         self._recovery_policy = recovery_policy or policy
         self._workspace_factory = workspace_factory
+        self._offline_sandbox = offline_sandbox
         self._artifact_writers = artifact_writers
         self._credentials = credentials or UnavailableCredentialResolver()
         self._current_principal = current_principal
@@ -1473,6 +1476,48 @@ class ToolPipeline:
         recovery = tool_recovery_action(invocation)
         if recovery is ToolRecoveryAction.RETURN_OUTCOME:
             raise ConflictError("terminal tool invocation has no persisted outcome")
+        deadline = self._clock.now() + timedelta(seconds=tool.spec.timeout_seconds)
+        if run.deadline_at is not None:
+            deadline = min(deadline, run.deadline_at)
+        loop = asyncio.get_running_loop()
+        monotonic_deadline = loop.time() + max(0.0, (deadline - self._clock.now()).total_seconds())
+        standing_authorization: StandingAuthorization | None = None
+        offline_script = self._offline_sandbox and tool.spec.name == SANDBOX_RUN_CODE_TOOL_NAME
+
+        async def check_authority(verdict: PolicyDecision) -> StandingAuthorization | None:
+            if loop.time() < monotonic_deadline:
+                with suppress(TimeoutError):
+                    async with asyncio.timeout_at(monotonic_deadline):
+                        return await self._standing_authorization(
+                            run=run,
+                            checkpoint=checkpoint,
+                            principal=principal,
+                            agent=agent,
+                            step=step,
+                            tool=tool,
+                            invocation=invocation,
+                            arguments=arguments,
+                            arguments_hash=arguments_hash,
+                            decision=verdict,
+                            action_deadline=deadline,
+                        )
+            return None
+
+        # Only an orderly stop at an inner approval can restart an offline
+        # script (ADR-0342). Recheck authority, including after a policy change.
+        if (
+            recovery is ToolRecoveryAction.MARK_UNCERTAIN
+            and offline_script
+            and invocation.suspended_kind == _BRIDGE_APPROVAL
+            and invocation.suspended_ref
+            and decision is not None
+        ):
+            if decision.decision is PolicyDecisionType.REQUIRE_APPROVAL:
+                standing_authorization = await check_authority(decision)
+            if decision.decision is PolicyDecisionType.ALLOW or (
+                standing_authorization is not None and standing_authorization.allowed
+            ):
+                recovery = ToolRecoveryAction.REEXECUTE
         if recovery is ToolRecoveryAction.MARK_UNCERTAIN:
             if settled := await self._undispatched_call_failure(invocation, principal):
                 return await self._finish(
@@ -1545,13 +1590,7 @@ class ToolPipeline:
         }:
             raise AssertionError(f"unhandled tool recovery action {recovery.value}")
 
-        deadline = self._clock.now() + timedelta(seconds=tool.spec.timeout_seconds)
-        if run.deadline_at is not None:
-            deadline = min(deadline, run.deadline_at)
-        loop = asyncio.get_running_loop()
-        monotonic_deadline = loop.time() + max(0.0, (deadline - self._clock.now()).total_seconds())
-        standing_authorization: StandingAuthorization | None = None
-        if not approval_granted:
+        if not approval_granted and standing_authorization is None:
             if decision is None:
                 raise AssertionError("policy decision was not evaluated")
             invocation = invocation.model_copy(update={"policy_decision": decision}, deep=True)
@@ -1560,26 +1599,7 @@ class ToolPipeline:
                     run, call, tool, invocation, decision.reason_code, lease
                 )
             if decision.decision is PolicyDecisionType.REQUIRE_APPROVAL:
-                try:
-                    if loop.time() >= monotonic_deadline:
-                        raise TimeoutError
-                    async with asyncio.timeout_at(monotonic_deadline):
-                        standing_authorization = await self._standing_authorization(
-                            run=run,
-                            checkpoint=checkpoint,
-                            principal=principal,
-                            agent=agent,
-                            step=step,
-                            tool=tool,
-                            invocation=invocation,
-                            arguments=arguments,
-                            arguments_hash=arguments_hash,
-                            decision=decision,
-                            action_deadline=deadline,
-                        )
-                except TimeoutError:
-                    # Unavailable standing authority follows the ordinary approval path.
-                    standing_authorization = None
+                standing_authorization = await check_authority(decision)
                 if standing_authorization is None or not standing_authorization.allowed:
                     approval = await self._request_approval(
                         run,
@@ -1777,6 +1797,22 @@ class ToolPipeline:
                     if self._before_effect is not None:
                         await self._before_effect(run, principal, invocation, lease)
                     effect_authorized = True
+                if invocation.suspended_kind == _BRIDGE_APPROVAL:
+                    # Consume before starting the runner. A crash from here on
+                    # must not inherit permission to restart the script.
+                    async with self._uow_factory() as uow:
+                        invocation = await uow.invocations.transition(
+                            invocation.id,
+                            ToolInvocationStatus.RUNNING,
+                            invocation.model_copy(
+                                update={
+                                    "suspended_kind": None,
+                                    "suspended_ref": None,
+                                    "updated_at": self._clock.now(),
+                                }
+                            ),
+                            lease=lease,
+                        )
                 if invocation.effect_sent_at is not None:
                     return
                 marked_at = self._clock.now()
@@ -1818,10 +1854,23 @@ class ToolPipeline:
         # A script's earlier bridge results reach no conversation, so they join
         # the batch's in the trust of each later bridge call (ADR-0277).
         bridge_results: list[ToolResultItem] = []
+        bridge_approval: UUID | None = None
+        can_suspend_script = offline_script and not approval_granted
+        hold_deadline = monotonic_deadline
+        if can_suspend_script and "timeout_seconds" in arguments:
+            hold_deadline = min(hold_deadline, loop.time() + int(arguments["timeout_seconds"]))
 
         async def bridge_dispatch(
             name: str, bridge_arguments: dict[str, Any], bridge_call_id: str
         ) -> dict[str, Any]:
+            nonlocal bridge_approval
+            suspended = {
+                "status": "suspended",
+                "reason_code": "bridge.approval_hold_expired",
+                "retryable": False,
+            }
+            if bridge_approval is not None:
+                return suspended
             # A script may write a tool's name the way the model is shown it;
             # everything below sees the tool's own name (ADR-0342 decision 12).
             name = _script_tool_name(name, checkpoint.pinned_tool_names)
@@ -1888,7 +1937,12 @@ class ToolPipeline:
                         batch_results=(*batch_results, *bridge_results),
                     )
                     break
-                except ApprovalRequiredError:
+                except ApprovalRequiredError as pending:
+                    # The enclosing call and command clocks started before the
+                    # bridge hold. Stop polling before either can strand the card.
+                    if can_suspend_script and loop.time() + approval_poll_seconds >= hold_deadline:
+                        bridge_approval = pending.approval_id
+                        return suspended
                     await asyncio.sleep(approval_poll_seconds)
                     approval_poll_seconds = min(2.0, approval_poll_seconds * 2)
             bridge_results.append(item)
@@ -2180,6 +2234,22 @@ class ToolPipeline:
                         retryable=False,
                     ),
                 )
+        if bridge_approval is not None:
+            token.raise_if_cancelled()
+            async with self._uow_factory() as uow:
+                await uow.invocations.transition(
+                    invocation.id,
+                    ToolInvocationStatus.RUNNING,
+                    invocation.model_copy(
+                        update={
+                            "suspended_kind": _BRIDGE_APPROVAL,
+                            "suspended_ref": str(bridge_approval),
+                            "updated_at": self._clock.now(),
+                        }
+                    ),
+                    lease=lease,
+                )
+            raise ApprovalRequiredError(bridge_approval)
         if (
             result.failure is not None
             and invocation.tool_name == "mcp.bland_call.start_call"

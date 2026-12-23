@@ -1232,3 +1232,52 @@ def test_mixed_read_only_navigation_rechecks_the_live_control(
         disabled=False,
     )
     assert result.covered is covered, result.reason
+
+
+@pytest.mark.parametrize(
+    ("name", "allowed"),
+    [
+        ("Voyages: A Report on the Pacific\n\nBy: A. Author", True),
+        ("Voyages: A Gripping Account of the Pacific By: A. Author", True),
+        ("Voyages By: A. Author and Bill Smith", True),
+        ("Dinner Among Friends: Stories By: A. Author", True),
+        ("Voyages (Coastal Publishing) By: A. Author", True),
+        ("Bill Smith By: A. Author", False),
+        ("Invite Friends By: A. Author", False),
+        ("Publishing By: A. Author", False),
+        ("Voyages By: Bill Payment", False),
+        ("Report on the Pacific By: A. Author", False),
+        ("Voyages: A Report on the Pacific", False),
+        ("Share Voyages: A Report on the Pacific By: A. Author", False),
+        ("Voyages: A Report on the Pacific By: Delete", False),
+        ("Voyages: A Report on the Account By: A. Author", False),
+    ],
+)
+def test_notebook_book_subtitles_are_not_commands(name: str, allowed: bool) -> None:
+    origin = "https://read.amazon.com"
+    element = facts(inert_link=True, link_target=BrowserTargetFacts(same_origin=False))
+
+    def coverage(**changes: Any) -> bool:
+        values: dict[str, Any] = {
+            "action": click(),
+            "page_url": origin + "/notebook",
+            "role": "link",
+            "labels": [name],
+            "facts": element,
+            "option_texts": (),
+            "origin": origin,
+            "path_prefix": None,
+            "disabled": False,
+            "navigation_only": True,
+        }
+        return task_grant_coverage(**(values | changes)).covered
+
+    assert coverage() is allowed
+    assert not coverage(page_url=origin + "/settings")
+    assert not coverage(origin=ORIGIN, page_url=ORIGIN + "/notebook")
+    assert not coverage(role="button")
+    assert not coverage(navigation_only=False)
+    assert not coverage(labels=[name, "Report spam"])
+    assert not coverage(facts=element.model_copy(update={"context_name": "Report"}))
+    assert not coverage(facts=element.model_copy(update={"labels_truncated": True}))
+    assert not coverage(facts=element.model_copy(update={"inert_link": False}))

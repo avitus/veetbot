@@ -1306,6 +1306,12 @@ reply in a chat a schedule started counts as their interactive chat; the
 schedule's own run does not
 ([ADR-0389](../adr/0389-contained-actions-follow-the-owners-request.md)). Only this
 constraint admits the exact inert anchor placeholders listed in the ADR.
+On `https://read.amazon.com/notebook` alone, the worker and runtime read
+bylined book selectors in context. In an inert link, “A Report on” and
+“A … Account of” in a subtitle, “Among Friends” before a subtitle, a
+parenthesized publishing imprint and the given name Bill in a byline
+describe the book. Every other word, label, dialog and target still goes
+through the consequence checks.
 The runtime also limits routed requests to GET and HEAD, blocks pings and
 checks fetch and XHR against the document fence during the action, at the
 first URL and at every redirect hop. Fetch and XHR from embedded frames

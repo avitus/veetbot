@@ -3807,6 +3807,7 @@ async def _compose(
         job_image_options: dict[str, Any] = {"image_digest": fake_image_digest()}
         sandbox_manager = SandboxManager(
             fake_environment,
+            clock=clock,
             image_digest=fake_image_digest(),
             limits=sandbox_limits,
             egress=egress,
@@ -3850,6 +3851,7 @@ async def _compose(
         job_image_options = {"resolve_image_digest": image_resolver}
         sandbox_manager = SandboxManager(
             execution_environment,
+            clock=clock,
             resolve_image_digest=image_resolver,
             limits=sandbox_limits,
             egress=egress,
@@ -5764,6 +5766,7 @@ async def _compose(
             policy=policy_engine,
             recovery_policy=tool_deterministic_engine,
             workspace_factory=sandbox_manager,
+            offline_sandbox=egress.mode is EgressMode.DENY,
             artifact_writers=artifact_writers,
             current_principal=principal,
             max_parallel_calls=max_parallel_calls,

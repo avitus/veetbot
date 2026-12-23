@@ -1779,6 +1779,12 @@ approval_hold_seconds   default 300
 
 Within the hold, the bridge blocks on the approval and the script continues
 where it stopped, which preserves any local variables the script accumulated.
+For an offline `sandbox.run_code` invocation authorized without a separate
+script card, polling stops before the next poll would exceed the enclosing
+tool or requested command deadline. The bridge stops accepting work and the
+outer invocation records the pending approval before the run suspends.
+Resume rechecks script authority and consumes that marker before starting
+the script. An interrupted execution without the marker remains uncertain.
 Past it, the sandbox is torn down and the run suspends properly; when the
 approval resolves, the script is **re-executed from the beginning** and every
 call before the approval point hits deduplication and returns its recorded
