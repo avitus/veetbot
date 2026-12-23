@@ -463,7 +463,9 @@ struct InspectorRunSummary: Equatable {
     let detail: String?
     let tone: Tone
 
-    static func chat(runStatus: RunStatus?, awaitingApproval: Bool, activityLabel: String?) -> InspectorRunSummary {
+    static func chat(
+        runStatus: RunStatus?, awaitingApproval: Bool, awaitingSignIn: Bool = false, activityLabel: String?
+    ) -> InspectorRunSummary {
         switch runStatus {
         case nil:
             return InspectorRunSummary(title: "Nothing running", detail: nil, tone: .idle)
@@ -475,6 +477,10 @@ struct InspectorRunSummary: Equatable {
                     title: "Waiting for your approval", detail: "The card is above the composer.", tone: .attention)
                 : InspectorRunSummary(title: "Running", detail: activityLabel, tone: .active)
         case .waitingForUser:
+            if awaitingSignIn {
+                return InspectorRunSummary(
+                    title: "Waiting for you to sign in", detail: "Use the sign-in card above the composer.", tone: .attention)
+            }
             return InspectorRunSummary(
                 title: "Waiting for your answer", detail: "The question is above the composer.", tone: .attention)
         case .completed:

@@ -543,6 +543,26 @@ async def test_visible_security_verification_is_a_challenge(operation: str) -> N
             assert refused.value.reason_code == "tool.browser.needs_user"
 
 
+async def test_sign_in_or_create_account_before_password_requires_the_owner() -> None:
+    """An email-first login must interrupt the task before the model asks for a reply."""
+
+    async def login(request: Request) -> Response:
+        del request
+        return html(
+            "<main><h1>Sign in or create account</h1>"
+            "<form><label>Enter mobile number or email<input type='text'></label>"
+            "<button>Continue</button></form></main>"
+        )
+
+    async with browsing([Route("/signin", login)]) as (site, runtime):
+        evidence = await runtime.load_page_evidence(site.url("/signin"))
+        with pytest.raises(BrowserProviderError) as refused:
+            await runtime.check_automation_ready()
+        assert refused.value.reason_code == "tool.browser.needs_user"
+        assert evidence.challenge_visible
+        assert not evidence.security_challenge_seen
+
+
 async def test_hidden_or_discussed_security_verification_is_not_a_challenge() -> None:
     async def article(request: Request) -> Response:
         del request
@@ -550,6 +570,9 @@ async def test_hidden_or_discussed_security_verification_is_not_a_challenge() ->
             "<h1>How security checks work</h1>"
             "<p>The screen may say Performing security verification while it loads.</p>"
             "<h2 hidden>Performing security verification</h2>"
+            "<h2 hidden>Sign in or create account</h2>"
+            "<p>Sign in or create account</p>"
+            "<a href='/signin'>Sign in or create account</a>"
             "<a hidden href='/login'>Sign in as Example User</a>"
             "<p>Choose Sign in as Example User when prompted.</p>"
             "<a href='/account'>Signed in as Example User</a>"

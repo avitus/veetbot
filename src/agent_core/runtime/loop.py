@@ -1073,6 +1073,7 @@ async def recover_browser_failure(
     needs_user = bool(
         failures & {"tool.browser.authentication_required", "tool.browser.needs_user"}
     )
+    wait = None
     if needs_user:
         name, counter, maximum = "conversation.ask_user", "browser_auth_interruptions", 2
         wait = await prepare_browser_auth_wait(context)
@@ -1080,8 +1081,6 @@ async def recover_browser_failure(
             episode = f"{wait.profile_id}:{wait.generation}"
             if context.checkpoint.working_state.get("browser_auth_episode") == episode:
                 return
-            context.checkpoint.working_state["browser_auth_episode"] = episode
-            context.checkpoint.working_state["browser_auth_wait"] = wait.model_dump(mode="json")
         arguments: dict[str, Any] = {
             "question": (
                 "Please sign in to this chat's website in Website Access on your device, "
@@ -1118,6 +1117,13 @@ async def recover_browser_failure(
         arguments=arguments,
         raw_arguments=json.dumps(arguments),
     )
+    if needs_user:
+        # Only the runtime can mark its question. A model can choose a similar
+        # call ID or wording, including when a batch resumes after approval.
+        context.checkpoint.working_state["browser_auth_call_id"] = call.call_id
+        if wait is not None:
+            context.checkpoint.working_state["browser_auth_episode"] = episode
+            context.checkpoint.working_state["browser_auth_wait"] = wait.model_dump(mode="json")
     context.checkpoint.conversation.append(call)
     context.checkpoint.pending_tool_calls = [call.model_dump(mode="json")]
     await checkpoint(context, "browser_recovery")
@@ -1186,15 +1192,6 @@ async def prepare_browser_auth_wait(context: RunContext) -> BrowserAuthenticatio
     )
 
 
-def bind_browser_auth_question(checkpoint: RunCheckpoint, question_id: UUID) -> None:
-    raw = checkpoint.working_state.get("browser_auth_wait")
-    if raw is not None:
-        wait = BrowserAuthenticationWait.model_validate(raw)
-        checkpoint.working_state["browser_auth_wait"] = wait.model_copy(
-            update={"question_id": question_id}
-        ).model_dump(mode="json")
-
-
 async def prepare_browser_connection_question(context: RunContext) -> None:
     if (
         context.checkpoint.working_state.get("browser_access_wait") is None
@@ -1218,14 +1215,43 @@ async def prepare_browser_connection_question(context: RunContext) -> None:
     await checkpoint(context, "browser_recovery")
 
 
-async def suspend_for_browser_question(
-    context: RunContext, error: UserInputRequiredError
-) -> RunOutcome:
-    """Suspend on a runtime browser question; a sign-in pause carries ``sign_in`` (ADR-0280)."""
-    question = str(context.checkpoint.pending_tool_calls[0]["arguments"]["question"])
+async def suspend_for_question(context: RunContext, error: UserInputRequiredError) -> RunOutcome:
+    """Publish the same question and sign-in metadata on initial and resumed dispatch."""
+    pending = next(
+        (
+            call
+            for call in context.checkpoint.pending_tool_calls
+            if call.get("name") == "conversation.ask_user"
+            and isinstance(call.get("arguments"), dict)
+            and isinstance(call["arguments"].get("question"), str)
+        ),
+        None,
+    )
+    question = pending["arguments"]["question"] if pending else "The run is waiting for user input."
     state = _record_open_question(context.checkpoint, question, context.add_open_question)
-    context.checkpoint.working_state["outstanding_question_id"] = str(error.question_id)
-    bind_browser_auth_question(context.checkpoint, error.question_id)
+    working = context.checkpoint.working_state
+    working["outstanding_question_id"] = str(error.question_id)
+    suspension: dict[str, Any] = {
+        "kind": "user",
+        "question_id": str(error.question_id),
+        "invocation_id": str(error.invocation_id),
+    }
+    if pending is not None and pending["call_id"] == working.get("browser_auth_call_id"):
+        # ADR-0280: only the trusted wait identifies the login that resumes this run.
+        sign_in: dict[str, str] = {}
+        raw_wait = working.get("browser_auth_wait")
+        if raw_wait is not None:
+            wait = BrowserAuthenticationWait.model_validate(raw_wait).model_copy(
+                update={"question_id": error.question_id}
+            )
+            working["browser_auth_wait"] = wait.model_dump(mode="json")
+            sign_in["browser_profile_id"] = str(wait.profile_id)
+            if wait.resume_url is not None:
+                sign_in["origin"] = browser_origin(wait.resume_url)
+            sign_in["expires_at"] = working["browser_auth_wait"]["expires_at"]
+        if context.run.deadline_at is not None:
+            sign_in["run_deadline_at"] = context.run.deadline_at.isoformat()
+        suspension["sign_in"] = sign_in
     await _append_event(
         context,
         "context.working_state.updated",
@@ -1235,27 +1261,6 @@ async def suspend_for_browser_question(
         },
     )
     await checkpoint(context, "suspended")
-    suspension: dict[str, Any] = {
-        "kind": "user",
-        "question_id": str(error.question_id),
-        "invocation_id": str(error.invocation_id),
-    }
-    pending = context.checkpoint.pending_tool_calls[0]
-    if pending["name"] == "conversation.ask_user" and str(pending["call_id"]).startswith(
-        "browser-recovery:"
-    ):
-        # ADR-0280: the app shows a sign-in card from the trusted wait, not a question.
-        sign_in: dict[str, str] = {}
-        raw_wait = context.checkpoint.working_state.get("browser_auth_wait")
-        if raw_wait is not None:
-            wait = BrowserAuthenticationWait.model_validate(raw_wait)
-            sign_in["browser_profile_id"] = str(wait.profile_id)
-            if wait.resume_url is not None:
-                sign_in["origin"] = browser_origin(wait.resume_url)
-            sign_in["expires_at"] = wait.model_dump(mode="json")["expires_at"]
-        if context.run.deadline_at is not None:
-            sign_in["run_deadline_at"] = context.run.deadline_at.isoformat()
-        suspension["sign_in"] = sign_in
     return RunOutcome(kind=OutcomeKind.SUSPENDED, suspension=suspension)
 
 
@@ -1878,39 +1883,7 @@ async def run_loop(context: RunContext) -> RunOutcome:
                 },
             )
         except UserInputRequiredError as exc:
-            question = next(
-                (
-                    str(call.arguments.get("question"))
-                    for call in fitted_calls
-                    if call.name == "conversation.ask_user"
-                    and isinstance(call.arguments.get("question"), str)
-                ),
-                "The run is waiting for user input.",
-            )
-            updated_state = _record_open_question(
-                context.checkpoint,
-                question,
-                context.add_open_question,
-            )
-            context.checkpoint.working_state["outstanding_question_id"] = str(exc.question_id)
-            bind_browser_auth_question(context.checkpoint, exc.question_id)
-            await _append_event(
-                context,
-                "context.working_state.updated",
-                {
-                    "working_state": updated_state.model_dump(mode="json"),
-                    "source": "runtime_question",
-                },
-            )
-            await checkpoint(context, "suspended")
-            return RunOutcome(
-                kind=OutcomeKind.SUSPENDED,
-                suspension={
-                    "kind": "user",
-                    "question_id": str(exc.question_id),
-                    "invocation_id": str(exc.invocation_id),
-                },
-            )
+            return await suspend_for_question(context, exc)
         step.tool_call_count = len(results)
         await context.budgets.record_tool_usage(context.run, len(results), step=step)
         results = await with_event_sequences(context, results)
@@ -1921,7 +1894,7 @@ async def run_loop(context: RunContext) -> RunOutcome:
         try:
             await recover_browser_failure(context, step, fitted_calls, results)
         except UserInputRequiredError as exc:
-            return await suspend_for_browser_question(context, exc)
+            return await suspend_for_question(context, exc)
         orchestration_only = note_orchestration_turn(context, step, turn.tool_calls)
         await checkpoint(context, "tool_call")
         await settle_bridged_calls(context, step, refund=orchestration_only)

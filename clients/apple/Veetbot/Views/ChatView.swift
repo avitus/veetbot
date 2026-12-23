@@ -788,7 +788,8 @@ public struct ChatView: View {
             runStatus: state.runStatus,
             awaitingApproval: model.awaitingOwnerApproval,
             reasoningActive: state.reasoningActive,
-            reasoningTitle: state.reasoningTitle
+            reasoningTitle: state.reasoningTitle,
+            resumedAfterSignIn: state.resumedAfterSignIn
         )
     }
 

@@ -1992,7 +1992,7 @@ public final class ChatViewModel: ObservableObject {
             // The answer is the owner's next message, which closes the offer.
             websiteOffer = nil
             websiteOfferGeneration += 1
-            runState.begin(runID: result.runID, status: result.status)
+            runState.acceptedAnswer(questionID: prompt.questionID, runID: result.runID, status: result.status)
             try await touchSelectedHistory(lastRunID: result.runID)
             // The existing SSE connection remains open while the run is suspended.
             return true

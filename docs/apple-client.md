@@ -655,6 +655,13 @@ When a website signs the owner out during a run, the run pauses on a docked
 Sign-in needed card naming the website (ADR-0280), and the transcript shows
 "Waiting for you to sign in. See below." Sign in to that website opens the
 device sign-in, and the run continues on its own once the sign-in is verified.
+The Mac Activity panel points to the sign-in card. While the run waits for
+verification, the card offers sign-in and Stop task with no reply field.
+When the server reports `browser.authentication.resumed` for the same run
+and question, the card disappears immediately. The activity line says
+"Sign-in verified. Resuming…" until a worker claims the task, then
+"Sign-in verified. Task resumed." A saved login alone never dismisses a card.
+An accepted manual reply also clears its own card immediately.
 A pause that names no saved login offers Open Website Access instead, and a
 pause that no longer waits for a verified sign-in adds I've signed in; Stop
 task ends the run.

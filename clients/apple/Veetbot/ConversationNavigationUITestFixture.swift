@@ -1084,6 +1084,21 @@ private final class ConversationNavigationUITestURLProtocol: URLProtocol {
 
                 """
         case ("GET", "/v1/runs/\(Self.runID)/events")
+        where ProcessInfo.processInfo.arguments.contains("--ui-testing-sign-in-wait"):
+            statusCode = 200
+            body = """
+                id: 100
+                event: run.waiting_for_user
+                data: {"run_id":"\(Self.runID)","question_id":"00000000-0000-0000-0000-000000000401","suspension":{"kind":"user","sign_in":{"browser_profile_id":"00000000-0000-0000-0000-000000000402","origin":"https://example.org","expires_at":"2099-09-25T12:15:00Z"}}}
+                """ + "\n\n"
+            stagedFrames = [
+                "id: 101\nevent: browser.authentication.resumed\ndata: {\"run_id\":\"\(Self.runID)\",\"question_id\":\"00000000-0000-0000-0000-000000000401\"}\n\n",
+                "id: 102\nevent: run.claimed\ndata: {\"run_id\":\"\(Self.runID)\"}\n\n",
+                "id: 103\nevent: run.completed\ndata: {\"run_id\":\"\(Self.runID)\"}\n\n",
+            ]
+            stagedInterval = 8
+            holdOpen = true
+        case ("GET", "/v1/runs/\(Self.runID)/events")
         where ProcessInfo.processInfo.arguments.contains("--ui-testing-task-plan"):
             statusCode = 200
             body = """

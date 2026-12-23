@@ -41,6 +41,7 @@ from agent_core.adapters.browser.csv_export import observe_csv_export
 from agent_core.adapters.browser.draft_confirmation import CONFIRM_DRAFT_SCRIPT
 from agent_core.adapters.browser.extraction import EXTRACTION_SCRIPT, extracted_observation
 from agent_core.adapters.browser.page_authentication import (
+    ACCOUNT_SIGN_IN_TEXT,
     AUTHENTICATION_SCRIPT,
     CREDENTIAL_VISIBLE_SCRIPT,
     NAMED_CHALLENGE_SCRIPT,
@@ -2070,6 +2071,8 @@ class PythonPlaywrightRuntime:
         if await headings.evaluate_all(NAMED_CHALLENGE_SCRIPT, SECURITY_CHALLENGE_TEXT):
             # A later redirect cannot turn a security challenge into session evidence.
             self._security_challenge_seen = True
+            return True
+        if await headings.evaluate_all(NAMED_CHALLENGE_SCRIPT, ACCOUNT_SIGN_IN_TEXT):
             return True
         intervention = page.locator(
             f"{_CREDENTIAL_FIELDS},"

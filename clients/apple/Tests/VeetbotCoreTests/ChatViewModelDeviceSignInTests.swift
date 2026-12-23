@@ -1967,6 +1967,7 @@ import Testing
 
         #expect(delivered)
         #expect(server.routes.contains { $0.hasSuffix("/input") })
+        #expect(!model.runState.docksAttention)
     }
 
     /// Past the run's own deadline a reply could only make it fail, so none is sent.
@@ -2017,6 +2018,7 @@ import Testing
 
         #expect(delivered)
         #expect(server.routes.contains { $0.hasSuffix("/input") })
+        #expect(!model.runState.docksAttention)
     }
 
     /// A stub that accepts any run's input, so only the client can hold a reply back.

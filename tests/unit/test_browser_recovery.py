@@ -476,11 +476,14 @@ async def test_sign_in_questions_are_bounded_even_when_owner_replies_without_sig
 
 
 @pytest.mark.parametrize("during_poll", [False, True])
+@pytest.mark.parametrize("bound", [False, True])
 async def test_sign_in_after_an_approved_action_suspends_and_cancellation_never_replays(
     during_poll: bool,
+    bound: bool,
 ) -> None:
     from agent_core.domain.approvals import ApprovalResolutionType
     from agent_core.domain.browser import BrowserAction, BrowserDispatchConstraint
+    from tests.unit.test_browser_composition import PROFILE_ID, seed_browser_authority
 
     class AfterClick(FakeBrowserProvider):
         async def act(
@@ -531,7 +534,15 @@ async def test_sign_in_after_an_approved_action_suspends_and_cancellation_never_
         ) as composition,
         _client(composition) as client,
     ):
-        run_id = await composition.runs.submit("Continue my task.")
+        session_id = None
+        if bound:
+            await seed_browser_authority(composition)
+            session_id = (
+                await composition.services.sessions.create(
+                    composition.principal, "general", {}, browser_profile_id=PROFILE_ID
+                )
+            ).id
+        run_id = await composition.runs.submit("Continue my task.", session_id)
         approval = (await composition.approvals.list_pending(run_id=run_id))[0]
         await composition.approvals.resolve(approval.id, ApprovalResolutionType.APPROVE_ONCE)
         view = await client.get(f"/v1/runs/{run_id}")
@@ -540,6 +551,18 @@ async def test_sign_in_after_an_approved_action_suspends_and_cancellation_never_
             state = await uow.checkpoints.latest(run_id)
         assert state is not None
         assert [c["name"] for c in state.pending_tool_calls] == ["conversation.ask_user"]
+        events = await composition.runs.events(run_id)
+        waiting = [e for e in events if e.event_type == "run.waiting_for_user"]
+        assert len(waiting) == 1
+        sign_in = waiting[0].payload["suspension"]["sign_in"]
+        if bound:
+            assert sign_in == {
+                "browser_profile_id": str(PROFILE_ID),
+                "origin": "https://example.org",
+                "expires_at": state.working_state["browser_auth_wait"]["expires_at"],
+            }
+        else:
+            assert sign_in == {}
         async with composition.uow_factory() as uow:
             invocations = await uow.invocations.list_for_run(run_id, composition.principal)
         assert invocations[0].status is ToolInvocationStatus.UNCERTAIN
@@ -693,7 +716,8 @@ async def test_reply_is_refused_once_the_run_deadline_arrives(
     assert result.failure.reason is FailureReason.DEADLINE_EXCEEDED
 
 
-async def test_model_authored_question_carries_no_sign_in_marker() -> None:
+@pytest.mark.parametrize("call_id", ["ask", "browser-recovery:imitated"])
+async def test_model_authored_question_carries_no_sign_in_marker(call_id: str) -> None:
     """Only the runtime's own sign-in pause is marked; the model cannot claim one."""
     async with build(
         settings=load_settings({**base_environment(), "SANDBOX_MECHANISM": "fake"}),
@@ -704,7 +728,7 @@ async def test_model_authored_question_carries_no_sign_in_marker() -> None:
                         ScriptedToolCall(
                             name="conversation.ask_user",
                             arguments={"question": "Which account?"},
-                            call_id="ask",
+                            call_id=call_id,
                         )
                     ],
                     stop_reason=StopReason.TOOL_USE,

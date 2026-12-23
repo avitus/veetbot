@@ -912,6 +912,10 @@ link/button also counts as an unresolved sign-in (ADR-0316), in both ceremony
 verification and ordinary browser readiness. Remembering an account is not
 evidence of an authenticated session. Hidden controls and incidental article
 text do not trigger these checks; the checks never interact with the challenge.
+A visible heading that reads **Sign in or create account** or **Sign in or
+create an account** also interrupts automation and counts as a sign-in prompt
+during verification, even before the site asks for a password. A link or a
+paragraph with the same words does not count.
 A security interstitial in either verification browser makes the comparison
 unconfirmed, including configured-site checks. Passing a bot check alone is
 not proof of authentication; a blocked empty-session control supplies no such
@@ -2205,7 +2209,10 @@ profile generation checks invalidate old leases, approvals and grants. Uncertain
 writes retain `tool.browser.outcome_unknown` and are never automatically resent. The
 sign-in question's `run.waiting_for_user` suspension carries `sign_in`, with
 `browser_profile_id`, `origin` and `expires_at` from the trusted wait when one exists, and the
-app shows a sign-in card in place of a question card (ADR-0280).
+app shows a sign-in card in place of a question card (ADR-0280). This also
+applies when an approved action resumes or a workflow encounters the prompt.
+The runtime records the pending sign-in call ID in the checkpoint so a model's
+question cannot select the card by copying the wording or the call ID prefix.
 
 For small model budgets, retain coverage scope/version, limit flags and omission
 counts inline. Scan counters stay in the canonical artifact with
