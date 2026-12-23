@@ -2603,6 +2603,19 @@ budgets. Omitted branch fields do not change legacy definition digests; branch
 changes do. The existing catalog is unchanged and no new site recipe is activated.
 This is bounded execution construction, not broader live workflow acceptance.
 
+[ADR-0391](../adr/0391-recheck-browser-branches-before-actions.md) adds the
+action-only strict boolean `recheck_branch`. True requires a reachable action
+whose incoming paths all branch directly from observe steps with predicates
+that can be evaluated in the target window. Typed rows are excluded. Verify
+the checkpointed source, outcome and destination against the recipe. Before
+using each initial, focused or continued target observation, require the same
+positive outcome under ADR-0350's projected evidence rules. A `failed` branch
+requires its declared failure evidence again. A changed outcome, inconclusive
+evidence or inconsistent branch record stops as `unverified` without rerouting,
+approval or dispatch. Action preconditions still apply. This adds no calls
+or retries. True binds the definition. Omission and false preserve existing
+behavior and recipe identity.
+
 Under [ADR-0315](../adr/0315-bounded-workflow-target-discovery.md), an action
 step with no enabled exact role/name match follows only its current result's
 advertised `next_observe`. A closed `after` request must name a returned control;

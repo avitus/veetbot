@@ -1,3 +1,5 @@
+# ADR-0391: Reviewed actions can require the selected observe branch to hold
+# in every target window. No deployed recipe, authority or gate moves.
 # ADR-0390: Reviewed actions can require the precondition in each target
 # observation before approval. No deployed recipe, authority or gate moves.
 # ADR-0389: On 2026-12-22 the owner asked for an end to repeated approvals of

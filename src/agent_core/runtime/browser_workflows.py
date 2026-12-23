@@ -60,6 +60,7 @@ def _definition(recipe: BrowserWorkflowRecipe) -> str:
         "target_region": None,
         "precondition": None,
         "recheck_precondition": False,
+        "recheck_branch": False,
         "minimum_rows": 0,
         "maximum_rows": None,
         "distinct_by": None,
@@ -253,6 +254,36 @@ def _observation(result: ToolResultItem | None) -> BrowserObservation | None:
             except ValueError:
                 pass
     return None
+
+
+def _branch_still_matches(
+    recipe: BrowserWorkflowRecipe,
+    index: int,
+    branch: object,
+    observed: BrowserObservation,
+) -> bool:
+    """Reprove the selected edge without choosing a new route."""
+    if not isinstance(branch, dict):
+        return False
+    source = branch.get("step")
+    status = branch.get("status")
+    destination = branch.get("next_step")
+    if (
+        type(source) is not int
+        or source not in recipe.branch_sources(index)
+        or status not in ("satisfied", "failed")
+        or type(destination) is not int
+        or destination != index
+    ):
+        return False
+    read = recipe.steps[source]
+    if read.kind != "observe" or read.branches is None or read.postcondition is None:
+        return False
+    target = read.branches.satisfied if status == "satisfied" else read.branches.failed
+    return (
+        target == index
+        and browser_condition_status(observed, read.postcondition, projected=True) == status
+    )
 
 
 def _destination(
@@ -666,6 +697,15 @@ class BrowserWorkflowRunner:
                     )
                     continue
                 target_window = state["phase"] in {"before_region", "before_action"}
+                if (
+                    target_window
+                    and step.recheck_branch
+                    and not _branch_still_matches(
+                        recipe, step_index, state.get("last_branch"), observed
+                    )
+                ):
+                    await self._stop(context, state, "unverified")
+                    return None
                 if target_window and destination is not None:
                     asked = next(
                         (

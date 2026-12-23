@@ -321,6 +321,11 @@ lets a reviewed action require readiness throughout target discovery. If the
 page stops showing the expected account while the workflow looks for a
 button, the workflow stops before requesting approval or sending the action.
 
+The W4/W6 continuation in [ADR-0391](adr/0391-recheck-browser-branches-before-actions.md)
+lets a reviewed action check that the branch that selected it still applies.
+If a report becomes ready while the browser looks for the button to open it,
+the workflow can stop before asking for approval.
+
 ### Production diagnosis — 2026-10-18
 
 A read-only inspection of retained October 11–18 production records found 12
