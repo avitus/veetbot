@@ -2707,8 +2707,16 @@ private ADR-0175 verification responsibility, not a feed-text inference.
 `browser.observe@1.8.0` adds `extract.kind: articles`, retaining 1.7.0 for pinned
 runs. Index selects a visible main region; columns 0 and 1 are a bounded visible
 article excerpt and its unique visible timestamp link. Only articles intersecting
-the viewport qualify, with scope `main_document_viewport_articles`. Discovery
-retains the 8,192-source-node and 4,096-row-node ceilings. Per-article text and
+the viewport qualify, with scope `main_document_viewport_articles`. The article
+box must retain positive area after intersection with the window and the
+overflow clips of its composed ancestors, including scroll panes above the
+selected main region. Fully clipped and nested articles consume no row slot.
+Partly visible articles remain eligible. This geometric check cannot establish
+whether another element covers the article.
+
+Discovery retains the 8,192-source-node and 4,096-row-node ceilings. Checking
+the clipping ancestors spends the row budget. If the walk runs out of visits,
+omit the unchecked article and set `row_scan_limit_reached`. Per-article text and
 link walks each inspect at most 256 nodes. Excerpts retain 256 characters and
 explicit truncation; incomplete or ambiguous link walks supply no link. Hidden,
 editable, nested-article and frame content is excluded. Links must be public

@@ -357,6 +357,13 @@ It now stays out of those requests while the checkpoint retains it. Workflow
 tests also cover sign-in, duplicate post IDs, unlinked rows and truncated
 excerpts. The change adds no browser calls or approvals.
 
+The W3/W6 viewport repair checks whether a scrolling pane or another ancestor
+clips an article before counting it against the row limit. In a local Chromium
+fixture on 2026-12-23, the first three posts in the X briefing previously came
+from a collapsed pane. The briefing now starts with the three visible posts
+and excludes the collapsed content from its final request. A separate fixture
+checks that a partially visible row remains eligible as the pane scrolls.
+
 ### Production diagnosis — 2026-10-18
 
 A read-only inspection of retained October 11–18 production records found 12

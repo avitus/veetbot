@@ -181,6 +181,41 @@ EXTRACTION_SCRIPT = (
         return {text, text_truncated: truncated};
     };
     const literal = value => value === null ? null : {text: String(value), text_truncated: false};
+    const articleInViewport = article => {
+        const box = article.getBoundingClientRect();
+        let left = Math.max(0, box.left), right = Math.min(innerWidth, box.right);
+        let top = Math.max(0, box.top), bottom = Math.min(innerHeight, box.bottom);
+        if (left >= right || top >= bottom) return false;
+        // A pane can clip the whole article even when its box is inside the window.
+        // Follow slots and hosts, including scroll containers above the selected main.
+        for (let parent = composedParent(article); parent; parent = composedParent(parent)) {
+            if (result.row_nodes >= 4096) {
+                result.row_scan_limit_reached = true;
+                return false;
+            }
+            result.row_nodes++;
+            if (parent.matches('article,[role="article"]')) return false;
+            const style = getComputedStyle(parent);
+            if (style.display === 'contents' || style.display === 'inline'
+                || style.overflowX === 'visible' && style.overflowY === 'visible') continue;
+            const bounds = parent.getBoundingClientRect();
+            // Client dimensions exclude borders and scrollbars. Compare in viewport pixels.
+            if (style.overflowX !== 'visible') {
+                const scale = parent.offsetWidth ? bounds.width / parent.offsetWidth : 1;
+                const x = bounds.left + parent.clientLeft * scale;
+                left = Math.max(left, x);
+                right = Math.min(right, x + parent.clientWidth * scale);
+            }
+            if (style.overflowY !== 'visible') {
+                const scale = parent.offsetHeight ? bounds.height / parent.offsetHeight : 1;
+                const y = bounds.top + parent.clientTop * scale;
+                top = Math.max(top, y);
+                bottom = Math.min(bottom, y + parent.clientHeight * scale);
+            }
+            if (left >= right || top >= bottom) return false;
+        }
+        return true;
+    };
     const articleCells = article => {
         const excerpt = cellSummary(article, 256, true, null, true);
         let child = article.firstChild, scanned = 0;
@@ -257,9 +292,7 @@ EXTRACTION_SCRIPT = (
                         && node.matches('[role="spinbutton"],[role="searchbox"]');
             if (isRow) {
                 article = request.kind === 'articles';
-                const box = article ? node.getBoundingClientRect() : null;
-                if (article && (box.bottom <= 0 || box.top >= innerHeight
-                    || box.right <= 0 || box.left >= innerWidth)) {
+                if (article && !articleInViewport(node)) {
                     node = advance(node, source, false);
                     continue;
                 }
