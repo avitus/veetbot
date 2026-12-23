@@ -22,10 +22,11 @@ from agent_core.domain.runs import RunStatus
 from tests.unit.test_browser_composition import PROFILE_ID
 from tests.unit.test_browser_runtime_real_chromium import browsing, html
 from tests.unit.test_browser_tools import FakeBrowserProvider
-from tests.unit.test_browser_workflow_destination_recheck import recheck_catalog
+from tests.unit.test_browser_workflow_destination_recheck import recheck_catalog, target_condition
 from tests.unit.test_config import base_environment
 
 
+@pytest.mark.parametrize("check", ["destination", "precondition"])
 @pytest.mark.parametrize(
     "mode",
     [
@@ -45,6 +46,7 @@ from tests.unit.test_config import base_environment
 async def test_live_destination_recheck_preserves_approval_and_single_effect(
     monkeypatch: pytest.MonkeyPatch,
     mode: str,
+    check: str,
 ) -> None:
     effects: list[bool] = []
     focused = "region" in mode
@@ -109,6 +111,7 @@ async def test_live_destination_recheck_preserves_approval_and_single_effect(
                 "region_kind": "form",
                 "text": "Account ready Account activity Open activity",
             }
+        condition = target_condition(recipe, check)
         monkeypatch.setattr(
             bootstrap,
             "load_config_document",
@@ -226,12 +229,8 @@ async def test_live_destination_recheck_preserves_approval_and_single_effect(
             assert state["target_search"] == {"step": 1, "windows": 2}
             calls = [item for item in saved.conversation if isinstance(item, ToolCallItem)]
             assert sum(call.name == "browser.navigate" for call in calls) == 1
-            assert (
-                sum(
-                    call.arguments == {"wait_for": recipe["steps"][0]["postcondition"]}
-                    for call in calls
-                )
-                == 2
+            assert sum(call.arguments == {"wait_for": condition} for call in calls) == (
+                2 if check == "destination" else 1
             )
             assert saved.working_state["browser_workflow_report_only"]
         assert effects == ([True] if succeeded else [])

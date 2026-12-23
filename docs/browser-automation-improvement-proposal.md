@@ -316,6 +316,11 @@ lets a reviewed recipe check readiness again in the observation that returns
 the rows. If the ready marker disappears during a refresh, the workflow stops
 before choosing a branch or requesting approval. The check adds no browser calls.
 
+The W4/W6 continuation in [ADR-0390](adr/0390-recheck-browser-action-preconditions.md)
+lets a reviewed action require readiness throughout target discovery. If the
+page stops showing the expected account while the workflow looks for a
+button, the workflow stops before requesting approval or sending the action.
+
 ### Production diagnosis — 2026-10-18
 
 A read-only inspection of retained October 11–18 production records found 12

@@ -9,7 +9,7 @@ from pydantic import ValidationError
 import agent_core.bootstrap as bootstrap
 from agent_core.config import load_config_document, load_settings
 from agent_core.domain.approvals import ApprovalResolutionType
-from agent_core.domain.browser import BrowserObservation
+from agent_core.domain.browser import BrowserObservation, BrowserTextCoverage
 from agent_core.domain.browser_workflows import BrowserWorkflowRecipe, BrowserWorkflowStep
 from agent_core.domain.messages import FakeModelScript, ScriptedTurn, ToolCallItem
 from agent_core.domain.runs import RunStatus
@@ -33,6 +33,37 @@ def test_reviewed_action_accepts_a_bounded_readiness_condition() -> None:
     recipe = BrowserWorkflowRecipe.model_validate(readiness_catalog()["recipes"][0])
     assert recipe.steps[1].precondition is not None
     assert recipe.steps[1].precondition.timeout_ms == 0
+
+
+def test_precondition_recheck_binds_only_enabled_actions() -> None:
+    from agent_core.runtime.browser_workflows import _definition
+
+    recipe = readiness_catalog()["recipes"][0]
+    action = recipe["steps"][1]
+    original = _definition(BrowserWorkflowRecipe.model_validate(recipe))
+    action["recheck_precondition"] = False
+    assert _definition(BrowserWorkflowRecipe.model_validate(recipe)) == original
+    action["recheck_precondition"] = True
+    assert _definition(BrowserWorkflowRecipe.model_validate(recipe)) != original
+    with pytest.raises(ValidationError):
+        BrowserWorkflowStep.model_validate({**recipe["steps"][0], "recheck_precondition": False})
+    with pytest.raises(ValidationError):
+        BrowserWorkflowStep.model_validate({**action, "precondition": None})
+    action["precondition"]["evidence"] = {
+        "kind": "row",
+        "collection_kind": "table",
+        "fields": [{"name": "item", "type": "string", "column": 0, "value": "Ready"}],
+    }
+    BrowserWorkflowStep.model_validate({**action, "recheck_precondition": False})
+    with pytest.raises(ValidationError, match="capture-local evidence"):
+        BrowserWorkflowStep.model_validate(action)
+
+
+@pytest.mark.parametrize("value", [None, "true", 0, 1, []])
+def test_precondition_recheck_is_strict(value: object) -> None:
+    step = readiness_catalog()["recipes"][0]["steps"][1]
+    with pytest.raises(ValidationError):
+        BrowserWorkflowStep.model_validate({**step, "recheck_precondition": value})
 
 
 @pytest.mark.parametrize(
@@ -112,18 +143,39 @@ def test_capability_preflight_checks_readiness_literals() -> None:
 
 
 @pytest.mark.parametrize(
-    ("text", "status"),
+    ("text", "status", "target_text", "recheck", "destination"),
     [
-        ("Account ready", "verified"),
-        ("Pending", "unverified"),
-        ("Account unavailable", "observed_failure"),
-        ("Account ready\nAccount unavailable", "unverified"),
+        ("Account ready", "verified", None, False, False),
+        ("Pending", "unverified", None, False, False),
+        ("Account unavailable", "observed_failure", None, False, False),
+        ("Account ready\nAccount unavailable", "unverified", None, False, False),
+        ("Account ready", "verified", "Pending", False, False),
+        ("Account ready", "verified", "Account ready", True, False),
+        ("Account ready", "unverified", "Pending", True, False),
+        ("Account ready", "observed_failure", "Account unavailable", True, False),
+        ("Account ready", "unverified", "Account ready\nAccount unavailable", True, False),
+        ("Account ready", "verified", "Account ready", True, True),
+        ("Account ready", "unverified", "Pending", True, True),
     ],
 )
 async def test_only_satisfied_readiness_reaches_fresh_target_and_approval(
-    monkeypatch: pytest.MonkeyPatch, text: str, status: str
+    monkeypatch: pytest.MonkeyPatch,
+    text: str,
+    status: str,
+    target_text: str | None,
+    recheck: bool,
+    destination: bool,
 ) -> None:
     catalog = readiness_catalog()
+    navigation, action = catalog["recipes"][0]["steps"]
+    if recheck:
+        action["recheck_precondition"] = True
+    if destination:
+        navigation["postcondition"] = {
+            "evidence": {"kind": "location", "url": "https://example.org/account"},
+            "timeout_ms": 0,
+        }
+        action["recheck_destination"] = True
     monkeypatch.setattr(
         bootstrap,
         "load_config_document",
@@ -136,10 +188,22 @@ async def test_only_satisfied_readiness_reaches_fresh_target_and_approval(
 
     class Provider(FakeBrowserProvider):
         def _observation(self, url: str) -> BrowserObservation:
+            marker = text
+            if target_text is not None and self.observation_count == 2 + int(destination):
+                marker = target_text
+            if self.actions:
+                marker = "Report ready"
             return (
                 super()
                 ._observation(url)
-                .model_copy(update={"text": "Report ready" if self.actions else text})
+                .model_copy(
+                    update={
+                        "text": marker,
+                        "text_coverage": BrowserTextCoverage(
+                            scanned_nodes=1, scanned_text_characters=len(marker)
+                        ),
+                    }
+                )
             )
 
     provider = Provider()
@@ -168,13 +232,18 @@ async def test_only_satisfied_readiness_reaches_fresh_target_and_approval(
         assert state["status"] == status
         assert state["completed_steps"] == (2 if ready else 1)
         calls = [item for item in saved.conversation if isinstance(item, ToolCallItem)]
-        assert calls[1].name == "browser.observe"
-        assert calls[1].arguments == {"wait_for": catalog["recipes"][0]["steps"][1]["precondition"]}
-        assert [call.name for call in calls] == ["browser.navigate", "browser.observe"] + (
-            ["browser.observe", "browser.act"] if ready else []
+        waited = 1 + int(destination)
+        assert calls[waited].arguments == {"wait_for": action["precondition"]}
+        searched = target_text is not None or ready
+        assert [call.name for call in calls] == (
+            ["browser.navigate"]
+            + ["browser.observe"] * (waited + int(searched))
+            + ["browser.act"] * int(ready)
         )
-        if ready:
-            assert calls[2].arguments == {}
+        if searched:
+            assert calls[waited + 1].arguments == (
+                {"wait_for": navigation["postcondition"]} if destination else {}
+            )
             assert state["target_search"]["windows"] == 1
         assert saved.working_state["browser_workflow_report_only"]
     assert len(provider.actions) == int(ready)

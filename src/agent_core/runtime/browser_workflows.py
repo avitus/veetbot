@@ -59,6 +59,7 @@ def _definition(recipe: BrowserWorkflowRecipe) -> str:
         "branches": None,
         "target_region": None,
         "precondition": None,
+        "recheck_precondition": False,
         "minimum_rows": 0,
         "maximum_rows": None,
         "distinct_by": None,
@@ -111,6 +112,19 @@ def _condition(condition: BrowserCondition) -> dict[str, Any]:
             for field in evidence.get("fields", []):
                 field.pop("required", None)
     return value
+
+
+def _readiness_failure(
+    observed: BrowserObservation,
+    condition: BrowserCondition,
+    *,
+    row_scope: BrowserExtractionScope = "main_document",
+) -> Literal["observed_failure", "unverified"] | None:
+    """Recheck the preliminary wait using only the returned window's evidence."""
+    status = browser_condition_status(observed, condition, row_scope=row_scope, projected=True)
+    if status == "satisfied":
+        return None
+    return "observed_failure" if status == "failed" else "unverified"
 
 
 def _before_extract(step: BrowserWorkflowStep) -> dict[str, Any]:
@@ -651,10 +665,8 @@ class BrowserWorkflowRunner:
                         },
                     )
                     continue
-                if destination is not None and state["phase"] in {
-                    "before_region",
-                    "before_action",
-                }:
+                target_window = state["phase"] in {"before_region", "before_action"}
+                if target_window and destination is not None:
                     asked = next(
                         (
                             item.arguments
@@ -686,6 +698,13 @@ class BrowserWorkflowRunner:
                             if status == "failed" and "failure_evidence" in destination["wait_for"]
                             else "unverified",
                         )
+                        return None
+                if target_window and step.recheck_precondition:
+                    # A destination wait on this window proves only its own predicate.
+                    assert step.precondition is not None
+                    failure = _readiness_failure(observed, step.precondition)
+                    if failure is not None:
+                        await self._stop(context, state, failure)
                         return None
                 if state["phase"] == "before_region":
                     assert step.target_region is not None
@@ -790,17 +809,11 @@ class BrowserWorkflowRunner:
                     )
                     if step.recheck_readiness:
                         assert step.wait_before_extract is not None
-                        readiness_status = browser_condition_status(
-                            observed, step.wait_before_extract, row_scope=row_scope, projected=True
+                        failure = _readiness_failure(
+                            observed, step.wait_before_extract, row_scope=row_scope
                         )
-                        if readiness_status != "satisfied":
-                            await self._stop(
-                                context,
-                                state,
-                                "observed_failure"
-                                if readiness_status == "failed"
-                                else "unverified",
-                            )
+                        if failure is not None:
+                            await self._stop(context, state, failure)
                             return None
                     if not _sufficient_rows(step, extracted):
                         await self._stop(context, state, "insufficient_evidence")

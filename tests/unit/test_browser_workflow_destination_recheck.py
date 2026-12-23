@@ -1,4 +1,4 @@
-"""Later target windows need positive destination evidence in their own capture."""
+"""Later target windows need positive evidence in their own capture."""
 
 from typing import Any
 
@@ -22,6 +22,17 @@ def recheck_catalog() -> dict[str, Any]:
     catalog = navigation_catalog()
     catalog["recipes"][0]["steps"][1]["recheck_destination"] = True
     return catalog
+
+
+def target_condition(recipe: dict[str, Any], check: str) -> dict[str, Any]:
+    """Exercise the same predicate as a destination or a separate action requirement."""
+    navigation, action = recipe["steps"]
+    condition: dict[str, Any] = navigation["postcondition"]
+    if check == "precondition":
+        del action["recheck_destination"]
+        action["precondition"] = navigation.pop("postcondition")
+        action["recheck_precondition"] = True
+    return condition
 
 
 def test_reviewed_action_accepts_explicit_destination_recheck() -> None:
@@ -58,6 +69,7 @@ def test_recheck_preserves_legacy_identity_and_binds_opt_in() -> None:
     assert _definition(BrowserWorkflowRecipe.model_validate(document)) != legacy
 
 
+@pytest.mark.parametrize("check", ["destination", "precondition"])
 @pytest.mark.parametrize(
     ("mode", "expected", "windows"),
     [
@@ -83,7 +95,7 @@ def test_recheck_preserves_legacy_identity_and_binds_opt_in() -> None:
     ],
 )
 async def test_each_control_window_reproves_the_destination_before_approval(
-    monkeypatch: pytest.MonkeyPatch, mode: str, expected: str, windows: int
+    monkeypatch: pytest.MonkeyPatch, mode: str, expected: str, windows: int, check: str
 ) -> None:
     from agent_core.domain.browser import (
         BrowserElement,
@@ -93,8 +105,12 @@ async def test_each_control_window_reproves_the_destination_before_approval(
     )
 
     catalog = recheck_catalog()
-    condition = catalog["recipes"][0]["steps"][0]["postcondition"]
+    condition = target_condition(catalog["recipes"][0], check)
     clipped_url = mode.startswith("truncated_url")
+    if clipped_url and check == "precondition":
+        # The first target window is already projected. A URL at the clipping
+        # boundary cannot justify even one continuation after the preliminary wait.
+        windows = 1
     prefix_length = 4093 if mode == "truncated_url_fourbytes" else 4095
     url_prefix = "https://example.org/" + "x" * (prefix_length - len("https://example.org/"))
     if clipped_url or mode in {"location", "missing_failure_coverage"}:

@@ -38,6 +38,7 @@ class BrowserWorkflowStep(BaseModel):
     delta_y: int | None = None
     postcondition: BrowserCondition | None = None
     precondition: BrowserCondition | None = None
+    recheck_precondition: bool = Field(default=False, strict=True)
     target_region: BrowserRegionEvidence | None = None
     recheck_destination: bool = Field(default=False, strict=True)
     collection_kind: Literal["table", "list", "form"] | None = None
@@ -72,6 +73,7 @@ class BrowserWorkflowStep(BaseModel):
                 "delta_y",
                 "postcondition",
                 "precondition",
+                "recheck_precondition",
                 "target_region",
                 "recheck_destination",
             },
@@ -114,6 +116,14 @@ class BrowserWorkflowStep(BaseModel):
         elif self.kind == "act":
             if not self.role or not self.name or self.postcondition is None:
                 raise ValueError("actions require a unique semantic target and postcondition")
+            if self.recheck_precondition:
+                if self.precondition is None:
+                    raise ValueError("rechecking action readiness requires a precondition")
+                if (
+                    self.precondition.evidence is not None
+                    and self.precondition.evidence.kind == "row"
+                ):
+                    raise ValueError("precondition rechecks require capture-local evidence")
             BrowserAction.model_validate(
                 {
                     "kind": self.action,

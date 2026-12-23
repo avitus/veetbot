@@ -2431,6 +2431,19 @@ authorization: actual dispatch still uses fresh target and revision checks.
 Pinned-capability preflight validates the readiness arguments, and omitted
 preconditions preserve existing recipe identities. No deployed recipe changes.
 
+[ADR-0390](../adr/0390-recheck-browser-action-preconditions.md) adds the
+action-only strict boolean `recheck_precondition`. True requires an existing
+`precondition` and binds the recipe definition. Omission or false preserves
+legacy behavior and identity. After the preliminary wait, check the condition
+against each target observation before selecting a region, requesting another
+window or proposing an action. Apply ADR-0350's projected evidence rules to
+the current window. A marker outside that window cannot satisfy the check.
+Typed-row conditions require a separate capture and are excluded for this
+option. Any navigation destination check runs first and remains independent.
+Declared failure alone stops as `observed_failure`. Missing, conflicting or
+ambiguous evidence stops as `unverified`. This adds no reads, retries or
+authority and leaves post-dispatch reconciliation unchanged.
+
 A successful, uninterrupted same-origin result with a declared positive failure
 condition ends an unbranched observe/action step as `observed_failure`, including
 read-only reconciliation after response loss. An action response already carrying
