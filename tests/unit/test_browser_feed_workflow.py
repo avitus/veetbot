@@ -990,6 +990,10 @@ async def test_cancelling_during_feed_read_stops_before_scroll() -> None:
         "https://other.example/author/status/1",
         "https://x.com/author",
         "https://x.com/author/status/1?token=secret",
+        "https://x.com/author/status/1?",
+        "https://x.com/author/status/1#",
+        "https://x.com/author/status/1\n2",
+        " https://x.com/author/status/1",
         "https://" + "fixture:fixture@x.com/author/status/1",
     ],
 )
@@ -1021,6 +1025,26 @@ async def test_malformed_or_non_post_links_never_count_as_feed_evidence(url: str
         update={"extraction": extracted.model_copy(update={"rows": (row,)})}
     )
     assert post_ids(observed) == []
+
+
+async def test_feed_rejects_a_link_value_that_disagrees_with_the_extracted_url() -> None:
+    from agent_core.runtime.browser_feed import FIELDS, post_ids
+
+    observed = await FeedProvider().extract(
+        BrowserExtractionRequest.model_validate(
+            {"kind": "articles", "expected_revision": "before", "fields": FIELDS, "row_limit": 3}
+        )
+    )
+    extracted = observed.extraction
+    assert extracted is not None
+    first, *rest = extracted.rows
+    excerpt, link = first.cells
+    changed = link.model_copy(update={"value": "https://x.com/other/status/999"})
+    row = first.model_copy(update={"cells": (excerpt, changed)})
+    observed = observed.model_copy(
+        update={"extraction": extracted.model_copy(update={"rows": (row, *rest)})}
+    )
+    assert post_ids(observed) == ["101", "102"]
 
 
 @pytest.mark.parametrize("change", ["legacy", "mixed", "selector", "oversized", "foreign_revision"])

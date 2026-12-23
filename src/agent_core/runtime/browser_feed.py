@@ -7,7 +7,6 @@ import re
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from typing import Any
-from urllib.parse import urlsplit
 
 from agent_core.domain.browser import BrowserObservation
 from agent_core.domain.browser_workflows import BrowserWorkflowStep
@@ -32,20 +31,9 @@ class _FeedWindow:
 
 
 def _post_id(url: str) -> str | None:
-    try:
-        parsed = urlsplit(url)
-    except ValueError:
-        return None
-    match = re.fullmatch(r"/[A-Za-z0-9_]{1,15}/status/([0-9]{1,25})", parsed.path)
-    if (
-        parsed.scheme == "https"
-        and parsed.netloc == "x.com"
-        and not parsed.query
-        and not parsed.fragment
-        and match
-    ):
-        return match.group(1)
-    return None
+    # Match the serialized link without stripping whitespace or empty URL components.
+    match = re.fullmatch(r"https://x\.com/[A-Za-z0-9_]{1,15}/status/([0-9]{1,25})", url)
+    return match.group(1) if match else None
 
 
 def _feed_window(observed: BrowserObservation) -> _FeedWindow:
@@ -64,8 +52,8 @@ def _feed_window(observed: BrowserObservation) -> _FeedWindow:
         ):
             continue
         post_id = None
-        if link is not None and link.status == "present" and isinstance(link.value, str):
-            post_id = _post_id(link.value)
+        if link is not None and link.status == "present" and link.value == link.text:
+            post_id = _post_id(link.text)
         digest = hashlib.sha256(excerpt.text.encode()).hexdigest()[:16]
         window.digests.append(digest)
         if post_id is None:

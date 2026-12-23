@@ -343,6 +343,13 @@ The repair reduced follow-up observations from ten to one and retained the
 three previously linked posts. A successful final extraction brought the
 sample to six. Both cases reported the uncertain scroll without replaying it.
 
+The W3/W6 article extraction repair checks where timestamp links resolve
+before counting them as feed evidence. In a local Chromium fixture on
+2026-12-22, a page set a different origin as its base. The briefing previously
+reported a verified sample from relative links that led off-site. It now
+reports insufficient evidence and retains no post IDs from those links.
+Different spellings of the same eligible destination still supply one link.
+
 ### Production diagnosis — 2026-10-18
 
 A read-only inspection of retained October 11–18 production records found 12

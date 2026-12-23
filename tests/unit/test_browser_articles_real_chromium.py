@@ -51,8 +51,15 @@ async def test_article_extraction_pairs_visible_excerpt_with_its_timestamp_link(
     "content",
     [
         '<a href="https://elsewhere.test/author/status/1"><time>1h</time></a>',
+        '<a href="https://reader@site.test/author/status/1"><time>1h</time></a>',
         '<a href="/author/status/1?secret=CANARY"><time>1h</time></a>',
         '<a href="/author/status/1#CANARY"><time>1h</time></a>',
+        '<a href="/author/status/1?"><time>1h</time></a>',
+        '<a href="/author/status/1#"><time>1h</time></a>',
+        '<a href=""><time>1h</time></a>',
+        '<base href="https://elsewhere.test/"><a href="/author/status/1"><time>1h</time></a>',
+        '<a href="/author/status/1"><time>1h</time></a>'
+        '<a href="https://elsewhere.test/other/status/2"><time>2h</time></a>',
         '<a href="javascript:alert(1)"><time>1h</time></a>',
         '<a href="/author/status/1" hidden><time>1h</time></a>',
         '<div contenteditable><a href="/author/status/1"><time>1h</time></a></div>',
@@ -82,6 +89,41 @@ async def test_article_links_must_be_visible_unique_and_on_the_current_origin(co
         assert len(observed.extraction.rows) == 1
         assert observed.extraction.rows[0].cells[1].status == "missing"
         assert not observed.extraction.rows[0].schema_valid
+
+
+@pytest.mark.parametrize(
+    "base,first_link,second_link",
+    [
+        ("/author/", "status/123", "/author/status/123"),
+        (
+            "https://elsewhere.test/",
+            "https://site.test/author/status/123",
+            "//site.test/author/status/123",
+        ),
+    ],
+)
+async def test_article_timestamps_resolve_against_the_document_base_before_deduplication(
+    base: str, first_link: str, second_link: str
+) -> None:
+    async def home(request: Request) -> Response:
+        del request
+        return html(
+            f'<base href="{base}"><main><article>Visible excerpt'
+            f'<a href="{first_link}"><time>1h</time></a>'
+            f'<a href="{second_link}"><time>1h</time></a></article></main>'
+        )
+
+    async with browsing([Route("/home", home)]) as (site, runtime):
+        first = await runtime.navigate(site.url("/home"))
+        observed = await runtime.extract(
+            BrowserExtractionRequest(
+                expected_revision=first.revision,
+                kind="articles",
+                fields=[BrowserExtractionField(name="url", column=1, type="string")],
+            )
+        )
+        assert observed.extraction is not None
+        assert observed.extraction.rows[0].cells[0].value == site.url("/author/status/123")
 
 
 async def test_articles_exclude_offscreen_and_nested_posts_and_label_clipped_excerpts() -> None:
@@ -144,7 +186,9 @@ async def test_incomplete_article_link_scan_cannot_claim_a_unique_permalink() ->
         assert observed.extraction.rows[0].cells[0].status == "missing"
 
 
-@pytest.mark.parametrize("mode", ["delayed", "unlinked", "changing_time", "lost", "lost_stale"])
+@pytest.mark.parametrize(
+    "mode", ["delayed", "unlinked", "changing_time", "lost", "lost_stale", "foreign_base"]
+)
 async def test_real_personal_feed_workflow_reads_scrolls_and_finishes_without_writes(
     mode: str,
 ) -> None:
@@ -187,8 +231,9 @@ async def test_real_personal_feed_workflow_reads_scrolls_and_finishes_without_wr
 
     async def home(request: Request) -> Response:
         del request
+        base = '<base href="https://elsewhere.test/">' if mode == "foreign_base" else ""
         return html(
-            '<button aria-label="Account menu" style="position:fixed;bottom:5px">'
+            base + '<button aria-label="Account menu" style="position:fixed;bottom:5px">'
             "Fixture Owner @fixture</button><main><h1>Your Home Timeline</h1>"
             '<div id="posts">Loading</div></main>',
             script='setTimeout(()=>document.getElementById("posts").innerHTML='
@@ -270,6 +315,11 @@ async def test_real_personal_feed_workflow_reads_scrolls_and_finishes_without_wr
                     assert state["status"] == "uncertain_scroll"
                     assert len(state["feed"]["post_ids"]) == (6 if mode == "lost" else 3)
                     assert state["feed"]["retries"] == 0
+                elif mode == "foreign_base":
+                    assert state["status"] == "insufficient_evidence"
+                    assert state["feed"]["post_ids"] == []
+                    assert state["feed"]["evidence_call_ids"] == []
+                    assert 1 <= len(provider.actions) <= 3
                 else:
                     assert state["status"] == "insufficient_evidence"
                     assert state["feed"]["post_ids"] == (["123"] if mode == "changing_time" else [])

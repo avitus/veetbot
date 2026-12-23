@@ -2692,15 +2692,21 @@ link walks each inspect at most 256 nodes. Excerpts retain 256 characters and
 explicit truncation; incomplete or ambiguous link walks supply no link. Hidden,
 editable, nested-article and frame content is excluded. Links must be public
 HTTPS on the document origin, without credentials, query or fragment. They are
-source evidence, not navigation/action authority or verified dates. Existing
-revision, row, byte, output-admission, trust and atomic-cleanup contracts apply.
+resolved against the anchor's document base before checking the origin and
+comparing destinations. Visible timestamp links must agree on one eligible
+URL. A blank or rejected destination, including an empty query or fragment,
+leaves the excerpt unlinked. Links supply no navigation or action authority
+and do not verify dates. Existing revision, row, byte, output-admission,
+trust and atomic-cleanup contracts apply.
 
 The finite `collect_feed` step is restricted to an X home navigation followed by
 collection; it cannot mix other actions into that recipe. It seeks six distinct
 linked excerpts from at most four windows of three articles, accepting explicitly
 partial excerpts but never missing/invalid links. Exact home location and X post
-URL structure are mandatory; post IDs deduplicate evidence. Up to six empty or
-stale-read retries wait one second and recheck bounds before dispatch. A home
+URL structure are mandatory. The extracted URL text and string value must
+agree exactly, without trimming or removing URL components. Post IDs
+deduplicate evidence. Up to six empty or stale-read retries wait one second
+and recheck bounds before dispatch. A home
 navigation that only timed out is repeated at most twice, likewise bounded: the
 first call also acquires and verifies the signed-in browser, which can leave the
 page load too little of its allowance. A repeat joins the browser the call
