@@ -2705,10 +2705,17 @@ navigation that only timed out is repeated at most twice, likewise bounded: the
 first call also acquires and verifies the signed-in browser, which can leave the
 page load too little of its allowance. A repeat joins the browser the call
 before it was starting (ADR-0387). Exhausted startup recovery stays final.
-The empty home shell cannot complete collection. A window of only unseen unlinked articles
-(an ad, or an incomplete or ambiguous link walk) is scrolled past, never reread;
-excerpt digests recognize it. Repeated content ends with an explicit
-insufficient-evidence result. At most three bounded scrolls use one unique fresh
+The empty home shell cannot complete collection. Only an extraction with no
+usable excerpts can spend an empty-window retry. A linked post counts as
+progress only when its post ID is new, even if its timestamp or text changes.
+An unlinked article (an ad, or an incomplete or ambiguous link walk) can
+justify scrolling past it when its excerpt has not appeared before. Retain
+the bounded excerpt digests for both kinds of rows so a lost link alone
+cannot make a post new. A nonempty window with neither kind of progress
+stops immediately as `insufficient_evidence`. Only this stop tells the
+briefing that the visible feed repeated. A previously unlinked excerpt can
+still supply evidence when a qualifying new post ID appears.
+At most three bounded scrolls use one unique fresh
 Account menu control as an anchor, through normal policy and effect accounting.
 A lost scroll response permits read-only collection followed by an uncertain
 stop, never another scroll. Authentication uses verified same-run resumption;

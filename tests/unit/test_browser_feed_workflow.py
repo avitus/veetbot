@@ -211,6 +211,8 @@ async def test_briefing_waits_for_posts_collects_links_and_reports_without_promp
 
 @pytest.mark.parametrize("problem", ["empty", "repeated", "ambiguous", "redirect", "lost_scroll"])
 async def test_feed_failures_stop_bounded_without_mutation_replay(problem: str) -> None:
+    from agent_core.runtime.browser_feed import feed_report_control
+
     class Provider(FeedProvider):
         def _observation(self, url: str) -> BrowserObservation:
             observed = super()._observation(url)
@@ -256,6 +258,7 @@ async def test_feed_failures_stop_bounded_without_mutation_replay(problem: str) 
             else "insufficient_evidence"
         )
         assert provider.reads <= 7
+        assert ("feed repeated" in feed_report_control(state)) == (problem == "repeated")
         assert len(provider.actions) == int(problem in {"repeated", "lost_scroll"})
         assert not await app.approvals.list_pending(run_id=run_id)
 
@@ -317,6 +320,8 @@ async def test_unlinked_top_post_is_scrolled_past_instead_of_reread() -> None:
 
 
 async def test_unlinked_window_that_never_moves_stops_bounded() -> None:
+    from agent_core.runtime.browser_feed import feed_report_control
+
     provider = UnlinkedTopProvider(stuck=True)
     async with feed_app(provider) as app:
         session = await app.services.sessions.create(
@@ -331,7 +336,91 @@ async def test_unlinked_window_that_never_moves_stops_bounded() -> None:
         assert state["status"] == "insufficient_evidence"
         assert state["feed"]["post_ids"] == []
         assert len(provider.actions) == 1
-        assert provider.reads <= 8
+        assert provider.reads == 2
+        assert state["feed"]["retries"] == 0
+        assert state["feed"]["windows"] == 2
+        assert "feed repeated" in feed_report_control(state)
+
+
+@pytest.mark.parametrize(
+    "mode,reads,scrolls,retries,ids",
+    [
+        ("changed_time", 2, 1, 0, ["100"]),
+        ("lost_link", 2, 1, 0, ["100"]),
+        ("empty_then_repeat", 3, 1, 1, ["100"]),
+        ("mixed_repeat", 2, 1, 0, ["100"]),
+        ("mixed_new", 3, 2, 0, ["100"]),
+        ("gained_link", 3, 2, 0, ["100"]),
+        ("new_id", 3, 2, 0, ["100", "101"]),
+    ],
+)
+async def test_feed_progress_uses_linked_ids_and_unlinked_excerpts(
+    mode: str,
+    reads: int,
+    scrolls: int,
+    retries: int,
+    ids: list[str],
+) -> None:
+    """Only a fresh post ID or a new unlinked excerpt merits another scroll."""
+    from agent_core.adapters.browser.extraction import extracted_observation
+    from agent_core.runtime.browser_feed import feed_report_control
+
+    class Provider(FeedProvider):
+        async def extract(self, request: BrowserExtractionRequest) -> BrowserObservation:
+            self.reads += 1
+            observed = await self.observe()
+            first = self.reads == 1
+            age = self.reads if mode in {"changed_time", "mixed_repeat", "mixed_new"} else 1
+            post_id = 101 if mode == "new_id" and not first else 100
+            linked = not ((mode == "gained_link" and first) or (mode == "lost_link" and not first))
+            rows = [
+                [
+                    {"text": f"Post {age}m", "text_truncated": False},
+                    {"text": f"https://x.com/author/status/{post_id}", "text_truncated": False}
+                    if linked
+                    else None,
+                ]
+            ]
+            if mode == "mixed_repeat" or (mode == "mixed_new" and not first):
+                rows.append([{"text": "Unlinked ad", "text_truncated": False}, None])
+            if mode == "empty_then_repeat" and self.reads == 2:
+                rows = []
+            raw = {
+                "status": "extracted",
+                "source_name": "Home",
+                "rows": rows,
+                "source_nodes": 2,
+                "source_scan_limit_reached": False,
+                "row_nodes": len(rows),
+                "row_scan_limit_reached": False,
+                "omitted_rows": 0,
+            }
+            result = extracted_observation(raw, request, observed.revision)
+            return observed.model_copy(update={"extraction": result})
+
+    provider = Provider()
+    async with feed_app(provider) as app:
+        session = await app.services.sessions.create(
+            app.principal, "general", {}, browser_profile_id=PROFILE_ID
+        )
+        run_id = await app.runs.submit(INTENT, session.id)
+        assert (await app.runs.get(run_id)).status is RunStatus.COMPLETED
+        async with app.uow_factory() as uow:
+            checkpoint = await uow.checkpoints.latest(run_id)
+        assert checkpoint is not None
+        state = checkpoint.working_state["browser_workflow"]
+        assert state["status"] == "insufficient_evidence"
+        assert provider.reads == reads
+        assert len(provider.actions) == scrolls
+        assert state["feed"]["retries"] == retries
+        assert state["feed"]["windows"] == reads - retries
+        assert state["feed"]["post_ids"] == ids
+        assert len(state["feed"]["evidence_call_ids"]) == len(ids)
+        report = feed_report_control(state)
+        assert "feed repeated" in report
+        assert "Unlinked ad" not in report and "Post 1m" not in report
+        assert checkpoint.working_state["browser_workflow_report_only"]
+        assert not await app.approvals.list_pending(run_id=run_id)
 
 
 class SlowStartProvider(FeedProvider):

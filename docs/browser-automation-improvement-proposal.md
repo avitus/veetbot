@@ -326,6 +326,16 @@ lets a reviewed action check that the branch that selected it still applies.
 If a report becomes ready while the browser looks for the button to open it,
 the workflow can stop before asking for approval.
 
+The W4/W6 progress repair for the reviewed X briefing distinguishes an empty
+feed from a repeated window. An unchanged unlinked post no longer spends
+six empty-page retries. A changing timestamp on a known post no longer
+justifies further scrolling. New linked posts still count toward the six-post
+minimum, and a new unlinked article can still be scrolled past.
+In local Chromium fixtures on 2026-12-22, the stuck unlinked case dropped
+from eight extractions to two and the changing timestamp case from four to
+two. Both stopped with insufficient evidence after one scroll. A delayed
+feed still reached six linked posts. These fixtures used a local site.
+
 ### Production diagnosis — 2026-10-18
 
 A read-only inspection of retained October 11–18 production records found 12

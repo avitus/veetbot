@@ -144,7 +144,10 @@ async def test_incomplete_article_link_scan_cannot_claim_a_unique_permalink() ->
         assert observed.extraction.rows[0].cells[0].status == "missing"
 
 
-async def test_real_personal_feed_workflow_reads_scrolls_and_finishes_without_writes() -> None:
+@pytest.mark.parametrize("mode", ["delayed", "unlinked", "changing_time"])
+async def test_real_personal_feed_workflow_reads_scrolls_and_finishes_without_writes(
+    mode: str,
+) -> None:
     import json
 
     from starlette.applications import Starlette
@@ -177,6 +180,10 @@ async def test_real_personal_feed_workflow_reads_scrolls_and_finishes_without_wr
         for i in range(16)
     )
 
+    if mode != "delayed":
+        link = '<a href="/author/status/123"><time>1m</time></a>' if mode == "changing_time" else ""
+        posts = f'<article style="height:5000px">A tall post{link}</article>'
+
     async def home(request: Request) -> Response:
         del request
         return html(
@@ -185,7 +192,7 @@ async def test_real_personal_feed_workflow_reads_scrolls_and_finishes_without_wr
             '<div id="posts">Loading</div></main>',
             script='setTimeout(()=>document.getElementById("posts").innerHTML='
             + json.dumps(posts)
-            + ",1500);",
+            + (",1500);" if mode == "delayed" else ",0);"),
         )
 
     async def effect(request: Request) -> Response:
@@ -215,6 +222,12 @@ async def test_real_personal_feed_workflow_reads_scrolls_and_finishes_without_wr
 
             async def extract(self, request: BrowserExtractionRequest) -> BrowserObservation:
                 self.reads += 1
+                if mode == "changing_time" and self.actions:
+                    await (
+                        runtime._current_page()
+                        .locator("time")
+                        .evaluate("(node, age) => node.textContent = age", f"{self.reads}m")
+                    )
                 return await runtime.extract(request)
 
             async def act(
@@ -236,9 +249,17 @@ async def test_real_personal_feed_workflow_reads_scrolls_and_finishes_without_wr
                 assert result.status is RunStatus.COMPLETED
                 assert checkpoint is not None
                 state = checkpoint.working_state["browser_workflow"]
-                assert state["status"] == "verified", state.get("feed")
-                assert len(state["feed"]["post_ids"]) >= 6
-                assert 1 <= len(provider.actions) <= 3
+                if mode == "delayed":
+                    assert state["status"] == "verified", state.get("feed")
+                    assert len(state["feed"]["post_ids"]) >= 6
+                    assert 1 <= len(provider.actions) <= 3
+                else:
+                    assert state["status"] == "insufficient_evidence"
+                    assert state["feed"]["post_ids"] == (["123"] if mode == "changing_time" else [])
+                    assert provider.reads == 2
+                    assert len(provider.actions) == 1
+                    assert state["feed"]["retries"] == 0
+                    assert state["feed"]["windows"] == 2
                 assert not await app.approvals.list_pending(run_id=run_id)
                 assert effects == []
         finally:

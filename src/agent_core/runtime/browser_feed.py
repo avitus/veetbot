@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import re
 from collections.abc import Awaitable, Callable
+from dataclasses import dataclass, field
 from typing import Any
 from urllib.parse import urlsplit
 
@@ -23,51 +24,59 @@ FIELDS = [
 ]
 
 
-def post_ids(observed: BrowserObservation) -> list[str]:
-    """Count only same-row visible excerpts and exact X timestamp links."""
+@dataclass
+class _FeedWindow:
+    post_ids: list[str] = field(default_factory=list)
+    digests: list[str] = field(default_factory=list)
+    unlinked: set[str] = field(default_factory=set)
+
+
+def _post_id(url: str) -> str | None:
+    try:
+        parsed = urlsplit(url)
+    except ValueError:
+        return None
+    match = re.fullmatch(r"/[A-Za-z0-9_]{1,15}/status/([0-9]{1,25})", parsed.path)
+    if (
+        parsed.scheme == "https"
+        and parsed.netloc == "x.com"
+        and not parsed.query
+        and not parsed.fragment
+        and match
+    ):
+        return match.group(1)
+    return None
+
+
+def _feed_window(observed: BrowserObservation) -> _FeedWindow:
+    """Classify each visible excerpt by its own qualifying timestamp link."""
+    window = _FeedWindow()
     extracted = observed.extraction
     if extracted is None or extracted.kind != "articles" or extracted.status != "extracted":
-        return []
-    found = []
+        return window
     for row in extracted.rows:
         cells = {cell.field: cell for cell in row.cells}
         excerpt, link = cells.get("excerpt"), cells.get("url")
         if (
             excerpt is None
-            or link is None
             or excerpt.status not in {"present", "truncated"}
             or not excerpt.text.strip()
-            or link.status != "present"
-            or not isinstance(link.value, str)
         ):
             continue
-        try:
-            parsed = urlsplit(link.value)
-        except ValueError:
-            continue
-        match = re.fullmatch(r"/[A-Za-z0-9_]{1,15}/status/([0-9]{1,25})", parsed.path)
-        if (
-            parsed.scheme == "https"
-            and parsed.netloc == "x.com"
-            and not parsed.query
-            and not parsed.fragment
-            and match
-        ):
-            found.append(match.group(1))
-    return found
+        post_id = None
+        if link is not None and link.status == "present" and isinstance(link.value, str):
+            post_id = _post_id(link.value)
+        digest = hashlib.sha256(excerpt.text.encode()).hexdigest()[:16]
+        window.digests.append(digest)
+        if post_id is None:
+            window.unlinked.add(digest)
+        else:
+            window.post_ids.append(post_id)
+    return window
 
 
-def row_digests(observed: BrowserObservation) -> list[str]:
-    """Fingerprint visible excerpts, linked or not, so repeated windows are recognizable."""
-    extracted = observed.extraction
-    if extracted is None or extracted.kind != "articles" or extracted.status != "extracted":
-        return []
-    found = []
-    for row in extracted.rows:
-        excerpt = next((cell for cell in row.cells if cell.field == "excerpt"), None)
-        if excerpt is not None and excerpt.text.strip():
-            found.append(hashlib.sha256(excerpt.text.encode()).hexdigest()[:16])
-    return found
+def post_ids(observed: BrowserObservation) -> list[str]:
+    return _feed_window(observed).post_ids
 
 
 def _retryable_read(result: ToolResultItem | None) -> bool:
@@ -178,19 +187,21 @@ async def advance_feed(
     if phase != "feed_extract":
         await stop(context, state, "insufficient_evidence")
         return
-    ids = post_ids(observed)
-    fresh = [post_id for post_id in dict.fromkeys(ids) if post_id not in feed["post_ids"]]
+    window = _feed_window(observed)
+    fresh = [
+        post_id for post_id in dict.fromkeys(window.post_ids) if post_id not in feed["post_ids"]
+    ]
     feed["post_ids"] = (feed["post_ids"] + fresh)[:12]
     if fresh:
         feed["evidence_call_ids"].append(state["call_id"])
-    # New articles without a valid link (an ad, or a tall post whose link walk is
-    # incomplete) are progress to scroll past, not an empty page to re-read.
+    # A changing timestamp on a known post cannot justify another scroll.
+    # Remember all excerpts so losing a link does not make the same text new.
     seen = feed.setdefault("row_digests", [])
-    unseen = [digest for digest in dict.fromkeys(row_digests(observed)) if digest not in seen]
-    feed["row_digests"] = (seen + unseen)[-24:]
+    progressed = bool(fresh or window.unlinked.difference(seen))
+    feed["row_digests"] = list(dict.fromkeys(seen + window.digests))[-24:]
     if feed["uncertain_scroll"]:
         await stop(context, state, "uncertain_scroll")
-    elif not ids and not unseen and feed["retries"] < 6:
+    elif not window.digests and feed["retries"] < 6:
         feed["retries"] += 1
         await context.clock.sleep(1)
         await queue(context, state, "feed_read", "browser.observe", {})
@@ -199,7 +210,9 @@ async def advance_feed(
         if len(feed["post_ids"]) >= 6:
             state["completed_steps"] += 1
             await stop(context, state, "verified")
-        elif not (fresh or unseen) or feed["windows"] >= 4:
+        elif not progressed or feed["windows"] >= 4:
+            if window.digests and not progressed:
+                feed["repeated_window"] = True
             await stop(context, state, "insufficient_evidence")
         else:
             await queue(context, state, "feed_before_scroll", "browser.observe", {})
@@ -221,6 +234,8 @@ def feed_report_control(state: dict[str, Any]) -> str:
     """Trusted reporting rules, without promoting any website prose to authority."""
     feed = state.get("feed", {})
     reason = STOP_REASONS.get(state["status"])
+    if state["status"] == "insufficient_evidence" and feed.get("repeated_window"):
+        reason = "the visible feed repeated without enough distinct linked posts"
     return (
         " This is the personalized X home-feed briefing. Use only the article excerpts and "
         "their same-row source links from these current-account extraction calls: "
