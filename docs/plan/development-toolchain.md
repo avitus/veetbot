@@ -232,7 +232,9 @@ browser-install   playwright install --with-deps chromium
 test-browser      required Chromium partition with content-free baseline
 test-integration  pytest -m "integration and not sandbox
                   and not browser_image"
-test-live         RUN_LIVE_MODEL_TESTS=1 pytest -m live
+test-live         three provider smokes and five synthetic recall decisions
+test-live-replay  five private local replays with the original captures
+test-people-load  controlled People benchmark on disposable PostgreSQL
 docs              mkdocs build --strict
 website-install   validated local reuse or npm ci; always npm ci in CI
 test-website      website-install, static export tests, and lint
@@ -364,7 +366,11 @@ environment. Production is unaffected; its units read
 ### Local test sandboxes
 
 Development tests run inside a local VM or container. Apple package tests use
-`scripts/run_apple_ui_macos_vm.sh make test-apple`. For Apple UI tests, run the
+`scripts/run_apple_ui_macos_vm.sh make test-apple`. Run
+`scripts/run_apple_ui_macos_vm.sh make test-apple-ios-package` to exercise
+the iOS-specific Swift package branches on an iPhone simulator. The hosted
+iPhone job runs these suites on node zero after its UI shard.
+For Apple UI tests, run the
 platform targets sequentially inside the guest to avoid nesting Tart runners:
 
 ```sh
@@ -408,6 +414,10 @@ VEETBOT_TEST_NETWORK="$test_network" VEETBOT_TEST_DATABASE_DISPOSABLE=1 \
 )
 ```
 
+To measure People recall, replace `make test-integration` in that isolated
+run with `make test-people-load`. Keep the VM idle during measurement.
+The target sets the load selector. It cannot authorize a database reset.
+
 The runner forwards the database variables only with a requested network and
 the exact disposable opt-in. The existing destructive-reset guard still checks
 that opt-in inside the container. A shared development or production database
@@ -423,12 +433,13 @@ run by a dedicated gate or platform job.
 The December 22 audit found no unconditional pytest skips or expected failures.
 The eleven source-recovery cases in `tests/contract/source_recovery_cases.py`
 run through both repository adapters. The twelve reviewed release cases below
-require explicit selection. The nightly live job can finish with skips when
-credentials are absent. Check case results before claiming provider coverage.
+require explicit selection. The nightly and manual live jobs require eight passing cases.
+A skip, missing case, empty selection or provider error fails the job.
+Private captures are selected separately in the local Linux sandbox.
 
 | Tests | When they run |
 | --- | --- |
-| Provider and typed-judgment smokes in `tests/live` | Explicit `RUN_LIVE_MODEL_TESTS=1` and credentials for the selected provider. The recall replay also requires the private capture directory and its OpenAI key. |
+| Provider and typed-judgment smokes in `tests/live` | `make test-live` sets `RUN_LIVE_MODEL_TESTS=1` and requires all three providers. Five fictional scenarios exercise the same recall assertions as the private captures. See [live test setup](https://github.com/avitus/veetbot/blob/main/tests/live/README.md). |
 | Milestone 33 reviewed release (`tests/gates/general_memory_recall_m33.py`) | Select this file explicitly and supply `VEETBOT_M33_GATE_INPUTS`. Its twelve cases verify reviewed release evidence outside routine pytest discovery. |
 | Media decoding, camera timing, clip scoring and the PostgreSQL catalog-to-render journey | FFmpeg and FFprobe. Each static and integration node verifies the SHA-256 of the pinned Linux x86-64 FFmpeg 8.1 build and checks for per-stream frame timing and MOV external-reference controls before test discovery. Ubuntu 22.04’s 4.4 package lacks both options. |
 | Native stabilization round trip and process ownership | The round trip needs Final Cut Pro and FFmpeg on the editing Mac. The process check requires macOS process birth timestamps. Linux skips both. |
@@ -436,7 +447,7 @@ credentials are absent. Check case results before claiming provider coverage.
 | PostgreSQL integration and real-browser tests | A disposable database or installed Chromium in their respective partitions. Skips count as missing browser evidence in the required lane. |
 | Native Email, Unsubscribe, Folders, and Cockpit acceptance | Xcode and the target device or VM. Six navigation cases check wide layouts and skip on an iPhone. Two hosted-board Swift tests require the built Cockpit runtime. The macOS CI job runs `make cockpit-runtime-build` before Swift tests, requires a nonempty manifest, and includes `cockpit` and the npm installer in its verification key. |
 | SVP credential persistence and deploy-identity calling permission checks | A non-root process that respects directory permissions. |
-| iOS-only branches of the Swift package tests (three composer Return-key cases, and the iOS side of a few layout and sign-in cases) | No current lane compiles these branches. The iPhone and iPad jobs run UI tests. Only macOS runs the Swift package tests. |
+| iOS-only branches of the Swift package tests | `make test-apple-ios-package` runs the composer, settings layout, device sign-in and Markdown suites on an iPhone. The macOS package suite and both simulator UI suites run separately. |
 | Owner procedure TLS floor check | An OpenSSL executable capable of serving the legacy TLS version under test. |
 | Duplicate and stale release-evidence fixtures | An artifact in the bundled evidence directory. A separate test requires a nonempty bundle. |
 
@@ -681,6 +692,9 @@ iPad destinations run concurrently without rebuilding, each with
 `-collect-test-diagnostics never`: under Xcode 27 the simulator sysdiagnose
 that ends a run with a failed or skipped case is silent for its whole
 600-second timeout, which is also CircleCI's limit for a step without output.
+The Email and Unsubscribe native acceptance tests use the same option on
+both simulators. They keep the XCTest bundles and require every selected
+case to pass without skips or expected failures.
 Both simulators finish booting, concurrently under `xcrun simctl bootstatus -b`,
 before either run starts. Xcode 27.0's xcodebuild installs the runner about four
 seconds into a boot it starts itself without waiting for SpringBoard; two cold
@@ -797,7 +811,12 @@ job runs in the nightly workflow or when a manually triggered pipeline sets
 `run_live: true`, and its absence from the pull-request path is a fact rather
 than an omission — Section 20.4 already gates live tests behind
 `RUN_LIVE_MODEL_TESTS=1`. The `live-model` CircleCI context supplies provider
-credentials without placing them in the configuration file.
+credentials only to this project on `main`, with SSH reruns disabled.
+The job publishes JUnit results in `test-results/live`. It never mounts a
+private replay directory. For local runs the Linux runner forwards only the
+provider variables needed by the exact `make test-live` or
+`make test-live-replay` invocation. The latter also mounts the explicitly
+selected capture directory read-only.
 
 Three workflow-level facts complete the definition:
 

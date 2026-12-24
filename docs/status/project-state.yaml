@@ -2025,12 +2025,23 @@ milestones:
     open_items:
     - Bind each of the thirty-six gate.people.* registry entries to an executable check; every one still points at the pending check
     - Review complete temporal/source-erasure gate coverage and worst-case initial-fence latency
-    - Bring additional People recall latency below 200 ms at p95 and repeat the controlled load test without competing jobs
     - Finish native accessibility, load/contention and signed restore verification
     - Independently reviewed labels, version-bound quality and private owner evaluation evidence
     - Private quality evaluation of the generated correspondence summaries that ADR-0126 activated ahead of it
     - Exact-head hosted CI and explicitly authorized review and production delivery evidence
     evidence:
+    - check: Isolated People load after PostgreSQL identity filtering changes on 2026-12-23
+      outcome: passed_locally
+      detail: >-
+        Two independent make test-people-load runs reseeded 10,000 people,
+        100,000 linked beliefs and one million participant links in a dedicated
+        four-vCPU ARM64 Linux VM with 8 GiB and PostgreSQL 16.16. Additional
+        recall p95 measured 158.4 and 169.3 ms against a 200 ms target.
+        Warm directory p95 measured 27.3 and 28.3 ms. Warm history p95
+        measured 9.0 and 8.1 ms. Queuing an import changed Chat p95 by
+        -5.1% and +7.4% with no provider calls. Both runs used the same
+        source snapshot and fresh synthetic data. No production claim
+        or gate promotion follows from these diagnostics.
     - check: Synthetic People load on 2026-12-23 at b7b49a7f
       outcome: pending
       detail: >-

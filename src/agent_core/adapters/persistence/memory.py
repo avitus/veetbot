@@ -1147,11 +1147,18 @@ class InMemoryApprovalRepository:
         return request.tenant_id == principal.tenant_id
 
     async def get(self, approval_id: UUID, principal: Principal) -> ApprovalRequest:
+        async with self.lock_for_suspension(approval_id, principal) as approval:
+            return approval
+
+    @asynccontextmanager
+    async def lock_for_suspension(
+        self, approval_id: UUID, principal: Principal
+    ) -> AsyncIterator[ApprovalRequest]:
         async with self._lock:
             request = self._approvals.get(approval_id)
             if request is None or not self._visible(request, principal):
                 raise NotFoundError("approval not found")
-            return request.model_copy(deep=True)
+            yield request.model_copy(deep=True)
 
     async def get_by_action(self, action_id: UUID) -> ApprovalRequest | None:
         async with self._lock:

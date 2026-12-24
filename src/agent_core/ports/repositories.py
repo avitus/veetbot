@@ -206,6 +206,10 @@ class ApprovalRepository(Protocol):
 
     async def get(self, approval_id: UUID, principal: Principal) -> ApprovalRequest: ...
 
+    def lock_for_suspension(
+        self, approval_id: UUID, principal: Principal
+    ) -> AbstractAsyncContextManager[ApprovalRequest]: ...
+
     async def get_by_action(self, action_id: UUID) -> ApprovalRequest | None: ...
 
     async def record_revalidation(

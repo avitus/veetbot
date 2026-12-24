@@ -1579,6 +1579,19 @@ release cannot serve project-table requests while the schema is parked.
 
 ## Manual rollback
 
+Use this runbook even when selecting an older release. After stopping the
+writers, it checks whether the selected worker understands both saved script
+approval states, including cleanup after an interrupted replay. A worker that
+does not understand them cannot take over while a nonterminal run has either
+handoff. Let those runs finish on a compatible release and retry. The same
+check protects the fallback if publication fails after the switch. If it
+refuses the fallback, leave services stopped. The check runs before restoring
+any pointer or image, so a reboot cannot select an incompatible fallback.
+Check the selected application and both public pointers. Correct the original
+failure and rerun the block for the compatible target to finish publication.
+Do not clear markers, repeat approved actions, or assume that switching back
+can repair decisions an older worker already left unsettled.
+
 This block does not replace or check the browser-service container. A worker and
 a browser service from different sides of the release that dropped older lease
 peers (ADR-0387, amended 2026-12-20) cannot work together. When the target is on
@@ -2019,6 +2032,11 @@ rollback_on_exit() {
     if test -n "$abandoned_id"; then
       echo "Keep services stopped. Resume the recorded rollback and verify $target_id." >&2
       status=2
+    elif ! check_script_handoffs "$previous_target"; then
+      # A boot also starts workers from current. Keep the selected release
+      # and its matching images in place if the fallback cannot take over.
+      echo "Keep services stopped. Verify the selected release before retrying with compatible script handoff support." >&2
+      status=2
     else
       rm -f -- "$app_restore" "$docs_restore" "$website_restore"
       ln -s "$previous_target" "$app_restore"
@@ -2236,6 +2254,35 @@ rollback_query() (
     | tr -d '[:space:]'
 )
 
+# Run with all writers stopped, including on the failure path where errexit is off.
+check_script_handoffs() {
+  local release_path="$1" support pending
+  support="$(cd "$release_path" && timeout --kill-after=5s 30s "$release_path/.venv/bin/python" -I - <<'PYTHON'
+from agent_core.tools import executor
+
+supported = (
+    getattr(executor, "_BRIDGE_APPROVAL", None) == "bridge_approval"
+    and getattr(executor, "_BRIDGE_REPLAY", None) == "bridge_replay"
+)
+print("compatible" if supported else "incompatible")
+PYTHON
+  )" || { echo "Cannot verify script handoff support." >&2; return 1; }
+  case "$support" in
+    compatible) return 0 ;;
+    incompatible) ;;
+    *) echo "Unknown script handoff support." >&2; return 1 ;;
+  esac
+  pending="$(rollback_query "SELECT count(*) FROM tool_invocations i JOIN runs r ON r.id = i.run_id
+    WHERE r.status NOT IN ('COMPLETED', 'FAILED', 'CANCELLED')
+      AND i.status = 'RUNNING' AND i.suspended_kind IN ('bridge_approval', 'bridge_replay');")" || {
+    echo "Cannot check active script handoffs." >&2; return 1;
+  }
+  [[ "$pending" == 0 ]] || {
+    echo "Refusing this worker. Verify and drain script handoffs on a compatible release." >&2
+    return 1
+  }
+}
+
 # Test the target mapper before stopping services. Intermediate targets can
 # recognize the Direct messages tier while still exposing sends as reads.
 delivery_compatibility="$({
@@ -2343,6 +2390,7 @@ switch_application() {
       exit 0
     fi
   fi
+  check_script_handoffs "$target" || exit 1
   if test "$delivery_compatibility" = incompatible; then
     # Discovery can change on reconnect. An old mapper cannot safely admit even
     # a Read-only connection whose last recorded catalog showed no send method.

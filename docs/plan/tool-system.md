@@ -1779,11 +1779,31 @@ approval_hold_seconds   default 300
 
 Within the hold, the bridge blocks on the approval and the script continues
 where it stopped, which preserves any local variables the script accumulated.
+For an offline `sandbox.run_code` invocation authorized without a separate
+script card, polling stops before the next poll would exceed the enclosing
+tool or requested command deadline. The bridge stops accepting work and the
+outer invocation records the pending approval before the run suspends.
+If a deadline interrupts dispatch after the inner approval commits, the
+executor uses that call's idempotency key to recover the saved wait. A timeout
+alone cannot authorize a restart. Resume rechecks authority and consumes the
+restart marker before execution. Recovery parks on the same pending card
+without starting the runner. Once replay begins, a cleanup-only reference
+retains the decision until the script settles or suspends again. A worker
+interruption then leaves the outer result uncertain and closes any missed
+decided action without allowing another restart. A timeout during policy
+revalidation cannot create a fresh restart from the same decision.
 Past it, the sandbox is torn down and the run suspends properly; when the
 approval resolves, the script is **re-executed from the beginning** and every
 call before the approval point hits deduplication and returns its recorded
 outcome. So the script pays for the approval wait once in wall-clock time and
 never in duplicated effects, subject to the determinism caveat above.
+If a restarted script misses the decided call, the pipeline closes the
+still-waiting invocation as denied with `bridge.action_not_replayed`.
+The call was not performed. Its decision cannot authorize a different call.
+The script reports the missed action unless another suspension intervenes
+or an uncertain outcome must be preserved. An already saved script that
+cannot rebuild a missing workspace file needs a fresh run. Check earlier
+effects before retrying because a new run has its own call identities.
 
 Budget accounting follows ADR-0015 point 3: an orchestration-only turn refunds
 the step and model-call budget, and the underlying calls are capped
@@ -3257,6 +3277,10 @@ schedules pin their agent version, so an existing chat keeps what it has.
   Sends, deletes and other changes stay direct. Chat can run a command from
   the script where the base instructions name `sandbox.run_command`. A change
   that needs approval holds the sandbox and reruns the script on resume.
+  The script description warns that suspension discards the workspace.
+  A replayed `workspace.write_text` result records an earlier write. It
+  cannot recreate a file. Rebuild scratch files in Python on each attempt
+  and export anything that must survive the lease as an artifact.
 
 Evaluation case 36 runs a real script through the pipeline
 ([evaluation-harness.md](evaluation-harness.md)).

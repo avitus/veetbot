@@ -64,7 +64,7 @@ Three things are deliberately not treated as evidence of absence.
     still owes. That is a smaller and better-understood hole than an
     item nobody has looked at, and it is scored separately.
 3.  **A reserved seam is not an omission** where the document says so.
-    `tool-system.md:2366` states that device tools are *"a reserved
+    `tool-system.md:2386` states that device tools are *"a reserved
     seam, not a design"*. The seam is the decision.
 
 The gate census in [milestone-map.md](milestone-map.md) was used as an
@@ -495,7 +495,7 @@ detailed-design specification covered the API layer. The only HTTP
 routes designed outside the plan were three: the two approvals reads
 at `policy-and-approvals.md:1310-1311` and the resolve at
 `policy-and-approvals.md:1365`, and one reference in
-`runtime-loop.md:1347` to `POST /runs/{id}/input` that routed to an
+`runtime-loop.md:1354` to `POST /runs/{id}/input` that routed to an
 endpoint it did not design.
 
 That matters more than it would for a milestone whose plan section was
@@ -1004,7 +1004,7 @@ That subagent count is now stale, and it is the only verdict in this
 review that later documents overtook. Re-measured against the corpus
 as it stands, five of the nine are supplied. `parent_run_id` is a
 Section 15 column at `engineering-plan.md:1824`, and the sibling join
-at `runtime-loop.md:1304` reads it. Restricted context is
+at `runtime-loop.md:1311` reads it. Restricted context is
 `context-engine.md:596`, where `runs.seed_event_sequence` is nullable
 for child runs because they *"seed from a parent's concise
 instruction rather than from session history"*, together with the
@@ -1013,7 +1013,7 @@ gets fifteen beliefs against an interactive run's forty. The
 restricted tool set is `tool-system.md:1132`: *"the registry resolves
 the child's set through `specs_for_session` with the child's
 principal, not the parent's"*. The child deadline is
-`runtime-loop.md:1312`: *"the parent's `deadline_at` is copied onto
+`runtime-loop.md:1319`: *"the parent's `deadline_at` is copied onto
 every child at creation"*. The concise return is the sibling join
 plus the `EXTERNAL_UNTRUSTED` label the returned result carries at
 `tool-system.md:1128`. Two are partial: the explicit objective has a
@@ -1595,8 +1595,8 @@ new mechanism. What it introduces beyond that is the `Device` concept
 and four named ports for capabilities that are inherently local to one
 machine, and none of the four has a contract.
 
-`tool-system.md:1796` does open a *"Device-scoped tools"* section, and
-`tool-system.md:2366` states that device tools are *"a reserved seam,
+`tool-system.md:1816` does open a *"Device-scoped tools"* section, and
+`tool-system.md:2386` states that device tools are *"a reserved seam,
 not a design"*. That is an explicit deferral rather than an oversight,
 and it is the right call for a Milestone 10-adjacent concern. What it
 left behind was a model with no home.
@@ -1636,7 +1636,7 @@ rewriting the fifteen-string grammar and the gate that asserts it,
 and the `device.` that already exists is a tool-name domain rather
 than a scope prefix. Three conflicts between Section 29 and later
 specifications are named and resolved in the specifications' favour,
-one of them the question `tool-system.md:1810` reserved by name —
+one of them the question `tool-system.md:1830` reserved by name —
 whether a device tool may be advertised in a session opened while the
 device was absent — which resolves against the pinned prefix on the
 same precedent that governs an MCP catalog change mid-session. None

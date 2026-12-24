@@ -126,6 +126,10 @@ def test_inline_progress_omits_media_and_requires_current_grant(
                                 "gap_count": 0,
                                 "version": version,
                             }
+                        else:
+                            body = response.read()
+                            assert b"Private" not in body
+                            assert version.encode() not in body
                 thread.join(2)
 
 

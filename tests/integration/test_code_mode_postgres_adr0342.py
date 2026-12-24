@@ -242,3 +242,83 @@ async def test_a_run_goes_on_after_an_approval_that_follows_a_scripts_tool_calls
         TIME_TOOL
     ) == 2
     assert run["tool_call_count"] == 6
+
+
+async def test_approval_inside_a_script_survives_the_command_deadline() -> None:
+    """The next worker resumes a held change without repeating the earlier read."""
+    saving = _script_turn(
+        "saving",
+        'tools.system_current_time(timezone="UTC")\n'
+        'tools.demo.external_write(destination="demo", content="total")\n'
+        'print("saved")',
+    )
+    assert isinstance(saving.tool_calls[0].arguments, dict)
+    saving.tool_calls[0].arguments["timeout_seconds"] = 2
+    model = FakeModelScript(
+        turns=[_script_turn("reading", 'print("read")'), saving, _final("Saved.")]
+    )
+    async with _build(model) as composition, api_client(composition) as client:
+        run_id = await _ask(client, "Read the pages and save the total.", "held-change")
+        assert await run_worker_once(composition, "held-change-start")
+        parked = (await client.get(f"/v1/runs/{run_id}")).json()
+        assert parked["status"] == RunStatus.WAITING_FOR_APPROVAL.value, parked["failure"]
+        [card] = await _pending(client, run_id)
+        assert card["tool_name"] == WRITE_TOOL
+        allowed = await client.post(
+            f"/v1/approvals/{card['id']}/resolve", json={"decision": "approve_once"}
+        )
+        assert allowed.status_code == 200, allowed.text
+        assert await run_worker_once(composition, "held-change-resume")
+        run = (await client.get(f"/v1/runs/{run_id}")).json()
+        assert run["status"] == RunStatus.COMPLETED.value, run["failure"]
+        assert await _pending(client, run_id) == []
+        frames = await _frames(client, run_id)
+
+    completed = [data for event, data in frames if event == "tool.call.completed"]
+    assert [data["name"] for data in completed] == [
+        SANDBOX_RUN_CODE_TOOL_NAME,
+        TIME_TOOL,
+        WRITE_TOOL,
+        SANDBOX_RUN_CODE_TOOL_NAME,
+    ]
+    assert completed[-1]["result_item"]["content"][0]["text"] == "saved\n"
+    assert run["tool_call_count"] == 4
+
+
+async def test_decision_before_script_park_queues_exactly_one_continuation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from agent_core.runtime import executor
+
+    saving = _script_turn(
+        "saving", 'tools.demo.external_write(destination="demo", content="total")'
+    )
+    assert isinstance(saving.tool_calls[0].arguments, dict)
+    saving.tool_calls[0].arguments["timeout_seconds"] = 2
+    model = FakeModelScript(turns=[saving, _final("Saved.")])
+    async with _build(model) as composition, api_client(composition) as client:
+        run_id = await _ask(client, "Save the total.", "decide-before-park")
+        finalize = executor.finalize
+
+        async def decide_before_park(context: Any, outcome: Any) -> Any:
+            if outcome.suspension:
+                [card] = await _pending(client, run_id)
+                decision = await client.post(
+                    f"/v1/approvals/{card['id']}/resolve", json={"decision": "approve_once"}
+                )
+                assert decision.status_code == 200, decision.text
+            return await finalize(context, outcome)
+
+        monkeypatch.setattr(executor, "finalize", decide_before_park)
+        assert await run_worker_once(composition, "first-worker")
+        assert await _pending(client, run_id) == []
+        run = (await client.get(f"/v1/runs/{run_id}")).json()
+        assert run["status"] == RunStatus.QUEUED.value, run["failure"]
+        assert await run_worker_once(composition, "resume-worker")
+        run = (await client.get(f"/v1/runs/{run_id}")).json()
+        assert run["status"] == RunStatus.COMPLETED.value, run["failure"]
+        assert not await run_worker_once(composition, "extra-worker")
+        frames = await _frames(client, run_id)
+        assert [data["name"] for event, data in frames if event == "tool.call.completed"].count(
+            WRITE_TOOL
+        ) == 1

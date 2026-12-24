@@ -1,10 +1,34 @@
 # Live tests
 
-Credentialed provider tests live here and run only through the explicit live
-CI partition.
+The nightly job runs `make test-live` on main. It calls OpenAI, Anthropic
+and TypeSafe, then sends five fictional recall requests to OpenAI using the
+current instructions and memory search schema. Each scenario permits one
+provider attempt and at most 1,200 output tokens. No search tool executes.
+The runner requires all eight named cases to pass and reports missing or
+skipped cases. CircleCI publishes the provider suite's JUnit file.
 
-`test_recall_audit_replay.py` is an opt-in diagnostic for the remaining November
-10 recall incidents. Set `RECALL_AUDIT_ROOT` to the private audit directory
+Run locally in the Linux sandbox with development credentials already in
+the environment. Supply `VEETBOT_OPENAI_KEY` (or `OPENAI_API_KEY`),
+`ANTHROPIC_API_KEY` and `TYPESAFE_API_KEY`. The sandbox wrapper forwards
+provider variables by name only for the explicit live targets.
+
+```sh
+scripts/run_in_linux_container.sh make test-live
+```
+
+## Private replays
+
+The local `make test-live-replay` target runs five additional checks from
+`test_recall_audit_replay.py` using the original November 10 inputs. It uses
+the same decision criteria as the synthetic checks. Supply only the dedicated
+audit directory. The wrapper mounts it read-only and forwards only the
+Veetbot OpenAI key.
+
+```sh
+scripts/run_in_linux_container.sh make test-live-replay
+```
+
+Set `RECALL_AUDIT_ROOT` to the private audit directory
 containing `requests/garden-explicit/*.json`, `requests/training-implicit/*.json`,
 `requests/portfolio-implicit/*.json` and `requests/mother-implicit/*.json`, and
 supply `VEETBOT_OPENAI_KEY`. Run in the local Linux sandbox with
@@ -16,8 +40,8 @@ the current defaults. The routine and comparison cases disable further tool
 calls to isolate reading from planning; the location and
 current-list cases keep tool choice available. A separate `mother-planning` case
 replays the first comparison request with tools available. Capture modification
-times must preserve request order. Missing opt-in settings skip this diagnostic;
-an incomplete supplied capture fixture fails it.
+times must preserve request order. The explicit target fails on missing settings, skipped cases
+or incomplete capture data. Ordinary collection remains safe without credentials.
 
 The checks observe a residence-directed search, explicit use of swimming, and
 a deliberate search before treating an older list as the latest complete set.

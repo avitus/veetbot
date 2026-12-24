@@ -39,7 +39,7 @@ struct VeetbotSceneRoot: View {
                     ? .dark : nil
             )
         #endif
-        #if DEBUG && os(iOS)
+        #if DEBUG && os(iOS) && !SWIFT_PACKAGE
             .transformEnvironment(\.horizontalSizeClass) { value in
                 if ProcessInfo.processInfo.arguments.contains(ConversationNavigationUITestFixture.launchArgument),
                    ProcessInfo.processInfo.environment["VEETBOT_UI_TEST_SIZE_CLASS"] == "compact" {

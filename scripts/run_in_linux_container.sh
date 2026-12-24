@@ -27,6 +27,23 @@ tar -cf - pyproject.toml uv.lock deploy/browser-test.Dockerfile \
 git_common=$(cd "$(git rev-parse --git-common-dir)" && pwd)
 # Service access is opt-in and stays inside the selected local Docker VM.
 docker_run=(docker run)
+# Only the explicit live targets receive provider credentials. Docker takes
+# values from the environment, keeping them out of process arguments.
+if [[ $# == 2 && "$1" == make && "$2" == test-live ]]; then
+  docker_run+=(-e ANTHROPIC_API_KEY -e TYPESAFE_API_KEY)
+  if [[ -n "${VEETBOT_OPENAI_KEY:-}" ]]; then
+    docker_run+=(-e VEETBOT_OPENAI_KEY)
+  else
+    docker_run+=(-e OPENAI_API_KEY)
+  fi
+elif [[ $# == 2 && "$1" == make && "$2" == test-live-replay ]]; then
+  : "${RECALL_AUDIT_ROOT:?set the private audit directory}"
+  [[ -d "$RECALL_AUDIT_ROOT/requests" && -f "$RECALL_AUDIT_ROOT/replay-criteria.json" ]] || {
+    echo "Missing audit requests or criteria" >&2
+    exit 1
+  }
+  docker_run+=(-e VEETBOT_OPENAI_KEY -e RECALL_AUDIT_ROOT=/audit -v "$RECALL_AUDIT_ROOT:/audit:ro")
+fi
 if [[ -n "${VEETBOT_TEST_NETWORK:-}" ]]; then
   docker_run+=(--network "$VEETBOT_TEST_NETWORK")
   if [[ "${VEETBOT_TEST_DATABASE_DISPOSABLE:-}" == 1 ]]; then

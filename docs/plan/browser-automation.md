@@ -1306,6 +1306,12 @@ reply in a chat a schedule started counts as their interactive chat; the
 schedule's own run does not
 ([ADR-0389](../adr/0389-contained-actions-follow-the-owners-request.md)). Only this
 constraint admits the exact inert anchor placeholders listed in the ADR.
+On `https://read.amazon.com/notebook` alone, the worker and runtime read
+bylined book selectors in context. In an inert link, “A Report on” and
+“A … Account of” in a subtitle, “Among Friends” before a subtitle, a
+parenthesized publishing imprint and the given name Bill in a byline
+describe the book. Every other word, label, dialog and target still goes
+through the consequence checks.
 The runtime also limits routed requests to GET and HEAD, blocks pings and
 checks fetch and XHR against the document fence during the action, at the
 first URL and at every redirect hop. Fetch and XHR from embedded frames
@@ -2701,8 +2707,21 @@ private ADR-0175 verification responsibility, not a feed-text inference.
 `browser.observe@1.8.0` adds `extract.kind: articles`, retaining 1.7.0 for pinned
 runs. Index selects a visible main region; columns 0 and 1 are a bounded visible
 article excerpt and its unique visible timestamp link. Only articles intersecting
-the viewport qualify, with scope `main_document_viewport_articles`. Discovery
-retains the 8,192-source-node and 4,096-row-node ceilings. Per-article text and
+the viewport qualify, with scope `main_document_viewport_articles`. The article
+box must retain positive area after intersection with the window and the
+applicable overflow clips, including scroll panes above the selected main
+region. Viewport overflow applies once. Positioned boxes can escape intermediate
+clips, and an overflow clip margin can extend a visible edge. Reflections
+on the pane or its ancestors reverse the corresponding border insets. A
+wrapper that generates no transformable box contributes no transform.
+Inline SVG groups can transform HTML inside a `foreignObject`.
+Nesting still follows all composed ancestors. Fully clipped and nested articles consume no row slot.
+Partly visible articles remain eligible. This geometric check cannot establish
+whether another element covers the article.
+
+Discovery retains the 8,192-source-node and 4,096-row-node ceilings. Checking
+the clipping ancestors spends the row budget. If the walk runs out of visits,
+omit the unchecked article and set `row_scan_limit_reached`. Per-article text and
 link walks each inspect at most 256 nodes. Excerpts retain 256 characters and
 explicit truncation; incomplete or ambiguous link walks supply no link. Hidden,
 editable, nested-article and frame content is excluded. Links must be public
