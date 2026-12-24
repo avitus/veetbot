@@ -78,9 +78,10 @@ class SandboxRunCodeTool:
         name=SANDBOX_RUN_CODE_TOOL_NAME,
         version="1.0.0",
         description=(
-            "Run isolated Python for loops, paging and joins, restarting in an empty workspace "
-            "after an approval pause. Completed calls replay results only. Rebuild scratch files "
-            "in Python. For public research use web.search and web.fetch directly. "
+            "Rebuild scratch files in Python after an approval pause because scripts restart "
+            "in an empty workspace and completed calls like workspace.write_text replay "
+            "results only. Use isolated Python for loops, paging and joins. For public "
+            "research use web.search and web.fetch directly. "
             "tools.<name>(**arguments) or tools.call(name, arguments) returns text or parsed JSON "
             "or raises ToolCallError(status, reason_code). Only printed output returns. "
             "64 calls max. No network."

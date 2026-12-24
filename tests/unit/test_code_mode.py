@@ -780,5 +780,7 @@ def test_script_tool_explains_workspace_loss_on_approval_replay() -> None:
     [summary] = index.content
     assert isinstance(summary, TextPart)
     assert "empty workspace" in summary.text and "approval pause" in summary.text
+    assert "replay results only" in summary.text
+    assert "Rebuild scratch files in Python" in summary.text
     assert "replay results only" in spec.description
     assert "Rebuild scratch files in Python" in spec.description

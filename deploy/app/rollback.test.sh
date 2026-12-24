@@ -271,6 +271,10 @@ write_stub docker '
     fi
     if [[ "${*: -1}" == *pg_stat_activity* ]]; then
       printf "%s\n" "${VEETBOT_TEST_OTHER_DB_CLIENTS:-0}"
+    elif [[ "${*: -1}" == *"FROM tool_invocations"* ]]; then
+      [[ -f "$VEETBOT_TEST_SERVICES_STOPPED" ]]
+      [[ "${*: -1}" == *bridge_approval* && "${*: -1}" == *bridge_replay* ]]
+      printf "%s\n" "${VEETBOT_TEST_PENDING_SCRIPTS:-0}"
     elif [[ "${*: -1}" == *"FROM mcp_servers"* ]]; then
       [[ -f "$VEETBOT_TEST_SERVICES_STOPPED" ]]
       python3 "$VEETBOT_TEST_OWNER_QUERY" "${*: -1}"
@@ -376,6 +380,8 @@ elif [[ "$program" == *ScriptDirectory* ]]; then
   [[ "${VEETBOT_TEST_RESTORING_SUPPORTED:-1}" == 1 ]]
 elif [[ "$program" == *EXPECTED_REVISION* ]]; then
   printf '%s\n' "${VEETBOT_TEST_TARGET_SCHEMA_COMPATIBILITY:-compatible}"
+elif [[ "$program" == *bridge_replay* ]]; then
+  printf '%s\n' "${VEETBOT_TEST_BRIDGE_COMPATIBILITY:-incompatible}"
 elif [[ "$program" == *DIRECT_MESSAGES* ]]; then
   printf '%s\n' "${VEETBOT_TEST_DELIVERY_COMPATIBILITY:-compatible}"
 elif [[ "$program" == *mcp_servers* ]]; then
@@ -398,6 +404,10 @@ chmod +x "$DEPLOY_ROOT/releases/$TARGET_ID/.venv/bin/alembic"
 cat >"$DEPLOY_ROOT/releases/$PREVIOUS_ID/.venv/bin/python" <<'STUB'
 #!/usr/bin/env bash
 program="$(cat)"
+if [[ "$program" == *bridge_replay* ]]; then
+  printf '%s\n' "${VEETBOT_TEST_PREVIOUS_BRIDGE_COMPATIBILITY:-compatible}"
+  exit
+fi
 if [[ "$program" == *ScriptDirectory* ]]; then
   [[ "${VEETBOT_TEST_PARKING_SUPPORTED:-1}" == 1 ]]
   exit
@@ -714,6 +724,35 @@ if grep -Fq 'systemctl restart' "$LOG_FILE"; then
 fi
 [[ "$(basename "$(readlink -f "$DEPLOY_ROOT/current")")" == "$PREVIOUS_ID" ]]
 : >"$LOG_FILE"
+
+# The selected worker can create a handoff before a late publication failure.
+if VEETBOT_TEST_BRIDGE_COMPATIBILITY=compatible VEETBOT_TEST_PENDING_SCRIPTS=1 \
+  VEETBOT_TEST_PREVIOUS_BRIDGE_COMPATIBILITY=incompatible VEETBOT_TEST_FAIL_DOCS_SWITCH_ONCE=1 \
+  run_rollback >"$TEST_ROOT/bridge-fallback.out" 2>&1; then
+  echo "Rollback did not report the publication failure" >&2
+  exit 1
+fi
+if [[ ! -f "$SERVICES_STOPPED" ]] || grep -Fxq "restarted release $PREVIOUS_ID" "$LOG_FILE"; then
+  echo "Rollback restarted a worker that cannot settle a script handoff" >&2
+  exit 1
+fi
+grep -Fq "script handoff" "$TEST_ROOT/bridge-fallback.out"
+grep -Fxq "restarted release $TARGET_ID" "$LOG_FILE"
+rm -f -- "$FAIL_MARKER"
+: >"$LOG_FILE"
+
+# A worker that cannot settle a saved script decision must never take ownership.
+for pending in 1 malformed; do
+  if VEETBOT_TEST_PENDING_SCRIPTS="$pending" run_rollback >"$TEST_ROOT/bridge.out" 2>&1; then
+    echo "Rollback accepted an incompatible worker with script handoffs: $pending" >&2
+    exit 1
+  fi
+  grep -Fq "script handoff" "$TEST_ROOT/bridge.out"
+  [[ ! -f "$SERVICES_STOPPED" ]]
+  [[ "$(basename "$(readlink -f "$DEPLOY_ROOT/current")")" == "$PREVIOUS_ID" ]]
+  grep -Fq "/health/ready" "$LOG_FILE"
+  : >"$LOG_FILE"
+done
 
 # Older dispatchers must never start with a live Direct messages connection.
 if VEETBOT_TEST_DELIVERY_COMPATIBILITY=incompatible run_rollback \
