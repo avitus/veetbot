@@ -50,6 +50,58 @@ _PROJECT_IMPORT = re.compile(
     re.IGNORECASE,
 )
 
+# A retrieval request alone does not authorize storage. Resolve "them" only
+# against an adjacent owner request, never a model summary or website text.
+_KINDLE_ITEMS = (
+    r"(?:all )?(?:(?:of )?(?:my|the) )?"
+    r"(?:(?:highlighted )?kindle (?:highlights|quotes|quotations)|"
+    r"(?:highlights|highlighted quotes|highlighted quotations) from (?:my )?kindle)"
+)
+_SAVE = r"(?:save|store|add|import|insert|put)"
+_DESTINATION = r"(?: (?:in|into|to) (?:(?:my|the) )?(?:database|postgres(?:ql)?))?"
+_IMPORT_TASK = (
+    rf"(?:{_SAVE} {_KINDLE_ITEMS}|"
+    rf"(?:get|retrieve|collect|fetch|download|extract) {_KINDLE_ITEMS} and {_SAVE} them)"
+    rf"{_DESTINATION}"
+)
+_REQUEST_PREFIX = r"(?:(?:can|could|would) you |i want you to )?(?:please )?"
+_KINDLE_IMPORT = re.compile(
+    rf"{_REQUEST_PREFIX}{_IMPORT_TASK}[.!?]?|"
+    rf"i (?:previously |already )?asked you to {_IMPORT_TASK}\. "
+    r"(?:please )?(?:complete|finish) (?:that|the) task[.!]?"
+)
+_SAVE_FOLLOW_UP = re.compile(rf"{_REQUEST_PREFIX}{_SAVE} them{_DESTINATION}(?: now)?[.!?]?")
+
+
+async def _requested_import(
+    uow: RepositoryUnitOfWork,
+    principal: Principal,
+    newest: EventEnvelope,
+    instruction: str,
+    arguments: dict[str, Any],
+) -> bool:
+    if _PROJECT_IMPORT.fullmatch(instruction.strip()):
+        return True
+    if arguments["table"] != "kindle_highlights":
+        return False
+    for row in arguments["rows"]:
+        for key in ("book", "quote"):
+            value = row["fields"].get(key)
+            if not isinstance(value, str) or not value.strip():
+                return False
+    if _SAVE_FOLLOW_UP.fullmatch(" ".join(instruction.lower().split())):
+        previous = await uow.events.latest_before(
+            newest.session_id, newest.sequence, "user.message.created", principal
+        )
+        if (
+            previous is None
+            or previous.actor_type != "principal"
+            or previous.actor_id != principal.principal_id
+        ):
+            return False
+        instruction = owner_message_instruction(previous.payload.get("content"))
+    return _KINDLE_IMPORT.fullmatch(" ".join(instruction.lower().split())) is not None
+
 
 def _organizing(arguments: dict[str, Any]) -> bool:
     threads = arguments.get("thread_ids")
@@ -408,7 +460,10 @@ class OwnerRequestAuthorizer:
                     turn.conversation_untrusted or action.origin_trust is not TrustLevel.USER
                 )
                 if needs_import_consent and not (
-                    reel_request or _PROJECT_IMPORT.fullmatch(instruction.strip())
+                    reel_request
+                    or await _requested_import(
+                        uow, principal, newest, instruction, action.arguments
+                    )
                 ):
                     return refused
                 if (reel_request or needs_import_consent) and any(

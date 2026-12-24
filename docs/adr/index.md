@@ -64,6 +64,7 @@ title: Architecture Decisions
 - [ADR-0389: Contained actions follow the owner's request (Proposed)](0389-contained-actions-follow-the-owners-request.md)
 - [ADR-0390: Recheck browser action preconditions during target discovery (Accepted)](0390-recheck-browser-action-preconditions.md)
 - [ADR-0391: Recheck selected browser branches before action proposals (Accepted)](0391-recheck-browser-branches-before-actions.md)
+- [ADR-0392. A requested Kindle import covers each new batch (Proposed)](0392-private-kindle-imports.md)
 
 ADRs record deliberate architectural decisions. They are canonical Markdown. A
 material architectural change requires a new ADR; requirements in the

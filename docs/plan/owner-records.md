@@ -1003,6 +1003,10 @@ existing requirement.
 with project tables alongside numeric series. Use `records.write_table` to create
 a named catalog and save keyed rows, and `records.read_table` to list catalogs,
 page through rows or read a key before correcting its fields.
+Under [ADR-0392](../adr/0392-private-kindle-imports.md), the owner's direct
+Kindle import request covers each new batch with book and quote text in
+`kindle_highlights`. A request to save them can refer to the immediately
+preceding owner instruction to import those highlights in the same chat.
 The records-enabled PostgreSQL general agent advertises both tools in its
 instructions and reaches them through `tool.call`. A new chat picks up the
 new agent version after release. The migration reserves the private

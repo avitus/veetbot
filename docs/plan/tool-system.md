@@ -3274,7 +3274,10 @@ schedules pin their agent version, so an existing chat keeps what it has.
   `web.search` calls, then issue direct `web.fetch` calls for the sources.
   The script tool's description gives the same guidance. Chat uses a script
   when computation is needed, such as paging through records to join two lists.
-  Sends, deletes and other changes stay direct. Chat can run a command from
+  For requested private imports, save new rows in small batches through
+  `records.write_table` in the collecting script while the data is available
+  ([ADR-0392](../adr/0392-private-kindle-imports.md)). Sends, deletes and
+  other changes stay direct. Chat can run a command from
   the script where the base instructions name `sandbox.run_command`. A change
   that needs approval holds the sandbox and reruns the script on resume.
   The script description warns that suspension discards the workspace.

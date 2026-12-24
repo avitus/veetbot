@@ -1309,7 +1309,8 @@ constraint admits the exact inert anchor placeholders listed in the ADR.
 On `https://read.amazon.com/notebook` alone, the worker and runtime read
 bylined book selectors in context. In an inert link, “A Report on” and
 “A … Account of” in a subtitle, “Among Friends” before a subtitle, a
-parenthesized publishing imprint and the given name Bill in a byline
+parenthesized publishing imprint, “Authorized Edition” or “Authorised Edition”
+in the title and the given name Bill in a byline
 describe the book. Every other word, label, dialog and target still goes
 through the consequence checks.
 The runtime also limits routed requests to GET and HEAD, blocks pings and

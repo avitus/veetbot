@@ -694,7 +694,9 @@ def _notebook_label(label: str) -> str:
     title, byline, author = label.partition("By:")
     if not byline or not author.strip() or not title.strip() or "By:" in author:
         return label
-    # A subtitle, a title phrase, an imprint in parentheses and a first name.
+    # An edition description cannot be an instruction to authorize something.
+    # Keep the rest of the title, including any separate command, under review.
+    title = re.sub(r"\bAuthori[zs]ed(?=\s+Edition\b)", "", title)
     title = re.sub(r"(\S:\s+A\s+)Report(?=\s+on\s+\S)", r"\1", title)
     title = re.sub(r"(\S:\s+A\s+(?:[A-Za-z]+\s+)?)Account(?=\s+of\s+\S)", r"\1", title)
     title = re.sub(r"(\bAmong\s+)Friends(?=:)", r"\1", title)
