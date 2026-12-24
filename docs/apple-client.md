@@ -1028,14 +1028,8 @@ without a note stays visible. When plain text and HTML carry the same earlier
 reply, a blank quoted line separates its paragraphs. Details present only in
 plain text stay with that reply, so its other paragraphs appear once.
 
-<!-- coderabbit-ai-generated:v1 -->
-
-<!-- coderabbit-ai-generated-section:v1:451b9d9d3cd6344d49c16e6f69b01e958280e31298977e73a54eb7fe80189bb2 -->
-
 The Apple reader renders up to 16 levels of nested quotes and shows any
 further quote markers as text.
-
-<!-- /coderabbit-ai-generated:v1 -->
 
 The reading text leaves a sender's signature out
 at every quote level; Show original still shows it, and People takes the

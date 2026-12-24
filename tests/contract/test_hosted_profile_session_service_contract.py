@@ -4349,3 +4349,169 @@ async def test_retrying_a_release_never_extends_its_hour(tmp_path: Path) -> None
     times[0] = NOW + timedelta(hours=1, seconds=1)
     sessions._names.forget_old_releases()
     assert len(sessions._names.remembered) == 0
+
+
+async def test_a_failed_start_answers_while_its_shutdown_is_stalled(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The refusal is bounded; the profile stays reserved until the browser stops."""
+    monkeypatch.setattr(sessions_module, "CLOSE_ANSWER_SECONDS", 0.05)
+    lifecycle, sessions, runtimes, _times = services(tmp_path)
+    await provision(lifecycle)
+    original_factory = sessions._runtime_factory
+    stopped = asyncio.Event()
+
+    def stalled_factory(tenant_id: str) -> Any:
+        runtime = original_factory(tenant_id)
+        original_close = runtime.close
+
+        async def refused_start(*_args: Any, **_kwargs: Any) -> None:
+            raise BrowserProviderError("tool.browser.provider_unavailable", retryable=True)
+
+        async def slow_close() -> None:
+            await stopped.wait()
+            await original_close()
+
+        runtime.start = refused_start  # type: ignore[method-assign]
+        runtime.close = slow_close  # type: ignore[method-assign]
+        return runtime
+
+    sessions._runtime_factory = stalled_factory
+    try:
+        with pytest.raises(BrowserProviderError) as failed:
+            await asyncio.wait_for(_acquire_named(sessions, NAME_A), timeout=2)
+        assert failed.value.retryable
+        assert not runtimes[0].closed
+        with pytest.raises(ConflictError):
+            await _acquire_named(sessions, NAME_B)
+    finally:
+        stopped.set()
+        await asyncio.gather(*sessions._ending_starts)
+    assert runtimes[0].closed
+    assert PROFILE_ID not in sessions._pending_acquisitions
+
+
+async def test_a_lease_that_expires_during_the_expiry_wait_is_not_joined(tmp_path: Path) -> None:
+    """The scan can outlast the lease it spared, waiting for another browser to stop."""
+    lifecycle, sessions, runtimes, times = services(tmp_path)
+    await provision(lifecycle)
+    await _acquire_named(sessions, NAME_A)
+    scan = sessions._expire
+
+    async def slow_scan(answer_by: float | None = None) -> None:
+        await scan(answer_by)
+        times[0] = NOW + timedelta(minutes=5)
+
+    sessions._expire = slow_scan  # type: ignore[method-assign]
+    with pytest.raises(BrowserProviderError) as expired:
+        await sessions.acquire(
+            PROFILE_ID,
+            principal(),
+            PROVIDER_REF,
+            run_id=RELEASED_RUN,
+            attempt_number=1,
+            deadline_at=NOW + timedelta(minutes=10),
+            acquisition_id=NAME_B,
+        )
+    assert expired.value.reason_code == "tool.browser.provider_unavailable"
+    assert expired.value.retryable
+    await asyncio.gather(*(task for _state, task, _seal in sessions._closing.values()))
+    assert runtimes[0].closed
+
+
+@pytest.mark.parametrize("ending", ["revoke", "cancel"])
+async def test_ending_a_device_check_answers_only_once_both_browsers_stop(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, ending: str
+) -> None:
+    """One of them is signed in: until both stop they count, and a retry waits for them."""
+    monkeypatch.setattr(sessions_module, "CLOSE_ANSWER_SECONDS", 0.05)
+    scenario = HandoffScenario(gate=asyncio.Event())
+    lifecycle, sessions, runtimes, _times = services(tmp_path, scenario=scenario)
+    await provision(lifecycle)
+    writes = record_writes(sessions)
+    ceremony_id, capability = await begin_device(sessions)
+    original_factory = sessions._runtime_factory
+    stopped = asyncio.Event()
+
+    def slow_to_stop(tenant_id: str) -> Any:
+        runtime = original_factory(tenant_id)
+        original_close = runtime.close
+
+        async def slow_close() -> None:
+            await stopped.wait()
+            await original_close()
+
+        runtime.close = slow_close  # type: ignore[method-assign]
+        return runtime
+
+    sessions._runtime_factory = slow_to_stop
+
+    async def end() -> None:
+        if ending == "revoke":
+            await sessions.invalidate_profile(PROFILE_ID)
+        else:
+            await sessions.cancel_authentication(ceremony_id, principal())
+
+    verifying = asyncio.create_task(
+        sessions.accept_device_session(ceremony_id, capability, device_handoff())
+    )
+    try:
+        await verification_started(scenario, verifying)
+        for _attempt in range(2):
+            with pytest.raises(BrowserProviderError) as unfinished:
+                await asyncio.wait_for(end(), timeout=2)
+            assert unfinished.value.reason_code == "tool.browser.provider_unavailable"
+            assert unfinished.value.retryable
+            assert sessions._live_browsers_locked() == 2
+            with pytest.raises(ConflictError):
+                await begin_device(sessions)
+    finally:
+        stopped.set()
+        results = await asyncio.gather(verifying, return_exceptions=True)
+    await asyncio.wait_for(end(), timeout=2)
+    assert isinstance(results[0], (CeremonyCapabilityRejected, BrowserProviderError))
+    assert [runtime.closed for runtime in runtimes] == [True, True]
+    assert sessions._live_browsers_locked() == 0
+    assert writes == []
+    assert (await begin_device(sessions))[0] != ceremony_id
+
+
+async def test_a_caller_leaving_a_device_check_never_cuts_its_shutdown_short(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(sessions_module, "CLOSE_ANSWER_SECONDS", 0.05)
+    scenario = HandoffScenario(gate=asyncio.Event())
+    lifecycle, sessions, runtimes, _times = services(tmp_path, scenario=scenario)
+    await provision(lifecycle)
+    ceremony_id, capability = await begin_device(sessions)
+    original_factory = sessions._runtime_factory
+    closing, stopped = asyncio.Event(), asyncio.Event()
+
+    def slow_to_stop(tenant_id: str) -> Any:
+        runtime = original_factory(tenant_id)
+        original_close = runtime.close
+
+        async def slow_close() -> None:
+            closing.set()
+            await stopped.wait()
+            await original_close()
+
+        runtime.close = slow_close  # type: ignore[method-assign]
+        return runtime
+
+    sessions._runtime_factory = slow_to_stop
+    verifying = asyncio.create_task(
+        sessions.accept_device_session(ceremony_id, capability, device_handoff())
+    )
+    await verification_started(scenario, verifying)
+    verifying.cancel()
+    await asyncio.wait_for(closing.wait(), timeout=2)
+    verifying.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await verifying
+    assert sessions._live_browsers_locked() == 2
+    stopped.set()
+    async with asyncio.timeout(2):
+        while sessions._live_browsers_locked():
+            await asyncio.sleep(0.001)
+    assert [runtime.closed for runtime in runtimes] == [True, True]

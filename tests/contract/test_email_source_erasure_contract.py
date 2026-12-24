@@ -35,6 +35,9 @@ async def assert_email_source_erasure(
 ) -> None:
     sid, rid, iid, aid, failed_iid = uuid4(), uuid4(), uuid4(), uuid4(), uuid4()
     belief_id, chat_sid, chat_rid, later_rid = uuid4(), uuid4(), uuid4(), uuid4()
+    followup_iid = uuid4()
+    # Only the model's response holds this, so it can be looked for anywhere.
+    paraphrase = "Paraphrased only in the response"
     metadata = {
         "email_operational": True,
         "email_account_servers": {
@@ -93,8 +96,8 @@ async def assert_email_source_erasure(
             call_id="followup",
             item_index=1,
             name="example.lookup",
-            arguments={"query": "Sensitive selected source"},
-            raw_arguments='{"query":"Sensitive selected source"}',
+            arguments={"query": paraphrase},
+            raw_arguments=json.dumps({"query": paraphrase}),
         )
         response = await uow.events.append(
             NewEvent(
@@ -105,7 +108,7 @@ async def assert_email_source_erasure(
                 payload={
                     "conversation_items": [
                         AssistantMessage(
-                            content=[TextPart(text="Sensitive selected source before a tool call")]
+                            content=[TextPart(text=f"Sensitive selected source, {paraphrase}")]
                         ).model_dump(mode="json"),
                         followup.model_dump(mode="json"),
                     ]
@@ -180,6 +183,27 @@ async def assert_email_source_erasure(
                 status=ToolInvocationStatus.FAILED,
                 raw_arguments=failed_arguments,
                 idempotency_key=str(failed_iid),
+                created_at=NOW,
+                updated_at=NOW,
+            )
+        )
+        # An ordinary tool's recorded arguments repeat what the run read.
+        await uow.invocations.create(
+            ToolInvocation(
+                id=followup_iid,
+                run_id=rid,
+                session_id=sid,
+                step_number=3,
+                call_id=followup.call_id,
+                tool_name=followup.name,
+                tool_version="1",
+                side_effect=SideEffectClass.NONE,
+                risk=RiskLevel.LOW,
+                status=ToolInvocationStatus.SUCCEEDED,
+                raw_arguments=followup.raw_arguments,
+                normalized_arguments=followup.arguments,
+                normalized_arguments_hash="b" * 64,
+                idempotency_key=str(followup_iid),
                 created_at=NOW,
                 updated_at=NOW,
             )
@@ -363,7 +387,7 @@ async def assert_email_source_erasure(
         )
         assert {k: v for k, v in counts.items() if k != "checkpoints"} == {
             "events": 2,
-            "invocations": 2,
+            "invocations": 3,
             "episodes": 0,
             "pending_artifacts": 1,
         }
@@ -398,13 +422,10 @@ async def assert_email_source_erasure(
         intermediate = next(event for event in events if event.id == response.id)
         assert intermediate.sequence == response.sequence
         assert "Sensitive selected source" not in json.dumps(intermediate.payload)
+        assert paraphrase not in json.dumps(intermediate.payload)
         for history in (await uow.history.read(sid), await uow.history.rebuild(sid)):
             cached = history.model_dump_json()
-            assert all(
-                "Sensitive selected source" not in item.model_dump_json()
-                for item in history.items
-                if item.source_event_sequence == response.sequence
-            )
+            assert paraphrase not in cached
             assert "Keep the owner's original note" in cached
             assert "Keep the other message" in cached
             [call] = [item for item in history.items if isinstance(item, ToolCallItem)]
@@ -419,14 +440,16 @@ async def assert_email_source_erasure(
         failed_invocation = await uow.invocations.find_by_idempotency_key(rid, str(failed_iid))
         assert failed_invocation is not None
         assert failed_invocation.raw_arguments == failed_arguments
+        followed = await uow.invocations.find_by_idempotency_key(rid, str(followup_iid))
+        assert followed is not None
+        assert (followed.raw_arguments, followed.normalized_arguments) == ("{}", {})
+        assert (followed.call_id, followed.tool_name) == ("followup", "example.lookup")
+        assert followed.status is ToolInvocationStatus.SUCCEEDED
+        assert followed.normalized_arguments_hash == "b" * 64
         later_checkpoint = await uow.checkpoints.latest(later_rid)
         if cached_checkpoint_is_reference:
             assert later_checkpoint is not None
-            assert all(
-                "Sensitive selected source" not in item.model_dump_json()
-                for item in later_checkpoint.conversation
-                if item.source_event_sequence == response.sequence
-            )
+            assert paraphrase not in later_checkpoint.model_dump_json()
         else:
             assert later_checkpoint is None
         assert counts["checkpoints"] == (2 if cached_checkpoint_is_reference else 3)
@@ -1195,3 +1218,105 @@ async def assert_email_working_state_erasure(factory: UnitOfWorkFactory) -> None
 async def test_memory_email_working_state_erasure() -> None:
     async with build(settings=memory_settings(), storage="memory", principal=principal()) as app:
         await assert_email_working_state_erasure(app.uow_factory)
+
+
+async def assert_unrendered_recall_keeps_later_replies(factory: UnitOfWorkFactory) -> None:
+    """A belief recall only ranked was never read, so nothing it neighbours is erased."""
+    mail_sid, mail_rid, chat_sid, ranked_rid, later_rid = (uuid4() for _ in range(5))
+    belief_id = uuid4()
+    async with factory() as uow:
+        await uow.sessions.create(
+            session().model_copy(
+                update={
+                    "id": mail_sid,
+                    "metadata": {"email_account_servers": {"work": {"read": "gmail_work_read"}}},
+                }
+            )
+        )
+        await uow.sessions.create(session().model_copy(update={"id": chat_sid}))
+        for rid, sid in ((mail_rid, mail_sid), (ranked_rid, chat_sid), (later_rid, chat_sid)):
+            await uow.runs.create(
+                run(status=RunStatus.COMPLETED).model_copy(
+                    update={"id": rid, "session_id": sid, "final_message": "Unrelated reply"}
+                )
+            )
+        source = await uow.events.append(
+            NewEvent(
+                session_id=mail_sid,
+                run_id=mail_rid,
+                event_type="tool.call.completed",
+                actor_type="runtime",
+                payload={
+                    "name": "mcp.gmail_work_read.get_thread_page",
+                    "result_item": ToolResultItem(
+                        call_id="read",
+                        content=[
+                            TextPart(
+                                text=json.dumps(
+                                    {"thread_id": "t1", "messages": [{"id": "m1", "body": "x"}]}
+                                )
+                            )
+                        ],
+                    ).model_dump(mode="json"),
+                },
+            )
+        )
+        await uow.events.append(
+            NewEvent(
+                session_id=mail_sid,
+                run_id=mail_rid,
+                event_type="memory.formed",
+                actor_type="memory",
+                payload={
+                    "belief": {
+                        "id": str(belief_id),
+                        "authority": "inferred",
+                        "source_session_id": str(mail_sid),
+                        "source_event_ids": [source.sequence],
+                        "statement": "x",
+                    }
+                },
+            )
+        )
+        for rid in (ranked_rid, later_rid):
+            asked = await uow.events.append(
+                NewEvent(
+                    session_id=chat_sid,
+                    run_id=rid,
+                    event_type="user.message.created",
+                    actor_type="principal",
+                    payload={"content": "An unrelated question"},
+                )
+            )
+            await uow.runs.set_seed_event_sequence(rid, asked.sequence)
+        kept = recalled(statement="Keep unrelated owner memory")
+        ranked = trace().model_copy(
+            update={
+                "id": uuid4(),
+                "session_id": chat_sid,
+                "run_id": ranked_rid,
+                "beliefs": [kept],
+                "rendered": "Keep unrelated owner memory",
+                "returned": [kept.belief_id],
+                "ranked_candidates": [kept.belief_id, belief_id],
+                "dropped_for_budget": [belief_id],
+            }
+        )
+        await uow.traces.record(ranked)
+    async with factory() as uow:
+        await uow.session_deletions.erase_email_source(
+            principal(), "work", "t1", frozenset({"m1"}), NOW
+        )
+    async with factory() as uow:
+        scrubbed = await uow.traces.get(ranked.id, principal())
+        assert scrubbed.ranked_candidates == [kept.belief_id]
+        assert scrubbed.dropped_for_budget == []
+        assert scrubbed.rendered == ranked.rendered
+        for rid in (ranked_rid, later_rid):
+            assert (await uow.runs.get(rid, principal())).final_message == "Unrelated reply"
+        assert (await uow.runs.get(mail_rid, principal())).final_message is None
+
+
+async def test_memory_unrendered_recall_keeps_later_replies() -> None:
+    async with build(settings=memory_settings(), storage="memory", principal=principal()) as app:
+        await assert_unrendered_recall_keeps_later_replies(app.uow_factory)

@@ -770,14 +770,6 @@ navigation, which it issues before its frame exists. The ephemeral adapter's
 headless browser denies web-created windows inside Chromium before creation,
 so a popup cannot submit while an asynchronous close is pending.
 
-<!-- coderabbit-ai-generated:v1 -->
-
-<!-- coderabbit-ai-generated-section:v1:2405510f745be325566e3253f1ac1ab750777b30959efb7ca3113de97869f234 -->
-
-<!-- coderabbit-ai-generated:v1 -->
-
-<!-- coderabbit-ai-generated-section:v1:c4351e5d26ccc10f4db2b43c0bd649d5c4284350589747c0939ccc6277f8d2c8 -->
-
 Full headed Chromium has no such switch. Both modes use native Chromium
 request interception so destinations decide CORS preflights.
 
@@ -790,10 +782,6 @@ encodings. It fulfills the response with the decoded bytes. Chromium checks
 each redirect through the origin guard. The stream does not follow redirects,
 retry failed forms, or use the browser's TLS fingerprint. The owner's device
 web view is unaffected. The policy still prevents `document.domain` relaxation.
-
-<!-- /coderabbit-ai-generated:v1 -->
-
-<!-- /coderabbit-ai-generated:v1 -->
 
 Unexpected pages retain a closure guard. Popup closure uses the
 Chromium target protocol so context interception remains active until the

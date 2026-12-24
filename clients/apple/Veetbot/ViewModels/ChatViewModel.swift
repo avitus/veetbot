@@ -494,7 +494,11 @@ public final class ChatViewModel: ObservableObject {
             let previousConfiguration = await configurationStore.load()
             let previousToken = try await tokenStore.readToken(for: previousConfiguration ?? configuration)?
                 .trimmingCharacters(in: .whitespacesAndNewlines)
-            guard let bearerToken = trimmedToken.isEmpty ? previousToken : trimmedToken,
+            // A saved bearer belongs to the address it was saved for.
+            let sameAddress = previousConfiguration?.baseURL == configuration.baseURL
+                || previousConfiguration == nil
+            let reusableToken = sameAddress ? previousToken : nil
+            guard let bearerToken = trimmedToken.isEmpty ? reusableToken : trimmedToken,
                 !bearerToken.isEmpty
             else { throw HTTPTransportError.missingToken }
             let credentialsChanged = bearerToken != previousToken
@@ -2453,7 +2457,7 @@ public final class ChatViewModel: ObservableObject {
     ) async -> URL? {
         guard let api else { return nil }
         guard let target = Self.websiteLoginTarget(websiteURL) else {
-            errorMessage = "Enter a valid HTTPS website URL without a username or password."
+            errorMessage = Self.invalidWebsiteURLMessage
             return nil
         }
         let normalizedLoginURL = target.loginURL
@@ -2579,7 +2583,7 @@ public final class ChatViewModel: ObservableObject {
         guard let target = Self.websiteLoginTarget(websiteURL),
             let startURL = URL(string: target.loginURL)
         else {
-            errorMessage = "Enter a valid HTTPS website URL without a username or password."
+            errorMessage = Self.invalidWebsiteURLMessage
             return nil
         }
         let request = DeviceSignInRequest(
@@ -3114,6 +3118,9 @@ public final class ChatViewModel: ObservableObject {
         }
     }
 
+    static let invalidWebsiteURLMessage =
+        "Enter a valid HTTPS website URL without a username or password."
+
     /// The login URL and primary origin a typed website names: HTTPS is
     /// added when omitted; credentials and ports other than 443 are refused.
     static func websiteLoginTarget(_ websiteURL: String) -> (loginURL: String, origin: String)? {
@@ -3519,6 +3526,8 @@ public final class ChatViewModel: ObservableObject {
     }
 
     private func clearInstalledConnection() async {
+        // Retiring the transport stops later requests, not a stream already open.
+        watchTasks.cancel()
         await api?.transport.retire()
         unreadScheduledRunIDs = []
         sessionsAwaitingApproval = []

@@ -224,7 +224,8 @@ def source_belief_ids(
 _NEVER_RENDERED = ("ranked_candidates", "dropped_for_budget")
 
 
-def erase_trace(value: dict[str, Any], belief_ids: set[str]) -> dict[str, Any] | None:
+def _doomed_beliefs(value: dict[str, Any], belief_ids: set[str]) -> tuple[set[str], bool]:
+    """The trace's beliefs that go with these, and whether it rendered any of them."""
     beliefs = value.get("beliefs", [])
     doomed = belief_ids | {
         str(item.get("belief_id"))
@@ -241,6 +242,17 @@ def erase_trace(value: dict[str, Any], belief_ids: set[str]) -> dict[str, Any] |
         if field not in _NEVER_RENDERED
         for item in value.get(field, [])
     )
+    return doomed, rendered
+
+
+def trace_rendered(value: dict[str, Any], belief_ids: set[str]) -> bool:
+    """Whether the model read one of these beliefs, not merely that recall ranked it."""
+    return _doomed_beliefs(value, belief_ids)[1]
+
+
+def erase_trace(value: dict[str, Any], belief_ids: set[str]) -> dict[str, Any] | None:
+    beliefs = value.get("beliefs", [])
+    doomed, rendered = _doomed_beliefs(value, belief_ids)
     listed = any(str(item) in doomed for field in _NEVER_RENDERED for item in value.get(field, []))
     if not rendered and not listed:
         return None
@@ -372,6 +384,13 @@ def _control_invocation_content(
         "result_item": _redact_control_result(result),
         "outcome": {**outcome, "message": _ERASED} if isinstance(outcome, dict) else outcome,
     }
+
+
+def _erased_arguments(value: str | dict[str, Any] | None) -> str | dict[str, Any] | None:
+    """An affected call's arguments may repeat what its run read; their hash stays."""
+    if value is None:
+        return None
+    return "{}" if isinstance(value, str) else {}
 
 
 def _inherited_runs(
@@ -606,6 +625,8 @@ async def erase_postgres_source(
             erased_trace = erase_trace(trace_row.trace, belief_ids)
             if erased_trace is not None:
                 trace_changes.append((trace_row, erased_trace))
+                if not trace_rendered(trace_row.trace, belief_ids):
+                    continue
                 affected_sessions.add(trace_row.session_id)
                 if trace_row.trace.get("run_id"):
                     recalled_runs.add(UUID(trace_row.trace["run_id"]))
@@ -746,13 +767,18 @@ async def erase_postgres_source(
                 counts["invocations"] += 1
             continue
         changed = False
+        reads_source = source_tool(invocation.tool_name, servers.get(invocation.session_id))
         for field in ("raw_arguments", "arguments"):
             value = getattr(invocation, field)
-            erased = erase_attachment_names(value, message_ids)
+            erased = (
+                _erased_arguments(value)
+                if invocation.run_id in affected_runs and not reads_source
+                else erase_attachment_names(value, message_ids)
+            )
             if value != erased:
                 setattr(invocation, field, erased)
                 changed = True
-        if source_tool(invocation.tool_name, servers.get(invocation.session_id)):
+        if reads_source:
             for field in ("result_item", "structured_result", "outcome"):
                 value = getattr(invocation, field)
                 erased = erase_result(value, thread_id, message_ids, account_id=account_id)
@@ -940,9 +966,12 @@ def erase_memory_source_locked(
     for key, trace in repository._traces._traces.items():
         if trace.tenant_id != principal.tenant_id or trace.principal_id != principal.principal_id:
             continue
-        erased_trace = erase_trace(trace.model_dump(mode="json"), belief_ids)
+        dumped_trace = trace.model_dump(mode="json")
+        erased_trace = erase_trace(dumped_trace, belief_ids)
         if erased_trace is not None:
             trace_changes[key] = type(trace).model_validate(erased_trace)
+            if not calling and not trace_rendered(dumped_trace, belief_ids):
+                continue
             affected_sessions.add(trace.session_id)
             if trace.run_id is not None:
                 recalled_runs.add(trace.run_id)
@@ -1096,9 +1125,14 @@ def erase_memory_source_locked(
                 counts["invocations"] += 1
             continue
         erased = dict(value)
+        reads_source = source_tool(invocation.tool_name, servers.get(invocation.session_id))
         for field in ("raw_arguments", "normalized_arguments"):
-            erased[field] = erase_attachment_names(value.get(field), message_ids)
-        if source_tool(invocation.tool_name, servers.get(invocation.session_id)):
+            erased[field] = (
+                _erased_arguments(value.get(field))
+                if not calling and invocation.run_id in affected_runs and not reads_source
+                else erase_attachment_names(value.get(field), message_ids)
+            )
+        if reads_source:
             for field in ("result_item", "structured_result", "outcome"):
                 erased[field] = erase_result(
                     value.get(field), thread_id, message_ids, account_id=account_id

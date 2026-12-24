@@ -1775,10 +1775,6 @@ Chat session that has no Gmail-specific metadata; the source's account, thread
 and message identities must match. Independent context and writing-example
 wrappers preserve unrelated accounts and owner-authored content.
 
-<!-- coderabbit-ai-generated:v1 -->
-
-<!-- coderabbit-ai-generated-section:v1:6c6d25bc8cb08d2fd9b8fca55642df9bd0c5a90a9d0ea042954d3944ac809cf6 -->
-
 Both persistence adapters expose source erasure through the existing lifecycle
 repository. Before mutation they reject an active associated run or unfinished
 potential producer: target-account operational sessions, runs with Email or
@@ -1789,22 +1785,18 @@ run; it does not delete that run or its unrelated content. Session/run locks
 serialize the check with admission, and exclusion tombstones prevent new
 formation after commit.
 
-<!-- coderabbit-ai-generated:v1 -->
+Source-qualified normalized result objects are removed from tool events and
+invocation result copies. For affected runs, erasure replaces intermediate
+assistant content with the erasure marker and clears model-supplied call
+arguments in events, history and invocation records. A source read's own
+invocation keeps its arguments, which name the source rather than copy it. Tool
+names, call identifiers, statuses and argument hashes stay, so a call still
+pairs with its result.
 
-<!-- coderabbit-ai-generated-section:v1:b5928256208c76b0e20ef8df53156174a24455a5d999b52c00278072f8bc3d86 -->
-
-Source-qualified normalized result objects are removed from tool events and invocation result copies.
-
-<!-- coderabbit-ai-generated-section:v1:208799036c2c5fbd542da4cebb5a9543b61d68e2d8379fc847381e6b740d0954 -->
-
-For affected runs, erasure replaces intermediate assistant content with the erasure marker
-and clears model-supplied call arguments in both events and history. Tool names
-and call identifiers still pair a call with its result.
-
-Cleanup also
-covers turns seeded from affected session history: it invalidates their terminal
-
-<!-- /coderabbit-ai-generated:v1 -->
+Cleanup also covers turns seeded from affected session history. A run counts as
+affected through recall only when its trace rendered the erased belief: one that
+was merely ranked or cut for budget loses the identifier and nothing else.
+Cleanup invalidates affected runs' terminal
 checkpoints and removes generated replies and working-state control copies. The
 log does not trace individual words back to their sources, so affected working
 state drops uncited generated fields and keeps entries whose event citations
@@ -1814,12 +1806,6 @@ independently supported owner beliefs remain. Source tombstones survive
 content removal and prevent reimport. Exported artifact copies require the
 existing artifact deletion/retry machinery; a pending byte deletion is reported
 as pending, never as successful erasure. No generic API gains event editing.
-
-<!-- /coderabbit-ai-generated:v1 -->
-
-<!-- coderabbit-ai-generated:v1 -->
-
-<!-- coderabbit-ai-generated-section:v1:9154550fa3680f3fe86d0362d3fb7bd3d79c3ed6e4da5979d557edcb28e7782e -->
 
 Gmail search previews are matched by their bound account and thread because
 they carry no message ID. Their erasure markers retain the thread ID so retries
@@ -1833,9 +1819,6 @@ opaque suppression keys and cleanup cursors; owner-confirmed beliefs stay outsid
 Email-derived belief suppression. The source response stays `cleanup_pending`
 while either byte deletion or People copy cleanup remains outstanding, including
 on retries after its source rows are gone.
-
-<!-- /coderabbit-ai-generated:v1 -->
-
 
 ### Semantic activation and passage provenance
 

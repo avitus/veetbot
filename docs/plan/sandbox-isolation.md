@@ -1932,10 +1932,6 @@ the job runner. They import the standard library only, and no source runs on
 the worker. The existing deadline, output bounds, egress denial, bridge call
 cap and cleanup apply unchanged.
 
-<!-- coderabbit-ai-generated:v1 -->
-
-<!-- coderabbit-ai-generated-section:v1:3a7b4f79813908d1b6bc4e534068b2d3791267c9deb5a8942c1777b103bbb871 -->
-
 `tests/security/test_code_mode_runtime_adr0342.py` runs the tool against a
 real container: the relay, a command started from a script, the workspace
 kept between two scripts of one run, the scrubbed environment, the network
@@ -1948,25 +1944,9 @@ The Docker adapter runs its inline Python workspace helpers from the
 read-only container root in isolated mode. Snapshot metadata has a
 separate 64 MiB combined stdout and stderr limit. If the helper exceeds
 it, the service discards the sandbox and reports `ExecutionUnavailable`
-<!-- coderabbit-ai-generated:v1 -->
-
-<!-- coderabbit-ai-generated-section:v1:4fb3f349492be2b8537773b4de498963e6c663875dd8365ebfd38968eab17834 -->
-
 instead of using a partial snapshot.
-
-<!-- coderabbit-ai-generated-section:v1:9f1d0ab242bc9fde85191b8ef2553b5aa56719ff10050ada936eec51c51dfee8 -->
-
-<!-- coderabbit-ai-generated:v1 -->
-
-<!-- coderabbit-ai-generated-section:v1:9e700dddb6abd07a1ebd5ab441a1f01dba79c971234f582b4b4cc060143dc24c -->
 
 Before decoding a directory listing, the execution service caps the helper's
 combined standard output and error at 256 KiB. A listing above that limit fails
 with a listing-limit error; callers can request a narrower directory. Listings
 within the limit still go through the tool's entry and result limits.
-
-<!-- /coderabbit-ai-generated:v1 -->
-
-<!-- /coderabbit-ai-generated:v1 -->
-
-<!-- /coderabbit-ai-generated:v1 -->

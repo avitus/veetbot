@@ -761,8 +761,9 @@ import Testing
         var authorizations: [String?] = []
         StubURLProtocol.handler = { request in
             lock.withLock { authorizations.append(request.value(forHTTPHeaderField: "Authorization")) }
+            let url = try #require(request.url)
             let response = try #require(HTTPURLResponse(
-                url: try #require(request.url), statusCode: 503, httpVersion: nil, headerFields: nil
+                url: url, statusCode: 503, httpVersion: nil, headerFields: nil
             ))
             return (response, Data())
         }

@@ -479,7 +479,8 @@ enum MarkdownContentParser {
             let cells = tableCells(in: lines[cursor])
         {
             if rows?.count == maximumRows { rows = nil }
-            rows?.append(cells)
+            // Cells past the header are never shown, so they are not kept.
+            rows?.append(normalized(cells, columnCount: columns))
             cursor += 1
         }
         // Consume the same source lines on fallback, but never pad or build
@@ -494,7 +495,7 @@ enum MarkdownContentParser {
         return ParsedBlock(
             block: .table(MarkdownTable(
                 headers: header.cells, alignments: header.alignments,
-                rows: rows.map { normalized($0, columnCount: columns) }
+                rows: rows
             )),
             nextIndex: cursor
         )

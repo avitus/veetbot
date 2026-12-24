@@ -1102,6 +1102,19 @@ class DockerExecutionEnvironment:
                 await self.destroy(environment)
                 raise
             state.snapshot = after
+            limits = state.specification.limits
+            if killed_by is None and (
+                sum(item[0] for item in after.values()) > limits.workspace_bytes
+                or len(after) > limits.inodes_max
+            ):
+                # A detached process can write between the measurement above and
+                # the snapshot, which is what a later command reuses.
+                killed_by = KillReason.DISK
+                exit_code = None
+                await _docker("kill", state.container_id)
+                container_stopped = True
+                await _docker("start", state.container_id)
+                container_stopped = False
             if (
                 killed_by is None
                 and process.returncode != 0

@@ -416,55 +416,23 @@ class HostedBrowserProvider:
             if pending is not None and (pending.scope != scope or _ended_without_lease(pending)):
                 await self._drop_pending_locked()
                 pending = None
-            lease: BrowserLease | None = None
-            if pending is not None:
+            if pending is None:
+                pending = await self._start_acquisition_locked(context, profile, keep=scope)
+                lease = await self._lease_of(pending)
+            else:
                 # The call before this one timed out while this browser was starting.
                 with browser_phase("acquisition", "orchestrator"):
                     lease = await self._lease_of(pending)
-                if lease.expires_at < context.deadline_at:
-                    # The won lease would end within this call; replace it as a held
-                    # lease is replaced.
-                    self._owed.owe_unadopted(pending)
-                    lease = None
-                    pending = None
-            if pending is None:
-                # Close the previous lease, and any given up earlier, before a new
-                # acquisition, so the next call starts from a fresh page. This
-                # attempt's own unanswered acquisition is not released: the new
-                # request reattaches to whatever it left.
-                await self._close_locked(keep=scope)
-                provider_ref = profile.provider_ref
-                assert provider_ref is not None
-                now = self._now()
-                deadline_at = _run_attempt_horizon(context, now)
-
-                sessions = self._sessions
-                acquisition_id = secrets.token_urlsafe(32)
-                # The instance last heard from, read before the name is sent.
-                issued_under = sessions.serving_instance
-                sends = [0]
-
-                async def acquire() -> BrowserLease:
-                    sends[0] += 1
-                    return await sessions.acquire(
-                        profile.id,
-                        self._principal,
-                        provider_ref,
-                        run_id=context.run_id,
-                        attempt_number=context.attempt_number,
-                        deadline_at=deadline_at,
-                        acquisition_id=acquisition_id,
-                    )
-
-                task = asyncio.create_task(self._acquire_within_ceiling(acquire, context))
-                # An outcome no call waited for is read by the attempt's next call.
-                task.add_done_callback(_retrieve)
-                pending = _PendingAcquisition(
-                    scope, task, now, context.run_deadline_at, acquisition_id, issued_under, sends
-                )
-                self._pending = pending
+            if lease.expires_at < context.deadline_at:
+                # A kept lease, or one a fresh request joined, may end within
+                # this call. It is replaced once, as a held lease is; every
+                # name of the attempt may hold it, so all are released.
+                self._owed.owe_unadopted(pending)
+                pending = await self._start_acquisition_locked(context, profile, keep=None)
                 lease = await self._lease_of(pending)
-            assert lease is not None
+                if lease.expires_at < context.deadline_at:
+                    self._owed.owe_unadopted(pending)
+                    raise BrowserProviderError("tool.browser.provider_unavailable", retryable=True)
             # The attempt reattached: its lease is known again. Its earlier
             # names are still released, since one may yet be on its way and
             # publish later; the newest name still holds the lease it
@@ -478,6 +446,58 @@ class HostedBrowserProvider:
             # A run resumed in another process reattaches to its own live lease
             # and continues the action sequence its earlier worker left.
             self._sequence = self._lease.sequence
+
+    async def _start_acquisition_locked(
+        self,
+        context: ToolExecutionContext,
+        profile: BrowserProfile,
+        *,
+        keep: tuple[UUID, int] | None,
+    ) -> _PendingAcquisition:
+        """Settle what the provider held, then send one named acquisition.
+
+        Closing the previous lease, and any given up earlier, first means the
+        next call starts from a fresh page. `keep` spares the attempt's own
+        unanswered acquisition: the new request reattaches to whatever it left.
+        """
+        await self._close_locked(keep=keep)
+        provider_ref = profile.provider_ref
+        assert provider_ref is not None
+        now = self._now()
+        deadline_at = _run_attempt_horizon(context, now)
+
+        sessions = self._sessions
+        acquisition_id = secrets.token_urlsafe(32)
+        # The instance last heard from, read before the name is sent.
+        issued_under = sessions.serving_instance
+        sends = [0]
+
+        async def acquire() -> BrowserLease:
+            sends[0] += 1
+            return await sessions.acquire(
+                profile.id,
+                self._principal,
+                provider_ref,
+                run_id=context.run_id,
+                attempt_number=context.attempt_number,
+                deadline_at=deadline_at,
+                acquisition_id=acquisition_id,
+            )
+
+        task = asyncio.create_task(self._acquire_within_ceiling(acquire, context))
+        # An outcome no call waited for is read by the attempt's next call.
+        task.add_done_callback(_retrieve)
+        pending = _PendingAcquisition(
+            (context.run_id, context.attempt_number),
+            task,
+            now,
+            context.run_deadline_at,
+            acquisition_id,
+            issued_under,
+            sends,
+        )
+        self._pending = pending
+        return pending
 
     async def _acquire_within_ceiling(
         self,

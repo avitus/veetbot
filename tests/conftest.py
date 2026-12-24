@@ -22,7 +22,7 @@ from tests.real_browser_support import LOCAL_BROWSER_RELAY_PORTS
 # (.circleci/test-suites.yml).
 INTEGRATION_DIRECTORIES = ("integration", "resilience", "security")
 
-NetworkMode = Literal["blocked", "integration", "live"]
+NetworkMode = Literal["blocked", "browser", "integration", "live"]
 type SocketAddress = tuple[Any, ...] | str | Buffer
 NETWORK_MODE: ContextVar[NetworkMode] = ContextVar("test_network_mode", default="blocked")
 
@@ -55,7 +55,12 @@ class GuardedSocket(socket.socket):
             return
         host = address[0] if isinstance(address, tuple) and address else None
         port = address[1] if isinstance(address, tuple) and len(address) > 1 else None
-        if host == "127.0.0.1" and port in LOCAL_BROWSER_RELAY_PORTS.get():
+        # Only a test that drives a real browser runs its loopback fixture relay.
+        if (
+            mode in {"browser", "integration"}
+            and host == "127.0.0.1"
+            and port in LOCAL_BROWSER_RELAY_PORTS.get()
+        ):
             return
         if mode == "integration" and (host, port) in _integration_endpoints():
             return
@@ -130,6 +135,8 @@ def pytest_runtest_setup(item: pytest.Item) -> None:
         NETWORK_MODE.set("live")
     elif item.get_closest_marker("integration") is not None:
         NETWORK_MODE.set("integration")
+    elif item.get_closest_marker("browser") is not None:
+        NETWORK_MODE.set("browser")
     else:
         NETWORK_MODE.set("blocked")
 

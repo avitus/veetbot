@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import gzip
 import hashlib
 import json
 from collections.abc import Callable
@@ -276,3 +277,17 @@ def test_an_oversized_token_response_is_refused() -> None:
 
     with pytest.raises(SvpError, match=r"^svp\.response_invalid$"):
         oauth.refresh(_http(handle), CLIENT, "refresh-1")
+
+
+def test_a_compressed_refusal_is_refused_before_it_is_expanded() -> None:
+    """Decoding a chunk allocates its whole expansion before any bound applies."""
+    asked: list[str | None] = []
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        asked.append(request.headers.get("accept-encoding"))
+        body = gzip.compress(json.dumps({"error": "invalid_grant"}).encode())
+        return httpx.Response(400, headers={"content-encoding": "gzip"}, content=body)
+
+    with pytest.raises(SvpError, match=r"^svp\.provider_rejected$"):
+        oauth.refresh(_http(handle), CLIENT, "refresh-1")
+    assert asked == ["identity"]

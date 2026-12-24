@@ -14,7 +14,7 @@ from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta
-from typing import Any, Literal, Protocol
+from typing import Any, Literal, NoReturn, Protocol
 from urllib.parse import urlsplit
 from uuid import UUID
 
@@ -367,6 +367,21 @@ class _AcquisitionNames:
 
 
 @dataclass(slots=True)
+class _DeviceVerification:
+    """A handoff's check, owned by the service until both its browsers stop (ADR-0387)."""
+
+    profile_id: UUID
+    marker: object
+    # Set to end the check at once: a cancel, a revocation or its caller leaving.
+    ended: asyncio.Event
+    # The verdict, known before the browsers have stopped.
+    verdict: asyncio.Future[None]
+    task: asyncio.Task[None] | None = None
+    runtimes: tuple[BrowserSessionRuntime, ...] = ()
+    loads: tuple[asyncio.Task[BrowserPageEvidence], ...] = ()
+
+
+@dataclass(slots=True)
 class _CeremonyState:
     id: UUID
     profile_id: UUID
@@ -517,6 +532,8 @@ class HostedProfileSessionService:
         self._ending_starts: set[asyncio.Task[None]] = set()
         # Sign-in browsers still stopping, by ceremony, with their profile.
         self._ceremony_stops: dict[UUID, tuple[UUID, asyncio.Task[None]]] = {}
+        # Device handoffs being checked, by ceremony, until their browsers stop.
+        self._device_verifications: dict[UUID, _DeviceVerification] = {}
         # Closes whose save failed, for the close and a retry of it to report:
         # the browser has stopped, but its state was not kept (ADR-0387).
         self._unsaved: OrderedDict[bytes, tuple[datetime, frozenset[bytes]]] = OrderedDict()
@@ -626,7 +643,10 @@ class HostedProfileSessionService:
             ending = asyncio.create_task(self._end_start(profile_id, start, named=named))
             self._ending_starts.add(ending)
             ending.add_done_callback(self._ending_starts.discard)
-            await asyncio.shield(ending)
+            # The answer never waits past its bound on a stalled shutdown: the
+            # profile and capacity stay reserved until the browser stops.
+            if not await self._stopped_within((ending,)):
+                _LOGGER.warning("browser_close_unfinished", extra={"phase": "start"})
         return BrowserLease(lease_ref=lease_ref, expires_at=expires_at)
 
     def _join_locked(self, scope: _LeaseScope, named: bytes) -> BrowserLease | None:
@@ -647,6 +667,11 @@ class HostedProfileSessionService:
             raise ConflictError("browser profile already has an active lease")
         if named not in existing.names and len(existing.names) >= MAXIMUM_NAMES_PER_LEASE:
             raise BrowserProviderError("tool.browser.profile_unavailable", retryable=False)
+        if existing.expires_at <= self._now():
+            # It expired while this request waited for other browsers to stop.
+            # Its close keeps the profile reserved, so a retry gets a new one.
+            self._close_locked(self._lookup_digest(existing.lease_ref), existing, seal=False)
+            raise BrowserProviderError("tool.browser.provider_unavailable", retryable=True)
         self._forget_expired_locked()
         self._names.make_room(named)
         self._names.see(named)
@@ -1244,6 +1269,13 @@ class HostedProfileSessionService:
                 for stopping_profile, task in self._ceremony_stops.values()
                 if stopping_profile == profile_id
             )
+            # A handoff's check holds two browsers, one of them signed in.
+            for verification in self._device_verifications.values():
+                if verification.profile_id == profile_id:
+                    closing_markers.add(verification.marker)
+                    verification.ended.set()
+                    if verification.task is not None:
+                        closes.append(verification.task)
             if self._pending_acquisitions.get(profile_id) not in closing_markers:
                 # A running close keeps its reservation until its browser stops.
                 self._pending_acquisitions.pop(profile_id, None)
@@ -1753,10 +1785,15 @@ class HostedProfileSessionService:
                 view = await self._finish_ceremony_locked(state)
             else:
                 view = _terminal_ceremony_view(terminal)
-            # A retried cancel waits for the same browser to stop.
+            # A retried cancel waits for the same browsers to stop.
             stopping = self._ceremony_stops.get(ceremony_id)
-        if stopping is not None:
-            await self._answer_once_stopped((stopping[1],), answer_by)
+            waits = () if stopping is None else (stopping[1],)
+            verification = self._device_verifications.get(ceremony_id)
+            if verification is not None:
+                verification.ended.set()
+                if verification.task is not None:
+                    waits = (*waits, verification.task)
+        await self._answer_once_stopped(waits, answer_by)
         return view
 
     async def sweep(self) -> None:
@@ -1885,22 +1922,118 @@ class HostedProfileSessionService:
             # Counted before this ceremony reserves its own two browsers.
             room = self._live_browsers_locked() + 2 <= MAXIMUM_LIVE_BROWSERS
             state.consumed = True
+            verification = _DeviceVerification(
+                profile_id=state.profile_id,
+                marker=object(),
+                ended=asyncio.Event(),
+                verdict=asyncio.get_running_loop().create_future(),
+            )
+            self._device_verifications[state.id] = verification
+            # Reserved past the ceremony's own end, until both browsers stop.
+            self._pending_acquisitions.setdefault(state.profile_id, verification.marker)
+            task = asyncio.create_task(
+                self._run_device_verification(state, handoff, verification, room=room)
+            )
+            verification.task = task
         try:
-            if not room:
-                raise BrowserProviderError("tool.browser.provider_unavailable", retryable=True)
-            await self._verify_and_seal(state, handoff)
+            await asyncio.wait({verification.verdict, task}, return_when=asyncio.FIRST_COMPLETED)
+        except asyncio.CancelledError:
+            # The caller left: nothing of its session is kept. A second
+            # cancellation ends only this wait, never the browsers' shutdown.
+            verification.ended.set()
+            await self._stopped_within((task,))
+            raise
+        if not await self._stopped_within((task,)):
+            _LOGGER.warning("browser_close_unfinished", extra={"phase": "verification"})
+        verification.verdict.result()
+
+    async def _run_device_verification(
+        self,
+        state: _CeremonyState,
+        handoff: DeviceSessionHandoff,
+        verification: _DeviceVerification,
+        *,
+        room: bool,
+    ) -> None:
+        """Check one handoff to its verdict, then stop both browsers before freeing them.
+
+        Nothing cancels this task, so no caller can cut the shutdown short;
+        ending the check early sets `ended` (ADR-0387).
+        """
+
+        verdict = verification.verdict
+        try:
+            try:
+                if not room:
+                    raise BrowserProviderError("tool.browser.provider_unavailable", retryable=True)
+                await self._unless_ended(state, handoff, verification)
+            except BaseException as exc:
+                verdict.set_exception(exc)
+                # Read here, since a caller that left never reads it.
+                verdict.exception()
+            else:
+                verdict.set_result(None)
+            for load in verification.loads:
+                load.cancel()
+            # A load still starting its browser would otherwise outlive close().
+            await asyncio.gather(*verification.loads, return_exceptions=True)
+            await asyncio.gather(*(self._stop_verifier(each) for each in verification.runtimes))
         finally:
             async with self._lock:
-                # Any exit short of READY, cancellation included, ends the
-                # ceremony so it no longer blocks leases and begins.
+                # Any exit short of READY ends the ceremony, so it no longer
+                # blocks leases and begins.
                 if (
                     self._ceremonies.get(state.id) is state
                     and state.status not in _TERMINAL_AUTH_STATUSES
                 ):
                     state.status = BrowserAuthenticationStatus.CANCELLED
                     await self._finish_ceremony_locked(state)
+                self._device_verifications.pop(state.id, None)
+                self._end_seal(state.profile_id, verification.marker)
 
-    async def _verify_and_seal(self, state: _CeremonyState, handoff: DeviceSessionHandoff) -> None:
+    async def _stop_verifier(self, runtime: BrowserSessionRuntime) -> None:
+        try:
+            await self._watched(runtime.close(), "shutdown")
+        except Exception as exc:
+            _LOGGER.warning(
+                "browser_ceremony_close_failed", extra={"error_class": type(exc).__name__}
+            )
+
+    async def _unless_ended(
+        self,
+        state: _CeremonyState,
+        handoff: DeviceSessionHandoff,
+        verification: _DeviceVerification,
+    ) -> None:
+        """Verify and seal, or stop at once when the check is ended meanwhile."""
+
+        checking = asyncio.create_task(self._verify_and_seal(state, handoff, verification))
+        ended = asyncio.create_task(verification.ended.wait())
+        try:
+            await asyncio.wait({checking, ended}, return_when=asyncio.FIRST_COMPLETED)
+        finally:
+            ended.cancel()
+        if not checking.done():
+            checking.cancel()
+            await asyncio.wait({checking})
+        if checking.cancelled():
+            await self._refuse_superseded(state)
+        checking.result()
+
+    async def _refuse_superseded(self, state: _CeremonyState) -> NoReturn:
+        """A cancel, a revocation or an expiry won the race."""
+
+        current = await self._store.find_by_profile(state.profile_id)
+        if current is None or current.revoked:
+            raise BrowserProviderError("tool.browser.profile_unavailable", retryable=False)
+        raise CeremonyCapabilityRejected
+
+    async def _verify_and_seal(
+        self,
+        state: _CeremonyState,
+        handoff: DeviceSessionHandoff,
+        verification: _DeviceVerification,
+    ) -> None:
         metadata = await self._store.find_by_profile(state.profile_id)
         if metadata is None or metadata.revoked:
             raise BrowserProviderError("tool.browser.profile_unavailable", retryable=False)
@@ -1917,11 +2050,13 @@ class HostedProfileSessionService:
         origins = state.identity.allowed_origins
         signed_in = self._runtime_factory(state.tenant_id)
         signed_out = self._runtime_factory(state.tenant_id)
+        # The service stops them once the verdict is known, whoever still waits.
+        verification.runtimes = (signed_in, signed_out)
         progress = (_VerificationLoad("with_session"), _VerificationLoad("without_session"))
         clock = asyncio.get_running_loop().time
         began = clock()
         limit = began + self._verification_seconds
-        loads = [
+        loads = verification.loads = (
             asyncio.create_task(
                 _page_evidence(
                     signed_in,
@@ -1943,54 +2078,37 @@ class HostedProfileSessionService:
                     challenge_deadline=_control_deadline(definition, limit),
                 )
             ),
-        ]
+        )
         try:
-            try:
-                async with asyncio.timeout_at(limit):
-                    with_session, without_session = await asyncio.gather(*loads)
-                    with_session = await _after_second_look(
-                        definition, signed_in, with_session, without_session, page, limit
-                    )
-                    await self._verify_page_pair(
-                        definition, signed_in, signed_out, with_session, without_session, page
-                    )
-                    progress[0].finished = True
-                    sealed = await signed_in.storage_state()
-            except DeviceSessionRejected:
-                raise
-            except Exception as exc:
-                # A provider error, a timeout, an oversized state or a browser
-                # crash: the check could not finish. The cause stays chained
-                # and is never rendered.
-                _log_unfinished_verification(progress, clock() - began)
-                raise BrowserProviderError(
-                    "tool.browser.provider_unavailable", retryable=True
-                ) from exc
-            async with self._lock:
-                if self._ceremonies.get(state.id) is not state:
-                    # A cancel, a revocation or an expiry won the race.
-                    current = await self._store.find_by_profile(state.profile_id)
-                    if current is None or current.revoked:
-                        raise BrowserProviderError(
-                            "tool.browser.profile_unavailable", retryable=False
-                        )
-                    raise CeremonyCapabilityRejected
-                current = await self._store.find_by_profile(state.profile_id)
-                if current is None or current.revoked:
-                    raise BrowserProviderError("tool.browser.profile_unavailable", retryable=False)
-                if current.identity() != state.identity:
-                    raise ConflictError("browser profile scope changed during verification")
-                await self._store.write(state.identity, sealed)
-                state.status = BrowserAuthenticationStatus.READY
-                await self._finish_ceremony_locked(state)
-        finally:
-            # A load still starting its browser would otherwise outlive close().
-            for load in loads:
-                load.cancel()
-            await asyncio.gather(*loads, return_exceptions=True)
-            for runtime in (signed_in, signed_out):
-                with suppress(Exception):
-                    await runtime.close()
+            async with asyncio.timeout_at(limit):
+                with_session, without_session = await asyncio.gather(*loads)
+                with_session = await _after_second_look(
+                    definition, signed_in, with_session, without_session, page, limit
+                )
+                await self._verify_page_pair(
+                    definition, signed_in, signed_out, with_session, without_session, page
+                )
+                progress[0].finished = True
+                sealed = await signed_in.storage_state()
+        except DeviceSessionRejected:
+            raise
+        except Exception as exc:
+            # A provider error, a timeout, an oversized state or a browser
+            # crash: the check could not finish. The cause stays chained
+            # and is never rendered.
+            _log_unfinished_verification(progress, clock() - began)
+            raise BrowserProviderError("tool.browser.provider_unavailable", retryable=True) from exc
+        async with self._lock:
+            if self._ceremonies.get(state.id) is not state:
+                await self._refuse_superseded(state)
+            current = await self._store.find_by_profile(state.profile_id)
+            if current is None or current.revoked:
+                raise BrowserProviderError("tool.browser.profile_unavailable", retryable=False)
+            if current.identity() != state.identity:
+                raise ConflictError("browser profile scope changed during verification")
+            await self._store.write(state.identity, sealed)
+            state.status = BrowserAuthenticationStatus.READY
+            await self._finish_ceremony_locked(state)
 
     def _live_browsers_locked(self) -> int:
         """Browsers running or reserved: leases, remote ceremonies, a verification's two."""
@@ -2001,11 +2119,10 @@ class HostedProfileSessionService:
             + len(self._closing)
             + len(self._ceremony_stops)
             + self._verification_browsers
-            + sum(
-                2 if state.mode is BrowserAuthenticationMode.DEVICE else 1
-                for state in self._ceremonies.values()
-                if state.runtime is not None or state.consumed
-            )
+            # A handoff's check holds two until both have stopped, whether or
+            # not its ceremony has already ended.
+            + 2 * len(self._device_verifications)
+            + sum(1 for state in self._ceremonies.values() if state.runtime is not None)
         )
 
     def _admit_browsers_locked(self, count: int) -> None:

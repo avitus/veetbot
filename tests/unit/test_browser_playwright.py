@@ -24,6 +24,7 @@ from unittest.mock import AsyncMock, Mock
 import httpx
 import playwright
 import pytest
+import zstandard
 from playwright.async_api import ElementHandle, Locator, Page
 from playwright.async_api import Error as PlaywrightError
 from starlette.applications import Starlette
@@ -338,6 +339,23 @@ def test_headed_document_enforces_decoded_size(monkeypatch: pytest.MonkeyPatch) 
     monkeypatch.setattr(playwright_adapter, "_MAX_DOCUMENT_BYTES", len(html) - 1)
     with pytest.raises(ValueError, match="Decoded document exceeds byte limit"):
         playwright_adapter._decode_document(encoded, "gzip")
+
+
+@pytest.mark.parametrize("frames", [1, 2])
+def test_a_zstd_document_must_carry_every_whole_frame(
+    monkeypatch: pytest.MonkeyPatch, frames: int
+) -> None:
+    """A stream cut inside its checksum decodes in full, yet its end never arrived."""
+    html = b"<!doctype html><title>Example site</title>" + b"<p>Page content</p>" * 200
+    encoded = zstandard.ZstdCompressor(write_checksum=True).compress(html) * frames
+    assert playwright_adapter._decode_document(bytearray(encoded), "zstd") == html * frames
+
+    with pytest.raises(ValueError, match="Incomplete zstd document"):
+        playwright_adapter._decode_document(bytearray(encoded[:-1]), "zstd")
+
+    monkeypatch.setattr(playwright_adapter, "_MAX_DOCUMENT_BYTES", len(html) * frames - 1)
+    with pytest.raises(ValueError, match="Decoded document exceeds byte limit"):
+        playwright_adapter._decode_document(bytearray(encoded), "zstd")
 
 
 async def test_incomplete_document_upload_is_not_sent() -> None:

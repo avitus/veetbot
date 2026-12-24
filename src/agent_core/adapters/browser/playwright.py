@@ -215,6 +215,8 @@ _POPUP_DENIAL_POLICY = (
 # One document at a time per runtime, including the copy sent to Chromium.
 _MAX_DOCUMENT_BYTES = 8 * 1024 * 1024
 _DOCUMENT_FETCH_SECONDS = 30
+# A zstd block can expand four bytes to 128 KiB, so a slice expands to at most 8 MiB.
+_ZSTD_INPUT_SLICE = 256
 
 
 def _decode_document(encoded: bytearray, encoding: str) -> bytes:
@@ -237,8 +239,22 @@ def _decode_document(encoded: bytearray, encoding: str) -> bytes:
             raise ValueError("Incomplete or oversized Brotli document")
     elif encoding == "zstd":
         inflater_zstd = zstandard.ZstdDecompressor(max_window_size=8 * 1024 * 1024)
-        with inflater_zstd.stream_reader(encoded, read_across_frames=True) as reader:
-            decoded = reader.read(cap)
+        inflated = bytearray()
+        remaining = bytes(encoded)
+        while remaining:
+            # Each frame must end, checksum included; a reader would return what
+            # a truncated one had decoded. Small slices bound each expansion.
+            frame = inflater_zstd.decompressobj()
+            offset = 0
+            while offset < len(remaining) and not frame.eof:
+                inflated += frame.decompress(remaining[offset : offset + _ZSTD_INPUT_SLICE])
+                offset += _ZSTD_INPUT_SLICE
+                if len(inflated) >= cap:
+                    raise ValueError("Decoded document exceeds byte limit")
+            if not frame.eof:
+                raise ValueError("Incomplete zstd document")
+            remaining = frame.unused_data + remaining[offset:]
+        decoded = bytes(inflated)
     else:
         raise ValueError("Unsupported document content encoding")
     if len(decoded) > _MAX_DOCUMENT_BYTES:
@@ -874,13 +890,17 @@ class PythonPlaywrightRuntime:
         document = resource == "Document"
         fenced = (document or resource == "Ping") and not self._inside_document_fence(url)
         allowed = is_public_https_url(url) and not fenced
-        if self._navigation_only and (
-            request["method"] not in {"GET", "HEAD"}
-            or resource == "Ping"
-            or (
-                resource in _SCRIPT_REQUEST_TYPES
-                and not event.get("redirectedRequestId")
-                and (not main or not self._inside_document_fence(url))
+        script = resource in _SCRIPT_REQUEST_TYPES
+        # A redirected script request keeps the policy it started under
+        # (`_script_hop_allowed`), even when this act began after it.
+        continued = script and bool(event.get("redirectedRequestId"))
+        if (
+            self._navigation_only
+            and not continued
+            and (
+                request["method"] not in {"GET", "HEAD"}
+                or resource == "Ping"
+                or (script and (not main or not self._inside_document_fence(url)))
             )
         ):
             allowed = False

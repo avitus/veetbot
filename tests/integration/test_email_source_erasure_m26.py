@@ -16,6 +16,7 @@ from tests.contract.test_email_source_erasure_contract import (
     assert_erasure_waits_for_potential_producer,
     assert_saved_attachment_erased,
     assert_search_preview_erasure,
+    assert_unrendered_recall_keeps_later_replies,
 )
 from tests.integration.m2_support import database_settings
 
@@ -186,3 +187,10 @@ async def test_postgres_email_working_state_erasure() -> None:
         settings=database_settings(), storage="postgres", principal=principal()
     ) as composition:
         await assert_email_working_state_erasure(composition.uow_factory)
+
+
+async def test_postgres_unrendered_recall_keeps_later_replies() -> None:
+    async with build(
+        settings=database_settings(), storage="postgres", principal=principal()
+    ) as composition:
+        await assert_unrendered_recall_keeps_later_replies(composition.uow_factory)

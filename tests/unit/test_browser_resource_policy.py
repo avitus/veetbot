@@ -216,3 +216,39 @@ async def test_a_click_is_refused_when_the_script_guard_cannot_start() -> None:
     with pytest.raises(BrowserProviderError) as failure:
         await runtime._guard_script_requests()
     assert failure.value.reason_code == "tool.browser.grant_not_applicable"
+
+
+@pytest.mark.parametrize(
+    ("resource", "redirected", "allowed"),
+    [
+        ("Fetch", True, True),
+        ("XHR", True, True),
+        ("Fetch", False, False),
+        ("Document", True, False),
+    ],
+)
+async def test_a_script_redirect_keeps_the_policy_its_request_started_under(
+    resource: str, redirected: bool, allowed: bool
+) -> None:
+    """A 307 of a POST begun before a read-only act is not that act's request."""
+    runtime = PythonPlaywrightRuntime()
+    runtime._allowed_origins = ("https://site.example",)
+    runtime._main_frame_id = "main"
+    runtime._navigation_only = True
+    runtime._document_fence = (frozenset({"https://site.example"}), "/")
+    session = DocumentSession()
+    event = {
+        "requestId": "hop",
+        "networkId": "earlier",
+        "frameId": "main",
+        "resourceType": resource,
+        "request": {"url": "https://site.example/save", "method": "POST"},
+    }
+    if redirected:
+        event["redirectedRequestId"] = "first"
+
+    await runtime._route(session, event)  # type: ignore[arg-type]
+
+    assert [name for name, _ in session.commands] == [
+        "Fetch.continueRequest" if allowed else "Fetch.failRequest"
+    ]

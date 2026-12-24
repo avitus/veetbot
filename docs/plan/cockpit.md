@@ -355,17 +355,11 @@ importer, release preflight or a developer's checkout. In order:
 Rejection records the revision as `rejected` with diagnostics and nothing
 else. No outbox entry, commit or event is created.
 
-<!-- coderabbit-ai-generated:v1 -->
-
-<!-- coderabbit-ai-generated-section:v1:29b8dc113d7c75681156394cdbaf70e1f5ae9f64ccb727c51573ef409c4a98a9 -->
-
 The builder runs in the **builder image**, `execution/cockpit-builder.Dockerfile`.
 The developer CLI sends the package and privacy screen to that image on stdin.
 It requires Docker with `runsc`, starts the image offline without host mounts,
 and fails if it cannot start the sandbox. The server renderer's Node VM loads
 the compiled widget; the container provides isolation.
-
-<!-- /coderabbit-ai-generated:v1 -->
 
 - **Base.** It is built from a digest-pinned Debian Node image, not the
   sandbox's Alpine base, because the preview renderer's Playwright WebKit

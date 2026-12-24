@@ -13,15 +13,9 @@ no third-party dependencies. On first launch, enter an HTTPS API base URL and a
 static bearer token. The base URL is stored as a preference; the token is stored
 only in Keychain.
 
-<!-- coderabbit-ai-generated:v1 -->
-
-<!-- coderabbit-ai-generated-section:v1:2fd3ec7fce2f73e9d43d1c03933b519cd9dc4f0f06ab53c7638c8f7667227c3b -->
-
 Saving a connection binds the Keychain item to the server URL. Each client uses
 the bearer it started with. Replacing or forgetting the Chat connection stops
 its old client from sending follow-up requests.
-
-<!-- /coderabbit-ai-generated:v1 -->
 
 On subsequent launches, Chat appears immediately while saved credentials and
 conversation history load. Settings appears only after startup determines that

@@ -335,10 +335,6 @@ loads no application environment file, and accepts the existing
 separate `veetbot-deploy` identity owns immutable application and documentation
 releases. ADR-0067 records this production correction to the older host topology.
 
-<!-- coderabbit-ai-generated:v1 -->
-
-<!-- coderabbit-ai-generated-section:v1:e5ed8936d78128fcf752d26dd90520d070884e0c30fc84c2172291ae59c73919 -->
-
 The committed-file secret scanner covers `.circleci/`, `deploy/`, `nginx/`, and
 `scripts/` in addition to application, client, test, migration, evaluation, and
 documentation sources. Undecodable bytes in selected files are preserved while
@@ -346,8 +342,6 @@ scanning, so malformed UTF-8 cannot skip a file. Production bearer tokens,
 provider keys, and database credentials remain in the protected server environment
 and are never passed through the CircleCI deployment context or the downloadable
 client artifact.
-
-<!-- /coderabbit-ai-generated:v1 -->
 
 The terminal client strips C0/C1 and ANSI/OSC control sequences from remote text
 before it writes output or displays an API-provided prompt.

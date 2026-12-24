@@ -43,7 +43,10 @@ keeps the provider it left reachable by upkeep, run release and close until
 that provider's lease is closed, so an interrupted switch strands nothing. Reaching the
 60-second bound fails the waiting call as retryable
 `tool.browser.provider_unavailable`. A claimed lease that would expire
-within the claiming call is closed and replaced, as a held lease is. A
+within the claiming call is closed and replaced, as a held lease is, whether
+the call waited for a kept request or a fresh one joined the attempt's live
+lease. It is replaced once; a second lease too short for the call fails the
+bind as retryable. A
 cleanup interrupted while it ends the acquisition keeps the record until
 any lease it won is queued for closing.
 
@@ -242,7 +245,14 @@ waits for the same close, so each request ends in bounded time and none
 confirms a stop that has not happened. Waiting for the service lock counts
 against the same bound, and so does the expiry a cancelled sign-in runs first. A sign-in's browser stops the same way, as the
 service's own task outside the lock, counted against capacity with its profile
-reserved until it has stopped. Every teardown, expiry included, waits for an
+reserved until it has stopped. A device handoff's check is the service's own
+task too: a cancel, a revocation or its caller leaving ends the check at once,
+its two browsers count and its profile stays reserved until both have stopped,
+and a cancel or revocation answers only then, or as retryable at the same
+bound. An acquisition whose start failed answers within that bound as well,
+while the service goes on stopping its browser. A lease that expires while a
+repeat waits for other browsers to stop is closed, and the repeat is answered
+as retryable rather than joined to it. Every teardown, expiry included, waits for an
 operation already admitted on the lease, so work that reached the site is
 answered rather than cut off; an operation still queued when the close begins
 is refused. A write that never
