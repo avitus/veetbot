@@ -870,6 +870,8 @@ A non-terminal run makes deletion unsafe and returns `409 invalid_state` with
 cancel and observe termination first. A missing, cross-tenant, or differently
 owned live session returns `404`. A repeat by the principal who already deleted
 the session returns `204`, based on a content-free ownership tombstone.
+A delayed message submission to that deleted session returns `404`, even
+with the original `Idempotency-Key`. It cannot enqueue another run.
 
 The database transaction removes runs, events, checkpoints, projections,
 approvals, invocations, artifact metadata, session recall traces, session-bound
@@ -1724,6 +1726,10 @@ also valid for a `sandbox.run_code` approval carrying
 `summary`); its `request_grant` repeats `tool_name`, and it requires no scope
 beyond `approval.resolve`. A `request_grant` names exactly one of
 `profile_id`, `job_slug` and `tool_name`.
+
+Since ADR-0342 decision 14 (2026-12-22) a new `sandbox.run_code` approval
+carries no `script_request_grant_offer`. The field and its resolution stay for
+MagicPath approvals and for script approvals stored before then.
 
 ```json
 {"decision": "approve_once"}

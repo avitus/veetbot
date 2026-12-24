@@ -33,6 +33,9 @@ from agent_core.domain.tools import ToolInvocationStatus
 from agent_core.ports.persistence import RepositoryUnitOfWork, UnitOfWorkFactory
 
 _ROUTINE_LABELS = frozenset({"INBOX", "UNREAD", "STARRED", "IMPORTANT"})
+# ADR-0389: operations that change nothing outside the run. They follow whoever
+# wrote the request, so a chat a schedule started counts once the owner replies.
+_CONTAINED_OPERATIONS = frozenset({"workspace", "canvas_read"})
 
 
 # Only an affirmative owner instruction can cover new private rows taken from
@@ -97,6 +100,28 @@ async def _current_owner_message(
     ):
         return None
     return newest
+
+
+async def _opening_owner_message(
+    uow: RepositoryUnitOfWork, run: Run, principal: Principal
+) -> EventEnvelope | None:
+    """The message that opened this run, when the owner wrote it.
+
+    A schedule or an inbound surface records its own actor type, and a later
+    message waiting for its own run does not end this one's request.
+    """
+    seed = await uow.events.latest_before(
+        run.session_id, run.seed_event_sequence + 1, "user.message.created", principal
+    )
+    if (
+        seed is None
+        or seed.run_id != run.id
+        or seed.sequence != run.seed_event_sequence
+        or seed.actor_type != "principal"
+        or seed.actor_id != principal.principal_id
+    ):
+        return None
+    return seed
 
 
 async def reserve_owner_request_receipt(
@@ -355,10 +380,15 @@ class OwnerRequestAuthorizer:
             self._uow_factory() as uow,
             uow.sessions.admission(run.session_id, principal) as session,
         ):
-            if not catalog_ready or not run_allows_job_request_grant(run, session, principal):
-                return refused
-            newest = await _current_owner_message(uow, run, principal)
+            contained = operation in _CONTAINED_OPERATIONS
+            newest = await (_opening_owner_message if contained else _current_owner_message)(
+                uow, run, principal
+            )
             if newest is None or (reel_source is not None and newest.id != reel_source):
+                return refused
+            if not catalog_ready or not run_allows_job_request_grant(
+                run, session, principal, owner_opened_run=contained
+            ):
                 return refused
             instruction = owner_message_instruction(newest.payload.get("content"))
             if operation == "canvas_read" and await magicpath_login(uow, principal) is None:

@@ -1015,7 +1015,15 @@ class BudgetedContextBuilder:
                 ),
             ),
         )
-        return ContextAssembly(request=request, pressure=pressure)
+        return ContextAssembly(
+            request=request,
+            pressure=pressure,
+            retained_tool_results=frozenset(
+                (item.call_id, item.source_event_sequence)
+                for index, item in enumerate(active, start=history_count)
+                if isinstance(item, ToolResultItem) and index not in truncated_indexes
+            ),
+        )
 
     async def _catalog_items(
         self, run: Run, plan: ContextPlan, principal: Principal

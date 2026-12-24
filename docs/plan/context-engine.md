@@ -735,6 +735,10 @@ the cheapest and most recoverable loss first:
    artifact that holds the content. Under ADR-0261, the model can follow a
    pointer that names a capture the chat can open, using
    `artifact.read_capture`; the pointer's bytes did not change.
+   The assembly also identifies active results retained without truncation by
+   call ID and source event sequence, which can be absent on replay. This
+   internal set lets a briefing count its retained evidence independently of
+   envelope position. It stays out of the provider request and serialized state.
 
    Three rules keep a long loop from repeating its calls to recover what
    truncation took (ADR-0258). The newest answer that carries a deferred tool's

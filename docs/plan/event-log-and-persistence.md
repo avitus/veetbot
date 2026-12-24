@@ -191,7 +191,7 @@ INDEX (session_id) WHERE status NOT IN (...)` constrains the `runs` table to one
 non-terminal run per session, which is a statement about runs and not about
 appenders. The second is that a session therefore has only one appender. It does
 not — the submit handler appends the user message from its own transaction,
-alongside the run insert (`http-api-and-streaming.md:1035`), while a worker may
+alongside the run insert (`http-api-and-streaming.md:1037`), while a worker may
 be appending to the same session. That is safe, and it is safe because both
 writers allocate the same way, not because either the index or the one-active-run
 default forbids the concurrency.
@@ -369,7 +369,7 @@ Materializing into the artifact store rather than into a table is the whole
 of the decision, and it is made for four properties the store already has
 and a table would have to grow: content addressing by SHA-256, a key
 derived from platform-generated values rather than composed from caller
-input (`sandbox-isolation.md:1199`), an authorized read path that ADR-0028
+input (`sandbox-isolation.md:1209`), an authorized read path that ADR-0028
 already puts in front of both metadata and bytes, and `expires_at` with a
 sweeper behind it. Every one of those is load-bearing for a governed
 export. A second bytes-holding mechanism inside PostgreSQL would be a worse
@@ -377,7 +377,7 @@ version of a thing that already exists, and it would be the version whose
 deletion path nobody tested.
 
 `ArtifactOrigin` gains `TRAJECTORY_EXPORT` for this
-(`sandbox-isolation.md:1129`). The origin matters because it is the one
+(`sandbox-isolation.md:1139`). The origin matters because it is the one
 whose contents are a function of an entire run rather than of a single act
 inside it, and an operator reviewing what a run produced should not have to
 infer that from a filename.
@@ -471,7 +471,7 @@ trustworthy.
    (`bootstrap-and-composition.md:1319-1327`) run over every message body,
    every tool argument, and every tool result, and a match is replaced with
    `[redacted:<rule_name>]`. The key-name families the log-redaction
-   processor already uses (`development-toolchain.md:154-156`) run over
+   processor already uses (`development-toolchain.md:153-155`) run over
    structured tool arguments and results, where a value's key is better
    evidence than the value's shape. A tenant may add patterns; it may not
    remove one.
@@ -553,7 +553,7 @@ engineering one, named here so that nobody reads "consent-gated" as
 ### Retention, and why promotion is the durable step
 
 An export expires like any other artifact — thirty days by default, per the
-artifact retention this corpus already sets (`sandbox-isolation.md:1263`).
+artifact retention this corpus already sets (`sandbox-isolation.md:1273`).
 It is not special-cased to live longer, and the reason is that the two
 things Section 31.2 wants exports for do not actually want a long-lived
 export.

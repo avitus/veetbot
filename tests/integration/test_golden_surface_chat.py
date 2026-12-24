@@ -13,18 +13,13 @@ recording Telegram delivery instead of the Bot API.
 
 from __future__ import annotations
 
-from collections.abc import AsyncIterator
-from contextlib import asynccontextmanager
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from uuid import NAMESPACE_URL, UUID, uuid5
 
-import httpx
-
 from agent_core.adapters.determinism import FixedClock, SystemClock
 from agent_core.adapters.identity import ConfiguredSchedulePrincipalDirectory
-from agent_core.api import create_app
 from agent_core.application.notification_dispatcher import NotificationDispatcher
 from agent_core.application.surface_worker import (
     SurfaceNotificationTransport,
@@ -45,26 +40,11 @@ from agent_core.domain.surfaces import (
 )
 from agent_core.policy.scopes import PLATFORM_SCOPES
 from agent_core.runtime.worker import DurableWorker
+from tests.integration.journey_support import api_client
 from tests.integration.m2_support import database_settings
 
 NOW = datetime(2026, 9, 11, 15, 0, tzinfo=UTC)
 CHAT = "424242"
-
-
-@asynccontextmanager
-async def _client(composition: Composition) -> AsyncIterator[httpx.AsyncClient]:
-    app = create_app(
-        composition.services,
-        composition.settings,
-        composition.principal,
-        composition.new_request_id,
-        composition.readiness_probe,
-    )
-    transport = httpx.ASGITransport(
-        app=app, client=("127.0.0.1", 43107), raise_app_exceptions=False
-    )
-    async with httpx.AsyncClient(transport=transport, base_url="http://localhost") as client:
-        yield client
 
 
 class _TelegramChat:
@@ -173,7 +153,7 @@ async def test_a_paired_telegram_chat_asks_approves_and_receives_the_reply() -> 
             script=script,
             clock=clock,
         ) as composition,
-        _client(composition) as client,
+        api_client(composition, client_address=("127.0.0.1", 43107)) as client,
     ):
         surface_id = await _register_telegram_surface(composition)
         issued = await client.post(
@@ -289,7 +269,7 @@ async def test_the_shipped_default_agent_admits_a_paired_telegram_message() -> N
     )
     async with (
         build(settings=settings, storage="postgres", fixed_clock_at=NOW) as composition,
-        _client(composition) as client,
+        api_client(composition, client_address=("127.0.0.1", 43107)) as client,
     ):
         surface_id = await _register_telegram_surface(composition)
         issued = await client.post(

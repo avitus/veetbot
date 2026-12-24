@@ -477,3 +477,21 @@ async def test_planned_search_keeps_valid_time_separate_from_knowledge_time() ->
     )
     assert current.as_of is None and current.known_at is None
     assert not Draft202012Validator(MemorySearchTool.spec.input_schema).is_valid(arguments)
+
+
+async def test_synthetic_recall_offers_the_current_search(monkeypatch: pytest.MonkeyPatch) -> None:
+    from unittest.mock import AsyncMock
+
+    from agent_core.bootstrap import build
+    from tests.gates.test_runtime_tool_budget import _settings
+    from tests.live import test_recall_audit_replay as replay
+
+    check = AsyncMock()
+    monkeypatch.setattr(replay, "_check_recall", check)
+    monkeypatch.setattr(replay, "live_enabled", lambda: None)
+    monkeypatch.setenv("VEETBOT_OPENAI_KEY", "unused")
+    await replay.test_synthetic_recall("garden-explicit")
+    check.assert_awaited_once()
+    request = check.await_args_list[0].args[1]
+    async with build(settings=_settings(), principal=principal()) as app:
+        assert request.tools == [app.tool_pipeline._registry.get("memory.search").spec]

@@ -8,7 +8,8 @@ from agent_core.domain.errors import WorkspaceListingLimitExceededError
 from agent_core.domain.execution import WorkspaceProvenance
 from agent_core.domain.policies import IdempotencyClass, RiskLevel, SideEffectClass, TrustLevel
 from agent_core.domain.tools import ToolExecutionContext, ToolFailureKind, ToolResult, ToolSpec
-from agent_core.tools.workspace.common import failure, success, workspace_from
+from agent_core.ports.execution import WorkspaceHandle
+from agent_core.tools.workspace.common import failure, success, workspace_operation
 
 ENTRY_LIMIT = 1000
 INPUT_SCHEMA: dict[str, Any] = {
@@ -63,8 +64,13 @@ class WorkspaceListFilesTool:
     )
 
     async def execute(self, arguments: dict[str, Any], context: ToolExecutionContext) -> ToolResult:
+        async with workspace_operation(context) as workspace:
+            return await self._list_files(arguments, workspace)
+
+    async def _list_files(
+        self, arguments: dict[str, Any], workspace: WorkspaceHandle
+    ) -> ToolResult:
         path = str(arguments.get("path", ""))
-        workspace = workspace_from(context)
         try:
             found = await workspace.listdir(path, recursive=bool(arguments.get("recursive", False)))
         except WorkspaceListingLimitExceededError:

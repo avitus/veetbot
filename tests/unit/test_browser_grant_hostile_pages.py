@@ -1065,3 +1065,39 @@ async def test_a_script_request_keeps_the_fence_it_started_under(headed: bool) -
             answer_earlier.set()
             answer_later.set()
             await runtime.close()
+
+
+async def test_notebook_book_link_rechecks_the_subtitle_in_chromium() -> None:
+    require_real_browser()
+
+    async def notebook(request: Request) -> Response:
+        return HTMLResponse("""<!doctype html><title>Notebook</title>
+        <a href="javascript:void(0);" onclick="document.title='Opened'">
+        <div>Voyages: A Report on the Pacific</div><div>By: A. Author</div></a>
+        <a href="javascript:void(0);" onclick="document.title='Reported'">Report spam</a>""")
+
+    async with local_https_site(
+        Starlette(routes=[Route("/notebook", notebook)]), host="read.amazon.com"
+    ) as site:
+        runtime = RealBrowserRuntime()
+        await runtime.start(site.proxy_url, (site.origin,))
+        try:
+            page = await runtime.navigate(site.url("/notebook"))
+            name = next(element.name for element in page.elements if "Voyages" in element.name)
+            constraint = lesson_constraint(
+                grant_kind="research",
+                origins=(site.origin,),
+                path_prefix=None,
+                navigation_only=True,
+            )
+            opened = await runtime.act(
+                _click_named(page, name), constraint=constraint, now=GRANT_NOW
+            )
+            assert opened.title == "Opened"
+            with pytest.raises(BrowserProviderError) as failure:
+                await runtime.act(
+                    _click_named(opened, "Report spam"), constraint=constraint, now=GRANT_NOW
+                )
+            assert failure.value.reason_code == GRANT_NOT_APPLICABLE
+        finally:
+            await runtime.close()

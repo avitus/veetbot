@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 from collections.abc import Awaitable, Callable, Mapping, Sequence
+from contextlib import AsyncExitStack
 from dataclasses import dataclass
 from datetime import datetime
 from typing import Any
@@ -95,10 +96,8 @@ from agent_core.runtime.loop import (
     RunContext,
     ToolDispatch,
     _fit_tool_batch,
-    _record_open_question,
     _record_refusals,
     apply_tool_evidence,
-    bind_browser_auth_question,
     checkpoint,
     guard_tool_turn,
     latest_tool_turn,
@@ -110,6 +109,7 @@ from agent_core.runtime.loop import (
     run_loop,
     settle_bridged_calls,
     step_number_at,
+    suspend_for_question,
     with_event_sequences,
 )
 from agent_core.runtime.scheduled_browser import (
@@ -610,8 +610,12 @@ class RunExecutor:
             await _fail_cancelled_invocation(uow, invocation, _CANCELLED_AWAITING_CHILDREN, now)
 
     async def execute(self, run_id: UUID) -> None:
-        """Execute an in-process queued run after its creating commit."""
+        """Execute each inline generation after the previous one releases its resources."""
 
+        while await self._execute_inline_attempt(run_id):
+            pass
+
+    async def _execute_inline_attempt(self, run_id: UUID) -> bool:
         async with self._uow_factory() as uow:
             run = await uow.runs.get(run_id, self._principal)
             run = await uow.runs.transition(run.id, RunStatus.QUEUED, RunStatus.RUNNING)
@@ -631,7 +635,7 @@ class RunExecutor:
             release_id=self._release_id,
         ):
             try:
-                await self._execute_running(run, lease=None)
+                return await self._execute_running(run, lease=None)
             finally:
                 await self._complete_run(run.id, run.lease_epoch)
 
@@ -743,10 +747,8 @@ class RunExecutor:
         *,
         lease: WorkerLease | None,
         on_token: TokenCallback | None = None,
-    ) -> None:
-        """Execute an admitted run and persist its outcome under cancellation and lease
-        fencing.
-        """
+    ) -> bool:
+        """Persist one fenced attempt and report an immediate inline continuation."""
         token = RunCancellationToken(self._clock, run.deadline_at)
         checkpoint_state = RunCheckpoint(
             run_id=run.id,
@@ -994,47 +996,7 @@ class RunExecutor:
                     },
                 )
             except UserInputRequiredError as exc:
-                question = next(
-                    (
-                        str(call.get("arguments", {}).get("question"))
-                        for call in context.checkpoint.pending_tool_calls
-                        if isinstance(call, dict)
-                        and call.get("name") == "conversation.ask_user"
-                        and isinstance(call.get("arguments"), dict)
-                        and isinstance(call["arguments"].get("question"), str)
-                    ),
-                    "The run is waiting for user input.",
-                )
-                state = _record_open_question(
-                    context.checkpoint,
-                    question,
-                    self._add_open_question,
-                )
-                context.checkpoint.working_state["outstanding_question_id"] = str(exc.question_id)
-                bind_browser_auth_question(context.checkpoint, exc.question_id)
-                async with context.uow_factory() as uow:
-                    await uow.events.append(
-                        NewEvent(
-                            session_id=context.run.session_id,
-                            run_id=context.run.id,
-                            event_type="context.working_state.updated",
-                            actor_type="runtime",
-                            payload={
-                                "working_state": state.model_dump(mode="json"),
-                                "source": "runtime_question",
-                            },
-                        ),
-                        lease=context.lease,
-                    )
-                await checkpoint(context, "suspended")
-                outcome = RunOutcome(
-                    kind=OutcomeKind.SUSPENDED,
-                    suspension={
-                        "kind": "user",
-                        "question_id": str(exc.question_id),
-                        "invocation_id": str(exc.invocation_id),
-                    },
-                )
+                outcome = await suspend_for_question(context, exc)
             else:
                 outcome = task_outcome if task_outcome is not None else await run_loop(context)
         except RunCancelledError:
@@ -1143,6 +1105,8 @@ class RunExecutor:
                         extra={"run_id": str(run.id)},
                     )
 
+        return lease is None and finalized.checkpoint.status is RunStatus.QUEUED
+
     @staticmethod
     def _budget_refused_calls(conversation: Sequence[ConversationItem]) -> set[str]:
         """Identify the latest turn's platform refusals that consumed no tool usage."""
@@ -1209,7 +1173,7 @@ class RunExecutor:
         fitted, refusals = _fit_tool_batch(
             context.run, turn, used=used, now=context.clock.now(), step_in_progress=True
         )
-        decided = await self._resolved_approval_calls(context)
+        decided = await self._approval_recovery_calls(context) if refusals else set()
         refusals = [(call, result) for call, result in refusals if call.call_id not in decided]
         budget_refused = self._budget_refused_calls(context.checkpoint.conversation)
         eligible = ({call.call_id for call in fitted} | decided | answered) - budget_refused
@@ -1219,11 +1183,9 @@ class RunExecutor:
         )
         return fitted
 
-    async def _resolved_approval_calls(self, context: RunContext) -> set[str]:
-        """Name the waiting calls whose suspending approval has been resolved."""
+    async def _approval_recovery_calls(self, context: RunContext) -> set[str]:
+        """Honor decisions and recover script waits even after checkpoint loss."""
 
-        if not context.checkpoint.pending_approval_ids:
-            return set()
         async with context.uow_factory() as uow:
             invocation_ids = set()
             for approval_id in context.checkpoint.pending_approval_ids:
@@ -1234,8 +1196,15 @@ class RunExecutor:
         return {
             invocation.call_id
             for invocation in invocations
-            if invocation.id in invocation_ids
-            and invocation.status is ToolInvocationStatus.WAITING_FOR_APPROVAL
+            if (
+                invocation.id in invocation_ids
+                and invocation.status is ToolInvocationStatus.WAITING_FOR_APPROVAL
+            )
+            or (
+                invocation.status is ToolInvocationStatus.RUNNING
+                and invocation.suspended_kind in {"bridge_approval", "bridge_replay"}
+                and invocation.suspended_ref is not None
+            )
         }
 
     async def _turn_controls(
@@ -1535,6 +1504,8 @@ async def _settle_follow_ups(
 async def _finalize_once(context: RunContext | _FinalizationContext, outcome: RunOutcome) -> None:
     """Apply one terminal outcome without retrying its persistence operations."""
 
+    suspension = outcome.suspension if isinstance(outcome.suspension, dict) else {}
+
     if outcome.kind is OutcomeKind.FENCED:
         return
     if outcome.kind is OutcomeKind.COMPLETED:
@@ -1559,7 +1530,6 @@ async def _finalize_once(context: RunContext | _FinalizationContext, outcome: Ru
         failure = outcome.failure
         final_message = None
     elif outcome.kind is OutcomeKind.SUSPENDED:
-        suspension = outcome.suspension if isinstance(outcome.suspension, dict) else {}
         if suspension.get("kind") == "user":
             status = RunStatus.WAITING_FOR_USER
             event_type = "run.waiting_for_user"
@@ -1584,7 +1554,26 @@ async def _finalize_once(context: RunContext | _FinalizationContext, outcome: Ru
     # Published only after the commit: a rolled-back promotion started nothing.
     context.promoted_run_id = None
     promoted_run_id: UUID | None = None
-    async with context.uow_factory() as uow:
+    async with context.uow_factory() as uow, AsyncExitStack() as locks:
+        # Take the same lock as resolution before writing events or locking the run.
+        # Either the resolver sees our committed wait or we see its decision and
+        # queue the saved batch ourselves. Never publish an already answered card.
+        approval = None
+        approval_id: UUID | None = None
+        if status is RunStatus.WAITING_FOR_APPROVAL and suspension.get("kind") == "approval":
+            approval_id = UUID(str(suspension["approval_id"]))
+            if approval_id not in context.checkpoint.pending_approval_ids:
+                raise RuntimeError("approval suspension has no matching pending approval")
+            approval = await locks.enter_async_context(
+                uow.approvals.lock_for_suspension(approval_id, context.principal)
+            )
+            if approval.run_id != context.run.id:
+                raise RuntimeError("approval suspension belongs to another run")
+            if approval.status is not ApprovalStatus.PENDING:
+                status = RunStatus.QUEUED
+                context.checkpoint.status = status
+                event_type = "run.requeued"
+                payload = {"reason": "approval_already_resolved", "approval_id": str(approval_id)}
         terminal_event = await uow.events.append(
             NewEvent(
                 session_id=context.run.session_id,
@@ -1598,23 +1587,14 @@ async def _finalize_once(context: RunContext | _FinalizationContext, outcome: Ru
         if context.finalization_write_probe is not None:
             context.finalization_write_probe("terminal_event")
         last_event = terminal_event
-        approval_id: UUID | None = None
-        suspension_kind = (
-            outcome.suspension.get("kind") if isinstance(outcome.suspension, dict) else None
-        )
         child_run_suspension = (
-            outcome.kind is OutcomeKind.SUSPENDED and suspension_kind == "child_run"
+            outcome.kind is OutcomeKind.SUSPENDED and suspension.get("kind") == "child_run"
         )
         if (
             outcome.kind is OutcomeKind.SUSPENDED
             and status is RunStatus.WAITING_FOR_APPROVAL
             and not child_run_suspension
         ):
-            approval_id = (
-                context.checkpoint.pending_approval_ids[0]
-                if context.checkpoint.pending_approval_ids
-                else None
-            )
             if approval_id is None:
                 raise RuntimeError("approval suspension has no pending approval id")
             last_event = await uow.events.append(
@@ -1629,7 +1609,11 @@ async def _finalize_once(context: RunContext | _FinalizationContext, outcome: Ru
             )
             if context.finalization_write_probe is not None:
                 context.finalization_write_probe("approval_event")
-        if context.notification_producer is not None and not child_run_suspension:
+        if (
+            context.notification_producer is not None
+            and not child_run_suspension
+            and status is not RunStatus.QUEUED
+        ):
             question_id = None
             approval_expires_at = None
             approval_tool_name = None
@@ -1638,8 +1622,7 @@ async def _finalize_once(context: RunContext | _FinalizationContext, outcome: Ru
                 if raw_question_id is None:
                     raise RuntimeError("user suspension has no question id")
                 question_id = UUID(str(raw_question_id))
-            if approval_id is not None:
-                approval = await uow.approvals.get(approval_id, context.principal)
+            if approval is not None:
                 approval_expires_at = approval.expires_at
                 approval_tool_name = approval.tool_name
             await context.notification_producer.for_run_transition(

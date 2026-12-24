@@ -6,6 +6,7 @@ import json
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
+from typing import ClassVar
 from urllib.parse import urlsplit
 
 import pytest
@@ -93,6 +94,8 @@ class FakeStatefulRuntime:
         *,
         on_stage: Callable[[BrowserVerificationStage], None] = ignore_verification_stage,
         challenge_deadline: float | None = None,
+        settle_seconds: float | None = None,
+        empty_session: bool = False,
     ) -> BrowserPageEvidence:
         on_stage(BrowserVerificationStage.NAVIGATE)
         return BrowserPageEvidence(
@@ -302,6 +305,7 @@ async def test_hosted_runtime_forwards_page_evidence_and_normalizes_failures() -
 
     class FailingEvidenceRuntime(FakeStatefulRuntime):
         error: Exception | None = None
+        settle_limits: ClassVar[list[float | None]] = []
 
         async def load_page_evidence(
             self,
@@ -309,11 +313,18 @@ async def test_hosted_runtime_forwards_page_evidence_and_normalizes_failures() -
             *,
             on_stage: Callable[[BrowserVerificationStage], None] = ignore_verification_stage,
             challenge_deadline: float | None = None,
+            settle_seconds: float | None = None,
+            empty_session: bool = False,
         ) -> BrowserPageEvidence:
+            self.settle_limits.append(settle_seconds)
             if self.error is not None:
                 raise self.error
             return await super().load_page_evidence(
-                url, on_stage=on_stage, challenge_deadline=challenge_deadline
+                url,
+                on_stage=on_stage,
+                challenge_deadline=challenge_deadline,
+                settle_seconds=settle_seconds,
+                empty_session=empty_session,
             )
 
     low_level = FailingEvidenceRuntime()
@@ -323,7 +334,8 @@ async def test_hosted_runtime_forwards_page_evidence_and_normalizes_failures() -
         proxy_factory=lambda *args, **kwargs: None,  # type: ignore[arg-type]
     )
 
-    evidence = await runtime.load_page_evidence("https://example.org/learn")
+    evidence = await runtime.load_page_evidence("https://example.org/learn", settle_seconds=3)
+    assert low_level.settle_limits == [3]
     low_level.error = RuntimeError("provider-private-diagnostic")
     with pytest.raises(BrowserProviderError) as raised:
         await runtime.load_page_evidence("https://example.org/learn")

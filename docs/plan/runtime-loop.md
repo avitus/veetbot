@@ -1177,6 +1177,13 @@ run          run_loop starts at phase 1 of a new execution
 step         the pipeline re-enters at step 6 for each pending call
 ```
 
+Before parking for approval, finalization locks the approval against resolution
+and expiry. If a decision already won, the same transaction records
+`run.requeued`, saves the batch and releases the lease in `QUEUED` without
+announcing another pending card. Otherwise the resolver sees the committed
+wait and queues the continuation. Inline execution releases the previous
+attempt's resources before starting the queued generation.
+
 The worker never resumes in the sense of continuing a suspended coroutine.
 It claims a `QUEUED` run, loads the latest checkpoint, and starts the loop.
 What makes it a resume rather than a restart is that the checkpoint carries
@@ -1505,7 +1512,7 @@ Among them are `run.input.dropped` and `run.input.promoted` (ADR-0324,
 [below](#follow-ups-to-a-working-run-adr-0324)), and
 `job.request_grant.created` (ADR-0344) and `script.request_grant.created`
 (ADR-0342 decision 11), each appended with `approval.resolved` as the browser
-one is.
+one is. Since ADR-0342 decision 14 the script one is no longer written.
 
 Two of the original eighteen were declared after this consolidation was written and
 never folded into it. `mcp.server.reauthenticated` sits in the same
@@ -2014,7 +2021,11 @@ rechecks the clock. Recovery also rechecks it before resuming a saved or rebuilt
 tool batch. A tool batch arriving after the reserve begins receives
 persisted budget refusals, leaving paired history for synthesis. A waiting call
 whose approval was resolved before the deadline is exempt, so the pipeline runs,
-denies or expires it as decided and never strands its invocation; a model that
+denies or expires it as decided and never strands its invocation. This includes
+the running script whose saved bridge marker names that exact decision. The
+invocation survives checkpoint loss. Recovery can also re-park a pending
+card or settle an interrupted replay without executing the script. Other
+calls in its batch retain their ordinary limits. A model that
 ignores a time-synthesis instruction fails visibly without dispatch. Usage
 accounting retains tools completed before an interruption, but never counts
 persisted budget refusals as executions when rebuilding a completed turn. The hard

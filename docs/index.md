@@ -41,6 +41,13 @@ publishes this complete site at
 [`docs.veetbot.com`](https://docs.veetbot.com/) from the same tested revision as
 the Veetbot API.
 
+## Using Veetbot
+
+- [Apple client](apple-client.md) covers sign-in, approvals, conversation history and deletion.
+- [Working with footage](final-cut-editing.md) explains how to give a paired Mac access to clips and review a preview.
+- [Deployment](deployment.md#application-reliability-diagnostics-and-optional-alerts-adr-0205) explains how to trace a failed task without copying conversation content.
+- [Test prerequisites](plan/development-toolchain.md#tests-with-additional-prerequisites) lists checks that need devices, services or reviewed evidence.
+
 ## Authoritative sources
 
 Markdown and YAML are canonical. HTML under `site/` and `dist/` is **generated**
@@ -51,7 +58,7 @@ and must never be edited by hand.
   open work itemized; reconciled against the project state on every build.
 - [Current milestone](plan/current-milestone.md) — the work currently authorized.
 - [Project state](status/index.md) — machine-readable execution state.
-- [Architecture decisions](adr/index.md) — approved ADRs.
+- [Architecture decisions](adr/index.md) — decisions and proposals with their current status.
 - [Changelog](changelog.md) — notable product and documentation changes, newest
   first.
 

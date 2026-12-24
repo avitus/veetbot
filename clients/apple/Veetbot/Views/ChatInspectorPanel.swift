@@ -85,12 +85,14 @@ struct ChatInspectorPanel: View {
                 summary: InspectorRunSummary.chat(
                     runStatus: state.runStatus,
                     awaitingApproval: model.awaitingOwnerApproval,
+                    awaitingSignIn: state.clarifyingQuestion?.signIn != nil,
                     activityLabel: RunActivity.label(
                         isSending: model.isSending,
                         runStatus: state.runStatus,
                         awaitingApproval: model.awaitingOwnerApproval,
                         reasoningActive: state.reasoningActive,
-                        reasoningTitle: state.reasoningTitle
+                        reasoningTitle: state.reasoningTitle,
+                        resumedAfterSignIn: state.resumedAfterSignIn
                     )
                 ),
                 facts: [("Tool calls", "\(calls)")],

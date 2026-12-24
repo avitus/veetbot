@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import secrets
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
-from contextlib import asynccontextmanager, suppress
+from contextlib import AbstractAsyncContextManager, asynccontextmanager, suppress
 from pathlib import PurePosixPath
 from typing import Protocol, cast
 from uuid import UUID
@@ -24,6 +24,7 @@ from agent_core.domain.execution import (
     WorkspaceProvenance,
 )
 from agent_core.execution.environment import build_sandbox_environment
+from agent_core.ports.determinism import Clock
 from agent_core.ports.execution import ExecutionEnvironment, WorkspaceHandle
 
 
@@ -74,41 +75,33 @@ class LeaseWorkspaceHandle:
 
         return self.root.joinpath(*validated_workspace_components(path))
 
+    def pin_generation(self) -> AbstractAsyncContextManager[WorkspaceHandle]:
+        """Keep a compound operation on one workspace even across lease renewal."""
+        return self._manager.workspace_operation(self._tenant_id, self._run_id, self._lease_epoch)
+
     async def read(self, path: str) -> bytes:
-        async with self._manager.workspace_operation(
-            self._tenant_id, self._run_id, self._lease_epoch
-        ) as workspace:
+        async with self.pin_generation() as workspace:
             return await workspace.read(path)
 
     async def read_bounded(self, path: str, maximum_bytes: int) -> bytes:
-        async with self._manager.workspace_operation(
-            self._tenant_id, self._run_id, self._lease_epoch
-        ) as workspace:
+        async with self.pin_generation() as workspace:
             return await workspace.read_bounded(path, maximum_bytes)
 
     async def stream(self, path: str, maximum_bytes: int) -> AsyncIterator[bytes]:
-        async with self._manager.workspace_operation(
-            self._tenant_id, self._run_id, self._lease_epoch
-        ) as workspace:
+        async with self.pin_generation() as workspace:
             async for chunk in workspace.stream(path, maximum_bytes):
                 yield chunk
 
     async def write(self, path: str, data: bytes) -> None:
-        async with self._manager.workspace_operation(
-            self._tenant_id, self._run_id, self._lease_epoch
-        ) as workspace:
+        async with self.pin_generation() as workspace:
             await workspace.write(path, data)
 
     async def listdir(self, path: str, *, recursive: bool = False) -> tuple[WorkspaceEntry, ...]:
-        async with self._manager.workspace_operation(
-            self._tenant_id, self._run_id, self._lease_epoch
-        ) as workspace:
+        async with self.pin_generation() as workspace:
             return tuple(await workspace.listdir(path, recursive=recursive))
 
     async def provenance(self, path: str) -> WorkspaceProvenance:
-        async with self._manager.workspace_operation(
-            self._tenant_id, self._run_id, self._lease_epoch
-        ) as workspace:
+        async with self.pin_generation() as workspace:
             return await workspace.provenance(path)
 
 
@@ -122,6 +115,7 @@ class SandboxManager:
         image_digest: str | None = None,
         resolve_image_digest: Callable[[], Awaitable[str]] | None = None,
         limits: ResourceLimits,
+        clock: Clock | None = None,
         egress: EgressPolicy | None = None,
         parent_environment: Mapping[str, str] | None = None,
         passthrough_names: tuple[str, ...] = (),
@@ -129,6 +123,7 @@ class SandboxManager:
         purpose: SandboxPurpose = SandboxPurpose.RUN,
     ) -> None:
         self._environment = environment
+        self._clock = clock
         self._purpose = purpose
         self._image_digest = image_digest
         self._resolve_image_digest = resolve_image_digest
@@ -170,7 +165,22 @@ class SandboxManager:
                     raise ExecutionRejected("sandbox run has been released")
                 current = self._handles.get(key)
                 if current is not None:
-                    return current
+                    if self._clock is None or self._clock.now() < current.expires_at:
+                        return current
+                    # This operation is already counted. Never retire a
+                    # generation out from under another admitted operation.
+                    if self._active[key] > 1:
+                        raise ExecutionRejected("expired sandbox is still in use")
+                    # A run lease can outlive several disposable workspaces. The
+                    # service may already have collected this one. Retire it under
+                    # the provision lock, never retry an operation after dispatch.
+                    await self._destroy_matches(((key, current),))
+                    if (
+                        self._closing
+                        or run_id in self._released_runs
+                        or (run_id, lease_epoch) in self._released_leases
+                    ):
+                        raise ExecutionRejected("sandbox run has been released")
                 if self._image_digest is None:
                     if self._resolve_image_digest is None:
                         raise RuntimeError("sandbox image digest has no resolver")

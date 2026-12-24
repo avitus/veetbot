@@ -9,6 +9,7 @@ the action sequence where it was.
 from __future__ import annotations
 
 import hashlib
+import secrets
 from datetime import timedelta
 from pathlib import Path
 from typing import Any
@@ -67,6 +68,7 @@ async def leased(
         run_id=RUN_ID,
         attempt_number=1,
         deadline_at=NOW + timedelta(minutes=10),
+        acquisition_id=secrets.token_urlsafe(32),
     )
     return sessions, runtimes[0], lease.lease_ref
 
@@ -144,6 +146,7 @@ async def test_refusal_leaves_the_sequence_unchanged(tmp_path: Path) -> None:
         run_id=RUN_ID,
         attempt_number=1,
         deadline_at=NOW + timedelta(minutes=10),
+        acquisition_id=secrets.token_urlsafe(32),
     )
 
     assert acted.revision == "revision-2"

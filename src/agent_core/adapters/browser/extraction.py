@@ -181,6 +181,78 @@ EXTRACTION_SCRIPT = (
         return {text, text_truncated: truncated};
     };
     const literal = value => value === null ? null : {text: String(value), text_truncated: false};
+    // Out-of-flow boxes escape clips between them and their containing block.
+    // Keep walking those ancestors for nesting and budget checks.
+    const clipParent = (element, style) =>
+        style.position === 'absolute' || style.position === 'fixed'
+            ? element.offsetParent : composedParent(element);
+    const articleInViewport = article => {
+        const box = article.getBoundingClientRect();
+        let left = Math.max(0, box.left), right = Math.min(innerWidth, box.right);
+        let top = Math.max(0, box.top), bottom = Math.min(innerHeight, box.bottom);
+        if (left >= right || top >= bottom) return false;
+        let clip = clipParent(article, getComputedStyle(article));
+        const ancestors = [];
+        const root = getComputedStyle(document.documentElement);
+        // A pane can clip the whole article even when its box is inside the window.
+        // Follow slots and hosts, including scroll containers above the selected main.
+        for (let parent = composedParent(article); parent; parent = composedParent(parent)) {
+            if (result.row_nodes >= 4096) {
+                result.row_scan_limit_reached = true;
+                return false;
+            }
+            result.row_nodes++;
+            if (parent.matches('article,[role="article"]')) return false;
+            const style = getComputedStyle(parent);
+            const applies = parent === clip;
+            ancestors.push({parent, style, applies});
+            if (applies) clip = clipParent(parent, style);
+        }
+        // Bounding rectangles lose the orientation of a reflected pane. Accumulate
+        // transforms from the outside in, including non-clipping ancestors.
+        const axes = new DOMMatrix();
+        for (const {parent, style, applies} of ancestors.reverse()) {
+            // Boxless and non-replaced inline wrappers cannot transform their children.
+            if (style.display === 'contents'
+                || (style.display === 'inline' && !(parent instanceof SVGElement))
+                || style.display === 'table-column' || style.display === 'table-column-group')
+                continue;
+            if (style.scale !== 'none') {
+                const [sx, sy = sx] = style.scale.split(' ').map(Number);
+                axes.scaleSelf(sx, sy);
+            }
+            if (style.transform !== 'none') axes.multiplySelf(new DOMMatrix(style.transform));
+            if (!applies || parent === document.documentElement) continue;
+            // Root overflow and propagated body overflow use the viewport above.
+            if (parent === document.body && root.overflowX === 'visible'
+                && root.overflowY === 'visible' && root.contain === 'none'
+                && style.contain === 'none') continue;
+            if (style.overflowX === 'visible' && style.overflowY === 'visible') continue;
+            const bounds = parent.getBoundingClientRect();
+            const margin = parseFloat(style.overflowClipMargin) || 0;
+            // Client dimensions exclude borders and scrollbars. Compare in viewport pixels.
+            if (style.overflowX !== 'visible') {
+                const scale = parent.offsetWidth ? bounds.width / parent.offsetWidth : 1;
+                const x = axes.a < 0
+                    ? bounds.right - (parent.clientLeft + parent.clientWidth) * scale
+                    : bounds.left + parent.clientLeft * scale;
+                const extra = style.overflowX === 'clip' ? margin * scale : 0;
+                left = Math.max(left, x - extra);
+                right = Math.min(right, x + parent.clientWidth * scale + extra);
+            }
+            if (style.overflowY !== 'visible') {
+                const scale = parent.offsetHeight ? bounds.height / parent.offsetHeight : 1;
+                const y = axes.d < 0
+                    ? bounds.bottom - (parent.clientTop + parent.clientHeight) * scale
+                    : bounds.top + parent.clientTop * scale;
+                const extra = style.overflowY === 'clip' ? margin * scale : 0;
+                top = Math.max(top, y - extra);
+                bottom = Math.min(bottom, y + parent.clientHeight * scale + extra);
+            }
+            if (left >= right || top >= bottom) return false;
+        }
+        return true;
+    };
     const articleCells = article => {
         const excerpt = cellSummary(article, 256, true, null, true);
         let child = article.firstChild, scanned = 0;
@@ -200,14 +272,16 @@ EXTRACTION_SCRIPT = (
                 // The link and timestamp must belong to this visible article.
                 if (anchor && article.contains(anchor) && visible(anchor)) {
                     const raw = anchor.getAttribute('href') || '';
-                    if (raw.length <= 256) {
-                        try {
-                            const url = new URL(raw, document.location.href);
-                            if (url.protocol === 'https:' && url.origin === location.origin
-                                && !url.username && !url.password && !url.search && !url.hash
-                                && url.href.length <= 256) links.add(url.href);
-                        } catch (_) { /* An invalid link supplies no evidence. */ }
-                    }
+                    // A rejected second timestamp cannot make the first one unique.
+                    if (raw.length > 256 || !raw.trim()) return [excerpt, null];
+                    try {
+                        const url = new URL(raw, anchor.baseURI);
+                        // Exact serialization also excludes empty query and fragment markers.
+                        if (url.protocol !== 'https:' || url.origin !== location.origin
+                            || url.href !== url.origin + url.pathname || url.href.length > 256)
+                            return [excerpt, null];
+                        links.add(url.href);
+                    } catch (_) { return [excerpt, null]; }
                 }
             }
             child = advance(child, article, !skip);
@@ -255,9 +329,7 @@ EXTRACTION_SCRIPT = (
                         && node.matches('[role="spinbutton"],[role="searchbox"]');
             if (isRow) {
                 article = request.kind === 'articles';
-                const box = article ? node.getBoundingClientRect() : null;
-                if (article && (box.bottom <= 0 || box.top >= innerHeight
-                    || box.right <= 0 || box.left >= innerWidth)) {
+                if (article && !articleInViewport(node)) {
                     node = advance(node, source, false);
                     continue;
                 }

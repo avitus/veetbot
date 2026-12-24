@@ -2,13 +2,17 @@
 
 The first turn fetches a filing too large for the inline limit; its marker
 names `artifact.read_capture`. The second turn searches the capture, reads two
-sections in one step, has a third refused, and then proposes a sandbox command,
-which still asks: reading changed nothing about the trust overlay.
+sections in one step, has a third refused, and then proposes a sandbox command.
+Reading changed nothing about the trust overlay, which still raises it. The
+sandbox here has a network, so nothing satisfies that approval but the owner
+(ADR-0389).
 """
 
 from __future__ import annotations
 
 import asyncio
+from dataclasses import replace
+from pathlib import Path
 from typing import Any
 from uuid import UUID
 
@@ -26,6 +30,7 @@ from agent_core.domain.messages import (
 )
 from agent_core.domain.policies import TrustLevel
 from agent_core.domain.runs import RunLimits, RunStatus
+from tests.contract.support import networked_sandbox
 from tests.gates.test_runtime_tool_budget import _requests, _settings, _tool_turn
 from tests.unit.test_web_tools import FakeWebProvider
 
@@ -50,7 +55,7 @@ async def _events(app: Any, session_id: UUID) -> list[Any]:
         return list(await uow.events.list_after(session_id, 0, app.principal))
 
 
-async def test_a_chat_searches_and_reads_a_long_capture_in_sections() -> None:
+async def test_a_chat_searches_and_reads_a_long_capture_in_sections(tmp_path: Path) -> None:
     script = FakeModelScript(
         turns=[
             _tool_turn(
@@ -62,7 +67,7 @@ async def test_a_chat_searches_and_reads_a_long_capture_in_sections() -> None:
         ]
     )
     async with build(
-        settings=_settings(),
+        settings=replace(_settings(), config_dir=networked_sandbox(tmp_path)),
         script=script,
         limits=LIMITS,
         web_fetch_provider_override=FakeWebProvider(page_content=FILING),

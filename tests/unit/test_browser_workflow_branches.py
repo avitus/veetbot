@@ -153,15 +153,15 @@ def test_branch_is_closed_and_only_available_on_a_guarded_read(change: str) -> N
 
 
 @pytest.mark.parametrize("change", ["generation", "definition", "cancelled", "expired", "calls"])
-@pytest.mark.parametrize("row_branch", [False, True])
+@pytest.mark.parametrize("branch_kind", ["observe", "row", "guarded"])
 async def test_selected_branch_cannot_bypass_resume_fences(
-    monkeypatch: Any, change: str, row_branch: bool
+    monkeypatch: Any, change: str, branch_kind: str
 ) -> None:
     import agent_core.bootstrap as bootstrap
     import agent_core.runtime.browser_workflows as workflows
     from agent_core.config import load_config_document, load_settings
     from agent_core.domain.approvals import ApprovalResolutionType
-    from agent_core.domain.browser import BrowserObservation
+    from agent_core.domain.browser import BrowserObservation, BrowserTextCoverage
     from agent_core.domain.messages import FakeModelScript, ScriptedTurn
     from agent_core.domain.runs import RunStatus
     from tests.unit.test_browser_composition import PROFILE_ID, seed_browser_authority
@@ -169,7 +169,10 @@ async def test_selected_branch_cannot_bypass_resume_fences(
     from tests.unit.test_browser_workflow_row_branches import RowProvider, row_branch_catalog
     from tests.unit.test_config import base_environment
 
+    row_branch = branch_kind == "row"
     catalog = row_branch_catalog(action=True) if row_branch else branch_catalog()
+    if branch_kind == "guarded":
+        catalog["recipes"][0]["steps"][2]["recheck_branch"] = True
     monkeypatch.setattr(
         bootstrap,
         "load_config_document",
@@ -182,7 +185,19 @@ async def test_selected_branch_cannot_bypass_resume_fences(
 
     class Provider(FakeBrowserProvider):
         def _observation(self, url: str) -> BrowserObservation:
-            return super()._observation(url).model_copy(update={"text": "Report closed"})
+            text = "Report closed"
+            return (
+                super()
+                ._observation(url)
+                .model_copy(
+                    update={
+                        "text": text,
+                        "text_coverage": BrowserTextCoverage(
+                            scanned_nodes=1, scanned_text_characters=len(text)
+                        ),
+                    }
+                )
+            )
 
     provider = RowProvider("closed") if row_branch else Provider()
     async with bootstrap.build(

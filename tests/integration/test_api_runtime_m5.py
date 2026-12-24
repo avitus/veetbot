@@ -5,15 +5,15 @@ from __future__ import annotations
 import asyncio
 import hashlib
 from collections.abc import AsyncGenerator
-from contextlib import asynccontextmanager
 from datetime import timedelta
-from typing import Any, cast
+from typing import cast
 from uuid import UUID
 
 import httpx
 from sqlalchemy import func, select, update
 
 from agent_core.adapters.artifacts.local import LocalTrajectoryArtifactStore
+from agent_core.adapters.determinism import FixedClock
 from agent_core.adapters.persistence.sqlalchemy_models import (
     ConsolidationRunRow,
     ConsolidationWatermarkRow,
@@ -27,8 +27,7 @@ from agent_core.adapters.persistence.sqlalchemy_models import (
     SessionRow,
 )
 from agent_core.adapters.persistence.unit_of_work import PostgresUnitOfWork
-from agent_core.api import create_app
-from agent_core.bootstrap import Composition, build
+from agent_core.bootstrap import build
 from agent_core.domain.agents import Principal
 from agent_core.domain.knowledge import (
     DocumentAuthority,
@@ -58,30 +57,9 @@ from agent_core.domain.views import (
 )
 from agent_core.policy.scopes import PLATFORM_SCOPES
 from agent_core.runtime.worker import DurableWorker
+from tests.contract.support import NOW
+from tests.integration.journey_support import api_client, run_worker_once
 from tests.integration.m2_support import database_settings
-
-
-@asynccontextmanager
-async def _client(
-    composition: Composition,
-    *,
-    principal: Principal | None = None,
-    client_address: tuple[str, int] = ("127.0.0.1", 43105),
-) -> Any:
-    app = create_app(
-        composition.services,
-        composition.settings,
-        principal or composition.principal,
-        composition.new_request_id,
-        composition.readiness_probe,
-    )
-    transport = httpx.ASGITransport(
-        app=app,
-        client=client_address,
-        raise_app_exceptions=False,
-    )
-    async with httpx.AsyncClient(transport=transport, base_url="http://localhost") as client:
-        yield client
 
 
 async def _create_session(client: httpx.AsyncClient) -> UUID:
@@ -110,7 +88,7 @@ async def test_postgres_submit_idempotency_is_atomic_under_concurrency() -> None
             events = await uow.events.list_after(session.id, 0, composition.principal)
         assert [event.event_type for event in events].count("run.queued") == 1
 
-        async with _client(composition) as client:
+        async with api_client(composition) as client:
             changed = await client.post(
                 f"/v1/sessions/{session.id}/messages",
                 headers={"Idempotency-Key": "same-key"},
@@ -120,10 +98,82 @@ async def test_postgres_submit_idempotency_is_atomic_under_concurrency() -> None
         assert changed.json()["error"]["details"]["reason"] == "idempotency_key_reused"
 
 
+async def test_lost_submit_response_replays_after_completion_until_the_expiry_boundary() -> None:
+    """A retry after a restart must neither queue a second turn nor extend the key."""
+    settings = database_settings()
+    clock = FixedClock(NOW)
+    headers = {"Idempotency-Key": "lost-response"}
+    body = {"content": [{"type": "text", "text": "Did the message arrive?"}]}
+    async with (
+        build(settings=settings, storage="postgres", clock=clock) as app,
+        api_client(app) as client,
+    ):
+        session = await _create_session(client)
+        path = f"/v1/sessions/{session}/messages"
+        first = await client.post(path, headers=headers, json=body)
+        assert first.status_code == 202, first.text
+        run_id = first.json()["run_id"]
+
+    script = FakeModelScript(turns=[ScriptedTurn(text="It arrived.")])
+    async with build(settings=settings, storage="postgres", clock=clock, script=script) as worker:
+        assert await run_worker_once(worker, "lost-response")
+
+    async with (
+        build(settings=settings, storage="postgres", clock=clock) as restarted,
+        api_client(restarted) as client,
+    ):
+        completed = await client.get(f"/v1/runs/{run_id}")
+        assert completed.status_code == 200, completed.text
+        assert completed.json()["status"] == RunStatus.COMPLETED.value
+        clock.advance(timedelta(hours=24) - timedelta(seconds=1))
+        replay = await client.post(path, headers=headers, json=body)
+        assert replay.status_code == 200, replay.text
+        assert replay.json()["run_id"] == run_id
+        assert not await run_worker_once(restarted, "no-duplicate")
+        transcript = await client.get(path)
+        assert transcript.status_code == 200, transcript.text
+        assert [row["content"] for row in transcript.json()["items"]] == [
+            body["content"],
+            [{"type": "text", "text": "It arrived."}],
+        ]
+        clock.advance(timedelta(seconds=1))
+        fresh = await client.post(path, headers=headers, json=body)
+        assert fresh.status_code == 202, fresh.text
+        assert fresh.json()["run_id"] != run_id
+
+
+async def test_deleted_chat_retry_is_private_and_cannot_resurrect_the_run() -> None:
+    settings = database_settings()
+    headers = {"Idempotency-Key": "deleted-chat"}
+    body = {"content": [{"type": "text", "text": "Remove this conversation."}]}
+    async with build(settings=settings, storage="postgres") as app, api_client(app) as client:
+        path = f"/v1/sessions/{await _create_session(client)}"
+        first = await client.post(f"{path}/messages", headers=headers, json=body)
+        assert first.status_code == 202, first.text
+        run = f"/v1/runs/{first.json()['run_id']}"
+        assert (await client.post(f"{run}/cancel")).status_code == 200
+        assert (await client.delete(path)).status_code == 204
+
+    async with (
+        build(settings=settings, storage="postgres") as restarted,
+        api_client(restarted) as client,
+    ):
+        other = restarted.principal.model_copy(update={"principal_id": "other-owner"})
+        async with api_client(restarted, principal=other) as stranger:
+            assert (await stranger.delete(path)).status_code == 404
+        assert (await client.delete(path)).status_code == 204
+        stale = await client.post(f"{path}/messages", headers=headers, json=body)
+        assert stale.status_code == 404, stale.text
+        assert (await client.get(run)).status_code == 404
+        assert (await client.get(f"{path}/messages")).status_code == 404
+        assert (await client.get("/v1/sessions")).json()["items"] == []
+        assert not await run_worker_once(restarted, "deleted-chat")
+
+
 async def test_postgres_session_titles_persist_and_legacy_rows_derive_from_history() -> None:
     async with (
         build(settings=database_settings(), storage="postgres") as composition,
-        _client(composition) as client,
+        api_client(composition) as client,
     ):
         session_id = await _create_session(client)
         submitted = await client.post(
@@ -167,8 +217,8 @@ async def test_postgres_history_activity_ownership_and_delete_lifecycle() -> Non
             scopes=set(PLATFORM_SCOPES),
         )
         async with (
-            _client(composition) as client,
-            _client(
+            api_client(composition) as client,
+            api_client(
                 composition,
                 principal=other,
                 client_address=("127.0.0.1", 43106),
@@ -197,14 +247,6 @@ async def test_postgres_history_activity_ownership_and_delete_lifecycle() -> Non
             assert second_page.status_code == 200, second_page.text
             assert [UUID(row["id"]) for row in second_page.json()["items"]] == [second]
             assert second_page.json()["next_cursor"] is None
-            assert hidden not in {
-                UUID(row["id"])
-                for row in [
-                    *first_page.json()["items"],
-                    *second_page.json()["items"],
-                ]
-            }
-
             other_index = await other_client.get("/v1/sessions")
             assert other_index.status_code == 200, other_index.text
             assert [UUID(row["id"]) for row in other_index.json()["items"]] == [hidden]
@@ -232,7 +274,7 @@ async def test_postgres_history_activity_ownership_and_delete_lifecycle() -> Non
 async def test_postgres_session_delete_cascades_and_clears_artifact_work() -> None:
     async with (
         build(settings=database_settings(), storage="postgres") as composition,
-        _client(composition) as client,
+        api_client(composition) as client,
     ):
         session_id = await _create_session(client)
         submitted = await client.post(
@@ -421,7 +463,7 @@ async def test_postgres_session_delete_cascades_and_clears_artifact_work() -> No
 async def test_postgres_sse_reconnect_is_gapless_and_duplicate_free() -> None:
     async with (
         build(settings=database_settings(), storage="postgres") as composition,
-        _client(composition) as client,
+        api_client(composition) as client,
     ):
         session_id = await _create_session(client)
         submitted = await client.post(
@@ -478,7 +520,7 @@ async def test_api_cancellation_is_observed_by_a_separate_worker_composition() -
         build(
             settings=database_settings(), storage="postgres", script=script
         ) as worker_composition,
-        _client(api_composition) as client,
+        api_client(api_composition) as client,
     ):
         session_id = await _create_session(client)
         submitted = await client.post(

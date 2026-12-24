@@ -515,7 +515,7 @@ async def test_schedule_create_supports_every_recurring_kind_through_approval(
 
 @pytest.mark.parametrize(
     ("cadence", "forbidden"),
-    zip(CALENDAR_CADENCES, FORBIDDEN_CADENCE_SELECTORS, strict=True),
+    tuple(zip(CALENDAR_CADENCES, FORBIDDEN_CADENCE_SELECTORS, strict=True)),
     ids=["DAILY", "WEEKLY", "MONTHLY", "YEARLY"],
 )
 def test_schedule_create_model_schema_rejects_cross_kind_selectors(

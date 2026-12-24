@@ -443,6 +443,7 @@ def test_playback_withdraws_active_stream_and_never_serves_notes(tmp_path: Path)
                     with client.getresponse() as response:
                         if name == "notes.json":
                             assert response.status == 404
+                            assert b"Local notes" not in response.read()
                         else:
                             assert response.status == 200
                             editor.revoke()

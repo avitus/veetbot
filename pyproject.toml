@@ -32,7 +32,7 @@ dependencies = [
   "uvicorn>=0.34,<1",
   "mcp>=2.0,<3",
   "zstandard==0.25.0",
-  "pypdf>=7.1.1,<8",
+  "pypdf>=7.2.0,<8",
   "publicsuffixlist==1.0.2.20260925",
   "pgvector>=0.4,<0.5",
   "onnxruntime==1.31.0",
@@ -106,6 +106,7 @@ ignore_missing_imports = true
 [tool.pytest.ini_options]
 addopts = "--strict-markers --strict-config"
 asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "fixture-scope"
 testpaths = ["tests"]
 pythonpath = ["."]
 markers = [

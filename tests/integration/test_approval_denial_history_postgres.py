@@ -10,8 +10,6 @@ replays one in its stored legacy shape.
 from __future__ import annotations
 
 import json
-from collections.abc import AsyncIterator
-from contextlib import asynccontextmanager
 from typing import cast
 from uuid import UUID
 
@@ -32,6 +30,7 @@ from agent_core.domain.messages import (
 from agent_core.domain.policies import TrustLevel
 from agent_core.domain.runs import RunStatus
 from agent_core.runtime.worker import DurableWorker
+from tests.integration.journey_support import api_client
 from tests.integration.m2_support import database_settings
 
 CALL_ID = "denied-then-continued"
@@ -54,26 +53,6 @@ def _script() -> FakeModelScript:
             ScriptedTurn(text="Second answer.", stop_reason=StopReason.END_TURN),
         ]
     )
-
-
-@asynccontextmanager
-async def _client(composition: Composition) -> AsyncIterator[httpx.AsyncClient]:
-    from agent_core.api import create_app
-
-    app = create_app(
-        composition.services,
-        composition.settings,
-        composition.principal,
-        composition.new_request_id,
-        composition.readiness_probe,
-    )
-    transport = httpx.ASGITransport(
-        app=app,
-        client=("127.0.0.1", 43105),
-        raise_app_exceptions=False,
-    )
-    async with httpx.AsyncClient(transport=transport, base_url="http://localhost") as client:
-        yield client
 
 
 async def _run_worker(composition: Composition, worker_id: str) -> None:
@@ -142,7 +121,7 @@ async def _continue_session(
 async def test_denied_approval_leaves_the_session_open_to_the_next_message() -> None:
     async with (
         build(settings=database_settings(), storage="postgres", script=_script()) as composition,
-        _client(composition) as client,
+        api_client(composition) as client,
     ):
         session_id = await _deny_first_turn(composition, client)
         async with composition.uow_factory() as uow:
@@ -171,7 +150,7 @@ async def test_a_stored_legacy_denial_without_a_result_item_still_projects() -> 
 
     async with (
         build(settings=database_settings(), storage="postgres", script=_script()) as composition,
-        _client(composition) as client,
+        api_client(composition) as client,
     ):
         session_id = await _deny_first_turn(composition, client)
         async with composition.uow_factory() as uow:

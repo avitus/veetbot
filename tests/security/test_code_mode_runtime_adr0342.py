@@ -13,12 +13,13 @@ import json
 import time
 from collections.abc import AsyncIterator
 from dataclasses import replace
+from datetime import timedelta
 from typing import Any
 from uuid import UUID
 
 import pytest
 
-from agent_core.adapters.determinism import RandomIdFactory, SystemClock
+from agent_core.adapters.determinism import FixedClock, RandomIdFactory, SystemClock
 from agent_core.adapters.execution.docker import (
     DockerExecutionEnvironment,
     resolve_local_image_digest,
@@ -151,6 +152,30 @@ print(subprocess.run(["dot", "-V"], capture_output=True, text=True).returncode)
     assert (wrote["exit_code"], wrote["stdout"]) == (0, "0\n")
     assert [change["path"] for change in wrote["files_changed"]] == ["answer.txt"]
     assert (read["exit_code"], read["stdout"]) == (0, "42\n")
+
+
+async def test_a_live_run_can_execute_after_the_service_reaps_its_container() -> None:
+    clock = FixedClock(SystemClock().now())
+    adapter = DockerExecutionEnvironment(clock, RandomIdFactory(), hard_cap_seconds=60)
+    manager = SandboxManager(
+        adapter,
+        clock=clock,
+        image_digest=await resolve_local_image_digest("agent-core-sandbox:dev"),
+        limits=ResourceLimits(500, 256 * 1024 * 1024, 64, 2 * 1024 * 1024, 1000, 60),
+    )
+    bridge = _Bridge()
+    try:
+        _, first = await _run(manager, bridge, "open('old', 'w').close()", run=3426)
+        assert first["exit_code"] == 0
+        clock.advance(timedelta(seconds=61))
+        assert await manager.reap(frozenset({(UUID(int=3426), 0)})) == 1
+        _, fresh = await _run(
+            manager, bridge, "import os; print(os.path.exists('old'))", run=3426, call_id="next"
+        )
+        assert (fresh["exit_code"], fresh["stdout"]) == (0, "False\n")
+    finally:
+        await manager.close()
+    assert not adapter.live_environment_ids()
 
 
 async def test_a_script_sees_no_token_no_network_and_a_refusal_it_can_read(

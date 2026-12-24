@@ -22,10 +22,10 @@ test-contract: | test-static
 endif
 
 .PHONY: install format lint typecheck test check db-up migrate env-pull client-build \
-	test-static test-contract test-fast test-integration test-live browser-install test-browser \
+	test-static test-contract test-fast test-integration test-people-load test-live test-live-replay browser-install test-browser \
 	test-browser-cases \
 	test-sandbox test-apple test-apple-ui test-apple-ui-macos test-apple-ui-macos-vm \
-	test-apple-ui-ios \
+	test-apple-ui-ios test-apple-ios-package \
 	test-deploy sandbox-image cockpit-builder-image code-sandbox-image browser-image test-browser-image \
 	production-check \
 	docs docs-serve docs-check citations-fix website-install test-website cockpit-install test-cockpit \
@@ -124,6 +124,9 @@ test-integration:
 	@uv run pytest -m "integration and not sandbox and not browser_image" $(PYTEST_ARGS); \
 	status=$$?; test $$status -eq 0 -o $$status -eq 5
 
+test-people-load:
+	RUN_PEOPLE_LOAD_TESTS=1 uv run pytest -q -s tests/integration/test_people_load_m28.py
+
 sandbox-image:
 	docker build -f execution/sandbox.Dockerfile -t agent-core-sandbox:dev .
 
@@ -146,8 +149,10 @@ test-browser-image: browser-image
 	VEETBOT_BROWSER_IMAGE=$(BROWSER_IMAGE) uv run pytest -m browser_image
 
 test-live:
-	@RUN_LIVE_MODEL_TESTS=1 uv run pytest -m live; \
-	status=$$?; test $$status -eq 0 -o $$status -eq 5
+	@RUN_LIVE_MODEL_TESTS=1 uv run python scripts/run_live_tests.py providers
+
+test-live-replay:
+	@RUN_LIVE_MODEL_TESTS=1 uv run python scripts/run_live_tests.py replay
 
 # Native targets need full Xcode: Command Line Tools can compile a Swift
 # Testing bundle without executing it and cannot run UI tests.
@@ -167,6 +172,32 @@ APPLE_RESULTS_RUN_DIR = apple_results_root="$${APPLE_TEST_RESULTS_DIR:-$${TMPDIR
 test-apple:
 	@$(APPLE_FULL_XCODE); \
 	DEVELOPER_DIR="$$apple_developer_dir" swift test --package-path clients/apple
+
+# Isolate Package.swift from the adjacent app project so xcodebuild selects
+# the package scheme. Only the platform-specific suites need a second run.
+test-apple-ios-package:
+	@set -eu; $(APPLE_FULL_XCODE); \
+	$(APPLE_RESULTS_RUN_DIR); \
+	export DEVELOPER_DIR="$$apple_developer_dir"; \
+	device=$$(xcrun simctl list devices available -j | python3 -c 'import json, sys; from tests.native_simulators import newest_simulator; print(newest_simulator(json.load(sys.stdin), "iPhone") or "")'); \
+	test -n "$$device" || { echo "A standard iPhone simulator is required" >&2; exit 1; }; \
+	package=$$(mktemp -d "$${TMPDIR:-/tmp}/veetbot-package.XXXXXX"); \
+	trap 'rm -rf -- "$$package"' EXIT; \
+	for entry in Package.swift Tests Veetbot VeetbotUITests; do \
+		ln -s "$$PWD/clients/apple/$$entry" "$$package/$$entry"; \
+	done; \
+	results=$$(cd "$$apple_results_run_dir" && pwd)/Package.xcresult; \
+	cd "$$package"; \
+	xcodebuild test -scheme VeetbotAppleClient -destination "platform=iOS Simulator,id=$$device" \
+		-derivedDataPath "$$package/DerivedData" -resultBundlePath "$$results" -collect-test-diagnostics never \
+		-only-testing:VeetbotCoreTests/ComposerTextEditorTests \
+		-only-testing:VeetbotCoreTests/ConnectionSettingsLayoutTests \
+		-only-testing:VeetbotCoreTests/DeviceSignInConfigurationTests \
+		-only-testing:VeetbotCoreTests/MarkdownRenditionTests; \
+	xcrun xcresulttool get test-results tests --path "$$results" > "$$package/tests.json"; \
+	for name in testIOSReturnSendsWithoutEditingText testIOSCommandReturnInsertsNewlineAtCursor testIOSReturnPreservesMarkedText; do \
+		grep -q "$$name" "$$package/tests.json" || { echo "Missing $$name" >&2; exit 1; }; \
+	done
 
 # Mac UI tests drive the real desktop, so locally they run inside a Tart macOS
 # VM and the families never overlap; CI runs each target on its own executor
@@ -263,6 +294,7 @@ test-apple-ui-macos:
 		-only-testing:VeetbotUITests/ConversationNavigationUITests/testChatPanelHoldsTheRunAndRevealsAWorkStripsCalls \
 		-only-testing:VeetbotUITests/ConversationNavigationUITests/testReelProgressLinkOpensActivityInACollapsedPanel \
 		-only-testing:VeetbotUITests/ConversationNavigationUITests/testActivityShowsProgressForAChatTaskPlan \
+		-only-testing:VeetbotUITests/ConversationNavigationUITests/testWebsiteSignInWaitShowsNoAnswerRequest \
 		-only-testing:VeetbotUITests/ConversationNavigationUITests/testPanelWidthPersistsAcrossApplicationRestart \
 		-only-testing:VeetbotUITests/ConversationNavigationUITests/testBriefingAboutAWindowTallIsDrawnAfterAShortReport \
 		-only-testing:VeetbotUITests/ConversationNavigationUITests/testEmailReadingViewCanRevealOriginal \

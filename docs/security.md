@@ -8,6 +8,21 @@ Security decisions follow the normative engineering plan. The platform treats
 authorization as deterministic application behavior: model output can propose
 an action but cannot authorize it.
 
+## Dependency verification
+
+Audit both npm lockfiles in the Linux test container with
+`npm --prefix website audit` and `npm --prefix cockpit audit`. Check the
+registry packages in `uv.lock` and the separate pinned plotting environment
+in `execution/visualization-requirements.txt` against the OSV database.
+
+The December 22 review raised the pypdf minimum to 7.2.0 for
+[PDF character map handling](https://github.com/advisories/GHSA-vxwm-8m4v-3m2w).
+Both Python environments still include Pillow 13.0.0. The
+[ImageMath advisory](https://github.com/advisories/GHSA-rr9w-vmjp-9cg9)
+lists no patched release at this review. First-party code uses no ImageMath
+division or modulo. Keep those operations away from untrusted images and
+update both locks when an upstream fix ships.
+
 ## Trust boundaries
 
 | Trust level | Sources |
@@ -257,8 +272,13 @@ page summarizes and does not claim a milestone complete.
   bridge passes the same validation, scope, policy, hardline, approval and
   limit checks as a direct call and counts against the run's tool-call limit;
   control tools and sandbox tools are refused. A script written for the
-  owner's own message runs without a card only while the turn has read no
-  outside content.
+  owner's own message starts without a card, also after the turn has read
+  outside content (decision 14). A page can therefore shape a script the owner
+  does not see first; what it can change is still limited by the checks above.
+  `sandbox.run_command` and `artifact.build` follow the same rule. It holds only
+  while the sandbox's egress mode is `deny`; with a network the card remains
+  (ADR-0389). A web read needs no card in a script or outside one, and its
+  address can carry data to a public host.
 - A schedule's scripts can be approved once, at setup (ADR-0342 decision 13),
   behind the default-off `AGENT_SCHEDULE_SCRIPTS_ENABLED`. The approval is
   stored on the schedule revision and shown on the setup card. In that
@@ -268,14 +288,11 @@ page summarizes and does not claim a milestone complete.
   by policy as before. A scheduled run is offered the script tool only when
   its schedule requests `sandbox.execute`.
 - "Allow for this request" lets one approval cover later actions of the same
-  kind in one request: actions on a signed-in website (ADR-0302), further
-  scripts (ADR-0342 decision 11), and trials, saves, runs and schedule repins
+  kind in one request: actions on a signed-in website (ADR-0302), and trials, saves, runs and schedule repins
   of one saved job within access its grants already hold (ADR-0344). The
-  script and job offers are made only in a top-level run of the owner's own
-  chat. A grant ends with its run, after two hours, or when the run reads the
-  owner's next message, and never transfers to another run or session. A
-  script grant covers starting a script, not what the script does; new hosts,
-  MCP servers, feeds or larger limits for a job still ask. Each use is
+  job offer is made only in a top-level run of the owner's own chat. A grant ends with its run, after two hours, or when the run reads the
+  owner's next message, and never transfers to another run or session. New
+  hosts, MCP servers, feeds or larger limits for a job still ask. Each use is
   recorded as `tool.call.authorized` with its authorization kind and approval.
 - Mail forms a first-class memory only from a sender the owner knows in a
   thread kept a year or more; on received mail that requires Gmail's sender

@@ -19,7 +19,7 @@ architectural decisions; ADR-0061 records the authorization.
 The deployment page states the risk plainly: the single-server failure domain
 has "no required cloud firewall, off-host database, backup, restore rehearsal,
 monitoring, load balancer, rolling deployment, or high availability. Loss of
-the Droplet may mean unrecoverable data loss" (deployment.md:2501-2504). ADR-0046
+the Droplet may mean unrecoverable data loss" (deployment.md:2572-2575). ADR-0046
 accepted that at launch as an explicit decision, not a claim that the controls
 lack value. Milestone 15 converts "unrecoverable" into "recoverable within the
 backup window" and makes the owner aware when production degrades, and it
@@ -584,6 +584,17 @@ and notification commit together under the existing owner lock. The push uses
 fixed wording for completed, failed or unresolved linked runs. Repeated checks
 of that fingerprint on that release deliver once. The CLI can recompute current
 observations and the chat can read the initial findings through `run.inspect`.
+
+When an MCP tool lacks its session connection, the runtime logs one
+fingerprinted failure before returning `tool.server_unreachable` without
+redispatch. The journal recognizes both this record and earlier executor
+failures with the same lookup frames and exception class.
+
+For asyncpg termination cancellations, the pool log records the adapter name
+without the connection representation. Only a confirmed close lowers the event
+to a warning. The journal recognizes unconfirmed cancellations by the pool
+logger, error class, termination message and adapter name. It also recognizes
+the earlier message format. Replay eligibility checks stay the same.
 
 ## MCP cleanup sandbox replay (ADR-0370)
 

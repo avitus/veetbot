@@ -250,9 +250,10 @@ by the detailed-design document the routing table in `AGENTS.md` names.
   makes through `agent_core.execution.tool_sdk` re-enters the ordinary tool
   pipeline over the sandbox bridge.
 - One approval can cover a request: `agent_core.application.browser_request_grants`
-  (ADR-0302), `script_request_grants` (ADR-0342) and `job_request_grants`
-  (ADR-0344) each authorize later actions of one kind until the run ends or
-  reads the owner's next message.
+  (ADR-0302) and `job_request_grants` (ADR-0344) each authorize later actions of
+  one kind until the run ends or reads the owner's next message.
+  `script_request_grants` starts a script in the owner's own turn without a card
+  (ADR-0342 decision 14).
 - `agent_core.domain.pending_inputs` and the runtime's step boundary let a
   follow-up message steer the run already working behind
   `AGENT_RUN_STEERING_ENABLED` (ADR-0324), and
@@ -269,6 +270,14 @@ by the detailed-design document the routing table in `AGENTS.md` names.
   against a copy and `agent memory health` reads the per-trace recall summary
   (ADR-0338).
 
-Milestone 15, operational hardening, is authorized and adds nothing to this
-page until its implementation lands. Each workstream's status and open items
-are in `docs/status/project-state.yaml`.
+## Operational diagnostics
+
+The [reliability check](plan/operational-hardening.md#automatic-journal-investigations-adr-0366)
+reads run outcomes and a bounded journal sample. It commits database alarms
+before correlating journal entries. A journal failure leaves those alarms
+intact and makes the check report failure. Incident investigation and repair
+run separately. The publisher sends verified drafts to `dev-veetbot` for
+owner review. Publishing a draft never promotes it to production.
+
+This path depends on the application database. [Milestone 15](status/milestones.md#milestone-15-operational-hardening)
+still requires an independent outage channel and a restore rehearsal.

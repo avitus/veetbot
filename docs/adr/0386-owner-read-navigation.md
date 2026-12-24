@@ -15,15 +15,22 @@ stopped and omitted why the card offered only a single action.
 ## Decision
 
 Carry the owner's research permission through verified reads on every
-selected website. Use the executor's pinned classification of each tool
-since the newest owner message. A read requires both read-only idempotency
-and a pure, workspace-read or network-read effect. The code-mode script
-wrapper can precede navigation because it passes its own policy check and
-each nested call passes the ordinary tool pipeline. A script approval
-grants no additional tool rights.
+selected website, whatever other tools ran since the newest owner message.
+Each of those tools, and each call nested in a script, passes its own policy
+check. Neither a script approval nor this permission grants another tool any
+right.
+
+The first version, released on 2026-12-17, admitted only tools the executor
+had pinned as reads, and the script wrapper. On 2026-12-22 the owner asked for
+a collection to be read and saved. One `records.write_table` call, refused for
+its arguments before it ran, then made every later link ask. Reading and
+saving in turns is the ordinary shape of that request. The click needs no such
+test: the page names the destination and the agent supplies no text, so an
+earlier write adds nothing to what an earlier read already allowed. The
+restriction on the click carries the protection.
 
 Keep the owner, interactive chat, scope, profile, policy and fresh-page
-checks from ADR-0363. After mixed reads, allow only clicks on links, tabs
+checks from ADR-0363. After any other tool, allow only clicks on links, tabs
 and recognized pagination or expansion buttons. Apply the same restriction
 to a single anchor whose written and resolved target are the same literal
 no-op (`javascript:void(0)`, its semicolon form or `javascript:;`).
@@ -66,7 +73,7 @@ would reject, and the click keeps its ordinary approval.
 
 ## Verification and rollback
 
-Exercise a 63-item collection, a tool read between pages, actual dispatch
+Exercise a 63-item collection, a tool read and a save between pages, actual dispatch
 counts and refusals for writes, private input and unsafe destinations. Check
 the live browser against a selector with a POST handler, an executable link
 and fetch, XHR and embedded-frame requests that redirect to a sensitive path

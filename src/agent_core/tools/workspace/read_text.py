@@ -9,7 +9,8 @@ from agent_core.domain.errors import WorkspaceEscape, WorkspaceReadLimitExceeded
 from agent_core.domain.execution import WorkspaceProvenance
 from agent_core.domain.policies import IdempotencyClass, RiskLevel, SideEffectClass, TrustLevel
 from agent_core.domain.tools import ToolExecutionContext, ToolFailureKind, ToolResult, ToolSpec
-from agent_core.tools.workspace.common import checksum, failure, success, workspace_from
+from agent_core.ports.execution import WorkspaceHandle
+from agent_core.tools.workspace.common import checksum, failure, success, workspace_operation
 
 INPUT_SCHEMA: dict[str, Any] = {
     "type": "object",
@@ -48,8 +49,11 @@ class WorkspaceReadTextTool:
     )
 
     async def execute(self, arguments: dict[str, Any], context: ToolExecutionContext) -> ToolResult:
+        async with workspace_operation(context) as workspace:
+            return await self._read_text(arguments, workspace)
+
+    async def _read_text(self, arguments: dict[str, Any], workspace: WorkspaceHandle) -> ToolResult:
         path = str(arguments["path"])
-        workspace = workspace_from(context)
         try:
             data = await workspace.read_bounded(path, self.spec.maximum_output_bytes)
         except WorkspaceEscape:

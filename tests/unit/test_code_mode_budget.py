@@ -7,6 +7,7 @@ bridge refuses a call the limit has no room for.
 
 from __future__ import annotations
 
+from dataclasses import replace
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, cast
@@ -40,7 +41,7 @@ from agent_core.runtime import loop as loop_module
 from agent_core.runtime.checkpoints import DurableCheckpointSeeder
 from agent_core.runtime.loop import meter_bridge, step_number_at
 from agent_core.tools.registry import StaticToolRegistry
-from tests.contract.support import memory_uow_factory, principal
+from tests.contract.support import memory_uow_factory, networked_sandbox, principal
 from tests.unit.test_code_mode import _Probe, _spec
 from tests.unit.test_reply_attachments import _settings
 
@@ -133,7 +134,10 @@ async def _run(
     )
     names = [tool.spec.name for tool in tools]
     async with build(
-        settings=_settings(tmp_path),
+        # ADR-0389: a script asks only where the sandbox has a network.
+        settings=replace(
+            _settings(tmp_path), config_dir=networked_sandbox(tmp_path) if approvals else None
+        ),
         script=model,
         enabled_tools=names,
         limits=limits,

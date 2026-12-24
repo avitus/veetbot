@@ -1721,6 +1721,26 @@ class PostgresApprovalRepository:
             raise NotFoundError("approval not found")
         return approval_to_domain(row)
 
+    @asynccontextmanager
+    async def lock_for_suspension(
+        self, approval_id: UUID, principal: Principal
+    ) -> AsyncIterator[ApprovalRequest]:
+        """Serialize the park with resolution and expiry until the transaction commits."""
+        row = (
+            await self._session.scalars(
+                select(ApprovalRow)
+                .where(
+                    ApprovalRow.id == approval_id,
+                    ApprovalRow.tenant_id == principal.tenant_id,
+                )
+                .with_for_update()
+                .execution_options(populate_existing=True)
+            )
+        ).one_or_none()
+        if row is None:
+            raise NotFoundError("approval not found")
+        yield approval_to_domain(row)
+
     async def get_by_action(self, action_id: UUID) -> ApprovalRequest | None:
         row = (
             await self._session.scalars(

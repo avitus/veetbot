@@ -14,7 +14,9 @@
   script; decision 5 now states the rule that repairs them. The same day the
   owner decided that a schedule's scripts are approved once at setup
   (decision 13). Pull request 267 delivered it behind its own default-off
-  setting that day, and the owner turned it on in production.
+  setting that day, and the owner turned it on in production. On 2026-12-22
+  the owner decided that a script in the owner's own turn needs no approval
+  at all (decision 14), which ends the request approval of decision 11.
 - Date: 2026-11-21
 - Amends: ADR-0015 (names the tool of decision 1, defines the
   "orchestration-only turn" of decision 3, counts bridged calls against the
@@ -269,6 +271,36 @@ The owner prefers no new external dependency unless one is necessary.
       also shows on any schedule that holds the approval, so it can always
       be withdrawn.
 
+14. **A script in the owner's own turn needs no approval.** On 2026-12-22 the
+    owner asked for a briefing again in a chat and had to approve three
+    scripts that only read the page the chat had open. In the thirty days
+    before, the owner had approved every one of the 57 script cards and denied
+    none. The owner decided to remove the card.
+    - A `sandbox.run_code` call whose only reason to ask is outside content
+      starts without a card in a top-level interactive run of the owner's own
+      chat, when the newest message is the owner's. What the turn has read no
+      longer matters. This supersedes the third bullet of decision 9.
+    - A chat a schedule opened counts once the owner writes in it. The
+      schedule's own run does not: the stored occurrence link tells them
+      apart, and decision 13 still governs that run.
+    - These still ask: a turn someone else opened, a child or job run, a
+      device, email, inbound or refresh session, `sandbox.run_command`, and a
+      profile that asks before any code execution.
+    - It covers starting a script. Each call a script makes is still decided
+      by policy under its own trust, so a write, a send or a delete asks.
+    - A start this rule allows is recorded on `tool.call.authorized` with
+      `authorization_kind: "owner_chat_script"` and the run id. A script that
+      policy already allows needs no such authority and records none. The policy
+      profile, the trust overlay and `policy_version` do not change.
+    - The request approval of decision 11 has nothing left to cover, so its
+      authorizer and its offer are removed. A card stored with an offer
+      before this change can still be resolved with `approve_for_request`
+      while it is pending. That approves the script on the card and writes no
+      `script.request_grant.created`, which an earlier release would read after
+      a rollback as permission for the run's later scripts.
+    - ADR-0389 extends this to `sandbox.run_command` and `artifact.build`, and
+      limits it to a sandbox with no network.
+
 ## Implementation status
 
 The work is cut into four slices.
@@ -455,6 +487,14 @@ The work is cut into four slices.
   content starts without a card showing its source. That is the loosening
   the owner accepted. The script still runs in the sandbox without network
   or credentials, and each call it makes is decided by policy as before.
+- With decision 14, a page the owner's chat read can shape a script that
+  starts without the owner seeing its source. The script reaches its run's
+  sandbox workspace, which has no network and no credentials, and what the
+  tools it may call return without asking. It cannot send a message, change or
+  delete anything without the card that action always raises. A web read can
+  still carry data in its address: policy allows `web.fetch` to any public host
+  without a card, from a script or directly, whatever the turn has read. The
+  owner accepted this.
 - Decision 9 removes a card that guarded code execution inside the sandbox.
   After it, the isolation of the sandbox and the policy on each bridged call
   are the controls on a script written in a clean turn. Origin trust resets

@@ -33,6 +33,12 @@ async def test_postgres_verified_continuation_is_durable_and_fenced(change: str)
     )
 
 
+async def test_upgrade_recovers_a_sign_in_saved_before_the_call_marker() -> None:
+    await test_browser_recovery.test_verified_browser_authentication_resumes_once(
+        "none", settings=database_settings(), storage="postgres", legacy_crash=True
+    )
+
+
 @pytest.mark.parametrize(
     "answer", ["Stop browsing.", "Use another source.", "I'm already signed in."]
 )

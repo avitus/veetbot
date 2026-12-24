@@ -19,10 +19,10 @@ from agent_core.ports.project_tables import ProjectTableError
 from tests.contract.support import principal
 from tests.contract.test_project_tables_contract import assert_project_tables_contract
 from tests.integration.disposable_database import clone_recall_database, cloned_migration_database
+from tests.integration.journey_support import api_client
 from tests.integration.m2_support import database_settings
 from tests.integration.test_records_runtime_postgres_m34 import (
     _calls,
-    _client,
     _deferred,
     _names,
     _run_worker,
@@ -63,7 +63,7 @@ async def test_owner_saves_clip_metadata_and_reads_it_from_a_new_chat(
             storage="postgres",
             script=script,
         ) as app,
-        _client(app) as client,
+        api_client(app) as client,
     ):
         for name, instruction in (
             ("records.write_table", "Store the clip metadata in a Postgres table."),
@@ -147,7 +147,7 @@ async def test_highlight_reel_saves_draft_and_dispatches_private_preview(
         build(
             settings=settings, storage="postgres", script=script, mcp_client_factory=factory
         ) as app,
-        _client(app) as client,
+        api_client(app) as client,
     ):
         opened = await client.post("/v1/sessions", json={"agent_id": "general", "metadata": {}})
         run = await _send(
@@ -263,7 +263,7 @@ async def test_outside_content_needs_owner_consent_before_a_new_table(
     settings = replace(database_settings(), database_url=catalog_database, records_enabled=True)
     async with (
         build(settings=settings, storage="postgres", script=script) as app,
-        _client(app) as client,
+        api_client(app) as client,
     ):
         opened = await client.post("/v1/sessions", json={"agent_id": "general", "metadata": {}})
         run = await _send(client, UUID(opened.json()["id"]), instruction, "read-only")
@@ -448,7 +448,7 @@ async def test_chat_can_choose_storage_for_a_reusable_collection(
     settings = replace(database_settings(), database_url=catalog_database, records_enabled=True)
     async with (
         build(settings=settings, storage="postgres", principal=owner, script=script) as app,
-        _client(app) as client,
+        api_client(app) as client,
     ):
         opened = await client.post("/v1/sessions", json={"agent_id": "general", "metadata": {}})
         run = await _send(
@@ -546,7 +546,7 @@ async def test_release_preflight_refuses_an_unusable_preserved_catalog(
                 storage="postgres",
                 principal=principal().model_copy(update={"scopes": set(PLATFORM_SCOPES)}),
             ) as app,
-            _client(app) as client,
+            api_client(app) as client,
         ):
             opened = await client.post("/v1/sessions", json={"agent_id": "general", "metadata": {}})
             assert opened.status_code == 201

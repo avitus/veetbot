@@ -650,3 +650,137 @@ async def test_the_tool_exists_only_when_code_mode_is_enabled(
 def test_the_setting_accepts_only_zero_or_one() -> None:
     with pytest.raises(ConfigurationError, match="AGENT_CODE_MODE_ENABLED must be 0 or 1"):
         load_settings({**base_environment(), "AGENT_CODE_MODE_ENABLED": "yes"})
+
+
+async def test_expired_sandbox_is_replaced_within_a_live_run(tmp_path: Path) -> None:
+    from datetime import timedelta
+
+    from agent_core.adapters.determinism import FixedClock
+    from tests.contract.support import NOW
+
+    clock = FixedClock(NOW)
+    async with build(settings=_settings(tmp_path), clock=clock) as built:
+        manager = built.sandbox
+        run_id = UUID(int=37)
+        workspace = manager.for_run("tenant-a", run_id, 1)
+        await workspace.write("old", b"first")
+        clock.advance(timedelta(seconds=300))
+        # Model the service having already collected the expired container.
+        assert await manager.reap(frozenset()) == 1
+        command = ExecutionCommand(
+            argv=("python",),
+            working_directory=PurePosixPath("."),
+            timeout_seconds=10,
+            stdin=b"second",
+            maximum_output_bytes=1024,
+        )
+        result = await manager.execute_for("tenant-a", run_id, 1, command)
+        assert result.stdout == b"second"
+        with pytest.raises(FileNotFoundError):
+            await workspace.read("old")
+        await workspace.write("new", b"second")
+        assert await workspace.read("new") == b"second"
+
+
+async def test_workspace_write_does_not_cross_generations(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from datetime import timedelta
+
+    from agent_core.adapters.determinism import FixedClock
+    from agent_core.tools.workspace.write_text import WorkspaceWriteTextTool
+    from tests.contract.support import NOW, tool_context
+
+    clock = FixedClock(NOW)
+    async with build(settings=_settings(tmp_path), clock=clock) as built:
+        run_id = UUID(int=37)
+        workspace = built.sandbox.for_run("tenant-a", run_id, 1)
+        await workspace.write("note", b"old")
+        async with built.sandbox.workspace_operation("tenant-a", run_id, 1) as original:
+            read = original.read_bounded
+
+            async def expire_after_read(path: str, maximum_bytes: int) -> bytes:
+                try:
+                    return await read(path, maximum_bytes)
+                finally:
+                    clock.advance(timedelta(seconds=300))
+
+            monkeypatch.setattr(original, "read_bounded", expire_after_read)
+        result = await WorkspaceWriteTextTool().execute(
+            {"path": "note", "content": "replacement"}, replace(tool_context(), workspace=workspace)
+        )
+        assert result.ok and result.structured and result.structured["created"] is False
+        assert await original.read("note") == b"replacement"
+
+
+async def test_expired_generation_rejects_a_sibling_until_the_reader_leaves(tmp_path: Path) -> None:
+    from datetime import timedelta
+
+    from agent_core.adapters.determinism import FixedClock
+    from agent_core.domain.errors import ExecutionRejected
+    from tests.contract.support import NOW
+
+    clock = FixedClock(NOW)
+    async with build(settings=_settings(tmp_path), clock=clock) as built:
+        workspace = built.sandbox.for_run("tenant-a", UUID(int=37), 1)
+        await workspace.write("note", b"old")
+        async with workspace.pin_generation() as reader:
+            clock.advance(timedelta(seconds=300))
+            with pytest.raises(ExecutionRejected, match="expired"):
+                await workspace.read("note")
+            assert await reader.read("note") == b"old"
+        with pytest.raises(FileNotFoundError):
+            await workspace.read("note")
+
+
+@pytest.mark.parametrize("listing", [False, True])
+async def test_workspace_provenance_follows_the_read_generation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, listing: bool
+) -> None:
+    from datetime import timedelta
+
+    from agent_core.adapters.determinism import FixedClock
+    from agent_core.tools.workspace.list_files import WorkspaceListFilesTool
+    from agent_core.tools.workspace.read_text import WorkspaceReadTextTool
+    from tests.contract.support import NOW, tool_context
+
+    clock = FixedClock(NOW)
+    async with build(settings=_settings(tmp_path), clock=clock) as built:
+        workspace = built.sandbox.for_run("tenant-a", UUID(int=37), 1)
+        await workspace.write("notes/one", b"first")
+        await workspace.write("notes/two", b"second")
+        async with workspace.pin_generation() as original:
+            operation = "listdir" if listing else "read_bounded"
+            collect = getattr(original, operation)
+
+            async def expire_after_collection(*args: Any, **kwargs: Any) -> Any:
+                data = await collect(*args, **kwargs)
+                clock.advance(timedelta(seconds=300))
+                return data
+
+            monkeypatch.setattr(original, operation, expire_after_collection)
+        context = replace(tool_context(), workspace=workspace)
+        if listing:
+            result = await WorkspaceListFilesTool().execute({"path": "notes"}, context)
+        else:
+            result = await WorkspaceReadTextTool().execute({"path": "notes/one"}, context)
+        assert result.ok
+        assert result.output_trust is TrustLevel.INTERNAL_TOOL
+        with pytest.raises(FileNotFoundError):
+            await workspace.read("notes/one")
+
+
+def test_script_tool_explains_workspace_loss_on_approval_replay() -> None:
+    from agent_core.context.rendering import deferred_index_items
+    from agent_core.domain.messages import SystemMessage, TextPart
+
+    spec = SandboxRunCodeTool.spec
+    [index] = deferred_index_items([spec])
+    assert isinstance(index, SystemMessage)
+    [summary] = index.content
+    assert isinstance(summary, TextPart)
+    assert "empty workspace" in summary.text and "approval pause" in summary.text
+    assert "replay results only" in summary.text
+    assert "Rebuild scratch files in Python" in summary.text
+    assert "replay results only" in spec.description
+    assert "Rebuild scratch files in Python" in spec.description

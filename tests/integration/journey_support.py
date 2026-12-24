@@ -21,7 +21,10 @@ from agent_core.runtime.worker import DurableWorker
 
 @asynccontextmanager
 async def api_client(
-    composition: Composition, *, principal: Principal | None = None
+    composition: Composition,
+    *,
+    principal: Principal | None = None,
+    client_address: tuple[str, int] = ("127.0.0.1", 43105),
 ) -> AsyncIterator[httpx.AsyncClient]:
     """Serve the composition's public API in process, as ``principal`` when given."""
 
@@ -32,9 +35,7 @@ async def api_client(
         composition.new_request_id,
         composition.readiness_probe,
     )
-    transport = httpx.ASGITransport(
-        app=app, client=("127.0.0.1", 43105), raise_app_exceptions=False
-    )
+    transport = httpx.ASGITransport(app=app, client=client_address, raise_app_exceptions=False)
     async with httpx.AsyncClient(transport=transport, base_url="http://localhost") as client:
         yield client
 

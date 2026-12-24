@@ -4,9 +4,21 @@ title: Changelog
 
 # Changelog
 
+## December 22, 2026 — Website access, approvals and recovery
+
+- On configured sites that keep loading in the background, Veetbot can check
+  the account shown on the page. It still requires a match to the expected
+  account and stops at a sign-in or security challenge (PRs 293 and 294).
+- In your own chat, offline sandbox work can start without an extra approval
+  when your profile permits it. A reply you send in a scheduled conversation
+  counts as your request. Each action inside a script still goes through its
+  own permission check (PR 296).
+- A missing MCP session now produces a single failure report without sending
+  the action again. Database shutdown logs omit connection details (PR 295).
+
 ## 2026-12-15 — Hosted Linux checks move to CircleCI's gen 2 machines (ADR-0385)
 
-- Not yet delivered. One hosted run on the new machines passed on 2026-12-15.
+- Merged in PR 289 on December 16. One hosted run on the new machines passed on December 15.
 - Every Linux job keeps its size and asks for the gen 2 machine of that size.
   The Mac jobs are unchanged; CircleCI has no gen 2 Mac.
 - Gen 2 costs a fifth more a minute for most jobs. In that run the static,
@@ -16,7 +28,7 @@ title: Changelog
 
 ## 2026-12-12 — Astra is now GPT-6.3 and Opus is 5.5 (ADR-0379)
 
-- Not yet delivered. New chats, scheduled runs, email work and incident repair
+- Merged in PR 288 on December 15. New chats, scheduled runs, email work and incident repair
   use GPT-6.3 Astra. It costs less than GPT-6 Astra and the same as GPT-6.2.
 - The model list shows one Astra instead of two. If you had chosen GPT-6.2
   Astra, new chats use GPT-6.3 Astra at high effort. Existing Astra chats

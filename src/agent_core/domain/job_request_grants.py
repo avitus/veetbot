@@ -54,11 +54,22 @@ _NOT_OWNER_CHAT: Final = (
 )
 
 
-def session_is_owner_chat(metadata: Mapping[str, object]) -> bool:
+def session_is_owner_chat(
+    metadata: Mapping[str, object], *, owner_opened_run: bool = False
+) -> bool:
     """Whether a session is the owner's interactive chat rather than a scheduled,
-    inbound, device, email or refresh session."""
+    inbound, device, email or refresh session.
 
-    return not any(key in metadata for key in _NOT_OWNER_CHAT)
+    A schedule starts a chat the owner can go on in. ``owner_opened_run`` says
+    the caller verified that the owner's own message opened this run, so the
+    schedule that started the chat no longer decides (ADR-0389).
+    """
+
+    return not any(
+        key in metadata
+        for key in _NOT_OWNER_CHAT
+        if not (owner_opened_run and key == SESSION_SCHEDULE_ID_METADATA_KEY)
+    )
 
 
 def job_request_grant_summary(slug: str) -> str:

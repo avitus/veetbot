@@ -66,6 +66,10 @@ MAXIMUM_LEASE_LIFETIME_SECONDS = MAXIMUM_BROWSER_LEASE_LIFETIME_SECONDS
 AUTHENTICATION_CEREMONY_SECONDS = 5 * 60
 # A device handoff's two verification loads end within this budget (ADR-0128).
 DEVICE_VERIFICATION_SECONDS = 30.0
+# How long a configured site's signed-in page may load before the account it shows
+# decides (ADR-0388). A live feed may keep a request open for good.
+ACCOUNT_SETTLE_SECONDS = 3.0
+_ACCOUNT_POLL_SECONDS = 0.5
 # The signed-out control stops looking for a sign-in form this long before the
 # check's limit, which leaves the time to read the session it is checking (ADR-0297).
 SIGNED_OUT_CONTROL_RESERVE_SECONDS = 5.0
@@ -87,8 +91,9 @@ SWEEP_WINDOW_SECONDS = 20
 # A browser that has not started in this long is stopped, and the acquisition
 # fails as retryable: no caller waits longer (ADR-0387).
 BROWSER_START_SECONDS = 60.0
-# Releases of acquisitions not in flight, kept for a request still on its way;
-# the oldest are forgotten past this many (ADR-0387).
+# Releases of acquisitions not in flight, kept for a request still on its way,
+# each for its hour: past this many a new release is refused, retryably, so
+# none answered is ever displaced by another (ADR-0387).
 MAXIMUM_REMEMBERED_RELEASES = 256
 # A healthy close waits this long for the lease's in-flight action and the
 # browser's storage state; a close that cannot read the state in time closes
@@ -100,6 +105,16 @@ LEASE_SEAL_SECONDS = 30.0
 # then is answered as retryable: its close runs on, the profile stays reserved
 # until the browser has stopped, and a retry waits for the same close.
 CLOSE_ANSWER_SECONDS = 25.0
+# The acquisition names one instance keeps, for the hour a lease of one can
+# live. Forgetting one starts a new instance token, so every name sent under the
+# earlier one is judged unknown rather than confirmed (ADR-0387).
+SEEN_NAMES_LIMIT = 4096
+# How long a close's outcome, an admitted name and its release are kept: the
+# two hours a worker may still ask, the lease's hour and the hour after its
+# stop, so no record expires while its name is still known (ADR-0387).
+OUTCOME_KEPT_SECONDS = 2 * MAXIMUM_LEASE_LIFETIME_SECONDS
+# The names one lease answers to: a join admits no browser, so its own bound.
+MAXIMUM_NAMES_PER_LEASE = 32
 _NO_SESSION_MATERIAL = b'{"format_version":1}'
 SurfaceOperation = Literal["frame", "events", "handoff"]
 _LOGGER = logging.getLogger(__name__)
@@ -145,14 +160,210 @@ class _LeaseState:
     sequence: int = 0
     lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     closed: bool = False
-    # Keyed digests of the acquisitions answered with this lease (ADR-0387).
+    # Keyed digests of the acquisitions holding this lease (ADR-0387).
     acquisitions: set[bytes] = field(default_factory=set)
+    # Every name it was ever answered to, released or not: a failed save is
+    # reported to each of them.
+    names: set[bytes] = field(default_factory=set)
     # This lease's own reference: a later lease of the same run attempt gets
     # another, so a retried close of this one can never close that one.
     lease_ref: str = ""
     # Whether any operation reached the page: a browser no one used has
     # nothing to save, so its close writes nothing (ADR-0387).
     used: bool = False
+
+    def join(self, named: bytes) -> None:
+        """Add an acquisition of this lease's attempt to its holders (ADR-0387).
+
+        Every name that joined holds the lease, and it closes when the last
+        of them is released.
+        """
+        self.names.add(named)
+        self.acquisitions.add(named)
+
+    def kept_after_release(self, named: bytes) -> bool:
+        """Take the name's hold away; whether another name still holds the page (ADR-0387)."""
+        if len(self.acquisitions) > 1:
+            self.acquisitions.discard(named)
+            return True
+        return False
+
+
+@dataclass(slots=True)
+class _Start:
+    """A browser one acquisition is starting: its reservation, until it publishes or stops."""
+
+    marker: object
+    started: asyncio.Event
+    revoked: asyncio.Event
+    runtime: BrowserSessionRuntime | None = None
+    published: bool = False
+
+
+class _AcquisitionNames:
+    """Every acquisition name one instance answers to, and its bounds (ADR-0387).
+
+    Names are keyed digests. A name is, in order:
+
+    - in flight (`acquiring`) while a request of it runs; one of those may be
+      fenced, released while still running, and then publishes no lease;
+    - seen (`seen`) once the service admitted it: it may hold a lease or
+      start a browser, kept two hours and at most `SEEN_NAMES_LIMIT` of them;
+      a new name past that bound is refused, and none is forgotten early;
+    - released: an admitted name is kept fenced two hours from its first
+      release (`released_seen`), whatever the seen table forgets; any release
+      is also remembered for its hour (`remembered`), at most
+      `MAXIMUM_REMEMBERED_RELEASES`, for a request of it still on its way.
+
+    The instance token names what this instance has seen: it changes when
+    a seen name is forgotten, so a name sent under an earlier token is never
+    confirmed. All of it is read and changed under the service lock.
+    """
+
+    def __init__(self, now: Callable[[], datetime]) -> None:
+        self._now = now
+        self.acquiring: set[bytes] = set()
+        self.fenced: set[bytes] = set()
+        self.remembered: OrderedDict[bytes, datetime] = OrderedDict()
+        self.seen: OrderedDict[bytes, datetime] = OrderedDict()
+        self.released_seen: OrderedDict[bytes, datetime] = OrderedDict()
+        # The starts named acquisitions are making: a release ends its own.
+        self.starts: dict[bytes, tuple[asyncio.Event, asyncio.Event]] = {}
+        self._instance = secrets.token_urlsafe(16)
+        self._epoch = 0
+
+    @property
+    def token(self) -> str:
+        return f"{self._instance}.{self._epoch}"
+
+    def forget_expired(self, now: datetime) -> None:
+        """Forget seen and released names whose two hours are over."""
+        while self.seen:
+            _name, until = next(iter(self.seen.items()))
+            if until > now:
+                break
+            self.seen.popitem(last=False)
+            # Forgotten by time as by room: what it held is unknown (ADR-0387).
+            self._epoch += 1
+        while self.released_seen:
+            _name, until = next(iter(self.released_seen.items()))
+            if until > now:
+                break
+            self.released_seen.popitem(last=False)
+
+    def forget_old_releases(self) -> None:
+        """Forget expired releases; they are kept oldest first, so only the front is read."""
+        now = self._now()
+        while self.remembered:
+            _named, until = next(iter(self.remembered.items()))
+            if until > now:
+                return
+            self.remembered.popitem(last=False)
+
+    def admitted(self, named: bytes) -> bool:
+        return named in self.seen or named in self.released_seen
+
+    def unconfirmed(self, named: bytes, issued_under: str | None) -> bool:
+        """Never seen here, and not sent under this instance's token.
+
+        An earlier instance, or a name this one forgot, may have held a used
+        lease by it whose save nothing here can confirm (ADR-0387).
+        """
+        return not self.admitted(named) and (
+            issued_under is None
+            or not hmac.compare_digest(issued_under.encode(), self.token.encode())
+        )
+
+    def recently_released(self, named: bytes) -> bool:
+        self.forget_old_releases()
+        return named in self.remembered
+
+    def released(self, named: bytes) -> bool:
+        """Released, so it binds no lease: fenced in flight, admitted, or remembered."""
+        return named in self.fenced or named in self.released_seen or self.recently_released(named)
+
+    def begin(self, named: bytes, issued_under: str | None) -> None:
+        """Admit a request of this name into flight, or refuse it before any effect.
+
+        `issued_under`, sent only on a repeat, is the token the caller heard
+        before it first sent the name: a name this instance never saw, first
+        sent under another, may have been bound by an earlier instance.
+        """
+        if issued_under is not None and self.unconfirmed(named, issued_under):
+            raise BrowserProviderError("tool.browser.profile_unavailable", retryable=False)
+        if self.recently_released(named):
+            raise BrowserProviderError("tool.browser.profile_unavailable", retryable=False)
+        if named in self.acquiring:
+            # Its first request may still publish a lease, so the repeat
+            # is no refusal: retried once that request has answered, it
+            # joins the lease it published (ADR-0387).
+            raise BrowserProviderError("tool.browser.provider_unavailable", retryable=True)
+        self.acquiring.add(named)
+
+    def end(self, named: bytes) -> None:
+        """A request of this name has answered: its fence, if any, has done its work."""
+        self.acquiring.discard(named)
+        self.fenced.discard(named)
+
+    def bound_elsewhere(self, named: bytes, lease: _LeaseState | None) -> bool:
+        """Seen, but not among the names of the profile's live lease.
+
+        A name answers to the one lease it was first answered with: a repeat
+        after that lease closed never starts or joins another, so no release
+        meant for it can close a successor.
+        """
+        return named in self.seen and (lease is None or named not in lease.names)
+
+    def make_room(self, named: bytes) -> None:
+        """Refuse, retryably and before any effect, a new name the table has no room for.
+
+        No name is forgotten before its two hours are over, so a name keeps
+        the one lease it was answered with for as long as it may be asked
+        about (ADR-0387).
+        """
+        if named not in self.seen and len(self.seen) >= SEEN_NAMES_LIMIT:
+            raise BrowserProviderError("tool.browser.provider_unavailable", retryable=True)
+
+    def see(self, named: bytes) -> None:
+        """Keep a name that can now hold a lease, for the two hours it may be asked about.
+
+        That is the hour a lease of it can live and the hour after a stop for
+        which a failed save is reported, the window a worker keeps its release
+        owed. Only an owned, admitted acquisition is kept, so a refused
+        request never changes what another caller's release is told.
+        """
+        self.seen[named] = self._now() + timedelta(seconds=OUTCOME_KEPT_SECONDS)
+        self.seen.move_to_end(named)
+
+    def end_start(self, named: bytes, started: asyncio.Event) -> None:
+        if self.starts.get(named, (None,))[0] is started:
+            self.starts.pop(named)
+
+    def release(self, named: bytes, *, holds_something: bool) -> None:
+        """Record a release, or refuse it, retryably and before any effect.
+
+        A name the service admitted (one it still keeps, one released since,
+        or one holding a lease, starting a browser or waiting on a close) is
+        never refused for room: it is fenced, and kept two hours from its
+        first release, which a repeat never extends. Any other is refused
+        only once the remembered releases are full, since each kept one
+        still keeps another's request out.
+        """
+        admitted = self.admitted(named) or holds_something
+        if not admitted and not self._can_remember(named):
+            raise BrowserProviderError("tool.browser.provider_unavailable", retryable=True)
+        if named in self.acquiring:
+            # Never forgotten while it runs, whatever its hour.
+            self.fenced.add(named)
+        if admitted and named not in self.released_seen:
+            self.released_seen[named] = self._now() + timedelta(seconds=OUTCOME_KEPT_SECONDS)
+        if self._can_remember(named) and named not in self.remembered:
+            # Kept for its hour: a retry keeps the hour of the first release.
+            self.remembered[named] = self._now() + timedelta(seconds=MAXIMUM_LEASE_LIFETIME_SECONDS)
+
+    def _can_remember(self, named: bytes) -> bool:
+        self.forget_old_releases()
+        return named in self.remembered or len(self.remembered) < MAXIMUM_REMEMBERED_RELEASES
 
 
 @dataclass(slots=True)
@@ -238,6 +449,8 @@ class BrowserSessionRuntime(Protocol):
         *,
         on_stage: Callable[[BrowserVerificationStage], None],
         challenge_deadline: float | None = None,
+        settle_seconds: float | None = None,
+        empty_session: bool = False,
     ) -> BrowserPageEvidence: ...
 
     def facts(self, revision: str) -> BrowserObservationFacts | None: ...
@@ -292,12 +505,8 @@ class HostedProfileSessionService:
         self._lock = asyncio.Lock()
         self._verification_browsers = 0
         self._pending_acquisitions: dict[UUID, object] = {}
-        # Named acquisitions in flight, and those of them already released, as
-        # keyed digests: one released in flight publishes no lease (ADR-0387).
-        self._acquiring: set[bytes] = set()
-        self._fenced: set[bytes] = set()
-        # Other releases, oldest first and bounded, for a request still on its way.
-        self._released_acquisitions: OrderedDict[bytes, datetime] = OrderedDict()
+        # Every acquisition name this instance answers to (ADR-0387).
+        self._names = _AcquisitionNames(now)
         # Closes in progress, by lease key, owned by the service rather than by
         # the request that began them, so no cancellation can cut one short.
         self._closing: dict[bytes, tuple[_LeaseState, asyncio.Task[bool], object]] = {}
@@ -306,13 +515,24 @@ class HostedProfileSessionService:
         self._starting: dict[UUID, dict[asyncio.Event, asyncio.Event]] = {}
         # The service-owned ends of those starts, kept until each has finished.
         self._ending_starts: set[asyncio.Task[None]] = set()
-        # The starts named acquisitions are making: a release ends its own.
-        self._starts_by_name: dict[bytes, tuple[asyncio.Event, asyncio.Event]] = {}
         # Sign-in browsers still stopping, by ceremony, with their profile.
         self._ceremony_stops: dict[UUID, tuple[UUID, asyncio.Task[None]]] = {}
         # Closes whose save failed, for the close and a retry of it to report:
         # the browser has stopped, but its state was not kept (ADR-0387).
         self._unsaved: OrderedDict[bytes, tuple[datetime, frozenset[bytes]]] = OrderedDict()
+        # Closes whose save was kept, for the same hour: only these confirm a
+        # save to a retry. A close this process has no record of, as after a
+        # restart, confirms none (ADR-0387).
+        self._saved: OrderedDict[bytes, datetime] = OrderedDict()
+
+    @property
+    def serving_instance(self) -> str:
+        """This instance's token, which every authenticated answer carries.
+
+        It changes when the instance forgets a name, so only a name sent under
+        the current token and never seen is known to have held nothing (ADR-0387).
+        """
+        return self._names.token
 
     @browser_phase_call("acquisition", "hosted")
     async def acquire(
@@ -324,24 +544,22 @@ class HostedProfileSessionService:
         run_id: UUID,
         attempt_number: int,
         deadline_at: datetime,
-        acquisition_id: str | None = None,
+        acquisition_id: str,
+        issued_under: str | None = None,
     ) -> BrowserLease:
         """Verify and publish an owned run-attempt lease within its remaining lifetime.
 
-        `acquisition_id`, when given, names this request: the lease it is
-        answered with, or joins, is closed by releasing that name (ADR-0387).
+        `acquisition_id` names this request: the lease it is answered with, or
+        joins, is closed once every name holding it is released (ADR-0387).
+        `issued_under`, sent only on a repeat, is the instance token the caller
+        last heard before it first sent the name: a name this instance never
+        saw, first sent under another, may have been bound by an earlier
+        instance, so it binds no lease here.
         """
-        named = None if acquisition_id is None else self._acquisition_digest(acquisition_id)
-        if named is not None:
-            async with self._lock:
-                if self._recently_released_locked(named):
-                    raise BrowserProviderError("tool.browser.profile_unavailable", retryable=False)
-                if named in self._acquiring:
-                    # Its first request may still publish a lease, so the repeat
-                    # is no refusal: retried once that request has answered, it
-                    # joins the lease it published (ADR-0387).
-                    raise BrowserProviderError("tool.browser.provider_unavailable", retryable=True)
-                self._acquiring.add(named)
+        named = self._acquisition_digest(acquisition_id)
+        async with self._lock:
+            self._forget_expired_locked()
+            self._names.begin(named, issued_under)
         try:
             return await self._acquire_once(
                 profile_id,
@@ -353,9 +571,7 @@ class HostedProfileSessionService:
                 named=named,
             )
         finally:
-            if named is not None:
-                self._acquiring.discard(named)
-                self._fenced.discard(named)
+            self._names.end(named)
 
     async def _acquire_once(
         self,
@@ -366,7 +582,7 @@ class HostedProfileSessionService:
         run_id: UUID,
         attempt_number: int,
         deadline_at: datetime,
-        named: bytes | None,
+        named: bytes,
     ) -> BrowserLease:
         if attempt_number < 1:
             raise ConflictError("profile lease attempt is invalid")
@@ -389,159 +605,185 @@ class HostedProfileSessionService:
         lease_ref = self._lease_ref(scope, instance=secrets.token_hex(16))
         await self._expire()
         async with self._lock:
-            if named is not None and self._released_by_name_locked(named):
-                raise BrowserProviderError("tool.browser.profile_unavailable", retryable=False)
-            existing = self._lease_for_profile(profile_id)
-            if existing is not None:
-                # A repeat for the same run attempt, whose earlier answer may have
-                # been lost, is that attempt's lease whatever horizon it asks for.
-                if replace(existing.scope, expires_at=expires_at) != scope:
-                    raise ConflictError("browser profile already has an active lease")
-                # The newest acquisition holds the lease: releasing an earlier
-                # name, perhaps a retired binding's, spares it. An unnamed one
-                # leaves no name holding it at all.
-                existing.acquisitions = set() if named is None else {named}
-                return BrowserLease(
-                    lease_ref=existing.lease_ref,
-                    expires_at=existing.expires_at,
-                    sequence=existing.sequence,
-                    acquired_by_name=named is not None,
-                )
-            if self._active_ceremony_for_profile(profile_id) is not None:
-                raise ConflictError("browser profile has an active authentication ceremony")
-            if profile_id in self._pending_acquisitions:
-                raise ConflictError("browser profile already has a pending lease")
-            self._admit_browsers_locked(1)
-            marker = object()
-            self._pending_acquisitions[profile_id] = marker
-            self._verification_browsers += 1
-            started, revoked = asyncio.Event(), asyncio.Event()
-            self._starting.setdefault(profile_id, {})[started] = revoked
-            if named is not None:
-                # Its release ends the start, as revocation does.
-                self._starts_by_name[named] = (started, revoked)
-        identity = metadata.identity()
-        runtime: BrowserSessionRuntime | None = None
-        published = False
+            joined = self._join_locked(scope, named)
+            if joined is not None:
+                return joined
+            start = self._reserve_start_locked(profile_id, named)
         try:
-
-            async def bring_up() -> BrowserSiteVerification | None:
-                nonlocal runtime
-                material = await self._store.load(identity)
-                runtime = self._runtime_factory(principal.tenant_id)
-                try:
-                    async with asyncio.timeout(BROWSER_START_SECONDS):
-                        await runtime.start(material, metadata.allowed_origins, headed=True)
-                except TimeoutError:
-                    _LOGGER.warning("browser_start_timed_out")
-                    raise BrowserProviderError(
-                        "tool.browser.provider_unavailable", retryable=True
-                    ) from None
-                definition = next(
-                    (site for site in self._verification.sites if site.profile_id == profile_id),
-                    None,
-                )
-                if definition is not None:
-                    if definition.origin not in metadata.allowed_origins:
-                        raise BrowserProviderError(
-                            "tool.browser.authentication_required", retryable=False
-                        )
-                    load = _VerificationLoad("with_session")
-                    began = asyncio.get_running_loop().time()
-                    try:
-                        async with asyncio.timeout(
-                            min(
-                                self._verification_seconds,
-                                max(0.0, (expires_at - self._now()).total_seconds()),
-                            )
-                        ):
-                            evidence = await runtime.load_page_evidence(
-                                definition.origin + definition.protected_path,
-                                on_stage=load.enter,
-                            )
-                            load.enter(BrowserVerificationStage.CAPTURE)
-                            if (
-                                not evidence.on_allowed_origin
-                                or evidence.challenge_visible
-                                or evidence.security_challenge_seen
-                                or not await self._confirms_site(definition, runtime)
-                            ):
-                                raise BrowserProviderError(
-                                    "tool.browser.authentication_required", retryable=False
-                                )
-                    except (TimeoutError, asyncio.CancelledError):
-                        # Its budget or its caller ended the check: a stage name and
-                        # a number are the whole record, as for a device (ADR-0387).
-                        _LOGGER.warning(
-                            "lease verification did not finish (%s) after %.1f s",
-                            load.stage.value,
-                            asyncio.get_running_loop().time() - began,
-                        )
-                        raise
-                return definition
-
             # Revocation ends a start at once: the browser has loaded the
             # session, and revocation answers only once it has stopped.
-            definition = await self._unless_revoked(revoked, bring_up())
-            assert runtime is not None
+            definition = await self._unless_revoked(
+                start.revoked, self._bring_up(start, metadata, principal.tenant_id, expires_at)
+            )
             async with self._lock:
-                current = await self._owned_metadata(profile_id, principal, provider_ref)
-                if (
-                    current.revoked
-                    or current.identity() != identity
-                    or self._pending_acquisitions.get(profile_id) is not marker
-                    or expires_at <= self._now()
-                    or (named is not None and self._released_by_name_locked(named))
-                ):
-                    raise BrowserProviderError("tool.browser.profile_unavailable", retryable=False)
-                self._leases[self._lookup_digest(lease_ref)] = _LeaseState(
-                    scope=scope,
-                    identity=identity,
-                    runtime=runtime,
-                    acquired_at=now,
-                    expires_at=expires_at,
-                    lease_ref=lease_ref,
-                    acquisitions=set() if named is None else {named},
-                    entry_url=(
-                        definition.origin + definition.protected_path
-                        if definition is not None
-                        else None
-                    ),
+                await self._publish_locked(
+                    start, scope, metadata, principal, lease_ref, now, named, definition
                 )
-                published = True
-                self._verification_browsers -= 1
-                self._pending_acquisitions.pop(profile_id)
         finally:
             # The service owns the end of a start, as it owns a close: a
             # cancelled caller cannot cut the browser's shutdown short, nor
             # leave a revocation waiting on a start no task will finish.
-            ending = asyncio.create_task(
-                self._end_start(
-                    profile_id,
-                    marker,
-                    started,
-                    named=named,
-                    published=published,
-                    runtime=None if published else runtime,
-                )
-            )
+            ending = asyncio.create_task(self._end_start(profile_id, start, named=named))
             self._ending_starts.add(ending)
             ending.add_done_callback(self._ending_starts.discard)
             await asyncio.shield(ending)
+        return BrowserLease(lease_ref=lease_ref, expires_at=expires_at)
+
+    def _join_locked(self, scope: _LeaseScope, named: bytes) -> BrowserLease | None:
+        """Refuse a released or rebound name; join the attempt's live lease, if any.
+
+        A repeat for the same run attempt, whose earlier answer may have been
+        lost, is that attempt's lease whatever horizon it asks for. A name
+        answers only to the lease it was first answered with (ADR-0387).
+        """
+        if self._released_by_name_locked(named):
+            raise BrowserProviderError("tool.browser.profile_unavailable", retryable=False)
+        existing = self._lease_for_profile(scope.profile_id)
+        if self._names.bound_elsewhere(named, existing):
+            raise BrowserProviderError("tool.browser.profile_unavailable", retryable=False)
+        if existing is None:
+            return None
+        if replace(existing.scope, expires_at=scope.expires_at) != scope:
+            raise ConflictError("browser profile already has an active lease")
+        if named not in existing.names and len(existing.names) >= MAXIMUM_NAMES_PER_LEASE:
+            raise BrowserProviderError("tool.browser.profile_unavailable", retryable=False)
+        self._forget_expired_locked()
+        self._names.make_room(named)
+        self._names.see(named)
+        existing.join(named)
         return BrowserLease(
-            lease_ref=lease_ref, expires_at=expires_at, acquired_by_name=named is not None
+            lease_ref=existing.lease_ref,
+            expires_at=existing.expires_at,
+            sequence=existing.sequence,
         )
 
-    async def _end_start(
+    def _reserve_start_locked(self, profile_id: UUID, named: bytes) -> _Start:
+        """Reserve the profile and a browser for a new lease, or refuse before any effect."""
+        if self._active_ceremony_for_profile(profile_id) is not None:
+            raise ConflictError("browser profile has an active authentication ceremony")
+        if profile_id in self._pending_acquisitions:
+            raise ConflictError("browser profile already has a pending lease")
+        self._forget_expired_locked()
+        self._names.make_room(named)
+        self._admit_browsers_locked(1)
+        start = _Start(marker=object(), started=asyncio.Event(), revoked=asyncio.Event())
+        self._names.see(named)
+        # Its release ends the start, as revocation does.
+        self._names.starts[named] = (start.started, start.revoked)
+        self._pending_acquisitions[profile_id] = start.marker
+        self._verification_browsers += 1
+        self._starting.setdefault(profile_id, {})[start.started] = start.revoked
+        return start
+
+    async def _bring_up(
         self,
-        profile_id: UUID,
-        marker: object,
-        started: asyncio.Event,
-        *,
-        named: bytes | None,
-        published: bool,
-        runtime: BrowserSessionRuntime | None,
+        start: _Start,
+        metadata: ProfileMaterialMetadata,
+        tenant_id: str,
+        expires_at: datetime,
+    ) -> BrowserSiteVerification | None:
+        """Start the browser with the profile's session and check the site still knows it."""
+        material = await self._store.load(metadata.identity())
+        runtime = start.runtime = self._runtime_factory(tenant_id)
+        try:
+            async with asyncio.timeout(BROWSER_START_SECONDS):
+                await runtime.start(material, metadata.allowed_origins, headed=True)
+        except TimeoutError:
+            _LOGGER.warning("browser_start_timed_out")
+            raise BrowserProviderError(
+                "tool.browser.provider_unavailable", retryable=True
+            ) from None
+        definition = next(
+            (site for site in self._verification.sites if site.profile_id == metadata.profile_id),
+            None,
+        )
+        if definition is None:
+            return None
+        if definition.origin not in metadata.allowed_origins:
+            raise BrowserProviderError("tool.browser.authentication_required", retryable=False)
+        load = _VerificationLoad("with_session")
+        began = asyncio.get_running_loop().time()
+        try:
+            async with asyncio.timeout(
+                min(
+                    self._verification_seconds,
+                    max(0.0, (expires_at - self._now()).total_seconds()),
+                )
+            ):
+                evidence = await runtime.load_page_evidence(
+                    definition.origin + definition.protected_path,
+                    on_stage=load.enter,
+                    settle_seconds=ACCOUNT_SETTLE_SECONDS,
+                )
+                # Until the account shows, a busy page is still settling.
+                load.enter(
+                    BrowserVerificationStage.CAPTURE
+                    if evidence.settled
+                    else BrowserVerificationStage.SETTLE
+                )
+                if (
+                    not evidence.on_allowed_origin
+                    or evidence.challenge_visible
+                    or evidence.security_challenge_seen
+                    or not await self._confirms_loaded_site(definition, runtime, evidence)
+                ):
+                    raise BrowserProviderError(
+                        "tool.browser.authentication_required", retryable=False
+                    )
+        except (TimeoutError, asyncio.CancelledError):
+            # Its budget or its caller ended the check: a stage name and
+            # a number are the whole record, as for a device (ADR-0387).
+            _LOGGER.warning(
+                "lease verification did not finish (%s) after %.1f s",
+                load.stage.value,
+                asyncio.get_running_loop().time() - began,
+            )
+            raise
+        return definition
+
+    async def _publish_locked(
+        self,
+        start: _Start,
+        scope: _LeaseScope,
+        metadata: ProfileMaterialMetadata,
+        principal: Principal,
+        lease_ref: str,
+        acquired_at: datetime,
+        named: bytes,
+        definition: BrowserSiteVerification | None,
     ) -> None:
+        """Publish the started browser as the lease, unless anything ended it meanwhile."""
+        profile_id = scope.profile_id
+        identity = metadata.identity()
+        runtime = start.runtime
+        assert runtime is not None
+        current = await self._owned_metadata(profile_id, principal, scope.provider_ref)
+        if (
+            current.revoked
+            or current.identity() != identity
+            or self._pending_acquisitions.get(profile_id) is not start.marker
+            or scope.expires_at <= self._now()
+            or self._released_by_name_locked(named)
+        ):
+            raise BrowserProviderError("tool.browser.profile_unavailable", retryable=False)
+        state = _LeaseState(
+            scope=scope,
+            identity=identity,
+            runtime=runtime,
+            acquired_at=acquired_at,
+            expires_at=scope.expires_at,
+            lease_ref=lease_ref,
+            entry_url=(
+                definition.origin + definition.protected_path if definition is not None else None
+            ),
+        )
+        state.join(named)
+        self._leases[self._lookup_digest(lease_ref)] = state
+        start.published = True
+        self._verification_browsers -= 1
+        self._pending_acquisitions.pop(profile_id)
+
+    async def _end_start(self, profile_id: UUID, start: _Start, *, named: bytes) -> None:
         """Stop a browser that published no lease, then let revocation pass.
 
         A shutdown that raises is logged and counted as stopped, as a lease's
@@ -550,9 +792,9 @@ class HostedProfileSessionService:
         """
 
         try:
-            if runtime is not None:
+            if start.runtime is not None and not start.published:
                 try:
-                    await self._watched(runtime.close(), "shutdown")
+                    await self._watched(start.runtime.close(), "shutdown")
                 except Exception as exc:
                     _LOGGER.warning(
                         "browser_start_close_failed", extra={"error_class": type(exc).__name__}
@@ -560,19 +802,18 @@ class HostedProfileSessionService:
         finally:
             try:
                 async with self._lock:
-                    if not published:
+                    if not start.published:
                         # Capacity remains reserved until the browser has stopped.
                         self._verification_browsers -= 1
-                        if self._pending_acquisitions.get(profile_id) is marker:
+                        if self._pending_acquisitions.get(profile_id) is start.marker:
                             self._pending_acquisitions.pop(profile_id)
                     waiting = self._starting.get(profile_id, {})
-                    waiting.pop(started, None)
-                    if named is not None and self._starts_by_name.get(named, (None,))[0] is started:
-                        self._starts_by_name.pop(named)
+                    waiting.pop(start.started, None)
+                    self._names.end_start(named, start.started)
                     if not waiting:
                         self._starting.pop(profile_id, None)
             finally:
-                started.set()
+                start.started.set()
 
     async def navigate(self, lease_ref: str, url: str) -> BrowserObservation:
         return (await self.navigate_snapshot(lease_ref, url)).observation
@@ -710,15 +951,14 @@ class HostedProfileSessionService:
                 sequence=state.sequence,
             )
 
-    async def close(self, lease_ref: str, *, repeat_unsaved: bool = True) -> None:
+    async def close(self, lease_ref: str) -> None:
         """Close a lease, sealing a healthy one; returns once the close has finished.
 
         The close runs as the service's own task: a request cancelled while it
         runs leaves it running, and a retried close waits for the same one. A
-        failed save is reported to the closes that waited for it and, when
-        ``repeat_unsaved``, to a retry for an hour. A worker from before
-        ADR-0387 does not ask for that: its retry of a finished close is
-        answered as closed, as it was, so its cleanup queue can settle.
+        failed save is reported to the closes that waited for it and to every
+        retry for two hours, as is a close this instance has no record of
+        (ADR-0387).
         """
         answer_by = self._answer_deadline()
         async with self._locked_by(answer_by):
@@ -731,16 +971,21 @@ class HostedProfileSessionService:
             await self._answer_once_stopped((closing,), answer_by)
             saved = closing.result()
         async with self._locked_by(answer_by):
-            unsaved = not saved or (repeat_unsaved and self._unsaved_locked(key))
+            self._forget_expired_locked()
+            # Only a kept save on record confirms one.
+            unsaved = not saved or key not in self._saved
         if unsaved:
             raise BrowserProviderError("tool.browser.profile_not_saved", retryable=False)
 
-    def _unsaved_locked(self, key: bytes) -> bool:
-        self._forget_old_unsaved_locked()
-        return key in self._unsaved
-
-    def _forget_old_unsaved_locked(self) -> None:
+    def _forget_expired_locked(self) -> None:
+        """Forget close outcomes and names whose two hours are over."""
         now = self._now()
+        while self._saved:
+            _key, until = next(iter(self._saved.items()))
+            if until > now:
+                break
+            self._saved.popitem(last=False)
+        self._names.forget_expired(now)
         while self._unsaved:
             _key, (until, _names) = next(iter(self._unsaved.items()))
             if until > now:
@@ -816,16 +1061,22 @@ class HostedProfileSessionService:
             async with self._lock:
                 self._closing.pop(key, None)
                 self._end_seal(profile_id, sealing)
-                if not saved:
+                if saved and (seal or not state.used):
+                    # Only a kept save, or a lease nothing used, confirms one: a
+                    # used browser stopped unsaved by expiry or revocation is an
+                    # intentional stop, never a save (ADR-0387).
+                    self._saved[key] = self._now() + timedelta(seconds=OUTCOME_KEPT_SECONDS)
+                    self._forget_expired_locked()
+                else:
                     self._unsaved[key] = (
-                        self._now() + timedelta(seconds=MAXIMUM_LEASE_LIFETIME_SECONDS),
-                        frozenset(state.acquisitions),
+                        self._now() + timedelta(seconds=OUTCOME_KEPT_SECONDS),
+                        frozenset(state.names),
                     )
-                    # Kept for its whole hour, with no count bound: a retry must
+                    # Kept for its whole two hours, with no count bound: a retry must
                     # never hear success for a save that failed. Each entry is
                     # one lease's digest and names, and every lease took a
                     # browser start, so an hour's failures stay small.
-                    self._forget_old_unsaved_locked()
+                    self._forget_expired_locked()
         return saved
 
     async def _seal(self, state: _LeaseState) -> bool:
@@ -868,77 +1119,98 @@ class HostedProfileSessionService:
             self._pending_acquisitions.pop(profile_id)
 
     async def release_acquisition(
-        self, acquisition_id: str, *, keep_lease_ref: str | None = None
+        self,
+        acquisition_id: str,
+        *,
+        issued_under: str | None = None,
     ) -> None:
         """Close the lease one named acquisition holds, and answer once it is closed.
 
         The name is a value only the acquiring caller made, so it is its
         authority, as a lease reference is (ADR-0387). The caller never read
         the answer, so it may hold no reference to a lease the service
-        published. Only the lease that name holds is closed: a later
-        acquisition that joins it takes it over. A close already running for
+        published. Only the lease that name holds is closed, and only once no
+        other name that joined it still holds it. A close already running for
         it is waited for, so a retried release never answers early. A request
-        of that name in flight publishes no lease. An unknown name is answered
-        as released: there is nothing it could hold.
+        of that name in flight publishes no lease. An unknown name sent under
+        this instance's token is answered as released: there is nothing it
+        could hold. One sent under another, or none, may have held a lease an
+        earlier instance saw, so its save is reported as unconfirmed.
         """
         named = self._acquisition_digest(acquisition_id)
         answer_by = self._answer_deadline()
         async with self._locked_by(answer_by):
-            if named in self._acquiring:
-                # Never forgotten while it runs, whatever the bound below drops.
-                self._fenced.add(named)
-            self._remember_release_locked(named)
-            # A browser this name is still starting has loaded the session: the
-            # release ends that start and answers once its browser has stopped.
-            start = self._starts_by_name.get(named)
-            if start is not None:
-                start[1].set()
             # Found and closed under one hold of the lock, so no acquisition can
-            # join the lease, and take it over, between the two.
-            held = next(
-                (
-                    (key, state)
-                    for key, state in self._leases.items()
-                    if named in state.acquisitions
-                ),
-                None,
+            # join the lease between the two.
+            start = self._names.starts.get(named)
+            held = self._lease_held_by(named)
+            closing = self._close_answered_to(named)
+            self._forget_expired_locked()
+            self._names.release(
+                named,
+                holds_something=held is not None or start is not None or closing is not None,
             )
-            kept = None if keep_lease_ref is None else self._lookup_digest(keep_lease_ref)
-            if held is not None and kept is not None and hmac.compare_digest(held[0], kept):
-                # The caller still uses this lease, which a delayed request of
-                # this name joined late: the name loses its hold, the page stays.
-                held[1].acquisitions.discard(named)
-                held = None
-                closing = None
-            elif held is not None:
-                # Saved only if some operation used it: an earlier holder of a
-                # lease this name joined may have (ADR-0387).
-                closing = self._close_locked(*held)
-            else:
-                closing = next(
-                    (
-                        task
-                        for state, task, _sealing in self._closing.values()
-                        if named in state.acquisitions
-                    ),
-                    None,
-                )
+            if start is not None:
+                # A browser this name is still starting has loaded the session:
+                # the release ends that start and answers once it has stopped.
+                start[1].set()
+            if held is not None:
+                key, state = held
+                if state.kept_after_release(named):
+                    held = None
+                else:
+                    # Saved only if some operation used it: an earlier holder
+                    # of a lease this name joined may have (ADR-0387).
+                    closing = self._close_locked(key, state)
         if start is not None:
-            waiter = asyncio.ensure_future(start[0].wait())
-            try:
-                await self._answer_once_stopped((waiter,), answer_by)
-            finally:
-                waiter.cancel()
-                await asyncio.gather(waiter, return_exceptions=True)
+            await self._answer_once_set(start[0], answer_by)
         saved = True
         if closing is not None:
             await self._answer_once_stopped((closing,), answer_by)
             saved = closing.result()
         async with self._locked_by(answer_by):
-            self._forget_old_unsaved_locked()
-            unsaved = not saved or any(named in names for _until, names in self._unsaved.values())
+            self._forget_expired_locked()
+            unsaved = (
+                not saved
+                or self._reported_unsaved_locked(named)
+                or (
+                    held is None
+                    and closing is None
+                    and start is None
+                    and self._names.unconfirmed(named, issued_under)
+                )
+            )
         if unsaved:
             raise BrowserProviderError("tool.browser.profile_not_saved", retryable=False)
+
+    def _lease_held_by(self, named: bytes) -> tuple[bytes, _LeaseState] | None:
+        return next(
+            ((key, state) for key, state in self._leases.items() if named in state.acquisitions),
+            None,
+        )
+
+    def _close_answered_to(self, named: bytes) -> asyncio.Task[bool] | None:
+        """A close running on a lease this name was answered with, which its release awaits.
+
+        Any name the closing lease was answered to waits for its outcome;
+        only a holder may begin a close (ADR-0387).
+        """
+        return next(
+            (task for state, task, _sealing in self._closing.values() if named in state.names),
+            None,
+        )
+
+    def _reported_unsaved_locked(self, named: bytes) -> bool:
+        """A lease this name was answered with closed without its save."""
+        return any(named in names for _until, names in self._unsaved.values())
+
+    async def _answer_once_set(self, event: asyncio.Event, answer_by: float) -> None:
+        waiter = asyncio.ensure_future(event.wait())
+        try:
+            await self._answer_once_stopped((waiter,), answer_by)
+        finally:
+            waiter.cancel()
+            await asyncio.gather(waiter, return_exceptions=True)
 
     def _acquisition_digest(self, acquisition_id: str) -> bytes:
         if not 32 <= len(acquisition_id) <= 128:
@@ -946,32 +1218,8 @@ class HostedProfileSessionService:
         return self._lookup_digest("acquisition:" + acquisition_id)
 
     def _released_by_name_locked(self, named: bytes) -> bool:
-        return named in self._fenced or self._recently_released_locked(named)
-
-    def _recently_released_locked(self, named: bytes) -> bool:
-        self._forget_old_releases_locked()
-        return named in self._released_acquisitions
-
-    def _remember_release_locked(self, named: bytes) -> None:
-        """Keep a release for a request still on its way, within a fixed bound."""
-
-        self._released_acquisitions.pop(named, None)
-        self._released_acquisitions[named] = self._now() + timedelta(
-            seconds=MAXIMUM_LEASE_LIFETIME_SECONDS
-        )
-        self._forget_old_releases_locked()
-        while len(self._released_acquisitions) > MAXIMUM_REMEMBERED_RELEASES:
-            self._released_acquisitions.popitem(last=False)
-
-    def _forget_old_releases_locked(self) -> None:
-        """Forget expired releases; they are kept oldest first, so only the front is read."""
-
-        now = self._now()
-        while self._released_acquisitions:
-            _named, until = next(iter(self._released_acquisitions.items()))
-            if until > now:
-                return
-            self._released_acquisitions.popitem(last=False)
+        self._forget_expired_locked()
+        return self._names.released(named)
 
     async def invalidate_profile(self, profile_id: UUID) -> None:
         closes: list[asyncio.Future[Any]] = []
@@ -1357,7 +1605,12 @@ class HostedProfileSessionService:
         loads = [
             asyncio.create_task(
                 _page_evidence(
-                    signed_in, material, origins, page, _VerificationLoad("with_session")
+                    signed_in,
+                    material,
+                    origins,
+                    page,
+                    _VerificationLoad("with_session"),
+                    settle_seconds=_settle_limit(definition),
                 )
             ),
             asyncio.create_task(
@@ -1367,6 +1620,7 @@ class HostedProfileSessionService:
                     origins,
                     page,
                     _VerificationLoad("without_session"),
+                    empty_session=True,
                     challenge_deadline=_control_deadline(definition, limit),
                 )
             ),
@@ -1413,17 +1667,18 @@ class HostedProfileSessionService:
         if definition is None:
             _decide(with_session, without_session, confirmed_path=urlsplit(page).path)
             return
-        if with_session.security_challenge_seen or without_session.security_challenge_seen:
-            raise DeviceSessionRejected("session_unconfirmed")
+        _require_comparable_pages(with_session, without_session, urlsplit(page).path)
         if (
             not with_session.on_allowed_origin
             or with_session.challenge_visible
-            or not await self._confirms_site(definition, signed_in)
+            or not await self._confirms_loaded_site(definition, signed_in, with_session)
         ):
             raise DeviceSessionRejected("session_unconfirmed")
         if (
             without_session.on_allowed_origin
-            and not without_session.challenge_visible
+            # The control may have returned from a login redirect since the
+            # first reading. An invitation cannot waive the account comparison.
+            and (not without_session.challenge_visible or without_session.account_heading_only)
             and await self._confirms_site(definition, signed_out)
         ):
             raise DeviceSessionRejected("session_unconfirmed")
@@ -1434,6 +1689,50 @@ class HostedProfileSessionService:
     ) -> bool:
         observation = await runtime.observe()
         return definition.confirms(observation, runtime.facts(observation.revision))
+
+    async def _confirms_loaded_site(
+        self,
+        definition: BrowserSiteVerification,
+        runtime: BrowserSessionRuntime,
+        evidence: BrowserPageEvidence,
+    ) -> bool:
+        """Whether a signed-in load shows the account, however its requests ended."""
+        if evidence.settled:
+            return await self._confirms_site(definition, runtime)
+        return await self._confirms_busy_site(definition, runtime)
+
+    async def _confirms_busy_site(
+        self, definition: BrowserSiteVerification, runtime: BrowserSessionRuntime
+    ) -> bool:
+        """Whether a page whose requests never finish shows the account (ADR-0388).
+
+        Its account may not be drawn yet, so a reading without it is no answer and
+        the caller's budget bounds the wait. The last word is a fresh look for a
+        sign-in, so an account drawn before the page signs out does not pass.
+        """
+        url = definition.origin + definition.protected_path
+        protected_path = definition.protected_path.rstrip("/")
+        while True:
+            confirmed = await self._confirms_site(definition, runtime)
+            now = asyncio.get_running_loop().time()
+            evidence = await runtime.look_again_by(url, observed_seconds=0.0, deadline=now)
+            if (
+                not evidence.on_allowed_origin
+                or evidence.path.rstrip("/") != protected_path
+                or evidence.challenge_visible
+                or evidence.security_challenge_seen
+            ):
+                return False
+            # A profile may allow several origins; only the configured one counts.
+            page = await runtime.page_url()
+            if (
+                browser_origin(page) != definition.origin
+                or urlsplit(page).path.rstrip("/") != protected_path
+            ):
+                return False
+            if confirmed:
+                return True
+            await asyncio.sleep(_ACCOUNT_POLL_SECONDS)
 
     async def cancel_authentication(
         self,
@@ -1623,7 +1922,16 @@ class HostedProfileSessionService:
         began = clock()
         limit = began + self._verification_seconds
         loads = [
-            asyncio.create_task(_page_evidence(signed_in, material, origins, page, progress[0])),
+            asyncio.create_task(
+                _page_evidence(
+                    signed_in,
+                    material,
+                    origins,
+                    page,
+                    progress[0],
+                    settle_seconds=_settle_limit(definition),
+                )
+            ),
             asyncio.create_task(
                 _page_evidence(
                     signed_out,
@@ -1631,6 +1939,7 @@ class HostedProfileSessionService:
                     origins,
                     page,
                     progress[1],
+                    empty_session=True,
                     challenge_deadline=_control_deadline(definition, limit),
                 )
             ),
@@ -1645,6 +1954,7 @@ class HostedProfileSessionService:
                     await self._verify_page_pair(
                         definition, signed_in, signed_out, with_session, without_session, page
                     )
+                    progress[0].finished = True
                     sealed = await signed_in.storage_state()
             except DeviceSessionRejected:
                 raise
@@ -1999,19 +2309,28 @@ async def _page_evidence(
     progress: _VerificationLoad,
     *,
     challenge_deadline: float | None = None,
+    settle_seconds: float | None = None,
+    empty_session: bool = False,
 ) -> BrowserPageEvidence:
     try:
         # Both loads use the browser a lease will use, so the control is fair (ADR-0145).
         runtime.set_interactive_authentication()
         await runtime.start(material, origins, headed=True)
         evidence = await runtime.load_page_evidence(
-            url, on_stage=progress.enter, challenge_deadline=challenge_deadline
+            url,
+            on_stage=progress.enter,
+            challenge_deadline=challenge_deadline,
+            settle_seconds=settle_seconds,
+            empty_session=empty_session,
         )
     except Exception:
         # The deadline arrives as a cancellation, which is not a failure of this load.
         progress.failed = True
         raise
-    progress.finished = True
+    # A busy page is still settling until its account shows (ADR-0388).
+    progress.finished = evidence.settled
+    if not evidence.settled:
+        progress.enter(BrowserVerificationStage.SETTLE)
     return evidence
 
 
@@ -2043,6 +2362,15 @@ def _control_deadline(definition: BrowserSiteVerification | None, limit: float) 
     a challenge, so a form found by waiting would excuse the markers (ADR-0297).
     """
     return None if definition is not None else limit - SIGNED_OUT_CONTROL_RESERVE_SECONDS
+
+
+def _settle_limit(definition: BrowserSiteVerification | None) -> float | None:
+    """How long a signed-in copy waits for its requests; only an account ends it early.
+
+    The signed-out control always waits for every request, so a page read too soon
+    can never pass for one that does not show the account (ADR-0388).
+    """
+    return None if definition is None else ACCOUNT_SETTLE_SECONDS
 
 
 def _limit_of(budget: asyncio.Timeout) -> float:
@@ -2126,25 +2454,31 @@ def _decide(
         raise DeviceSessionRejected("session_unconfirmed")
 
 
+def _require_comparable_pages(
+    with_session: BrowserPageEvidence,
+    without_session: BrowserPageEvidence,
+    confirmed_path: str,
+) -> None:
+    if with_session.security_challenge_seen or without_session.security_challenge_seen:
+        raise DeviceSessionRejected("session_unconfirmed")
+    if without_session.account_heading_only and _stays(
+        without_session, _normalized_path(confirmed_path)
+    ):
+        raise DeviceSessionRejected("session_unconfirmed")
+
+
 def _tells_the_session_apart(
     with_session: BrowserPageEvidence,
     without_session: BrowserPageEvidence,
     confirmed_path: str,
 ) -> None:
     """ADR-0128 section 4.4: what each load showed, however long it was watched."""
-    if with_session.security_challenge_seen or without_session.security_challenge_seen:
-        raise DeviceSessionRejected("session_unconfirmed")
+    _require_comparable_pages(with_session, without_session, confirmed_path)
     confirmed = _normalized_path(confirmed_path)
     if with_session.challenge_visible or not _stays(with_session, confirmed):
         raise DeviceSessionRejected("session_signed_out")
     if not without_session.challenge_visible and _stays(without_session, confirmed):
         raise DeviceSessionRejected("session_unconfirmed")
-
-
-async def _close_ceremony_runtime(state: _CeremonyState) -> None:
-    if state.runtime is not None:
-        with suppress(Exception):
-            await state.runtime.close()
 
 
 def _ceremony_capability() -> str:

@@ -4,6 +4,13 @@ title: Current Milestone
 
 # Current milestone
 
+The [December 22 review](../status/milestones.md#at-a-glance) covers all
+36 milestones. Operational hardening remains the next sequential milestone.
+The application monitor is active. Backups, recovery and an independent alert
+path remain open. Records, Cockpit, run steering and the semantic index were
+enabled on the production API and workers. Their acceptance criteria still
+require evidence for the individual workflows.
+
 - **Footage catalogs.** The owner authorized the paired catalog-to-preview job in
   [ADR-0377](../adr/0377-automatic-footage-catalog.md).
 
@@ -46,8 +53,8 @@ title: Current Milestone
   [Retention](../adr/0340-email-memories-keep-by-importance.md) and
   [one memory per fact](../adr/0341-one-memory-per-email-fact.md) were delivered
   in pull request 260 on 2026-11-21. The owner-run `agent memory rerate-email`
-  and `agent memory merge-email-duplicates` commands have no recorded production
-  run. No milestone or gate moves.
+  and `agent memory merge-email-duplicates` commands were reported run on
+  2026-11-22. This does not complete mailbox acceptance.
 
 - **One approval for a job repair — ADR-0344:** On 2026-11-22 the owner chose
   one approval per request for a saved job's tests, saves, runs and schedule
@@ -217,7 +224,7 @@ title: Current Milestone
   This repairs existing app behavior without importing the parallel memory
   retrieval workstream or changing its activation gates. Pull requests 171
   (2026-10-17) and 158 (2026-10-18) delivered it to production. Milestone 15
-  remains incomplete; monitoring activation remains a separate owner step.
+  remains incomplete. The supplementary timer was active on 2026-12-22.
 
 - On 2026-12-02 the owner authorized automatic investigation of recurring
   service errors under [ADR-0366](../adr/0366-recurring-error-investigations.md).
@@ -228,6 +235,8 @@ title: Current Milestone
   the unchanged regression and controls for delivery to `dev`. The owner authorized
   first-observation repair drafts under [ADR-0372](../adr/0372-unattended-incident-repair.md).
   The owner selected GitHub branch review under [ADR-0373](../adr/0373-github-repair-review.md).
+  Pull request 295 delivered the missing MCP session and asyncpg termination
+  repairs on 2026-12-22. Future repairs still require review before promotion.
 
 - **Milestone 33 — General memory search and recall:** the owner authorized
   the six-stage plan on 2026-10-11 under ADR-0178.
@@ -675,8 +684,8 @@ title: Current Milestone
   Milestone 6 sandbox gates passing in the hosted real-Docker lane. Milestone
   14 completed on 2026-10-07 (recorded 2026-10-09), advancing the verified
   ceiling to 289 gates (290 in the current registry); Milestone 15 remains
-  authorized and specified with sixteen, none of them bound, and only its
-  ADR-0205 reliability repair is delivered. Milestone 16, the parallel memory-evaluation
+  authorized with sixteen unbound gates. The application monitor and incident
+  investigation path are deployed. Milestone 16, the parallel memory-evaluation
   workstream, has implemented all twenty of its gates, republished the
   provider evidence at `formation@8`, and re-recorded its baseline, and completed on 2026-08-23 when hosted CI and
   the CodeRabbit review loop finished clean on the `dev` to `main` pull

@@ -643,8 +643,9 @@ work, and both leave the turn's origin taint in force.
   `USER`.
 - `sandbox.run_code` (ADR-0342): when the newest user message is the owner's
   and the turn's origin trust is `USER` or `MEMORY`. A turn that has read an
-  external or knowledge result is neither, so its next script asks. So does a
-  script after an earlier script's result, which is `EXTERNAL_UNTRUSTED`.
+  external or knowledge result, or an earlier script's result, is neither. Its
+  next script keeps the untrusted label, and in the owner's own chat it starts
+  under a standing authority instead ("Approval" in Code mode).
   Recalled memory does not make a script ask. A script can read and change
   the sandbox workspace of its own run directly, before any check; that
   workspace has no network and no credentials and is destroyed with the
@@ -1778,11 +1779,31 @@ approval_hold_seconds   default 300
 
 Within the hold, the bridge blocks on the approval and the script continues
 where it stopped, which preserves any local variables the script accumulated.
+For an offline `sandbox.run_code` invocation authorized without a separate
+script card, polling stops before the next poll would exceed the enclosing
+tool or requested command deadline. The bridge stops accepting work and the
+outer invocation records the pending approval before the run suspends.
+If a deadline interrupts dispatch after the inner approval commits, the
+executor uses that call's idempotency key to recover the saved wait. A timeout
+alone cannot authorize a restart. Resume rechecks authority and consumes the
+restart marker before execution. Recovery parks on the same pending card
+without starting the runner. Once replay begins, a cleanup-only reference
+retains the decision until the script settles or suspends again. A worker
+interruption then leaves the outer result uncertain and closes any missed
+decided action without allowing another restart. A timeout during policy
+revalidation cannot create a fresh restart from the same decision.
 Past it, the sandbox is torn down and the run suspends properly; when the
 approval resolves, the script is **re-executed from the beginning** and every
 call before the approval point hits deduplication and returns its recorded
 outcome. So the script pays for the approval wait once in wall-clock time and
 never in duplicated effects, subject to the determinism caveat above.
+If a restarted script misses the decided call, the pipeline closes the
+still-waiting invocation as denied with `bridge.action_not_replayed`.
+The call was not performed. Its decision cannot authorize a different call.
+The script reports the missed action unless another suspension intervenes
+or an uncertain outcome must be preserved. An already saved script that
+cannot rebuild a missing workspace file needs a fresh run. Check earlier
+effects before retrying because a new run has its own call identities.
 
 Budget accounting follows ADR-0015 point 3: an orchestration-only turn refunds
 the step and model-call budget, and the underlying calls are capped
@@ -3105,42 +3126,39 @@ of the script's source (see `argument_trust` above):
   outside content, runs without an approval. Recalled memory in the context
   does not change this.
 - Once the turn has read a web page, a message, a knowledge passage or an
-  earlier script's output, the next script asks. The card says the chat has
-  read outside content.
+  earlier script's output, the source is outside content. Since 2026-12-22 a
+  script still starts without an approval there, as described next.
 - A turn opened by anyone but the owner always asks.
 - Every tool call a script makes is still decided by itself. A write, a send
   or a delete asks exactly as it does when the model calls it directly.
 
-The owner decided on 2026-11-23 that one approval covers every script in a
-request (ADR-0342 decision 11):
+The owner decided on 2026-12-22 that a script in the owner's own turn needs no
+approval, whatever the turn has read (ADR-0342 decision 14). This replaces the
+one approval per request of decision 11:
 
-- A script card raised only because the turn read outside content carries
-  `script_request_grant_offer` and shows "Allow for this request". The run
-  must be a top-level interactive run of the owner's own chat, in a turn
-  whose newest message is the owner's.
-- Resolving the card with `approve_for_request` and
-  `request_grant: {"tool_name": "sandbox.run_code"}` approves that script and
-  appends `script.request_grant.created`. The approval is the grant.
-- A standing authorizer then lets each later `sandbox.run_code` call of the
-  same run start without a card, when outside content is its only reason to
-  ask. Each use is recorded on `tool.call.authorized` with
-  `authorization_kind: "script_request_grant"` and the approval id.
-- The grant ends with the run, after two hours, when the run reads a
-  follow-up from the owner, or when the agent version or policy version
-  differs from the approval's. Any refusal falls back to an ordinary card.
-  The cutoff for a follow-up is the run reading it, not the service
-  accepting it, as for the website and job grants (ADR-0324). A run reads
-  follow-ups before a model step that can call tools, so a script the model
-  asked for before the follow-up existed can still start under the grant,
-  and no script it asks for after reading the follow-up can.
-- It covers starting a script. It never covers a call a script makes, a
-  profile that asks before any code execution, or `sandbox.run_command`.
-- The authorizer, the offer and the resolution are composed only while
-  `AGENT_CODE_MODE_ENABLED` is on.
+- A standing authorizer lets a `sandbox.run_code` call start without a card
+  when outside content is its only reason to ask. The run must be a top-level
+  interactive run of the owner's own chat, and its newest message the owner's.
+- A chat a schedule opened counts once the owner writes in it. A schedule's
+  own run, found through the stored occurrence link, does not; the setup
+  approval below governs it.
+- Each use is recorded on `tool.call.authorized` with
+  `authorization_kind: "owner_chat_script"` and the run id.
+- It covers starting a script. It never covers a call a script makes or a
+  profile that asks before any code execution.
+- [ADR-0389](../adr/0389-contained-actions-follow-the-owners-request.md)
+  extends it to `sandbox.run_command` and `artifact.build`.
+- No new card carries an offer for scripts. A card stored with
+  `script_request_grant_offer` before this change can still be resolved with
+  `approve_for_request` while it is pending, which approves that script and
+  records no grant event.
+- The authorizer is composed only while the sandbox's `egress.mode` is `deny`
+  and the profile allows self-approval. With a network, a script could send
+  what the turn read, so the card remains.
 
-`tests/unit/test_code_mode_approval.py` covers the rule and each case that
-still asks. `tests/unit/test_script_request_grant.py` covers the offer, the
-resolution, the coverage and the end of the grant.
+`tests/unit/test_code_mode_approval.py` covers scripts after outside content
+and a change that still asks. `tests/unit/test_script_request_grant.py` covers
+who is eligible, and the resolution of a stored offer.
 
 The owner decided on 2026-11-24 that a schedule's scripts are approved once,
 when the schedule is set up (ADR-0342 decision 13). A scheduled run has
@@ -3259,6 +3277,10 @@ schedules pin their agent version, so an existing chat keeps what it has.
   Sends, deletes and other changes stay direct. Chat can run a command from
   the script where the base instructions name `sandbox.run_command`. A change
   that needs approval holds the sandbox and reruns the script on resume.
+  The script description warns that suspension discards the workspace.
+  A replayed `workspace.write_text` result records an earlier write. It
+  cannot recreate a file. Rebuild scratch files in Python on each attempt
+  and export anything that must survive the lease as an artifact.
 
 Evaluation case 36 runs a real script through the pipeline
 ([evaluation-harness.md](evaluation-harness.md)).

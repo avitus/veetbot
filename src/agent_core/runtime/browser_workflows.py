@@ -59,6 +59,8 @@ def _definition(recipe: BrowserWorkflowRecipe) -> str:
         "branches": None,
         "target_region": None,
         "precondition": None,
+        "recheck_precondition": False,
+        "recheck_branch": False,
         "minimum_rows": 0,
         "maximum_rows": None,
         "distinct_by": None,
@@ -111,6 +113,19 @@ def _condition(condition: BrowserCondition) -> dict[str, Any]:
             for field in evidence.get("fields", []):
                 field.pop("required", None)
     return value
+
+
+def _readiness_failure(
+    observed: BrowserObservation,
+    condition: BrowserCondition,
+    *,
+    row_scope: BrowserExtractionScope = "main_document",
+) -> Literal["observed_failure", "unverified"] | None:
+    """Recheck the preliminary wait using only the returned window's evidence."""
+    status = browser_condition_status(observed, condition, row_scope=row_scope, projected=True)
+    if status == "satisfied":
+        return None
+    return "observed_failure" if status == "failed" else "unverified"
 
 
 def _before_extract(step: BrowserWorkflowStep) -> dict[str, Any]:
@@ -229,7 +244,7 @@ def _supports_recipe(
     return True
 
 
-def _observation(result: ToolResultItem | None) -> BrowserObservation | None:
+def workflow_observation(result: ToolResultItem | None) -> BrowserObservation | None:
     if result is None or result.is_error:
         return None
     for part in result.content[:1]:
@@ -239,6 +254,36 @@ def _observation(result: ToolResultItem | None) -> BrowserObservation | None:
             except ValueError:
                 pass
     return None
+
+
+def _branch_still_matches(
+    recipe: BrowserWorkflowRecipe,
+    index: int,
+    branch: object,
+    observed: BrowserObservation,
+) -> bool:
+    """Reprove the selected edge without choosing a new route."""
+    if not isinstance(branch, dict):
+        return False
+    source = branch.get("step")
+    status = branch.get("status")
+    destination = branch.get("next_step")
+    if (
+        type(source) is not int
+        or source not in recipe.branch_sources(index)
+        or status not in ("satisfied", "failed")
+        or type(destination) is not int
+        or destination != index
+    ):
+        return False
+    read = recipe.steps[source]
+    if read.kind != "observe" or read.branches is None or read.postcondition is None:
+        return False
+    target = read.branches.satisfied if status == "satisfied" else read.branches.failed
+    return (
+        target == index
+        and browser_condition_status(observed, read.postcondition, projected=True) == status
+    )
 
 
 def _destination(
@@ -504,7 +549,7 @@ class BrowserWorkflowRunner:
                 ),
                 None,
             )
-            observed = _observation(result)
+            observed = workflow_observation(result)
             # The bounds admit dispatch and new calls. An observation an admitted call
             # already returned is still read; _queue refuses whatever it would need next.
             if bounded and observed is None:
@@ -651,10 +696,17 @@ class BrowserWorkflowRunner:
                         },
                     )
                     continue
-                if destination is not None and state["phase"] in {
-                    "before_region",
-                    "before_action",
-                }:
+                target_window = state["phase"] in {"before_region", "before_action"}
+                if (
+                    target_window
+                    and step.recheck_branch
+                    and not _branch_still_matches(
+                        recipe, step_index, state.get("last_branch"), observed
+                    )
+                ):
+                    await self._stop(context, state, "unverified")
+                    return None
+                if target_window and destination is not None:
                     asked = next(
                         (
                             item.arguments
@@ -686,6 +738,13 @@ class BrowserWorkflowRunner:
                             if status == "failed" and "failure_evidence" in destination["wait_for"]
                             else "unverified",
                         )
+                        return None
+                if target_window and step.recheck_precondition:
+                    # A destination wait on this window proves only its own predicate.
+                    assert step.precondition is not None
+                    failure = _readiness_failure(observed, step.precondition)
+                    if failure is not None:
+                        await self._stop(context, state, failure)
                         return None
                 if state["phase"] == "before_region":
                     assert step.target_region is not None
@@ -790,17 +849,11 @@ class BrowserWorkflowRunner:
                     )
                     if step.recheck_readiness:
                         assert step.wait_before_extract is not None
-                        readiness_status = browser_condition_status(
-                            observed, step.wait_before_extract, row_scope=row_scope, projected=True
+                        failure = _readiness_failure(
+                            observed, step.wait_before_extract, row_scope=row_scope
                         )
-                        if readiness_status != "satisfied":
-                            await self._stop(
-                                context,
-                                state,
-                                "observed_failure"
-                                if readiness_status == "failed"
-                                else "unverified",
-                            )
+                        if failure is not None:
+                            await self._stop(context, state, failure)
                             return None
                     if not _sufficient_rows(step, extracted):
                         await self._stop(context, state, "insufficient_evidence")
@@ -1055,8 +1108,14 @@ class BrowserWorkflowRunner:
                     and current.retry_stale
                     and state["phase"] in {"read", "before_extract"}
                 )
-            if not owns_stale_read:
-                await recover_browser_failure(context, step, calls, results)
+            # The feed queues its own final observation after an inconclusive
+            # scroll. Keep sign-in recovery available throughout that pass.
+            feed_recovery = state.get("phase") == "feed_scroll" or state.get("feed", {}).get(
+                "uncertain_scroll", False
+            )
+            await recover_browser_failure(
+                context, step, calls, results, allow_refresh=not (owns_stale_read or feed_recovery)
+            )
         except UserInputRequiredError:
             state["suspended_at"] = context.clock.now().isoformat()
             raise

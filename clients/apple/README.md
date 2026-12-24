@@ -211,22 +211,26 @@ The source is organized into `Models`, `Networking`, `Streaming`, `Store`,
 wire, transport, reducer, SSE, and local-history tests:
 
 ```bash
-swift build --package-path clients/apple
-make test-apple
-make test-apple-ui
+scripts/run_apple_ui_macos_vm.sh make test-apple
+scripts/run_apple_ui_macos_vm.sh make test-apple-ios-package
+scripts/run_apple_ui_macos_vm.sh /bin/sh -c 'make test-apple-ui-macos && make test-apple-ui-ios'
 ```
 
-Run the test targets from the repository root. Both require full Xcode so a
+Run these commands from the repository root. The script starts the local
+Apple VM and runs each command inside it.
+`make test-apple-ios-package` runs four Swift Testing suites on an iPhone
+simulator. It covers Return, Command-Return, marked text, settings layout,
+device sign-in and Markdown rendering. The first iPhone UI shard also runs
+this target in CI. The test targets require full Xcode so a
 Command Line Tools build cannot be mistaken for an executed Swift Testing run.
-`make test-apple-ui` selects available iPhone and iPad simulators and exercises
+`make test-apple-ui-ios` selects available iPhone and iPad simulators and exercises
 opening and switching durable historical transcripts and starting a new
 conversation, and the `--ui-testing-folders` journeys file, rename, accept and
 decline conversation folders while the default fixture proves an older server
 stays flat. Its launch fixture is debug-only, suppresses notification
 authorization, and uses an isolated in-process transport, so it needs no server
-or credential. It runs `make test-apple-ui-macos-vm` (the Mac cases inside the local Tart
-VM) and then `make test-apple-ui-ios`; `make test-apple-ui-macos` runs the Mac
-cases on the host, as CI does. Either platform target runs alone when only one
+or credential. Run `make test-apple-ui-macos` only inside a guest or on CI
+because it drives the active desktop. Either platform target runs alone when only one
 platform family changed. Each simulator is a device on the newest iOS runtime that
 offers one, ties broken by udid. The iPhone pick skips the foldable iPhone Duo
 by its device type, so a renamed Duo is skipped too, and the pick is a standard

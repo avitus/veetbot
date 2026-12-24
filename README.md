@@ -47,13 +47,11 @@ box.
 - **Make behavior testable.** Reproducible evaluations and named release gates
   turn agent quality, safety, and recovery into things a team can verify.
 
-Veetbot is under active development. The durable agent core and the workflows
-through Milestone 14 are complete, along with seven parallel workstreams
-(memory evaluation and the memory browser, conversational schedules and their
-lifecycle, the persona surface, and chat folders); newer capabilities continue
-to move through explicit release gates. See the
-[current project state](docs/status/project-state.yaml) for the exact status of
-each milestone.
+[Milestones](docs/status/milestones.md) lists all 36 workstreams and their
+remaining acceptance checks. Milestones 0 through 14 and seven parallel
+milestones are complete. Operational hardening is next. The production
+application monitor tracks failures and queue health. Independent outage
+alerts and verified backup restoration remain open.
 
 Public product and policy pages are available at
 [www.veetbot.com](https://www.veetbot.com/), with technical documentation at
@@ -215,36 +213,30 @@ currently makes 25 bounded provider calls (at most USD 1.25 under its per-call
 ceiling). `make check` does not run the integration suite; hosted CI does, and
 the recipe below runs it locally.
 
-Use one `make check` after the final edits: documentation and website checks
-are included, so no separate repeat is needed on unchanged inputs. Static tests
-finish before contract tests; independent lanes overlap. For serial debugging,
-use `make check CHECK_JOBS=1 STATIC_TEST_WORKERS=0`. Website installs are reused
-only when the manifests, Node/npm runtime, npm configuration, and dependency
-tree checks match. CI always installs cleanly; locally force a reinstall with
+### Running the checks safely
+
+Run tests in the [local sandboxes](docs/plan/development-toolchain.md#local-test-sandboxes).
+The Linux container keeps browser windows off the desktop. For example, to
+check the browser routing and CI configuration:
+
+```sh
+scripts/run_in_linux_container.sh 'uv run pytest -q tests/unit/test_browser_host_guard.py tests/unit/test_toolchain.py'
+```
+
+For end-to-end work, follow the disposable PostgreSQL recipe in that guide.
+After migrations, select `tests/integration/test_api_runtime_m5.py` to exercise
+a lost response, a worker restart, replay and deletion. Add
+`tests/integration/test_golden_journeys.py` for approval, scheduling, memory
+and file delivery. Run the full integration partition before relying on the
+result. **The fixture clears application tables.** Only the test database gets
+`VEETBOT_TEST_DATABASE_DISPOSABLE=1`.
+
+The [prerequisite table](docs/plan/development-toolchain.md#tests-with-additional-prerequisites)
+covers Apple, media, live providers and reviewed release checks. Use
+`make check` in the appropriate sandbox as a fallback. For serial debugging,
+use `make check CHECK_JOBS=1 STATIC_TEST_WORKERS=0`. CI installs website
+dependencies cleanly. Force a clean local install with
 `WEBSITE_INSTALL_FORCE=1 make website-install`.
-
-Integration tests erase every application table in the database they use, so
-they run only against a scratch database the run marks disposable with
-`VEETBOT_TEST_DATABASE_DISPOSABLE=1`. Without that opt-in they skip and say
-why. Never set it for the development database from step 2: its URL is the same
-as CI's, so the opt-in is the only thing that tells them apart. With the
-database from step 2 running:
-
-```bash
-docker compose exec postgres createdb -U agent agent_scratch
-```
-
-```bash
-DATABASE_URL=postgresql+asyncpg://agent:agent@localhost:5432/agent_scratch make migrate
-```
-
-```bash
-DATABASE_URL=postgresql+asyncpg://agent:agent@localhost:5432/agent_scratch VEETBOT_TEST_DATABASE_DISPOSABLE=1 make test-integration
-```
-
-```bash
-docker compose exec postgres dropdb -U agent agent_scratch
-```
 
 ### Configuration and project conventions
 

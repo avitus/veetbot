@@ -972,12 +972,22 @@ and assignment probes preserve filtering before pagination. People reads disable
 LLVM JIT within their current transaction: compilation overhead is unsuitable for
 these short page queries. Server and persistent connection defaults are unchanged.
 
+For a broad current People query PostgreSQL first finds possible belief IDs.
+It sets aside a belief with a current, non-superseded first assignment unless
+some link could put it in the requested People scope. This shortcut ignores
+revised heads and assignments in the hidden dependency closure. Unlinked
+beliefs remain candidates. Indexed checks then apply the full identity rule
+to every surviving ID, including stale links and mixed-sensitivity assignments,
+before either sparse or semantic ranking limits. Historical knowledge and
+explicit ID lists use those checks directly. The shortlist grants no visibility
+and stores no state outside the statement.
+
 The opt-in synthetic integration case `tests/integration/test_people_load_m28.py`
 seeds the declared 10,000-person, 100,000-belief, one-million-participant-link load.
 It records first-read and warm p50/p95, query plans/buffers, index/storage sizes,
 and additional automatic-recall latency. First read after loading is explicitly
 not an evicted-cache measurement. Run it only against a disposable migrated
-database with `RUN_PEOPLE_LOAD_TESTS=1`; the integration fixture clears that
+database using `make test-people-load`. The integration fixture clears that
 database. This bounded read measurement alone does not establish import/Chat
 contention, provider cost, cold-cache behavior, or the complete performance gate.
 

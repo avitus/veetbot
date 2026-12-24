@@ -47,6 +47,7 @@ from agent_core.adapters.browser.csv_export import observe_csv_export
 from agent_core.adapters.browser.draft_confirmation import CONFIRM_DRAFT_SCRIPT
 from agent_core.adapters.browser.extraction import EXTRACTION_SCRIPT, extracted_observation
 from agent_core.adapters.browser.page_authentication import (
+    ACCOUNT_SIGN_IN_TEXT,
     AUTHENTICATION_SCRIPT,
     CREDENTIAL_VISIBLE_SCRIPT,
     NAMED_CHALLENGE_SCRIPT,
@@ -598,6 +599,7 @@ class PythonPlaywrightRuntime:
         self._disallowed_navigation = False
         self._evidence_loaded_at: float | None = None
         self._security_challenge_seen = False
+        self._account_heading_only = False
         self._document_loaded_at: float | None = None
         self._dismissed_beforeunload = False
         self._document_session: CDPSession | None = None
@@ -1233,6 +1235,8 @@ class PythonPlaywrightRuntime:
         *,
         on_stage: Callable[[BrowserVerificationStage], None] = ignore_verification_stage,
         challenge_deadline: float | None = None,
+        settle_seconds: float | None = None,
+        empty_session: bool = False,
     ) -> BrowserPageEvidence:
         """Load one page and report where it landed and whether it asks to sign in.
 
@@ -1245,10 +1249,17 @@ class PythonPlaywrightRuntime:
         ``on_stage`` hears each stage as it begins. The service's deadline
         arrives here as a cancellation, which cannot say where it landed, so
         the stage reported last is where an unfinished load stopped.
+
+        ``settle_seconds`` bounds every wait for the page's requests, counted from
+        its document. When it ends first the evidence says ``settled=False``, and
+        the caller must decide on what the page shows (ADR-0388). Without it the
+        wait has no bound here.
         """
         page = self._current_page()
         self._disallowed_navigation = False
         self._security_challenge_seen = False
+        self._account_heading_only = False
+        settled = True
         with _verification_requests(page) as wait_for_application:
             on_stage(BrowserVerificationStage.NAVIGATE)
             try:
@@ -1268,11 +1279,25 @@ class PythonPlaywrightRuntime:
             self._evidence_loaded_at = asyncio.get_running_loop().time()
             self._document_loaded_at = self._evidence_loaded_at
             on_stage(BrowserVerificationStage.IDLE)
-            with suppress(PlaywrightError):
-                await page.wait_for_load_state("networkidle", timeout=5_000)
+            settle_by = (
+                None if settle_seconds is None else self._evidence_loaded_at + settle_seconds
+            )
+            idle_ms = 5_000
+            if settle_by is not None:
+                left = settle_by - asyncio.get_running_loop().time()
+                idle_ms = min(idle_ms, int(left * 1000))
+            # Playwright reads zero as no limit, so a spent budget skips the wait.
+            if idle_ms > 0:
+                with suppress(PlaywrightError):
+                    await page.wait_for_load_state("networkidle", timeout=idle_ms)
             try:
                 on_stage(BrowserVerificationStage.INSPECT)
-                challenge_visible = await self._sign_in_challenge_visible(page)
+                # A public invitation cannot end the empty browser's wait
+                # for application requests. Configured sites get this wait
+                # too, but only generic controls continue polling afterward.
+                challenge_visible = await self._verification_challenge(
+                    page, wait_for_form=empty_session or challenge_deadline is not None
+                )
                 confirmed_path = (urlsplit(url).path or "/").removesuffix("/") or "/"
                 if self._on_confirmed_page(page, confirmed_path) and not challenge_visible:
                     # A challenge or a different path is already negative
@@ -1280,19 +1305,32 @@ class PythonPlaywrightRuntime:
                     # the signed-out control open. A possible positive result
                     # must still wait for its application's session decision.
                     on_stage(BrowserVerificationStage.SETTLE)
-                    await wait_for_application()
+                    if settle_by is None:
+                        await wait_for_application()
+                    else:
+                        try:
+                            async with asyncio.timeout_at(settle_by):
+                                await wait_for_application()
+                        except TimeoutError:
+                            settled = False
                     on_stage(BrowserVerificationStage.REINSPECT)
-                    challenge_visible = await self._sign_in_challenge_visible(page)
+                    challenge_visible = await self._verification_challenge(
+                        page, wait_for_form=challenge_deadline is not None
+                    )
                     if not challenge_visible and challenge_deadline is not None:
                         challenge_visible = await self._challenge_by(
-                            page, confirmed_path=confirmed_path, deadline=challenge_deadline
+                            page,
+                            confirmed_path=confirmed_path,
+                            deadline=challenge_deadline,
+                            wait_for_form=True,
                         )
             except (PlaywrightError, TimeoutError) as exc:
                 raise BrowserProviderError(
                     "tool.browser.provider_unavailable",
                     retryable=True,
                 ) from exc
-            return self._page_evidence_now(page, challenge_visible, self._evidence_loaded_at)
+            evidence = self._page_evidence_now(page, challenge_visible, self._evidence_loaded_at)
+            return evidence.model_copy(update={"settled": settled})
 
     def _page_evidence_now(
         self, page: Page, challenge_visible: bool, loaded_at: float | None
@@ -1302,6 +1340,7 @@ class PythonPlaywrightRuntime:
             on_allowed_origin=_origin_allowed(page.url, self._allowed_origins),
             path=(urlsplit(page.url).path or "/")[:4096],
             challenge_visible=challenge_visible,
+            account_heading_only=challenge_visible and self._account_heading_only,
             security_challenge_seen=self._security_challenge_seen,
             observed_seconds=0.0 if loaded_at is None else max(0.0, now - loaded_at),
         )
@@ -1346,7 +1385,13 @@ class PythonPlaywrightRuntime:
             current_path == confirmed_path or current_path.startswith(confirmed_path + "/")
         )
 
-    async def _challenge_by(self, page: Page, *, confirmed_path: str, deadline: float) -> bool:
+    async def _verification_challenge(self, page: Page, *, wait_for_form: bool) -> bool:
+        visible = await self._sign_in_challenge_visible(page)
+        return visible and not (wait_for_form and self._account_heading_only)
+
+    async def _challenge_by(
+        self, page: Page, *, confirmed_path: str, deadline: float, wait_for_form: bool = False
+    ) -> bool:
         """Whether a signed-out page asks to sign in by ``deadline`` (ADR-0297).
 
         Chase draws its framed form after its requests go quiet. Only the signed-out
@@ -1359,7 +1404,7 @@ class PythonPlaywrightRuntime:
             await asyncio.sleep(_CHALLENGE_POLL_SECONDS)
             # A page redrawing between polls is not an answer, so ask again.
             with suppress(PlaywrightError):
-                if await self._sign_in_challenge_visible(page):
+                if await self._verification_challenge(page, wait_for_form=wait_for_form):
                     return True
         return False
 
@@ -2159,6 +2204,7 @@ class PythonPlaywrightRuntime:
 
     async def _sign_in_challenge_visible(self, page: Page) -> bool:
         """Report a password, one-time-code, CAPTCHA, passkey, MFA, or consent prompt."""
+        self._account_heading_only = False
         headings = page.locator(SECURITY_CHALLENGE_HEADINGS)
         # Read the current matches together. Reacquiring a locator by index can
         # wait for navigation on every fragment change, even on the same document.
@@ -2187,7 +2233,13 @@ class PythonPlaywrightRuntime:
         prompts = page.locator(REMEMBERED_SIGN_IN_CONTROLS)
         if await prompts.evaluate_all(NAMED_CHALLENGE_SCRIPT, REMEMBERED_SIGN_IN_TEXT):
             return True
-        return await _credential_field_in_frame(page)
+        if await _credential_field_in_frame(page):
+            return True
+        # Check invitations last so a heading cannot mask a real credential prompt.
+        self._account_heading_only = bool(
+            await headings.evaluate_all(NAMED_CHALLENGE_SCRIPT, ACCOUNT_SIGN_IN_TEXT)
+        )
+        return self._account_heading_only
 
     async def authentication_status(self) -> BrowserAuthenticationStatus:
         page = self._current_page()

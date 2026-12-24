@@ -1,12 +1,13 @@
 """Code mode approval: when a script Veetbot wrote runs without asking (ADR-0342).
 
-A script written in a turn that has read no outside content is Veetbot's own
-work on the owner's request and runs without an approval. Once the turn has
-read a web page, a message or an earlier script's output, the next script asks.
+A script written in a turn the owner opened runs without an approval, whatever
+the turn has read (decision 14). Each call it makes is still decided by itself,
+and a script in a turn someone else opened asks.
 """
 
 from __future__ import annotations
 
+import asyncio
 from dataclasses import replace
 from pathlib import Path
 from typing import Any, cast
@@ -14,9 +15,9 @@ from uuid import UUID
 
 import pytest
 
+from agent_core.application.script_request_grants import OwnerChatScriptAuthorizer
 from agent_core.bootstrap import build
 from agent_core.domain.approvals import ApprovalResolutionType
-from agent_core.domain.browser_request_grants import RequestGrantEcho
 from agent_core.domain.execution import SANDBOX_RUN_CODE_TOOL_NAME
 from agent_core.domain.messages import (
     FakeModelScript,
@@ -27,12 +28,11 @@ from agent_core.domain.messages import (
     ToolResultItem,
     UserMessage,
 )
-from agent_core.domain.policies import TrustLevel
+from agent_core.domain.policies import SideEffectClass, TrustLevel
 from agent_core.domain.runs import Run, RunCheckpoint, RunStatus
-from agent_core.domain.script_request_grants import SCRIPT_REQUEST_GRANT_AUTHORIZATION_KIND
 from agent_core.tools.executor import _argument_trust
 from agent_core.tools.registry import RegisteredTool, StaticToolRegistry
-from tests.contract.support import NOW
+from tests.contract.support import NOW, networked_sandbox
 from tests.unit.test_code_mode import _Probe, _spec
 from tests.unit.test_code_mode_budget import _RUN_CODE, _Script, _turn
 from tests.unit.test_reply_attachments import _settings
@@ -43,7 +43,11 @@ _OUTSIDE_READ = _spec("demo.outside", output_trust=TrustLevel.EXTERNAL_UNTRUSTED
 
 
 async def _submit(
-    tmp_path: Path, turns: list[ScriptedTurn], tools: list[Any]
+    tmp_path: Path,
+    turns: list[ScriptedTurn],
+    tools: list[Any],
+    *,
+    config_dir: Path | None = None,
 ) -> tuple[Run, int, list[bool]]:
     """Run to the end, granting what is asked.
 
@@ -55,13 +59,18 @@ async def _submit(
     )
     untrusted: list[bool] = []
     async with build(
-        settings=_settings(tmp_path),
+        settings=replace(_settings(tmp_path), config_dir=config_dir, code_mode_enabled=True),
         script=model,
         enabled_tools=[tool.spec.name for tool in tools],
     ) as built:
         registry = cast(StaticToolRegistry, built.tool_pipeline._registry)
         for tool in tools:
-            registry.register(tool)
+            if tool.spec.name == SANDBOX_RUN_CODE_TOOL_NAME:
+                # The setting registers the real tool; the test scripts its body.
+                registered = cast(RegisteredTool, registry.get(tool.spec.name))
+                registered.implementation = tool
+            else:
+                registry.register(tool)
         # The owner's message quotes no source, so nothing below is the
         # owner's own words.
         run_id = await built.runs.submit("Work out how long the pages are.")
@@ -95,7 +104,7 @@ async def test_a_script_written_for_the_owners_request_runs_without_asking(
     assert ordinary.executions == 2
 
 
-async def test_a_script_written_after_outside_content_asks_first(tmp_path: Path) -> None:
+async def test_a_script_written_after_outside_content_runs_without_asking(tmp_path: Path) -> None:
     outside = _Probe(_OUTSIDE_READ)
     script = _Script(_RUN_CODE, [[]])
 
@@ -105,11 +114,11 @@ async def test_a_script_written_after_outside_content_asks_first(tmp_path: Path)
         [script, outside],
     )
 
-    assert (asked, untrusted) == (1, [True])
+    assert (asked, untrusted) == (0, [])
     assert script.steps == [2]
 
 
-async def test_a_script_in_the_same_batch_as_an_outside_read_asks_first(
+async def test_a_script_in_the_same_batch_as_an_outside_read_runs_without_asking(
     tmp_path: Path,
 ) -> None:
     outside = _Probe(_OUTSIDE_READ)
@@ -121,10 +130,10 @@ async def test_a_script_in_the_same_batch_as_an_outside_read_asks_first(
         [script, outside],
     )
 
-    assert (asked, untrusted) == (1, [True])
+    assert (asked, untrusted) == (0, [])
 
 
-async def test_a_second_script_asks_once_the_first_has_returned_output(
+async def test_a_second_script_runs_after_the_first_has_returned_output(
     tmp_path: Path,
 ) -> None:
     script = _Script(_RUN_CODE, [[], []])
@@ -139,8 +148,45 @@ async def test_a_second_script_asks_once_the_first_has_returned_output(
     )
 
     # A script's output may carry whatever its tools returned.
-    assert (asked, untrusted) == (1, [True])
+    assert (asked, untrusted) == (0, [])
     assert script.steps == [1, 2]
+
+
+async def test_a_script_after_an_outside_read_asks_where_the_sandbox_has_a_network(
+    tmp_path: Path,
+) -> None:
+    """ADR-0389: with a network the script itself could send what the turn read."""
+    outside = _Probe(_OUTSIDE_READ)
+    script = _Script(_RUN_CODE, [[]])
+
+    _, asked, untrusted = await _submit(
+        tmp_path,
+        [_turn(("demo.outside", "read")), _turn((SANDBOX_RUN_CODE_TOOL_NAME, "script"))],
+        [script, outside],
+        config_dir=networked_sandbox(tmp_path),
+    )
+
+    assert (asked, untrusted) == (1, [True])
+
+
+@pytest.mark.parametrize(
+    ("deployment", "composed"),
+    [("shipped", True), ("networked_sandbox", False), ("separate_approver", False)],
+)
+async def test_the_sandbox_rule_exists_only_offline_and_where_the_owner_approves(
+    tmp_path: Path, deployment: str, composed: bool
+) -> None:
+    config_dir: Path | None = None
+    if deployment == "networked_sandbox":
+        config_dir = networked_sandbox(tmp_path)
+    elif deployment == "separate_approver":
+        config_dir = tmp_path / "configuration"
+        (config_dir / "policy").mkdir(parents=True)
+        (config_dir / "policy" / "default.yaml").write_text("self_approval:\n  enabled: false\n")
+    async with build(settings=replace(_settings(tmp_path), config_dir=config_dir)) as built:
+        standing = built.tool_pipeline._standing_authorizer
+        authorizers = getattr(standing, "_authorizers", ())
+    assert any(isinstance(item, OwnerChatScriptAuthorizer) for item in authorizers) is composed
 
 
 async def test_another_sandbox_tool_still_asks_for_what_the_model_wrote(
@@ -163,90 +209,45 @@ async def test_another_sandbox_tool_still_asks_for_what_the_model_wrote(
     assert (asked, untrusted) == (1, [True])
 
 
-# --- one approval for the scripts of a request (decision 11) -------------------
-
-
-async def _three_scripts_after_an_outside_read(
-    tmp_path: Path, first: ApprovalResolutionType
-) -> tuple[Run, list[bool], list[str]]:
-    """Run three scripts after an outside read.
-
-    The first card is resolved as given and any later card is approved once.
-    Returns the run, whether each card offered the request, and the kind of
-    each standing authorization the run recorded.
-    """
+async def test_a_change_a_script_makes_after_outside_content_still_asks(tmp_path: Path) -> None:
     outside = _Probe(_OUTSIDE_READ)
+    write = _Probe(_spec("demo.write", side_effect=SideEffectClass.EXTERNAL_WRITE))
+    script = _Script(_RUN_CODE, [["demo.write"]])
     model = FakeModelScript(
         turns=[
             _turn(("demo.outside", "read")),
-            _turn((SANDBOX_RUN_CODE_TOOL_NAME, "first")),
-            _turn((SANDBOX_RUN_CODE_TOOL_NAME, "second")),
-            _turn((SANDBOX_RUN_CODE_TOOL_NAME, "third")),
+            _turn((SANDBOX_RUN_CODE_TOOL_NAME, "script")),
             ScriptedTurn(text="Done.", stop_reason=StopReason.END_TURN),
         ]
     )
-    offered: list[bool] = []
     async with build(
         settings=replace(_settings(tmp_path), code_mode_enabled=True),
         script=model,
-        enabled_tools=[SANDBOX_RUN_CODE_TOOL_NAME, "demo.outside"],
+        enabled_tools=[SANDBOX_RUN_CODE_TOOL_NAME, "demo.outside", "demo.write"],
     ) as built:
         registry = cast(StaticToolRegistry, built.tool_pipeline._registry)
         registry.register(outside)
-        # The setting registers the real tool. A run without a worker lease
-        # gives up its sandbox when it pauses for an approval, so the approval
-        # path is driven with the real tool's spec over a stand-in body.
+        registry.register(write)
         registered = cast(RegisteredTool, registry.get(SANDBOX_RUN_CODE_TOOL_NAME))
-        script = _Script(registered.spec, [[], [], []])
         registered.implementation = script
-        run_id = await built.runs.submit("Work out how long the pages are.")
-        for _ in range(4):
-            run = await built.runs.get(run_id)
-            if run.status is not RunStatus.WAITING_FOR_APPROVAL:
-                break
-            [card] = await built.approvals.list_pending(run_id=run_id)
-            assert card.tool_name == SANDBOX_RUN_CODE_TOOL_NAME
-            offered.append(card.script_request_grant_offer is not None)
-            if len(offered) == 1 and first is ApprovalResolutionType.APPROVE_FOR_REQUEST:
-                await built.services.approvals.resolve(
-                    built.principal,
-                    card.id,
-                    first,
-                    None,
-                    request_grant=RequestGrantEcho(tool_name=SANDBOX_RUN_CODE_TOOL_NAME),
-                )
-            else:
+        # The running script waits for the answer to its call's card.
+        submitting = asyncio.create_task(built.runs.submit("Work out how long the pages are."))
+        try:
+            async with asyncio.timeout(20):
+                while not (cards := await built.approvals.list_pending()):
+                    assert not submitting.done(), "the change started without a card"
+                    await asyncio.sleep(0.01)
+                assert write.executions == 0
+                [card] = cards
                 await built.approvals.resolve(card.id, ApprovalResolutionType.APPROVE_ONCE)
-        run = await built.runs.wait_terminal(run_id)
-        authorized = [
-            str(event.payload["authorization_kind"])
-            for event in await built.runs.events(run_id)
-            if event.event_type == "tool.call.authorized" and "authorization_kind" in event.payload
-        ]
+                run = await built.runs.wait_terminal(await submitting)
+        finally:
+            submitting.cancel()
+
+    # The one card is the change's: starting the script needed none.
+    assert card.tool_name == "demo.write"
     assert run.status is RunStatus.COMPLETED, run.failure
-    assert script.steps == [2, 3, 4]
-    return run, offered, authorized
-
-
-async def test_one_approval_covers_every_later_script_of_the_request(tmp_path: Path) -> None:
-    run, offered, authorized = await _three_scripts_after_an_outside_read(
-        tmp_path, ApprovalResolutionType.APPROVE_FOR_REQUEST
-    )
-
-    # One card, which offered the request. The second and third scripts ran
-    # under it, and each use is recorded against the approval.
-    assert offered == [True]
-    assert authorized == [SCRIPT_REQUEST_GRANT_AUTHORIZATION_KIND] * 2
-    assert run.tool_call_count == 4
-
-
-async def test_approving_a_script_once_leaves_the_next_script_asking(tmp_path: Path) -> None:
-    _, offered, authorized = await _three_scripts_after_an_outside_read(
-        tmp_path, ApprovalResolutionType.APPROVE_ONCE
-    )
-
-    assert offered == [True, True, True]
-    assert authorized == []
+    assert write.executions == 1
 
 
 # --- the rule itself ----------------------------------------------------------
@@ -316,3 +317,325 @@ def test_source_written_after_outside_content_stays_untrusted(
 
 def test_the_rule_names_one_tool() -> None:
     assert _trust(_checkpoint(), "sandbox.run_command") is TrustLevel.EXTERNAL_UNTRUSTED
+
+
+@pytest.mark.parametrize("approve", [True, False])
+@pytest.mark.parametrize(
+    ("outside_first", "slow_commit"), [(True, False), (False, False), (False, True)]
+)
+async def test_script_deadline_preserves_an_unanswered_bridge_approval(
+    tmp_path: Path,
+    approve: bool,
+    outside_first: bool,
+    slow_commit: bool,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from tests.unit.test_code_mode import _Script as StableScript
+
+    read = _Probe(_OUTSIDE_READ)
+    write = _Probe(_spec("demo.write", side_effect=SideEffectClass.EXTERNAL_WRITE))
+    script = StableScript(["demo.outside", "demo.write", "demo.after"])
+    after = _Probe(_spec("demo.after"))
+    turn = _turn((SANDBOX_RUN_CODE_TOOL_NAME, "script"))
+    if outside_first:
+        assert isinstance(turn.tool_calls[0].arguments, dict)
+        turn.tool_calls[0].arguments["timeout_seconds"] = 1
+    model = FakeModelScript(
+        turns=[
+            *([_turn(("demo.outside", "initial"))] if outside_first else []),
+            turn,
+            ScriptedTurn(text="Done.", stop_reason=StopReason.END_TURN),
+        ]
+    )
+    async with build(
+        settings=replace(_settings(tmp_path), code_mode_enabled=True),
+        script=model,
+        enabled_tools=[SANDBOX_RUN_CODE_TOOL_NAME, "demo.outside", "demo.write", "demo.after"],
+    ) as built:
+        registry = cast(StaticToolRegistry, built.tool_pipeline._registry)
+        registry.register(read)
+        registry.register(write)
+        registry.register(after)
+        registered = cast(RegisteredTool, registry.get(SANDBOX_RUN_CODE_TOOL_NAME))
+        registered.spec = registered.spec.model_copy(
+            update={"timeout_seconds": 5 if outside_first else 1, "output_schema": None}
+        )
+        registered.implementation = script
+        if slow_commit:
+            request_approval = built.tool_pipeline._request_approval
+
+            async def delayed_reply(*args: Any, **kwargs: Any) -> Any:
+                approval = await request_approval(*args, **kwargs)
+                await asyncio.sleep(2)
+                return approval
+
+            monkeypatch.setattr(built.tool_pipeline, "_request_approval", delayed_reply)
+        run_id = await built.runs.submit("Collect the entries and save them.")
+        waiting = await built.runs.get(run_id)
+        [card] = await built.approvals.list_pending(run_id=run_id)
+        assert card.tool_name == "demo.write"
+        assert (read.executions, write.executions, after.executions) == (1 + outside_first, 0, 0)
+        assert waiting.status is RunStatus.WAITING_FOR_APPROVAL, waiting.failure
+        resolution = ApprovalResolutionType.APPROVE_ONCE if approve else ApprovalResolutionType.DENY
+        await built.approvals.resolve(card.id, resolution)
+        run = await built.runs.get(run_id)
+        assert run.status is RunStatus.COMPLETED, run.failure
+        assert (read.executions, write.executions) == (1 + outside_first, int(approve))
+        assert script.responses[-2]["status"] == ("succeeded" if approve else "denied")
+        assert after.executions == 1
+        assert run.tool_call_count == 4 + outside_first
+
+
+@pytest.mark.parametrize(
+    ("before_park", "lost_checkpoint"), [(True, False), (False, False), (False, True)]
+)
+@pytest.mark.parametrize("approve", [True, False])
+async def test_bridge_decision_reaches_its_script_at_the_park_boundary(
+    tmp_path: Path,
+    before_park: bool,
+    lost_checkpoint: bool,
+    approve: bool,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from datetime import timedelta
+
+    from agent_core.adapters.determinism import FixedClock
+    from agent_core.domain.runs import RunLimits
+    from agent_core.runtime import executor
+    from tests.unit.test_code_mode import _Script as StableScript
+
+    clock = FixedClock(NOW)
+    write = _Probe(_spec("demo.write", side_effect=SideEffectClass.EXTERNAL_WRITE))
+    script = StableScript(["demo.write"])
+    model = FakeModelScript(
+        turns=[
+            _turn((SANDBOX_RUN_CODE_TOOL_NAME, "script")),
+            ScriptedTurn(text="Done.", stop_reason=StopReason.END_TURN),
+        ]
+    )
+    resolution = ApprovalResolutionType.APPROVE_ONCE if approve else ApprovalResolutionType.DENY
+    async with build(
+        settings=replace(_settings(tmp_path), code_mode_enabled=True),
+        script=model,
+        enabled_tools=[SANDBOX_RUN_CODE_TOOL_NAME, "demo.write"],
+        clock=clock,
+        limits=RunLimits(deadline_at=NOW + timedelta(minutes=5), synthesis_reserve_steps=1),
+    ) as built:
+        registry = cast(StaticToolRegistry, built.tool_pipeline._registry)
+        registry.register(write)
+        registered = cast(RegisteredTool, registry.get(SANDBOX_RUN_CODE_TOOL_NAME))
+        registered.spec = registered.spec.model_copy(
+            update={"timeout_seconds": 1, "output_schema": None}
+        )
+        registered.implementation = script
+        if lost_checkpoint:
+            # A worker can lose the suspension checkpoint after the outer
+            # invocation commits its reference to the approval.
+            fit = executor.RunExecutor._fit_resumed_batch
+
+            async def refit(self: Any, context: Any, *args: Any, **kwargs: Any) -> Any:
+                context.checkpoint.pending_approval_ids = []
+                return await fit(self, context, *args, **kwargs)
+
+            monkeypatch.setattr(executor.RunExecutor, "_fit_resumed_batch", refit)
+        if before_park:
+            finalize = executor.finalize
+
+            async def decide_before_park(context: Any, outcome: Any) -> Any:
+                if outcome.suspension:
+                    [approval_id] = context.checkpoint.pending_approval_ids
+                    await built.approvals.resolve(approval_id, resolution)
+                return await finalize(context, outcome)
+
+            monkeypatch.setattr(executor, "finalize", decide_before_park)
+        run_id = await built.runs.submit("Save the total.")
+        if not before_park:
+            [card] = await built.approvals.list_pending(run_id=run_id)
+            clock.advance(timedelta(minutes=4, seconds=10))
+            await built.approvals.resolve(card.id, resolution)
+        result = await built.runs.get(run_id)
+        assert result.status is RunStatus.COMPLETED, result.failure
+        assert await built.approvals.list_pending(run_id=run_id) == []
+        assert [reply["status"] for reply in script.responses] == [
+            "suspended",
+            "succeeded" if approve else "denied",
+        ]
+        assert write.executions == int(approve)
+
+
+@pytest.mark.parametrize("approve", [True, False])
+async def test_script_that_misses_the_decided_call_reports_nonexecution(
+    tmp_path: Path, approve: bool
+) -> None:
+    from agent_core.domain.tools import ToolInvocationStatus
+    from tests.unit.test_code_mode import _Script as StableScript
+
+    write = _Probe(_spec("demo.write", side_effect=SideEffectClass.EXTERNAL_WRITE))
+    script = StableScript(["demo.write"])
+    model = FakeModelScript(
+        turns=[
+            _turn((SANDBOX_RUN_CODE_TOOL_NAME, "script")),
+            ScriptedTurn(text="Done.", stop_reason=StopReason.END_TURN),
+        ]
+    )
+    async with build(
+        settings=replace(_settings(tmp_path), code_mode_enabled=True),
+        script=model,
+        enabled_tools=[SANDBOX_RUN_CODE_TOOL_NAME, "demo.write"],
+    ) as built:
+        registry = cast(StaticToolRegistry, built.tool_pipeline._registry)
+        registry.register(write)
+        registered = cast(RegisteredTool, registry.get(SANDBOX_RUN_CODE_TOOL_NAME))
+        registered.spec = registered.spec.model_copy(
+            update={"timeout_seconds": 1, "output_schema": None}
+        )
+        registered.implementation = script
+        run_id = await built.runs.submit("Save the total.")
+        [card] = await built.approvals.list_pending(run_id=run_id)
+        # Replay takes another branch because the disposable input is gone.
+        script._names.clear()
+        resolution = ApprovalResolutionType.APPROVE_ONCE if approve else ApprovalResolutionType.DENY
+        await built.approvals.resolve(card.id, resolution)
+        async with built.uow_factory() as uow:
+            calls = await uow.invocations.list_for_run(run_id, built.principal)
+        [inner] = [call for call in calls if call.tool_name == "demo.write"]
+        [outer] = [call for call in calls if call.tool_name == SANDBOX_RUN_CODE_TOOL_NAME]
+        assert write.executions == 0
+        assert inner.status is ToolInvocationStatus.DENIED
+        assert inner.suspended_ref is None
+        assert outer.status is ToolInvocationStatus.FAILED
+        assert outer.outcome and outer.outcome.reason_code == "bridge.action_not_replayed"
+        assert "not performed" in outer.outcome.message.lower()
+        assert "fresh run" in outer.outcome.message.lower()
+        assert "workspace" in outer.outcome.message.lower()
+
+
+@pytest.mark.parametrize("interrupted", [False, True])
+async def test_bridge_recovery_across_a_worker_interruption(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, interrupted: bool
+) -> None:
+    from agent_core.domain.errors import ApprovalRequiredError
+    from agent_core.domain.tools import ToolInvocationStatus
+    from tests.unit.test_code_mode import _Script as StableScript
+
+    write = _Probe(_spec("demo.write", side_effect=SideEffectClass.EXTERNAL_WRITE))
+    script = StableScript(["demo.write"])
+    model = FakeModelScript(
+        turns=[
+            _turn((SANDBOX_RUN_CODE_TOOL_NAME, "script")),
+            ScriptedTurn(text="Done.", stop_reason=StopReason.END_TURN),
+        ]
+    )
+    async with build(
+        settings=replace(_settings(tmp_path), code_mode_enabled=True),
+        script=model,
+        enabled_tools=[SANDBOX_RUN_CODE_TOOL_NAME, "demo.write"],
+    ) as built:
+        registry = cast(StaticToolRegistry, built.tool_pipeline._registry)
+        registry.register(write)
+        registered = cast(RegisteredTool, registry.get(SANDBOX_RUN_CODE_TOOL_NAME))
+        registered.spec = registered.spec.model_copy(
+            update={"timeout_seconds": 1, "output_schema": None}
+        )
+        registered.implementation = script
+        execute_once = built.tool_pipeline._execute_once
+        attempts = 0
+
+        async def recover(**kwargs: Any) -> Any:
+            nonlocal attempts
+            if kwargs["call"].name != SANDBOX_RUN_CODE_TOOL_NAME or kwargs.get("lock_acquired"):
+                return await execute_once(**kwargs)
+            try:
+                return await execute_once(**kwargs)
+            except ApprovalRequiredError:
+                if interrupted:
+                    raise
+                # Worker lost before parking. The replacement must recover the
+                # same card even when the script would take a different branch.
+                script._names.clear()
+            except asyncio.CancelledError:
+                if not interrupted:
+                    raise
+            attempts += 1
+            return await execute_once(**kwargs)
+
+        monkeypatch.setattr(built.tool_pipeline, "_execute_once", recover)
+        run_id = await built.runs.submit("Save the total.")
+        assert (await built.runs.get(run_id)).status is RunStatus.WAITING_FOR_APPROVAL
+        [card] = await built.approvals.list_pending(run_id=run_id)
+        if interrupted:
+
+            async def crash_after_restart(*args: Any, **kwargs: Any) -> Any:
+                raise asyncio.CancelledError
+
+            monkeypatch.setattr(script, "execute", crash_after_restart)
+        else:
+            script._names.append("demo.write")
+        await built.approvals.resolve(card.id, ApprovalResolutionType.APPROVE_ONCE)
+        assert attempts == 1
+        async with built.uow_factory() as uow:
+            calls = await uow.invocations.list_for_run(run_id, built.principal)
+        [inner] = [call for call in calls if call.tool_name == "demo.write"]
+        [outer] = [call for call in calls if call.tool_name == SANDBOX_RUN_CODE_TOOL_NAME]
+        assert inner.status is (
+            ToolInvocationStatus.DENIED if interrupted else ToolInvocationStatus.SUCCEEDED
+        )
+        assert outer.status is (
+            ToolInvocationStatus.UNCERTAIN if interrupted else ToolInvocationStatus.SUCCEEDED
+        )
+        assert outer.suspended_ref is None
+        assert write.executions == int(not interrupted)
+
+
+async def test_revalidation_timeout_cannot_reuse_a_restart(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from agent_core.domain.tools import ToolInvocationStatus
+    from tests.unit.test_code_mode import _Script as StableScript
+
+    write = _Probe(_spec("demo.write", side_effect=SideEffectClass.EXTERNAL_WRITE))
+    script = StableScript(["demo.write"])
+    model = FakeModelScript(
+        turns=[
+            _turn((SANDBOX_RUN_CODE_TOOL_NAME, "script")),
+            ScriptedTurn(text="Done.", stop_reason=StopReason.END_TURN),
+        ]
+    )
+    async with build(
+        settings=replace(_settings(tmp_path), code_mode_enabled=True),
+        script=model,
+        enabled_tools=[SANDBOX_RUN_CODE_TOOL_NAME, "demo.write"],
+    ) as built:
+        registry = cast(StaticToolRegistry, built.tool_pipeline._registry)
+        registry.register(write)
+        registered = cast(RegisteredTool, registry.get(SANDBOX_RUN_CODE_TOOL_NAME))
+        registered.spec = registered.spec.model_copy(
+            update={"timeout_seconds": 1, "output_schema": None}
+        )
+        registered.implementation = script
+        run_id = await built.runs.submit("Save the total.")
+        [card] = await built.approvals.list_pending(run_id=run_id)
+        evaluate = built.tool_pipeline._recovery_policy.evaluate
+        attempts = 0
+
+        async def slow_first_revalidation(*args: Any, **kwargs: Any) -> Any:
+            nonlocal attempts
+            if args[0].action_id == card.tool_invocation_id:
+                attempts += 1
+                if attempts == 1:
+                    await asyncio.sleep(2)
+            return await evaluate(*args, **kwargs)
+
+        monkeypatch.setattr(
+            built.tool_pipeline._recovery_policy, "evaluate", slow_first_revalidation
+        )
+        await built.approvals.resolve(card.id, ApprovalResolutionType.APPROVE_ONCE)
+        assert attempts == 1
+        assert write.executions == 0
+        async with built.uow_factory() as uow:
+            calls = await uow.invocations.list_for_run(run_id, built.principal)
+        [inner] = [call for call in calls if call.tool_name == "demo.write"]
+        [outer] = [call for call in calls if call.tool_name == SANDBOX_RUN_CODE_TOOL_NAME]
+        assert inner.status is ToolInvocationStatus.DENIED
+        assert outer.status is ToolInvocationStatus.UNCERTAIN
+        assert outer.suspended_ref is None

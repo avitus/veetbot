@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import secrets
 from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
@@ -1160,6 +1161,7 @@ async def test_hosted_lease_spans_the_run_attempt_and_closes_when_the_run_ends(
             run_id=UUID("00000000-0000-0000-0000-0000000000e9"),
             attempt_number=1,
             deadline_at=harness.clock.now() + timedelta(minutes=1),
+            acquisition_id=secrets.token_urlsafe(32),
         )
 
     # The next run starts from the state the finished run sealed.
@@ -1310,11 +1312,14 @@ async def test_task_grants_flag_off_composes_nothing(research: bool) -> None:
     from agent_core.application.browser_request_grants import BrowserRequestGrantAuthorizer
     from agent_core.application.browser_research import BrowserResearchAuthorizer
     from agent_core.application.owner_request_authorization import OwnerRequestAuthorizer
+    from agent_core.application.script_request_grants import OwnerChatScriptAuthorizer
 
     assert isinstance(standing, CompositeStandingAuthorizer)
     expected = [OwnerRequestAuthorizer, BrowserFollowConsentAuthorizer]
     if research:
         expected.extend([BrowserResearchAuthorizer, BrowserRequestGrantAuthorizer])
+    # ADR-0389: the offline sandbox's own rule rides on no browser flag.
+    expected.append(OwnerChatScriptAuthorizer)
     assert [type(authorizer) for authorizer in standing._authorizers] == expected
     assert not any(
         isinstance(authorizer, BrowserTaskGrantAuthorizer) for authorizer in standing._authorizers

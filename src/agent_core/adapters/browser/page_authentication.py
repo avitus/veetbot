@@ -11,6 +11,9 @@ SECURITY_CHALLENGE_TEXT = (
 )
 # textContent joins an icon label and a following <br> without whitespace.
 REMEMBERED_SIGN_IN_TEXT = r"sign\s+in\s+as\s+\S"
+# The first screen may ask for just an email or phone number. This is a login
+# prompt, distinct from a security interstitial during session verification.
+ACCOUNT_SIGN_IN_TEXT = r"^\s*sign\s+in\s+or\s+create\s+(?:an\s+)?account\s*$"
 SECURITY_CHALLENGE_HEADINGS = "h1,h2,h3,h4,h5,h6,[role=heading]"
 REMEMBERED_SIGN_IN_CONTROLS = "a,button,[role=link],[role=button]"
 
@@ -48,6 +51,7 @@ AUTHENTICATION_SCRIPT = (
     "() => {"
     + PAGE_TEXT_HELPERS
     + f"const securityText = new RegExp({json.dumps(SECURITY_CHALLENGE_TEXT)}, 'i');"
+    + f"const accountText = new RegExp({json.dumps(ACCOUNT_SIGN_IN_TEXT)}, 'i');"
     + f"const rememberedText = new RegExp({json.dumps(REMEMBERED_SIGN_IN_TEXT)}, 'i');"
     + f"const securityHeadings = {json.dumps(SECURITY_CHALLENGE_HEADINGS)};"
     + f"const rememberedControls = {json.dumps(REMEMBERED_SIGN_IN_CONTROLS)};"
@@ -88,7 +92,8 @@ AUTHENTICATION_SCRIPT = (
             const value = summary(node, 512, false, budget, false, true);
             scanned = 8192 - budget.remaining;
             namedChallenge = !value.text_truncated && (
-                node.matches(securityHeadings) && securityText.test(value.text)
+                node.matches(securityHeadings)
+                    && (securityText.test(value.text) || accountText.test(value.text))
                 || node.matches(rememberedControls) && rememberedText.test(value.text));
         }
         let context = null;

@@ -30,6 +30,28 @@ commands:
           paths:
             - ~/.cache/uv
 
+  install_media_tools:
+    steps:
+      - run:
+          name: Require the video fixture tools
+          command: |
+            # Jammy's 4.4 pair lacks per-stream fps_mode and MOV enable_drefs.
+            # Use the retained monthly x86-64 build only in these test jobs.
+            tools=$(mktemp -d)
+            build=ffmpeg-n8.1.3-1018-g945159fc5b-linux64-gpl-8.1
+            digest=3bd3f0fbc19de29dc1ab395ca8539cd4f202d6a95be6a7ff7a8e2ddb966f92da
+            curl --fail --silent --show-error --location --retry 3 --max-time 120 \
+              "https://github.com/FFmpeg-Builds/FFmpeg-Builds/releases/download/autobuild-2026-11-30-12-45/$build.tar.xz" \
+              --output "$tools/media.tar.xz"
+            echo "$digest  $tools/media.tar.xz" | sha256sum --check
+            tar -xJf "$tools/media.tar.xz" -C "$tools" --strip-components=2 "$build/bin/ffmpeg" "$build/bin/ffprobe"
+            export PATH="$tools:$PATH"
+            ffmpeg -version
+            ffprobe -version
+            ffmpeg -hide_banner -h full 2>&1 | grep -F -- '-fps_mode['
+            ffprobe -hide_banner -h demuxer=mov 2>&1 | grep -F -- '-enable_drefs'
+            printf 'export PATH="%s:$PATH"\n' "$tools" >> "$BASH_ENV"
+
   skip_verified_tree:
     # Halt a verification job whose identity already passed it, on any branch
     # (ADR-0114, ADR-0257). The identity is the source tree, so a merge that
@@ -203,6 +225,7 @@ jobs:
           command: |
             [[ "$CIRCLE_NODE_INDEX" != 3 ]] && exit 0
             make client-build
+      - install_media_tools
       - run:
           name: Static tests
           command: circleci testsuite run "static"
@@ -285,6 +308,7 @@ jobs:
       - run:
           name: Migrations
           command: make migrate
+      - install_media_tools
       - run:
           name: Integration tests
           command: circleci testsuite run "integration"
@@ -396,7 +420,7 @@ jobs:
       - checkout
       - skip_verified_tree:
           job: apple-ios-<< parameters.device >>
-          inputs: clients/apple Makefile .circleci/config.yml scripts/ios_ui_shard.py
+          inputs: clients/apple Makefile .circleci/config.yml scripts/ios_ui_shard.py tests/native_simulators.py
       - run:
           name: Apple client << parameters.device >> UI tests
           command: >-
@@ -404,6 +428,12 @@ jobs:
             IOS_UI_SHARD="$CIRCLE_NODE_INDEX/$CIRCLE_NODE_TOTAL"
             APPLE_TEST_RESULTS_DIR="$PWD/build/apple-test-results"
             make test-apple-ui-ios
+      - run:
+          name: Exercise iOS-only package cases once
+          command: |
+            if [[ "<< parameters.device >>" == iphone && "$CIRCLE_NODE_INDEX" == 0 ]]; then
+              APPLE_TEST_RESULTS_DIR="$PWD/build/apple-test-results" make test-apple-ios-package
+            fi
       - record_verified_tree:
           job: apple-ios-<< parameters.device >>
       - store_apple_test_results:
@@ -512,7 +542,11 @@ jobs:
       - install_uv
       - run:
           name: Live provider tests
+          environment:
+            PYTEST_ADDOPTS: "--junitxml=test-results/live/providers.xml"
           command: make test-live
+      - store_test_results:
+          path: test-results/live
 
   package-release:
     docker:

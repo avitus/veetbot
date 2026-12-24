@@ -89,10 +89,9 @@ silently-skipped test into an error. It matters more here than in most
 projects, because Section 20.4's live tests are defined by a marker and
 a missing marker means a test that quietly never runs.
 
-Three dependency groups, because Section 25 has three audiences: `dev`
+The three dependency groups serve the audiences in Section 25, with `dev`
 for someone editing the code, `test` for CI, and `docs` for the
-documentation build. `uv sync` installs the default set; `uv sync
---group test` is what job 1 installs.
+documentation build. CI installs the locked project through `make install`.
 
 ## Structured logging
 
@@ -233,7 +232,9 @@ browser-install   playwright install --with-deps chromium
 test-browser      required Chromium partition with content-free baseline
 test-integration  pytest -m "integration and not sandbox
                   and not browser_image"
-test-live         RUN_LIVE_MODEL_TESTS=1 pytest -m live
+test-live         three provider smokes and five synthetic recall decisions
+test-live-replay  five private local replays with the original captures
+test-people-load  controlled People benchmark on disposable PostgreSQL
 docs              mkdocs build --strict
 website-install   validated local reuse or npm ci; always npm ci in CI
 test-website      website-install, static export tests, and lint
@@ -299,13 +300,11 @@ install. Export builds, rendered-route tests, installer regressions, and lint
 still run every time. Dependency reuse assumes local package contents have not
 been manually modified; force an install when repairing such modifications.
 
-`make test` and `make test-fast` differ, and the difference is
-deliberate. `test` is what a developer runs when they want the whole
-suite that can run locally, including database integration but excluding live and browser-image tests;
-`test-fast` runs the Python static and contract partitions, while the required
-browser partition is a separate dependency of `check`. Naming them apart is what stops the
-integration suite from being quietly deleted from `check` the first
-time a laptop has no Docker.
+`make test` selects Python tests other than live and browser-image cases.
+It includes database integration and needs the disposable database.
+`make test-fast` runs the static and contract partitions. `make check`
+adds the required browser partition and the other checks above. Run
+`make test-integration` separately for the PostgreSQL partition.
 
 Integration tests use a disposable database, and a run must say so. The
 per-test fixture clears prior synthetic application records before migration
@@ -367,7 +366,11 @@ environment. Production is unaffected; its units read
 ### Local test sandboxes
 
 Development tests run inside a local VM or container. Apple package tests use
-`scripts/run_apple_ui_macos_vm.sh make test-apple`. For Apple UI tests, run the
+`scripts/run_apple_ui_macos_vm.sh make test-apple`. Run
+`scripts/run_apple_ui_macos_vm.sh make test-apple-ios-package` to exercise
+the iOS-specific Swift package branches on an iPhone simulator. The hosted
+iPhone job runs these suites on node zero after its UI shard.
+For Apple UI tests, run the
 platform targets sequentially inside the guest to avoid nesting Tart runners:
 
 ```sh
@@ -376,7 +379,8 @@ scripts/run_apple_ui_macos_vm.sh /bin/sh -c 'make test-apple-ui-macos && make te
 
 Linux Python, browser, website and Cockpit tests use
 `scripts/run_in_linux_container.sh <command>`. Its image includes the locked
-Python dependencies, Chromium/WebKit with Xvfb, Node/npm, Pandoc and the Docker CLI.
+Python dependencies, Chromium/WebKit with Xvfb, Node/npm, FFmpeg, FFprobe,
+Pandoc and the Docker CLI.
 Use a local Docker context backed by a dedicated test VM for Docker-dependent
 tests. Explicitly grant that runner access to the VM's Docker daemon:
 
@@ -410,6 +414,10 @@ VEETBOT_TEST_NETWORK="$test_network" VEETBOT_TEST_DATABASE_DISPOSABLE=1 \
 )
 ```
 
+To measure People recall, replace `make test-integration` in that isolated
+run with `make test-people-load`. Keep the VM idle during measurement.
+The target sets the load selector. It cannot authorize a database reset.
+
 The runner forwards the database variables only with a requested network and
 the exact disposable opt-in. The existing destructive-reset guard still checks
 that opt-in inside the container. A shared development or production database
@@ -417,15 +425,29 @@ must never be used for this workflow.
 
 ### Tests with additional prerequisites
 
+Review `pytest -rs` output alongside the [milestone census](../status/milestones.md#at-a-glance).
+A skip is a collected test whose prerequisites were missing. A placeholder
+has no executable check yet. A test outside normal discovery may still be
+run by a dedicated gate or platform job.
+
+The December 22 audit found no unconditional pytest skips or expected failures.
+The eleven source-recovery cases in `tests/contract/source_recovery_cases.py`
+run through both repository adapters. The twelve reviewed release cases below
+require explicit selection. The nightly and manual live jobs require eight passing cases.
+A skip, missing case, empty selection or provider error fails the job.
+Private captures are selected separately in the local Linux sandbox.
+
 | Tests | When they run |
 | --- | --- |
-| Provider and typed-judgment smokes in `tests/live` | Explicit `RUN_LIVE_MODEL_TESTS=1` and credentials for the selected provider. The recall replay also requires the private capture directory and its OpenAI key. |
+| Provider and typed-judgment smokes in `tests/live` | `make test-live` sets `RUN_LIVE_MODEL_TESTS=1` and requires all three providers. Five fictional scenarios exercise the same recall assertions as the private captures. See [live test setup](https://github.com/avitus/veetbot/blob/main/tests/live/README.md). |
 | Milestone 33 reviewed release (`tests/gates/general_memory_recall_m33.py`) | Select this file explicitly and supply `VEETBOT_M33_GATE_INPUTS`. Its twelve cases verify reviewed release evidence outside routine pytest discovery. |
+| Media decoding, camera timing, clip scoring and the PostgreSQL catalog-to-render journey | FFmpeg and FFprobe. Each static and integration node verifies the SHA-256 of the pinned Linux x86-64 FFmpeg 8.1 build and checks for per-stream frame timing and MOV external-reference controls before test discovery. Ubuntu 22.04’s 4.4 package lacks both options. |
+| Native stabilization round trip and process ownership | The round trip needs Final Cut Pro and FFmpeg on the editing Mac. The process check requires macOS process birth timestamps. Linux skips both. |
 | People representative-first-page load check | Disposable PostgreSQL and `RUN_PEOPLE_LOAD_TESTS=1`. |
 | PostgreSQL integration and real-browser tests | A disposable database or installed Chromium in their respective partitions. Skips count as missing browser evidence in the required lane. |
 | Native Email, Unsubscribe, Folders, and Cockpit acceptance | Xcode and the target device or VM. Six navigation cases check wide layouts and skip on an iPhone. Two hosted-board Swift tests require the built Cockpit runtime. The macOS CI job runs `make cockpit-runtime-build` before Swift tests, requires a nonempty manifest, and includes `cockpit` and the npm installer in its verification key. |
 | SVP credential persistence and deploy-identity calling permission checks | A non-root process that respects directory permissions. |
-| iOS-only branches of the Swift package tests (three composer Return-key cases, and the iOS side of a few layout and sign-in cases) | Never: the package tests run through `swift test` on macOS only, so `#if os(iOS)` unit code is not compiled in any lane. |
+| iOS-only branches of the Swift package tests | `make test-apple-ios-package` runs the composer, settings layout, device sign-in and Markdown suites on an iPhone. The macOS package suite and both simulator UI suites run separately. |
 | Owner procedure TLS floor check | An OpenSSL executable capable of serving the legacy TLS version under test. |
 | Duplicate and stale release-evidence fixtures | An artifact in the bundled evidence directory. A separate test requires a nonempty bundle. |
 
@@ -482,6 +504,17 @@ worker's evidence, so a parallel run meets the same gate. With
 Linux, CI included, runs them in place. A browser case collected on a Mac host
 skips, which this gate counts as unpassed. `test-browser-cases` writes no
 baseline report. `VEETBOT_BROWSER_ON_HOST=1` runs either on the Mac deliberately.
+
+The hosted media tools come from the [November 2026 monthly build](https://github.com/FFmpeg-Builds/FFmpeg-Builds/releases/tag/autobuild-2026-11-30-12-45).
+Refresh the release, filename and digest together before its two-year
+retention ends. The binaries stay in the test job's temporary directory.
+Client packages and production images do not include them.
+
+In a native ARM64 Linux sandbox, Chromium can crash on the 9,000-level
+nested DOM fixture with an 8 MiB process stack. If this happens, run
+`(ulimit -s 32768 && make test-browser)` inside the sandbox when its hard
+limit allows it. This confines the 32 MiB stack setting to the test run.
+Keep the full fixture and the 8,192-node traversal bound.
 
 `make check` includes `test-browser`, which depends on `browser-install`.
 Hosted CI runs a separate browser job and packaging depends on
@@ -659,6 +692,9 @@ iPad destinations run concurrently without rebuilding, each with
 `-collect-test-diagnostics never`: under Xcode 27 the simulator sysdiagnose
 that ends a run with a failed or skipped case is silent for its whole
 600-second timeout, which is also CircleCI's limit for a step without output.
+The Email and Unsubscribe native acceptance tests use the same option on
+both simulators. They keep the XCTest bundles and require every selected
+case to pass without skips or expected failures.
 Both simulators finish booting, concurrently under `xcrun simctl bootstatus -b`,
 before either run starts. Xcode 27.0's xcodebuild installs the runner about four
 seconds into a boot it starts itself without waiting for SpringBoard; two cold
@@ -775,7 +811,12 @@ job runs in the nightly workflow or when a manually triggered pipeline sets
 `run_live: true`, and its absence from the pull-request path is a fact rather
 than an omission — Section 20.4 already gates live tests behind
 `RUN_LIVE_MODEL_TESTS=1`. The `live-model` CircleCI context supplies provider
-credentials without placing them in the configuration file.
+credentials only to this project on `main`, with SSH reruns disabled.
+The job publishes JUnit results in `test-results/live`. It never mounts a
+private replay directory. For local runs the Linux runner forwards only the
+provider variables needed by the exact `make test-live` or
+`make test-live-replay` invocation. The latter also mounts the explicitly
+selected capture directory read-only.
 
 Three workflow-level facts complete the definition:
 

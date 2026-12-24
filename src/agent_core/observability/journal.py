@@ -103,17 +103,26 @@ def _event_name(row: dict[str, object]) -> str:
     if (
         row.get("logger") == "sqlalchemy.pool.impl.AsyncAdaptedQueuePool"
         and row.get("error_class") == "CancelledError"
-        and re.fullmatch(
-            r"Exception terminating connection <AdaptedConnection "
-            r"<asyncpg\.connection\.Connection object at 0x[0-9a-fA-F]+>>",
-            name,
+        and (
+            (
+                name == "Exception terminating connection"
+                and row.get("termination_adapter") == "asyncpg"
+            )
+            or re.fullmatch(
+                r"Exception terminating connection <AdaptedConnection "
+                r"<asyncpg\.connection\.Connection object at 0x[0-9a-fA-F]+>>",
+                name,
+            )
         )
     ):
         return "asyncpg_termination_cancelled"
     frames = row.get("error_frames")
     if (
-        row.get("logger") == "agent_core.tools.executor"
-        and name == "tool_execution_failed"
+        (row.get("logger"), name)
+        in (
+            ("agent_core.tools.executor", "tool_execution_failed"),
+            ("agent_core.mcp.runtime", "mcp_session_unavailable"),
+        )
         and row.get("error_class") == "MCPUnavailableError"
         and isinstance(frames, list)
     ):

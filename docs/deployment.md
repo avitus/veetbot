@@ -769,28 +769,26 @@ reports at its source.
 ### Browser profile service host prerequisites
 
 Reviewed site/account definitions are optional (ADR-0175). Set
-`BROWSER_PROFILE_VERIFICATION_FILE` in the host environment to an absolute private
-JSON file, owned by uid 65532 with mode 0600 and no symlink. The release validates
-that path before replacing containers and adds
+`BROWSER_PROFILE_VERIFICATION_FILE` in the host environment to an absolute
+private JSON file, owned by uid 65532 with mode 0600 and no symlink. The
+release validates that path before replacing containers and adds
 `deploy/docker-compose.browser-verification.yml` after the production overlay.
 Only the profile service receives this read-only file. The service rejects
-oversized or invalid catalogs at startup. Empty or unset host configuration keeps
-the existing differential verification; the overlay must then be omitted.
-Catalogs contain account identities and profile bindings: keep them outside Git,
-use synthetic identities in fixtures, and qualify both the authenticated and
-empty-session page before activation. A valid saved session must pass without a
-prompt; an expired or wrong-account session must stop before a lease is issued.
-Changing a bind-mounted file or this setting requires container recreation.
-Preserve the same overlay when manually recreating a configured service. Rolling
-application units back does not replace the browser-service container; an explicit
-browser-image rollback must preserve a catalog supported by that image or disable
-the catalog deliberately before recreation. Workers name each browser acquisition
-(ADR-0387); a browser image from before that refuses the name, and the worker asks
-that request again unnamed, so such a rollback keeps browsing working, and naming
-resumes without a worker restart once a newer image is back. Until the next release,
-a lease whose acquisition answer was lost then waits for its expiry, at most an
-hour, instead of being released; one whose answer arrived after its tool call gave
-up is closed by its reference.
+oversized or invalid catalogs at startup. Empty or unset host configuration
+keeps the existing differential verification; the overlay must then be omitted.
+Catalogs contain account identities and profile bindings: keep them outside
+Git, use synthetic identities in fixtures, and qualify both the authenticated
+and empty-session page before activation. A valid saved session must pass
+without a prompt; an expired or wrong-account session must stop before a lease
+is issued. Changing a bind-mounted file or this setting requires container
+recreation. Preserve the same overlay when manually recreating a configured
+service. Rolling application units back does not replace the browser-service
+container; an explicit browser-image rollback must preserve a catalog supported
+by that image or disable the catalog deliberately before recreation. Workers
+and the browser service share one lease contract (ADR-0387) with no
+compatibility for an older peer: a rollback past the release that changed that
+contract must restore both, since authenticated browsing fails while they
+differ.
 
 The reviewed morning X briefing has a separate default-off application switch,
 `BROWSER_FEED_WORKFLOW_ENABLED=1` (ADR-0176). Before enabling it in the application
@@ -804,6 +802,23 @@ observed personalized-feed evidence without scroll approvals. A feed that stays
 empty must report insufficient evidence. Clearing the switch disables recipe
 selection; an already suspended recipe fails closed instead of changing its
 definition. No production schedule or profile is rewritten by deployment.
+
+**Changing browser recipes.** Enabling or disabling `recheck_precondition`
+([ADR-0390](adr/0390-recheck-browser-action-preconditions.md)) or
+`recheck_branch` ([ADR-0391](adr/0391-recheck-browser-branches-before-actions.md))
+changes the recipe digest. Runs started under the previous digest cannot
+resume under the new one. The shipped catalog omits both fields.
+
+Before enabling either check, changing a definition or rolling back workers,
+stop new submissions for affected recipes, including scheduled submissions.
+Let outstanding runs finish on the matching version, including runs waiting
+for approval or sign-in. If the change cannot wait, cancel those runs and
+check the outcome of any dispatched action before starting a replacement.
+Upgrade all workers before enabling a check. Older workers reject even an
+explicit false value. On rollback restore the target workers and matching
+`runtime/browser-workflows.yaml` together. Never edit a checkpoint or
+replay a potentially completed action to bypass a binding conflict.
+Resume submissions once all workers use the intended catalog.
 
 The browser service mounts `/tmp` as a 512 MiB, memory-backed filesystem with
 `noexec,nosuid,nodev`, inside the container memory limit.
@@ -1564,6 +1579,27 @@ release cannot serve project-table requests while the schema is parked.
 
 ## Manual rollback
 
+Use this runbook even when selecting an older release. After stopping the
+writers, it checks whether the selected worker understands both saved script
+approval states, including cleanup after an interrupted replay. A worker that
+does not understand them cannot take over while a nonterminal run has either
+handoff. Let those runs finish on a compatible release and retry. The same
+check protects the fallback if publication fails after the switch. If it
+refuses the fallback, leave services stopped. The check runs before restoring
+any pointer or image, so a reboot cannot select an incompatible fallback.
+Check the selected application and both public pointers. Correct the original
+failure and rerun the block for the compatible target to finish publication.
+Do not clear markers, repeat approved actions, or assume that switching back
+can repair decisions an older worker already left unsettled.
+
+This block does not replace or check the browser-service container. A worker and
+a browser service from different sides of the release that dropped older lease
+peers (ADR-0387, amended 2026-12-20) cannot work together. When the target is on
+the other side, restore the matching browser-service image too, then open a page
+with a saved login before calling the rollback complete. A login change whose save
+was still outstanding across the switch is unconfirmed, even when cleanup reports
+no error, and that site may ask for a new sign-in.
+
 Schema-head equality is not enough for versioned JSONB discriminators: once any
 schedule revision has a `definition.cadence.kind` of `MONTHLY` or `YEARLY`, a
 release from before Milestone 20 cannot deserialize the database and is not a
@@ -1996,6 +2032,11 @@ rollback_on_exit() {
     if test -n "$abandoned_id"; then
       echo "Keep services stopped. Resume the recorded rollback and verify $target_id." >&2
       status=2
+    elif ! check_script_handoffs "$previous_target"; then
+      # A boot also starts workers from current. Keep the selected release
+      # and its matching images in place if the fallback cannot take over.
+      echo "Keep services stopped. Verify the selected release before retrying with compatible script handoff support." >&2
+      status=2
     else
       rm -f -- "$app_restore" "$docs_restore" "$website_restore"
       ln -s "$previous_target" "$app_restore"
@@ -2213,6 +2254,35 @@ rollback_query() (
     | tr -d '[:space:]'
 )
 
+# Run with all writers stopped, including on the failure path where errexit is off.
+check_script_handoffs() {
+  local release_path="$1" support pending
+  support="$(cd "$release_path" && timeout --kill-after=5s 30s "$release_path/.venv/bin/python" -I - <<'PYTHON'
+from agent_core.tools import executor
+
+supported = (
+    getattr(executor, "_BRIDGE_APPROVAL", None) == "bridge_approval"
+    and getattr(executor, "_BRIDGE_REPLAY", None) == "bridge_replay"
+)
+print("compatible" if supported else "incompatible")
+PYTHON
+  )" || { echo "Cannot verify script handoff support." >&2; return 1; }
+  case "$support" in
+    compatible) return 0 ;;
+    incompatible) ;;
+    *) echo "Unknown script handoff support." >&2; return 1 ;;
+  esac
+  pending="$(rollback_query "SELECT count(*) FROM tool_invocations i JOIN runs r ON r.id = i.run_id
+    WHERE r.status NOT IN ('COMPLETED', 'FAILED', 'CANCELLED')
+      AND i.status = 'RUNNING' AND i.suspended_kind IN ('bridge_approval', 'bridge_replay');")" || {
+    echo "Cannot check active script handoffs." >&2; return 1;
+  }
+  [[ "$pending" == 0 ]] || {
+    echo "Refusing this worker. Verify and drain script handoffs on a compatible release." >&2
+    return 1
+  }
+}
+
 # Test the target mapper before stopping services. Intermediate targets can
 # recognize the Direct messages tier while still exposing sends as reads.
 delivery_compatibility="$({
@@ -2320,6 +2390,7 @@ switch_application() {
       exit 0
     fi
   fi
+  check_script_handoffs "$target" || exit 1
   if test "$delivery_compatibility" = incompatible; then
     # Discovery can change on reconnect. An old mapper cannot safely admit even
     # a Read-only connection whose last recorded catalog showed no send method.

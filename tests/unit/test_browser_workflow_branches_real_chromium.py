@@ -26,15 +26,22 @@ from tests.unit.test_config import base_environment
 
 
 @pytest.mark.parametrize(
-    "initial,receipt,lost_response,expected",
+    "initial,receipt,lost_response,expected,target_state",
     [
-        ("Report ready", True, False, "verified"),
-        ("Summary ready", True, False, "verified"),
-        ("Report closed", True, False, "verified"),
-        ("Report closed", True, True, "verified"),
-        ("Report closed", False, False, "unverified"),
-        ("Pending", True, False, "unverified"),
-        ("Report ready<br>Report closed", True, False, "unverified"),
+        ("Report ready", True, False, "verified", None),
+        ("Summary ready", True, False, "verified", None),
+        ("Report closed", True, False, "verified", None),
+        ("Report closed", True, True, "verified", None),
+        ("Report closed", False, False, "unverified", None),
+        ("Pending", True, False, "unverified", None),
+        ("Report ready<br>Report closed", True, False, "unverified", None),
+        ("Report closed", True, False, "verified", "Report closed"),
+        ("Report closed", True, True, "verified", "Report closed"),
+        ("Report closed", True, False, "unverified", "Report ready"),
+        ("Report closed", True, False, "unverified", "Pending"),
+        ("Report closed", True, False, "unverified", "Report ready\nReport closed"),
+        ("Summary ready", True, False, "verified", "Summary ready"),
+        ("Summary ready", True, False, "unverified", "Report closed"),
     ],
 )
 async def test_rendered_branch_skips_or_approves_exactly_one_effect(
@@ -43,6 +50,7 @@ async def test_rendered_branch_skips_or_approves_exactly_one_effect(
     receipt: bool,
     lost_response: bool,
     expected: str,
+    target_state: str | None,
 ) -> None:
     effects: list[bool] = []
 
@@ -77,6 +85,8 @@ async def test_rendered_branch_skips_or_approves_exactly_one_effect(
             recipe["steps"][2]["name"] = "Never choose"
             recipe["steps"][1]["postcondition"]["evidence"]["text"] = "Summary ready"
             recipe["steps"][1]["branches"] = {"satisfied": 3, "failed": 4}
+        if target_state is not None:
+            recipe["steps"][-1]["recheck_branch"] = True
         monkeypatch.setattr(
             bootstrap,
             "load_config_document",
@@ -94,6 +104,12 @@ async def test_rendered_branch_skips_or_approves_exactly_one_effect(
 
             async def observe(self) -> BrowserObservation:
                 self.observation_count += 1
+                if self.observation_count == 2 and target_state is not None:
+                    await (
+                        runtime._current_page()
+                        .locator("#state")
+                        .evaluate("(node, text) => node.innerText = text", target_state)
+                    )
                 return await runtime.observe()
 
             async def act(
@@ -144,7 +160,10 @@ async def test_rendered_branch_skips_or_approves_exactly_one_effect(
             )
             run_id = await app.runs.submit("Read my saved report.", session.id)
             approvals = await app.approvals.list_pending(run_id=run_id)
-            needs_action = initial in {"Report closed", "Summary ready"}
+            needs_action = initial in {"Report closed", "Summary ready"} and target_state in {
+                None,
+                initial,
+            }
             assert len(approvals) == int(needs_action)
             assert not effects and not provider.actions
             if needs_action:
@@ -167,7 +186,15 @@ async def test_rendered_branch_skips_or_approves_exactly_one_effect(
             assert checkpoint is not None
             state = checkpoint.working_state["browser_workflow"]
             assert state["status"] == expected
-            if initial == "Summary ready":
+            if target_state is not None and not needs_action:
+                assert state["completed_steps"] == 2
+                assert (
+                    state["next_step"]
+                    == state["last_branch"]["next_step"]
+                    == len(recipe["steps"]) - 1
+                )
+                assert provider.observation_count == 2
+            elif initial == "Summary ready":
                 assert state["completed_steps"] == 3 and state["next_step"] == 4
             assert checkpoint.working_state["browser_workflow_report_only"]
             events = await app.runs.events(run_id)
