@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import hashlib
 import json
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager, nullcontext
 from typing import Any, cast
 
 from agent_core.domain.messages import TextPart
@@ -11,10 +13,15 @@ from agent_core.domain.tools import ToolExecutionContext, ToolFailure, ToolFailu
 from agent_core.ports.execution import WorkspaceHandle
 
 
-def workspace_from(context: ToolExecutionContext) -> WorkspaceHandle:
+@asynccontextmanager
+async def workspace_operation(context: ToolExecutionContext) -> AsyncIterator[WorkspaceHandle]:
+    """Keep data and metadata on one generation of a lease-backed workspace."""
     if context.workspace is None:
         raise RuntimeError("workspace collaborator is unavailable")
-    return cast(WorkspaceHandle, context.workspace)
+    workspace = cast(WorkspaceHandle, context.workspace)
+    pin = getattr(workspace, "pin_generation", None)
+    async with pin() if pin is not None else nullcontext(workspace) as target:
+        yield target
 
 
 def checksum(data: bytes) -> str:

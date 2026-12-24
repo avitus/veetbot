@@ -2285,7 +2285,12 @@ class ToolPipeline:
                         and inner.suspended_kind == "approval"
                         and inner.suspended_ref
                     ):
-                        bridge_approval = UUID(inner.suspended_ref)
+                        # A timeout in revalidation leaves the decided invocation
+                        # waiting. It cannot spend the same restart a second time.
+                        saved_id = UUID(inner.suspended_ref)
+                        if saved_id == replay_approval:
+                            continue
+                        bridge_approval = saved_id
                         break
         if (
             replay_approval is not None

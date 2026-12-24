@@ -583,3 +583,57 @@ async def test_bridge_recovery_across_a_worker_interruption(
         )
         assert outer.suspended_ref is None
         assert write.executions == int(not interrupted)
+
+
+async def test_revalidation_timeout_cannot_reuse_a_restart(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from agent_core.domain.tools import ToolInvocationStatus
+    from tests.unit.test_code_mode import _Script as StableScript
+
+    write = _Probe(_spec("demo.write", side_effect=SideEffectClass.EXTERNAL_WRITE))
+    script = StableScript(["demo.write"])
+    model = FakeModelScript(
+        turns=[
+            _turn((SANDBOX_RUN_CODE_TOOL_NAME, "script")),
+            ScriptedTurn(text="Done.", stop_reason=StopReason.END_TURN),
+        ]
+    )
+    async with build(
+        settings=replace(_settings(tmp_path), code_mode_enabled=True),
+        script=model,
+        enabled_tools=[SANDBOX_RUN_CODE_TOOL_NAME, "demo.write"],
+    ) as built:
+        registry = cast(StaticToolRegistry, built.tool_pipeline._registry)
+        registry.register(write)
+        registered = cast(RegisteredTool, registry.get(SANDBOX_RUN_CODE_TOOL_NAME))
+        registered.spec = registered.spec.model_copy(
+            update={"timeout_seconds": 1, "output_schema": None}
+        )
+        registered.implementation = script
+        run_id = await built.runs.submit("Save the total.")
+        [card] = await built.approvals.list_pending(run_id=run_id)
+        evaluate = built.tool_pipeline._recovery_policy.evaluate
+        attempts = 0
+
+        async def slow_first_revalidation(*args: Any, **kwargs: Any) -> Any:
+            nonlocal attempts
+            if args[0].action_id == card.tool_invocation_id:
+                attempts += 1
+                if attempts == 1:
+                    await asyncio.sleep(2)
+            return await evaluate(*args, **kwargs)
+
+        monkeypatch.setattr(
+            built.tool_pipeline._recovery_policy, "evaluate", slow_first_revalidation
+        )
+        await built.approvals.resolve(card.id, ApprovalResolutionType.APPROVE_ONCE)
+        assert attempts == 1
+        assert write.executions == 0
+        async with built.uow_factory() as uow:
+            calls = await uow.invocations.list_for_run(run_id, built.principal)
+        [inner] = [call for call in calls if call.tool_name == "demo.write"]
+        [outer] = [call for call in calls if call.tool_name == SANDBOX_RUN_CODE_TOOL_NAME]
+        assert inner.status is ToolInvocationStatus.DENIED
+        assert outer.status is ToolInvocationStatus.UNCERTAIN
+        assert outer.suspended_ref is None

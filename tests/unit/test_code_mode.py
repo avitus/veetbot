@@ -731,3 +731,40 @@ async def test_expired_generation_rejects_a_sibling_until_the_reader_leaves(tmp_
             assert await reader.read("note") == b"old"
         with pytest.raises(FileNotFoundError):
             await workspace.read("note")
+
+
+@pytest.mark.parametrize("listing", [False, True])
+async def test_workspace_provenance_follows_the_read_generation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, listing: bool
+) -> None:
+    from datetime import timedelta
+
+    from agent_core.adapters.determinism import FixedClock
+    from agent_core.tools.workspace.list_files import WorkspaceListFilesTool
+    from agent_core.tools.workspace.read_text import WorkspaceReadTextTool
+    from tests.contract.support import NOW, tool_context
+
+    clock = FixedClock(NOW)
+    async with build(settings=_settings(tmp_path), clock=clock) as built:
+        workspace = built.sandbox.for_run("tenant-a", UUID(int=37), 1)
+        await workspace.write("notes/one", b"first")
+        await workspace.write("notes/two", b"second")
+        async with workspace.pin_generation() as original:
+            operation = "listdir" if listing else "read_bounded"
+            collect = getattr(original, operation)
+
+            async def expire_after_collection(*args: Any, **kwargs: Any) -> Any:
+                data = await collect(*args, **kwargs)
+                clock.advance(timedelta(seconds=300))
+                return data
+
+            monkeypatch.setattr(original, operation, expire_after_collection)
+        context = replace(tool_context(), workspace=workspace)
+        if listing:
+            result = await WorkspaceListFilesTool().execute({"path": "notes"}, context)
+        else:
+            result = await WorkspaceReadTextTool().execute({"path": "notes/one"}, context)
+        assert result.ok
+        assert result.output_trust is TrustLevel.INTERNAL_TOOL
+        with pytest.raises(FileNotFoundError):
+            await workspace.read("notes/one")
