@@ -2731,8 +2731,12 @@ the clipping ancestors spends the row budget. If the walk runs out of visits,
 omit the unchecked article and set `row_scan_limit_reached`. Per-article text and
 link walks each inspect at most 256 nodes. Excerpts retain 256 characters and
 explicit truncation; incomplete or ambiguous link walks supply no link. Hidden,
-editable, nested-article and frame content is excluded. Links must be public
-HTTPS on the document origin, without credentials, query or fragment. They are
+editable, nested-article and frame content is excluded. The excerpt also
+omits the contents of `time` elements inside article anchors, even when
+the anchor loses its `href`. The separate timestamp-link scan still returns
+eligible URLs. Dates in prose outside anchors remain part of the excerpt.
+Links must use public HTTPS on the document origin and contain no credentials,
+query or fragment. They are
 resolved against the anchor's document base before checking the origin and
 comparing destinations. Visible timestamp links must agree on one eligible
 URL. A blank or rejected destination, including an empty query or fragment,
@@ -2753,7 +2757,9 @@ first call also acquires and verifies the signed-in browser, which can leave the
 page load too little of its allowance. A repeat joins the browser the call
 before it was starting (ADR-0387). Exhausted startup recovery stays final.
 The empty home shell cannot complete collection. Only an extraction with no
-usable excerpts can spend an empty-window retry. A linked post counts as
+usable excerpts can spend an empty-window retry. A window of timestamp links
+alone uses this retry while post bodies load. Changing the age label on an
+unlinked article cannot make the same excerpt new. A linked post counts as
 progress only when its post ID is new, even if its timestamp or text changes.
 An unlinked article (an ad, or an incomplete or ambiguous link walk) can
 justify scrolling past it when its excerpt has not appeared before. Retain

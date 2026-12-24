@@ -47,6 +47,41 @@ async def test_article_extraction_pairs_visible_excerpt_with_its_timestamp_link(
         assert "CANARY" not in str(result.structured["extraction"])
 
 
+async def test_article_timestamp_is_link_evidence_but_not_an_excerpt() -> None:
+    async def home(request: Request) -> Response:
+        del request
+        return html(
+            '<main><article><a href="/author/status/1"><time>1m</time></a></article>'
+            '<article><a href="/author/status/2"><span><time><b>2m</b></time></span></a>'
+            '<p>Meet at <time>noon</time> by the <a href="/park">park</a></p></article>'
+            '<article><a href="/author/status/3"><time>'
+            + "X" * 256
+            + "</time></a>Body still fits</article></main>"
+        )
+
+    async with browsing([Route("/", home)]) as (site, runtime):
+        first = await runtime.navigate(site.url("/"))
+        observed = await runtime.extract(
+            BrowserExtractionRequest(
+                expected_revision=first.revision,
+                kind="articles",
+                fields=[
+                    BrowserExtractionField(name="excerpt", column=0, type="string"),
+                    BrowserExtractionField(name="url", column=1, type="string"),
+                ],
+                row_limit=3,
+            )
+        )
+        assert observed.extraction is not None
+        empty, prose, long_time = observed.extraction.rows
+        assert empty.cells[0].status == "missing" and not empty.schema_valid
+        assert empty.cells[1].value == site.url("/author/status/1")
+        assert prose.cells[0].value == "Meet at noon by the park"
+        assert prose.cells[1].value == site.url("/author/status/2")
+        assert long_time.cells[0].value == "Body still fits"
+        assert long_time.cells[1].value == site.url("/author/status/3")
+
+
 @pytest.mark.parametrize(
     "content",
     [
@@ -290,7 +325,19 @@ async def test_incomplete_article_link_scan_cannot_claim_a_unique_permalink() ->
 
 @pytest.mark.parametrize(
     "mode",
-    ["delayed", "unlinked", "changing_time", "lost", "lost_stale", "foreign_base", "clipped"],
+    [
+        "delayed",
+        "unlinked",
+        "changing_time",
+        "unlinked_age",
+        "lost_link_age",
+        "timestamps_only",
+        "late_body",
+        "lost",
+        "lost_stale",
+        "foreign_base",
+        "clipped",
+    ],
 )
 async def test_real_personal_feed_workflow_reads_scrolls_and_finishes_without_writes(
     mode: str,
@@ -342,8 +389,19 @@ async def test_real_personal_feed_workflow_reads_scrolls_and_finishes_without_wr
             for i in range(3)
         )
         posts = f'<div style="height:0;overflow:hidden">{hidden}</div>' + posts
-    if mode in {"unlinked", "changing_time"}:
-        link = '<a href="/author/status/123"><time>1m</time></a>' if mode == "changing_time" else ""
+    loaded_posts = posts
+    if mode in {"timestamps_only", "late_body"}:
+        posts = "".join(
+            f'<article style="height:260px"><a href="/author/status/{100 + i}">'
+            f"<time>{i + 1}h</time></a></article>"
+            for i in range(16)
+        )
+    if mode in {"unlinked", "changing_time", "unlinked_age", "lost_link_age"}:
+        link = '<a href="/author/status/123"><time>1m</time></a>'
+        if mode == "unlinked":
+            link = ""
+        if mode == "unlinked_age":
+            link = '<a href="/other"><time>1m</time></a>'
         posts = f'<article style="height:5000px">A tall post{link}</article>'
 
     async def home(request: Request) -> Response:
@@ -386,13 +444,25 @@ async def test_real_personal_feed_workflow_reads_scrolls_and_finishes_without_wr
             async def observe(self) -> BrowserObservation:
                 if self.actions:
                     self.reads_after_scroll += 1
+                if mode == "late_body" and self.reads == 1:
+                    await (
+                        runtime._current_page()
+                        .locator("#posts")
+                        .evaluate("(node, posts) => node.innerHTML = posts", loaded_posts)
+                    )
                 return await runtime.observe()
 
             async def extract(self, request: BrowserExtractionRequest) -> BrowserObservation:
                 self.reads += 1
                 if mode == "lost_stale" and self.actions:
                     await runtime.observe()  # Retire the requested revision before extraction.
-                if mode == "changing_time" and self.actions:
+                if mode == "lost_link_age" and self.actions:
+                    await (
+                        runtime._current_page()
+                        .locator("article a")
+                        .evaluate("node => node.removeAttribute('href')")
+                    )
+                if mode in {"changing_time", "unlinked_age", "lost_link_age"} and self.actions:
                     await (
                         runtime._current_page()
                         .locator("time")
@@ -422,10 +492,13 @@ async def test_real_personal_feed_workflow_reads_scrolls_and_finishes_without_wr
                 assert result.status is RunStatus.COMPLETED
                 assert checkpoint is not None
                 state = checkpoint.working_state["browser_workflow"]
-                if mode in {"delayed", "clipped"}:
+                if mode in {"delayed", "clipped", "late_body"}:
                     assert state["status"] == "verified", state.get("feed")
                     assert len(state["feed"]["post_ids"]) >= 6
                     assert 1 <= len(provider.actions) <= 3
+                    if mode == "late_body":
+                        assert state["feed"]["retries"] == 1
+                        assert "Inference serving costs" in captured[0].model_dump_json()
                     if mode == "clipped":
                         assert state["feed"]["post_ids"][:3] == ["100", "101", "102"]
                         assert "CLIPPED_CANARY" not in captured[0].model_dump_json()
@@ -441,9 +514,17 @@ async def test_real_personal_feed_workflow_reads_scrolls_and_finishes_without_wr
                     assert state["feed"]["post_ids"] == []
                     assert state["feed"]["evidence_call_ids"] == []
                     assert 1 <= len(provider.actions) <= 3
+                elif mode == "timestamps_only":
+                    assert state["status"] == "insufficient_evidence"
+                    assert state["feed"]["post_ids"] == []
+                    assert state["feed"]["evidence_call_ids"] == []
+                    assert not provider.actions
+                    assert state["feed"]["retries"] == 6
                 else:
                     assert state["status"] == "insufficient_evidence"
-                    assert state["feed"]["post_ids"] == (["123"] if mode == "changing_time" else [])
+                    assert state["feed"]["post_ids"] == (
+                        ["123"] if mode in {"changing_time", "lost_link_age"} else []
+                    )
                     assert provider.reads == 2
                     assert len(provider.actions) == 1
                     assert state["feed"]["retries"] == 0
