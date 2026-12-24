@@ -1792,6 +1792,11 @@ approval resolves, the script is **re-executed from the beginning** and every
 call before the approval point hits deduplication and returns its recorded
 outcome. So the script pays for the approval wait once in wall-clock time and
 never in duplicated effects, subject to the determinism caveat above.
+If a restarted script misses the decided call, the pipeline closes the
+still-waiting invocation as denied with `bridge.action_not_replayed`.
+The call was not performed. Its decision cannot authorize a different call.
+The script reports the missed action unless another suspension intervenes
+or an uncertain outcome must be preserved.
 
 Budget accounting follows ADR-0015 point 3: an orchestration-only turn refunds
 the step and model-call budget, and the underlying calls are capped

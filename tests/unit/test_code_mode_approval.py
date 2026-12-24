@@ -445,3 +445,48 @@ async def test_bridge_decision_reaches_its_script_at_the_park_boundary(
             "succeeded" if approve else "denied",
         ]
         assert write.executions == int(approve)
+
+
+@pytest.mark.parametrize("approve", [True, False])
+async def test_script_that_misses_the_decided_call_reports_nonexecution(
+    tmp_path: Path, approve: bool
+) -> None:
+    from agent_core.domain.tools import ToolInvocationStatus
+    from tests.unit.test_code_mode import _Script as StableScript
+
+    write = _Probe(_spec("demo.write", side_effect=SideEffectClass.EXTERNAL_WRITE))
+    script = StableScript(["demo.write"])
+    model = FakeModelScript(
+        turns=[
+            _turn((SANDBOX_RUN_CODE_TOOL_NAME, "script")),
+            ScriptedTurn(text="Done.", stop_reason=StopReason.END_TURN),
+        ]
+    )
+    async with build(
+        settings=replace(_settings(tmp_path), code_mode_enabled=True),
+        script=model,
+        enabled_tools=[SANDBOX_RUN_CODE_TOOL_NAME, "demo.write"],
+    ) as built:
+        registry = cast(StaticToolRegistry, built.tool_pipeline._registry)
+        registry.register(write)
+        registered = cast(RegisteredTool, registry.get(SANDBOX_RUN_CODE_TOOL_NAME))
+        registered.spec = registered.spec.model_copy(
+            update={"timeout_seconds": 1, "output_schema": None}
+        )
+        registered.implementation = script
+        run_id = await built.runs.submit("Save the total.")
+        [card] = await built.approvals.list_pending(run_id=run_id)
+        # Replay takes another branch because the disposable input is gone.
+        script._names.clear()
+        resolution = ApprovalResolutionType.APPROVE_ONCE if approve else ApprovalResolutionType.DENY
+        await built.approvals.resolve(card.id, resolution)
+        async with built.uow_factory() as uow:
+            calls = await uow.invocations.list_for_run(run_id, built.principal)
+        [inner] = [call for call in calls if call.tool_name == "demo.write"]
+        [outer] = [call for call in calls if call.tool_name == SANDBOX_RUN_CODE_TOOL_NAME]
+        assert write.executions == 0
+        assert inner.status is ToolInvocationStatus.DENIED
+        assert inner.suspended_ref is None
+        assert outer.status is ToolInvocationStatus.FAILED
+        assert outer.outcome and outer.outcome.reason_code == "bridge.action_not_replayed"
+        assert "not performed" in outer.outcome.message.lower()

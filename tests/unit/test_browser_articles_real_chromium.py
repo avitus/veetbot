@@ -528,3 +528,29 @@ async def test_reflected_pane_clips_at_the_transformed_padding_edge(
         )
         assert observed.extraction is not None
         assert [row.cells[0].text for row in observed.extraction.rows] == ["Yes"]
+
+
+@pytest.mark.parametrize("display", ["contents", "inline"])
+@pytest.mark.parametrize("reflection", ["transform:scaleY(-1)", "scale:1 -1"])
+async def test_boxless_transform_cannot_reflect_an_article_clip(
+    display: str, reflection: str
+) -> None:
+    async def home(request: Request) -> Response:
+        del request
+        return html(
+            f'<main><div style="display:{display};{reflection}">'
+            '<div style="height:80px;overflow:hidden;border-top:24px solid">'
+            '<article style="height:20px;margin-top:60px">Yes</article></div></div></main>'
+        )
+
+    async with browsing([Route("/", home)]) as (site, runtime):
+        first = await runtime.navigate(site.url("/"))
+        observed = await runtime.extract(
+            BrowserExtractionRequest(
+                expected_revision=first.revision,
+                kind="articles",
+                fields=[BrowserExtractionField(name="excerpt", column=0, type="string")],
+            )
+        )
+        assert observed.extraction is not None
+        assert [row.cells[0].text for row in observed.extraction.rows] == ["Yes"]

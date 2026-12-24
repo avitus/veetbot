@@ -210,8 +210,12 @@ EXTRACTION_SCRIPT = (
         }
         // Bounding rectangles lose the orientation of a reflected pane. Accumulate
         // transforms from the outside in, including non-clipping ancestors.
-        let axes = new DOMMatrix();
+        const axes = new DOMMatrix();
         for (const {parent, style, applies} of ancestors.reverse()) {
+            // Boxless and non-replaced inline wrappers cannot transform their children.
+            if (style.display === 'contents' || style.display === 'inline'
+                || style.display === 'table-column' || style.display === 'table-column-group')
+                continue;
             if (style.scale !== 'none') {
                 const [sx, sy = sx] = style.scale.split(' ').map(Number);
                 axes.scaleSelf(sx, sy);
@@ -222,8 +226,7 @@ EXTRACTION_SCRIPT = (
             if (parent === document.body && root.overflowX === 'visible'
                 && root.overflowY === 'visible' && root.contain === 'none'
                 && style.contain === 'none') continue;
-            if (style.display === 'contents' || style.display === 'inline'
-                || style.overflowX === 'visible' && style.overflowY === 'visible') continue;
+            if (style.overflowX === 'visible' && style.overflowY === 'visible') continue;
             const bounds = parent.getBoundingClientRect();
             const margin = parseFloat(style.overflowClipMargin) || 0;
             // Client dimensions exclude borders and scrollbars. Compare in viewport pixels.

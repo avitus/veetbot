@@ -297,6 +297,9 @@ regardless of what it is doing.
 If the run lease is still live, the next operation retires the expired
 handle under the provisioning lock and obtains a fresh, empty workspace.
 This neither extends the old deadline nor retries a dispatched command.
+The existence probe and write in `workspace.write_text` use one handle.
+If that workspace disappears mid-write, the operation can fail without
+silently switching to a new workspace and reporting stale creation metadata.
 
 ### `ExecutionCommand`
 
@@ -1823,7 +1826,7 @@ build failure.
 Two process-local transports run through the same proxy code under one rule
 that is not the operator allowlist: `CONNECT` only, port 443 only, a public
 hostname shape, one resolution with every resolved address checked against
-the non-configurable denylist (sandbox-isolation.md:892-906), and a dial to
+the non-configurable denylist (sandbox-isolation.md:895-909), and a dial to
 the checked address. [ADR-0098](../adr/0098-automatic-browser-site-resources.md)
 introduced the first for browser page resources.
 [ADR-0112](../adr/0112-milestone-31-email-unsubscribe.md) adds the second for

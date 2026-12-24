@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import secrets
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
-from contextlib import asynccontextmanager, suppress
+from contextlib import AbstractAsyncContextManager, asynccontextmanager, suppress
 from pathlib import PurePosixPath
 from typing import Protocol, cast
 from uuid import UUID
@@ -75,41 +75,33 @@ class LeaseWorkspaceHandle:
 
         return self.root.joinpath(*validated_workspace_components(path))
 
+    def pin_generation(self) -> AbstractAsyncContextManager[WorkspaceHandle]:
+        """Keep a compound operation on one workspace even across lease renewal."""
+        return self._manager.workspace_operation(self._tenant_id, self._run_id, self._lease_epoch)
+
     async def read(self, path: str) -> bytes:
-        async with self._manager.workspace_operation(
-            self._tenant_id, self._run_id, self._lease_epoch
-        ) as workspace:
+        async with self.pin_generation() as workspace:
             return await workspace.read(path)
 
     async def read_bounded(self, path: str, maximum_bytes: int) -> bytes:
-        async with self._manager.workspace_operation(
-            self._tenant_id, self._run_id, self._lease_epoch
-        ) as workspace:
+        async with self.pin_generation() as workspace:
             return await workspace.read_bounded(path, maximum_bytes)
 
     async def stream(self, path: str, maximum_bytes: int) -> AsyncIterator[bytes]:
-        async with self._manager.workspace_operation(
-            self._tenant_id, self._run_id, self._lease_epoch
-        ) as workspace:
+        async with self.pin_generation() as workspace:
             async for chunk in workspace.stream(path, maximum_bytes):
                 yield chunk
 
     async def write(self, path: str, data: bytes) -> None:
-        async with self._manager.workspace_operation(
-            self._tenant_id, self._run_id, self._lease_epoch
-        ) as workspace:
+        async with self.pin_generation() as workspace:
             await workspace.write(path, data)
 
     async def listdir(self, path: str, *, recursive: bool = False) -> tuple[WorkspaceEntry, ...]:
-        async with self._manager.workspace_operation(
-            self._tenant_id, self._run_id, self._lease_epoch
-        ) as workspace:
+        async with self.pin_generation() as workspace:
             return tuple(await workspace.listdir(path, recursive=recursive))
 
     async def provenance(self, path: str) -> WorkspaceProvenance:
-        async with self._manager.workspace_operation(
-            self._tenant_id, self._run_id, self._lease_epoch
-        ) as workspace:
+        async with self.pin_generation() as workspace:
             return await workspace.provenance(path)
 
 

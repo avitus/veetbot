@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from contextlib import nullcontext
 from typing import Any
 
 from agent_core.domain.errors import WorkspaceEscape, WorkspaceReadLimitExceededError
@@ -56,21 +57,19 @@ class WorkspaceWriteTextTool:
         path = str(arguments["path"])
         data = str(arguments["content"]).encode("utf-8", errors="strict")
         workspace = workspace_from(context)
+        # Direct workspace handles already name one generation. A lease handle
+        # must select its generation only once for the probe and the write.
+        pin = getattr(workspace, "pin_generation", None)
         try:
-            await workspace.read_bounded(path, 0)
-            created = False
-        except WorkspaceReadLimitExceededError:
-            created = False
-        except FileNotFoundError:
-            created = True
-        except (WorkspaceEscape, IsADirectoryError):
-            return failure(
-                ToolFailureKind.INVALID_ARGUMENTS,
-                "tool.arguments_invalid",
-                "workspace path is not a writable file",
-            )
-        try:
-            await workspace.write(path, data)
+            async with pin() if pin is not None else nullcontext(workspace) as target:
+                try:
+                    await target.read_bounded(path, 0)
+                    created = False
+                except WorkspaceReadLimitExceededError:
+                    created = False
+                except FileNotFoundError:
+                    created = True
+                await target.write(path, data)
         except (WorkspaceEscape, IsADirectoryError):
             return failure(
                 ToolFailureKind.INVALID_ARGUMENTS,

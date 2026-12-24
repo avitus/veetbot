@@ -680,3 +680,34 @@ async def test_expired_sandbox_is_replaced_within_a_live_run(tmp_path: Path) -> 
             await workspace.read("old")
         await workspace.write("new", b"second")
         assert await workspace.read("new") == b"second"
+
+
+async def test_workspace_write_does_not_cross_generations(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from datetime import timedelta
+
+    from agent_core.adapters.determinism import FixedClock
+    from agent_core.tools.workspace.write_text import WorkspaceWriteTextTool
+    from tests.contract.support import NOW, tool_context
+
+    clock = FixedClock(NOW)
+    async with build(settings=_settings(tmp_path), clock=clock) as built:
+        run_id = UUID(int=37)
+        workspace = built.sandbox.for_run("tenant-a", run_id, 1)
+        await workspace.write("note", b"old")
+        async with built.sandbox.workspace_operation("tenant-a", run_id, 1) as original:
+            read = original.read_bounded
+
+            async def expire_after_read(path: str, maximum_bytes: int) -> bytes:
+                try:
+                    return await read(path, maximum_bytes)
+                finally:
+                    clock.advance(timedelta(seconds=300))
+
+            monkeypatch.setattr(original, "read_bounded", expire_after_read)
+        result = await WorkspaceWriteTextTool().execute(
+            {"path": "note", "content": "replacement"}, replace(tool_context(), workspace=workspace)
+        )
+        assert result.ok and result.structured and result.structured["created"] is False
+        assert await original.read("note") == b"replacement"

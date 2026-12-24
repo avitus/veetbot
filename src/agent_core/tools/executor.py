@@ -1508,13 +1508,17 @@ class ToolPipeline:
                         )
             return None
 
+        replay_approval = (
+            UUID(invocation.suspended_ref)
+            if invocation.suspended_kind == _BRIDGE_APPROVAL and invocation.suspended_ref
+            else None
+        )
         # Only an orderly stop at an inner approval can restart an offline
         # script (ADR-0342). Recheck authority, including after a policy change.
         if (
             recovery is ToolRecoveryAction.MARK_UNCERTAIN
             and offline_script
-            and invocation.suspended_kind == _BRIDGE_APPROVAL
-            and invocation.suspended_ref
+            and replay_approval is not None
             and decision is not None
         ):
             if decision.decision is PolicyDecisionType.REQUIRE_APPROVAL:
@@ -1524,6 +1528,8 @@ class ToolPipeline:
             ):
                 recovery = ToolRecoveryAction.REEXECUTE
         if recovery is ToolRecoveryAction.MARK_UNCERTAIN:
+            if replay_approval is not None:
+                await self._close_missed_bridge_call(run, principal, replay_approval, lease)
             if settled := await self._undispatched_call_failure(invocation, principal):
                 return await self._finish(
                     run,
@@ -1601,7 +1607,7 @@ class ToolPipeline:
             invocation = invocation.model_copy(update={"policy_decision": decision}, deep=True)
             if decision.decision is PolicyDecisionType.DENY:
                 return await self._deny_invocation(
-                    run, call, tool, invocation, decision.reason_code, lease
+                    run, invocation, decision.reason_code, lease, tool.spec.output_trust
                 )
             if decision.decision is PolicyDecisionType.REQUIRE_APPROVAL:
                 standing_authorization = await check_authority(decision)
@@ -2266,6 +2272,24 @@ class ToolPipeline:
                     ):
                         bridge_approval = UUID(inner.suspended_ref)
                         break
+        if (
+            replay_approval is not None
+            and bridge_approval != replay_approval
+            and await self._close_missed_bridge_call(run, principal, replay_approval, lease)
+            and (
+                result.failure is None or result.failure.kind is not ToolFailureKind.OUTCOME_UNKNOWN
+            )
+        ):
+            result = ToolResult(
+                ok=False,
+                content=[],
+                failure=ToolFailure(
+                    kind=ToolFailureKind.INTERNAL,
+                    reason_code="bridge.action_not_replayed",
+                    detail=message_for("bridge.action_not_replayed"),
+                    retryable=False,
+                ),
+            )
         if bridge_approval is not None:
             token.raise_if_cancelled()
             async with self._uow_factory() as uow:
@@ -2824,7 +2848,9 @@ class ToolPipeline:
                 ApprovalStatus.EXPIRED: "approval.expired",
                 ApprovalStatus.CANCELLED: "approval.cancelled",
             }[approval.status]
-            return await self._deny_invocation(run, call, tool, invocation, reason, lease)
+            return await self._deny_invocation(
+                run, invocation, reason, lease, tool.spec.output_trust
+            )
         current = principal
         if self._current_principal is not None:
             if (
@@ -2864,7 +2890,9 @@ class ToolPipeline:
             policy_decision=revalidated.decision,
         )
         if denial_reason is not None:
-            return await self._deny_invocation(run, call, tool, invocation, denial_reason, lease)
+            return await self._deny_invocation(
+                run, invocation, denial_reason, lease, tool.spec.output_trust
+            )
         approved = invocation.model_copy(
             update={
                 "status": ToolInvocationStatus.AUTHORIZED,
@@ -2967,24 +2995,45 @@ class ToolPipeline:
             device_id=None if pinned is None else pinned.device_id,
         )
 
+    async def _close_missed_bridge_call(
+        self, run: Run, principal: Principal, approval_id: UUID, lease: WorkerLease | None
+    ) -> bool:
+        """A different replay path must not leave the original decision waiting forever."""
+        async with self._uow_factory() as uow:
+            approval = await uow.approvals.get(approval_id, principal)
+            if approval.run_id != run.id or approval.status is ApprovalStatus.PENDING:
+                return False
+            calls = await uow.invocations.list_for_run(run.id, principal)
+        for inner in calls:
+            if (
+                inner.id == approval.tool_invocation_id
+                and inner.status is ToolInvocationStatus.WAITING_FOR_APPROVAL
+                and inner.suspended_kind == "approval"
+                and inner.suspended_ref == str(approval_id)
+            ):
+                await self._deny_invocation(
+                    run, inner, "bridge.action_not_replayed", lease, TrustLevel.PLATFORM
+                )
+                return True
+        return False
+
     async def _deny_invocation(
         self,
         run: Run,
-        call: ToolCallItem,
-        tool: Tool,
         invocation: ToolInvocation,
         reason_code: str,
         lease: WorkerLease | None,
+        output_trust: TrustLevel,
     ) -> ToolResultItem:
         denied = ToolOutcome(
             status=ToolOutcomeStatus.DENIED,
-            action=call.name,
+            action=invocation.tool_name,
             reason_code=reason_code,
             message=message_for(reason_code),
             retryable=False,
             remediation="none",
         )
-        result_item = _outcome_item(call.call_id, denied, tool.spec.output_trust)
+        result_item = _outcome_item(invocation.call_id, denied, output_trust)
         final = invocation.model_copy(
             update={
                 "status": ToolInvocationStatus.DENIED,
@@ -3015,8 +3064,8 @@ class ToolPipeline:
                 run,
                 "tool.call.denied",
                 {
-                    "name": call.name,
-                    "call_id": call.call_id,
+                    "name": invocation.tool_name,
+                    "call_id": invocation.call_id,
                     "reason_code": reason_code,
                     "result_item": result_item.model_dump(mode="json"),
                 },
