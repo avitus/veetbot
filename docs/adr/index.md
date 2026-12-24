@@ -65,6 +65,7 @@ title: Architecture Decisions
 - [ADR-0390: Recheck browser action preconditions during target discovery (Accepted)](0390-recheck-browser-action-preconditions.md)
 - [ADR-0391: Recheck selected browser branches before action proposals (Accepted)](0391-recheck-browser-branches-before-actions.md)
 - [ADR-0392. A requested Kindle import covers each new batch (Proposed)](0392-private-kindle-imports.md)
+- [ADR-0393. Remember Kindle sign-in on this device (Proposed)](0393-remember-kindle-sign-in.md)
 
 ADRs record deliberate architectural decisions. They are canonical Markdown. A
 material architectural change requires a new ADR; requirements in the

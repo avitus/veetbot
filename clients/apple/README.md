@@ -154,6 +154,13 @@ website's sign-in cannot start on this device: the app opens the
 server-provided isolated login ceremony only after a separate Continue in web
 browser action, where the user enters website credentials directly. In either mode, usernames, passwords, cookies,
 and browser storage never pass through chat, the Veetbot API, or the agent.
+For a saved Kindle login, choose **Remember on this device** before signing
+in. The page reloads and the app keeps Amazon website data in a separate
+WebKit store, even if you cancel. When asked again, check the account and
+tap **I'm signed in** if Amazon still recognizes you. **Forget on this device**
+in the sign-in window or Website Access clears that local copy. The hosted login
+remains available until you remove it in Website Access.
+
 Selecting a ready profile binds only its opaque UUID to newly created
 conversations.
 Veetbot reuses the encrypted browser session across runs while the website

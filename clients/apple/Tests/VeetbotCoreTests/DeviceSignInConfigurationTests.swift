@@ -4,8 +4,7 @@ import WebKit
 
 @testable import VeetbotCore
 
-/// ADR-0128, 0128-design §2.5 item 1: the sign-in window keeps nothing and runs
-/// nothing of Veetbot's in the page.
+/// Private sign-in by default (ADR-0128), with an opt-in Kindle store (ADR-0393).
 @Suite(.serialized) @MainActor struct DeviceSignInConfigurationTests {
     @Test
     func theWindowUsesANonPersistentStoreAndNoInjectedCode() {
@@ -176,5 +175,118 @@ import WebKit
         #expect(source.contains("device-sign-in.allow-address"))
         #expect(source.contains("session.addOfferedOrigin()"))
         #expect(source.contains("addedOrigins: session.addedOrigins"))
+    }
+}
+
+extension DeviceSignInConfigurationTests {
+    @Test
+    func theSignInWindowOffersRememberAndForgetBeforeHandoff() throws {
+        let root = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+        let sheet = try String(
+            contentsOf: root.appendingPathComponent("Veetbot/Views/DeviceSignInSheet.swift"),
+            encoding: .utf8
+        )
+        #expect(sheet.contains("Remember on this device"))
+        #expect(sheet.contains("Forget on this device"))
+        let settings = try String(
+            contentsOf: root.appendingPathComponent("Veetbot/Views/ConnectionSettingsView.swift"),
+            encoding: .utf8
+        )
+        #expect(settings.contains("Forget on this device"))
+    }
+
+    private func request(
+        id: UUID? = UUID(), hosts: [String] = ["read.amazon.com", "www.amazon.com"]
+    ) -> DeviceSignInRequest {
+        DeviceSignInRequest(
+            startURL: URL(string: "https://read.amazon.com/")!,
+            allowedOrigins: hosts.map { "https://" + $0 },
+            profileID: id, adoptableOrigin: nil
+        )
+    }
+
+    @Test
+    func onlyAnExistingKindleLoginCanOptInAndForgetClearsItsCookies() async throws {
+        let suite = UUID().uuidString
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let server = URL(string: "https://server.test")!
+        let logins = KindleDeviceLogins(defaults: defaults)
+        let login = request()
+        await logins.bind(server: server, token: "first")
+        #expect(logins.identifier(for: login) == nil)
+        #expect(!DeviceSignInWebSession.makeDataStore(request: login, logins: logins).isPersistent)
+        for other in [
+            request(id: nil), request(hosts: ["www.amazon.com"]),
+            request(hosts: ["read.amazon.com.attacker.test"]),
+            request(hosts: ["read.amazon.com", "elsewhere.test"]),
+        ] {
+            logins.remember(other)
+            #expect(logins.identifier(for: other) == nil)
+        }
+        logins.remember(login)
+        let identifier = try #require(logins.identifier(for: login))
+        #expect(logins.remembers(login.profileID!))
+        #expect(logins.identifier(for: request()) == nil)
+        let store = DeviceSignInWebSession.makeDataStore(request: login, logins: logins)
+        #expect(store.identifier == identifier)
+        #expect(store.isPersistent)
+        let cookie = try #require(HTTPCookie(properties: [
+            .name: "synthetic", .value: "fixture", .domain: "read.amazon.com",
+            .path: "/", .secure: "TRUE", .expires: Date().addingTimeInterval(3600),
+        ]))
+        await store.httpCookieStore.setCookie(cookie)
+        let reopened = KindleDeviceLogins(defaults: defaults)
+        await reopened.bind(server: server, token: "first")
+        #expect(reopened.identifier(for: login) == identifier)
+        let sameStore = DeviceSignInWebSession.makeDataStore(request: login, logins: reopened)
+        #expect(await sameStore.httpCookieStore.allCookies().count == 1)
+        let separate = request()
+        reopened.remember(separate)
+        let otherStore = DeviceSignInWebSession.makeDataStore(request: separate, logins: reopened)
+        #expect(otherStore.identifier != sameStore.identifier)
+        #expect(await otherStore.httpCookieStore.allCookies().isEmpty)
+        await reopened.forget(login.profileID!)
+        #expect(!reopened.remembers(login.profileID!))
+        #expect(reopened.identifier(for: login) == nil)
+        #expect(await store.httpCookieStore.allCookies().isEmpty)
+        reopened.remember(login)
+        #expect(reopened.identifier(for: login) != identifier)
+        await reopened.bind(server: server, token: "second")
+        #expect(reopened.identifier(for: login) == nil)
+        reopened.remember(login)
+        await reopened.reconcile([])
+        #expect(reopened.identifier(for: login) == nil)
+    }
+
+    @Test
+    func revocationAndConnectionChangesEndTheLocalLogin() async throws {
+        let suite = UUID().uuidString
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let logins = KindleDeviceLogins(defaults: defaults)
+        let login = request()
+        let id = try #require(login.profileID)
+        func profile(_ status: BrowserProfileStatus) -> BrowserProfileView {
+            BrowserProfileView(
+                id: id, allowedOrigins: login.allowedOrigins, status: status, generation: 1,
+                createdAt: Date(), updatedAt: Date(), lastUsedAt: nil, lastSignInMode: .device
+            )
+        }
+        await logins.bind(server: URL(string: "https://first.test")!, token: "fixture")
+        logins.remember(login)
+        await logins.reconcile([profile(.needsUser)])
+        #expect(logins.identifier(for: login) != nil)
+        #expect(logins.identifier(for: request(id: id, hosts: ["read.amazon.com"])) == nil)
+        await logins.reconcile([profile(.revoked)])
+        #expect(logins.identifier(for: login) == nil)
+        logins.remember(login)
+        await logins.bind(server: URL(string: "https://second.test")!, token: "fixture")
+        #expect(logins.identifier(for: login) == nil)
+        logins.remember(login)
+        await logins.disconnect()
+        #expect(!logins.canRemember(login))
+        #expect(logins.identifier(for: login) == nil)
     }
 }

@@ -1,4 +1,7 @@
+import Combine
+import CryptoKit
 import Foundation
+import WebKit
 
 /// One device sign-in window (ADR-0128, 0128-design §5.2). A new website has
 /// no profile yet: the profile is created only when the owner taps I'm signed
@@ -87,4 +90,93 @@ public enum DeviceSignInMessage {
     public static let profileUnavailable =
         "This website login was removed. Close this window and add the website again."
     public static let couldNotFinish = "Couldn't finish the sign-in. Try again."
+}
+
+/// A device can remember a saved Kindle login only by explicit choice. WebKit
+/// owns the website data. Defaults hold only the binding and a random store ID.
+@MainActor
+final class KindleDeviceLogins: ObservableObject {
+    private struct Entry: Codable {
+        let account: String
+        let origins: Set<String>
+        let storeID: UUID
+    }
+
+    private let defaults: UserDefaults
+    private static let key = "veetbot.kindle.deviceLogins"
+    private var account: String?
+    @Published private var entries: [UUID: Entry]
+
+    init(defaults: UserDefaults = .standard) {
+        self.defaults = defaults
+        entries = defaults.data(forKey: Self.key).flatMap {
+            try? JSONDecoder().decode([UUID: Entry].self, from: $0)
+        } ?? [:]
+    }
+
+    func bind(server: URL, token: String) async {
+        let binding = Data((server.absoluteString + "\u{0}" + token).utf8)
+        account = Data(SHA256.hash(data: binding)).base64EncodedString()
+        await remove(entries.filter { $0.value.account != account }.map(\.key))
+    }
+
+    func disconnect() async {
+        account = nil
+        await remove(Array(entries.keys))
+    }
+
+    func reconcile(_ profiles: [BrowserProfileView]) async {
+        let retained = profiles.filter { $0.status != .revoked && entries[$0.id]?.origins == Set($0.allowedOrigins) }
+        await remove(Array(Set(entries.keys).subtracting(retained.map(\.id))))
+    }
+
+    func canRemember(_ request: DeviceSignInRequest) -> Bool {
+        let origins = Set(request.allowedOrigins)
+        return account != nil && request.profileID != nil
+            && origins.contains("https://read.amazon.com")
+            && origins.isSubset(of: ["https://read.amazon.com", "https://www.amazon.com"])
+            && WebsiteSessionScope(allowedOrigins: request.allowedOrigins).allows(request.startURL)
+    }
+
+    func identifier(for request: DeviceSignInRequest) -> UUID? {
+        guard canRemember(request), let profile = request.profileID, let entry = entries[profile],
+            entry.account == account, entry.origins == Set(request.allowedOrigins)
+        else { return nil }
+        return entry.storeID
+    }
+
+    func remember(_ request: DeviceSignInRequest) {
+        guard canRemember(request), let profile = request.profileID, let account,
+            entries[profile] == nil
+        else { return }
+        entries[profile] = Entry(account: account, origins: Set(request.allowedOrigins), storeID: UUID())
+        persist()
+    }
+
+    func remembers(_ profile: UUID) -> Bool {
+        guard let account else { return false }
+        return entries[profile]?.account == account
+    }
+
+    func forget(_ profile: UUID) async {
+        await remove([profile])
+    }
+
+    private func persist() {
+        defaults.set(try? JSONEncoder().encode(entries), forKey: Self.key)
+    }
+
+    private func remove(_ profiles: [UUID]) async {
+        let ids = profiles.compactMap { entries.removeValue(forKey: $0)?.storeID }
+        guard !ids.isEmpty else { return }
+        // Detach first. A new opt-in can never reopen a store being cleared.
+        persist()
+        for id in ids {
+            let store = WKWebsiteDataStore(forIdentifier: id)
+            await store.removeData(ofTypes: WKWebsiteDataStore.allWebsiteDataTypes(), modifiedSince: .distantPast)
+            // WebKit may still have the closing view, so clear the contents
+            // above even if it cannot yet remove the empty container.
+            try? await WKWebsiteDataStore.remove(forIdentifier: id)
+        }
+    }
 }

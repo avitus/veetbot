@@ -5,11 +5,8 @@ import WebKit
 import UIKit
 #endif
 
-/// The private sign-in window of a device sign-in (ADR-0128, 0128-design §5.1).
-/// It owns a non-persistent website data store, the visible web view and the
-/// navigation rules, and it reads the session only when the owner taps I'm
-/// signed in. Nothing it holds is persisted, logged or kept in view state, and
-/// `destroy()` clears the store and releases the web views.
+/// The device sign-in window reads the session only on confirmation (ADR-0128).
+/// A saved Kindle login can use a dedicated WebKit store by choice (ADR-0393).
 @MainActor
 final class DeviceSignInWebSession: NSObject, ObservableObject {
     /// Reads `localStorage` as `[name, value]` pairs (§2.5 item 4).
@@ -36,13 +33,12 @@ final class DeviceSignInWebSession: NSObject, ObservableObject {
     private var visitedOrigins: Set<String> = []
     private var observations: [NSKeyValueObservation] = []
 
-    /// Prepares a window for one request, with its own non-persistent data store.
-    init(request: DeviceSignInRequest) {
+    init(request: DeviceSignInRequest, logins: KindleDeviceLogins? = nil) {
         allowedOrigins = request.allowedOrigins
         adoptableOrigin = request.profileID == nil ? request.adoptableOrigin : nil
         canAddOrigins = request.profileID == nil
         super.init()
-        let store = Self.makeDataStore()
+        let store = Self.makeDataStore(request: request, logins: logins)
         let webView = WKWebView(frame: .zero, configuration: Self.makeConfiguration(dataStore: store))
         webView.navigationDelegate = self
         webView.uiDelegate = self
@@ -61,8 +57,7 @@ final class DeviceSignInWebSession: NSObject, ObservableObject {
         webView.load(URLRequest(url: request.startURL))
     }
 
-    /// A configuration that keeps nothing and runs nothing of Veetbot's in the
-    /// page: a non-persistent store, no user script or message handler, the
+    /// The window uses no user script or message handler, the
     /// platform's own user agent, and no window the page opens by itself
     /// (§2.5 item 1).
     static func makeConfiguration(dataStore: WKWebsiteDataStore) -> WKWebViewConfiguration {
@@ -76,8 +71,13 @@ final class DeviceSignInWebSession: NSObject, ObservableObject {
         return configuration
     }
 
-    static func makeDataStore() -> WKWebsiteDataStore {
-        WKWebsiteDataStore.nonPersistent()
+    static func makeDataStore(
+        request: DeviceSignInRequest, logins: KindleDeviceLogins?
+    ) -> WKWebsiteDataStore {
+        guard let id = logins?.identifier(for: request) else {
+            return WKWebsiteDataStore.nonPersistent()
+        }
+        return WKWebsiteDataStore(forIdentifier: id)
     }
 
     var canConfirm: Bool {
@@ -112,8 +112,7 @@ final class DeviceSignInWebSession: NSObject, ObservableObject {
         return handoff
     }
 
-    /// Stops the page, clears every website data type from the store, and
-    /// releases the web views (§2.5 item 7). Safe to call more than once.
+    /// A remembered store is cleared by Forget. Always clear a private window.
     func destroy() async {
         observations.forEach { $0.invalidate() }
         observations = []
@@ -124,7 +123,8 @@ final class DeviceSignInWebSession: NSObject, ObservableObject {
         webView = nil
         let store = dataStore
         dataStore = nil
-        await store?.removeData(
+        guard let store, !store.isPersistent else { return }
+        await store.removeData(
             ofTypes: WKWebsiteDataStore.allWebsiteDataTypes(), modifiedSince: .distantPast
         )
     }
@@ -304,9 +304,28 @@ struct DeviceSignInWebView: UIViewRepresentable {
 }
 #endif
 
-/// Sign in on this device: the website in a private window, then I'm signed
-/// in hands only that website's session to Veetbot's isolated browser, once.
+/// The owner confirms the website session before each handoff, even if
+/// WebKit remembers this login.
 struct DeviceSignInSheet: View {
+    let model: ChatViewModel
+    let request: DeviceSignInRequest
+    @ObservedObject private var logins: KindleDeviceLogins
+
+    init(model: ChatViewModel, request: DeviceSignInRequest) {
+        self.model = model
+        self.request = request
+        logins = model.kindleLogins
+    }
+
+    var body: some View {
+        // A change starts a fresh window. Never copy a private page into a
+        // persistent store or keep showing a page after Forget.
+        DeviceSignInWindow(model: model, request: request)
+            .id(logins.identifier(for: request))
+    }
+}
+
+private struct DeviceSignInWindow: View {
     @ObservedObject var model: ChatViewModel
     let request: DeviceSignInRequest
     @StateObject private var session: DeviceSignInWebSession
@@ -324,7 +343,7 @@ struct DeviceSignInSheet: View {
     init(model: ChatViewModel, request: DeviceSignInRequest) {
         self.model = model
         self.request = request
-        _session = StateObject(wrappedValue: DeviceSignInWebSession(request: request))
+        _session = StateObject(wrappedValue: DeviceSignInWebSession(request: request, logins: model.kindleLogins))
     }
 
     var body: some View {
@@ -409,19 +428,42 @@ struct DeviceSignInSheet: View {
         .overlay(RoundedRectangle(cornerRadius: 12).stroke(AppTheme.hairlineStrong).allowsHitTesting(false))
     }
 
+    private var remembered: Bool { model.kindleLogins.identifier(for: request) != nil }
+
     private var header: some View {
         HStack(alignment: .top, spacing: 12) {
             VStack(alignment: .leading, spacing: 3) {
-                Label("Private sign-in window", systemImage: "lock")
+                Label(remembered ? "Kindle on this device" : "Private sign-in window", systemImage: "lock")
                     .veetType(.meta, weight: .semibold).foregroundColor(AppTheme.inkSoft)
                 Text("Sign in to \(session.currentURL?.host ?? request.startURL.host ?? "Website")")
                     .veetType(.display).fixedSize(horizontal: false, vertical: true)
-                Text(
-                    "Sign in to the website here. Veetbot does not see what you type. When you are signed in, tap I'm signed in: only this website's session goes to Veetbot's isolated browser, and this window is cleared."
-                )
-                .veetType(.meta)
-                .foregroundColor(.secondary)
-                .fixedSize(horizontal: false, vertical: true)
+                if let profile = request.profileID, model.kindleLogins.canRemember(request) {
+                    Text(remembered
+                        ? "This app keeps Amazon website data on this device. Check the account, then tap I’m signed in to share the session with Veetbot’s isolated browser."
+                        : "This window clears when closed. To keep Amazon website data here even if you cancel, choose Remember before signing in. The page will reload.")
+                        .veetType(.meta)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                    Button(remembered ? "Forget on this device" : "Remember on this device") {
+                        guard model.deviceSignInRequest?.id == request.id else { return }
+                        if remembered {
+                            Task {
+                                await session.destroy()
+                                await model.kindleLogins.forget(profile)
+                            }
+                        } else {
+                            model.kindleLogins.remember(request)
+                        }
+                    }
+                    .buttonStyle(QuietCapsuleButtonStyle())
+                    .disabled(isConfirming)
+                    .accessibilityIdentifier("device-sign-in.remember-kindle")
+                } else {
+                    Text("Sign in to the website here. Veetbot does not see what you type. When you tap I’m signed in, only this website’s session goes to Veetbot’s isolated browser. This window then clears.")
+                        .veetType(.meta)
+                        .foregroundColor(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
             }
             Spacer(minLength: 8)
             Button("Cancel") {

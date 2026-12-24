@@ -1127,6 +1127,8 @@ public struct ConnectionSettingsView: View {
             .accessibilityIdentifier("website-access.sign-in-device.\(profile.id.uuidString)")
         }
         if websiteDetails == profile.id || profile.status == .revoked {
+            ForgetKindleLoginButton(logins: model.kindleLogins, profileID: profile.id)
+                .disabled(model.isManagingWebsiteAccess)
             Button("Remove") { removingWebsite = profile }
                 .buttonStyle(QuietCapsuleButtonStyle())
                 .disabled(model.isManagingWebsiteAccess)
@@ -1268,6 +1270,22 @@ private extension BrowserAuthenticationStatus {
         case .ready: return "checkmark.shield.fill"
         case .expired, .cancelled: return "xmark.circle"
         case .authenticationRequired, .needsUser: return "person.crop.circle.badge.clock"
+        }
+    }
+}
+
+/// Clear the local copy without first opening Amazon or deleting the hosted login.
+private struct ForgetKindleLoginButton: View {
+    @ObservedObject var logins: KindleDeviceLogins
+    let profileID: UUID
+
+    var body: some View {
+        if logins.remembers(profileID) {
+            Button("Forget on this device") {
+                Task { await logins.forget(profileID) }
+            }
+            .buttonStyle(QuietCapsuleButtonStyle())
+            .accessibilityIdentifier("website-access.forget-kindle.\(profileID.uuidString)")
         }
     }
 }

@@ -616,6 +616,10 @@ queued to resume, or parked on its own approval (ADR-0127). The run worker that
 holds the lease runs this upkeep about once a minute. It renews a lease within
 five minutes of expiry and closes one whose run has ended, including a run
 cancelled while parked. Renewing an expired or revoked lease fails.
+When renewal extends a live lease after a successful operation, the service
+can save the idle browser's current session under its lease lock (ADR-0393).
+A capture that meets expiry or closure is discarded. A started write finishes
+before the browser can close. This never confirms a later close.
 
 Every navigate, observe, and act request authenticates the service caller and
 revalidates the complete lease tuple, expiry, revocation fence, allowed origins,
@@ -1000,8 +1004,9 @@ begin response is `Cache-Control: private, no-store`. The isolated service can
 refuse device begins by configuration, with
 `tool.browser.provider_unavailable`, without affecting remote ones.
 
-The client signs the user in inside its own app. It uses a web view with a
-non-persistent data store and its platform's default user agent, with no user
+The client signs the user in inside its own app. By default it uses a private,
+non-persistent store. An existing Kindle login can opt into a separate WebKit
+store on this device (ADR-0393). Both use the platform's default user agent, with no user
 script, script message handler, or automation setting, so it reads nothing the
 user types. Top-level navigation stays on the profile's allowed origins. New
 windows, downloads, and other schemes are refused; subframes load as the site's
@@ -1016,9 +1021,10 @@ stays refused, and an existing profile's origins never change. When
 the user confirms, the client reads the store's cookies and keeps those whose
 domain is an allowed host or a parent of one. It reads `localStorage` of the
 allowed origins it visited in an isolated script world, and sends them once per ceremony with
-the confirmed page's URL. It then clears the store. It never persists or logs a
-cookie, storage value, or capability, never places one in durable or published
-client state, and never sends the handoff with its Veetbot API credential or to
+the confirmed page's URL. It then clears a private store. Only the opted-in
+Kindle store keeps website data, until forgotten or disconnected. The app never logs
+a cookie, storage value or capability, never copies one into preferences or
+published state, and never sends the handoff with its Veetbot API credential or to
 any address but the launch URL. A begin whose answer is lost, or that meets an
 open ceremony, is recovered once by cancelling the newest open ceremony and
 beginning again.

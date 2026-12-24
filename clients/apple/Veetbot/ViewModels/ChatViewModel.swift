@@ -237,6 +237,7 @@ public final class ChatViewModel: ObservableObject {
     private let deviceRegistrationCoordinator: DeviceRegistrationCoordinator
     private let urlSession: URLSession?
     private let deviceHandoffClient: DeviceSignInHandoffClient
+    let kindleLogins = KindleDeviceLogins()
     private let deviceSignInTiming: DeviceSignInTiming
     /// How long after a watched reply ends the sidebar reads the list again,
     /// for the title the server writes a few seconds later (ADR-0155).
@@ -500,6 +501,7 @@ public final class ChatViewModel: ObservableObject {
                 folderAccount = nil
                 #endif
                 await abandonWebsiteAuthenticationCeremony()
+                await kindleLogins.disconnect()
             }
             if !trimmedToken.isEmpty {
                 try await tokenStore.saveToken(trimmedToken)
@@ -551,6 +553,7 @@ public final class ChatViewModel: ObservableObject {
         composerText = ""
         clearAttachments()
         await abandonWebsiteAuthenticationCeremony()
+        await kindleLogins.disconnect()
         var revokeError: Error?
         if let api {
             do {
@@ -3240,6 +3243,7 @@ public final class ChatViewModel: ObservableObject {
 
     public func removeBrowserProfile(_ profileID: UUID) async {
         guard let api else { return }
+        let generation = connectionGeneration
         isManagingWebsiteAccess = true
         defer { isManagingWebsiteAccess = false }
         do {
@@ -3249,8 +3253,13 @@ public final class ChatViewModel: ObservableObject {
             {
                 _ = try await api.cancelBrowserAuthentication(authentication.id)
             }
+            guard generation == connectionGeneration else { return }
             _ = try await api.revokeBrowserProfile(profileID)
+            guard generation == connectionGeneration else { return }
+            await kindleLogins.forget(profileID)
+            guard generation == connectionGeneration else { return }
             try await api.deleteBrowserProfile(profileID)
+            guard generation == connectionGeneration else { return }
             if selectedBrowserProfileID == profileID {
                 selectedBrowserProfileID = nil
                 await configurationStore.saveBrowserProfileID(nil)
@@ -3405,6 +3414,8 @@ public final class ChatViewModel: ObservableObject {
             profiles.append(contentsOf: page.items)
             cursor = try nextPageCursor(page.nextCursor, seen: &seen)
         } while cursor != nil
+        await kindleLogins.reconcile(profiles)
+        guard generation == connectionGeneration else { return }
         browserProfiles = profiles
         if let selectedBrowserProfileID,
             !profiles.contains(where: {
@@ -3475,12 +3486,15 @@ public final class ChatViewModel: ObservableObject {
             tokenStore: tokenStore,
             session: urlSession
         )
-        #if os(macOS)
         if let token = try await tokenStore.readToken() {
+            guard installedGeneration == connectionGeneration else { throw CancellationError() }
+            await kindleLogins.bind(server: configuration.baseURL, token: token)
+            guard installedGeneration == connectionGeneration else { throw CancellationError() }
+            #if os(macOS)
             folderAccount = WritableFolder.accountKey(server: configuration.baseURL, token: token)
             writableFolder = folderAccount.flatMap { WritableFolder.load(for: $0) }
+            #endif
         }
-        #endif
         api = VeetbotAPIClient(transport: transport)
         eventStream = ReconnectingEventStream(reader: SSEReader(transport: transport))
         baseURL = configuration.baseURL
