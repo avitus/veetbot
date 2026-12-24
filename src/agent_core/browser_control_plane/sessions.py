@@ -694,7 +694,11 @@ class HostedProfileSessionService:
         """Reserve the profile and a browser for a new lease, or refuse before any effect."""
         if self._active_ceremony_for_profile(profile_id) is not None:
             raise ConflictError("browser profile has an active authentication ceremony")
-        if profile_id in self._pending_acquisitions:
+        pending = self._pending_acquisitions.get(profile_id)
+        if any(check.marker is pending for check in self._device_verifications.values()):
+            # Its sign-in is decided and may be ready; only its browsers remain.
+            raise BrowserProviderError("tool.browser.provider_unavailable", retryable=True)
+        if pending is not None:
             raise ConflictError("browser profile already has a pending lease")
         self._forget_expired_locked()
         self._names.make_room(named)

@@ -249,7 +249,8 @@ reserved until it has stopped. A device handoff's check is the service's own
 task too: a cancel, a revocation or its caller leaving ends the check at once,
 its two browsers count and its profile stays reserved until both have stopped,
 and a cancel or revocation answers only then, or as retryable at the same
-bound. An acquisition whose start failed answers within that bound as well,
+bound. Until they stop, a decided sign-in's profile refuses a lease as
+retryable. An acquisition whose start failed answers within that bound as well,
 while the service goes on stopping its browser. A lease that expires while a
 repeat waits for other browsers to stop is closed rather than joined, and the
 repeat starts its own once that browser has stopped. Every teardown, expiry included, waits for an

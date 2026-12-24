@@ -4562,3 +4562,42 @@ async def test_a_caller_that_left_is_not_signed_in_by_a_write_about_to_start(
     assert writes == []
     assert [runtime.closed for runtime in runtimes] == [True, True]
     assert await ceremony_status(sessions, ceremony_id) is BrowserAuthenticationStatus.CANCELLED
+
+
+async def test_a_ready_sign_in_whose_check_is_still_stopping_refuses_a_lease_retryably(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The owner is signed in: the next browser call must wait, not fail for good."""
+    monkeypatch.setattr(sessions_module, "CLOSE_ANSWER_SECONDS", 0.05)
+    lifecycle, sessions, _runtimes, _times = services(tmp_path, scenario=HandoffScenario())
+    await provision(lifecycle)
+    ceremony_id, capability = await begin_device(sessions)
+    original_factory = sessions._runtime_factory
+    stopped = asyncio.Event()
+
+    def slow_to_stop(tenant_id: str) -> Any:
+        runtime = original_factory(tenant_id)
+        original_close = runtime.close
+
+        async def slow_close() -> None:
+            await stopped.wait()
+            await original_close()
+
+        runtime.close = slow_close  # type: ignore[method-assign]
+        return runtime
+
+    sessions._runtime_factory = slow_to_stop
+    await asyncio.wait_for(
+        sessions.accept_device_session(ceremony_id, capability, device_handoff()), timeout=2
+    )
+    assert await ceremony_status(sessions, ceremony_id) is BrowserAuthenticationStatus.READY
+    with pytest.raises(BrowserProviderError) as refused:
+        await _acquire_named(sessions, NAME_A)
+    assert refused.value.reason_code == "tool.browser.provider_unavailable"
+    assert refused.value.retryable
+
+    check = sessions._device_verifications[ceremony_id].task
+    assert check is not None
+    stopped.set()
+    await asyncio.wait_for(check, timeout=2)
+    assert (await _acquire_named(sessions, NAME_B)).lease_ref

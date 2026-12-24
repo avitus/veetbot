@@ -172,7 +172,8 @@ document or a call record, and the dialed number appears in the owner's own
 messages. A file or image reference in the current message or retained history
 also disables this authorization: attaching a file does not establish who wrote
 its contents. So does a compacted history, whose summary no longer shows what it
-came from; the call then asks for its card. A scheduled occurrence's owner-approved instruction counts as the
+came from; the call then asks for its card unless the immediate Chat rule below
+covers it. A scheduled occurrence's owner-approved instruction counts as the
 owner's message. Outside the immediate Chat rule below, a number found only
 in memory or People still needs the card. `AGENT_CALL_OWNER_REQUESTS_ENABLED=0` restores the
 card for every call. Dispatch still enforces the pinned configuration, caller
