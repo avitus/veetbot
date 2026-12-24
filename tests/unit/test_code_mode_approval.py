@@ -506,6 +506,8 @@ async def test_script_that_misses_the_decided_call_reports_nonexecution(
         assert outer.status is ToolInvocationStatus.FAILED
         assert outer.outcome and outer.outcome.reason_code == "bridge.action_not_replayed"
         assert "not performed" in outer.outcome.message.lower()
+        assert "fresh run" in outer.outcome.message.lower()
+        assert "workspace" in outer.outcome.message.lower()
 
 
 @pytest.mark.parametrize("interrupted", [False, True])

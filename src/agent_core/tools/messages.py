@@ -210,7 +210,8 @@ TOOL_MESSAGES: dict[str, str] = {
     ),
     "bridge.action_not_replayed": (
         "The action awaiting your decision was not performed. "
-        "The restarted script did not reach the same call."
+        "The restarted script did not reach the same call. If it needs a missing workspace "
+        "file, a fresh run must rebuild it. Check earlier actions before retrying."
     ),
     "approval.denied": "Not performed. Approval was required and was denied.",
     "approval.expired": "Not performed. The approval expired.",

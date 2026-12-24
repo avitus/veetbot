@@ -1801,7 +1801,9 @@ If a restarted script misses the decided call, the pipeline closes the
 still-waiting invocation as denied with `bridge.action_not_replayed`.
 The call was not performed. Its decision cannot authorize a different call.
 The script reports the missed action unless another suspension intervenes
-or an uncertain outcome must be preserved.
+or an uncertain outcome must be preserved. An already saved script that
+cannot rebuild a missing workspace file needs a fresh run. Check earlier
+effects before retrying because a new run has its own call identities.
 
 Budget accounting follows ADR-0015 point 3: an orchestration-only turn refunds
 the step and model-call budget, and the underlying calls are capped

@@ -1585,7 +1585,10 @@ approval states, including cleanup after an interrupted replay. A worker that
 does not understand them cannot take over while a nonterminal run has either
 handoff. Let those runs finish on a compatible release and retry. The same
 check protects the fallback if publication fails after the switch. If it
-refuses the fallback, leave services stopped and select a compatible release.
+refuses the fallback, leave services stopped. The check runs before restoring
+any pointer or image, so a reboot cannot select an incompatible fallback.
+Check the selected application and both public pointers. Correct the original
+failure and rerun the block for the compatible target to finish publication.
 Do not clear markers, repeat approved actions, or assume that switching back
 can repair decisions an older worker already left unsettled.
 
@@ -2029,6 +2032,11 @@ rollback_on_exit() {
     if test -n "$abandoned_id"; then
       echo "Keep services stopped. Resume the recorded rollback and verify $target_id." >&2
       status=2
+    elif ! check_script_handoffs "$previous_target"; then
+      # A boot also starts workers from current. Keep the selected release
+      # and its matching images in place if the fallback cannot take over.
+      echo "Keep services stopped. Verify the selected release before retrying with compatible script handoff support." >&2
+      status=2
     else
       rm -f -- "$app_restore" "$docs_restore" "$website_restore"
       ln -s "$previous_target" "$app_restore"
@@ -2051,9 +2059,6 @@ rollback_on_exit() {
         || test "$previous_schema_compatibility" != compatible; then
         echo "Keep services stopped. Verify the database revision and select a compatible release." >&2
         echo "For parked catalogs, follow the catalog-preserving roll-forward procedure." >&2
-        status=2
-      elif ! check_script_handoffs "$previous_target"; then
-        echo "Keep services stopped. Select a worker compatible with the script handoffs." >&2
         status=2
       elif ! sudo systemctl restart "${managed_units[@]}" || ! verify_running_release "$previous_target"; then
         echo "Failed to restore release ${previous_target##*/}. Inspect the managed units and API readiness." >&2

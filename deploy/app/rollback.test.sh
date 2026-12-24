@@ -697,14 +697,18 @@ fi
 [[ -f "$receipt" ]]
 VEETBOT_RESTORE_CATALOG_SOURCE=1 VEETBOT_TEST_RESTORED_CATALOGS=1 run_rollback
 [[ ! -f "$receipt" ]]
-for pointer in "$DEPLOY_ROOT/current" "$DOCS_ROOT/current" "$WEBSITE_ROOT/current"; do
-  /bin/rm -f -- "$pointer"
-  ln -s "$(dirname "$pointer")/releases/$PREVIOUS_ID" "$pointer"
-done
-printf '%s\n' previous-image-id >"$DOCKER_STATE"
-printf '%s\n' previous-builder-id >"$BUILDER_STATE"
-printf '%s\n' previous-code-sandbox-id >"$CODE_SANDBOX_STATE"
-rm -f -- "$SERVICES_STOPPED"
+reset_release_fixture() {
+  local pointer
+  for pointer in "$DEPLOY_ROOT/current" "$DOCS_ROOT/current" "$WEBSITE_ROOT/current"; do
+    /bin/rm -f -- "$pointer"
+    ln -s "$(dirname "$pointer")/releases/$PREVIOUS_ID" "$pointer"
+  done
+  printf '%s\n' previous-image-id >"$DOCKER_STATE"
+  printf '%s\n' previous-builder-id >"$BUILDER_STATE"
+  printf '%s\n' previous-code-sandbox-id >"$CODE_SANDBOX_STATE"
+  rm -f -- "$SERVICES_STOPPED"
+}
+reset_release_fixture
 # A target whose expected schema revision is not the database's is refused
 # before any unit stops, and nothing is restored because nothing changed.
 : >"$LOG_FILE"
@@ -738,7 +742,18 @@ if [[ ! -f "$SERVICES_STOPPED" ]] || grep -Fxq "restarted release $PREVIOUS_ID" 
 fi
 grep -Fq "script handoff" "$TEST_ROOT/bridge-fallback.out"
 grep -Fxq "restarted release $TARGET_ID" "$LOG_FILE"
+if [[ "$(readlink -f "$DEPLOY_ROOT/current")" != "$DEPLOY_ROOT/releases/$TARGET_ID" ]]; then
+  echo "Host boot would select the incompatible fallback worker" >&2
+  exit 1
+fi
+# Retry the compatible release after fixing the publication fault.
+VEETBOT_TEST_BRIDGE_COMPATIBILITY=compatible VEETBOT_TEST_PENDING_SCRIPTS=1 run_rollback
+for pointer in "$DEPLOY_ROOT/current" "$DOCS_ROOT/current" "$WEBSITE_ROOT/current"; do
+  [[ "$(basename "$(readlink -f "$pointer")")" == "$TARGET_ID" ]]
+done
+[[ ! -f "$SERVICES_STOPPED" ]]
 rm -f -- "$FAIL_MARKER"
+reset_release_fixture
 : >"$LOG_FILE"
 
 # A worker that cannot settle a saved script decision must never take ownership.
