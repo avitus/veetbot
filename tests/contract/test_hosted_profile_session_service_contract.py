@@ -2793,6 +2793,7 @@ async def test_a_retried_close_never_closes_a_later_lease_of_the_same_attempt(
 
 NAME_A = "acquisition-a-" + "a" * 32
 NAME_B = "acquisition-b-" + "b" * 32
+NAME_C = "acquisition-c-" + "c" * 32
 RELEASED_RUN = UUID("00000000-0000-0000-0000-0000000000a1")
 
 
@@ -3333,27 +3334,49 @@ async def test_a_late_join_by_an_earlier_name_never_takes_the_page_from_its_hold
     assert all(runtime.closed for runtime in runtimes)
 
 
-async def test_a_release_never_closes_a_lease_taken_over_after_it_chose(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """A join waiting on the lock between choosing the lease and closing it."""
-    lifecycle, sessions, _runtimes, _times = services(tmp_path)
-    await provision(lifecycle)
-    await _acquire_named(sessions, NAME_A)
-    joined: list[BrowserLease] = []
-    original_close = sessions.close
+async def test_a_release_never_closes_a_lease_taken_over_after_it_chose(tmp_path: Path) -> None:
+    """Wherever a join lands in a release, its lease is a new one or stays usable."""
+    kept_the_lease: set[bool] = set()
+    for lead in range(-4, 5):
+        lifecycle, sessions, runtimes, _times = services(tmp_path / str(lead))
+        await provision(lifecycle)
+        first = await _acquire_named(sessions, NAME_A)
+        scan = sessions._expire
+        ready, proceed = asyncio.Event(), asyncio.Event()
 
-    async def close_after_a_join(lease_ref: str) -> None:
-        joined.append(await _acquire_named(sessions, NAME_B))
-        await original_close(lease_ref)
+        async def held_scan(
+            answer_by: float | None = None,
+            scan: Any = scan,
+            ready: asyncio.Event = ready,
+            proceed: asyncio.Event = proceed,
+        ) -> None:
+            # The join's next step is the service lock it reads the lease under.
+            await scan(answer_by)
+            ready.set()
+            await proceed.wait()
 
-    monkeypatch.setattr(sessions, "close", close_after_a_join)
-    await sessions.release_acquisition(NAME_A)
-    if not joined:
-        joined.append(await _acquire_named(sessions, NAME_B))
-
-    observation = await sessions.navigate(joined[0].lease_ref, "https://example.org/lesson")
-    assert observation.url == "https://example.org/lesson"
+        sessions._expire = held_scan  # type: ignore[method-assign]
+        joining = asyncio.create_task(_acquire_named(sessions, NAME_B))
+        await asyncio.wait_for(ready.wait(), timeout=2)
+        # The lead moves the join's turn across the release, one loop turn at a time.
+        if lead > 0:
+            proceed.set()
+        releasing = None if lead > 0 else asyncio.create_task(sessions.release_acquisition(NAME_A))
+        for _ in range(abs(lead)):
+            await asyncio.sleep(0)
+        proceed.set()
+        await (releasing or sessions.release_acquisition(NAME_A))
+        try:
+            joined = await joining
+        except ConflictError:
+            # The release won, and its close still held the profile.
+            joined = await _acquire_named(sessions, NAME_C)
+        kept = joined.lease_ref == first.lease_ref
+        kept_the_lease.add(kept)
+        assert runtimes[0].closed is not kept
+        observation = await sessions.navigate(joined.lease_ref, "https://example.org/lesson")
+        assert observation.url == "https://example.org/lesson"
+    assert kept_the_lease == {True, False}
 
 
 @pytest.mark.parametrize("teardown", ["expiry", "revocation"])
