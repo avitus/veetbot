@@ -851,7 +851,7 @@ public struct ConnectionSettingsView: View {
                         }
                         .buttonStyle(QuietCapsuleButtonStyle())
                         .settingsInset()
-                        .disabled(isSaving)
+                        .disabled(isSaving || model.isChangingConnection)
                         .confirmationDialog("Forget saved connection?", isPresented: $confirmingForget) {
                             Button("Forget connection", role: .destructive) { forgetConnection() }
                         } message: {
@@ -1191,10 +1191,11 @@ public struct ConnectionSettingsView: View {
     private func forgetConnection() {
         isSaving = true
         Task {
-            await model.forgetCredentials()
+            let forgotten = await model.forgetCredentials()
             isSaving = false
             token = ""
-            if !embedded { close() }
+            // A token still on the device keeps Settings open beside its error.
+            if forgotten, !embedded { close() }
         }
     }
 

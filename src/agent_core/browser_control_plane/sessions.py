@@ -621,6 +621,10 @@ class HostedProfileSessionService:
         )
         lease_ref = self._lease_ref(scope, instance=secrets.token_hex(16))
         await self._expire()
+        if self._ends_a_lease(profile_id):
+            # It expired while other browsers were stopping. The second scan
+            # closes it and waits for it, so this request may start its own.
+            await self._expire()
         async with self._lock:
             joined = self._join_locked(scope, named)
             if joined is not None:
@@ -649,6 +653,10 @@ class HostedProfileSessionService:
                 _LOGGER.warning("browser_close_unfinished", extra={"phase": "start"})
         return BrowserLease(lease_ref=lease_ref, expires_at=expires_at)
 
+    def _ends_a_lease(self, profile_id: UUID) -> bool:
+        lease = self._lease_for_profile(profile_id)
+        return lease is not None and lease.expires_at <= self._now()
+
     def _join_locked(self, scope: _LeaseScope, named: bytes) -> BrowserLease | None:
         """Refuse a released or rebound name; join the attempt's live lease, if any.
 
@@ -668,8 +676,8 @@ class HostedProfileSessionService:
         if named not in existing.names and len(existing.names) >= MAXIMUM_NAMES_PER_LEASE:
             raise BrowserProviderError("tool.browser.profile_unavailable", retryable=False)
         if existing.expires_at <= self._now():
-            # It expired while this request waited for other browsers to stop.
-            # Its close keeps the profile reserved, so a retry gets a new one.
+            # It expired since the scan. Its close keeps the profile reserved,
+            # so a retry gets a new one.
             self._close_locked(self._lookup_digest(existing.lease_ref), existing, seal=False)
             raise BrowserProviderError("tool.browser.provider_unavailable", retryable=True)
         self._forget_expired_locked()
@@ -2106,6 +2114,10 @@ class HostedProfileSessionService:
                 raise BrowserProviderError("tool.browser.profile_unavailable", retryable=False)
             if current.identity() != state.identity:
                 raise ConflictError("browser profile scope changed during verification")
+            if verification.ended.is_set():
+                # Its cancellation is on the way, but could not stop a write
+                # already begun: nothing runs between this check and the write.
+                raise CeremonyCapabilityRejected
             await self._store.write(state.identity, sealed)
             state.status = BrowserAuthenticationStatus.READY
             await self._finish_ceremony_locked(state)

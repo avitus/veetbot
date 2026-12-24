@@ -175,6 +175,8 @@ async def authorize(
             if problem != "number_not_from_owner"
             else ("Call Riv and remind her to throw the ball.",),
             conversation_untrusted=problem == "earlier_external_content",
+            conversation_has_user_attachments=problem == "attachment",
+            conversation_compacted=problem == "compacted_history",
         ),
     )
 
@@ -199,6 +201,8 @@ async def authorize(
         "other_server",
         "already_allowed",
         "earlier_external_content",
+        "attachment",
+        "compacted_history",
         "number_not_from_owner",
     ],
 )

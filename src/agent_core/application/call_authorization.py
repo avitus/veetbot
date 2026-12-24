@@ -99,6 +99,7 @@ class OwnerCallAuthorizer:
         number_from_owner = (
             not turn.conversation_untrusted
             and not turn.conversation_has_user_attachments
+            and not turn.conversation_compacted
             and action.origin_trust in _OWNER_ORIGINS
             and _owner_gave_every_number(action, turn.owner_texts)
         )

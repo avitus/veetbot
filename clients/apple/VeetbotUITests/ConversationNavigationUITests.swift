@@ -2682,7 +2682,10 @@ final class ConversationNavigationUITests: XCTestCase {
         let bridge = app.buttons["mcp-servers.details.svp_read"]
         XCTAssertTrue(bridge.waitForExistence(timeout: 5))
         activate(bridge)
-        XCTAssertTrue(bridge.wait(for: \.value, toEqual: "Expanded", timeout: 5), bridge.debugDescription)
+        let expanded = XCTNSPredicateExpectation(
+            predicate: NSPredicate(format: "value == %@", "Expanded"), object: bridge
+        )
+        XCTAssertEqual(XCTWaiter.wait(for: [expanded], timeout: 5), .completed, bridge.debugDescription)
         XCTAssertFalse(app.buttons["mcp-servers.remove.svp_read"].exists)
 
         openSettingsGroup("integrationKeys")

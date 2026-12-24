@@ -3,10 +3,9 @@
 from __future__ import annotations
 
 import base64
-import gzip
 import hashlib
 import json
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from urllib.parse import parse_qs, parse_qsl, urlsplit
 
 import httpx
@@ -283,10 +282,13 @@ def test_a_compressed_refusal_is_refused_before_it_is_expanded() -> None:
     """Decoding a chunk allocates its whole expansion before any bound applies."""
     asked: list[str | None] = []
 
+    class Unread(httpx.SyncByteStream):
+        def __iter__(self) -> Iterator[bytes]:
+            raise AssertionError("the refusal's body was read")
+
     def handle(request: httpx.Request) -> httpx.Response:
         asked.append(request.headers.get("accept-encoding"))
-        body = gzip.compress(json.dumps({"error": "invalid_grant"}).encode())
-        return httpx.Response(400, headers={"content-encoding": "gzip"}, content=body)
+        return httpx.Response(400, headers={"content-encoding": "gzip"}, stream=Unread())
 
     with pytest.raises(SvpError, match=r"^svp\.provider_rejected$"):
         oauth.refresh(_http(handle), CLIENT, "refresh-1")

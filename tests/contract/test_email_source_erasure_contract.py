@@ -502,7 +502,7 @@ async def assert_email_source_erasure(
 
 
 async def assert_search_preview_erasure(factory: UnitOfWorkFactory, *, redacted: bool) -> None:
-    sid, rid, iid = uuid4(), uuid4(), uuid4()
+    sid, rid, iid, later_rid = uuid4(), uuid4(), uuid4(), uuid4()
     private = "Sensitive search preview"
     tool = "mcp.gmail_work_read.search_threads"
     other = {"thread_id": "t2", "subject": "Keep the other thread", "snippet": "Other preview"}
@@ -609,6 +609,23 @@ async def assert_search_preview_erasure(factory: UnitOfWorkFactory, *, redacted:
             ),
             full=True,
         )
+        # A run seeded since read that reply, whether or not the search event
+        # itself had been redacted by then.
+        await uow.runs.create(
+            run(status=RunStatus.COMPLETED).model_copy(
+                update={"id": later_rid, "session_id": sid, "final_message": private}
+            )
+        )
+        asked = await uow.events.append(
+            NewEvent(
+                session_id=sid,
+                run_id=later_rid,
+                event_type="user.message.created",
+                actor_type="principal",
+                payload={"content": "What did it say?"},
+            )
+        )
+        await uow.runs.set_seed_event_sequence(later_rid, asked.sequence)
     async with factory() as uow:
         await uow.history.catch_up(sid)
         assert private in (await uow.history.read(sid)).model_dump_json()
@@ -628,6 +645,7 @@ async def assert_search_preview_erasure(factory: UnitOfWorkFactory, *, redacted:
         assert invocation is not None and private not in invocation.model_dump_json()
         assert await uow.checkpoints.latest(rid) is None
         assert (await uow.runs.get(rid, principal())).final_message is None
+        assert (await uow.runs.get(later_rid, principal())).final_message is None
 
 
 @pytest.mark.parametrize("redacted", [False, True])

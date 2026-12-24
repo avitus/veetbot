@@ -1809,7 +1809,9 @@ as pending, never as successful erasure. No generic API gains event editing.
 
 Gmail search previews are matched by their bound account and thread because
 they carry no message ID. Their erasure markers retain the thread ID so retries
-can still find dependent copies.
+can still find dependent copies. An earlier cleanup could redact a preview and
+miss the replies written from it, so a retry treats every later turn of that
+session as having read it: nothing records which turns had not.
 
 People-derived copies in other sessions also receive a durable read/write fence
 and bounded cleanup receipts. Snapshot trace references are captured before

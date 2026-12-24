@@ -2491,3 +2491,12 @@ def test_activity_hash_links_cannot_hide_a_payment_view_or_a_second_unsafe_targe
     assert playwright_adapter._meet([ordinary]) == ordinary
     mixed = playwright_adapter._meet([ordinary, payment])
     assert mixed is not None and not mixed.same_document_activity_link
+
+
+def test_a_zstd_document_of_endless_empty_frames_is_refused() -> None:
+    """They pass every byte limit, and decoding runs on the event loop."""
+    empty = zstandard.ZstdCompressor().compress(b"")
+    allowed = playwright_adapter._MAX_ZSTD_FRAMES
+    assert playwright_adapter._decode_document(bytearray(empty * allowed), "zstd") == b""
+    with pytest.raises(ValueError, match="too many frames"):
+        playwright_adapter._decode_document(bytearray(empty * (allowed + 1)), "zstd")

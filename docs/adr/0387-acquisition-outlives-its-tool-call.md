@@ -251,8 +251,8 @@ its two browsers count and its profile stays reserved until both have stopped,
 and a cancel or revocation answers only then, or as retryable at the same
 bound. An acquisition whose start failed answers within that bound as well,
 while the service goes on stopping its browser. A lease that expires while a
-repeat waits for other browsers to stop is closed, and the repeat is answered
-as retryable rather than joined to it. Every teardown, expiry included, waits for an
+repeat waits for other browsers to stop is closed rather than joined, and the
+repeat starts its own once that browser has stopped. Every teardown, expiry included, waits for an
 operation already admitted on the lease, so work that reached the site is
 answered rather than cut off; an operation still queued when the close begins
 is refused. A write that never

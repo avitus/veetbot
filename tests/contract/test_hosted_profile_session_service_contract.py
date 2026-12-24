@@ -4418,7 +4418,7 @@ async def test_a_lease_that_expires_during_the_expiry_wait_is_not_joined(tmp_pat
     """The scan can outlast the lease it spared, waiting for another browser to stop."""
     lifecycle, sessions, runtimes, times = services(tmp_path)
     await provision(lifecycle)
-    await _acquire_named(sessions, NAME_A)
+    ending = await _acquire_named(sessions, NAME_A)
     scan = sessions._expire
 
     async def slow_scan(answer_by: float | None = None) -> None:
@@ -4426,20 +4426,17 @@ async def test_a_lease_that_expires_during_the_expiry_wait_is_not_joined(tmp_pat
         times[0] = NOW + timedelta(minutes=5)
 
     sessions._expire = slow_scan  # type: ignore[method-assign]
-    with pytest.raises(BrowserProviderError) as expired:
-        await sessions.acquire(
-            PROFILE_ID,
-            principal(),
-            PROVIDER_REF,
-            run_id=RELEASED_RUN,
-            attempt_number=1,
-            deadline_at=NOW + timedelta(minutes=10),
-            acquisition_id=NAME_B,
-        )
-    assert expired.value.reason_code == "tool.browser.provider_unavailable"
-    assert expired.value.retryable
-    await asyncio.gather(*(task for _state, task, _seal in sessions._closing.values()))
-    assert runtimes[0].closed
+    fresh = await sessions.acquire(
+        PROFILE_ID,
+        principal(),
+        PROVIDER_REF,
+        run_id=RELEASED_RUN,
+        attempt_number=1,
+        deadline_at=NOW + timedelta(minutes=10),
+        acquisition_id=NAME_B,
+    )
+    assert fresh.lease_ref != ending.lease_ref
+    assert [runtime.closed for runtime in runtimes] == [True, False]
 
 
 @pytest.mark.parametrize("ending", ["revoke", "cancel"])
@@ -4538,3 +4535,30 @@ async def test_a_caller_leaving_a_device_check_never_cuts_its_shutdown_short(
         while sessions._live_browsers_locked():
             await asyncio.sleep(0.001)
     assert [runtime.closed for runtime in runtimes] == [True, True]
+
+
+async def test_a_caller_that_left_is_not_signed_in_by_a_write_about_to_start(
+    tmp_path: Path,
+) -> None:
+    """The check can be resumed for its last read before it hears it was ended."""
+    lifecycle, sessions, runtimes, _times = services(tmp_path, scenario=HandoffScenario())
+    await provision(lifecycle)
+    writes = record_writes(sessions)
+    ceremony_id, capability = await begin_device(sessions)
+    find = sessions._store.find_by_profile
+    reads = 0
+
+    async def left_during_the_last_read(profile_id: UUID) -> ProfileMaterialMetadata | None:
+        nonlocal reads
+        found = await find(profile_id)
+        reads += 1
+        if reads == 2:
+            sessions._device_verifications[ceremony_id].ended.set()
+        return found
+
+    sessions._store.find_by_profile = left_during_the_last_read  # type: ignore[method-assign]
+    with pytest.raises(CeremonyCapabilityRejected):
+        await sessions.accept_device_session(ceremony_id, capability, device_handoff())
+    assert writes == []
+    assert [runtime.closed for runtime in runtimes] == [True, True]
+    assert await ceremony_status(sessions, ceremony_id) is BrowserAuthenticationStatus.CANCELLED

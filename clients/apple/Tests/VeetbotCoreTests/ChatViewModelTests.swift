@@ -313,6 +313,45 @@ import UserNotifications
         #expect(recorder.matching(method: "GET", path: "/v1/sessions").last?.authorization == "Bearer first")
     }
 
+    /// Settings can offer Forget while a connection is still taking effect.
+    @Test
+    func testForgetDuringAConnectionChangeStillDeletesTheToken() async throws {
+        let lock = NSLock()
+        let releaseSessions = DispatchSemaphore(value: 0)
+        defer { releaseSessions.signal() }
+        var sessionsRequested = false
+        let session = urlSession(concurrentRequests: true) { request in
+            if request.url?.path == "/v1/sessions" {
+                lock.withLock { sessionsRequested = true }
+                _ = releaseSessions.wait(timeout: .now() + 10)
+            }
+            return try self.response(for: request, statusCode: 200, body: #"{"items":[],"next_cursor":null}"#)
+        }
+        let suiteName = "com.veetbot.tests.\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let tokenStore = InMemoryTokenStore()
+        let model = ChatViewModel(
+            tokenStore: tokenStore,
+            configurationStore: ConnectionConfigurationStore(defaults: defaults),
+            historyStore: VolatileSessionHistoryStore(),
+            urlSession: session
+        )
+        let connecting = Task { await model.configure(baseURLString: "https://veetbot.test", token: "saved") }
+        for _ in 0..<2_000 where !lock.withLock({ sessionsRequested }) {
+            try await Task.sleep(for: .milliseconds(1))
+        }
+        try #require(lock.withLock { sessionsRequested })
+        let forgetting = Task { await model.forgetCredentials() }
+        try await Task.sleep(for: .milliseconds(50))
+        releaseSessions.signal()
+
+        #expect(await connecting.value)
+        await forgetting.value
+        #expect(await tokenStore.readToken() == nil)
+        #expect(!model.isConfigured)
+    }
+
     /// The new connection restored the open chat before its token failed to
     /// save. Its stream was already open, with frames read and waiting, and
     /// must not go on writing them to the page.

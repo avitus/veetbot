@@ -446,6 +446,9 @@ def _active_turn_facts(checkpoint: RunCheckpoint) -> AuthorizationTurn:
             )
             for item in checkpoint.conversation
         ),
+        conversation_compacted=(
+            checkpoint.compacted_summary is not None or checkpoint.replaced_through_sequence > 0
+        ),
         review_effects=frozenset(review_effects),
     )
 

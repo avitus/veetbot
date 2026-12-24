@@ -217,6 +217,8 @@ _MAX_DOCUMENT_BYTES = 8 * 1024 * 1024
 _DOCUMENT_FETCH_SECONDS = 30
 # A zstd block can expand four bytes to 128 KiB, so a slice expands to at most 8 MiB.
 _ZSTD_INPUT_SLICE = 256
+# Empty frames decode to nothing, so the byte limits alone never end a run of them.
+_MAX_ZSTD_FRAMES = 1024
 
 
 def _decode_document(encoded: bytearray, encoding: str) -> bytes:
@@ -240,20 +242,29 @@ def _decode_document(encoded: bytearray, encoding: str) -> bytes:
     elif encoding == "zstd":
         inflater_zstd = zstandard.ZstdDecompressor(max_window_size=8 * 1024 * 1024)
         inflated = bytearray()
-        remaining = bytes(encoded)
-        while remaining:
+        position = 0
+        carried = b""
+        frames = 0
+        while carried or position < len(encoded):
             # Each frame must end, checksum included; a reader would return what
-            # a truncated one had decoded. Small slices bound each expansion.
+            # a truncated one had decoded. Small slices bound each expansion, and
+            # only the current slice's rest is carried into the next frame.
+            frames += 1
+            if frames > _MAX_ZSTD_FRAMES:
+                raise ValueError("Zstd document has too many frames")
             frame = inflater_zstd.decompressobj()
-            offset = 0
-            while offset < len(remaining) and not frame.eof:
-                inflated += frame.decompress(remaining[offset : offset + _ZSTD_INPUT_SLICE])
-                offset += _ZSTD_INPUT_SLICE
+            while not frame.eof:
+                chunk = carried
+                if not chunk:
+                    chunk = bytes(encoded[position : position + _ZSTD_INPUT_SLICE])
+                    position += len(chunk)
+                if not chunk:
+                    raise ValueError("Incomplete zstd document")
+                carried = b""
+                inflated += frame.decompress(chunk)
                 if len(inflated) >= cap:
                     raise ValueError("Decoded document exceeds byte limit")
-            if not frame.eof:
-                raise ValueError("Incomplete zstd document")
-            remaining = frame.unused_data + remaining[offset:]
+            carried = frame.unused_data
         decoded = bytes(inflated)
     else:
         raise ValueError("Unsupported document content encoding")

@@ -227,7 +227,16 @@ public final class ChatViewModel: ObservableObject {
     public let runState: RunStateReducer
 
     private let tokenStore: any TokenStore
-    private var isChangingConnection = false
+    /// A saved, restored or forgotten connection is taking effect.
+    @Published public private(set) var isChangingConnection = false {
+        didSet {
+            guard !isChangingConnection else { return }
+            let waiting = connectionChangeWaiters
+            connectionChangeWaiters = []
+            waiting.forEach { $0.resume() }
+        }
+    }
+    private var connectionChangeWaiters: [CheckedContinuation<Void, Never>] = []
     private let configurationStore: ConnectionConfigurationStore
     private let historyStore: any SessionHistoryStore
     private let artifactCache: ArtifactCache
@@ -550,8 +559,13 @@ public final class ChatViewModel: ObservableObject {
         }
     }
 
-    public func forgetCredentials() async {
-        guard !isChangingConnection else { return }
+    /// Waits for a connection change already under way, then forgets whatever
+    /// it left. False when the token could not be deleted from this device.
+    @discardableResult
+    public func forgetCredentials() async -> Bool {
+        while isChangingConnection {
+            await withCheckedContinuation { connectionChangeWaiters.append($0) }
+        }
         isChangingConnection = true
         defer { isChangingConnection = false }
         #if os(macOS)
@@ -605,6 +619,7 @@ public final class ChatViewModel: ObservableObject {
         } else if let tokenDeletionError {
             present(tokenDeletionError)
         }
+        return tokenDeletionError == nil
     }
 
     public func registerRemoteNotifications(
