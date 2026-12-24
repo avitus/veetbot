@@ -711,3 +711,23 @@ async def test_workspace_write_does_not_cross_generations(
         )
         assert result.ok and result.structured and result.structured["created"] is False
         assert await original.read("note") == b"replacement"
+
+
+async def test_expired_generation_rejects_a_sibling_until_the_reader_leaves(tmp_path: Path) -> None:
+    from datetime import timedelta
+
+    from agent_core.adapters.determinism import FixedClock
+    from agent_core.domain.errors import ExecutionRejected
+    from tests.contract.support import NOW
+
+    clock = FixedClock(NOW)
+    async with build(settings=_settings(tmp_path), clock=clock) as built:
+        workspace = built.sandbox.for_run("tenant-a", UUID(int=37), 1)
+        await workspace.write("note", b"old")
+        async with workspace.pin_generation() as reader:
+            clock.advance(timedelta(seconds=300))
+            with pytest.raises(ExecutionRejected, match="expired"):
+                await workspace.read("note")
+            assert await reader.read("note") == b"old"
+        with pytest.raises(FileNotFoundError):
+            await workspace.read("note")

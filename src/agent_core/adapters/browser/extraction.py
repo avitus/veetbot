@@ -213,7 +213,8 @@ EXTRACTION_SCRIPT = (
         const axes = new DOMMatrix();
         for (const {parent, style, applies} of ancestors.reverse()) {
             // Boxless and non-replaced inline wrappers cannot transform their children.
-            if (style.display === 'contents' || style.display === 'inline'
+            if (style.display === 'contents'
+                || (style.display === 'inline' && !(parent instanceof SVGElement))
                 || style.display === 'table-column' || style.display === 'table-column-group')
                 continue;
             if (style.scale !== 'none') {

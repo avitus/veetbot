@@ -2714,6 +2714,7 @@ region. Viewport overflow applies once. Positioned boxes can escape intermediate
 clips, and an overflow clip margin can extend a visible edge. Reflections
 on the pane or its ancestors reverse the corresponding border insets. A
 wrapper that generates no transformable box contributes no transform.
+Inline SVG groups can transform HTML inside a `foreignObject`.
 Nesting still follows all composed ancestors. Fully clipped and nested articles consume no row slot.
 Partly visible articles remain eligible. This geometric check cannot establish
 whether another element covers the article.

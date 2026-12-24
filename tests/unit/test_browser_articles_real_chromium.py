@@ -554,3 +554,34 @@ async def test_boxless_transform_cannot_reflect_an_article_clip(
         )
         assert observed.extraction is not None
         assert [row.cells[0].text for row in observed.extraction.rows] == ["Yes"]
+
+
+async def test_inline_svg_reflection_preserves_a_visible_article() -> None:
+    async def home(request: Request) -> Response:
+        del request
+        return html(
+            '<main><svg width="150" height="104" style="overflow:visible">'
+            '<g transform="translate(0 104) scale(1 -1)">'
+            '<foreignObject width="150" height="104">'
+            '<div style="height:80px;overflow:hidden;border-top:24px solid">'
+            '<article style="height:20px;margin-top:60px">Yes</article>'
+            "</div></foreignObject></g></svg></main>"
+        )
+
+    async with browsing([Route("/", home)]) as (site, runtime):
+        first = await runtime.navigate(site.url("/"))
+        assert await runtime._current_page().evaluate(
+            """() => {
+                const rect = document.querySelector('article').getBoundingClientRect();
+                return document.elementFromPoint(rect.left + 5, rect.top + 5).matches('article');
+            }"""
+        )
+        observed = await runtime.extract(
+            BrowserExtractionRequest(
+                expected_revision=first.revision,
+                kind="articles",
+                fields=[BrowserExtractionField(name="excerpt", column=0, type="string")],
+            )
+        )
+        assert observed.extraction is not None
+        assert [row.cells[0].text for row in observed.extraction.rows] == ["Yes"]

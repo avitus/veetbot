@@ -2022,7 +2022,9 @@ tool batch. A tool batch arriving after the reserve begins receives
 persisted budget refusals, leaving paired history for synthesis. A waiting call
 whose approval was resolved before the deadline is exempt, so the pipeline runs,
 denies or expires it as decided and never strands its invocation. This includes
-the running script whose saved bridge marker names that exact decision. Other
+the running script whose saved bridge marker names that exact decision. The
+invocation survives checkpoint loss. Recovery can also re-park a pending
+card or settle an interrupted replay without executing the script. Other
 calls in its batch retain their ordinary limits. A model that
 ignores a time-synthesis instruction fails visibly without dispatch. Usage
 accounting retains tools completed before an interruption, but never counts

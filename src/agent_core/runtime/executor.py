@@ -1173,7 +1173,7 @@ class RunExecutor:
         fitted, refusals = _fit_tool_batch(
             context.run, turn, used=used, now=context.clock.now(), step_in_progress=True
         )
-        decided = await self._resolved_approval_calls(context)
+        decided = await self._approval_recovery_calls(context) if refusals else set()
         refusals = [(call, result) for call, result in refusals if call.call_id not in decided]
         budget_refused = self._budget_refused_calls(context.checkpoint.conversation)
         eligible = ({call.call_id for call in fitted} | decided | answered) - budget_refused
@@ -1183,19 +1183,15 @@ class RunExecutor:
         )
         return fitted
 
-    async def _resolved_approval_calls(self, context: RunContext) -> set[str]:
-        """Name the waiting calls whose suspending approval has been resolved."""
+    async def _approval_recovery_calls(self, context: RunContext) -> set[str]:
+        """Honor decisions and recover script waits even after checkpoint loss."""
 
-        if not context.checkpoint.pending_approval_ids:
-            return set()
         async with context.uow_factory() as uow:
             invocation_ids = set()
-            decisions = set()
             for approval_id in context.checkpoint.pending_approval_ids:
                 approval = await uow.approvals.get(approval_id, context.principal)
                 if approval.status is not ApprovalStatus.PENDING:
                     invocation_ids.add(approval.tool_invocation_id)
-                    decisions.add(str(approval.id))
             invocations = await uow.invocations.list_for_run(context.run.id, context.principal)
         return {
             invocation.call_id
@@ -1206,8 +1202,8 @@ class RunExecutor:
             )
             or (
                 invocation.status is ToolInvocationStatus.RUNNING
-                and invocation.suspended_kind == "bridge_approval"
-                and invocation.suspended_ref in decisions
+                and invocation.suspended_kind in {"bridge_approval", "bridge_replay"}
+                and invocation.suspended_ref is not None
             )
         }
 

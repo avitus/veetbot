@@ -386,10 +386,16 @@ async def test_script_deadline_preserves_an_unanswered_bridge_approval(
         assert run.tool_call_count == 4 + outside_first
 
 
-@pytest.mark.parametrize("before_park", [True, False])
+@pytest.mark.parametrize(
+    ("before_park", "lost_checkpoint"), [(True, False), (False, False), (False, True)]
+)
 @pytest.mark.parametrize("approve", [True, False])
 async def test_bridge_decision_reaches_its_script_at_the_park_boundary(
-    tmp_path: Path, before_park: bool, approve: bool, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path,
+    before_park: bool,
+    lost_checkpoint: bool,
+    approve: bool,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     from datetime import timedelta
 
@@ -422,6 +428,16 @@ async def test_bridge_decision_reaches_its_script_at_the_park_boundary(
             update={"timeout_seconds": 1, "output_schema": None}
         )
         registered.implementation = script
+        if lost_checkpoint:
+            # A worker can lose the suspension checkpoint after the outer
+            # invocation commits its reference to the approval.
+            fit = executor.RunExecutor._fit_resumed_batch
+
+            async def refit(self: Any, context: Any, *args: Any, **kwargs: Any) -> Any:
+                context.checkpoint.pending_approval_ids = []
+                return await fit(self, context, *args, **kwargs)
+
+            monkeypatch.setattr(executor.RunExecutor, "_fit_resumed_batch", refit)
         if before_park:
             finalize = executor.finalize
 
@@ -490,3 +506,80 @@ async def test_script_that_misses_the_decided_call_reports_nonexecution(
         assert outer.status is ToolInvocationStatus.FAILED
         assert outer.outcome and outer.outcome.reason_code == "bridge.action_not_replayed"
         assert "not performed" in outer.outcome.message.lower()
+
+
+@pytest.mark.parametrize("interrupted", [False, True])
+async def test_bridge_recovery_across_a_worker_interruption(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, interrupted: bool
+) -> None:
+    from agent_core.domain.errors import ApprovalRequiredError
+    from agent_core.domain.tools import ToolInvocationStatus
+    from tests.unit.test_code_mode import _Script as StableScript
+
+    write = _Probe(_spec("demo.write", side_effect=SideEffectClass.EXTERNAL_WRITE))
+    script = StableScript(["demo.write"])
+    model = FakeModelScript(
+        turns=[
+            _turn((SANDBOX_RUN_CODE_TOOL_NAME, "script")),
+            ScriptedTurn(text="Done.", stop_reason=StopReason.END_TURN),
+        ]
+    )
+    async with build(
+        settings=replace(_settings(tmp_path), code_mode_enabled=True),
+        script=model,
+        enabled_tools=[SANDBOX_RUN_CODE_TOOL_NAME, "demo.write"],
+    ) as built:
+        registry = cast(StaticToolRegistry, built.tool_pipeline._registry)
+        registry.register(write)
+        registered = cast(RegisteredTool, registry.get(SANDBOX_RUN_CODE_TOOL_NAME))
+        registered.spec = registered.spec.model_copy(
+            update={"timeout_seconds": 1, "output_schema": None}
+        )
+        registered.implementation = script
+        execute_once = built.tool_pipeline._execute_once
+        attempts = 0
+
+        async def recover(**kwargs: Any) -> Any:
+            nonlocal attempts
+            if kwargs["call"].name != SANDBOX_RUN_CODE_TOOL_NAME or kwargs.get("lock_acquired"):
+                return await execute_once(**kwargs)
+            try:
+                return await execute_once(**kwargs)
+            except ApprovalRequiredError:
+                if interrupted:
+                    raise
+                # Worker lost before parking. The replacement must recover the
+                # same card even when the script would take a different branch.
+                script._names.clear()
+            except asyncio.CancelledError:
+                if not interrupted:
+                    raise
+            attempts += 1
+            return await execute_once(**kwargs)
+
+        monkeypatch.setattr(built.tool_pipeline, "_execute_once", recover)
+        run_id = await built.runs.submit("Save the total.")
+        assert (await built.runs.get(run_id)).status is RunStatus.WAITING_FOR_APPROVAL
+        [card] = await built.approvals.list_pending(run_id=run_id)
+        if interrupted:
+
+            async def crash_after_restart(*args: Any, **kwargs: Any) -> Any:
+                raise asyncio.CancelledError
+
+            monkeypatch.setattr(script, "execute", crash_after_restart)
+        else:
+            script._names.append("demo.write")
+        await built.approvals.resolve(card.id, ApprovalResolutionType.APPROVE_ONCE)
+        assert attempts == 1
+        async with built.uow_factory() as uow:
+            calls = await uow.invocations.list_for_run(run_id, built.principal)
+        [inner] = [call for call in calls if call.tool_name == "demo.write"]
+        [outer] = [call for call in calls if call.tool_name == SANDBOX_RUN_CODE_TOOL_NAME]
+        assert inner.status is (
+            ToolInvocationStatus.DENIED if interrupted else ToolInvocationStatus.SUCCEEDED
+        )
+        assert outer.status is (
+            ToolInvocationStatus.UNCERTAIN if interrupted else ToolInvocationStatus.SUCCEEDED
+        )
+        assert outer.suspended_ref is None
+        assert write.executions == int(not interrupted)

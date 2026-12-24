@@ -163,6 +163,7 @@ logger = logging.getLogger(__name__)
 
 PIPELINE_STEP_SEQUENCE = tuple(range(1, 15))
 _BRIDGE_APPROVAL = "bridge_approval"
+_BRIDGE_REPLAY = "bridge_replay"
 # Builtins whose constructed target dials out; each kind is pinned at registration.
 _NETWORK_TARGET_KINDS = frozenset({"web_provider", "browser_provider", UNSUBSCRIBE_TARGET_KIND})
 
@@ -1510,14 +1511,25 @@ class ToolPipeline:
 
         replay_approval = (
             UUID(invocation.suspended_ref)
-            if invocation.suspended_kind == _BRIDGE_APPROVAL and invocation.suspended_ref
+            if invocation.suspended_kind in {_BRIDGE_APPROVAL, _BRIDGE_REPLAY}
+            and invocation.suspended_ref
             else None
         )
+        if replay_approval is not None and invocation.suspended_kind == _BRIDGE_APPROVAL:
+            # The worker may have stopped between saving the wait and
+            # checkpointing it. Re-park without starting another runner.
+            async with self._uow_factory() as uow:
+                saved = await uow.approvals.get(replay_approval, principal)
+            if saved.run_id != run.id:
+                raise ConflictError("bridge approval belongs to another run")
+            if saved.status is ApprovalStatus.PENDING:
+                raise ApprovalRequiredError(saved.id)
         # Only an orderly stop at an inner approval can restart an offline
         # script (ADR-0342). Recheck authority, including after a policy change.
         if (
             recovery is ToolRecoveryAction.MARK_UNCERTAIN
             and offline_script
+            and invocation.suspended_kind == _BRIDGE_APPROVAL
             and replay_approval is not None
             and decision is not None
         ):
@@ -1530,6 +1542,9 @@ class ToolPipeline:
         if recovery is ToolRecoveryAction.MARK_UNCERTAIN:
             if replay_approval is not None:
                 await self._close_missed_bridge_call(run, principal, replay_approval, lease)
+                invocation = invocation.model_copy(
+                    update={"suspended_kind": None, "suspended_ref": None}
+                )
             if settled := await self._undispatched_call_failure(invocation, principal):
                 return await self._finish(
                     run,
@@ -1817,8 +1832,8 @@ class ToolPipeline:
                             ToolInvocationStatus.RUNNING,
                             invocation.model_copy(
                                 update={
-                                    "suspended_kind": None,
-                                    "suspended_ref": None,
+                                    # Retain the decision solely for crash cleanup.
+                                    "suspended_kind": _BRIDGE_REPLAY,
                                     "updated_at": self._clock.now(),
                                 }
                             ),
@@ -2306,6 +2321,10 @@ class ToolPipeline:
                     lease=lease,
                 )
             raise ApprovalRequiredError(bridge_approval)
+        if replay_approval is not None:
+            invocation = invocation.model_copy(
+                update={"suspended_kind": None, "suspended_ref": None}
+            )
         if (
             result.failure is not None
             and invocation.tool_name == "mcp.bland_call.start_call"

@@ -167,6 +167,10 @@ class SandboxManager:
                 if current is not None:
                     if self._clock is None or self._clock.now() < current.expires_at:
                         return current
+                    # This operation is already counted. Never retire a
+                    # generation out from under another admitted operation.
+                    if self._active[key] > 1:
+                        raise ExecutionRejected("expired sandbox is still in use")
                     # A run lease can outlive several disposable workspaces. The
                     # service may already have collected this one. Retire it under
                     # the provision lock, never retry an operation after dispatch.

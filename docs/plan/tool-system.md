@@ -1786,7 +1786,11 @@ outer invocation records the pending approval before the run suspends.
 If a deadline interrupts dispatch after the inner approval commits, the
 executor uses that call's idempotency key to recover the saved wait. A timeout
 alone cannot authorize a restart. Resume rechecks authority and consumes the
-marker before execution. Interruption without a marker remains uncertain.
+restart marker before execution. Recovery parks on the same pending card
+without starting the runner. Once replay begins, a cleanup-only reference
+retains the decision until the script settles or suspends again. A worker
+interruption then leaves the outer result uncertain and closes any missed
+decided action without allowing another restart.
 Past it, the sandbox is torn down and the run suspends properly; when the
 approval resolves, the script is **re-executed from the beginning** and every
 call before the approval point hits deduplication and returns its recorded
