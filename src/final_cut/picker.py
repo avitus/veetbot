@@ -36,8 +36,12 @@ notes.sizeToFit
 panel.accessoryView = notes
 panel.accessoryViewDisclosed = true
 app.activateIgnoringOtherApps(true)
+// AppKit can return the checkbox state as a string through the JavaScript bridge.
 panel.runModal === $.NSModalResponseOK
-    ? JSON.stringify({folder: ObjC.unwrap(panel.URL.path), share_notes: notes.state === 1})
+    ? JSON.stringify({
+        folder: ObjC.unwrap(panel.URL.path),
+        share_notes: String(notes.state) === "1"
+    })
     : "cancelled"
 """
 

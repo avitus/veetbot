@@ -31,6 +31,10 @@ footage folder.”** Reuse its selection for the next reel.
 
 In the paired folder picker, **Include transcripts and descriptions in the
 server catalog and chat** also catalogs a representative excerpt per clip.
+If a previous selection saved sharing as off, ask Veetbot to open the folder
+picker again after updating the Mac worker. Select the folder with this option
+checked. Look for **Describing representative scenes** in Activity. A technical
+catalog can finish with zero descriptions when sharing is off.
 The worker records a positive face observation when the focus assessment
 found a face. Other people-presence results remain unknown. A folder grant
 from before pairing keeps scene notes local until you select it with this option.

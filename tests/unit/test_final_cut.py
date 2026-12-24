@@ -477,6 +477,40 @@ def test_final_cut_launch_wait_releases_the_grant_lock(
     child.wait.assert_called_once()
 
 
+@pytest.mark.parametrize(
+    ("state", "expected"),
+    [("1", True), ("0", False), (1, True), (0, False), ("-1", False)],
+)
+def test_folder_picker_reports_only_checked_scene_sharing(state: str | int, expected: bool) -> None:
+    import json
+    import subprocess
+
+    from final_cut.picker import _PANEL
+
+    # Run the actual panel script. The macOS JavaScript bridge can return a string
+    # for NSButton.state even after the script sets it with a number.
+    appkit = """
+    const ObjC = {import() {}, unwrap: value => value}
+    const mockPanel = {
+        URL: {path: "/footage"},
+        get runModal() {
+            this.accessoryView.state = JSON.parse(process.argv[1])
+            return 1
+        }
+    }
+    const $ = {
+        NSApplication: {
+            sharedApplication: {setActivationPolicy() {}, activateIgnoringOtherApps() {}}
+        },
+        NSOpenPanel: {openPanel: mockPanel},
+        NSButton: {checkboxWithTitleTargetAction: () => ({})},
+        NSModalResponseOK: 1
+    }
+    """
+    output = subprocess.check_output(["node", "-p", appkit + _PANEL, "--", json.dumps(state)])
+    assert json.loads(output)["share_notes"] is expected
+
+
 def test_chat_folder_picker_outlives_request_and_grants_only_the_finished_choice(
     tmp_path: Path,
 ) -> None:
