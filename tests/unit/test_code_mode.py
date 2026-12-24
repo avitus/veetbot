@@ -768,3 +768,17 @@ async def test_workspace_provenance_follows_the_read_generation(
         assert result.output_trust is TrustLevel.INTERNAL_TOOL
         with pytest.raises(FileNotFoundError):
             await workspace.read("notes/one")
+
+
+def test_script_tool_explains_workspace_loss_on_approval_replay() -> None:
+    from agent_core.context.rendering import deferred_index_items
+    from agent_core.domain.messages import SystemMessage, TextPart
+
+    spec = SandboxRunCodeTool.spec
+    [index] = deferred_index_items([spec])
+    assert isinstance(index, SystemMessage)
+    [summary] = index.content
+    assert isinstance(summary, TextPart)
+    assert "empty workspace" in summary.text and "approval pause" in summary.text
+    assert "replay results only" in spec.description
+    assert "Rebuild scratch files in Python" in spec.description

@@ -78,11 +78,12 @@ class SandboxRunCodeTool:
         name=SANDBOX_RUN_CODE_TOOL_NAME,
         version="1.0.0",
         description=(
-            "Run Python in the isolated sandbox for loops, paging and joins. For public "
-            "research use web.search and web.fetch directly. Call tools.<name>(**arguments) "
-            "or tools.call(name, arguments) for checked tool results (text or parsed JSON). "
-            "Refusals raise ToolCallError(status, reason_code). Print what you need: only "
-            "printed output comes back. At most 64 tool calls per script; network is off."
+            "Run isolated Python for loops, paging and joins, restarting in an empty workspace "
+            "after an approval pause. Completed calls replay results only. Rebuild scratch files "
+            "in Python. For public research use web.search and web.fetch directly. "
+            "tools.<name>(**arguments) or tools.call(name, arguments) returns text or parsed JSON "
+            "or raises ToolCallError(status, reason_code). Only printed output returns. "
+            "64 calls max. No network."
         ),
         input_schema=INPUT_SCHEMA,
         output_schema=OUTPUT_SCHEMA,

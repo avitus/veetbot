@@ -3275,6 +3275,10 @@ schedules pin their agent version, so an existing chat keeps what it has.
   Sends, deletes and other changes stay direct. Chat can run a command from
   the script where the base instructions name `sandbox.run_command`. A change
   that needs approval holds the sandbox and reruns the script on resume.
+  The script description warns that suspension discards the workspace.
+  A replayed `workspace.write_text` result records an earlier write. It
+  cannot recreate a file. Rebuild scratch files in Python on each attempt
+  and export anything that must survive the lease as an artifact.
 
 Evaluation case 36 runs a real script through the pipeline
 ([evaluation-harness.md](evaluation-harness.md)).
