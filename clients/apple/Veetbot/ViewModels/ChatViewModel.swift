@@ -271,6 +271,8 @@ public final class ChatViewModel: ObservableObject {
     private var closedDuringDeviceSignInID: UUID?
     private var deviceSignInCleanupTasks: [UUID: Task<Void, Never>] = [:]
     private var ceremoniesBeingCancelledByRemoval: Set<UUID> = []
+    private var websiteStarts: Set<UUID> = []
+    private var websiteStartsDrained: CheckedContinuation<Void, Never>?
     private var deviceSignInConnectionChanges = 0
     var notificationAttention = NotificationAttentionCoordinator(store: SystemDeliveredNotificationStore())
     @Published var notificationSyncActive = false
@@ -616,6 +618,11 @@ public final class ChatViewModel: ObservableObject {
                 revokeError = error
             }
         }
+        // Admission is closed. Keep the original transport until every
+        // pending start has accounted for its reply, including late IDs.
+        if !websiteStarts.isEmpty {
+            await withCheckedContinuation { websiteStartsDrained = $0 }
+        }
         // A process exit after deleting the token can strand a hosted
         // sign-in. Attempt cancellation while the connection is recoverable.
         await abandonWebsiteAuthenticationCeremony(using: retiring)
@@ -627,7 +634,7 @@ public final class ChatViewModel: ObservableObject {
         }
         await finishWebsiteCleanup()
         connectionGeneration = UUID()
-        // An outstanding begin may have returned during cleanup.
+        // A device sign-in may have returned during cleanup.
         await abandonWebsiteAuthenticationCeremony(using: retiring)
         await retiring?.transport.retire()
         await erasure.value
@@ -2494,13 +2501,27 @@ public final class ChatViewModel: ObservableObject {
         }
     }
 
+    /// Only the start and its compensating cleanup hold the connection.
+    /// A list refresh after publication never delays Forget.
+    private func registerWebsiteStart() -> UUID {
+        let id = UUID()
+        websiteStarts.insert(id)
+        return id
+    }
+
+    private func finishWebsiteStart(_ id: UUID) {
+        guard websiteStarts.remove(id) != nil, websiteStarts.isEmpty else { return }
+        websiteStartsDrained?.resume()
+        websiteStartsDrained = nil
+    }
+
     @discardableResult
     /// Creates a new website's login and begins its remote ceremony, returning the launch link.
     public func createWebsiteAccess(
         websiteURL: String,
         additionalOrigins: String = ""
     ) async -> URL? {
-        guard let api else { return nil }
+        guard !isChangingConnection, let api else { return nil }
         guard let target = Self.websiteLoginTarget(websiteURL) else {
             errorMessage = Self.invalidWebsiteURLMessage
             return nil
@@ -2519,6 +2540,8 @@ public final class ChatViewModel: ObservableObject {
         isManagingWebsiteAccess = true
         defer { isManagingWebsiteAccess = false }
         var createdProfileID: UUID?
+        let start = registerWebsiteStart()
+        defer { finishWebsiteStart(start) }
         do {
             websiteConnectionSessionID = selectedSessionID
             let profile = try await api.createBrowserProfile(
@@ -2528,22 +2551,32 @@ public final class ChatViewModel: ObservableObject {
             // would carry the new credential.
             guard generation == connectionGeneration else { return nil }
             createdProfileID = profile.id
+            guard !isChangingConnection else {
+                await discardLateWebsite(profile.id, ceremony: nil, using: api)
+                return nil
+            }
             let ceremony = try await api.beginBrowserAuthentication(
                 profileID: profile.id,
                 loginURL: normalizedLoginURL
             )
             guard generation == connectionGeneration else { return nil }
+            guard !isChangingConnection else {
+                await discardLateWebsite(profile.id, ceremony: ceremony, using: api)
+                return nil
+            }
             browserAuthentication = ceremony
             websiteAuthenticationLaunchURL = ceremony.launchURL
             browserProfiles.removeAll { $0.id == profile.id }
             browserProfiles.append(profile)
             errorMessage = nil
+            finishWebsiteStart(start)
             do {
                 try await reloadBrowserProfiles(using: api)
             } catch {
-                if generation == connectionGeneration { present(error) }
+                if generation == connectionGeneration && !isChangingConnection { present(error) }
             }
-            guard generation == connectionGeneration else { return nil }
+            guard generation == connectionGeneration, !isChangingConnection,
+                browserAuthentication?.id == ceremony.id else { return nil }
             return ceremony.launchURL
         } catch {
             guard generation == connectionGeneration else { return nil }
@@ -2570,6 +2603,16 @@ public final class ChatViewModel: ObservableObject {
             }
             return nil
         }
+    }
+
+    private func discardLateWebsite(
+        _ profileID: UUID, ceremony: BrowserAuthenticationView?, using api: VeetbotAPIClient
+    ) async {
+        let error = await discardUnusedBrowserProfile(
+            using: api, profileID: profileID,
+            authenticationID: ceremony?.status.isTerminal == false ? ceremony?.id : nil
+        )
+        if error != nil { removalRefused = true }
     }
 
     /// The handoff succeeded, so the client stops offering the one-time launch
@@ -3006,8 +3049,11 @@ public final class ChatViewModel: ObservableObject {
     /// the window has one (ADR-0288).
     @discardableResult
     public func switchDeviceSignInToRemoteBrowser(_ request: DeviceSignInRequest) async -> URL? {
+        guard !isChangingConnection, deviceSignInRequest?.id == request.id else { return nil }
+        let generation = connectionGeneration
         let surface = deviceSignInSurface
         await abandonDeviceSignIn()
+        guard generation == connectionGeneration, !isChangingConnection else { return nil }
         guard let profileID = request.profileID else {
             return await createWebsiteAccess(websiteURL: request.startURL.absoluteString)
         }
@@ -3021,28 +3067,42 @@ public final class ChatViewModel: ObservableObject {
     private func beginRemoteSignIn(
         profileID: UUID, loginURL: String, from surface: DeviceSignInSurface
     ) async -> URL? {
-        guard let api else { return nil }
+        guard !isChangingConnection, let api else { return nil }
         let generation = connectionGeneration
+        let start = registerWebsiteStart()
+        defer { finishWebsiteStart(start) }
         isManagingWebsiteAccess = true
         defer { isManagingWebsiteAccess = false }
         switch await beginCeremony(
             using: api, profileID: profileID, loginURL: loginURL, mode: .remote,
-            while: { generation == connectionGeneration }
+            while: { generation == connectionGeneration && !isChangingConnection }
         ) {
         case .success(let ceremony):
             // After a connection change this sends nothing more: the old client
             // would carry the new credential.
             guard generation == connectionGeneration else { return nil }
+            guard !isChangingConnection else {
+                if !ceremony.status.isTerminal {
+                    do {
+                        _ = try await api.cancelBrowserAuthentication(ceremony.id)
+                    } catch {
+                        removalRefused = true
+                    }
+                }
+                return nil
+            }
             browserAuthentication = ceremony
             websiteAuthenticationLaunchURL = ceremony.launchURL
             remoteSignInKeepsProfileID = profileID
             errorMessage = nil
+            finishWebsiteStart(start)
             try? await reloadBrowserProfiles(using: api)
-            guard generation == connectionGeneration else { return nil }
+            guard generation == connectionGeneration, !isChangingConnection,
+                browserAuthentication?.id == ceremony.id else { return nil }
             if surface == .chat { isWebsiteAccessPresented = true }
             return ceremony.launchURL
         case .failure(let error):
-            guard generation == connectionGeneration else { return nil }
+            guard generation == connectionGeneration, !isChangingConnection else { return nil }
             errorMessage = error.message == DeviceSignInMessage.couldNotStart
                 ? DeviceSignInMessage.couldNotStartRemote : error.message
             return nil
@@ -3606,6 +3666,7 @@ public final class ChatViewModel: ObservableObject {
         isReconfiguring = true
         defer { isReconfiguring = false }
         connectionGeneration = UUID()
+        websiteStarts.removeAll()
         unreadScheduledRunIDs = []
         sessionsAwaitingApproval = []
         let installedGeneration = connectionGeneration

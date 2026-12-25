@@ -14,6 +14,58 @@ import Testing
 
     // MARK: - Device sign-in
 
+    @Test(arguments: ["profile", "new", "saved"], [true, false])
+    func forgetStopsWebsiteStartsAndCancelsLateCeremonies(stage: String, devicesFirst: Bool) async throws {
+        let id = UUID(), ceremony = UUID()
+        let profile = "/v1/browser-profiles/\(id.uuidString)"
+        let create = "POST veetbot.test /v1/browser-profiles"
+        let begin = "POST veetbot.test \(profile)/authentication-ceremonies"
+        let cancel = "POST veetbot.test /v1/browser-authentication-ceremonies/\(ceremony.uuidString)/cancel"
+        let devices = "GET veetbot.test /v1/devices"
+        let delete = "DELETE veetbot.test \(profile)"
+        let server = DeviceFlowServer { request in
+            switch Self.route(request) {
+            case devices: return (200, Self.emptyPage)
+            case create: return (201, Self.profile(id, origins: ["https://example.org"], status: "authentication_required"))
+            case begin: return (201, Self.ceremony(ceremony, profileID: id, launch: true, remote: true))
+            case cancel: return (200, Self.ceremony(ceremony, profileID: id, status: "cancelled"))
+            case "POST veetbot.test \(profile)/revoke":
+                return (200, Self.profile(id, origins: ["https://example.org"], status: "revoked"))
+            case delete: return (204, "")
+            case "GET veetbot.test /v1/browser-profiles": return (200, Self.emptyPage)
+            default: return nil
+            }
+        }
+        let model = try await configuredModel(server, installation: UUID().uuidString)
+        let route = stage == "profile" ? create : begin
+        let pending = server.hold(route), revoking = server.hold(devices)
+        defer { pending.open(); revoking.open() }
+        let start = Task { () throws -> URL? in
+            if stage == "saved" {
+                let request = try #require(model.beginDeviceSignIn(profile: Self.profileView(id)))
+                return await model.switchDeviceSignInToRemoteBrowser(request)
+            }
+            return await model.createWebsiteAccess(websiteURL: "example.org")
+        }
+        try #require(await server.arrival(of: route))
+        let forgetting = Task { await model.forgetCredentials() }
+        try #require(await server.arrival(of: devices))
+        if devicesFirst {
+            revoking.open()
+            try await Task.sleep(for: .milliseconds(100))
+            #expect(model.isChangingConnection)
+        }
+        pending.open()
+        #expect(try await start.value == nil)
+        #expect(model.websiteAuthenticationLaunchURL == nil)
+        #expect(model.browserAuthentication == nil)
+        #expect(server.routes.contains(begin) == (stage != "profile"))
+        #expect(server.routes.contains(delete) == (stage != "saved"))
+        #expect(server.routes.filter { $0 == cancel }.count == (stage == "profile" ? 0 : 1))
+        revoking.open()
+        #expect(await forgetting.value)
+    }
+
     @Test
     func forgetClosesChatButKeepsTheSavedTokenUntilDeviceRevocationResponds() async throws {
         let installation = UUID().uuidString.lowercased()
