@@ -15,6 +15,82 @@ import Testing
     // MARK: - Device sign-in
 
     @Test
+    func remoteSignInUsesTheSupersedingProfileRefresh() async throws {
+        let id = UUID(), ceremony = UUID()
+        let route = "GET veetbot.test /v1/browser-profiles"
+        let replies = Counter()
+        let server = DeviceFlowServer { request in
+            switch Self.route(request) {
+            case "POST veetbot.test /v1/browser-profiles/\(id.uuidString)/authentication-ceremonies":
+                return (201, Self.ceremony(ceremony, profileID: id, launch: true, remote: true))
+            case "GET veetbot.test /v1/browser-authentication-ceremonies/\(ceremony.uuidString)":
+                return (200, Self.ceremony(ceremony, profileID: id, status: "ready"))
+            case route:
+                let status = replies.next() < 3 ? "needs_user" : "ready"
+                return (200, Self.page([Self.profile(id, origins: ["https://example.org"], status: status)]))
+            default: return nil
+            }
+        }
+        let model = try await configuredModel(server)
+        let request = try #require(model.beginDeviceSignIn(profile: Self.profileView(id)))
+        _ = try #require(await model.switchDeviceSignInToRemoteBrowser(request))
+        server.clear()
+        let older = server.hold(route)
+        defer { older.open() }
+        let checking = Task { await model.refreshBrowserAuthentication() }
+        try #require(await server.arrival(of: route))
+        server.clear()
+        let newer = server.hold(route)
+        defer { newer.open() }
+        let refreshing = Task { await model.refreshBrowserProfiles() }
+        try #require(await server.arrival(of: route))
+        older.open()
+        for _ in 0..<500 where replies.value < 2 { try await Task.sleep(nanoseconds: 10_000_000) }
+        try #require(replies.value == 2)
+        newer.open()
+        await refreshing.value
+        await checking.value
+        #expect(model.selectedBrowserProfileID == id)
+    }
+
+    @Test
+    func savingTheSameConnectionWaitsForRememberedLoginRemoval() async throws {
+        let id = UUID()
+        let origins = ["https://read.amazon.com"]
+        let revoke = "POST veetbot.test /v1/browser-profiles/\(id.uuidString)/revoke"
+        let server = DeviceFlowServer { request in
+            switch Self.route(request) {
+            case revoke: return (200, Self.profile(id, origins: origins, status: "revoked"))
+            case "DELETE veetbot.test /v1/browser-profiles/\(id.uuidString)": return (204, "")
+            case "GET veetbot.test /v1/browser-profiles": return (200, Self.emptyPage)
+            default: return nil
+            }
+        }
+        let model = try await configuredModel(server)
+        let profile = try JSONDecoder.server.decode(
+            BrowserProfileView.self, from: Data(Self.profile(id, origins: origins, status: "ready").utf8)
+        )
+        let login = try #require(model.beginDeviceSignIn(profile: profile))
+        model.kindleLogins.remember(login)
+        try #require(model.kindleLogins.remembers(id))
+        let generation = model.connectionGeneration
+        let held = server.hold(revoke)
+        defer { held.open() }
+        let removal = Task { await model.removeBrowserProfile(id) }
+        try #require(await server.arrival(of: revoke))
+        let update = Task { await model.configure(baseURLString: "https://veetbot.test", token: "test-token") }
+        for _ in 0..<30 where generation == model.connectionGeneration {
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
+        #expect(model.connectionGeneration == generation)
+        held.open()
+        await removal.value
+        #expect(await update.value)
+        #expect(!model.kindleLogins.remembers(id))
+        #expect(!model.kindleLogins.canRemember(login))
+    }
+
+    @Test
     func aLateProfileRefreshCannotEraseANewerRememberedLogin() async throws {
         let id = UUID()
         let route = "GET veetbot.test /v1/browser-profiles"

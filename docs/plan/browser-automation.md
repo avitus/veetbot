@@ -1012,7 +1012,10 @@ non-persistent store. An existing Kindle login can opt into a separate WebKit
 store on this device (ADR-0393). An open window loses the option to remember
 a login on revocation or when the latest profile list omits the login or
 changes its origins. Only the latest profile refresh on the current
-connection may reconcile bindings and publish the list. Local Forget
+connection may reconcile bindings and publish the list. Sign-in checks
+wait for that refresh before selecting a login. Saving connection settings
+waits for registered removals before retiring the original transport,
+including when the address and credential stay the same. Local Forget
 alone still allows a fresh opt-in.
 When removing a login, the client replaces
 the binding with a pending store identifier in the same preferences write.

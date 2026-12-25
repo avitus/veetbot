@@ -797,6 +797,11 @@ If `browser_lease_close_stalled` reports the checkpoint phase, check the
 profile service's storage and restore write progress. The profile stays
 reserved to prevent an old write from overwriting a successor. Retry the
 close after storage recovers. Repeated closes join the same operation.
+The filesystem lock covers the entire profile store. A stalled save can
+also delay validation and revocation for other logins on that store, even
+before the revocation is recorded. Treat a timed-out revocation as
+unconfirmed. Restore storage progress, retry revocation and verify the
+revoked status. Keep the store lock and staging files intact.
 
 **Apple client downgrade.** Before installing a build that predates
 **Remember on this device**, close sign-in windows and use **Forget on this

@@ -141,7 +141,7 @@ public final class ChatViewModel: ObservableObject {
     @Published public private(set) var notificationFocus: NotificationFocus?
     @Published public private(set) var notificationNavigationID: UUID?
     @Published public private(set) var browserProfiles: [BrowserProfileView] = []
-    private var browserProfileReloadID: UUID?
+    private var browserProfileReload: (id: UUID, task: Task<Void, Error>)?
     private var websiteConnectionSessionID: UUID?
     @Published public private(set) var selectedBrowserProfileID: UUID?
     /// ADR-0251: the open chat's offer to connect a website the owner named.
@@ -2567,15 +2567,21 @@ public final class ChatViewModel: ObservableObject {
 
     public func refreshBrowserAuthentication() async {
         guard let api, let browserAuthentication else { return }
+        let generation = connectionGeneration
+        func current() -> Bool {
+            generation == connectionGeneration && self.browserAuthentication?.id == browserAuthentication.id
+        }
         isManagingWebsiteAccess = true
         defer { isManagingWebsiteAccess = false }
         do {
             let updated = try await api.getBrowserAuthentication(browserAuthentication.id)
+            guard current() else { return }
             self.browserAuthentication = updated
             if updated.status.isTerminal {
                 websiteAuthenticationLaunchURL = nil
             }
             try await reloadBrowserProfiles(using: api)
+            guard current() else { return }
             errorMessage = nil
             if updated.status == .ready,
                 browserProfiles.contains(where: {
@@ -2584,9 +2590,11 @@ public final class ChatViewModel: ObservableObject {
             {
                 selectedBrowserProfileID = updated.profileID
                 await configurationStore.saveBrowserProfileID(updated.profileID)
+                guard current() else { return }
                 await connectWebsiteToConversation(updated.profileID, sessionID: websiteConnectionSessionID)
             }
         } catch {
+            guard current() else { return }
             present(error)
         }
     }
@@ -3278,8 +3286,19 @@ public final class ChatViewModel: ObservableObject {
     }
 
     public func removeBrowserProfile(_ profileID: UUID) async {
-        guard let api else { return }
+        guard !isChangingConnection, let api else { return }
         let generation = connectionGeneration
+        // Reinstalling even the same connection retires its transport. Join
+        // the removal before doing so, including any WebKit detachment.
+        let id = UUID()
+        let cleanup = Task { await removeBrowserProfile(profileID, using: api, generation: generation) }
+        deviceSignInCleanupTasks[id] = cleanup
+        await cleanup.value
+        deviceSignInCleanupTasks.removeValue(forKey: id)
+    }
+
+    private func removeBrowserProfile(_ profileID: UUID, using api: VeetbotAPIClient, generation: UUID) async {
+        guard generation == connectionGeneration else { return }
         isManagingWebsiteAccess = true
         defer { isManagingWebsiteAccess = false }
         do {
@@ -3437,24 +3456,41 @@ public final class ChatViewModel: ObservableObject {
     }
 
     private func reloadBrowserProfiles(using api: VeetbotAPIClient) async throws {
+        guard api.transport === self.api?.transport else { throw CancellationError() }
         let generation = connectionGeneration
         let reloadID = UUID()
-        browserProfileReloadID = reloadID
+        let task = Task {
+            try await loadBrowserProfiles(using: api, generation: generation, reloadID: reloadID)
+        }
+        browserProfileReload = (reloadID, task)
+        // Sign-in callers must decide readiness from the newest published
+        // list. Join a superseding load even when the earlier request failed.
+        while let current = browserProfileReload {
+            let result = await current.task.result
+            guard generation == connectionGeneration else { throw CancellationError() }
+            if browserProfileReload?.id == current.id {
+                try Task.checkCancellation()
+                return try result.get()
+            }
+        }
+    }
+
+    private func loadBrowserProfiles(using api: VeetbotAPIClient, generation: UUID, reloadID: UUID) async throws {
         var profiles: [BrowserProfileView] = []
         var cursor: String?
         var seen: Set<String> = []
         repeat {
             let page = try await api.listBrowserProfiles(cursor: cursor)
             // Only this connection's most recent refresh can apply the page.
-            guard generation == connectionGeneration, browserProfileReloadID == reloadID else { return }
+            guard generation == connectionGeneration, browserProfileReload?.id == reloadID else { return }
             profiles.append(contentsOf: page.items)
             cursor = try nextPageCursor(page.nextCursor, seen: &seen)
         } while cursor != nil
         // Only the latest reload may detach a store. Cleanup can suspend
         // while a newer reload publishes a more recent profile list.
-        guard generation == connectionGeneration, browserProfileReloadID == reloadID else { return }
+        guard generation == connectionGeneration, browserProfileReload?.id == reloadID else { return }
         await kindleLogins.reconcile(profiles)
-        guard generation == connectionGeneration, browserProfileReloadID == reloadID else { return }
+        guard generation == connectionGeneration, browserProfileReload?.id == reloadID else { return }
         browserProfiles = profiles
         if let selectedBrowserProfileID,
             !profiles.contains(where: {
