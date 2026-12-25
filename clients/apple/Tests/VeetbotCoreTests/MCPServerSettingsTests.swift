@@ -58,7 +58,7 @@ private enum MCPFixture {
         let configuration = try ConnectionConfiguration(baseURLString: "https://veetbot.test")
         let transport = HTTPTransport(
             configuration: configuration,
-            tokenStore: InMemoryTokenStore(token: "test-token"),
+            bearerToken: "test-token",
             session: URLSession(configuration: server.configuration(base: .ephemeral))
         )
         return VeetbotAPIClient(transport: transport)
@@ -461,6 +461,38 @@ private final class FakeSignInPresenter: MCPSignInPresenting {
         gate.open()
         await stale.value
 
+        #expect(model.servers.map(\.id) == ["beta"])
+    }
+
+    /// The settled-connection load and a foreground refresh can overlap.
+    @Test
+    func testAnOlderLoadNeitherReplacesANewerListNorEndsItsLoading() async throws {
+        let older = DeviceFlowServer { _ in (200, MCPFixture.list([MCPFixture.view("alpha")])) }
+        let newer = DeviceFlowServer { _ in (200, MCPFixture.list([MCPFixture.view("beta")])) }
+        let route = "GET veetbot.test /v1/mcp-servers"
+        let olderGate = older.hold(route)
+        let newerGate = newer.hold(route)
+        let current = Box(try MCPFixture.client(older))
+        let model = MCPServerSettingsViewModel(
+            makeAPIClient: { current.value },
+            presenter: FakeSignInPresenter(result: .failure(MCPSignInPresentationError.cancelled)),
+            toasts: ToastCenter(sleep: { _ in try await Task.sleep(nanoseconds: .max) })
+        )
+        model.connectionChanged(to: UUID())
+        let first = Task { await model.load() }
+        #expect(await older.arrival(of: route))
+        current.value = try MCPFixture.client(newer)
+        let second = Task { await model.load() }
+        #expect(await newer.arrival(of: route))
+
+        olderGate.open()
+        await first.value
+        #expect(model.isLoading)
+        #expect(model.servers.isEmpty)
+
+        newerGate.open()
+        await second.value
+        #expect(!model.isLoading)
         #expect(model.servers.map(\.id) == ["beta"])
     }
 

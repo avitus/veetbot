@@ -13,6 +13,10 @@ no third-party dependencies. On first launch, enter an HTTPS API base URL and a
 static bearer token. The base URL is stored as a preference; the token is stored
 only in Keychain.
 
+Saving a connection binds the Keychain item to the server URL. Each client uses
+the bearer it started with. Replacing or forgetting the Chat connection stops
+its old client from sending follow-up requests.
+
 On subsequent launches, Chat appears immediately while saved credentials and
 conversation history load. Settings appears only after startup determines that
 the connection is missing or cannot be restored. Sending and attaching files

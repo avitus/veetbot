@@ -54,6 +54,7 @@ indirect enum MarkdownContentBlock: Equatable, Sendable {
     case codeBlock(language: String?, code: String)
     case thematicBreak
     case table(MarkdownTable)
+    case literalTable(String)
 }
 
 extension MarkdownContentBlock {
@@ -67,26 +68,41 @@ extension MarkdownContentBlock {
         case .blockquote(let blocks): return Set(blocks.flatMap(\.linkDestinations))
         case .list(let items): return Set(items.flatMap { links($0.text) })
         case .table(let table): return Set((table.headers + table.rows.flatMap { $0 }).flatMap(links))
-        case .codeBlock, .thematicBreak: return []
+        case .codeBlock, .thematicBreak, .literalTable: return []
         }
     }
 }
 
 enum MarkdownContentParser {
+    private static let maximumTableColumns = 32
+    // Includes headers and padding across all tables in one parse, including
+    // quotes. The same bound applies to visual cells and clipboard rendition.
+    private static let maximumTableCells = 4_096
+    // Bound both recursive descent and repeated copies of quoted lines.
+    private static let maximumQuoteDepth = 16
+
     static func parse(_ text: String) -> [MarkdownContentBlock] {
         let normalized =
             text
             .replacingOccurrences(of: "\r\n", with: "\n")
             .replacingOccurrences(of: "\r", with: "\n")
-        return parseLines(normalized.components(separatedBy: "\n"))
+        var remainingTableCells = maximumTableCells
+        return parseLines(
+            normalized.components(separatedBy: "\n"),
+            remainingQuoteDepth: maximumQuoteDepth,
+            remainingTableCells: &remainingTableCells
+        )
     }
 
-    private static func parseLines(_ lines: [String]) -> [MarkdownContentBlock] {
+    private static func parseLines(
+        _ lines: [String], remainingQuoteDepth: Int, remainingTableCells: inout Int
+    ) -> [MarkdownContentBlock] {
         var blocks: [MarkdownContentBlock] = []
         var index = 0
 
         while index < lines.count {
-            if lines[index].trimmingCharacters(in: .whitespaces).isEmpty {
+            let trimmed = lines[index].trimmingCharacters(in: .whitespaces)
+            if trimmed.isEmpty {
                 index += 1
                 continue
             }
@@ -102,14 +118,24 @@ enum MarkdownContentParser {
                 continue
             }
             if quoteContent(lines[index]) != nil {
-                let parsed = blockquote(lines, startingAt: index)
+                guard remainingQuoteDepth > 0 else {
+                    blocks.append(.paragraph(trimmed))
+                    index += 1
+                    continue
+                }
+                let parsed = blockquote(
+                    lines, startingAt: index, remainingQuoteDepth: remainingQuoteDepth,
+                    remainingTableCells: &remainingTableCells
+                )
                 blocks.append(parsed.block)
                 index = parsed.nextIndex
                 continue
             }
-            if let table = table(lines, startingAt: index) {
-                blocks.append(.table(table.table))
-                index = table.nextIndex
+            if let header = tableHeader(lines, at: index) {
+                let parsed = table(
+                    lines, startingAt: index, header: header, remainingCells: &remainingTableCells)
+                blocks.append(parsed.block)
+                index = parsed.nextIndex
                 continue
             }
             if index + 1 < lines.count, let level = setextHeadingLevel(lines[index + 1]) {
@@ -158,9 +184,9 @@ enum MarkdownContentParser {
         let nextIndex: Int
     }
 
-    private struct ParsedTable {
-        let table: MarkdownTable
-        let nextIndex: Int
+    private struct TableHeader {
+        let cells: [String]
+        let alignments: [MarkdownTableAlignment]
     }
 
     private struct ParsedList {
@@ -243,7 +269,10 @@ enum MarkdownContentParser {
         return String(content)
     }
 
-    private static func blockquote(_ lines: [String], startingAt index: Int) -> ParsedBlock {
+    private static func blockquote(
+        _ lines: [String], startingAt index: Int, remainingQuoteDepth: Int,
+        remainingTableCells: inout Int
+    ) -> ParsedBlock {
         var quoteLines: [String] = []
         var cursor = index
         while cursor < lines.count, let content = quoteContent(lines[cursor]) {
@@ -251,7 +280,10 @@ enum MarkdownContentParser {
             cursor += 1
         }
         return ParsedBlock(
-            block: .blockquote(parseLines(quoteLines)),
+            block: .blockquote(
+                parseLines(
+                    quoteLines, remainingQuoteDepth: remainingQuoteDepth - 1,
+                    remainingTableCells: &remainingTableCells)),
             nextIndex: cursor
         )
     }
@@ -399,7 +431,7 @@ enum MarkdownContentParser {
         openingFence(lines[index]) != nil
             || atxHeading(lines[index]) != nil
             || quoteContent(lines[index]) != nil
-            || table(lines, startingAt: index) != nil
+            || tableHeader(lines, at: index) != nil
             || isThematicBreak(lines[index])
             || listItem(in: lines[index]) != nil
             || strippedCodeIndent(lines[index]) != nil
@@ -427,24 +459,44 @@ enum MarkdownContentParser {
         String(line.drop(while: { $0 == " " || $0 == "\t" }))
     }
 
-    private static func table(_ lines: [String], startingAt index: Int) -> ParsedTable? {
+    private static func tableHeader(_ lines: [String], at index: Int) -> TableHeader? {
         guard index + 1 < lines.count,
             let headers = tableCells(in: lines[index]),
             let alignments = separatorAlignments(lines[index + 1]),
             headers.count == alignments.count
         else { return nil }
+        return TableHeader(cells: headers, alignments: alignments)
+    }
 
-        var rows: [[String]] = []
+    private static func table(
+        _ lines: [String], startingAt index: Int, header: TableHeader, remainingCells: inout Int
+    ) -> ParsedBlock {
+        let columns = header.cells.count
+        let maximumRows = remainingCells / columns - 1 // Reserve the header.
+        var rows: [[String]]? = columns <= maximumTableColumns && maximumRows >= 0 ? [] : nil
         var cursor = index + 2
         while cursor < lines.count,
-            !lines[cursor].trimmingCharacters(in: .whitespaces).isEmpty,
             let cells = tableCells(in: lines[cursor])
         {
-            rows.append(normalized(cells, columnCount: headers.count))
+            if rows?.count == maximumRows { rows = nil }
+            // Cells past the header are never shown, so they are not kept.
+            rows?.append(normalized(cells, columnCount: columns))
             cursor += 1
         }
-        return ParsedTable(
-            table: MarkdownTable(headers: headers, alignments: alignments, rows: rows),
+        // Consume the same source lines on fallback, but never pad or build
+        // a grid for a table that does not fit.
+        guard let rows else {
+            return ParsedBlock(
+                block: .literalTable(lines[index..<cursor].joined(separator: "\n")),
+                nextIndex: cursor
+            )
+        }
+        remainingCells -= (rows.count + 1) * columns
+        return ParsedBlock(
+            block: .table(MarkdownTable(
+                headers: header.cells, alignments: header.alignments,
+                rows: rows
+            )),
             nextIndex: cursor
         )
     }
@@ -584,6 +636,9 @@ private struct MarkdownBlockView: View {
             HairlineDivider().padding(.vertical, VeetSpace.s1)
         case .table(let table):
             MarkdownTableView(table: table)
+        case .literalTable(let source):
+            Text(verbatim: source)
+                .frame(maxWidth: .infinity, alignment: .leading)
         }
     }
 
@@ -786,12 +841,13 @@ private struct MarkdownTableView: View {
     private var bleeds: Bool { scrollsInsteadOfWrapping && inTranscript }
 
     var body: some View {
+        let widths = scrollsInsteadOfWrapping ? nil : columnWidths()
         ScrollView(.horizontal, showsIndicators: true) {
             Grid(alignment: .leading, horizontalSpacing: 0, verticalSpacing: 0) {
-                row(table.headers, isHeader: true)
+                row(table.headers, isHeader: true, widths: widths)
                 ForEach(Array(table.rows.enumerated()), id: \.offset) { _, cells in
                     HairlineDivider().gridCellUnsizedAxes(.horizontal)
-                    row(cells, isHeader: false)
+                    row(cells, isHeader: false, widths: widths)
                 }
             }
             .clipShape(RoundedRectangle(cornerRadius: A2Metrics.tableRadius, style: .continuous))
@@ -806,10 +862,10 @@ private struct MarkdownTableView: View {
         .environment(\.veetTranscript, false)
     }
 
-    private func row(_ cells: [String], isHeader: Bool) -> some View {
+    private func row(_ cells: [String], isHeader: Bool, widths: [CGFloat]?) -> some View {
         GridRow {
             ForEach(Array(cells.enumerated()), id: \.offset) { index, cell in
-                cellText(cell, isHeader: isHeader, column: index)
+                cellText(cell, column: index, width: widths?[index])
                     .veetType(.dense, weight: isHeader ? .semibold : .regular)
                     .monospacedDigit()
                     .foregroundColor(isHeader ? AppTheme.inkSoft : AppTheme.ink)
@@ -823,25 +879,28 @@ private struct MarkdownTableView: View {
     }
 
     @ViewBuilder
-    private func cellText(_ cell: String, isHeader: Bool, column: Int) -> some View {
-        if scrollsInsteadOfWrapping {
+    private func cellText(_ cell: String, column: Int, width: CGFloat?) -> some View {
+        if let width {
+            inlineMarkdownText(cell)
+                .fixedSize(horizontal: false, vertical: true)
+                .frame(width: width, alignment: table.alignments[column].viewAlignment)
+        } else {
             inlineMarkdownText(cell)
                 .lineLimit(1)
                 .fixedSize(horizontal: true, vertical: true)
-        } else {
-            inlineMarkdownText(cell)
-                .fixedSize(horizontal: false, vertical: true)
-                .frame(width: columnWidth(at: column), alignment: table.alignments[column].viewAlignment)
         }
     }
 
-    private func columnWidth(at index: Int) -> CGFloat {
-        let values = [table.headers[index]] + table.rows.map { $0[index] }
-        let characterCount = values.map(\.count).max() ?? 0
-        return min(
-            maximumColumnWidth,
-            max(minimumColumnWidth, CGFloat(characterCount) * approximateCharacterWidth)
-        )
+    private func columnWidths() -> [CGFloat] {
+        table.headers.indices.map { index in
+            let characterCount = table.rows.reduce(table.headers[index].count) {
+                max($0, $1[index].count)
+            }
+            return min(
+                maximumColumnWidth,
+                max(minimumColumnWidth, CGFloat(characterCount) * approximateCharacterWidth)
+            )
+        }
     }
 }
 

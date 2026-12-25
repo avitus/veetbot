@@ -942,20 +942,35 @@ _ACTIVITY_VERBS = frozenset(
     }
 )
 _ACTIVITY_VERB_ALTERNATION = "|".join(sorted(_ACTIVITY_VERBS, key=len, reverse=True))
+# Commit to the whitespace before the routine or object. The frequency
+# separator must start a new whitespace run, so extending the bounded capture
+# cannot retry the separator from inside the same run.
+_TRAILING_FREQUENCY_SEPARATOR = r"(?<!\s)\s++"
 _WEEKLY_ROUTINE = re.compile(
-    r"\bi\s+(?:currently\s+|still\s+|usually\s+)?(?P<verb>do|follow|practice|perform|attend|take)"
-    r"\s+(?:the\s+|a\s+|an\s+|my\s+)?(?P<routine>[^,;]{1,80}?)\s+(?P<frequency>"
+    r"\bi\s++(?:(?:currently|still|usually)\s++)?(?P<verb>do|follow|practice|perform|attend|take)"
+    r"\s++(?:(?:the|a|an|my)\s++)?(?P<routine>[^,;]{1,80}?)"
+    + _TRAILING_FREQUENCY_SEPARATOR
+    + r"(?P<frequency>"
     + _FREQUENCY
     + r")\b",
     re.IGNORECASE,
 )
+# Consume whole separators so they cannot be redistributed into the bounded
+# object when the frequency fails. Match the original text for evidence.
 _ACTIVITY_FREQUENCY = re.compile(
-    r"\bi\s+(?:currently\s+|still\s+|usually\s+)?(?P<verb>" + _ACTIVITY_VERB_ALTERNATION + r")"
-    r"(?:\s+(?P<object>[^,;]{1,40}?))?\s+(?P<frequency>" + _FREQUENCY + r")\b",
+    r"\bi\s++(?:(?:currently|still|usually)\s++)?(?P<verb>"
+    + _ACTIVITY_VERB_ALTERNATION
+    + r")(?:\s++(?P<object>[^,;]{1,40}?))?"
+    + _TRAILING_FREQUENCY_SEPARATOR
+    + r"(?P<frequency>"
+    + _FREQUENCY
+    + r")\b",
     re.IGNORECASE,
 )
+# Only a comma can separate two whitespace runs here. Neither run can give
+# characters back to the comma or the first-person subject.
 _LEADING_FREQUENCY_HABIT = re.compile(
-    r"\b(?P<frequency>" + _FREQUENCY + r")\s*,?\s*i\s+(?:usually\s+)?"
+    r"\b(?P<frequency>" + _FREQUENCY + r")\s*+(?:,\s*+)?i\s+(?:usually\s+)?"
     r"(?P<verb>" + _ACTIVITY_VERB_ALTERNATION + r")(?:\s+(?P<object>[^,;]{1,40}?))?\s*$",
     re.IGNORECASE,
 )
@@ -1066,14 +1081,16 @@ _RETRACTION_LEAD = (
     r"|gave\s+up|have\s+given\s+up)\s+"
 )
 _CHANGED_RETRACTION_LEAD = r"\bi\s+(?:don't|do\s+not)\s+"
+# Consume the verb-to-object separator once. Giving whitespace back would
+# let the object, change marker, and trailing whitespace retry the same run.
 _RETRACTED_ACTIVITY = re.compile(
     r"(?:"
     + _RETRACTION_LEAD
-    + r"(?P<verb>[a-z]+)(?:\s+(?P<object>[^,;]{1,80}?))?"
+    + r"(?P<verb>[a-z]+)(?:\s++(?P<object>[^,;]{1,80}?))?"
     + r"(?:\s+(?:anymore|any\s+more|now|these\s+days|nowadays))?"
     + r"|"
     + _CHANGED_RETRACTION_LEAD
-    + r"(?P<verb2>[a-z]+)(?:\s+(?P<object2>[^,;]{1,80}?))?"
+    + r"(?P<verb2>[a-z]+)(?:\s++(?P<object2>[^,;]{1,80}?))?"
     + r"\s+(?:anymore|any\s+more|these\s+days|nowadays)"
     + r")\s*$",
     re.IGNORECASE,
@@ -2599,6 +2616,7 @@ class GovernedMemoryService:
         existing_uow: RepositoryUnitOfWork | None = None,
         audit_id: UUID | None = None,
         attribution_host: str | None = None,
+        target_ceiling: Sensitivity = Sensitivity.RESTRICTED,
     ) -> tuple[MemoryRecord, str]:
         """Apply validated formation evidence within an optional caller-owned transaction."""
         attributed_shape = (
@@ -2727,7 +2745,7 @@ class GovernedMemoryService:
                         text=clean_statement,
                         belief_types=[BeliefType.USER_MODEL_ATTR],
                         candidate_selection="relevance",
-                        sensitivity_ceiling=Sensitivity.RESTRICTED,
+                        sensitivity_ceiling=target_ceiling,
                         max_items=8,
                         budget_tokens=2000,
                         min_score=0,
@@ -2746,6 +2764,13 @@ class GovernedMemoryService:
                     and resource_key == _resource_restatement_key(record.statement)
                     and not record.subject.startswith("person:")
                 )
+            # The ceiling applies to every candidate before any can be reused,
+            # promoted, reinforced or superseded.
+            related = [
+                current
+                for current in related
+                if SENSITIVITY_ORDER[current.sensitivity] <= SENSITIVITY_ORDER[target_ceiling]
+            ]
             classified = [
                 (
                     current,
@@ -4902,6 +4927,7 @@ class GovernedMemoryService:
         operation: str,
         statement: str | None,
         expected_position: int,
+        ceiling: Sensitivity,
         effective_at: datetime | None = None,
         existing_uow: RepositoryUnitOfWork,
     ) -> MemoryRecord | None:
@@ -4919,6 +4945,8 @@ class GovernedMemoryService:
         ):
             raise ToolTrustRejectedError("correction requires an owner assertion")
         current = await uow.memories.get(belief_id, self._principal)
+        if SENSITIVITY_ORDER[current.sensitivity] > SENSITIVITY_ORDER[ceiling]:
+            raise NotFoundError("memory not found")
         if current.store_position != expected_position:
             raise ConflictError("memory revision changed")
         if effective_at is not None and (
@@ -5002,6 +5030,7 @@ class GovernedMemoryService:
             trigger="people.owner_correction",
             record_audit=True,
             existing_uow=uow,
+            target_ceiling=ceiling,
         )
         if operation != "affirm":
             # An incorrect fact remains retired with an empty validity interval;

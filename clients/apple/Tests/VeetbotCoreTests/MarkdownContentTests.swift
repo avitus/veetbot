@@ -90,6 +90,37 @@ import Testing
     }
 
     @Test
+    func testTableCellBudgetIncludesPaddingAndIsSharedWithQuotes() throws {
+        let header = Array(repeating: "Name", count: 32).joined(separator: " | ")
+        let separator = Array(repeating: "---", count: 32).joined(separator: " | ")
+        let shortRows = String(repeating: "\n| Value |", count: 127)
+        let table = header + "\n" + separator + shortRows
+        let oversizedTable = table + "\n| Last |"
+        let overflow = MarkdownContentParser.parse("Before\n" + oversizedTable + "\n\nAfter")
+        #expect(overflow == [.paragraph("Before"), .literalTable(oversizedTable), .paragraph("After")])
+
+        let quotedTable = "> A | B\n> --- | ---\n> 1 | 2"
+        let blocks = MarkdownContentParser.parse(table + "\n\n" + quotedTable)
+        guard case .table(let parsed) = blocks.first else {
+            Issue.record("Expected a table at the cell budget")
+            return
+        }
+        #expect(parsed.rows.count == 127)
+        let lastRow = try #require(parsed.rows.last)
+        #expect(lastRow.count == 32)
+        #expect(lastRow.last == "")
+        #expect(blocks.last == .blockquote([.literalTable("A | B\n--- | ---\n1 | 2")]))
+    }
+
+    @Test
+    func testTableColumnLimitAppliesEvenWithoutBodyRows() {
+        let header = Array(repeating: "Name", count: 33).joined(separator: " | ")
+        let separator = Array(repeating: "---", count: 33).joined(separator: " | ")
+        let source = header + "\n" + separator
+        #expect(MarkdownContentParser.parse(source) == [.literalTable(source)])
+    }
+
+    @Test
     func testIncompleteTablesRemainParagraphsAndFencedTablesRemainCode() {
         let incomplete = "| A | B |\n| -- | --- |"
         #expect(
@@ -177,6 +208,34 @@ import Testing
                 MarkdownQuoteRow(depth: 1, block: .paragraph("Outer again")),
             ]
         )
+    }
+
+    @Test
+    func testQuoteDepthIsBoundedAndExcessMarkersRemainVisible() {
+        let prefix = String(repeating: ">", count: 16)
+        let blocks = MarkdownContentParser.parse(
+            """
+            \(prefix) # Deep heading
+            \(prefix)>> Earlier reply
+            \(prefix) > > Earliest reply
+            > Outer again
+            After the quote
+            """
+        )
+
+        guard case .blockquote(let quoted)? = blocks.first else {
+            Issue.record("expected a quote")
+            return
+        }
+        #expect(
+            MarkdownQuoteRow.rows(quoted) == [
+                MarkdownQuoteRow(depth: 16, block: .heading(level: 1, text: "Deep heading")),
+                MarkdownQuoteRow(depth: 16, block: .paragraph(">> Earlier reply")),
+                MarkdownQuoteRow(depth: 16, block: .paragraph("> > Earliest reply")),
+                MarkdownQuoteRow(depth: 1, block: .paragraph("Outer again")),
+            ]
+        )
+        #expect(blocks.dropFirst() == [.paragraph("After the quote")])
     }
 
     @Test

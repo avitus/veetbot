@@ -144,7 +144,7 @@ async def test_the_owner_can_move_formation_to_an_evaluated_alternative(tmp_path
             composition.readiness_probe,
         )
         transport = httpx.ASGITransport(app=app)
-        async with httpx.AsyncClient(transport=transport, base_url="http://agent.test") as client:
+        async with httpx.AsyncClient(transport=transport, base_url="http://localhost") as client:
             offered = (await client.get("/v1/settings/models")).json()["memory_options"]
             saved = await client.put(
                 "/v1/settings/models",

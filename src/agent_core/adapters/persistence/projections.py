@@ -6,7 +6,7 @@ from collections.abc import Container, Sequence
 from typing import Any
 from uuid import UUID
 
-from sqlalchemy import delete, func, select
+from sqlalchemy import case, delete, func, or_, select
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -75,7 +75,20 @@ class PostgresSessionHistoryRepository:
         watermark = cursor.watermark_seq
         session_id = UUID(cursor.scope)
         markers = (
-            select(EventRow.sequence, EventRow.people_erased)
+            select(
+                EventRow.sequence,
+                EventRow.people_erased,
+                EventRow.payload_schema_version,
+                case(
+                    (
+                        or_(
+                            EventRow.payload["source_erased"].astext == "true",
+                            EventRow.event_type == "model.response.completed",
+                        ),
+                        EventRow.payload,
+                    )
+                ),
+            )
             .where(
                 EventRow.session_id == session_id,
                 EventRow.sequence.in_([event.sequence for event in events]),
@@ -89,11 +102,24 @@ class PostgresSessionHistoryRepository:
             # commits with its events, so that projection skips the row lock the
             # least-privilege scheduler role has no UPDATE privilege to take.
             markers = markers.with_for_update()
-        erased = {sequence for sequence, hidden in await self._session.execute(markers) if hidden}
+        current = {
+            sequence: (hidden, version, payload)
+            for sequence, hidden, version, payload in await self._session.execute(markers)
+        }
         inserts: list[dict[str, Any]] = []
         for event in sorted(events, key=lambda item: (item.sequence, item.id)):
             if event.sequence <= watermark:
                 continue
+            erased, version, payload = current.get(
+                event.sequence, (False, event.payload_schema_version, None)
+            )
+            if payload is not None:
+                # A projection may have read the event just before email erasure.
+                # Use the authoritative redacted payload from the locked row.
+                version, payload = self._upcasters.upcast(event.event_type, version, payload)
+                event = event.model_copy(
+                    update={"payload_schema_version": version, "payload": payload}
+                )
             for index, item in enumerate(history_items(event)):
                 inserts.append(
                     {
@@ -101,9 +127,9 @@ class PostgresSessionHistoryRepository:
                         "sequence": event.sequence,
                         "item_index": index,
                         "item": redact(CONVERSATION_ADAPTER.dump_python(item, mode="json"))
-                        if event.sequence in erased
+                        if erased
                         else CONVERSATION_ADAPTER.dump_python(item, mode="json"),
-                        "erasure_cleaned": event.sequence in erased,
+                        "erasure_cleaned": erased,
                         "builder_version": self.builder_version,
                     }
                 )

@@ -369,6 +369,10 @@ class ExecutionRejected(SandboxExecutionError):  # noqa: N818
     """A sandbox command or handle was rejected before execution."""
 
 
+class WorkspaceListingLimitExceededError(ExecutionRejected):
+    """A workspace listing exceeded its traversal or response budget."""
+
+
 class ArtifactStorageError(AgentCoreError):
     """Artifact storage could not satisfy an operation."""
 

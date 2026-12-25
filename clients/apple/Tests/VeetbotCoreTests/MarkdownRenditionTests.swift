@@ -107,6 +107,18 @@ import UIKit
         #expect(rendition.html.contains("<td><strong>Alpha</strong></td>"))
     }
 
+    @Test func wideTablesStayLiteralInTheRendition() {
+        let header = Array(repeating: "Name", count: 33).joined(separator: " | ")
+        let separator = Array(repeating: "---", count: 33).joined(separator: " | ")
+        let source = header + "\n" + separator + "\n| \u{0600}<b>& value</b> |"
+        let rendition = render(source)
+
+        #expect(rendition.plainText == source)
+        #expect(rendition.attributedText.string == source)
+        #expect(rendition.html.contains("\u{0600}&lt;b&gt;&amp; value&lt;/b&gt;"))
+        #expect(!rendition.html.contains("<table"))
+    }
+
     @Test func linksKeepTheirTargetOnlyWhenSafe() throws {
         let rendition = render(
             "[Docs](https://example.com/docs), <https://example.com>, [bad](javascript:alert(1))"

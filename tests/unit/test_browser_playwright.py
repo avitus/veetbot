@@ -8,6 +8,8 @@ which imports the shared page helpers below (``lesson_pages`` and friends).
 from __future__ import annotations
 
 import asyncio
+import base64
+import gzip
 import re
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
@@ -19,8 +21,10 @@ from types import SimpleNamespace
 from typing import Any
 from unittest.mock import AsyncMock, Mock
 
+import httpx
 import playwright
 import pytest
+import zstandard
 from playwright.async_api import ElementHandle, Locator, Page
 from playwright.async_api import Error as PlaywrightError
 from starlette.applications import Starlette
@@ -243,57 +247,155 @@ async def test_popup_close_failure_ends_the_browser_session(stage: str, cancelle
 @pytest.mark.parametrize("cookie", [None, "synthetic_session=existing"])
 async def test_popup_response_policy_preserves_cookies_and_existing_csp(cookie: str | None) -> None:
     """Popup denial must add to the site's policy without replacing response headers."""
-    response = Mock()
-    response.headers = {
-        "content-type": "text/html",
-        "set-cookie": "synthetic_session=ready; Secure; HttpOnly",
-        "content-security-policy": "default-src 'self'",
-    }
-    response.dispose = AsyncMock()
-    route = Mock()
-    browser_headers = {"accept": "text/html"}
-    if cookie is not None:
-        browser_headers["cookie"] = cookie
-    route.request.all_headers = AsyncMock(return_value=browser_headers)
-    route.fetch = AsyncMock(return_value=response)
-    route.fulfill = AsyncMock()
+    requests: list[httpx.Request] = []
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        return httpx.Response(
+            200,
+            headers={
+                "content-type": "text/html",
+                "set-cookie": "synthetic_session=ready; Secure; HttpOnly",
+                "content-security-policy": "default-src 'self'",
+            },
+            stream=httpx.ByteStream(b"<title>Ready</title>"),
+        )
+
+    route = _headed_document_route({"accept": "text/html"} | ({"cookie": cookie} if cookie else {}))
     runtime = PythonPlaywrightRuntime()
+    runtime._document_transport = httpx.MockTransport(respond)
 
-    await runtime._route_headed_document(route)
+    session = Mock(send=AsyncMock())
+    await runtime._route_headed_document(session, route)
 
-    route.fetch.assert_awaited_once_with(
-        headers={"accept": "text/html", "cookie": cookie or ""},
-        max_redirects=0,
-        max_retries=0,
-    )
-    parameters = route.fulfill.call_args.kwargs
-    assert parameters["response"] is response
-    assert parameters["headers"]["set-cookie"] == "synthetic_session=ready; Secure; HttpOnly"
-    assert parameters["headers"]["content-type"] == "text/html"
-    policy = parameters["headers"]["content-security-policy"]
-    assert policy.startswith("default-src 'self', sandbox ")
+    assert len(requests) == 1
+    assert requests[0].headers.get("cookie") == cookie
+    session.send.assert_awaited_once()
+    command, parameters = session.send.call_args.args
+    assert command == "Fetch.fulfillRequest"
+    assert parameters["responseCode"] == 200
+    assert base64.b64decode(parameters["body"]) == b"<title>Ready</title>"
+    fields = [(header["name"], header["value"]) for header in parameters["responseHeaders"]]
+    assert ("set-cookie", "synthetic_session=ready; Secure; HttpOnly") in fields
+    assert ("content-type", "text/html") in fields
+    assert ("content-security-policy", "default-src 'self'") in fields
+    policy = dict(fields)["content-security-policy"]
+    assert policy.startswith("sandbox ")
     directives = policy.split()
     assert "allow-scripts" in directives
     assert "allow-same-origin" in directives
     assert "allow-forms" in directives
     assert "allow-popups" not in directives
     assert "allow-popups-to-escape-sandbox" not in directives
-    response.dispose.assert_awaited_once()
+
+
+def _headed_document_route(headers: dict[str, str]) -> dict[str, Any]:
+    return {
+        "requestId": "doc",
+        "request": {"url": "https://site.example/", "method": "GET", "headers": headers},
+    }
+
+
+async def test_headed_document_stops_reading_at_transfer_limit(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A streamed response with no declared length is closed at the byte limit."""
+
+    class Document(httpx.AsyncByteStream):
+        closed = False
+
+        async def __aiter__(self) -> AsyncIterator[bytes]:
+            yield b"<!doctype html>"
+            yield b"<title>Example</title>"
+            pytest.fail("The transport read past the limit")
+
+        async def aclose(self) -> None:
+            self.closed = True
+
+    stream = Document()
+    route = _headed_document_route({})
+    runtime = PythonPlaywrightRuntime()
+    runtime._document_transport = httpx.MockTransport(
+        lambda request: httpx.Response(200, stream=stream)
+    )
+    monkeypatch.setattr(playwright_adapter, "_MAX_DOCUMENT_BYTES", 20)
+
+    session = Mock(send=AsyncMock())
+    await runtime._route_headed_document(session, route)
+
+    session.send.assert_awaited_once_with(
+        "Fetch.failRequest", {"requestId": "doc", "errorReason": "Failed"}
+    )
+    assert stream.closed
+
+
+def test_headed_document_enforces_decoded_size(monkeypatch: pytest.MonkeyPatch) -> None:
+    """An ordinary gzip document is checked against the decoded byte budget."""
+    html = b"<!doctype html><title>Example site</title><p>Example page content</p>"
+    encoded = bytearray(gzip.compress(html))
+    monkeypatch.setattr(playwright_adapter, "_MAX_DOCUMENT_BYTES", len(html))
+    assert playwright_adapter._decode_document(encoded, "gzip") == html
+
+    monkeypatch.setattr(playwright_adapter, "_MAX_DOCUMENT_BYTES", len(html) - 1)
+    with pytest.raises(ValueError, match="Decoded document exceeds byte limit"):
+        playwright_adapter._decode_document(encoded, "gzip")
+
+
+@pytest.mark.parametrize("frames", [1, 2])
+def test_a_zstd_document_must_carry_every_whole_frame(
+    monkeypatch: pytest.MonkeyPatch, frames: int
+) -> None:
+    """A stream cut inside its checksum decodes in full, yet its end never arrived."""
+    html = b"<!doctype html><title>Example site</title>" + b"<p>Page content</p>" * 200
+    encoded = zstandard.ZstdCompressor(write_checksum=True).compress(html) * frames
+    assert playwright_adapter._decode_document(bytearray(encoded), "zstd") == html * frames
+
+    with pytest.raises(ValueError, match="Incomplete zstd document"):
+        playwright_adapter._decode_document(bytearray(encoded[:-1]), "zstd")
+
+    monkeypatch.setattr(playwright_adapter, "_MAX_DOCUMENT_BYTES", len(html) * frames - 1)
+    with pytest.raises(ValueError, match="Decoded document exceeds byte limit"):
+        playwright_adapter._decode_document(bytearray(encoded), "zstd")
+
+
+async def test_incomplete_document_upload_is_not_sent() -> None:
+    runtime = PythonPlaywrightRuntime()
+    transport = AsyncMock()
+    runtime._document_transport = transport
+    event = _headed_document_route({})
+    event["request"].update(method="POST", hasPostData=True, postDataEntries=[{}])
+    session = Mock(send=AsyncMock())
+    await runtime._route_headed_document(session, event)
+    transport.handle_async_request.assert_not_awaited()
+    session.send.assert_awaited_once_with(
+        "Fetch.failRequest", {"requestId": "doc", "errorReason": "Failed"}
+    )
 
 
 async def test_headed_document_failure_aborts_without_retrying() -> None:
     """A failed document exchange must not replay a potentially mutating form."""
-    route = Mock()
-    route.request.all_headers = AsyncMock(return_value={})
-    route.fetch = AsyncMock(side_effect=PlaywrightError("connection reset"))
-    route.abort = AsyncMock()
-    route.fulfill = AsyncMock()
+    requests: list[httpx.Request] = []
 
-    await PythonPlaywrightRuntime()._route_headed_document(route)
+    def fail(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        raise httpx.ReadError("connection reset")
 
-    route.fetch.assert_awaited_once_with(headers={"cookie": ""}, max_redirects=0, max_retries=0)
-    route.abort.assert_awaited_once_with("failed")
-    route.fulfill.assert_not_awaited()
+    route = _headed_document_route({})
+    route["request"].update(
+        method="POST", postDataEntries=[{"bytes": base64.b64encode(b"answer=salve").decode()}]
+    )
+    runtime = PythonPlaywrightRuntime()
+    runtime._document_transport = httpx.MockTransport(fail)
+
+    session = Mock(send=AsyncMock())
+    await runtime._route_headed_document(session, route)
+
+    assert [(request.method, request.content) for request in requests] == [
+        ("POST", b"answer=salve")
+    ]
+    session.send.assert_awaited_once_with(
+        "Fetch.failRequest", {"requestId": "doc", "errorReason": "Failed"}
+    )
 
 
 async def test_observation_pipelines_slow_controls_with_bounded_concurrency() -> None:
@@ -943,12 +1045,13 @@ class FakeChromiumLaunches:
         session = Mock()
         session.send = AsyncMock(return_value={"frameTree": {"frame": {"id": "main"}}})
         context = Mock()
-        context.route = AsyncMock()
+
         context.new_page = AsyncMock(return_value=Mock())
         context.new_cdp_session = AsyncMock(return_value=session)
         context.close = AsyncMock()
         browser = Mock()
         browser.close = AsyncMock()
+        browser.new_browser_cdp_session = AsyncMock(return_value=session)
 
         async def new_context(**kwargs: Any) -> Mock:
             self.contexts.append(kwargs)
@@ -2388,3 +2491,12 @@ def test_activity_hash_links_cannot_hide_a_payment_view_or_a_second_unsafe_targe
     assert playwright_adapter._meet([ordinary]) == ordinary
     mixed = playwright_adapter._meet([ordinary, payment])
     assert mixed is not None and not mixed.same_document_activity_link
+
+
+def test_a_zstd_document_of_endless_empty_frames_is_refused() -> None:
+    """They pass every byte limit, and decoding runs on the event loop."""
+    empty = zstandard.ZstdCompressor().compress(b"")
+    allowed = playwright_adapter._MAX_ZSTD_FRAMES
+    assert playwright_adapter._decode_document(bytearray(empty * allowed), "zstd") == b""
+    with pytest.raises(ValueError, match="too many frames"):
+        playwright_adapter._decode_document(bytearray(empty * (allowed + 1)), "zstd")

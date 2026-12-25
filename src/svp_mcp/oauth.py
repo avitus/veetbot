@@ -120,6 +120,9 @@ _MAXIMUM_ERROR_BYTES = 4096
 def _token_error(response: httpx.Response) -> str | None:
     """The OAuth error code of a refusal, read within a small bound; never its text."""
 
+    if response.headers.get("content-encoding", "identity").strip().lower() != "identity":
+        # Decoding would expand a chunk before the bound could refuse it.
+        return None
     raw = bytearray()
     for chunk in response.iter_bytes():
         if len(raw) + len(chunk) > _MAXIMUM_ERROR_BYTES:
@@ -148,7 +151,8 @@ def _post(
     403 to a grant request is.
     """
     try:
-        with http.stream("POST", url, follow_redirects=False, **body) as response:
+        headers = {"accept-encoding": "identity"}
+        with http.stream("POST", url, follow_redirects=False, headers=headers, **body) as response:
             status = response.status_code
             if not 200 <= status < 300:
                 refused = grant and status in {400, 401, 403}

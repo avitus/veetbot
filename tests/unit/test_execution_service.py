@@ -4,12 +4,14 @@ import asyncio
 import logging
 import signal
 import stat
+import sys
 import tempfile
 from collections.abc import AsyncIterator, Callable, Iterator, Mapping
 from contextlib import suppress
-from datetime import UTC, datetime
+from dataclasses import replace
+from datetime import UTC, datetime, timedelta
 from pathlib import Path, PurePosixPath
-from typing import cast
+from typing import Any, cast
 from uuid import UUID
 
 import pytest
@@ -30,6 +32,7 @@ from agent_core.domain.errors import (
     ExecutionRejected,
     ExecutionUnavailable,
     WorkspaceEscape,
+    WorkspaceListingLimitExceededError,
 )
 from agent_core.domain.execution import (
     BridgeEndpoint,
@@ -40,6 +43,7 @@ from agent_core.domain.execution import (
     EnvironmentSpec,
     ExecutionCommand,
     ExecutionResult,
+    KillReason,
     ResourceLimits,
     WorkspaceProvenance,
 )
@@ -454,6 +458,53 @@ async def test_execution_service_logs_failure_when_error_response_disconnects(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("overflow", [None, "stdout", "stderr", "combined"])
+async def test_docker_workspace_listing_isolates_python_and_bounds_capture(
+    monkeypatch: pytest.MonkeyPatch, overflow: str | None
+) -> None:
+    environment = DockerExecutionEnvironment(FixedClock(NOW), SequenceIdFactory())
+    spec = _spec(UUID(int=107))
+    handle = EnvironmentHandle("env", spec.tenant_id, spec.run_id, spec.lease_epoch, NOW, NOW)
+    environment._states["env"] = docker_adapter._DockerState(spec, "container", "volume")
+    output_limit = 128 * 1024
+    monkeypatch.setattr(docker_adapter, "_WORKSPACE_LIST_MAX_BYTES", output_limit)
+    spawn = asyncio.create_subprocess_exec
+    arguments: tuple[str, ...] = ()
+    listing = b'[{"path":"notes.txt","kind":"file","size_bytes":4}]'
+
+    async def fake_docker(
+        *argv: str, stdin: int, stdout: int, stderr: int
+    ) -> asyncio.subprocess.Process:
+        nonlocal arguments
+        arguments = argv
+        stdout_size = {
+            "stdout": output_limit + 1,
+            "combined": output_limit // 2 + 1,
+        }.get(overflow or "", 0)
+        stderr_size = {"stderr": output_limit + 1, "combined": output_limit // 2}.get(
+            overflow or "", 0
+        )
+        script = (
+            "import sys\n"
+            f"sys.stdout.buffer.write({listing!r} + b' ' * {stdout_size})\n"
+            f"sys.stderr.buffer.write(b'x' * {stderr_size})\n"
+        )
+        return await spawn(sys.executable, "-c", script, stdin=stdin, stdout=stdout, stderr=stderr)
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", fake_docker)
+    workspace = environment.workspace(handle)
+    if overflow is None:
+        entries = await workspace.listdir("", recursive=True)
+        assert [(entry.path, entry.kind, entry.size_bytes) for entry in entries] == [
+            (PurePosixPath("notes.txt"), "file", 4)
+        ]
+    else:
+        with pytest.raises(WorkspaceListingLimitExceededError, match="listing exceeds"):
+            await workspace.listdir("", recursive=True)
+    assert arguments[:8] == ("docker", "exec", "-w", "/", "container", "python", "-I", "-S")
+
+
+@pytest.mark.asyncio
 async def test_docker_execution_environment_close_discards_every_tracked_runtime(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -688,3 +739,48 @@ async def test_execution_service_rejects_malformed_operation_payloads(
 
     with pytest.raises(ExecutionRejected, match=rf"field {field} is invalid"):
         await client._call(operation, payload)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("late_size", [10, 11])
+async def test_a_snapshot_over_the_quota_never_reports_success(
+    monkeypatch: pytest.MonkeyPatch, late_size: int
+) -> None:
+    """A detached writer can grow the workspace after the check that precedes it."""
+    spec = _spec(UUID(int=107))
+    spec = replace(spec, limits=replace(spec.limits, workspace_bytes=10))
+    environment = DockerExecutionEnvironment(FixedClock(NOW), SequenceIdFactory())
+    handle = EnvironmentHandle(
+        "env", spec.tenant_id, spec.run_id, spec.lease_epoch, NOW, NOW + timedelta(minutes=5)
+    )
+    environment._states["env"] = docker_adapter._DockerState(spec, "container", "volume")
+    spawn = asyncio.create_subprocess_exec
+    commands: list[str] = []
+
+    async def finished(*_argv: str, **pipes: Any) -> asyncio.subprocess.Process:
+        return await spawn(sys.executable, "-c", "", **pipes)
+
+    async def docker(*arguments: str, **_kwargs: object) -> bytes:
+        commands.append(arguments[0])
+        return b""
+
+    async def within_limits(_state: object) -> bool:
+        return False
+
+    async def snapshot(_state: object) -> dict[str, tuple[int, int, int, str]]:
+        return {"late.txt": (late_size, 1, 1, "a" * 64)}
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", finished)
+    monkeypatch.setattr(docker_adapter, "_docker", docker)
+    monkeypatch.setattr(
+        DockerExecutionEnvironment, "_workspace_limit_exceeded", staticmethod(within_limits)
+    )
+    monkeypatch.setattr(environment, "_snapshot", snapshot)
+
+    command = replace(_command(), working_directory=PurePosixPath("."))
+    result = await environment.execute(handle, command)
+
+    over = late_size > 10
+    assert result.killed_by is (KillReason.DISK if over else None)
+    assert result.exit_code == (None if over else 0)
+    assert commands == (["kill", "start"] if over else [])

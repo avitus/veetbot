@@ -911,7 +911,7 @@ import FoundationNetworking
         sessionConfiguration.protocolClasses = [ScheduleViewModelURLProtocol.self]
         let transport = HTTPTransport(
             configuration: configuration,
-            tokenStore: InMemoryTokenStore(token: "valid"),
+            bearerToken: "valid",
             session: URLSession(configuration: sessionConfiguration)
         )
         return VeetbotAPIClient(transport: transport)

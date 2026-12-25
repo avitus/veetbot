@@ -33,12 +33,10 @@ public struct SSEReader: Sendable {
         let transport = transport
         let maximumFrameBytes = maximumFrameBytes
         return BoundedFrameStream.make { channel in
-            let request = try await transport.makeSSERequest(
+            let (bytes, response) = try await transport.openEventStream(
                 path: path,
                 lastEventID: lastEventID
             )
-            let session = await transport.streamingSession()
-            let (bytes, response) = try await session.bytes(for: request)
             guard let http = response as? HTTPURLResponse else {
                 throw SSEReaderError.invalidHTTPResponse
             }

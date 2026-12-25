@@ -182,7 +182,7 @@ async def test_bound_run_view_shows_the_cost_limit(tmp_path: Path) -> None:
         )
         async with httpx.AsyncClient(
             transport=httpx.ASGITransport(app=api, client=("127.0.0.1", 43100)),
-            base_url="http://agent.test",
+            base_url="http://localhost",
         ) as client:
             response = await client.get(f"/v1/runs/{run_id}")
 

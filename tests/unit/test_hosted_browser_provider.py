@@ -2512,3 +2512,41 @@ async def test_a_retry_refused_after_a_lost_answer_still_owes_the_first_send() -
     assert provider.owes_report
     await provider.close()
     assert sessions.released == sessions.sends[:1]
+
+
+@dataclass
+class JoiningSessions(FakeSessions):
+    """Answers the first acquisitions with a live lease that is about to end."""
+
+    short_answers: int = 1
+
+    async def acquire(self, *args: Any, **kwargs: Any) -> BrowserLease:
+        lease = await super().acquire(*args, **kwargs)
+        if len(self.acquisitions) > self.short_answers:
+            return lease
+        return lease.model_copy(update={"expires_at": NOW + timedelta(seconds=15)})
+
+
+async def test_a_fresh_acquisition_that_joins_an_ending_lease_replaces_it() -> None:
+    """The service answers a repeat with the live lease, however soon it ends."""
+    sessions = JoiningSessions()
+    provider = ready_provider(sessions)
+
+    await provider.bind_execution(call_at(NOW))
+    await provider.navigate("https://example.org/lesson")
+
+    assert len(sessions.acquisitions) == 2
+    assert len(sessions.released) == 1
+    assert provider.holds_lease
+
+
+async def test_a_lease_that_cannot_cover_the_call_fails_the_bind_after_one_replacement() -> None:
+    sessions = JoiningSessions(short_answers=5)
+    provider = ready_provider(sessions)
+
+    with pytest.raises(BrowserProviderError) as failed:
+        await provider.bind_execution(call_at(NOW))
+
+    assert failed.value.reason_code == "tool.browser.provider_unavailable"
+    assert failed.value.retryable
+    assert len(sessions.acquisitions) == 2

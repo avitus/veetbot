@@ -394,14 +394,7 @@ public final class ScheduleViewModel: ObservableObject {
             return fixtureClient
         }
         #endif
-        let configurationStore = ConnectionConfigurationStore()
-        guard let configuration = await configurationStore.load() else { return nil }
-        let transport = HTTPTransport(
-            configuration: configuration,
-            tokenStore: KeychainTokenStore(),
-            session: nil
-        )
-        return VeetbotAPIClient(transport: transport)
+        return try? await VeetbotAPIClient.savedConnection()
     }
 
     public func reload(_ section: ScheduleBrowserSection = .current) async {

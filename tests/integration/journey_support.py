@@ -36,7 +36,7 @@ async def api_client(
         composition.readiness_probe,
     )
     transport = httpx.ASGITransport(app=app, client=client_address, raise_app_exceptions=False)
-    async with httpx.AsyncClient(transport=transport, base_url="http://agent.test") as client:
+    async with httpx.AsyncClient(transport=transport, base_url="http://localhost") as client:
         yield client
 
 

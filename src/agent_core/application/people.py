@@ -489,6 +489,7 @@ class PublicPeopleService:
                         "person update requires a label, pin, alias or confirmation"
                     )
                 alias = None
+                assignment_copies: list[PersonIdentifier] = []
                 if request.alias is not None:
                     if not is_safe_text(request.alias.model_dump_json()):
                         raise ToolValidationError("People alias contains refused content")
@@ -545,6 +546,9 @@ class PublicPeopleService:
                                 ),
                             }
                         )
+                        assignment_copies = await self._assignment_copies_to_end(
+                            uow, principal, alias, ceiling=ceiling
+                        )
                 updated = current.model_copy(
                     update={
                         "state": "active" if request.confirm else current.state,
@@ -595,21 +599,22 @@ class PublicPeopleService:
                         alias.model_copy(update={"support_ids": [source.id]}),
                         expected_revision=alias.revision - 1,
                     )
-                if isinstance(request.alias, EndPersonAlias) and alias is not None:
-                    await self._end_assignment_copies(uow, principal, alias)
+                for row in assignment_copies:
+                    await uow.people.put(row, expected_revision=row.revision - 1)
                 return updated
 
-    async def _end_assignment_copies(
-        self, uow: RepositoryUnitOfWork, principal: Principal, ended: PersonIdentifier
-    ) -> None:
-        """End every other open copy of the assignment the owner ended.
-
-        The profile lists one alias per assignment while correspondence keeps
-        one observed copy per message (ADR-0121); ending only the listed row
-        would leave the address resolving to this person.
-        """
+    async def _assignment_copies_to_end(
+        self,
+        uow: RepositoryUnitOfWork,
+        principal: Principal,
+        ended: PersonIdentifier,
+        *,
+        ceiling: Sensitivity,
+    ) -> list[PersonIdentifier]:
+        """Authorize all open copies before ending the assignment (ADR-0121)."""
         if ended.valid_to is None:
-            return
+            return []
+        copies: list[PersonIdentifier] = []
         value = normalize_identifier(ended.identifier_kind, ended.namespace, ended.value)
         after: UUID | None = None
         while True:
@@ -640,7 +645,10 @@ class PublicPeopleService:
                     or normalize_identifier(row.identifier_kind, row.namespace, row.value) != value
                 ):
                     continue
-                await uow.people.put(
+                # Enumerate at full visibility so a hidden copy cannot leave the assignment open.
+                if await uow.people.get(principal, row.id, ceiling=ceiling) is None:
+                    raise NotFoundError("person alias not found")
+                copies.append(
                     row.model_copy(
                         update={
                             "valid_to": ended.valid_to,
@@ -649,11 +657,10 @@ class PublicPeopleService:
                                 self._clock.now(), row.updated_at + timedelta(microseconds=1)
                             ),
                         }
-                    ),
-                    expected_revision=row.revision,
+                    )
                 )
             if len(page) <= 100:
-                return
+                return copies
             after = page[99].id
 
     async def get(
@@ -1803,7 +1810,10 @@ class PublicPeopleService:
                 replay = PeopleCorrectionResult.model_validate(receipt.payload["result"])
                 if replay.belief is not None:
                     live = await uow.memories.get(replay.belief.id, principal)
-                    if SENSITIVITY_ORDER[live.sensitivity] > SENSITIVITY_ORDER[ceiling]:
+                    if any(
+                        SENSITIVITY_ORDER[level] > SENSITIVITY_ORDER[ceiling]
+                        for level in (live.sensitivity, replay.belief.sensitivity)
+                    ):
                         raise NotFoundError("person not found")
                 return replay
             if person.revision != request.expected_revision:
@@ -1887,8 +1897,14 @@ class PublicPeopleService:
                 statement=request.statement,
                 effective_at=request.effective_at,
                 expected_position=request.expected_position,
+                ceiling=ceiling,
                 existing_uow=uow,
             )
+            if (
+                result is not None
+                and SENSITIVITY_ORDER[result.sensitivity] > SENSITIVITY_ORDER[ceiling]
+            ):
+                raise NotFoundError("memory not found")
             for row in affected:
                 if request.operation == "remove":
                     await uow.people.erase(principal, [row.id])

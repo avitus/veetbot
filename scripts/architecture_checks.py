@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ast
 import hashlib
+import os
 import re
 import subprocess
 import sys
@@ -46,14 +47,16 @@ MODULE_SCOPE_RESOURCE_FACTORIES = frozenset(
 
 def _candidate_files(root: Path) -> list[Path]:
     result = subprocess.run(
-        ["git", "ls-files", "--cached", "--others", "--exclude-standard"],
+        ["git", "ls-files", "-z", "--cached", "--others", "--exclude-standard"],
         cwd=root,
         capture_output=True,
-        text=True,
         check=True,
     )
     candidates: list[Path] = []
-    for relative in result.stdout.splitlines():
+    for raw_path in result.stdout.split(b"\0"):
+        if not raw_path:
+            continue
+        relative = os.fsdecode(raw_path)
         path = root / relative
         if not path.is_file():
             continue
@@ -112,16 +115,14 @@ def secret_findings(root: Path) -> tuple[list[Finding], list[str]]:
     observed_allowlist: set[tuple[str, int, str]] = set()
     for path in _candidate_files(root):
         relative = path.relative_to(root).as_posix()
-        try:
-            lines = path.read_text(encoding="utf-8").splitlines()
-        except UnicodeDecodeError:
-            continue
+        # Preserve undecodable bytes so they cannot suppress the rest of the scan.
+        lines = path.read_text(encoding="utf-8", errors="surrogateescape").splitlines()
         for line_number, line in enumerate(lines, 1):
             for rule, pattern in SECRET_RULES.items():
                 if pattern.search(line) is None:
                     continue
                 key = (relative, line_number, rule)
-                line_sha256 = hashlib.sha256(line.encode()).hexdigest()
+                line_sha256 = hashlib.sha256(line.encode(errors="surrogateescape")).hexdigest()
                 if allowlist.get(key) == line_sha256:
                     observed_allowlist.add(key)
                 else:

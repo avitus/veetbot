@@ -1937,3 +1937,16 @@ real container: the relay, a command started from a script, the workspace
 kept between two scripts of one run, the scrubbed environment, the network
 denial and a refusal the script can read. It carries the `sandbox` marker, so
 `make test-sandbox` runs it after rebuilding the image.
+
+## Docker workspace helpers
+
+The Docker adapter runs its inline Python workspace helpers from the
+read-only container root in isolated mode. Snapshot metadata has a
+separate 64 MiB combined stdout and stderr limit. If the helper exceeds
+it, the service discards the sandbox and reports `ExecutionUnavailable`
+instead of using a partial snapshot.
+
+Before decoding a directory listing, the execution service caps the helper's
+combined standard output and error at 256 KiB. A listing above that limit fails
+with a listing-limit error; callers can request a narrower directory. Listings
+within the limit still go through the tool's entry and result limits.

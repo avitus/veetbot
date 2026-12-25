@@ -223,3 +223,11 @@ def test_reel_draft_needs_a_successful_catalog_read_in_the_owner_turn() -> None:
     assert not _project_table_sources_only(
         checkpoint(request, ToolCallItem.model_validate(legacy), rows)
     )
+
+
+def test_compaction_never_clears_what_the_dropped_history_held() -> None:
+    """The summary replaces the upload and the email, so neither flag can see them."""
+    whole = checkpoint(user("Call them"))
+    assert not _active_turn_facts(whole).conversation_compacted
+    for dropped in ({"compacted_summary": "Earlier turns"}, {"replaced_through_sequence": 9}):
+        assert _active_turn_facts(whole.model_copy(update=dropped)).conversation_compacted

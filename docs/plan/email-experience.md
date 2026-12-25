@@ -1783,14 +1783,35 @@ be cancelled and allowed to settle, even before their first source result exists
 This conservative owner-scoped guard may wait for another email-capable Chat
 run; it does not delete that run or its unrelated content. Session/run locks
 serialize the check with admission, and exclusion tombstones prevent new
-formation after commit. Source-qualified normalized result
-objects are removed from tool events and invocation result copies. Terminal
-checkpoints and derived summaries are invalidated so a replay cannot restore the
-content; other messages in a mixed thread and owner-authored conversation events
-remain. Independently supported owner beliefs remain. Source tombstones survive
+formation after commit.
+
+Source-qualified normalized result objects are removed from tool events and
+invocation result copies. For affected runs, erasure replaces intermediate
+assistant content with the erasure marker and clears model-supplied call
+arguments in events, history and invocation records. A source read's own
+invocation keeps its arguments, which name the source rather than copy it. Tool
+names, call identifiers, statuses and argument hashes stay, so a call still
+pairs with its result.
+
+Cleanup also covers turns seeded from affected session history. A run counts as
+affected through recall only when its trace rendered the erased belief: one that
+was merely ranked or cut for budget loses the identifier and nothing else.
+Cleanup invalidates affected runs' terminal
+checkpoints and removes generated replies and working-state control copies. The
+log does not trace individual words back to their sources, so affected working
+state drops uncited generated fields and keeps entries whose event citations
+remain intact. Checkpoint seeding rejects facts and tasks that cite erased source
+events. Other messages in a mixed thread, owner-authored conversation events and
+independently supported owner beliefs remain. Source tombstones survive
 content removal and prevent reimport. Exported artifact copies require the
 existing artifact deletion/retry machinery; a pending byte deletion is reported
 as pending, never as successful erasure. No generic API gains event editing.
+
+Gmail search previews are matched by their bound account and thread because
+they carry no message ID. Their erasure markers retain the thread ID so retries
+can still find dependent copies. An earlier cleanup could redact a preview and
+miss the replies written from it, so a retry treats every later turn of that
+session as having read it: nothing records which turns had not.
 
 People-derived copies in other sessions also receive a durable read/write fence
 and bounded cleanup receipts. Snapshot trace references are captured before
@@ -1800,7 +1821,6 @@ opaque suppression keys and cleanup cursors; owner-confirmed beliefs stay outsid
 Email-derived belief suppression. The source response stays `cleanup_pending`
 while either byte deletion or People copy cleanup remains outstanding, including
 on retries after its source rows are gone.
-
 
 ### Semantic activation and passage provenance
 

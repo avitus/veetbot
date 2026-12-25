@@ -15,11 +15,12 @@ from uuid import UUID
 import pytest
 
 from agent_core.adapters.determinism import FixedClock, RandomIdFactory, SystemClock
+from agent_core.adapters.execution import docker as docker_adapter
 from agent_core.adapters.execution.docker import (
     DockerExecutionEnvironment,
     resolve_local_image_digest,
 )
-from agent_core.domain.errors import WorkspaceEscape
+from agent_core.domain.errors import ExecutionUnavailable, WorkspaceEscape
 from agent_core.domain.execution import (
     BridgeEndpoint,
     EgressDestination,
@@ -286,6 +287,23 @@ print(json.dumps(out,sort_keys=True))
     assert reasons[("169.254.169.254", 80)] == "destination_miss"
     assert reasons[("localtest.me", 80)] == "private_address"
     assert reasons[("example.com", 81)] == "port_miss"
+
+
+async def test_snapshot_output_has_its_own_limit(
+    runtime: tuple[DockerExecutionEnvironment, str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async with _environment(runtime, run_id=109) as (adapter, handle):
+        result = await _execute(adapter, handle, "open('first.txt', 'w').close()", maximum_output=1)
+        assert result.exit_code == 0
+        assert PurePosixPath("first.txt") in {change.path for change in result.files_changed}
+
+        container = adapter._state(handle).container_id
+        monkeypatch.setattr(docker_adapter, "_SNAPSHOT_OUTPUT_BYTES", 64)
+        with pytest.raises(ExecutionUnavailable, match="output limit"):
+            await _execute(adapter, handle, "open('second.txt', 'w').close()")
+        assert handle.environment_id not in adapter.live_environment_ids()
+        with pytest.raises(ExecutionUnavailable):
+            await docker_adapter._docker("container", "inspect", container)
 
 
 async def test_limits_enforced(runtime: tuple[DockerExecutionEnvironment, str]) -> None:

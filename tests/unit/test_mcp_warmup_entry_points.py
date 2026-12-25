@@ -142,7 +142,7 @@ class _ServedAPI:
 
     def client(self) -> httpx.AsyncClient:
         transport = httpx.AsyncHTTPTransport(uds=self.path)
-        return httpx.AsyncClient(transport=transport, base_url="http://api")
+        return httpx.AsyncClient(transport=transport, base_url="http://localhost")
 
     def stop(self) -> None:
         self.servers[0].should_exit = True

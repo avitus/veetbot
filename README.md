@@ -94,7 +94,10 @@ changing a secret and once in each new worktree. Without Doppler access, run
 `cp .env.example .env` instead.
 
 Either way the default environment uses development authentication and a
-scripted fake model, so the first run is local, deterministic, and free.
+scripted fake model, so the first run is local, deterministic, and free. Use
+`localhost`, `127.0.0.1`, or `[::1]` (with the API port if needed) to connect
+to the development API. Development authentication requires both a loopback
+connection and one of these local request hosts.
 
 ### 2. Start PostgreSQL
 

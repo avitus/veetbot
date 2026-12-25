@@ -48,6 +48,25 @@ public struct VeetbotAPIClient: Sendable {
         self.transport = transport
     }
 
+    /// Clients outside Chat load the saved destination and its matching bearer.
+    static func savedConnection() async throws -> VeetbotAPIClient? {
+        guard let configuration = await ConnectionConfigurationStore().load() else { return nil }
+        let store = KeychainTokenStore()
+        guard let token = try await store.readToken(for: configuration), !token.isEmpty else {
+            return nil
+        }
+        return VeetbotAPIClient(transport: HTTPTransport(
+            configuration: configuration,
+            bearerToken: token,
+            credentialIsCurrent: {
+                // A saved-connection client can outlive Settings or run outside
+                // Chat. A later lookup may reject its credential, never replace it.
+                guard let current = try await store.readToken(for: configuration) else { return false }
+                return current.utf8.elementsEqual(token.utf8)
+            }
+        ))
+    }
+
     public func createSession(
         agentID: String = "general",
         metadata: [String: JSONValue] = [:],

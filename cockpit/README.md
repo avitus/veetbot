@@ -29,11 +29,18 @@ That installs the locked dependencies, Chromium and WebKit, builds the runtime i
 `dist/`, runs every test under `tests/` (kit, builder, manifest, fixture,
 screen and realm among them), and lints. The fixture preview uses WebKit and returns visible text and a PNG.
 
-Build one widget package:
+Build one widget package from the repository root. The CLI requires Docker
+with the gVisor `runsc` runtime registered and a local builder image:
 
 ```bash
+make cockpit-builder-image
 node cockpit/builder/cli.mjs build cockpit/examples/widgets/weather --out /tmp/bundles
 ```
+
+Rebuild the image after changes to the builder or kit. The CLI sends package
+contents to the offline container on stdin, without mounting host paths. It
+fails if the sandbox cannot start. The internal worker is for the builder
+container and tests using repository-controlled fixtures.
 
 The command prints one JSON report and exits 0 when the widget built, 1 when it
 was rejected with diagnostics, and 2 on a usage or internal error.
