@@ -94,6 +94,10 @@ has Copy, which writes formatted text (RTF and HTML, plus plain text without
 Markdown symbols), and Select Text, which opens the message in a native text view
 where any range can be selected.
 
+On Mac, clicking a reel progress link in a finished reply opens the editing
+job in Activity. After hiding the panel, click the same link to reopen it
+and see the current stage, completed steps and any verified preview.
+
 Settings shows one group at a time — Connection, Models, Website access, MCP
 servers, Integration keys, Notifications, Appearance, SMS integration (iOS), Folder access (Mac) and
 Data & privacy —

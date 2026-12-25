@@ -620,13 +620,21 @@ final class ConversationNavigationUITests: XCTestCase {
         app.launch()
         let panel = app.descendants(matching: .any)["inspector.chat"]
         let link = app.staticTexts["Track the reel"]
+        func openProgress() {
+            // Moving from the inspector to the message reveals its action
+            // bar. Let that update finish before clicking the Markdown link.
+            revealMessageActions(link)
+            XCTAssertTrue(app.buttons["chat.message.copy.event-2"].waitForExistence(timeout: 5))
+            XCTAssertTrue(link.wait(for: \.isHittable, toEqual: true, timeout: 5))
+            link.click()
+            XCTAssertTrue(panel.waitForExistence(timeout: 5))
+        }
         XCTAssertTrue(link.waitForExistence(timeout: 10))
         if panel.exists {
             app.buttons["inspector.hide"].click()
             XCTAssertTrue(panel.waitForNonExistence(timeout: 5))
         }
-        link.click()
-        XCTAssertTrue(panel.waitForExistence(timeout: 5))
+        openProgress()
         XCTAssertTrue(panel.descendants(matching: .any)["inspector.chat.editProgress"].exists)
         XCTAssertTrue(panel.staticTexts["2 of 5 ranges processed"].waitForExistence(timeout: 5))
         app.buttons["inspector.hide"].click()
@@ -634,9 +642,7 @@ final class ConversationNavigationUITests: XCTestCase {
         // Exercise the second reveal only from a settled, collapsed panel.
         XCTAssertTrue(panel.waitForNonExistence(timeout: 5))
         try Data("publishing".utf8).write(to: completionFile, options: .atomic)
-        XCTAssertTrue(link.wait(for: \.isHittable, toEqual: true, timeout: 5))
-        link.click()
-        XCTAssertTrue(panel.waitForExistence(timeout: 5))
+        openProgress()
         XCTAssertTrue(panel.staticTexts["Completed steps"].waitForExistence(timeout: 5))
         XCTAssertTrue(panel.staticTexts["Scanned folder"].waitForExistence(timeout: 5))
         let savedCount = panel.staticTexts["7 clips"]
@@ -2666,11 +2672,12 @@ final class ConversationNavigationUITests: XCTestCase {
         // token row is below the fold, even though it exists in the AX tree.
         let page = app.scrollViews["settings.detail"]
         XCTAssertTrue(page.waitForExistence(timeout: 5))
+        page.hover()
         for _ in 0..<6 where !page.frame.insetBy(dx: 0, dy: 8).contains(eye.frame) {
             page.scroll(byDeltaX: 0, deltaY: -160)
             waitForSettledFrame(of: eye, stableFor: 5)
         }
-        XCTAssertTrue(eye.isHittable)
+        XCTAssertTrue(eye.wait(for: \.isHittable, toEqual: true, timeout: 5), eye.debugDescription)
         #endif
         activate(eye)
         XCTAssertTrue(eye.wait(for: \.label, toEqual: "Hide token", timeout: 5), eye.debugDescription)
