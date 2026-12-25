@@ -14,6 +14,37 @@ import Testing
 
     // MARK: - Device sign-in
 
+    @Test
+    func forgettingDoesNotWaitForThePostDeletionProfileList() async throws {
+        let id = UUID()
+        let list = "GET veetbot.test /v1/browser-profiles"
+        let server = DeviceFlowServer { request in
+            switch Self.route(request) {
+            case "POST veetbot.test /v1/browser-profiles/\(id.uuidString)/revoke":
+                return (200, Self.profile(id, origins: ["https://example.org"], status: "revoked"))
+            case "DELETE veetbot.test /v1/browser-profiles/\(id.uuidString)": return (204, "")
+            case list: return (200, Self.emptyPage)
+            default: return nil
+            }
+        }
+        let tokens = InMemoryTokenStore()
+        let model = try await configuredModel(server, tokens: tokens)
+        let held = server.hold(list)
+        defer { held.open() }
+        let removal = try #require(model.beginBrowserProfileRemoval(id, generation: model.connectionGeneration))
+        try #require(await server.arrival(of: list))
+        let forgetting = Task { await model.forgetCredentials() }
+        for _ in 0..<500 {
+            if await tokens.readToken() == nil { break }
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
+        #expect(await tokens.readToken() == nil)
+        held.open()
+        await removal.value
+        #expect(await forgetting.value)
+        #expect(!model.removalRefused)
+    }
+
     @Test(arguments: [false, true])
     func changingConnectionKeepsAnAdmittedRemovalFailureVisible(forget: Bool) async throws {
         let id = UUID()

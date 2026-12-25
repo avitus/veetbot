@@ -1015,7 +1015,9 @@ changes its origins. Only the latest profile refresh on the current
 connection may reconcile bindings and publish the list. Sign-in checks
 wait for that refresh before selecting a login. Saving or forgetting a connection
 waits for registered removals before retiring the original transport,
-including when the address and credential stay the same. During the change
+including when the address and credential stay the same. Confirmed deletion
+removes the row immediately. The subsequent profile refresh runs separately
+so a slow list response cannot delay local credential deletion. During the change
 Remove is disabled. Confirmation registers removal immediately for the
 connection shown. A refused or unconfirmed removal keeps its retry notice
 in Settings until the owner dismisses it, even after the connection changes. Local Forget

@@ -3320,7 +3320,6 @@ public final class ChatViewModel: ObservableObject {
 
     private func removeBrowserProfile(_ profileID: UUID, using api: VeetbotAPIClient, generation: UUID) async {
         guard generation == connectionGeneration else { return }
-        var deleted = false
         isManagingWebsiteAccess = true
         defer { isManagingWebsiteAccess = false }
         do {
@@ -3336,8 +3335,11 @@ public final class ChatViewModel: ObservableObject {
             await kindleLogins.profileRevoked(profileID)
             guard generation == connectionGeneration else { return }
             try await api.deleteBrowserProfile(profileID)
-            deleted = true
             guard generation == connectionGeneration else { return }
+            // Deletion is confirmed. Drop the row and supersede any older
+            // list before yielding. A refresh must never hold up token deletion.
+            browserProfiles.removeAll { $0.id == profileID }
+            startBrowserProfileReload(using: api)
             if selectedBrowserProfileID == profileID {
                 selectedBrowserProfileID = nil
                 await configurationStore.saveBrowserProfileID(nil)
@@ -3345,11 +3347,9 @@ public final class ChatViewModel: ObservableObject {
             if browserAuthentication?.profileID == profileID {
                 clearWebsiteAuthenticationState()
             }
-            try await reloadBrowserProfiles(using: api)
             errorMessage = nil
         } catch {
-            // A list refresh can fail even after a confirmed deletion.
-            if !deleted { removalRefused = true }
+            removalRefused = true
             present(error)
         }
     }
@@ -3480,14 +3480,20 @@ public final class ChatViewModel: ObservableObject {
         return firstError
     }
 
-    private func reloadBrowserProfiles(using api: VeetbotAPIClient) async throws {
-        guard api.transport === self.api?.transport else { throw CancellationError() }
+    private func startBrowserProfileReload(using api: VeetbotAPIClient) {
         let generation = connectionGeneration
         let reloadID = UUID()
         let task = Task {
+            guard generation == connectionGeneration, browserProfileReload?.id == reloadID else { return }
             try await loadBrowserProfiles(using: api, generation: generation, reloadID: reloadID)
         }
         browserProfileReload = (reloadID, task)
+    }
+
+    private func reloadBrowserProfiles(using api: VeetbotAPIClient) async throws {
+        guard api.transport === self.api?.transport else { throw CancellationError() }
+        let generation = connectionGeneration
+        startBrowserProfileReload(using: api)
         // Sign-in callers must decide readiness from the newest published
         // list. Join a superseding load even when the earlier request failed.
         while let current = browserProfileReload {
