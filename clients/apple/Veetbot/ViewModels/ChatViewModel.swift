@@ -3256,7 +3256,7 @@ public final class ChatViewModel: ObservableObject {
             guard generation == connectionGeneration else { return }
             _ = try await api.revokeBrowserProfile(profileID)
             guard generation == connectionGeneration else { return }
-            await kindleLogins.forget(profileID)
+            await kindleLogins.profileRevoked(profileID)
             guard generation == connectionGeneration else { return }
             try await api.deleteBrowserProfile(profileID)
             guard generation == connectionGeneration else { return }

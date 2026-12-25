@@ -14,6 +14,32 @@ import Testing
 
     // MARK: - Device sign-in
 
+    @Test
+    func revocationDisablesRememberEvenWhenDeletionFails() async throws {
+        let id = UUID()
+        let origins = ["https://read.amazon.com"]
+        let server = DeviceFlowServer { request in
+            switch Self.route(request) {
+            case "POST veetbot.test /v1/browser-profiles/\(id.uuidString)/revoke":
+                return (200, Self.profile(id, origins: origins, status: "revoked"))
+            case "DELETE veetbot.test /v1/browser-profiles/\(id.uuidString)":
+                return (503, #"{"error":{"code":"unavailable","message":"Unavailable."}}"#)
+            default:
+                return nil
+            }
+        }
+        let model = try await configuredModel(server)
+        let profile = try JSONDecoder.server.decode(
+            BrowserProfileView.self,
+            from: Data(Self.profile(id, origins: origins, status: "needs_user").utf8)
+        )
+        let request = try #require(model.beginDeviceSignIn(profile: profile))
+        #expect(model.kindleLogins.canRemember(request))
+        await model.removeBrowserProfile(id)
+        #expect(server.routes.contains("DELETE veetbot.test /v1/browser-profiles/\(id.uuidString)"))
+        #expect(!model.kindleLogins.canRemember(request))
+    }
+
     @Test(arguments: [true, false])
     func temporaryVerificationFailuresUseFreshCeremoniesAtMostThreeTimes(succeeds: Bool) async throws {
         let profileID = UUID()

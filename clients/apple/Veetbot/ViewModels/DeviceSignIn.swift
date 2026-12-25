@@ -111,6 +111,10 @@ final class KindleDeviceLogins: ObservableObject {
     private static let key = "veetbot.kindle.deviceLogins"
     private var account: String?
     @Published private var entries: [UUID: Entry]
+    // A sheet can outlive the profile snapshot that opened it. Keep the
+    // latest complete list and fence confirmed revocations even before a reload.
+    @Published private var profileOrigins: [UUID: Set<String>]?
+    @Published private var revoked: Set<UUID> = []
     private var pendingStoreIDs: Set<UUID>
     private var recovery: Task<Void, Never>?
 
@@ -133,7 +137,12 @@ final class KindleDeviceLogins: ObservableObject {
 
     func bind(server: URL, token: String) async {
         let binding = Data((server.absoluteString + "\u{0}" + token).utf8)
-        account = Data(SHA256.hash(data: binding)).base64EncodedString()
+        let next = Data(SHA256.hash(data: binding)).base64EncodedString()
+        if account != next {
+            profileOrigins = nil
+            revoked = []
+        }
+        account = next
         await remove(entries.filter { $0.value.account != account }.map(\.key))
         await recovery?.value
     }
@@ -144,14 +153,25 @@ final class KindleDeviceLogins: ObservableObject {
     }
 
     func reconcile(_ profiles: [BrowserProfileView]) async {
-        let retained = profiles.filter { $0.status != .revoked && entries[$0.id]?.origins == Set($0.allowedOrigins) }
-        await remove(Array(Set(entries.keys).subtracting(retained.map(\.id))))
+        revoked.formUnion(profiles.filter { $0.status == .revoked }.map(\.id))
+        var current: [UUID: Set<String>] = [:]
+        for profile in profiles where !revoked.contains(profile.id) {
+            current[profile.id] = Set(profile.allowedOrigins)
+        }
+        profileOrigins = current
+        await remove(entries.filter { current[$0.key] != $0.value.origins }.map(\.key))
+    }
+
+    func profileRevoked(_ profile: UUID) async {
+        revoked.insert(profile)
+        await remove([profile])
     }
 
     func canRemember(_ request: DeviceSignInRequest) -> Bool {
         let origins = Set(request.allowedOrigins)
-        return account != nil && request.profileID != nil
-            && origins.contains("https://read.amazon.com")
+        guard account != nil, let profile = request.profileID, !revoked.contains(profile) else { return false }
+        if let profileOrigins, profileOrigins[profile] != origins { return false }
+        return origins.contains("https://read.amazon.com")
             && origins.isSubset(of: ["https://read.amazon.com", "https://www.amazon.com"])
             && WebsiteSessionScope(allowedOrigins: request.allowedOrigins).allows(request.startURL)
     }

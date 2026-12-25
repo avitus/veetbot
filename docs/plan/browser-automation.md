@@ -1009,7 +1009,10 @@ refuse device begins by configuration, with
 
 The client signs the user in inside its own app. By default it uses a private,
 non-persistent store. An existing Kindle login can opt into a separate WebKit
-store on this device (ADR-0393). When removing a login, the client replaces
+store on this device (ADR-0393). An open window loses the option to remember
+a login on revocation or when the latest profile list omits the login or
+changes its origins. Local Forget alone still allows a fresh opt-in.
+When removing a login, the client replaces
 the binding with a pending store identifier in the same preferences write.
 It retries interrupted erasure on launch. Only successful removal of the
 store retires its identifier because a closing window can still write data.

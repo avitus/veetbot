@@ -258,6 +258,9 @@ extension DeviceSignInConfigurationTests {
         reopened.remember(login)
         await reopened.reconcile([])
         #expect(reopened.identifier(for: login) == nil)
+        #expect(!reopened.canRemember(login))
+        reopened.remember(login)
+        #expect(!reopened.remembers(login.profileID!))
     }
 
     @Test
@@ -342,10 +345,18 @@ extension DeviceSignInConfigurationTests {
         #expect(logins.identifier(for: request(id: id, hosts: ["read.amazon.com"])) == nil)
         await logins.reconcile([profile(.revoked)])
         #expect(logins.identifier(for: login) == nil)
+        #expect(!logins.canRemember(login))
         logins.remember(login)
+        #expect(!logins.remembers(id))
         await logins.bind(server: URL(string: "https://second.test")!, token: "fixture")
         #expect(logins.identifier(for: login) == nil)
+        await logins.reconcile([profile(.needsUser)])
+        let stale = request(id: id, hosts: ["read.amazon.com"])
+        #expect(!logins.canRemember(stale))
+        logins.remember(stale)
+        #expect(!logins.remembers(id))
         logins.remember(login)
+        #expect(logins.remembers(id))
         await logins.disconnect()
         #expect(!logins.canRemember(login))
         #expect(logins.identifier(for: login) == nil)
