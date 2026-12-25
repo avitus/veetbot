@@ -14,16 +14,39 @@ from pathlib import Path
 from uuid import uuid4
 
 import pytest
+from sqlalchemy import literal, select
+from sqlalchemy.dialects.postgresql import JSONB
 
 from agent_core.adapters.determinism import FixedClock
+from agent_core.adapters.persistence.database import create_engine
 from agent_core.bootstrap import build
 from agent_core.domain.cockpit import RevisionSource, RevisionState, WidgetState
+from agent_core.domain.cockpit_installation import WidgetInstallation
 from agent_core.domain.errors import ConflictError
 from tests.contract.support import NOW
 from tests.gates.cockpit_publication_support import package, publication_stack
 from tests.integration.m2_support import PRINCIPAL, database_settings
 
 BRANCH_REF = "/repos/avitus/veetbot/git/refs/heads/cockpit/widgets"
+
+
+async def test_preparation_access_receipt_survives_jsonb_number_round_trip() -> None:
+    from tests.unit.test_cockpit_installation import proposal
+
+    arguments = proposal()
+    inputs = {"items": [1e20, {"decimal": 1.2345678901234567e23}, 1.25, True, "1e20"]}
+    arguments["job"]["access"]["inputs"] = inputs
+    plan = WidgetInstallation.model_validate(arguments)
+    receipt = plan.access_receipt()
+    engine = create_engine(database_settings().database_url)
+    try:
+        async with engine.connect() as connection:
+            stored = await connection.scalar(select(literal(arguments, type_=JSONB)))
+    finally:
+        await engine.dispose()
+    recovered = WidgetInstallation.model_validate(stored)
+    assert recovered.access_receipt() == receipt
+    assert plan.job and isinstance(plan.job.access.inputs["items"][0], float)
 
 
 async def test_a_delete_and_a_write_wait_for_the_widget_lock_before_checking_the_head(

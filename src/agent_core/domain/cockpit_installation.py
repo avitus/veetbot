@@ -2,6 +2,7 @@
 
 import hashlib
 import json
+from decimal import Decimal
 from typing import Any
 from uuid import UUID
 
@@ -10,6 +11,18 @@ from pydantic import BaseModel, ConfigDict, Field
 from agent_core.domain.argument_views import approval_argument_view
 from agent_core.domain.cockpit import WIDGET_SLUG_PATTERN
 from agent_core.domain.jobs import JobAccess, JobManifest
+
+
+def _receipt_value(value: Any) -> Any:
+    """Match JSONB's expansion of integral exponent numbers without rounding."""
+    if isinstance(value, float) and value.is_integer():
+        # PostgreSQL receives the JSON decimal, not the exact binary float.
+        return int(Decimal(str(value)))
+    if isinstance(value, list):
+        return [_receipt_value(item) for item in value]
+    if isinstance(value, dict):
+        return {key: _receipt_value(item) for key, item in value.items()}
+    return value
 
 
 class InstallationJob(BaseModel):
@@ -31,22 +44,18 @@ class WidgetInstallation(BaseModel):
     expected_revision: UUID | None = None
     job: InstallationJob | None = None
 
-    @property
-    def input_bytes(self) -> int | None:
-        """Use the same JSON size as the private job input limit."""
-        return len(json.dumps(self.job.access.inputs).encode()) if self.job else None
-
     def access_receipt(self) -> dict[str, Any]:
         """Compare grants across retries without copying private inputs into the timeline."""
         if self.job is None:
             return {"input_bytes": None}
         access = self.job.model_dump(mode="json", include={"access"})["access"]
+        access["inputs"] = _receipt_value(access["inputs"])
         # Set iteration can differ between the preparation and inspection workers.
         for field in ("feeds", "mcp_servers"):
             access[field].sort()
         encoded = json.dumps(access, sort_keys=True, separators=(",", ":")).encode()
         return {
-            "input_bytes": self.input_bytes,
+            "input_bytes": len(json.dumps(access["inputs"]).encode()),
             "access_sha256": hashlib.sha256(encoded).hexdigest(),
             "host_count": len(access["hosts"]),
             "feed_count": len(access["feeds"]),

@@ -1545,7 +1545,10 @@ For collectors it keeps the other access details when the receipt fits
 inline. Otherwise it sets `access_details_omitted`. Both forms include host,
 feed and MCP server counts and `access_sha256` over the entire proposed access,
 including inputs. The digest uses compact JSON with sorted keys, sorted
-feed and server sets, and the original order of input arrays.
+feed and server sets, and the original order of input arrays. For both the
+digest and byte count, integral JSON numbers use the integer form of their
+decimal text so PostgreSQL exponent expansion preserves the receipt. This
+changes neither the approved inputs nor the input size limit.
 The privacy screen checks each long value as one literal, matching consecutive
 pieces with Unicode case folding and testing boundaries only at the two ends.
 For a new collector an offline trial may preview the feeds in its manifest.
