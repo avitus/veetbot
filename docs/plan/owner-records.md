@@ -1007,6 +1007,7 @@ Under [ADR-0392](../adr/0392-private-kindle-imports.md), the owner's direct
 Kindle import request covers each new batch with book and quote text in
 `kindle_highlights`. A request to save them can refer to the immediately
 preceding owner instruction to import those highlights in the same chat.
+That message must have user trust as well as the owner's identity.
 The records-enabled PostgreSQL general agent advertises both tools in its
 instructions and reaches them through `tool.call`. A new chat picks up the
 new agent version after release. The migration reserves the private

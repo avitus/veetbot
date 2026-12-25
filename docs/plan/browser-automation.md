@@ -618,8 +618,10 @@ five minutes of expiry and closes one whose run has ended, including a run
 cancelled while parked. Renewing an expired or revoked lease fails.
 When renewal extends a live lease after a successful operation, the service
 can save the idle browser's current session under its lease lock (ADR-0393).
-A capture that meets expiry or closure is discarded. A started write finishes
-before the browser can close. This never confirms a later close.
+A sign-in interruption leaves the page ineligible. A capture that meets
+expiry or closure is discarded. A started write finishes before the close
+starts its page and capture timeout. The caller's answer deadline still
+applies, and a retry joins the same close. A checkpoint never confirms a close.
 
 Every navigate, observe, and act request authenticates the service caller and
 revalidates the complete lease tuple, expiry, revocation fence, allowed origins,
@@ -1006,7 +1008,10 @@ refuse device begins by configuration, with
 
 The client signs the user in inside its own app. By default it uses a private,
 non-persistent store. An existing Kindle login can opt into a separate WebKit
-store on this device (ADR-0393). Both use the platform's default user agent, with no user
+store on this device (ADR-0393). When removing a login, the client replaces
+the binding with a pending store identifier in the same preferences write.
+It retries interrupted erasure on launch and drops the identifier once
+WebKit clears the data. Both modes use the platform's default user agent, with no user
 script, script message handler, or automation setting, so it reads nothing the
 user types. Top-level navigation stays on the profile's allowed origins. New
 windows, downloads, and other schemes are refused; subframes load as the site's

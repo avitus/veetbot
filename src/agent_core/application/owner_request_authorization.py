@@ -97,6 +97,7 @@ async def _requested_import(
             previous is None
             or previous.actor_type != "principal"
             or previous.actor_id != principal.principal_id
+            or previous.payload.get("trust", "user") != "user"
         ):
             return False
         instruction = owner_message_instruction(previous.payload.get("content"))

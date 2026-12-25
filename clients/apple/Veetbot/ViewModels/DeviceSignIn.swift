@@ -102,22 +102,40 @@ final class KindleDeviceLogins: ObservableObject {
         let storeID: UUID
     }
 
+    private struct Snapshot: Codable {
+        let entries: [UUID: Entry]
+        let pendingStoreIDs: Set<UUID>
+    }
+
     private let defaults: UserDefaults
     private static let key = "veetbot.kindle.deviceLogins"
     private var account: String?
     @Published private var entries: [UUID: Entry]
+    private var pendingStoreIDs: Set<UUID>
+    private var recovery: Task<Void, Never>?
 
     init(defaults: UserDefaults = .standard) {
         self.defaults = defaults
-        entries = defaults.data(forKey: Self.key).flatMap {
-            try? JSONDecoder().decode([UUID: Entry].self, from: $0)
-        } ?? [:]
+        let data = defaults.data(forKey: Self.key)
+        let decoder = JSONDecoder()
+        if let data, let snapshot = try? decoder.decode(Snapshot.self, from: data) {
+            entries = snapshot.entries
+            pendingStoreIDs = snapshot.pendingStoreIDs
+            if !pendingStoreIDs.isEmpty {
+                recovery = Task { await clear(snapshot.pendingStoreIDs) }
+            }
+        } else {
+            // Earlier versions stored only the active bindings.
+            entries = data.flatMap { try? decoder.decode([UUID: Entry].self, from: $0) } ?? [:]
+            pendingStoreIDs = []
+        }
     }
 
     func bind(server: URL, token: String) async {
         let binding = Data((server.absoluteString + "\u{0}" + token).utf8)
         account = Data(SHA256.hash(data: binding)).base64EncodedString()
         await remove(entries.filter { $0.value.account != account }.map(\.key))
+        await recovery?.value
     }
 
     func disconnect() async {
@@ -163,20 +181,28 @@ final class KindleDeviceLogins: ObservableObject {
     }
 
     private func persist() {
-        defaults.set(try? JSONEncoder().encode(entries), forKey: Self.key)
+        let snapshot = Snapshot(entries: entries, pendingStoreIDs: pendingStoreIDs)
+        defaults.set(try? JSONEncoder().encode(snapshot), forKey: Self.key)
     }
 
     private func remove(_ profiles: [UUID]) async {
-        let ids = profiles.compactMap { entries.removeValue(forKey: $0)?.storeID }
+        let ids = Set(profiles.compactMap { entries.removeValue(forKey: $0)?.storeID })
         guard !ids.isEmpty else { return }
-        // Detach first. A new opt-in can never reopen a store being cleared.
+        // Detach and record the cleanup in one write, before yielding to WebKit.
+        pendingStoreIDs.formUnion(ids)
         persist()
+        await clear(ids)
+    }
+
+    private func clear(_ ids: Set<UUID>) async {
         for id in ids {
             let store = WKWebsiteDataStore(forIdentifier: id)
             await store.removeData(ofTypes: WKWebsiteDataStore.allWebsiteDataTypes(), modifiedSince: .distantPast)
             // WebKit may still have the closing view, so clear the contents
             // above even if it cannot yet remove the empty container.
             try? await WKWebsiteDataStore.remove(forIdentifier: id)
+            pendingStoreIDs.remove(id)
+            persist()
         }
     }
 }

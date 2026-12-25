@@ -183,7 +183,7 @@ class _LeaseState:
         result = BrowserSnapshot(
             observation=observation, facts=_bounded_facts(self.runtime.facts(observation.revision))
         )
-        self.can_checkpoint = True
+        self.can_checkpoint = observation.interruption is None
         return result
 
     def join(self, named: bytes) -> None:
@@ -979,6 +979,10 @@ class HostedProfileSessionService:
 
     async def _checkpoint(self, state: _LeaseState) -> None:
         """Keep a refreshed session while the lease is healthy, before a long wait."""
+        # A page operation may have started since renewal scheduled this task.
+        # Never queue a checkpoint behind it, since close joins the checkpoint.
+        if state.lock.locked():
+            return
         try:
             async with state.lock:
                 if state.closed or not state.can_checkpoint or state.expires_at <= self._now():
@@ -1129,6 +1133,11 @@ class HostedProfileSessionService:
         operation holds while it reaches the page, so none can slip in between.
         """
 
+        # Closing has fenced new renewals. Let an admitted write finish under
+        # the lease lock before starting the page and capture budget. The
+        # caller's answer deadline still applies while this service task runs.
+        if state.checkpoint is not None:
+            await asyncio.wait({state.checkpoint})
         try:
             async with asyncio.timeout(LEASE_SEAL_SECONDS), state.lock:
                 state.closed = True

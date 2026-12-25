@@ -261,6 +261,30 @@ extension DeviceSignInConfigurationTests {
     }
 
     @Test
+    func launchRetriesAnInterruptedForget() async throws {
+        let suite = UUID().uuidString
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let id = UUID()
+        let store = WKWebsiteDataStore(forIdentifier: id)
+        let cookie = try #require(HTTPCookie(properties: [
+            .name: "synthetic", .value: "fixture", .domain: "read.amazon.com", .path: "/",
+            .expires: Date().addingTimeInterval(3600),
+        ]))
+        await store.httpCookieStore.setCookie(cookie)
+        #expect(await store.httpCookieStore.allCookies().count == 1)
+        // Disk state after detaching a login, before WebKit finished erasing it.
+        let key = "veetbot.kindle.deviceLogins"
+        let interrupted = #"{"entries":[],"pendingStoreIDs":["\#(id.uuidString)"]}"#
+        defaults.set(Data(interrupted.utf8), forKey: key)
+        let reopened = KindleDeviceLogins(defaults: defaults)
+        await reopened.bind(server: URL(string: "https://server.test")!, token: "first")
+        #expect(await store.httpCookieStore.allCookies().isEmpty)
+        let saved = try #require(defaults.data(forKey: key))
+        #expect(!String(decoding: saved, as: UTF8.self).contains(id.uuidString))
+    }
+
+    @Test
     func revocationAndConnectionChangesEndTheLocalLogin() async throws {
         let suite = UUID().uuidString
         let defaults = try #require(UserDefaults(suiteName: suite))
