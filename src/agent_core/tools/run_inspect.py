@@ -379,7 +379,8 @@ class RunInspectTool:
     ) -> ToolResult:
         """One run's status, failure and paged timed event timeline."""
         principal = context.principal
-        preparations = []
+        preparations: list[dict[str, Any]] = []
+        more_preparations = False
         async with self._uow_factory() as uow:
             run = await uow.runs.get(run_id, principal)
             events = await uow.events.list_after(
@@ -395,17 +396,18 @@ class RunInspectTool:
                     plan = ready_proposal(item, context.session_id)
                     if plan is None:
                         continue
+                    if len(preparations) == 3:
+                        more_preparations = True
+                        break
                     preparations.append(
                         {
                             "preparation_run_id": str(run_id),
                             "preparation_id": str(item.id),
                             "widget": plan.slug,
                             "collector": plan.job.slug if plan.job else None,
-                            "input_bytes": plan.input_bytes,
+                            **plan.access_receipt(),
                         }
                     )
-                    if len(preparations) == 3:
-                        break
         failure: dict[str, Any] | None = None
         untrusted = False
         if run.failure is not None:
@@ -426,6 +428,7 @@ class RunInspectTool:
         }
         if preparations:
             header["widget_preparations"] = preparations
+            header["more_widget_preparations"] = more_preparations
         lines: list[str] = []
         size = len(json.dumps(header).encode())
         next_after: int | None = None

@@ -141,6 +141,7 @@ public final class ChatViewModel: ObservableObject {
     @Published public private(set) var notificationFocus: NotificationFocus?
     @Published public private(set) var notificationNavigationID: UUID?
     @Published public private(set) var browserProfiles: [BrowserProfileView] = []
+    private var browserProfileReloadID: UUID?
     private var websiteConnectionSessionID: UUID?
     @Published public private(set) var selectedBrowserProfileID: UUID?
     /// ADR-0251: the open chat's offer to connect a website the owner named.
@@ -3402,6 +3403,8 @@ public final class ChatViewModel: ObservableObject {
 
     private func reloadBrowserProfiles(using api: VeetbotAPIClient) async throws {
         let generation = connectionGeneration
+        let reloadID = UUID()
+        browserProfileReloadID = reloadID
         var profiles: [BrowserProfileView] = []
         var cursor: String?
         var seen: Set<String> = []
@@ -3410,12 +3413,15 @@ public final class ChatViewModel: ObservableObject {
             // After a connection change this asks and publishes nothing more: the
             // old client would carry the new credential, and these logins are the
             // old connection's.
-            guard generation == connectionGeneration else { return }
+            guard generation == connectionGeneration, browserProfileReloadID == reloadID else { return }
             profiles.append(contentsOf: page.items)
             cursor = try nextPageCursor(page.nextCursor, seen: &seen)
         } while cursor != nil
+        // Only the latest reload may detach a store. Cleanup can suspend
+        // while a newer reload publishes a more recent profile list.
+        guard generation == connectionGeneration, browserProfileReloadID == reloadID else { return }
         await kindleLogins.reconcile(profiles)
-        guard generation == connectionGeneration else { return }
+        guard generation == connectionGeneration, browserProfileReloadID == reloadID else { return }
         browserProfiles = profiles
         if let selectedBrowserProfileID,
             !profiles.contains(where: {

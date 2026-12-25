@@ -15,6 +15,7 @@ from agent_core.domain.approvals import ApprovalResolutionType
 from agent_core.domain.messages import FakeModelScript, ScriptedToolCall, ScriptedTurn, TextPart
 from agent_core.domain.policies import SideEffectClass
 from agent_core.domain.runs import RunStatus
+from agent_core.domain.tool_output import content_bytes
 from agent_core.tools.cockpit_installation import CockpitInstallTool
 from agent_core.tools.registry import RegisteredTool
 from tests.contract.support import tool_context
@@ -162,6 +163,11 @@ async def test_preparation_is_private_and_screens_new_private_inputs() -> None:
     """Screen proposed private values without publishing, granting or scheduling."""
     async with prepared() as (composition, _, invocation, builder, screen):
         assert invocation.structured_result["ready"] is True
+        summary = invocation.structured_result["summary"]
+        assert summary["private_access"]["hosts"] == {"api.github.com": "github-reader"}
+        assert summary["private_access"]["feeds"] == ["agent.counts"]
+        assert "inputs" not in summary["private_access"]
+        assert "private-repo" not in str(summary)
         assert "private-repo" in screen.seen[-1].settings_values
         assert "private-repo" in builder.screens[-1].settings_values
         assert await composition.approvals.list_pending() == []
@@ -410,12 +416,18 @@ async def test_preparation_receipt_stays_small_and_recoverable_in_its_chat() -> 
         inspect = RunInspectTool(composition.uow_factory)
         args = {"operation": "run", "run_id": str(invocation.run_id)}
         result = await inspect.execute(args, context)
+        digest = invocation.structured_result["summary"]["access_sha256"]
+        assert len(digest) == 64
         assert result.structured and result.structured.get("widget_preparations") == [
             {
                 **reference(invocation),
                 "widget": "weather",
                 "collector": "count-items",
                 "input_bytes": 27,
+                "access_sha256": digest,
+                "host_count": 1,
+                "feed_count": 1,
+                "mcp_server_count": 0,
             }
         ]
         assert "private-repo" not in str(result.content)
@@ -444,6 +456,36 @@ async def test_large_collector_inputs_do_not_overflow_the_preparation_receipt() 
         )
         assert len(str(result.content)) < 4096
         assert "private-repo" not in str(result.structured)
+
+
+async def test_many_destinations_keep_a_bounded_receipt_with_access_evidence() -> None:
+    async with prepared() as (composition, _, invocation, _, _):
+        context = replace(
+            tool_context(),
+            principal=composition.principal,
+            tenant_id=composition.principal.tenant_id,
+            session_id=invocation.session_id,
+            run_id=invocation.run_id,
+        )
+        plan = proposal()
+        hosts = {f"provider-{i}.example.org": None for i in range(160)}
+        plan["job"]["access"]["hosts"] = hosts
+        prepare = composition.tool_pipeline._registry.get("cockpit.prepare")
+        result = await prepare.execute(plan, context)
+        assert result.ok and result.structured and len(content_bytes(result.content)) <= 4096
+        summary = result.structured["summary"]
+        assert summary["host_count"] == 160
+        assert summary["access_details_omitted"] is True
+        assert "private_access" not in summary
+        assert "private-repo" not in str(summary)
+        plan["job"]["access"]["hosts"] = dict(reversed(hosts.items()))
+        reordered = await prepare.execute(plan, context)
+        assert reordered.ok and reordered.structured
+        assert reordered.structured["summary"]["access_sha256"] == summary["access_sha256"]
+        plan["job"]["access"]["hosts"].pop("provider-0.example.org")
+        changed = await prepare.execute(plan, context)
+        assert changed.ok and changed.structured
+        assert changed.structured["summary"]["access_sha256"] != summary["access_sha256"]
 
 
 async def test_builder_outage_during_preparation_reports_retryable_verdict(
@@ -490,6 +532,11 @@ async def test_recovery_distinguishes_different_collections_for_the_same_widget(
         plan["job"]["access"]["inputs"]["items"] = ["small"]
         larger = proposal()
         larger["job"]["access"]["inputs"]["items"] = ["larger collection"]
+        other_input = proposal()
+        other_input["job"]["access"]["inputs"]["items"] = ["equal"]
+        offline = proposal()
+        offline["job"]["access"]["inputs"]["items"] = ["equal"]
+        offline["job"]["access"]["hosts"] = {}
         script.turns.extend(
             [
                 ScriptedTurn(
@@ -499,7 +546,7 @@ async def test_recovery_distinguishes_different_collections_for_the_same_widget(
                         )
                     ]
                 )
-                for i, body in enumerate((plan, larger))
+                for i, body in enumerate((offline, other_input, plan, larger))
             ]
         )
         script.turns.append(ScriptedTurn(text="Prepared."))
@@ -512,7 +559,10 @@ async def test_recovery_distinguishes_different_collections_for_the_same_widget(
         result = await inspect.execute(args, context)
         assert result.structured
         recent = result.structured["widget_preparations"]
-        assert [item["input_bytes"] for item in recent] == [32, 20]
+        assert [item["input_bytes"] for item in recent] == [32, 20, 20]
+        assert recent[1]["access_sha256"] != recent[2]["access_sha256"]
+        assert result.structured["more_widget_preparations"] is True
+        assert "equal" not in str(result.content)
         assert "larger collection" not in str(result.content)
         limited = replace(
             context, principal=context.principal.model_copy(update={"scopes": {"run.read"}})

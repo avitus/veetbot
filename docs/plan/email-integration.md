@@ -419,7 +419,7 @@ threshold-of-one row (tool-system.md:950). This is the rule
 [tool-system.md](tool-system.md) already applies to a mid-session 401 arriving
 after the watermark (tool-system.md:2150-2152) and the one
 [browser-automation.md](browser-automation.md) reached for the same reason
-(browser-automation.md:1612-1616), generalized from those two cases to every
+(browser-automation.md:1614-1618), generalized from those two cases to every
 failure a dispatched non-idempotent MCP call can return. It landed as an
 amendment to [tool-system.md](tool-system.md) in the change that implemented
 it, keyed on the declared idempotency class rather than on any `gmail_*` name,

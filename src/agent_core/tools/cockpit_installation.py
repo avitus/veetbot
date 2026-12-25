@@ -23,6 +23,7 @@ from agent_core.domain.errors import AgentCoreError, NotFoundError
 from agent_core.domain.events import ProcessEvent
 from agent_core.domain.jobs import JobGrant, JobProgram
 from agent_core.domain.policies import IdempotencyClass, RiskLevel, SideEffectClass, TrustLevel
+from agent_core.domain.tool_output import content_bytes
 from agent_core.domain.tools import ToolExecutionContext, ToolFailureKind, ToolResult, ToolSpec
 from agent_core.ports.cockpit import BuildScreen, WidgetBuildFailedError
 from agent_core.tools.cockpit import CockpitToolset, CockpitWidgetWriteTool, offers_widget_writes
@@ -100,17 +101,21 @@ class CockpitPrepareTool:
             # inputs and access from the immutable invocation.
             summary = plan.summary()
             if plan.job is not None:
+                del summary["private_access"]["inputs"]
+                summary.update(plan.access_receipt())
+            receipt = {
+                "ready": True,
+                "preparation_run_id": str(context.run_id),
+                "preparation_id": str(context.invocation_id),
+                "summary": summary,
+                "next": "Call cockpit.install with these IDs for one final approval.",
+            }
+            result = _ok(receipt)
+            if plan.job is not None and len(content_bytes(result.content)) > 4096:
                 del summary["private_access"]
-                summary["input_bytes"] = plan.input_bytes
-            return _ok(
-                {
-                    "ready": True,
-                    "preparation_run_id": str(context.run_id),
-                    "preparation_id": str(context.invocation_id),
-                    "summary": summary,
-                    "next": "Call cockpit.install with these IDs for one final approval.",
-                }
-            )
+                summary["access_details_omitted"] = True
+                return _ok(receipt)
+            return result
         except WidgetBuildFailedError:
             return cockpit_failure(
                 ToolFailureKind.UPSTREAM_ERROR,

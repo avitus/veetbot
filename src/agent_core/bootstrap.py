@@ -8020,9 +8020,10 @@ async def build(
             " For a collection widget, page once and reuse the rows. Saved jobs cannot call "
             "records.read_table. Keep the complete script tool request under 63 KiB, "
             "including files and private inputs. Test the declared feed in a trial. "
-            "Print preparation IDs and record counts. If interrupted, check run.inspect "
-            "for widget_preparations before rebuilding. Match the intended proposal and "
-            "call cockpit.install directly. Distinguish a sample from the full collection "
+            "Print preparation IDs, access_sha256 and record counts. If interrupted, check "
+            "run.inspect for widget_preparations. Compare the access digest and intended "
+            "proposal before calling cockpit.install directly. Prepare again if missing "
+            "or uncertain. Distinguish a sample from the full collection "
             "and report only the counts actually submitted."
             if {SANDBOX_RUN_CODE_TOOL_NAME, RUN_INSPECT_TOOL_NAME, *INSTALL_TOOL_NAMES}.issubset(
                 agent_tools

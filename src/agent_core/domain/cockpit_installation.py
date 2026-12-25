@@ -1,5 +1,6 @@
 """The exact private proposal covered by one widget installation approval."""
 
+import hashlib
 import json
 from typing import Any
 from uuid import UUID
@@ -34,6 +35,23 @@ class WidgetInstallation(BaseModel):
     def input_bytes(self) -> int | None:
         """Use the same JSON size as the private job input limit."""
         return len(json.dumps(self.job.access.inputs).encode()) if self.job else None
+
+    def access_receipt(self) -> dict[str, Any]:
+        """Compare grants across retries without copying private inputs into the timeline."""
+        if self.job is None:
+            return {"input_bytes": None}
+        access = self.job.model_dump(mode="json", include={"access"})["access"]
+        # Set iteration can differ between the preparation and inspection workers.
+        for field in ("feeds", "mcp_servers"):
+            access[field].sort()
+        encoded = json.dumps(access, sort_keys=True, separators=(",", ":")).encode()
+        return {
+            "input_bytes": self.input_bytes,
+            "access_sha256": hashlib.sha256(encoded).hexdigest(),
+            "host_count": len(access["hosts"]),
+            "feed_count": len(access["feeds"]),
+            "mcp_server_count": len(access["mcp_servers"]),
+        }
 
     def summary(self) -> dict[str, Any]:
         """Show every proposed effect without putting source code on the approval card."""

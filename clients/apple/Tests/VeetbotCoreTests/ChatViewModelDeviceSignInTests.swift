@@ -15,6 +15,38 @@ import Testing
     // MARK: - Device sign-in
 
     @Test
+    func aLateProfileRefreshCannotEraseANewerRememberedLogin() async throws {
+        let id = UUID()
+        let route = "GET veetbot.test /v1/browser-profiles"
+        let profile = Self.profile(id, origins: ["https://read.amazon.com"], status: "ready")
+        let replies = Counter()
+        let server = DeviceFlowServer { request in
+            guard Self.route(request) == route else { return nil }
+            // The newer refresh answers first. The held response and the
+            // subsequent authoritative removal both have empty lists.
+            return (200, replies.next() == 1 ? Self.page([profile]) : Self.emptyPage)
+        }
+        let model = try await configuredModel(server)
+        let older = server.hold(route)
+        defer { older.open() }
+        let first = Task { await model.refreshBrowserProfiles() }
+        try #require(await server.arrival(of: route))
+        server.hold(route).open()
+        await model.refreshBrowserProfiles()
+        let current = try #require(model.browserProfiles.first)
+        let login = try #require(model.beginDeviceSignIn(profile: current))
+        model.kindleLogins.remember(login)
+        let store = try #require(model.kindleLogins.identifier(for: login))
+        older.open()
+        await first.value
+        #expect(model.browserProfiles.first?.id == id)
+        #expect(model.kindleLogins.identifier(for: login) == store)
+        await model.refreshBrowserProfiles()
+        #expect(model.browserProfiles.isEmpty)
+        #expect(!model.kindleLogins.remembers(id))
+    }
+
+    @Test
     func revocationDisablesRememberEvenWhenDeletionFails() async throws {
         let id = UUID()
         let origins = ["https://read.amazon.com"]
