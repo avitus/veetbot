@@ -227,6 +227,8 @@ extension DeviceSignInConfigurationTests {
             encoding: .utf8
         )
         #expect(settings.contains("Forget on this device"))
+        #expect(settings.contains("KindleCleanupStatus(logins: model.kindleLogins)"))
+        #expect(settings.contains("website-access.kindle-cleanup"))
         // Register at confirmation, before a save can take the connection.
         #expect(settings.contains("model.beginBrowserProfileRemoval("))
         #expect(!settings.contains("Task { await model.removeBrowserProfile("))
@@ -323,7 +325,10 @@ extension DeviceSignInConfigurationTests {
         let interrupted = #"{"entries":[],"pendingStoreIDs":["\#(id.uuidString)"]}"#
         defaults.set(Data(interrupted.utf8), forKey: key)
         let reopened = KindleDeviceLogins(defaults: defaults)
+        #expect(reopened.cleanupStatus?.contains("pending") == true)
         await reopened.bind(server: URL(string: "https://server.test")!, token: "first")
+        #expect(reopened.cleanupStatus?.contains("complete") == true)
+        #expect(KindleDeviceLogins(defaults: defaults).cleanupStatus == reopened.cleanupStatus)
         let store = WKWebsiteDataStore(forIdentifier: id)
         #expect(await store.httpCookieStore.allCookies().isEmpty)
         let saved = try #require(defaults.data(forKey: key))
@@ -346,6 +351,7 @@ extension DeviceSignInConfigurationTests {
             let view = WKWebView(frame: .zero, configuration: DeviceSignInWebSession.makeConfiguration(dataStore: store))
             await logins.reconcile([])
             #expect(logins.identifier(for: login) == nil)
+            #expect(logins.cleanupStatus?.contains("pending") == true)
             // SwiftUI may still retain the outgoing window during dismissal.
             let cookie = try #require(HTTPCookie(properties: [
                 .name: "late", .value: "fixture", .domain: "read.amazon.com", .path: "/",

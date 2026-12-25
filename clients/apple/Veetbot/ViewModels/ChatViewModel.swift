@@ -577,6 +577,15 @@ public final class ChatViewModel: ObservableObject {
         }
         isChangingConnection = true
         defer { isChangingConnection = false }
+        // The installed transport holds its own credential for admitted
+        // cleanup. No remote response should gate deletion from Keychain.
+        let erasure = kindleLogins.beginDisconnect()
+        var tokenDeletionError: Error?
+        do {
+            try await tokenStore.deleteToken()
+        } catch {
+            tokenDeletionError = error
+        }
         await finishWebsiteCleanup()
         #if os(macOS)
         WritableFolder.remove()
@@ -591,7 +600,7 @@ public final class ChatViewModel: ObservableObject {
         composerText = ""
         clearAttachments()
         await abandonWebsiteAuthenticationCeremony()
-        await kindleLogins.disconnect()
+        await erasure.value
         var revokeError: Error?
         if let api {
             do {
@@ -604,12 +613,6 @@ public final class ChatViewModel: ObservableObject {
         historyReconciliationID = nil
         watchTasks.cancel()
         await api?.transport.retire()
-        var tokenDeletionError: Error?
-        do {
-            try await tokenStore.deleteToken()
-        } catch {
-            tokenDeletionError = error
-        }
         api = nil
         eventStream = nil
         browserProfiles = []
@@ -625,10 +628,10 @@ public final class ChatViewModel: ObservableObject {
         activeTaskGrant = nil
         isConfigured = false
         requiresReauthentication = true
-        if let revokeError {
-            present(revokeError)
-        } else if let tokenDeletionError {
+        if let tokenDeletionError {
             present(tokenDeletionError)
+        } else if let revokeError {
+            present(revokeError)
         }
         return tokenDeletionError == nil
     }

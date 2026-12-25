@@ -115,8 +115,17 @@ final class KindleDeviceLogins: ObservableObject {
     // latest complete list and fence confirmed revocations even before a reload.
     @Published private var profileOrigins: [UUID: Set<String>]?
     @Published private var revoked: Set<UUID> = []
-    private var pendingStoreIDs: Set<UUID>
+    @Published private var pendingStoreIDs: Set<UUID>
+    private var hasCleanupRecord = false
     private var recovery: Task<Void, Never>?
+
+    var cleanupStatus: String? {
+        if !pendingStoreIDs.isEmpty {
+            return "Kindle data removal is pending. Close sign-in windows and relaunch this version before downgrading."
+        }
+        guard hasCleanupRecord, entries.isEmpty else { return nil }
+        return "Removal of remembered Kindle data on this device is complete."
+    }
 
     init(defaults: UserDefaults = .standard) {
         self.defaults = defaults
@@ -125,6 +134,7 @@ final class KindleDeviceLogins: ObservableObject {
         if let data, let snapshot = try? decoder.decode(Snapshot.self, from: data) {
             entries = snapshot.entries
             pendingStoreIDs = snapshot.pendingStoreIDs
+            hasCleanupRecord = entries.isEmpty || !pendingStoreIDs.isEmpty
             if !pendingStoreIDs.isEmpty {
                 recovery = Task { await clear(snapshot.pendingStoreIDs) }
             }
@@ -148,8 +158,15 @@ final class KindleDeviceLogins: ObservableObject {
     }
 
     func disconnect() async {
+        await beginDisconnect().value
+    }
+
+    /// Detach synchronously so forgetting a connection can drop its Keychain
+    /// token without waiting for WebKit or leaving a login bound on restart.
+    func beginDisconnect() -> Task<Void, Never> {
         account = nil
-        await remove(Array(entries.keys))
+        let ids = detach(Array(entries.keys))
+        return Task { await clear(ids) }
     }
 
     func reconcile(_ profiles: [BrowserProfileView]) async {
@@ -206,12 +223,17 @@ final class KindleDeviceLogins: ObservableObject {
     }
 
     private func remove(_ profiles: [UUID]) async {
+        await clear(detach(profiles))
+    }
+
+    private func detach(_ profiles: [UUID]) -> Set<UUID> {
         let ids = Set(profiles.compactMap { entries.removeValue(forKey: $0)?.storeID })
-        guard !ids.isEmpty else { return }
+        guard !ids.isEmpty else { return [] }
         // Detach and record the cleanup in one write, before yielding to WebKit.
+        hasCleanupRecord = true
         pendingStoreIDs.formUnion(ids)
         persist()
-        await clear(ids)
+        return ids
     }
 
     private func clear(_ ids: Set<UUID>) async {

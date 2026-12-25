@@ -91,15 +91,22 @@ import Testing
             default: return nil
             }
         }
-        let model = try await configuredModel(server)
+        let tokens = InMemoryTokenStore()
+        let model = try await configuredModel(server, tokens: tokens)
         let request = try #require(model.beginDeviceSignIn(profile: Self.profileView(id)))
         _ = try #require(await model.switchDeviceSignInToRemoteBrowser(request))
         let held = server.hold(cancel)
         defer { held.open() }
         let removal = try #require(model.beginBrowserProfileRemoval(id, generation: model.connectionGeneration))
         try #require(await server.arrival(of: cancel))
+        try #require(await tokens.readToken() != nil)
         let forgetting = Task { await model.forgetCredentials() }
         for _ in 0..<100 where !model.isChangingConnection { try await Task.sleep(nanoseconds: 10_000_000) }
+        for _ in 0..<100 {
+            if await tokens.readToken() == nil { break }
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
+        #expect(await tokens.readToken() == nil)
         held.open()
         await removal.value
         #expect(await forgetting.value)

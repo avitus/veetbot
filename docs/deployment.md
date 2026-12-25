@@ -805,8 +805,11 @@ revoked status. Keep the store lock and staging files intact.
 
 **Apple client downgrade.** Before installing a build that predates
 **Remember on this device**, close sign-in windows and use **Forget on this
-device** for each remembered Kindle login. Relaunch the current build to
-retry any pending WebKit cleanup. An older build cannot finish erasing a
+device** for each remembered Kindle login. In **Settings → Website access**,
+wait for confirmation that removal of remembered Kindle data is complete.
+If removal is pending, close sign-in windows and relaunch the current
+build to retry WebKit cleanup. Keep that build until removal is confirmed.
+An older build cannot finish erasing a
 detached store or offer Forget. If the device was downgraded with data
 intact, run an updated build again to resume cleanup. Server rollback alone
 does not clear device data.

@@ -572,6 +572,7 @@ public struct ConnectionSettingsView: View {
             ModelSettingsCard(isConfigured: model.isConfigured)
 
         case .websiteAccess:
+            KindleCleanupStatus(logins: model.kindleLogins)
             if model.isConfigured {
                 SettingsPageHeader(
                     title: "Website access",
@@ -1304,6 +1305,20 @@ private extension BrowserAuthenticationStatus {
         case .ready: return "checkmark.shield.fill"
         case .expired, .cancelled: return "xmark.circle"
         case .authenticationRequired, .needsUser: return "person.crop.circle.badge.clock"
+        }
+    }
+}
+
+/// Independent of the hosted profile list and the current connection.
+private struct KindleCleanupStatus: View {
+    @ObservedObject var logins: KindleDeviceLogins
+
+    var body: some View {
+        if let status = logins.cleanupStatus {
+            Text(status)
+                .veetType(.meta)
+                .fixedSize(horizontal: false, vertical: true)
+                .accessibilityIdentifier("website-access.kindle-cleanup")
         }
     }
 }
