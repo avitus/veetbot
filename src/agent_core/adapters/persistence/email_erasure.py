@@ -5,6 +5,8 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+from collections import defaultdict
+from collections.abc import Iterable, Set
 from copy import deepcopy
 from datetime import datetime
 from typing import Any, cast
@@ -32,12 +34,14 @@ from agent_core.adapters.persistence.sqlalchemy_models import (
 from agent_core.domain.agents import Principal
 from agent_core.domain.artifacts import EMAIL_SOURCE_METADATA_KEY, outlives_source_erasure
 from agent_core.domain.errors import ConflictError
+from agent_core.domain.events import EventEnvelope
 from agent_core.domain.memory import TRACE_BELIEF_ID_FIELDS
-from agent_core.domain.runs import TERMINAL_RUN_STATUSES
+from agent_core.domain.runs import TERMINAL_RUN_STATUSES, Run
 from agent_core.domain.sessions import SESSION_EMAIL_ACCOUNT_SERVERS_METADATA_KEY
 from agent_core.mcp.configuration import is_email_attachment_tool
 
 _ERASED = "[email source erased]"
+_WORKING_STATE_TOOL = "context.update_working_state"
 _IDENTITY_FIELDS = frozenset({"id", "message_id", "thread_id", "history_id", "internal_date"})
 # What makes a value a copy of a message; a saved file's receipt names it (ADR-0296).
 _SOURCE_CONTENT_KEYS = ("body", "from", "snippet", "filename")
@@ -53,6 +57,17 @@ def email_read_capability(scopes: Any, server: str | None) -> bool:
             and re.fullmatch(r"mcp\.gmail(?:_[a-z][a-z0-9_]*)?_read\..+", scope)
         )
         for scope in scopes
+    )
+
+
+def _is_thread_preview(
+    value: dict[str, Any], source_thread: object, message_id: object, thread_id: str
+) -> bool:
+    # Keep finding dependent copies on retries after the source event was redacted.
+    return (
+        source_thread == thread_id
+        and message_id is None
+        and ("snippet" in value or value.get("source_erased") is True)
     )
 
 
@@ -112,8 +127,7 @@ def erase_result(
         and message_id in message_ids
         and any(key in value for key in _SOURCE_CONTENT_KEYS)
     )
-    preview = source_thread == thread_id and message_id is None and "snippet" in value
-    if target or preview:
+    if target or _is_thread_preview(value, source_thread, message_id, thread_id):
         return {
             **{key: item for key, item in value.items() if key in _IDENTITY_FIELDS},
             "source_erased": True,
@@ -157,6 +171,8 @@ def source_present(
         )
     current = value.get("thread_id", inherited)
     message_id = value.get("id", value.get("message_id"))
+    if _is_thread_preview(value, current, message_id, thread_id):
+        return True
     if (
         (current == thread_id or (current is None and "message_id" in value))
         and isinstance(message_id, str)
@@ -208,7 +224,8 @@ def source_belief_ids(
 _NEVER_RENDERED = ("ranked_candidates", "dropped_for_budget")
 
 
-def erase_trace(value: dict[str, Any], belief_ids: set[str]) -> dict[str, Any] | None:
+def _doomed_beliefs(value: dict[str, Any], belief_ids: set[str]) -> tuple[set[str], bool]:
+    """The trace's beliefs that go with these, and whether it rendered any of them."""
     beliefs = value.get("beliefs", [])
     doomed = belief_ids | {
         str(item.get("belief_id"))
@@ -225,6 +242,17 @@ def erase_trace(value: dict[str, Any], belief_ids: set[str]) -> dict[str, Any] |
         if field not in _NEVER_RENDERED
         for item in value.get(field, [])
     )
+    return doomed, rendered
+
+
+def trace_rendered(value: dict[str, Any], belief_ids: set[str]) -> bool:
+    """Whether the model read one of these beliefs, not merely that recall ranked it."""
+    return _doomed_beliefs(value, belief_ids)[1]
+
+
+def erase_trace(value: dict[str, Any], belief_ids: set[str]) -> dict[str, Any] | None:
+    beliefs = value.get("beliefs", [])
+    doomed, rendered = _doomed_beliefs(value, belief_ids)
     listed = any(str(item) in doomed for field in _NEVER_RENDERED for item in value.get(field, []))
     if not rendered and not listed:
         return None
@@ -328,11 +356,131 @@ def _erased_reply(content: Any, marker: str, kept_files: frozenset[str]) -> list
     ]
 
 
+def _redact_control_result(result: Any) -> Any:
+    if not isinstance(result, dict):
+        return result
+    return {
+        **result,
+        "content": _erased_reply(None, _ERASED, frozenset()),
+        "context_content": None,
+    }
+
+
+def _redact_conversation_item(item: dict[str, Any], kept_files: frozenset[str]) -> dict[str, Any]:
+    if item.get("kind") == "assistant":
+        return {**item, "content": _erased_reply(item.get("content"), _ERASED, kept_files)}
+    if item.get("kind") == "tool_call" and item.get("name") == _WORKING_STATE_TOOL:
+        return {**item, "arguments": {}, "raw_arguments": "{}", "parse_error": None}
+    return item
+
+
+def _control_invocation_content(
+    result: Any, outcome: Any, *, normalized_field: str
+) -> dict[str, Any]:
+    return {
+        "raw_arguments": "{}",
+        normalized_field: None,
+        "structured_result": None,
+        "result_item": _redact_control_result(result),
+        "outcome": {**outcome, "message": _ERASED} if isinstance(outcome, dict) else outcome,
+    }
+
+
+def _erased_arguments(value: str | dict[str, Any] | None) -> str | dict[str, Any] | None:
+    """An affected call's arguments may repeat what its run read; their hash stays."""
+    if value is None:
+        return None
+    return "{}" if isinstance(value, str) else {}
+
+
+def _inherited_runs(
+    events: Iterable[EventRow | EventEnvelope],
+    runs: Iterable[RunRow | Run],
+    starts: set[int],
+    recalled_runs: set[UUID],
+) -> set[UUID]:
+    # A seed reads the session prefix. There is no per-turn record of which
+    # parts of that prefix were used to write a paraphrase or uncited state.
+    first_exposure: dict[UUID, int] = {}
+    for event in events:
+        if event.id in starts or event.run_id in recalled_runs:
+            first_exposure[event.session_id] = min(
+                event.sequence, first_exposure.get(event.session_id, event.sequence)
+            )
+    return {
+        run.id
+        for run in runs
+        if run.session_id in first_exposure
+        and run.seed_event_sequence >= first_exposure[run.session_id]
+    }
+
+
+def _working_state_sources(
+    events: Iterable[EventRow | EventEnvelope],
+    affected_runs: set[UUID],
+    sources: dict[UUID, set[int]],
+    starts: set[int],
+) -> dict[UUID, set[int]]:
+    erased = defaultdict(set, {sid: set(ids) for sid, ids in sources.items()})
+    for event in events:
+        if event.actor_type == "principal":
+            continue
+        if (
+            event.id in starts
+            or event.payload.get("source_erased") is True
+            or (
+                event.run_id in affected_runs
+                and (
+                    event.event_type
+                    in {
+                        "assistant.message.completed",
+                        "model.response.completed",
+                        "run.completed",
+                        "context.working_state.updated",
+                    }
+                    or event.payload.get("name") == _WORKING_STATE_TOOL
+                )
+            )
+        ):
+            erased[event.session_id].add(event.sequence)
+    return erased
+
+
+def _redact_working_state(state: dict[str, Any], erased_sequences: Set[int]) -> dict[str, Any]:
+    # A snapshot can contain entries carried from before this run. Keep entries
+    # with independent citations; uncited generated text has no such evidence.
+    return {
+        field: [
+            entry
+            for entry in state.get(field, [])
+            if entry.get("source_event_ids")
+            and erased_sequences.isdisjoint(entry["source_event_ids"])
+        ]
+        for field in ("established_facts", "tasks")
+    }
+
+
+def _erase_model_item(item: Any, marker: str, kept_files: frozenset[str]) -> Any:
+    if not isinstance(item, dict):
+        return item
+    if item.get("kind") == "assistant":
+        return {**item, "content": _erased_reply(item.get("content"), marker, kept_files)}
+    if item.get("kind") == "tool_call":
+        # Arbitrary model arguments may repeat or paraphrase the source. Keep
+        # the call addressable so its recorded result still has a matching call.
+        erased = {**item, "arguments": {}, "raw_arguments": "{}"}
+        if item.get("parse_error") is not None:
+            erased["parse_error"] = marker
+        return erased
+    return item
+
+
 def derived_payload(
     payload: dict[str, Any],
     event_type: str,
     marker: str = _ERASED,
     kept_files: frozenset[str] = frozenset(),
+    erased_sequences: Set[int] = frozenset(),
 ) -> dict[str, Any]:
     if marker == call_erasure.MARKER:
         return cast(dict[str, Any], call_erasure.erase_derived(payload))
@@ -343,8 +491,22 @@ def derived_payload(
             message["content"] = _erased_reply(message.get("content"), marker, kept_files)
         if "content" in copied:
             copied["content"] = marker
+    elif event_type == "model.response.completed":
+        items = copied.get("conversation_items")
+        if isinstance(items, list):
+            copied["conversation_items"] = [
+                _erase_model_item(item, marker, kept_files) for item in items
+            ]
     elif event_type == "run.completed" and "final_message" in copied:
         copied["final_message"] = marker
+    elif event_type == "context.working_state.updated" and isinstance(
+        copied.get("working_state"), dict
+    ):
+        copied["working_state"] = _redact_working_state(copied["working_state"], erased_sequences)
+    elif copied.get("name") == _WORKING_STATE_TOOL and "result_item" in copied:
+        copied["result_item"] = _redact_control_result(copied["result_item"])
+    if copied != payload:
+        copied["source_erased"] = True
     return copied
 
 
@@ -393,6 +555,8 @@ async def erase_postgres_source(
         ).all()
     )
     changes: dict[int, dict[str, Any]] = {}
+    starts: set[int] = set()
+    recalled_runs: set[UUID] = set()
     affected_sessions: set[UUID] = set()
     affected_runs: set[UUID] = set()
     for row in event_rows:
@@ -400,6 +564,7 @@ async def erase_postgres_source(
         if row.actor_type != "principal" and (
             erase_attachment_names(row.payload, message_ids) != row.payload
         ):
+            starts.add(row.id)
             affected_sessions.add(row.session_id)
             if row.run_id is not None:
                 affected_runs.add(row.run_id)
@@ -408,9 +573,11 @@ async def erase_postgres_source(
         ):
             continue
         erased = erase_result(row.payload, thread_id, message_ids, account_id=account_id)
-        if erased != row.payload:
-            changes[row.id] = erased
-        if source_present(row.payload, thread_id, message_ids, account_id=account_id):
+        present = source_present(row.payload, thread_id, message_ids, account_id=account_id)
+        if erased != row.payload or (present and row.payload.get("source_erased") is not True):
+            changes[row.id] = {**erased, "source_erased": True}
+            starts.add(row.id)
+        if present or row.id in changes:
             affected_sessions.add(row.session_id)
             if row.run_id is not None:
                 affected_runs.add(row.run_id)
@@ -419,8 +586,13 @@ async def erase_postgres_source(
             row.sequence
             for row in event_rows
             if row.session_id == sid
-            and source_tool(row.payload.get("name"), servers.get(sid))
-            and source_present(row.payload, thread_id, message_ids, account_id=account_id)
+            and (
+                row.id in changes
+                or (
+                    source_tool(row.payload.get("name"), servers.get(sid))
+                    and source_present(row.payload, thread_id, message_ids, account_id=account_id)
+                )
+            )
         }
         for sid in affected_sessions
     }
@@ -437,6 +609,9 @@ async def erase_postgres_source(
         ).all()
     }
     belief_ids = source_belief_ids(event_rows, source_sequences, protected)
+    owned_runs = list(
+        (await session.scalars(select(RunRow).where(RunRow.session_id.in_(servers)))).all()
+    )
     trace_changes: list[tuple[RecallTraceRow, dict[str, Any]]] = []
     if belief_ids:
         for trace_row in (
@@ -450,18 +625,11 @@ async def erase_postgres_source(
             erased_trace = erase_trace(trace_row.trace, belief_ids)
             if erased_trace is not None:
                 trace_changes.append((trace_row, erased_trace))
+                if not trace_rendered(trace_row.trace, belief_ids):
+                    continue
                 affected_sessions.add(trace_row.session_id)
                 if trace_row.trace.get("run_id"):
-                    affected_runs.add(UUID(trace_row.trace["run_id"]))
-        owned_runs = list(
-            (
-                await session.scalars(
-                    select(RunRow).where(
-                        RunRow.session_id.in_(servers),
-                    )
-                )
-            ).all()
-        )
+                    recalled_runs.add(UUID(trace_row.trace["run_id"]))
         run_sessions = {run.id: run.session_id for run in owned_runs}
         for snapshot in (
             await session.scalars(
@@ -471,18 +639,11 @@ async def erase_postgres_source(
             )
         ).all():
             if contains_belief(snapshot.state, belief_ids):
-                affected_runs.add(snapshot.run_id)
+                recalled_runs.add(snapshot.run_id)
                 affected_sessions.add(run_sessions[snapshot.run_id])
-        known_ids = {event.id for event in event_rows}
-        for dependent in (
-            await session.scalars(
-                select(EventRow).where(
-                    EventRow.session_id.in_(affected_sessions),
-                )
-            )
-        ).all():
-            if dependent.id not in known_ids:
-                event_rows.append(dependent)
+    affected_runs.update(recalled_runs)
+    affected_runs.update(_inherited_runs(event_rows, owned_runs, starts, recalled_runs))
+    erased_sequences = _working_state_sources(event_rows, affected_runs, source_sequences, starts)
     pending_context = set(
         (
             await session.scalars(
@@ -577,11 +738,13 @@ async def erase_postgres_source(
                 row.event_type,
                 _ERASED,
                 kept_files,
+                erased_sequences.get(row.session_id, set()),
             )
         if row.actor_type != "principal":
-            payload = erase_attachment_names(
-                row.payload if payload is None else payload, message_ids
-            )
+            current = row.payload if payload is None else payload
+            payload = erase_attachment_names(current, message_ids)
+            if payload != current:
+                payload["source_erased"] = True
         if payload is not None and payload != row.payload:
             row.payload = payload
     invocations = list(
@@ -594,14 +757,28 @@ async def erase_postgres_source(
         ).all()
     )
     for invocation in invocations:
+        if invocation.run_id in affected_runs and invocation.tool_name == _WORKING_STATE_TOOL:
+            fields = _control_invocation_content(
+                invocation.result_item, invocation.outcome, normalized_field="arguments"
+            )
+            if any(getattr(invocation, field) != value for field, value in fields.items()):
+                for field, value in fields.items():
+                    setattr(invocation, field, value)
+                counts["invocations"] += 1
+            continue
         changed = False
+        reads_source = source_tool(invocation.tool_name, servers.get(invocation.session_id))
         for field in ("raw_arguments", "arguments"):
             value = getattr(invocation, field)
-            erased = erase_attachment_names(value, message_ids)
+            erased = (
+                _erased_arguments(value)
+                if invocation.run_id in affected_runs and not reads_source
+                else erase_attachment_names(value, message_ids)
+            )
             if value != erased:
                 setattr(invocation, field, erased)
                 changed = True
-        if source_tool(invocation.tool_name, servers.get(invocation.session_id)):
+        if reads_source:
             for field in ("result_item", "structured_result", "outcome"):
                 value = getattr(invocation, field)
                 erased = erase_result(value, thread_id, message_ids, account_id=account_id)
@@ -628,12 +805,11 @@ async def erase_postgres_source(
     await session.execute(
         update(RunRow).where(RunRow.id.in_(affected_runs)).values(final_message=None)
     )
-    # These are rebuildable views; delete only source-derived rows and regenerate
-    # from the retained, now-redacted authoritative event stream.
+    # Rewrite existing projections in the same transaction as their source events.
     for sid in affected_sessions:
-        sequences = [
+        sequences = source_sequences.get(sid, set()) | {
             row.sequence for row in event_rows if row.session_id == sid and row.id in changes
-        ]
+        }
         history_rows = list(
             (
                 await session.scalars(
@@ -652,15 +828,13 @@ async def erase_postgres_source(
                 history.item = erase_result(
                     history.item, thread_id, message_ids, account_id=account_id
                 )
-            elif (
-                source_event.run_id in affected_runs
-                and source_event.event_type == "assistant.message.completed"
-            ):
-                history.item = {
-                    **history.item,
-                    "content": _erased_reply(history.item.get("content"), _ERASED, kept_files),
-                }
             if source_event.run_id in affected_runs:
+                item = _redact_conversation_item(history.item, kept_files)
+                if source_event.event_type == "model.response.completed":
+                    item = _erase_model_item(item, _ERASED, kept_files)
+                if source_event.payload.get("name") == _WORKING_STATE_TOOL:
+                    item = _redact_control_result(item)
+                history.item = item
                 history.item = erase_attachment_names(history.item, message_ids)
         episodes = list(
             (
@@ -728,6 +902,8 @@ def erase_memory_source_locked(
         if row.tenant_id == principal.tenant_id and row.principal_id == principal.principal_id
     }
     changes = {}
+    starts: set[int] = set()
+    recalled_runs: set[UUID] = set()
     affected_sessions: set[UUID] = set()
     affected_runs: set[UUID] = set()
     for sid, server in servers.items():
@@ -736,15 +912,23 @@ def erase_memory_source_locked(
             if event.actor_type != "principal" and (
                 erase_attachment_names(event.payload, message_ids) != event.payload
             ):
+                starts.add(event.id)
                 affected_sessions.add(sid)
                 if event.run_id is not None:
                     affected_runs.add(event.run_id)
             if event.actor_type != "runtime" or not source_tool(event.payload.get("name"), server):
                 continue
             erased = erase_result(event.payload, thread_id, message_ids, account_id=account_id)
-            if erased != event.payload:
-                changes[event.id] = erased
-            if source_present(event.payload, thread_id, message_ids, account_id=account_id):
+            present = source_present(event.payload, thread_id, message_ids, account_id=account_id)
+            if calling:
+                if erased != event.payload:
+                    changes[event.id] = erased
+            elif erased != event.payload or (
+                present and event.payload.get("source_erased") is not True
+            ):
+                changes[event.id] = {**erased, "source_erased": True}
+                starts.add(event.id)
+            if present or (not calling and event.id in changes):
                 affected_sessions.add(sid)
                 if event.run_id is not None:
                     affected_runs.add(event.run_id)
@@ -752,8 +936,11 @@ def erase_memory_source_locked(
         sid: {
             event.sequence
             for event in repository._events._events[sid]
-            if source_tool(event.payload.get("name"), servers.get(sid))
-            and source_present(event.payload, thread_id, message_ids, account_id=account_id)
+            if (not calling and event.id in changes)
+            or (
+                source_tool(event.payload.get("name"), servers.get(sid))
+                and source_present(event.payload, thread_id, message_ids, account_id=account_id)
+            )
         }
         for sid in affected_sessions
     }
@@ -779,12 +966,15 @@ def erase_memory_source_locked(
     for key, trace in repository._traces._traces.items():
         if trace.tenant_id != principal.tenant_id or trace.principal_id != principal.principal_id:
             continue
-        erased_trace = erase_trace(trace.model_dump(mode="json"), belief_ids)
+        dumped_trace = trace.model_dump(mode="json")
+        erased_trace = erase_trace(dumped_trace, belief_ids)
         if erased_trace is not None:
             trace_changes[key] = type(trace).model_validate(erased_trace)
+            if not calling and not trace_rendered(dumped_trace, belief_ids):
+                continue
             affected_sessions.add(trace.session_id)
             if trace.run_id is not None:
-                affected_runs.add(trace.run_id)
+                recalled_runs.add(trace.run_id)
     for run_id, snapshots in repository._checkpoints._checkpoints.items():
         run = repository._runs._runs.get(run_id)
         if run is None or run.session_id not in servers:
@@ -793,8 +983,18 @@ def erase_memory_source_locked(
             contains_belief(snapshot.model_dump(mode="json"), belief_ids)
             for snapshot, _full in snapshots
         ):
-            affected_runs.add(run_id)
+            recalled_runs.add(run_id)
             affected_sessions.add(run.session_id)
+    affected_runs.update(recalled_runs)
+    erased_sequences: dict[UUID, set[int]] = {}
+    if not calling:
+        events = [
+            event for sid in affected_sessions for event in repository._events._events.get(sid, [])
+        ]
+        affected_runs.update(
+            _inherited_runs(events, repository._runs._runs.values(), starts, recalled_runs)
+        )
+        erased_sequences = _working_state_sources(events, affected_runs, sequences, starts)
     pending_context = {
         invocation.run_id
         for invocation in repository._invocations._invocations.values()
@@ -853,6 +1053,7 @@ def erase_memory_source_locked(
             and outlives_source_erasure(artifact.metadata, message_ids)
         )
     )
+    erased_model_sequences: dict[UUID, set[int]] = {}
     for sid in affected_sessions:
         updated = []
         for event in repository._events._events.get(sid, []):
@@ -866,16 +1067,20 @@ def erase_memory_source_locked(
                 and event.run_id in affected_runs
                 and event.actor_type != "principal"
             ):
+                if not calling and event.event_type == "model.response.completed":
+                    erased_model_sequences.setdefault(sid, set()).add(event.sequence)
                 payload = derived_payload(
                     event.payload,
                     event.event_type,
                     "[call source erased]" if calling else _ERASED,
                     kept_files,
+                    erased_sequences.get(sid, set()),
                 )
             if event.actor_type != "principal":
-                payload = erase_attachment_names(
-                    event.payload if payload is None else payload, message_ids
-                )
+                current = event.payload if payload is None else payload
+                payload = erase_attachment_names(current, message_ids)
+                if not calling and payload != current:
+                    payload["source_erased"] = True
             replacement = (
                 event.model_copy(update={"payload": payload}, deep=True)
                 if payload is not None
@@ -902,10 +1107,32 @@ def erase_memory_source_locked(
         if invocation.session_id not in servers:
             continue
         value = invocation.model_dump(mode="json")
+        if (
+            not calling
+            and invocation.run_id in affected_runs
+            and invocation.tool_name == _WORKING_STATE_TOOL
+        ):
+            erased = {
+                **value,
+                **_control_invocation_content(
+                    value.get("result_item"),
+                    value.get("outcome"),
+                    normalized_field="normalized_arguments",
+                ),
+            }
+            if erased != value:
+                repository._invocations._invocations[key] = type(invocation).model_validate(erased)
+                counts["invocations"] += 1
+            continue
         erased = dict(value)
+        reads_source = source_tool(invocation.tool_name, servers.get(invocation.session_id))
         for field in ("raw_arguments", "normalized_arguments"):
-            erased[field] = erase_attachment_names(value.get(field), message_ids)
-        if source_tool(invocation.tool_name, servers.get(invocation.session_id)):
+            erased[field] = (
+                _erased_arguments(value.get(field))
+                if not calling and invocation.run_id in affected_runs and not reads_source
+                else erase_attachment_names(value.get(field), message_ids)
+            )
+        if reads_source:
             for field in ("result_item", "structured_result", "outcome"):
                 erased[field] = erase_result(
                     value.get(field), thread_id, message_ids, account_id=account_id
@@ -927,6 +1154,20 @@ def erase_memory_source_locked(
             repository._runs._runs[rid] = repository._runs._runs[rid].model_copy(
                 update={"final_message": None}
             )
+    # Unlike PostgreSQL's history references, memory snapshots hold copies of
+    # the conversation. Invalidate later snapshots that copied an erased turn.
+    if erased_model_sequences:
+        for rid, snapshots in list(repository._checkpoints._checkpoints.items()):
+            run = repository._runs._runs.get(rid)
+            source_sequences = erased_model_sequences.get(run.session_id) if run else None
+            if source_sequences and any(
+                item.source_event_sequence in source_sequences
+                and (value := item.model_dump(mode="json"))
+                != _erase_model_item(value, _ERASED, kept_files)
+                for snapshot, _full in snapshots
+                for item in snapshot.conversation
+            ):
+                counts["checkpoints"] += len(repository._checkpoints._checkpoints.pop(rid))
     for key, episode in list(repository._episodes._records.items()):
         if set(episode.source_event_ids).intersection(sequences.get(episode.session_id, set())):
             del repository._episodes._records[key]

@@ -1032,7 +1032,8 @@ scope       function, autouse; a marker is a property of a test, and a
             are in scope, so it cannot decide per test
 applies to  the static and contract markers; the live marker lifts it
 mechanism   socket.socket patched to raise on connect
-exempt      AF_UNIX, and 127.0.0.1 for the integration marker only
+exempt      AF_UNIX; 127.0.0.1 for the integration marker; and, for the
+            browser marker, the loopback port of its own fixture relay
 failure     the test that attempted the connection fails, naming
             the host it tried to reach
 ```
@@ -1191,8 +1192,9 @@ done badly.
     returned something is useful; one carrying 40 KB of tool output is
     what Section 19 forbids.
 15. **Egress is blocked by an autouse pytest fixture at Milestone 0.**
-    Roughly thirty lines in `conftest.py`, exempting `AF_UNIX` and
-    loopback for the integration marker, lifted by the `live` marker.
+    Roughly thirty lines in `conftest.py`, exempting `AF_UNIX`,
+    loopback for the integration marker and a browser test's own fixture
+    relay, lifted by the `live` marker.
     It is installed before the first adapter that could violate it.
 16. **The ADR set is carried into the agent repository, not
     reauthored.** Numbering continues from the highest number carried

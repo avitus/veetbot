@@ -31,13 +31,13 @@ same-origin storage and navigation, but omits popup permissions. The site's
 original CSP remains alongside the additional policy; neither can relax the
 other.
 
-The headed runtime uses Playwright's context request transport through the
-existing audited proxy to fetch each document and fulfill the browser request
-with its unchanged body and augmented headers. It preserves Chromium's request
-headers, including an empty cookie selection, so the HTTP client's cookie jar
-cannot add cookies Chromium excluded. Automatic retries and redirect following
-are disabled. Every redirect returns to the browser's existing navigation
-guards, and a failed mutating request is never automatically replayed.
+Chromium's browser-wide Fetch session guards requests across targets and lets
+the destination answer CORS preflights. The page session separately checks
+document and restricted script redirect hops. For headed documents, HTTPX
+streams through the audited proxy, using Chromium's headers, cookie selection
+and binary request entries. Incomplete entries fail before dispatch. The
+transport follows no redirects and never retries a failed form. It caps both
+wire and decoded bodies at 8 MiB before fulfilling with the additional CSP.
 
 Unexpected pages retain the Chromium target closure guard. It waits for the
 page's close event before detaching. If attachment, target discovery,
@@ -46,7 +46,7 @@ still alive, it closes the entire browser session.
 
 ## Consequences and validation
 
-The headed transport uses Playwright's HTTP client rather than Chromium's TLS
+The headed transport uses HTTPX rather than Chromium's TLS
 stack for documents. A site that requires a browser TLS fingerprint may reject
 the remote ceremony. The sandbox also prevents legacy `document.domain`
 relaxation. Device sign-in uses the owner's native web view and is unaffected;

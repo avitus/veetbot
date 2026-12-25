@@ -228,6 +228,16 @@ public final class ChatViewModel: ObservableObject {
     public let runState: RunStateReducer
 
     private let tokenStore: any TokenStore
+    /// A saved, restored or forgotten connection is taking effect.
+    @Published public private(set) var isChangingConnection = false {
+        didSet {
+            guard !isChangingConnection else { return }
+            let waiting = connectionChangeWaiters
+            connectionChangeWaiters = []
+            waiting.forEach { $0.resume() }
+        }
+    }
+    private var connectionChangeWaiters: [CheckedContinuation<Void, Never>] = []
     private let configurationStore: ConnectionConfigurationStore
     private let historyStore: any SessionHistoryStore
     private let artifactCache: ArtifactCache
@@ -468,7 +478,7 @@ public final class ChatViewModel: ObservableObject {
     ) {
         self.toasts = toasts ?? .shared
         self.titleRefreshDelay = titleRefreshDelay
-        self.tokenStore = SessionTokenStore(durable: tokenStore)
+        self.tokenStore = tokenStore
         self.configurationStore = configurationStore
         self.historyStore = historyStore ?? SessionHistoryStoreFactory.makeDefault()
         self.artifactCache = artifactCache
@@ -482,16 +492,28 @@ public final class ChatViewModel: ObservableObject {
 
     @discardableResult
     public func configure(baseURLString: String, token: String) async -> Bool {
+        guard !isChangingConnection else { return false }
+        isChangingConnection = true
         deviceSignInConnectionChanges += 1
-        defer { deviceSignInConnectionChanges -= 1 }
+        defer {
+            isChangingConnection = false
+            deviceSignInConnectionChanges -= 1
+        }
         do {
             let configuration = try ConnectionConfiguration(baseURLString: baseURLString)
             let trimmedToken = token.trimmingCharacters(in: .whitespacesAndNewlines)
-            let previousToken = try await tokenStore.readToken()
-            let credentialsChanged = !trimmedToken.isEmpty && trimmedToken != previousToken
             let previousConfiguration = await configurationStore.load()
-            // Old clients read the shared token store on every request. Finish
-            // their registered cleanup before replacing that credential.
+            let previousToken = try await tokenStore.readToken(for: previousConfiguration ?? configuration)?
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            // A saved bearer belongs to the address it was saved for.
+            let sameAddress = previousConfiguration?.baseURL == configuration.baseURL
+                || previousConfiguration == nil
+            let reusableToken = sameAddress ? previousToken : nil
+            guard let bearerToken = trimmedToken.isEmpty ? reusableToken : trimmedToken,
+                !bearerToken.isEmpty
+            else { throw HTTPTransportError.missingToken }
+            let credentialsChanged = bearerToken != previousToken
+            // Finish registered cleanup on the original connection before retiring it.
             for cleanup in Array(deviceSignInCleanupTasks.values) {
                 await cleanup.value
             }
@@ -504,14 +526,8 @@ public final class ChatViewModel: ObservableObject {
                 await abandonWebsiteAuthenticationCeremony()
                 await kindleLogins.disconnect()
             }
-            if !trimmedToken.isEmpty {
-                try await tokenStore.saveToken(trimmedToken)
-            }
-            guard try await tokenStore.readToken() != nil else {
-                throw HTTPTransportError.missingToken
-            }
             errorMessage = nil
-            try await install(configuration)
+            try await install(configuration, bearerToken: bearerToken)
             if previousConfiguration?.baseURL != configuration.baseURL {
                 selectedBrowserProfileID = nil
                 browserProfiles = []
@@ -526,10 +542,16 @@ public final class ChatViewModel: ObservableObject {
                     } catch {
                         selectedBrowserProfileID = nil
                         await configurationStore.saveBrowserProfileID(nil)
-                        clearInstalledConnection()
+                        await clearInstalledConnection()
                         throw error
                     }
                 }
+            }
+            do {
+                try await tokenStore.saveToken(bearerToken, for: configuration)
+            } catch {
+                await clearInstalledConnection()
+                throw error
             }
             await configurationStore.save(configuration)
             requiresReauthentication = false
@@ -540,7 +562,15 @@ public final class ChatViewModel: ObservableObject {
         }
     }
 
-    public func forgetCredentials() async {
+    /// Waits for a connection change already under way, then forgets whatever
+    /// it left. False when the token could not be deleted from this device.
+    @discardableResult
+    public func forgetCredentials() async -> Bool {
+        while isChangingConnection {
+            await withCheckedContinuation { connectionChangeWaiters.append($0) }
+        }
+        isChangingConnection = true
+        defer { isChangingConnection = false }
         #if os(macOS)
         WritableFolder.remove()
         writableFolder = nil
@@ -566,6 +596,7 @@ public final class ChatViewModel: ObservableObject {
         selectionRequestID = nil
         historyReconciliationID = nil
         watchTasks.cancel()
+        await api?.transport.retire()
         var tokenDeletionError: Error?
         do {
             try await tokenStore.deleteToken()
@@ -592,6 +623,7 @@ public final class ChatViewModel: ObservableObject {
         } else if let tokenDeletionError {
             present(tokenDeletionError)
         }
+        return tokenDeletionError == nil
     }
 
     public func registerRemoteNotifications(
@@ -2444,7 +2476,7 @@ public final class ChatViewModel: ObservableObject {
     ) async -> URL? {
         guard let api else { return nil }
         guard let target = Self.websiteLoginTarget(websiteURL) else {
-            errorMessage = "Enter a valid HTTPS website URL without a username or password."
+            errorMessage = Self.invalidWebsiteURLMessage
             return nil
         }
         let normalizedLoginURL = target.loginURL
@@ -2570,7 +2602,7 @@ public final class ChatViewModel: ObservableObject {
         guard let target = Self.websiteLoginTarget(websiteURL),
             let startURL = URL(string: target.loginURL)
         else {
-            errorMessage = "Enter a valid HTTPS website URL without a username or password."
+            errorMessage = Self.invalidWebsiteURLMessage
             return nil
         }
         let request = DeviceSignInRequest(
@@ -3105,6 +3137,9 @@ public final class ChatViewModel: ObservableObject {
         }
     }
 
+    static let invalidWebsiteURLMessage =
+        "Enter a valid HTTPS website URL without a username or password."
+
     /// The login URL and primary origin a typed website names: HTTPS is
     /// added when omitted; credentials and ports other than 443 are refused.
     static func websiteLoginTarget(_ websiteURL: String) -> (loginURL: String, origin: String)? {
@@ -3410,9 +3445,7 @@ public final class ChatViewModel: ObservableObject {
         var seen: Set<String> = []
         repeat {
             let page = try await api.listBrowserProfiles(cursor: cursor)
-            // After a connection change this asks and publishes nothing more: the
-            // old client would carry the new credential, and these logins are the
-            // old connection's.
+            // Only this connection's most recent refresh can apply the page.
             guard generation == connectionGeneration, browserProfileReloadID == reloadID else { return }
             profiles.append(contentsOf: page.items)
             cursor = try nextPageCursor(page.nextCursor, seen: &seen)
@@ -3440,12 +3473,18 @@ public final class ChatViewModel: ObservableObject {
         } catch {
             present(error)
         }
+        let generation = connectionGeneration
         do {
             if let configuration = await configurationStore.load(),
-                try await tokenStore.readToken() != nil
+                let token = try await tokenStore.readToken(for: configuration)?
+                    .trimmingCharacters(in: .whitespacesAndNewlines),
+                !token.isEmpty,
+                !isChangingConnection, generation == connectionGeneration
             {
+                isChangingConnection = true
+                defer { isChangingConnection = false }
                 selectedBrowserProfileID = await configurationStore.loadBrowserProfileID()
-                try await install(configuration)
+                try await install(configuration, bearerToken: token)
                 if selectedBrowserProfileID != nil, let api {
                     do {
                         try await reloadBrowserProfiles(using: api)
@@ -3454,7 +3493,7 @@ public final class ChatViewModel: ObservableObject {
                         browserProfiles = []
                         clearWebsiteAuthenticationState()
                         await configurationStore.saveBrowserProfileID(nil)
-                        clearInstalledConnection()
+                        await clearInstalledConnection()
                         throw error
                     }
                 }
@@ -3464,7 +3503,7 @@ public final class ChatViewModel: ObservableObject {
         }
     }
 
-    private func install(_ configuration: ConnectionConfiguration) async throws {
+    private func install(_ configuration: ConnectionConfiguration, bearerToken: String) async throws {
         dismissCallResult()
         isReconfiguring = true
         defer { isReconfiguring = false }
@@ -3475,6 +3514,7 @@ public final class ChatViewModel: ObservableObject {
         let retainedSessionID = selectedSessionID
         selectionRequestID = nil
         watchTasks.cancel()
+        await api?.transport.retire()
         observedTerminalNotificationRunID = nil
         loadedNotificationSessionID = nil
         activeTaskGrants = []
@@ -3489,25 +3529,23 @@ public final class ChatViewModel: ObservableObject {
         clearAttachments()
         let transport = HTTPTransport(
             configuration: configuration,
-            tokenStore: tokenStore,
+            bearerToken: bearerToken,
             session: urlSession
         )
-        if let token = try await tokenStore.readToken() {
-            guard installedGeneration == connectionGeneration else { throw CancellationError() }
-            await kindleLogins.bind(server: configuration.baseURL, token: token)
-            guard installedGeneration == connectionGeneration else { throw CancellationError() }
-            #if os(macOS)
-            folderAccount = WritableFolder.accountKey(server: configuration.baseURL, token: token)
-            writableFolder = folderAccount.flatMap { WritableFolder.load(for: $0) }
-            #endif
-        }
+        guard installedGeneration == connectionGeneration else { throw CancellationError() }
+        await kindleLogins.bind(server: configuration.baseURL, token: bearerToken)
+        guard installedGeneration == connectionGeneration else { throw CancellationError() }
+        #if os(macOS)
+        folderAccount = WritableFolder.accountKey(server: configuration.baseURL, token: bearerToken)
+        writableFolder = folderAccount.flatMap { WritableFolder.load(for: $0) }
+        #endif
         api = VeetbotAPIClient(transport: transport)
         eventStream = ReconnectingEventStream(reader: SSEReader(transport: transport))
         baseURL = configuration.baseURL
         do {
             try await reconcileHistory()
         } catch {
-            clearInstalledConnection()
+            await clearInstalledConnection()
             throw error
         }
         isConfigured = true
@@ -3522,7 +3560,10 @@ public final class ChatViewModel: ObservableObject {
         }
     }
 
-    private func clearInstalledConnection() {
+    private func clearInstalledConnection() async {
+        // Retiring the transport stops later requests, not a stream already open.
+        watchTasks.cancel()
+        await api?.transport.retire()
         unreadScheduledRunIDs = []
         sessionsAwaitingApproval = []
         dismissCallResult()
@@ -3758,6 +3799,7 @@ public final class ChatViewModel: ObservableObject {
     }
 
     private func present(_ error: Error) {
+        guard !(error is CancellationError) else { return }
         if case HTTPTransportError.reauthenticationRequired = error {
             requiresReauthentication = true
         }

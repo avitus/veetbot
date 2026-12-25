@@ -30,9 +30,10 @@ import socket
 import ssl
 import sys
 import tempfile
-from collections.abc import AsyncIterator, Awaitable, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import asynccontextmanager, suppress
+from contextlib import asynccontextmanager, contextmanager, suppress
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from functools import cache
@@ -62,6 +63,20 @@ CHROMIUM_OWN_TARGETS = frozenset(
     | ({"redirector.gvt1.com:443"} if sys.platform.startswith("linux") else set())
 )
 OBSERVED_BROWSER_BUILDS: set[str] = set()
+
+LOCAL_BROWSER_RELAY_PORTS: ContextVar[frozenset[int]] = ContextVar(
+    "local_browser_relay_ports", default=frozenset()
+)
+
+
+@contextmanager
+def allow_local_browser_relay(port: int) -> Iterator[None]:
+    """Allow the headed document transport to reach only fixture proxies."""
+    token = LOCAL_BROWSER_RELAY_PORTS.set(LOCAL_BROWSER_RELAY_PORTS.get() | {port})
+    try:
+        yield
+    finally:
+        LOCAL_BROWSER_RELAY_PORTS.reset(token)
 
 
 @cache
@@ -294,7 +309,8 @@ async def local_https_site(
                 serving.result()
                 raise RuntimeError("the local HTTPS site did not start")
             await relay.start()
-            yield LocalHttpsSite(host=host, relay=relay)
+            with allow_local_browser_relay(int(relay.url.rsplit(":", 1)[-1])):
+                yield LocalHttpsSite(host=host, relay=relay)
         finally:
             await relay.close()
             server.should_exit = True

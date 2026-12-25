@@ -360,7 +360,7 @@ func synthesisAPI(_ handler: @escaping (URLRequest) throws -> (Int, String)) thr
     config.httpAdditionalHeaders = ["X-Synthesis-Test": key]
     return VeetbotAPIClient(transport: HTTPTransport(
         configuration: try ConnectionConfiguration(baseURLString: "https://veetbot.test"),
-        tokenStore: InMemoryTokenStore(token: "test"), session: URLSession(configuration: config)))
+        bearerToken: "test", session: URLSession(configuration: config)))
 }
 private final class SynthesisTestProtocol: URLProtocol {
     typealias Handler = (URLRequest) throws -> (Int, String)

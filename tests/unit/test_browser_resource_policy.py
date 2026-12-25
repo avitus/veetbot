@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from types import SimpleNamespace
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 
@@ -42,9 +43,15 @@ async def test_each_document_hop_is_checked_before_dispatch(
     runtime._main_frame_id = "main"
     session = DocumentSession()
     runtime._document_session = session  # type: ignore[assignment]
-    resource = ResourceRoute("https://static.other.example/app.js")
-    await runtime._route(resource)  # type: ignore[arg-type]
-    assert resource.continued
+    await runtime._route(
+        session,  # type: ignore[arg-type]
+        {
+            "requestId": "asset",
+            "resourceType": "Script",
+            "request": {"url": "https://static.other.example/app.js"},
+        },
+    )
+    assert session.commands.pop() == ("Fetch.continueRequest", {"requestId": "asset"})
 
     await runtime._guard_document_request(
         {"requestId": "redirect-hop", "frameId": frame_id, "request": {"url": url}}
@@ -149,12 +156,20 @@ async def test_page_resource_permission_does_not_grant_navigation(
     """Public assets and verification frames work with only the website origin."""
     runtime = PythonPlaywrightRuntime()
     runtime._allowed_origins = ("https://site.example",)
-    route = ResourceRoute(url, navigation, child_frame)
-
-    await runtime._route(route)  # type: ignore[arg-type]
-
-    assert route.continued is allowed
-    assert route.aborted is not allowed
+    runtime._main_frame_id = "main"
+    session = Mock(send=AsyncMock(return_value={"targetInfos": []}))
+    await runtime._route(
+        session,
+        {
+            "requestId": "resource",
+            "resourceType": "Document" if navigation else "Script",
+            "frameId": "child" if child_frame else "main",
+            "request": {"url": url},
+        },
+    )
+    assert session.send.call_args.args[0] == (
+        "Fetch.continueRequest" if allowed else "Fetch.failRequest"
+    )
     assert runtime._allowed_origins == ("https://site.example",)
 
 
@@ -201,3 +216,39 @@ async def test_a_click_is_refused_when_the_script_guard_cannot_start() -> None:
     with pytest.raises(BrowserProviderError) as failure:
         await runtime._guard_script_requests()
     assert failure.value.reason_code == "tool.browser.grant_not_applicable"
+
+
+@pytest.mark.parametrize(
+    ("resource", "redirected", "allowed"),
+    [
+        ("Fetch", True, True),
+        ("XHR", True, True),
+        ("Fetch", False, False),
+        ("Document", True, False),
+    ],
+)
+async def test_a_script_redirect_keeps_the_policy_its_request_started_under(
+    resource: str, redirected: bool, allowed: bool
+) -> None:
+    """A 307 of a POST begun before a read-only act is not that act's request."""
+    runtime = PythonPlaywrightRuntime()
+    runtime._allowed_origins = ("https://site.example",)
+    runtime._main_frame_id = "main"
+    runtime._navigation_only = True
+    runtime._document_fence = (frozenset({"https://site.example"}), "/")
+    session = DocumentSession()
+    event = {
+        "requestId": "hop",
+        "networkId": "earlier",
+        "frameId": "main",
+        "resourceType": resource,
+        "request": {"url": "https://site.example/save", "method": "POST"},
+    }
+    if redirected:
+        event["redirectedRequestId"] = "first"
+
+    await runtime._route(session, event)  # type: ignore[arg-type]
+
+    assert [name for name, _ in session.commands] == [
+        "Fetch.continueRequest" if allowed else "Fetch.failRequest"
+    ]

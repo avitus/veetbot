@@ -112,8 +112,7 @@ async def test_provisioning_labels_each_sandbox_with_its_purpose(
 ) -> None:
     operations: list[tuple[str, ...]] = []
 
-    async def docker(*arguments: str, stdin: bytes | None = None) -> bytes:
-        del stdin
+    async def docker(*arguments: str, **_options: object) -> bytes:
         operations.append(arguments)
         if arguments[0] == "create":
             return b"container-id\n"

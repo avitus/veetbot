@@ -563,7 +563,7 @@ grep -Fxq \
 builder_canary="docker run --rm --pull=never --runtime runsc --network none --read-only"
 builder_canary+=" --tmpfs /tmp:rw,noexec,nosuid,size=67108864 --user 65534:65534 --cap-drop ALL"
 builder_canary+=" --security-opt no-new-privileges veetbot-cockpit-builder:$release_id"
-builder_canary+=" node /opt/cockpit/builder/cli.mjs build /opt/cockpit/examples/widgets/weather"
+builder_canary+=" node /opt/cockpit/builder/worker.mjs build /opt/cockpit/examples/widgets/weather"
 grep -Fxq "$builder_canary" "$LOG_FILE"
 [[ "$(grep -Fnx "$builder_canary" "$LOG_FILE" | cut -d: -f1)" -lt \
   "$(grep -Fn 'alembic -x verify_project_catalogs=1 upgrade head' "$LOG_FILE" | head -1 | cut -d: -f1)" ]]

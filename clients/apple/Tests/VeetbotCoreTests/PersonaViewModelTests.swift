@@ -451,7 +451,7 @@ import Testing
         let session = URLSession(configuration: sessionConfiguration)
         let transport = HTTPTransport(
             configuration: configuration,
-            tokenStore: InMemoryTokenStore(token: "valid"),
+            bearerToken: "valid",
             session: session
         )
         let client = VeetbotAPIClient(transport: transport)

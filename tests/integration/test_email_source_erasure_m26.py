@@ -2,13 +2,21 @@
 
 import pytest
 
+from agent_core.adapters.persistence import projections
+from agent_core.adapters.persistence.mappers import event_to_domain
+from agent_core.adapters.persistence.sqlalchemy_models import EventRow
+from agent_core.adapters.persistence.upcasters import EventUpcasterRegistry
 from agent_core.bootstrap import build
+from agent_core.domain.events import EventEnvelope
 from tests.contract.support import principal
 from tests.contract.test_email_source_erasure_contract import (
     assert_denied_save_erased,
     assert_email_source_erasure,
+    assert_email_working_state_erasure,
     assert_erasure_waits_for_potential_producer,
     assert_saved_attachment_erased,
+    assert_search_preview_erasure,
+    assert_unrendered_recall_keeps_later_replies,
 )
 from tests.integration.m2_support import database_settings
 
@@ -135,11 +143,35 @@ async def test_postgres_denied_save_erasure_contract() -> None:
         await assert_denied_save_erased(composition.uow_factory)
 
 
-async def test_postgres_source_erasure_contract() -> None:
+async def test_postgres_source_erasure_contract(monkeypatch: pytest.MonkeyPatch) -> None:
+    # During rebuild, simulate catch-up reading the original response just
+    # before erasure committed and then acquiring its projection lock afterward.
+    first_response: EventEnvelope | None = None
+
+    def stale_response(row: EventRow, upcasters: EventUpcasterRegistry) -> EventEnvelope:
+        nonlocal first_response
+        event = event_to_domain(row, upcasters)
+        if event.event_type == "model.response.completed":
+            if first_response is None:
+                first_response = event
+            return first_response
+        return event
+
+    monkeypatch.setattr(projections, "event_to_domain", stale_response)
     async with build(
         settings=database_settings(), storage="postgres", principal=principal()
     ) as composition:
-        await assert_email_source_erasure(composition.uow_factory)
+        await assert_email_source_erasure(
+            composition.uow_factory, cached_checkpoint_is_reference=True
+        )
+
+
+@pytest.mark.parametrize("redacted", [False, True])
+async def test_postgres_search_preview_erasure(redacted: bool) -> None:
+    async with build(
+        settings=database_settings(), storage="postgres", principal=principal()
+    ) as composition:
+        await assert_search_preview_erasure(composition.uow_factory, redacted=redacted)
 
 
 @pytest.mark.parametrize("kind", ["bound", "chat_scope", "gmail_scope", "invocation", "unrelated"])
@@ -148,3 +180,17 @@ async def test_postgres_erasure_waits_for_inflight_source_producer(kind: str) ->
         settings=database_settings(), storage="postgres", principal=principal()
     ) as composition:
         await assert_erasure_waits_for_potential_producer(composition.uow_factory, kind)
+
+
+async def test_postgres_email_working_state_erasure() -> None:
+    async with build(
+        settings=database_settings(), storage="postgres", principal=principal()
+    ) as composition:
+        await assert_email_working_state_erasure(composition.uow_factory)
+
+
+async def test_postgres_unrendered_recall_keeps_later_replies() -> None:
+    async with build(
+        settings=database_settings(), storage="postgres", principal=principal()
+    ) as composition:
+        await assert_unrendered_recall_keeps_later_replies(composition.uow_factory)

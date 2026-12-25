@@ -5,6 +5,7 @@ from __future__ import annotations
 import ast
 import asyncio
 import inspect
+import sys
 from dataclasses import fields, replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -248,6 +249,73 @@ async def test_docker_commands_are_bounded_and_reaped(
         await docker_adapter._docker("ps", timeout_seconds=0.001)
     assert process.killed is True
     assert process.waited is True
+
+
+async def test_docker_snapshot_uses_isolated_python(monkeypatch: pytest.MonkeyPatch) -> None:
+    workspace = _docker_workspace(FixedClock(datetime(2026, 1, 1, tzinfo=UTC)))
+    assert isinstance(workspace, docker_adapter.DockerWorkspaceHandle)
+    adapter = workspace._owner
+    state = adapter._state(workspace._handle)
+
+    async def docker(*args: str, stdin: bytes, **kwargs: object) -> bytes:
+        assert args[:8] == ("exec", "-i", "-w", "/", state.container_id, "python", "-I", "-S")
+        assert stdin == b"{}"
+        return b'{"hello.txt":[5,1,2,"test-digest"]}'
+
+    monkeypatch.setattr(docker_adapter, "_docker", docker)
+    assert await adapter._snapshot(state) == {"hello.txt": (5, 1, 2, "test-digest")}
+
+
+@pytest.mark.parametrize("stdout_bytes,stderr_bytes", [(9, 0), (0, 9), (5, 4)])
+async def test_docker_helper_limits_combined_capture(
+    monkeypatch: pytest.MonkeyPatch, stdout_bytes: int, stderr_bytes: int
+) -> None:
+    spawn = asyncio.create_subprocess_exec
+    processes: list[asyncio.subprocess.Process] = []
+
+    async def docker(*_args: str, **kwargs: object) -> asyncio.subprocess.Process:
+        del kwargs
+        process = await spawn(
+            sys.executable,
+            "-c",
+            (
+                "import os, time; "
+                f"os.write(1, b'x' * {stdout_bytes}); "
+                f"os.write(2, b'y' * {stderr_bytes}); "
+                "time.sleep(10)"
+            ),
+            stdin=asyncio.subprocess.DEVNULL,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+        processes.append(process)
+        return process
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", docker)
+    with pytest.raises(ExecutionUnavailable, match="output limit"):
+        await docker_adapter._docker("exec", maximum_output_bytes=8, timeout_seconds=2)
+    assert processes[0].returncode is not None
+
+
+async def test_bounded_docker_capture_preserves_stdin(monkeypatch: pytest.MonkeyPatch) -> None:
+    spawn = asyncio.create_subprocess_exec
+
+    async def docker(
+        *_args: str, stdin: int, stdout: int, stderr: int
+    ) -> asyncio.subprocess.Process:
+        return await spawn(
+            sys.executable,
+            "-c",
+            "import sys; sys.stdout.buffer.write(sys.stdin.buffer.read())",
+            stdin=stdin,
+            stdout=stdout,
+            stderr=stderr,
+        )
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", docker)
+    assert await docker_adapter._docker("exec", stdin=b"snapshot", maximum_output_bytes=64) == (
+        b"snapshot"
+    )
 
 
 async def test_docker_workspace_stream_is_bounded_and_reaped(

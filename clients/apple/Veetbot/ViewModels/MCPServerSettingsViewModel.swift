@@ -52,6 +52,8 @@ public final class MCPServerSettingsViewModel: ObservableObject {
     private let presenter: MCPSignInPresenting
     /// The Veetbot connection the published rows belong to.
     private var connection: UUID?
+    /// The load whose answer may be published: the latest one begun.
+    private var currentLoad: UUID?
     private let toasts: ToastCenter
 
     public init(
@@ -80,6 +82,7 @@ public final class MCPServerSettingsViewModel: ObservableObject {
         servers = []
         hasLoaded = false
         isLoading = false
+        currentLoad = nil
         // The previous connection's work no longer holds this page's controls.
         isAdding = false
         pendingServerID = nil
@@ -88,21 +91,24 @@ public final class MCPServerSettingsViewModel: ObservableObject {
         addErrorMessage = nil
     }
 
+    /// Reads the servers. A later load takes over from one still waiting, so an
+    /// older answer never replaces a newer one nor ends its loading state.
     public func load() async {
-        let connection = self.connection
-        guard let api = await makeAPIClient(), connection == self.connection else { return }
+        let load = UUID()
+        currentLoad = load
         isLoading = true
-        defer { if connection == self.connection { isLoading = false } }
+        defer { if load == currentLoad { isLoading = false } }
+        guard let api = await makeAPIClient(), load == currentLoad else { return }
         do {
             let list = try await api.listMCPServers()
-            guard connection == self.connection else { return }
+            guard load == currentLoad else { return }
             servers = Self.ordered(list.servers)
             notEnabled = false
             errorMessage = nil
             hasLoaded = true
         } catch is CancellationError {
             return
-        } catch where connection != self.connection {
+        } catch where load != currentLoad {
             return
         } catch MCPServerClientError.unavailable {
             markNotEnabled()

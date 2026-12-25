@@ -53,7 +53,7 @@ async def _client(composition: Composition, settings: Settings) -> httpx.AsyncCl
     )
     return httpx.AsyncClient(
         transport=httpx.ASGITransport(app=app, raise_app_exceptions=False),
-        base_url="http://agent.test",
+        base_url="http://localhost",
     )
 
 
@@ -204,7 +204,7 @@ async def test_surface_routes_hold_exact_scopes_absence_and_the_scope_ceiling(
             )
             return httpx.AsyncClient(
                 transport=httpx.ASGITransport(app=app, raise_app_exceptions=False),
-                base_url="http://agent.test",
+                base_url="http://localhost",
             )
 
         mint = {"granted_scopes": ["run.write"], "label": "Owner"}

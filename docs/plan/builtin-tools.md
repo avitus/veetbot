@@ -1306,6 +1306,12 @@ which part of the workspace it has seen and can ask for a
 subdirectory, which is not true of a listing sampled or elided in the
 middle.
 
+The Docker-backed workspace rejects a listing whose helper response would
+exceed 262,144 encoded JSON bytes, whose traversal would visit more entries
+than the workspace inode limit, or whose results would extend below 256
+levels from the requested directory. A rejected listing returns no partial
+entries. Request a smaller subtree or use a nonrecursive listing.
+
 An entry carries a relative path, whether it is a file or a directory,
 and a size. Nothing else.
 

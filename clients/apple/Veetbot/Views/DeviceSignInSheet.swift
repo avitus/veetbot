@@ -9,9 +9,10 @@ import UIKit
 /// A saved Kindle login can use a dedicated WebKit store by choice (ADR-0393).
 @MainActor
 final class DeviceSignInWebSession: NSObject, ObservableObject {
-    /// Reads `localStorage` as `[name, value]` pairs (§2.5 item 4).
+    /// Reads `localStorage` as `[name, value]` pairs only in the expected origin.
     static let storageScript =
-        "const o=[];for(let i=0;i<localStorage.length;i++){const k=localStorage.key(i);o.push([k,localStorage.getItem(k)]);}return JSON.stringify(o);"
+        "if (self.origin !== new URL(expectedOrigin).origin) return null;"
+        + "const o=[];for(let i=0;i<localStorage.length;i++){const k=localStorage.key(i);o.push([k,localStorage.getItem(k)]);}return JSON.stringify(o);"
 
     @Published private(set) var currentURL: URL?
     @Published private(set) var isLoading = false
@@ -31,6 +32,7 @@ final class DeviceSignInWebSession: NSObject, ObservableObject {
     private let canAddOrigins: Bool
     private var offeredRequest: URLRequest?
     private var visitedOrigins: Set<String> = []
+    private var navigationRevision = 0
     private var observations: [NSKeyValueObservation] = []
 
     init(request: DeviceSignInRequest, logins: KindleDeviceLogins? = nil) {
@@ -86,23 +88,47 @@ final class DeviceSignInWebSession: NSObject, ObservableObject {
         )
     }
 
+    struct Confirmation {
+        fileprivate let url: URL
+        fileprivate let navigationRevision: Int
+    }
+
+    /// Capture the live page at the tap, before the collection task can suspend.
+    func confirmation() -> Confirmation? {
+        guard let webView, let url = webView.url,
+            DeviceSignInNavigationPolicy.canConfirm(
+                currentURL: url, isLoading: webView.isLoading, allowedOrigins: Set(allowedOrigins)
+            )
+        else { return nil }
+        return Confirmation(url: url, navigationRevision: navigationRevision)
+    }
+
     /// The in-scope cookies and the allowed origins' storage of the page the
     /// owner confirmed on (§2.5 item 4). Other visited allowed origins are read
     /// through a hidden web view on the same store; if that fails, only the
     /// current origin's storage is sent (D15).
-    func collect() async throws -> DeviceSessionHandoff {
-        guard let webView, let dataStore, let current = webView.url else {
-            throw WebsiteSessionScopeError.invalid("page")
-        }
+    func collect(_ confirmation: Confirmation) async throws -> DeviceSessionHandoff {
+        let current = confirmation.url
         let scope = WebsiteSessionScope(allowedOrigins: allowedOrigins)
-        let cookies = await dataStore.httpCookieStore.allCookies()
-        var storage: [String: [HandoffStorageItem]] = [:]
-        if let origin = WebsiteSessionScope.origin(of: current), scope.allowedOrigins.contains(origin) {
-            storage[origin] = try await Self.readStorage(in: webView, scope: scope)
+        guard let webView, let dataStore, let origin = WebsiteSessionScope.origin(of: current),
+            scope.allowedOrigins.contains(origin)
+        else { throw WebsiteSessionScopeError.invalid("page") }
+
+        func requireConfirmedPage() throws {
+            guard self.webView === webView, !webView.isLoading, webView.url == current,
+                navigationRevision == confirmation.navigationRevision
+            else { throw WebsiteSessionScopeError.invalid("page") }
         }
+
+        try requireConfirmedPage()
+        let cookies = await dataStore.httpCookieStore.allCookies()
+        try requireConfirmedPage()
+        var storage = [origin: try await Self.readStorage(in: webView, expectedOrigin: origin, scope: scope)]
+        try requireConfirmedPage()
         for origin in visitedOrigins.sorted()
         where storage[origin] == nil && scope.allowedOrigins.contains(origin) {
             storage[origin] = try? await readStorage(ofOrigin: origin, scope: scope, dataStore: dataStore)
+            try requireConfirmedPage()
         }
         guard
             let handoff = scope.handoff(
@@ -130,12 +156,12 @@ final class DeviceSignInWebSession: NSObject, ObservableObject {
     }
 
     private static func readStorage(
-        in webView: WKWebView, scope: WebsiteSessionScope
+        in webView: WKWebView, expectedOrigin: String, scope: WebsiteSessionScope
     ) async throws -> [HandoffStorageItem] {
         let result = try await webView.callAsyncJavaScript(
-            storageScript, arguments: [:], in: nil, contentWorld: .defaultClient
+            storageScript, arguments: ["expectedOrigin": expectedOrigin], in: nil, contentWorld: .defaultClient
         )
-        guard let json = result as? String else { throw WebsiteSessionScopeError.notAPair }
+        guard let json = result as? String else { throw WebsiteSessionScopeError.invalid("storage") }
         return try scope.storageItems(fromJSON: json)
     }
 
@@ -151,7 +177,7 @@ final class DeviceSignInWebSession: NSObject, ObservableObject {
             hidden.navigationDelegate = nil
         }
         try await loader.load(in: hidden, baseURL: base)
-        return try await Self.readStorage(in: hidden, scope: scope)
+        return try await Self.readStorage(in: hidden, expectedOrigin: origin, scope: scope)
     }
 
     /// The owner allowed the held-back address: the new profile will include
@@ -215,6 +241,18 @@ extension DeviceSignInWebSession: WKNavigationDelegate, WKUIDelegate {
         decisionHandler: @escaping (WKNavigationResponsePolicy) -> Void
     ) {
         decisionHandler(navigationResponse.canShowMIMEType ? .allow : .cancel)
+    }
+
+    func webView(_ webView: WKWebView, didStartProvisionalNavigation navigation: WKNavigation!) {
+        navigationRevision += 1
+    }
+
+    func webView(_ webView: WKWebView, didCommit navigation: WKNavigation!) {
+        navigationRevision += 1
+    }
+
+    func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
+        navigationRevision += 1
     }
 
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
@@ -526,13 +564,15 @@ private struct DeviceSignInWindow: View {
     /// The session exists only in this task's locals until the view model
     /// hands it over.
     private func confirm() {
+        let confirmation = session.confirmation()
         isConfirming = true
         failure = nil
         Task {
             defer { isConfirming = false }
             let result: DeviceSignInResult
             do {
-                let handoff = try await session.collect()
+                guard let confirmation else { throw WebsiteSessionScopeError.invalid("page") }
+                let handoff = try await session.collect(confirmation)
                 result = await model.completeDeviceSignIn(
                     request, handoff: handoff, adoptedOrigin: session.adoptedOrigin,
                     addedOrigins: session.addedOrigins

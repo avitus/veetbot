@@ -268,6 +268,170 @@ import UserNotifications
     }
 
     @Test
+    func testReplacingConnectionRetiresCapturedClient() async throws {
+        let recorder = WebsiteLoginRequestRecorder()
+        let model = try configuredModel { request in
+            recorder.record(request)
+            return try self.response(
+                for: request, statusCode: 200, body: #"{"items":[],"next_cursor":null}"#
+            )
+        }
+        #expect(await model.configure(baseURLString: "https://first.test", token: "first"))
+        let original = try #require(model.currentAPIClient)
+        #expect(await model.configure(baseURLString: "https://second.test", token: "second"))
+
+        do {
+            _ = try await original.listSessions()
+            Issue.record("The retired connection still accepts requests")
+        } catch is CancellationError {}
+
+        let oldRequests = recorder.matching(method: "GET", path: "/v1/sessions").filter { $0.url.hasPrefix("https://first.test/") }
+        #expect(oldRequests.count == 1)
+        #expect(oldRequests.first?.authorization == "Bearer first")
+        let newRequests = recorder.matching(method: "GET", path: "/v1/sessions").filter { $0.url.hasPrefix("https://second.test/") }
+        #expect(newRequests.first?.authorization == "Bearer second")
+    }
+
+    /// A blank token keeps the saved one only for the address it was saved for.
+    @Test
+    func testABlankTokenIsNeverSentToANewAddress() async throws {
+        let recorder = WebsiteLoginRequestRecorder()
+        let model = try configuredModel { request in
+            recorder.record(request)
+            return try self.response(
+                for: request, statusCode: 200, body: #"{"items":[],"next_cursor":null}"#
+            )
+        }
+        #expect(await model.configure(baseURLString: "https://first.test", token: "first"))
+
+        #expect(await model.configure(baseURLString: "https://second.test", token: " ") == false)
+        #expect(model.errorMessage == HTTPTransportError.missingToken.errorDescription)
+        let sent = recorder.matching(method: "GET", path: "/v1/sessions")
+        #expect(sent.allSatisfy { $0.url.hasPrefix("https://first.test/") })
+
+        #expect(await model.configure(baseURLString: "https://first.test", token: ""))
+        #expect(recorder.matching(method: "GET", path: "/v1/sessions").last?.authorization == "Bearer first")
+    }
+
+    /// Settings can offer Forget while a connection is still taking effect.
+    @Test
+    func testForgetDuringAConnectionChangeStillDeletesTheToken() async throws {
+        let lock = NSLock()
+        let releaseSessions = DispatchSemaphore(value: 0)
+        defer { releaseSessions.signal() }
+        var sessionsRequested = false
+        let session = urlSession(concurrentRequests: true) { request in
+            if request.url?.path == "/v1/sessions" {
+                lock.withLock { sessionsRequested = true }
+                _ = releaseSessions.wait(timeout: .now() + 10)
+            }
+            return try self.response(for: request, statusCode: 200, body: #"{"items":[],"next_cursor":null}"#)
+        }
+        let suiteName = "com.veetbot.tests.\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let tokenStore = InMemoryTokenStore()
+        let model = ChatViewModel(
+            tokenStore: tokenStore,
+            configurationStore: ConnectionConfigurationStore(defaults: defaults),
+            historyStore: VolatileSessionHistoryStore(),
+            urlSession: session
+        )
+        let connecting = Task { await model.configure(baseURLString: "https://veetbot.test", token: "saved") }
+        for _ in 0..<2_000 where !lock.withLock({ sessionsRequested }) {
+            try await Task.sleep(for: .milliseconds(1))
+        }
+        try #require(lock.withLock { sessionsRequested })
+        let forgetting = Task { await model.forgetCredentials() }
+        try await Task.sleep(for: .milliseconds(50))
+        releaseSessions.signal()
+
+        #expect(await connecting.value)
+        await forgetting.value
+        #expect(await tokenStore.readToken() == nil)
+        #expect(!model.isConfigured)
+    }
+
+    /// The new connection restored the open chat before its token failed to
+    /// save. Its stream was already open, with frames read and waiting, and
+    /// must not go on writing them to the page.
+    @Test
+    func testAConnectionWhoseTokenCannotBeSavedStopsItsEventWatcher() async throws {
+        let sessionID = UUID(), runID = UUID()
+        let lock = NSLock()
+        let releaseApproval = DispatchSemaphore(value: 0)
+        defer { releaseApproval.signal() }
+        var replayRequests = 0, approvalHeld = false
+        let sessionBody = """
+            {"id":"\(sessionID)","status":"ACTIVE","agent_id":"general","agent_version":"1","title":"Saved chat","metadata":{},"created_at":"2026-10-07T15:33:00Z","updated_at":"2026-10-07T15:46:00Z","active_run_id":"\(runID)","last_run_id":"\(runID)"}
+            """
+        let session = urlSession(concurrentRequests: true) { request in
+            switch (request.httpMethod, request.url?.path) {
+            case ("GET", "/v1/sessions"):
+                return try self.response(for: request, statusCode: 200, body: "{\"items\":[\(sessionBody)],\"next_cursor\":null}")
+            case ("GET", "/v1/sessions/\(sessionID)"):
+                return try self.response(for: request, statusCode: 200, body: sessionBody)
+            case ("GET", "/v1/sessions/\(sessionID)/messages"):
+                return try self.response(for: request, statusCode: 200, body: """
+                    {"items":[{"sequence":2,"role":"assistant","content":[{"type":"text","text":"Saved answer"}]}],"next_cursor":null}
+                    """)
+            case ("GET", "/v1/runs/\(runID)"):
+                return try self.response(for: request, statusCode: 200, body: """
+                    {"id":"\(runID)","session_id":"\(sessionID)","parent_run_id":null,"status":"RUNNING","step_count":1,"model_call_count":1,"tool_call_count":0,"usage":{"input_tokens":1,"output_tokens":1,"cost_usd":"0"},"limits":{"max_steps":8,"deadline_at":null,"max_cost_usd":null},"failure":null,"cancel_requested_at":null,"created_at":"2026-10-07T15:33:00Z","updated_at":"2026-10-07T15:46:00Z"}
+                    """)
+            case ("GET", "/v1/runs/\(runID)/events"):
+                let number = lock.withLock { replayRequests += 1; return replayRequests }
+                return try self.response(for: request, statusCode: 200, body: """
+                    id: 2
+                    event: approval.requested
+                    data: {"approval_id":"\(UUID())"}
+
+                    id: 3
+                    event: context.working_state.updated
+                    data: {"working_state":{"objective":"Replay \(number)","constraints":[],"tasks":[],"established_facts":[],"open_questions":[],"next_action":null}}
+
+                    """)
+            case ("GET", "/v1/approvals"):
+                // The watcher waits here with its next frame already read.
+                if request.value(forHTTPHeaderField: "Authorization") == "Bearer second" {
+                    lock.withLock { approvalHeld = true }
+                    _ = releaseApproval.wait(timeout: .now() + 10)
+                }
+                return try self.response(for: request, statusCode: 200, body: #"{"items":[],"next_cursor":null}"#)
+            default:
+                return try self.response(for: request, statusCode: 200, body: #"{"items":[],"next_cursor":null}"#)
+            }
+        }
+        let suiteName = "com.veetbot.tests.\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let model = ChatViewModel(
+            tokenStore: SecondSaveFailsTokenStore {
+                for _ in 0..<2_000 where !lock.withLock({ approvalHeld }) {
+                    try? await Task.sleep(for: .milliseconds(1))
+                }
+            },
+            configurationStore: ConnectionConfigurationStore(defaults: defaults),
+            historyStore: VolatileSessionHistoryStore(),
+            urlSession: session
+        )
+        #expect(await model.configure(baseURLString: "https://veetbot.test", token: "first"))
+        await model.selectSession(try #require(model.history.first))
+        for _ in 0..<2_000 where model.runState.workingState == nil {
+            try await Task.sleep(for: .milliseconds(1))
+        }
+        #expect(model.runState.workingState?.objective == "Replay 1")
+
+        #expect(await model.configure(baseURLString: "https://veetbot.test", token: "second") == false)
+        #expect(!model.isConfigured)
+        try #require(lock.withLock { approvalHeld })
+        releaseApproval.signal()
+        try await Task.sleep(for: .milliseconds(250))
+
+        #expect(model.runState.workingState?.objective != "Replay 2")
+    }
+
+    @Test
     func testForgetCredentialsDeletesTheLocalTokenWhenDeviceRevocationFails() async throws {
         let installationID = "00000000-0000-0000-0000-000000000123"
         let deviceID = try #require(
@@ -4835,4 +4999,24 @@ private final class FolderProposalFixtureState: @unchecked Sendable {
         get { lock.withLock { resolvedValue } }
         set { lock.withLock { resolvedValue = newValue } }
     }
+}
+
+/// Saves the first connection's token; the second fails once `ready` returns.
+private actor SecondSaveFailsTokenStore: TokenStore {
+    private let ready: @Sendable () async -> Void
+    private var token: String?
+
+    init(ready: @escaping @Sendable () async -> Void) { self.ready = ready }
+
+    func readToken() -> String? { token }
+
+    func saveToken(_ token: String) async throws {
+        if self.token != nil {
+            await ready()
+            throw KeychainTokenStoreError.operationFailed(-1)
+        }
+        self.token = token
+    }
+
+    func deleteToken() { token = nil }
 }

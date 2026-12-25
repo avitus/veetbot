@@ -737,36 +737,48 @@ import Testing
         )
     }
 
-    /// Cancellation before or during token lookup must never invalidate a valid session.
-    @Test(arguments: [false, true])
-    func testCancelledTokenLookupPreservesAuthorization(cancelBeforeLookup: Bool) async throws {
-        let store = SuspendedEmptyTokenStore(suspended: !cancelBeforeLookup)
+    /// Cancellation must remain separate from a missing bearer.
+    @Test
+    func testCancelledRequestPreservesAuthorization() async throws {
+        let client = try makeClient(token: "")
+        let request = Task {
+            withUnsafeCurrentTask { $0?.cancel() }
+            return try await client.transport.sendData(
+                TransportRequest(method: .get, path: "/v1/email/accounts")
+            )
+        }
+        await #expect(throws: CancellationError.self) { try await request.value }
+        #expect(await client.transport.authorizationState() == .authenticated)
+    }
+
+    @Test
+    func testSavedCredentialChangeStopsRetryAfterBackoff() async throws {
+        defer { StubURLProtocol.handler = nil }
+        let store = InMemoryTokenStore(token: "original")
+        let sessionConfiguration = URLSessionConfiguration.ephemeral
+        sessionConfiguration.protocolClasses = [StubURLProtocol.self]
+        let lock = NSLock()
+        var authorizations: [String?] = []
+        StubURLProtocol.handler = { request in
+            lock.withLock { authorizations.append(request.value(forHTTPHeaderField: "Authorization")) }
+            let url = try #require(request.url)
+            let response = try #require(HTTPURLResponse(
+                url: url, statusCode: 503, httpVersion: nil, headerFields: nil
+            ))
+            return (response, Data())
+        }
         let transport = HTTPTransport(
             configuration: try ConnectionConfiguration(baseURLString: "https://veetbot.test"),
-            tokenStore: store
+            bearerToken: "original",
+            session: URLSession(configuration: sessionConfiguration),
+            credentialIsCurrent: { await store.readToken() == "original" },
+            sleep: { _ in await store.saveToken("replacement") }
         )
-        let request = Task {
-            if cancelBeforeLookup { withUnsafeCurrentTask { $0?.cancel() } }
-            return try await transport.sendData(TransportRequest(method: .get, path: "/v1/email/accounts"))
+
+        await #expect(throws: CancellationError.self) {
+            try await transport.sendData(TransportRequest(method: .get, path: "/v1/sessions", retryAttempts: 2))
         }
-        defer { request.cancel() }
-        if !cancelBeforeLookup {
-            for _ in 0..<1000 {
-                if await store.readCount == 1 { break }
-                try await Task.sleep(nanoseconds: 1_000_000)
-            }
-            #expect(await store.readCount == 1)
-            request.cancel()
-            await store.finishRead()
-        }
-        do {
-            _ = try await request.value
-            Issue.record("Expected cancellation")
-        } catch is CancellationError {} catch {
-            Issue.record("Expected cancellation without a login failure: \(error)")
-        }
-        #expect(await transport.authorizationState() == .authenticated)
-        if cancelBeforeLookup { #expect(await store.readCount == 0) }
+        #expect(lock.withLock { authorizations } == ["Bearer original"])
     }
 
     /// URLSession cancellation remains control flow rather than a displayed network error.
@@ -2338,7 +2350,7 @@ import Testing
         let session = URLSession(configuration: sessionConfiguration)
         let transport = HTTPTransport(
             configuration: configuration,
-            tokenStore: InMemoryTokenStore(token: token),
+            bearerToken: token,
             session: session,
             sleep: sleep
         )
@@ -2356,32 +2368,6 @@ private final class RecordingSleeper: @unchecked Sendable {
     var sleep: @Sendable (UInt64) async throws -> Void {
         { [self] delay in lock.withLock { nanoseconds += delay } }
     }
-}
-
-/// Holds a missing-token response until the test cancels the requesting task.
-private actor SuspendedEmptyTokenStore: TokenStore {
-    private let suspended: Bool
-    private var continuation: CheckedContinuation<String?, Never>?
-    private(set) var readCount = 0
-
-    /// Allows the same fixture to cover cancellation before and during lookup.
-    init(suspended: Bool) { self.suspended = suspended }
-
-    /// Intentionally returns nil after cancellation to exercise the transport's guard.
-    func readToken() async -> String? {
-        readCount += 1
-        if !suspended { return nil }
-        return await withCheckedContinuation { continuation = $0 }
-    }
-
-    /// Releases the token read without throwing a cancellation error itself.
-    func finishRead() { continuation?.resume(returning: nil); continuation = nil }
-
-    /// This lookup-only fixture does not persist credentials.
-    func saveToken(_ token: String) {}
-
-    /// This lookup-only fixture has no persistent credentials to delete.
-    func deleteToken() {}
 }
 
 private actor OneSuccessfulReadTokenStore: TokenStore {

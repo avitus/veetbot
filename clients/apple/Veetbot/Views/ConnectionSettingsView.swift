@@ -81,6 +81,7 @@ public struct ConnectionSettingsView: View {
     @State private var removingWebsite: BrowserProfileView?
     @State private var confirmingForget = false
     @State private var websiteURL = ""
+    @State private var websiteURLError: String?
     @State private var taskScopeURL = ""
     @State private var confirmingTaskScope = false
     @State private var selectedSection: ConnectionSettingsSection = .connection
@@ -502,7 +503,7 @@ public struct ConnectionSettingsView: View {
                             SettingsField(
                                 title: "Bearer token",
                                 help: model.isConfigured
-                                    ? "Leave blank to keep the saved token in Keychain."
+                                    ? "Leave blank to keep the saved token for this address. A new address needs its own token."
                                     : "Stored only in Keychain on this device."
                             ) {
                                 HStack(spacing: 6) {
@@ -582,6 +583,14 @@ public struct ConnectionSettingsView: View {
                                 .textInputAutocapitalization(.never)
                                 .keyboardType(.URL)
                                 #endif
+                                .onChange(of: websiteURL) { websiteURLError = nil }
+                        }
+                        if let websiteURLError {
+                            Text(websiteURLError)
+                                .veetType(.meta)
+                                .foregroundColor(AppTheme.red)
+                                .fixedSize(horizontal: false, vertical: true)
+                                .accessibilityIdentifier("website-access.url-error")
                         }
                         Text(
                             "Veetbot reuses your saved browser session. Sign in again when the website requires it. Veetbot does not save your password for automatic login."
@@ -590,8 +599,7 @@ public struct ConnectionSettingsView: View {
                         .foregroundColor(AppTheme.inkSoft)
                         .fixedSize(horizontal: false, vertical: true)
                         Button {
-                            pendingSignIn = .device
-                            addingWebsite = false
+                            chooseSignIn(.device)
                         } label: {
                             Label("Sign in on this device", systemImage: "person.badge.key.fill")
                         }
@@ -599,8 +607,7 @@ public struct ConnectionSettingsView: View {
                         .disabled(websiteAccessBlocked)
                         .accessibilityIdentifier("website-access.sign-in-on-device")
                         Button {
-                            pendingSignIn = .remote
-                            addingWebsite = false
+                            chooseSignIn(.remote)
                         } label: {
                             Label("Use Veetbot's remote browser", systemImage: "globe")
                         }
@@ -844,11 +851,11 @@ public struct ConnectionSettingsView: View {
                         }
                         .buttonStyle(QuietCapsuleButtonStyle())
                         .settingsInset()
-                        .disabled(isSaving)
+                        .disabled(isSaving || model.isChangingConnection)
                         .confirmationDialog("Forget saved connection?", isPresented: $confirmingForget) {
                             Button("Forget connection", role: .destructive) { forgetConnection() }
                         } message: {
-                            Text("Remove the saved address and token from this device. You’ll need to connect again.")
+                            Text("Remove the saved token from this device. The server address stays, and you’ll need a token to connect again.")
                         }
                     }
                 }
@@ -946,6 +953,17 @@ public struct ConnectionSettingsView: View {
             .buttonStyle(QuietCapsuleButtonStyle())
             .accessibilityIdentifier("settings.clear-cache")
         }
+    }
+
+    /// The sheet closes only for an address a sign-in can open.
+    private func chooseSignIn(_ mode: BrowserAuthenticationMode) {
+        guard ChatViewModel.websiteLoginTarget(websiteURL) != nil else {
+            websiteURLError = ChatViewModel.invalidWebsiteURLMessage
+            return
+        }
+        websiteURLError = nil
+        pendingSignIn = mode
+        addingWebsite = false
     }
 
     private func continueWebsiteSignIn() {
@@ -1175,10 +1193,11 @@ public struct ConnectionSettingsView: View {
     private func forgetConnection() {
         isSaving = true
         Task {
-            await model.forgetCredentials()
+            let forgotten = await model.forgetCredentials()
             isSaving = false
             token = ""
-            if !embedded { close() }
+            // A token still on the device keeps Settings open beside its error.
+            if forgotten, !embedded { close() }
         }
     }
 

@@ -60,9 +60,12 @@ CI mechanism; it is not presented as the production kernel-isolation boundary.
    local volume driver has no portable per-volume byte or inode quota. The
    adapter measures both while a command runs, kills on the first violation,
    and repeats the measurement after exit to close short-command races. The
-   safety-net poll backs off from 250 milliseconds to one second, uses one
-   metadata read per file, and reuses the prior command's snapshot. Snapshot
-   hashing is repeated only when size, mtime, or unforgeable ctime changes, so
+   safety-net poll backs off from 250 milliseconds to one second. Both checks
+   count each entry below the workspace root, including directories and links,
+   without following symlinks. The byte total includes regular file lengths and
+   allocated blocks for other entries. A directory the scanner cannot read
+   fails the check. The separate regular file snapshot reuses prior hashes
+   unless size, mtime, or unforgeable ctime changes, so
    untrusted code cannot hide a content change by restoring mtime. CPU, memory,
    and process bounds remain runtime-enforced cgroup limits.
 6. **Allowlisted egress uses an internal-only network and a disposable proxy.**

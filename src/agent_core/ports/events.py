@@ -90,7 +90,11 @@ class EventRepository(Protocol):
         session_id: UUID,
         sequences: set[int],
         principal: Principal,
-    ) -> set[int]: ...
+        *,
+        require_unerased: bool = False,
+    ) -> set[int]:
+        """Resolve session-local references, optionally requiring retained source content."""
+        ...
 
     async def get_by_derivation(
         self, derivation_key: str, principal: Principal

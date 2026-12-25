@@ -1053,12 +1053,15 @@ def _seeded_order[T](values: Iterable[T], *, seed: int, salt: str) -> list[T]:
     releases and reproduces a run from the seed the results file carries.
     """
 
-    return sorted(
-        values,
-        key=lambda value: hashlib.blake2b(
-            f"{seed}:{salt}:{value}".encode(), digest_size=16
-        ).hexdigest(),
-    )
+    # The salt can contain a dataset identifier; hash the shared prefix only once.
+    prefix = hashlib.blake2b(f"{seed}:{salt}:".encode(), digest_size=16)
+
+    def sort_key(value: T) -> str:
+        digest = prefix.copy()
+        digest.update(f"{value}".encode())
+        return digest.hexdigest()
+
+    return sorted(values, key=sort_key)
 
 
 def _session_id(number: int, where: str) -> str:

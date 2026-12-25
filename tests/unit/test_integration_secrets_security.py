@@ -57,7 +57,7 @@ async def test_scope_validation_limits_and_disabled_routes(tmp_path: Path) -> No
                 app.services, app.settings, principal, app.new_request_id, app.readiness_probe
             )
             async with httpx.AsyncClient(
-                transport=httpx.ASGITransport(app=api), base_url="http://agent.test"
+                transport=httpx.ASGITransport(app=api), base_url="http://localhost"
             ) as client:
                 path = f"/v1/integration-secrets/{uuid4()}"
                 response = await client.put(path, json=body(**{CANARY: CANARY}))
@@ -81,7 +81,7 @@ async def test_scope_validation_limits_and_disabled_routes(tmp_path: Path) -> No
             app.readiness_probe,
         )
         async with httpx.AsyncClient(
-            transport=httpx.ASGITransport(app=api), base_url="http://agent.test"
+            transport=httpx.ASGITransport(app=api), base_url="http://localhost"
         ) as client:
             assert (await client.get("/v1/integration-secrets")).status_code == 404
 
@@ -244,7 +244,7 @@ async def test_wrong_key_api_failure_is_content_free_and_unavailable(tmp_path: P
             app.services, app.settings, app.principal, app.new_request_id, app.readiness_probe
         )
         async with httpx.AsyncClient(
-            transport=httpx.ASGITransport(app=api), base_url="http://agent.test"
+            transport=httpx.ASGITransport(app=api), base_url="http://localhost"
         ) as client:
             path = f"/v1/integration-secrets/{uuid4()}"
             assert (await client.put(path, json=body())).status_code == 200
@@ -271,7 +271,7 @@ async def test_unexpected_failure_does_not_cache_or_log_secret_input(
         )
         async with httpx.AsyncClient(
             transport=httpx.ASGITransport(app=api, raise_app_exceptions=False),
-            base_url="http://agent.test",
+            base_url="http://localhost",
         ) as client:
             response = await client.put(f"/v1/integration-secrets/{uuid4()}", json=body())
             assert response.status_code == 500

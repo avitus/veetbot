@@ -23,6 +23,7 @@ from agent_core.domain.errors import (
     ExecutionRejected,
     ExecutionUnavailable,
     WorkspaceEscape,
+    WorkspaceListingLimitExceededError,
     WorkspaceReadLimitExceededError,
 )
 from agent_core.domain.execution import (
@@ -86,6 +87,7 @@ _REMOTE_ERRORS: dict[str, type[Exception]] = {
     "NotADirectoryError": NotADirectoryError,
     "ValueError": ValueError,
     "WorkspaceEscape": WorkspaceEscape,
+    "WorkspaceListingLimitExceededError": WorkspaceListingLimitExceededError,
     "WorkspaceReadLimitExceededError": WorkspaceReadLimitExceededError,
 }
 

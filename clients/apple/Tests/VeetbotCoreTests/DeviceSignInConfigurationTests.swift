@@ -28,6 +28,39 @@ import WebKit
     }
 
     @Test
+    func theStorageScriptReadsOnlyTheExpectedDocumentOrigin() async throws {
+        let webView = WKWebView(
+            frame: .zero,
+            configuration: DeviceSignInWebSession.makeConfiguration(
+                dataStore: .nonPersistent()
+            )
+        )
+        let documentURL = try #require(URL(string: "https://storage.sign-in.test:8443/"))
+        webView.loadHTMLString("<title>Storage fixture</title>", baseURL: documentURL)
+        for _ in 0..<100 where webView.url != documentURL || webView.isLoading {
+            try await Task.sleep(nanoseconds: 50_000_000)
+        }
+        _ = try await webView.callAsyncJavaScript(
+            "localStorage.setItem('fixture', 'value'); return true;",
+            arguments: [:], in: nil, contentWorld: .defaultClient
+        )
+
+        let matching = try await webView.callAsyncJavaScript(
+            DeviceSignInWebSession.storageScript,
+            arguments: ["expectedOrigin": "https://storage.sign-in.test:8443"],
+            in: nil, contentWorld: .defaultClient
+        )
+        #expect(matching as? String == #"[["fixture","value"]]"#)
+
+        let mismatched = try await webView.callAsyncJavaScript(
+            DeviceSignInWebSession.storageScript,
+            arguments: ["expectedOrigin": "https://storage.sign-in.test"],
+            in: nil, contentWorld: .defaultClient
+        )
+        #expect(mismatched as? String == nil)
+    }
+
+    @Test
     func theSessionSourceAddsNoScriptHandlerOrInspection() throws {
         let packageRoot = URL(fileURLWithPath: #filePath)
             .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()

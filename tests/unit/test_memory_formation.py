@@ -42,6 +42,7 @@ from agent_core.domain.memory import (
 from agent_core.domain.messages import TextPart
 from agent_core.domain.policies import TrustLevel
 from agent_core.memory.formation import (
+    _ACTIVITY_FREQUENCY,
     MAX_EXTRACTOR_PROPOSALS,
     MAX_INFERRED_CONFIDENCE,
     DeterministicCandidateExtractor,
@@ -1931,6 +1932,22 @@ async def test_high_recall_extractor_scans_a_hundred_kilobyte_turn_quickly() -> 
     assert time.perf_counter() - started < 10.0
 
 
+async def test_high_recall_fallback_keeps_original_weekly_routine_evidence() -> None:
+    routine = "I usually\t follow\u00a0the  strength training program\t twice  a week"
+    event = _envelope(
+        "user.message.created",
+        {"content": [{"kind": "text", "text": f"Hello. {routine}."}]},
+        sequence=7,
+    )
+    candidates = await HighRecallCandidateExtractor().extract(
+        [event], principal=principal(), scope="general"
+    )
+    habit = next(c for c in candidates if c.subject == "strength training program")
+    assert habit.claim_kind is MemoryClaimKind.HABIT
+    assert habit.statement == "User follows the strength training program twice a week."
+    assert [(span.source_event_id, span.text) for span in habit.evidence_spans] == [(7, routine)]
+
+
 async def test_present_perfect_is_not_ownership() -> None:
     """ "I have switched to a split keyboard" owns nothing.
 
@@ -2001,6 +2018,8 @@ async def test_high_recall_fallback_caps_proposals_keeping_what_was_said_first()
     ("message", "subject", "statement"),
     [
         ("Every Sunday I bake bread.", "baking bread", "user bakes bread every sunday."),
+        ("Every Sunday,I bake bread.", "baking bread", "user bakes bread every sunday."),
+        ("Every Sunday\t I bake bread.", "baking bread", "user bakes bread every sunday."),
         ("Most days I walk the dog.", "walking the dog", "user walks the dog most days."),
     ],
 )
@@ -2018,6 +2037,42 @@ async def test_high_recall_fallback_reads_a_leading_frequency_as_a_habit(
     assert candidates[0].statement.casefold() == statement
     assert candidates[0].source_event_ids == [7]
     assert all(span.text in message for span in candidates[0].evidence_spans)
+
+
+def test_activity_frequency_separator_is_not_an_object() -> None:
+    match = _ACTIVITY_FREQUENCY.fullmatch("I swim   weekly")
+    assert match is not None
+    assert match.group("object") is None
+
+
+@pytest.mark.parametrize(
+    ("assertion", "subject", "statement"),
+    [
+        ("I swim   weekly", "swimming", "User swims weekly."),
+        (
+            "I usually swim\t laps   2 \u2013 3 times per week",
+            "swimming laps",
+            "User swims laps two to three times per week.",
+        ),
+    ],
+)
+async def test_activity_frequency_habit_keeps_source_spacing(
+    assertion: str, subject: str, statement: str
+) -> None:
+    message = f"Training update: {assertion}."
+    candidates = await HighRecallCandidateExtractor().extract(
+        [_envelope("user.message.created", {"content": message}, sequence=7)],
+        principal=principal(),
+        scope="general",
+    )
+
+    habits = [
+        candidate for candidate in candidates if candidate.claim_kind == MemoryClaimKind.HABIT
+    ]
+    assert [(habit.subject, habit.statement) for habit in habits] == [(subject, statement)]
+    assert [(span.source_event_id, span.text) for span in habits[0].evidence_spans] == [
+        (7, assertion)
+    ]
 
 
 def _bp_event(values: dict[str, str]) -> EventEnvelope:

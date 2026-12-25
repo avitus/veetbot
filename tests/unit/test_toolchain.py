@@ -13,7 +13,7 @@ from collections.abc import AsyncIterator
 from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any
+from typing import Any, Literal
 from uuid import UUID
 
 import pytest
@@ -37,6 +37,7 @@ from tests.conftest import INTEGRATION_DIRECTORIES, NETWORK_MODE, _integration_e
 from tests.contract.memory_fixtures import memory, trace
 from tests.contract.support import NOW, SESSION_ID, principal, run
 from tests.integration.m2_support import memory_settings
+from tests.real_browser_support import allow_local_browser_relay
 
 ROOT = Path(__file__).resolve().parents[2]
 
@@ -3376,3 +3377,24 @@ def test_people_load_target_selects_the_opt_in_diagnostic() -> None:
     assert "RUN_PEOPLE_LOAD_TESTS=1" in recipe
     assert "tests/integration/test_people_load_m28.py" in recipe
     assert "VEETBOT_TEST_DATABASE_DISPOSABLE=1" not in recipe
+
+
+@pytest.mark.parametrize(("mode", "allowed"), [("blocked", False), ("browser", True)])
+def test_only_browser_tests_reach_their_registered_relay(
+    mode: Literal["blocked", "browser"], allowed: bool
+) -> None:
+    token = NETWORK_MODE.set(mode)
+    try:
+        with (
+            allow_local_browser_relay(9),
+            socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as client,
+        ):
+            if allowed:
+                client.connect(("127.0.0.1", 9))
+            else:
+                with pytest.raises(RuntimeError, match="blocked network connection"):
+                    client.connect(("127.0.0.1", 9))
+            with pytest.raises(RuntimeError, match="blocked network connection"):
+                client.connect(("127.0.0.1", 10))
+    finally:
+        NETWORK_MODE.reset(token)

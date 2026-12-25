@@ -112,7 +112,7 @@ import Testing
         configuration.httpAdditionalHeaders = [NotificationSettingsTestURLProtocol.header: id]
         let api = VeetbotAPIClient(transport: HTTPTransport(
             configuration: try ConnectionConfiguration(baseURLString: "https://devices.test"),
-            tokenStore: InMemoryTokenStore(token: "test-token"),
+            bearerToken: "test-token",
             session: URLSession(configuration: configuration)
         ))
         let installation = thisInstallation

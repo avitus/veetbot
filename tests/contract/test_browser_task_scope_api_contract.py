@@ -12,7 +12,7 @@ from tests.contract.test_browser_task_grant_api_contract import Stack, stack
 async def test_task_scopes_are_available_to_clients() -> None:
     system = await stack(scopes=())
     async with httpx.AsyncClient(
-        transport=httpx.ASGITransport(app=system.app()), base_url="http://test"
+        transport=httpx.ASGITransport(app=system.app()), base_url="http://localhost"
     ) as client:
         response = await client.get("/v1/browser-task-scopes")
     assert response.status_code == 200
@@ -29,7 +29,7 @@ async def request(
 ) -> httpx.Response:
     async with httpx.AsyncClient(
         transport=httpx.ASGITransport(app=system.app(**app_kwargs), raise_app_exceptions=False),
-        base_url="http://test",
+        base_url="http://localhost",
     ) as client:
         return await client.request(method, PATH, json=body)
 
@@ -103,12 +103,14 @@ async def test_feature_flag_hides_scope_routes(method: str) -> None:
 async def test_read_write_permissions_and_principal_isolation() -> None:
     system = await stack()
     async with httpx.AsyncClient(
-        transport=httpx.ASGITransport(app=system.app("browser.grant.read")), base_url="http://test"
+        transport=httpx.ASGITransport(app=system.app("browser.grant.read")),
+        base_url="http://localhost",
     ) as client:
         assert (await client.get(PATH)).status_code == 200
         assert (await client.put(PATH, json={"revision": 0, "scopes": []})).status_code == 403
     async with httpx.AsyncClient(
-        transport=httpx.ASGITransport(app=system.app("browser.grant.write")), base_url="http://test"
+        transport=httpx.ASGITransport(app=system.app("browser.grant.write")),
+        base_url="http://localhost",
     ) as client:
         assert (await client.get(PATH)).status_code == 403
     assert (await request(system, owner_update={"principal_id": "other"})).json() == {

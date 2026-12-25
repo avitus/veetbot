@@ -706,7 +706,11 @@ Markdown parser as formatted RTF, semantic HTML, and plain text without Markdown
 symbols, with no text color so a dark-mode copy never pastes white. Select Text
 opens the message in a native read-only text view (`NSTextView`, `UITextView`)
 where any range, or all of it, can be selected and copied with its formatting;
-the view keeps a selection when the transcript redraws. A file the agent exported
+the view keeps a selection when the transcript redraws. Each Markdown parse
+allows up to 32 columns per table and 4,096 table cells in total, including
+headers and empty cells added to short rows. A table that exceeds either limit
+stays literal text in the transcript, artifact preview, Copy, and Select Text.
+A file the agent exported
 arrives as a button under its answer and opens the artifact viewer, which on the
 Mac opens at a reading width.
 
@@ -1023,6 +1027,10 @@ replies and disclaimers remain available in that expansion. A forward
 without a note stays visible. When plain text and HTML carry the same earlier
 reply, a blank quoted line separates its paragraphs. Details present only in
 plain text stay with that reply, so its other paragraphs appear once.
+
+The Apple reader renders up to 16 levels of nested quotes and shows any
+further quote markers as text.
+
 The reading text leaves a sender's signature out
 at every quote level; Show original still shows it, and People takes the
 sender's title and phone number from it (ADR-0336). Two or more messages

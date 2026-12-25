@@ -113,15 +113,7 @@ struct ForwardMessageToVeetbotIntent: AppIntent {
             SmsIntegrationPreferences().integrationEnabled
         }
         let runner = ForwardMessageRunner {
-            guard let configuration = await ConnectionConfigurationStore().load() else {
-                return
-            }
-            let api = VeetbotAPIClient(
-                transport: HTTPTransport(
-                    configuration: configuration,
-                    tokenStore: KeychainTokenStore()
-                )
-            )
+            guard let api = try await VeetbotAPIClient.savedConnection() else { return }
             let installationID = try await KeychainInstallationIdentityStore()
                 .readOrCreateInstallationID()
             guard
