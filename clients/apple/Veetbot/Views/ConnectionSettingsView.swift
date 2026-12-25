@@ -117,7 +117,7 @@ public struct ConnectionSettingsView: View {
         .safeAreaInset(edge: .top) {
             if model.removalRefused {
                 HStack {
-                    Text("Login not removed. Check the saved connection and try removing the login again.")
+                    Text("Login removal wasn’t confirmed. Check Website Access on the original connection and retry if needed.")
                         .veetType(.meta).fixedSize(horizontal: false, vertical: true)
                     Spacer()
                     Button("Dismiss") { model.acknowledgeRemovalRefusal() }
@@ -1212,7 +1212,7 @@ public struct ConnectionSettingsView: View {
             isSaving = false
             token = ""
             // A token still on the device keeps Settings open beside its error.
-            if forgotten, !embedded { close() }
+            if forgotten, !embedded && !model.removalRefused { close() }
         }
     }
 

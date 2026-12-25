@@ -1013,12 +1013,12 @@ store on this device (ADR-0393). An open window loses the option to remember
 a login on revocation or when the latest profile list omits the login or
 changes its origins. Only the latest profile refresh on the current
 connection may reconcile bindings and publish the list. Sign-in checks
-wait for that refresh before selecting a login. Saving connection settings
+wait for that refresh before selecting a login. Saving or forgetting a connection
 waits for registered removals before retiring the original transport,
 including when the address and credential stay the same. During the change
 Remove is disabled. Confirmation registers removal immediately for the
-connection shown. A refused request keeps its retry notice in Settings until
-the owner dismisses it, even after the save completes. Local Forget
+connection shown. A refused or unconfirmed removal keeps its retry notice
+in Settings until the owner dismisses it, even after the connection changes. Local Forget
 alone still allows a fresh opt-in.
 When removing a login, the client replaces
 the binding with a pending store identifier in the same preferences write.

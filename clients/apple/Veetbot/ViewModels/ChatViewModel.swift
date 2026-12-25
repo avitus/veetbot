@@ -494,6 +494,7 @@ public final class ChatViewModel: ObservableObject {
     @discardableResult
     public func configure(baseURLString: String, token: String) async -> Bool {
         guard !isChangingConnection else { return false }
+        errorMessage = nil
         isChangingConnection = true
         deviceSignInConnectionChanges += 1
         defer {
@@ -514,10 +515,7 @@ public final class ChatViewModel: ObservableObject {
                 !bearerToken.isEmpty
             else { throw HTTPTransportError.missingToken }
             let credentialsChanged = bearerToken != previousToken
-            // Finish registered cleanup on the original connection before retiring it.
-            for cleanup in Array(deviceSignInCleanupTasks.values) {
-                await cleanup.value
-            }
+            await finishWebsiteCleanup()
             if credentialsChanged || previousConfiguration?.baseURL != configuration.baseURL {
                 #if os(macOS)
                 WritableFolder.remove()
@@ -527,7 +525,6 @@ public final class ChatViewModel: ObservableObject {
                 await abandonWebsiteAuthenticationCeremony()
                 await kindleLogins.disconnect()
             }
-            errorMessage = nil
             try await install(configuration, bearerToken: bearerToken)
             if previousConfiguration?.baseURL != configuration.baseURL {
                 selectedBrowserProfileID = nil
@@ -563,6 +560,14 @@ public final class ChatViewModel: ObservableObject {
         }
     }
 
+    /// Both connection transitions close admission first. Let removals use
+    /// the original credential through cancellation, revocation and deletion.
+    private func finishWebsiteCleanup() async {
+        for cleanup in Array(deviceSignInCleanupTasks.values) {
+            await cleanup.value
+        }
+    }
+
     /// Waits for a connection change already under way, then forgets whatever
     /// it left. False when the token could not be deleted from this device.
     @discardableResult
@@ -572,6 +577,7 @@ public final class ChatViewModel: ObservableObject {
         }
         isChangingConnection = true
         defer { isChangingConnection = false }
+        await finishWebsiteCleanup()
         #if os(macOS)
         WritableFolder.remove()
         writableFolder = nil
@@ -3314,6 +3320,7 @@ public final class ChatViewModel: ObservableObject {
 
     private func removeBrowserProfile(_ profileID: UUID, using api: VeetbotAPIClient, generation: UUID) async {
         guard generation == connectionGeneration else { return }
+        var deleted = false
         isManagingWebsiteAccess = true
         defer { isManagingWebsiteAccess = false }
         do {
@@ -3329,6 +3336,7 @@ public final class ChatViewModel: ObservableObject {
             await kindleLogins.profileRevoked(profileID)
             guard generation == connectionGeneration else { return }
             try await api.deleteBrowserProfile(profileID)
+            deleted = true
             guard generation == connectionGeneration else { return }
             if selectedBrowserProfileID == profileID {
                 selectedBrowserProfileID = nil
@@ -3340,6 +3348,8 @@ public final class ChatViewModel: ObservableObject {
             try await reloadBrowserProfiles(using: api)
             errorMessage = nil
         } catch {
+            // A list refresh can fail even after a confirmed deletion.
+            if !deleted { removalRefused = true }
             present(error)
         }
     }

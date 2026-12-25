@@ -14,6 +14,68 @@ import Testing
 
     // MARK: - Device sign-in
 
+    @Test(arguments: [false, true])
+    func changingConnectionKeepsAnAdmittedRemovalFailureVisible(forget: Bool) async throws {
+        let id = UUID()
+        let route = "POST veetbot.test /v1/browser-profiles/\(id.uuidString)/revoke"
+        let server = DeviceFlowServer { request in
+            guard Self.route(request) == route else { return nil }
+            return (409, #"{"error":{"code":"conflict","message":"Unable to revoke."}}"#)
+        }
+        let model = try await configuredModel(server)
+        let held = server.hold(route)
+        defer { held.open() }
+        let generation = model.connectionGeneration
+        let removing = try #require(model.beginBrowserProfileRemoval(id, generation: generation))
+        try #require(await server.arrival(of: route))
+        let changing = Task {
+            if forget { return await model.forgetCredentials() }
+            return await model.configure(baseURLString: "https://veetbot.test", token: "test-token")
+        }
+        for _ in 0..<100 where !model.isChangingConnection && generation == model.connectionGeneration {
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
+        #expect(model.connectionGeneration == generation)
+        held.open()
+        await removing.value
+        #expect(await changing.value)
+        #expect(model.errorMessage != nil)
+        model.clearError()
+        #expect(model.removalRefused)
+    }
+
+    @Test
+    func forgettingCredentialsFinishesRemovalAfterCancellingAnOpenCeremony() async throws {
+        let id = UUID(), ceremony = UUID()
+        let cancel = "POST veetbot.test /v1/browser-authentication-ceremonies/\(ceremony.uuidString)/cancel"
+        let revoke = "POST veetbot.test /v1/browser-profiles/\(id.uuidString)/revoke"
+        let server = DeviceFlowServer { request in
+            switch Self.route(request) {
+            case "POST veetbot.test /v1/browser-profiles/\(id.uuidString)/authentication-ceremonies":
+                return (201, Self.ceremony(ceremony, profileID: id, launch: true, remote: true))
+            case cancel: return (200, Self.ceremony(ceremony, profileID: id, status: "cancelled"))
+            case revoke: return (200, Self.profile(id, origins: ["https://example.org"], status: "revoked"))
+            case "DELETE veetbot.test /v1/browser-profiles/\(id.uuidString)": return (204, "")
+            case "GET veetbot.test /v1/browser-profiles": return (200, Self.emptyPage)
+            default: return nil
+            }
+        }
+        let model = try await configuredModel(server)
+        let request = try #require(model.beginDeviceSignIn(profile: Self.profileView(id)))
+        _ = try #require(await model.switchDeviceSignInToRemoteBrowser(request))
+        let held = server.hold(cancel)
+        defer { held.open() }
+        let removal = try #require(model.beginBrowserProfileRemoval(id, generation: model.connectionGeneration))
+        try #require(await server.arrival(of: cancel))
+        let forgetting = Task { await model.forgetCredentials() }
+        for _ in 0..<100 where !model.isChangingConnection { try await Task.sleep(nanoseconds: 10_000_000) }
+        held.open()
+        await removal.value
+        #expect(await forgetting.value)
+        #expect(server.entry(of: revoke)?.authorization == "Bearer test-token")
+        #expect(!model.removalRefused)
+    }
+
     @Test
     func remoteSignInUsesTheSupersedingProfileRefresh() async throws {
         let id = UUID(), ceremony = UUID()
