@@ -227,6 +227,11 @@ extension DeviceSignInConfigurationTests {
             encoding: .utf8
         )
         #expect(settings.contains("Forget on this device"))
+        // Register at confirmation, before a save can take the connection.
+        #expect(settings.contains("model.beginBrowserProfileRemoval("))
+        #expect(!settings.contains("Task { await model.removeBrowserProfile("))
+        #expect(settings.contains("model.acknowledgeRemovalRefusal()"))
+        #expect(settings.contains("!embedded && !model.removalRefused"))
     }
 
     private func request(

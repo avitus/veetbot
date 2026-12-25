@@ -345,6 +345,12 @@ import Testing
         #expect(await changing.value)
         #expect(!model.isReconfiguring)
         #expect(model.settledAPIClient != nil)
+        model.clearError()
+        #expect(model.removalRefused)
+        model.acknowledgeRemovalRefusal()
+        #expect(!model.removalRefused)
+        #expect(model.beginBrowserProfileRemoval(UUID(), generation: before) == nil)
+        #expect(model.removalRefused)
     }
 
     @Test func cancellingAnEarlierAttemptPreservesTheClosedNewWindow() async throws {

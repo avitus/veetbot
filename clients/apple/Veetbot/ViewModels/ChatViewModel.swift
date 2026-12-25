@@ -137,6 +137,7 @@ public final class ChatViewModel: ObservableObject {
     @Published public private(set) var isSending = false
     @Published public private(set) var sessionBusy = false
     @Published public private(set) var errorMessage: String?
+    @Published private(set) var removalRefused = false
     @Published public private(set) var notificationFeatureAvailable: Bool?
     @Published public private(set) var notificationFocus: NotificationFocus?
     @Published public private(set) var notificationNavigationID: UUID?
@@ -3286,19 +3287,29 @@ public final class ChatViewModel: ObservableObject {
     }
 
     public func removeBrowserProfile(_ profileID: UUID) async {
-        guard !isChangingConnection else {
+        await beginBrowserProfileRemoval(profileID, generation: connectionGeneration)?.value
+    }
+
+    func acknowledgeRemovalRefusal() {
+        removalRefused = false
+    }
+
+    /// Register the confirmed removal on the main actor before the button
+    /// returns. A later settings save must see it in the cleanup list.
+    @discardableResult
+    func beginBrowserProfileRemoval(_ profileID: UUID, generation: UUID) -> Task<Void, Never>? {
+        guard !isChangingConnection, generation == connectionGeneration, let api else {
+            removalRefused = true
             errorMessage = "The connection is changing. Check the saved connection and try removing the login again."
-            return
+            return nil
         }
-        guard let api else { return }
-        let generation = connectionGeneration
-        // Reinstalling even the same connection retires its transport. Join
-        // the removal before doing so, including any WebKit detachment.
         let id = UUID()
-        let cleanup = Task { await removeBrowserProfile(profileID, using: api, generation: generation) }
+        let cleanup = Task {
+            defer { deviceSignInCleanupTasks.removeValue(forKey: id) }
+            await removeBrowserProfile(profileID, using: api, generation: generation)
+        }
         deviceSignInCleanupTasks[id] = cleanup
-        await cleanup.value
-        deviceSignInCleanupTasks.removeValue(forKey: id)
+        return cleanup
     }
 
     private func removeBrowserProfile(_ profileID: UUID, using api: VeetbotAPIClient, generation: UUID) async {

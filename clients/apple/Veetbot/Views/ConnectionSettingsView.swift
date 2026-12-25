@@ -78,7 +78,7 @@ public struct ConnectionSettingsView: View {
     @State private var addingWebsite = false
     @State private var pendingSignIn: BrowserAuthenticationMode?
     @State private var websiteDetails: UUID?
-    @State private var removingWebsite: BrowserProfileView?
+    @State private var removingWebsite: (id: UUID, generation: UUID)?
     @State private var confirmingForget = false
     @State private var websiteURL = ""
     @State private var websiteURLError: String?
@@ -114,6 +114,20 @@ public struct ConnectionSettingsView: View {
 
     public var body: some View {
         content
+        .safeAreaInset(edge: .top) {
+            if model.removalRefused {
+                HStack {
+                    Text("Login not removed. Check the saved connection and try removing the login again.")
+                        .veetType(.meta).fixedSize(horizontal: false, vertical: true)
+                    Spacer()
+                    Button("Dismiss") { model.acknowledgeRemovalRefusal() }
+                        .buttonStyle(QuietCapsuleButtonStyle())
+                }
+                .padding(12)
+                .background(AppTheme.amberText.opacity(0.08))
+                .accessibilityIdentifier("website-access.removal-refused")
+            }
+        }
         .background(AppTheme.paper)
         .tint(AppTheme.tealFill)
         .toastHost()
@@ -675,7 +689,7 @@ public struct ConnectionSettingsView: View {
                 )) {
                     if let profile = removingWebsite {
                         Button("Remove", role: .destructive) {
-                            Task { await model.removeBrowserProfile(profile.id) }
+                            model.beginBrowserProfileRemoval(profile.id, generation: profile.generation)
                         }
                         .disabled(model.isChangingConnection)
                     }
@@ -1148,7 +1162,7 @@ public struct ConnectionSettingsView: View {
         if websiteDetails == profile.id || profile.status == .revoked {
             ForgetKindleLoginButton(logins: model.kindleLogins, profileID: profile.id)
                 .disabled(model.isManagingWebsiteAccess)
-            Button("Remove") { removingWebsite = profile }
+            Button("Remove") { removingWebsite = (profile.id, model.connectionGeneration) }
                 .buttonStyle(QuietCapsuleButtonStyle())
                 .disabled(model.isManagingWebsiteAccess || model.isChangingConnection)
         }
@@ -1210,7 +1224,7 @@ public struct ConnectionSettingsView: View {
             isSaving = false
             if configured {
                 token = ""
-                if !embedded { close() }
+                if !embedded && !model.removalRefused { close() }
             }
         }
     }
