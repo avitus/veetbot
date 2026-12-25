@@ -266,22 +266,59 @@ extension DeviceSignInConfigurationTests {
         let defaults = try #require(UserDefaults(suiteName: suite))
         defer { defaults.removePersistentDomain(forName: suite) }
         let id = UUID()
-        let store = WKWebsiteDataStore(forIdentifier: id)
-        let cookie = try #require(HTTPCookie(properties: [
-            .name: "synthetic", .value: "fixture", .domain: "read.amazon.com", .path: "/",
-            .expires: Date().addingTimeInterval(3600),
-        ]))
-        await store.httpCookieStore.setCookie(cookie)
-        #expect(await store.httpCookieStore.allCookies().count == 1)
+        // A restart releases the old process's WebKit handles. Keeping one
+        // alive here would prevent WebKit from removing the container.
+        do {
+            let store = WKWebsiteDataStore(forIdentifier: id)
+            let cookie = try #require(HTTPCookie(properties: [
+                .name: "synthetic", .value: "fixture", .domain: "read.amazon.com", .path: "/",
+                .expires: Date().addingTimeInterval(3600),
+            ]))
+            await store.httpCookieStore.setCookie(cookie)
+            #expect(await store.httpCookieStore.allCookies().count == 1)
+        }
         // Disk state after detaching a login, before WebKit finished erasing it.
         let key = "veetbot.kindle.deviceLogins"
         let interrupted = #"{"entries":[],"pendingStoreIDs":["\#(id.uuidString)"]}"#
         defaults.set(Data(interrupted.utf8), forKey: key)
         let reopened = KindleDeviceLogins(defaults: defaults)
         await reopened.bind(server: URL(string: "https://server.test")!, token: "first")
+        let store = WKWebsiteDataStore(forIdentifier: id)
         #expect(await store.httpCookieStore.allCookies().isEmpty)
         let saved = try #require(defaults.data(forKey: key))
         #expect(!String(decoding: saved, as: UTF8.self).contains(id.uuidString))
+    }
+
+    @Test
+    func aClosingWindowCannotLeaveUntrackedDataAfterRevocation() async throws {
+        let suite = UUID().uuidString
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let login = request()
+        let server = URL(string: "https://server.test")!
+        let logins = KindleDeviceLogins(defaults: defaults)
+        await logins.bind(server: server, token: "first")
+        logins.remember(login)
+        let id = try #require(logins.identifier(for: login))
+        do {
+            let store = WKWebsiteDataStore(forIdentifier: id)
+            let view = WKWebView(frame: .zero, configuration: DeviceSignInWebSession.makeConfiguration(dataStore: store))
+            await logins.reconcile([])
+            #expect(logins.identifier(for: login) == nil)
+            // SwiftUI may still retain the outgoing window during dismissal.
+            let cookie = try #require(HTTPCookie(properties: [
+                .name: "late", .value: "fixture", .domain: "read.amazon.com", .path: "/",
+                .expires: Date().addingTimeInterval(3600),
+            ]))
+            await view.configuration.websiteDataStore.httpCookieStore.setCookie(cookie)
+            #expect(await store.httpCookieStore.allCookies().count == 1)
+            let saved = try #require(defaults.data(forKey: "veetbot.kindle.deviceLogins"))
+            #expect(String(decoding: saved, as: UTF8.self).contains(id.uuidString))
+        }
+        let reopened = KindleDeviceLogins(defaults: defaults)
+        await reopened.bind(server: server, token: "first")
+        let cleared = WKWebsiteDataStore(forIdentifier: id)
+        #expect(await cleared.httpCookieStore.allCookies().isEmpty)
     }
 
     @Test

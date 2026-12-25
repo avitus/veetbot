@@ -615,7 +615,8 @@ acquisition and never past the run's deadline, only while its run is running,
 queued to resume, or parked on its own approval (ADR-0127). The run worker that
 holds the lease runs this upkeep about once a minute. It renews a lease within
 five minutes of expiry and closes one whose run has ended, including a run
-cancelled while parked. Renewing an expired or revoked lease fails.
+cancelled while parked. Renewing an expired or revoked lease fails. The
+service rechecks expiry under the same lock that extends the deadline.
 When renewal extends a live lease after a successful operation, the service
 can save the idle browser's current session under its lease lock (ADR-0393).
 A sign-in interruption leaves the page ineligible. A capture that meets
@@ -1010,8 +1011,9 @@ The client signs the user in inside its own app. By default it uses a private,
 non-persistent store. An existing Kindle login can opt into a separate WebKit
 store on this device (ADR-0393). When removing a login, the client replaces
 the binding with a pending store identifier in the same preferences write.
-It retries interrupted erasure on launch and drops the identifier once
-WebKit clears the data. Both modes use the platform's default user agent, with no user
+It retries interrupted erasure on launch. Only successful removal of the
+store retires its identifier because a closing window can still write data.
+Both modes use the platform's default user agent, with no user
 script, script message handler, or automation setting, so it reads nothing the
 user types. Top-level navigation stays on the profile's allowed origins. New
 windows, downloads, and other schemes are refused; subframes load as the site's

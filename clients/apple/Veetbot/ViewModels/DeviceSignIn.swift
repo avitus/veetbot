@@ -196,11 +196,16 @@ final class KindleDeviceLogins: ObservableObject {
 
     private func clear(_ ids: Set<UUID>) async {
         for id in ids {
-            let store = WKWebsiteDataStore(forIdentifier: id)
-            await store.removeData(ofTypes: WKWebsiteDataStore.allWebsiteDataTypes(), modifiedSince: .distantPast)
-            // WebKit may still have the closing view, so clear the contents
-            // above even if it cannot yet remove the empty container.
-            try? await WKWebsiteDataStore.remove(forIdentifier: id)
+            await WKWebsiteDataStore(forIdentifier: id).removeData(
+                ofTypes: WKWebsiteDataStore.allWebsiteDataTypes(), modifiedSince: .distantPast
+            )
+            do {
+                try await WKWebsiteDataStore.remove(forIdentifier: id)
+            } catch {
+                // A closing view can still write after removeData. Keep the
+                // store detached and retry erasure on the next launch.
+                continue
+            }
             pendingStoreIDs.remove(id)
             persist()
         }

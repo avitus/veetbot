@@ -650,6 +650,30 @@ async def test_lease_renews_in_fifteen_minute_steps_for_at_most_an_hour(
     assert runtimes[0].closed is True
 
 
+async def test_renewal_cannot_checkpoint_a_lease_that_expired_after_validation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    lifecycle, sessions, runtimes, times = services(tmp_path)
+    await provision(lifecycle)
+    lease = await _acquire_named(sessions, NAME_A)
+    await sessions.navigate(lease.lease_ref, "https://example.org/notebook")
+    writes = record_writes(sessions)
+    require = sessions._require_lease
+
+    async def expire_before_extension(lease_ref: str) -> Any:
+        state = await require(lease_ref)
+        times[0] = lease.expires_at
+        return state
+
+    monkeypatch.setattr(sessions, "_require_lease", expire_before_extension)
+    with pytest.raises(BrowserProviderError, match="profile_unavailable"):
+        await sessions.renew(lease.lease_ref, deadline_at=NOW + timedelta(hours=1))
+    with pytest.raises(BrowserProviderError, match="profile_not_saved"):
+        await sessions.close(lease.lease_ref)
+    assert runtimes[0].closed
+    assert writes == []
+
+
 async def test_lease_renewal_is_refused_once_the_profile_is_revoked(tmp_path: Path) -> None:
     lifecycle, sessions, _runtimes, _times = services(tmp_path)
     await provision(lifecycle)

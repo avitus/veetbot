@@ -953,6 +953,11 @@ class HostedProfileSessionService:
             if state.closed:
                 raise BrowserProviderError("tool.browser.profile_unavailable", retryable=False)
             now = self._now()
+            # Validation released the service lock. Expiry while waiting to
+            # reacquire it must fence this lease before any extension or save.
+            if state.expires_at <= now:
+                self._close_locked(self._lookup_digest(lease_ref), state, seal=False)
+                raise BrowserProviderError("tool.browser.profile_unavailable", retryable=False)
             extended = min(
                 deadline_at,
                 now + timedelta(seconds=MAXIMUM_LEASE_SECONDS),
