@@ -1015,10 +1015,11 @@ changes its origins. Only the latest profile refresh on the current
 connection may reconcile bindings and publish the list. Sign-in checks
 wait for that refresh before selecting a login. Saving or forgetting a connection
 waits for registered removals before retiring the original transport,
-including when the address and credential stay the same. Forget detaches
-remembered stores and deletes the saved token before waiting for WebKit or
-hosted cleanup. The installed transport can still finish accepted removals
-with its in-memory credential. Confirmed deletion
+including when the address and credential stay the same. Forget closes chat
+and detaches the API client and remembered stores immediately. It attempts
+notification device revocation before deleting the saved token, independently
+of WebKit and hosted login cleanup. The original transport finishes accepted
+removals with its in-memory credential. Confirmed deletion
 removes the row immediately. The subsequent profile refresh runs separately
 so a slow list response cannot delay local credential deletion. During the change
 Remove is disabled. Confirmation registers removal immediately for the

@@ -522,7 +522,7 @@ public final class ChatViewModel: ObservableObject {
                 writableFolder = nil
                 folderAccount = nil
                 #endif
-                await abandonWebsiteAuthenticationCeremony()
+                await abandonWebsiteAuthenticationCeremony(using: api)
                 await kindleLogins.disconnect()
             }
             try await install(configuration, bearerToken: bearerToken)
@@ -577,16 +577,23 @@ public final class ChatViewModel: ObservableObject {
         }
         isChangingConnection = true
         defer { isChangingConnection = false }
-        // The installed transport holds its own credential for admitted
-        // cleanup. No remote response should gate deletion from Keychain.
+        // Close normal use before yielding. Already admitted cleanup holds
+        // this transport and needs its generation until it finishes.
+        let retiring = api
+        api = nil
+        eventStream = nil
+        isConfigured = false
+        // Invalidate an open handoff now. Retain the created profile and
+        // remote ceremony for cleanup through the original transport.
+        deviceSignInRequest = nil
+        deviceSignInConnectionChanges += 1
+        defer { deviceSignInConnectionChanges -= 1 }
+        selectionRequestID = nil
+        historyReconciliationID = nil
+        watchTasks.cancel()
+        browserProfileReload?.task.cancel()
+        browserProfileReload = nil
         let erasure = kindleLogins.beginDisconnect()
-        var tokenDeletionError: Error?
-        do {
-            try await tokenStore.deleteToken()
-        } catch {
-            tokenDeletionError = error
-        }
-        await finishWebsiteCleanup()
         #if os(macOS)
         WritableFolder.remove()
         writableFolder = nil
@@ -594,27 +601,30 @@ public final class ChatViewModel: ObservableObject {
         #endif
         dismissCallResult()
         resetFolderState()
-        isConfigured = false
-        connectionGeneration = UUID()
         unreadScheduledRunIDs = []
         composerText = ""
         clearAttachments()
-        await abandonWebsiteAuthenticationCeremony()
-        await erasure.value
+        // Preserve the saved credential through the device revocation
+        // attempt, independently of any outstanding browser requests.
         var revokeError: Error?
-        if let api {
+        if let retiring {
             do {
-                _ = try await deviceRegistrationCoordinator.revoke(using: api)
+                _ = try await deviceRegistrationCoordinator.revoke(using: retiring)
             } catch {
                 revokeError = error
             }
         }
-        selectionRequestID = nil
-        historyReconciliationID = nil
-        watchTasks.cancel()
-        await api?.transport.retire()
-        api = nil
-        eventStream = nil
+        var tokenDeletionError: Error?
+        do {
+            try await tokenStore.deleteToken()
+        } catch {
+            tokenDeletionError = error
+        }
+        await finishWebsiteCleanup()
+        connectionGeneration = UUID()
+        await abandonWebsiteAuthenticationCeremony(using: retiring)
+        await retiring?.transport.retire()
+        await erasure.value
         browserProfiles = []
         selectedBrowserProfileID = nil
         clearWebsiteAuthenticationState()
@@ -3342,7 +3352,9 @@ public final class ChatViewModel: ObservableObject {
             // Deletion is confirmed. Drop the row and supersede any older
             // list before yielding. A refresh must never hold up token deletion.
             browserProfiles.removeAll { $0.id == profileID }
-            startBrowserProfileReload(using: api)
+            if api.transport === self.api?.transport {
+                startBrowserProfileReload(using: api)
+            }
             if selectedBrowserProfileID == profileID {
                 selectedBrowserProfileID = nil
                 await configurationStore.saveBrowserProfileID(nil)
@@ -3427,7 +3439,7 @@ public final class ChatViewModel: ObservableObject {
     /// changes. It is best effort: the old credential may already be rejected,
     /// and a failure here must not block the connection change. The client
     /// forgets the ceremony either way, so nothing can offer the capability.
-    private func abandonWebsiteAuthenticationCeremony() async {
+    private func abandonWebsiteAuthenticationCeremony(using api: VeetbotAPIClient?) async {
         let ceremony = browserAuthentication
         let createdByDeviceSignIn = deviceSignInCreatedProfile?.profileID
         clearWebsiteAuthenticationState()

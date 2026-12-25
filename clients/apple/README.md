@@ -30,7 +30,11 @@ permission and registers with APNs. A client-minted installation identifier is
 stored once in the local, nonsynchronizing Data Protection Keychain beside the
 bearer credential; APNs tokens are uploaded to the feature-gated `/v1/devices`
 surface on launch and whenever Apple rotates them. Forgetting the connection
-revokes the server device before deleting the local bearer. A server release
+stops chat immediately and attempts device revocation before deleting the
+local bearer. Browser login removal can finish separately on the original
+connection. If device revocation fails, Forget still deletes the saved token
+and reports the error. Check the device on the original server and retry
+revocation if necessary. A server release
 without the device routes is detected as an older compatible server and does not
 prevent normal conversation use.
 

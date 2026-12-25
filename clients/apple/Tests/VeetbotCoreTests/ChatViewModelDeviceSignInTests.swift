@@ -15,6 +15,45 @@ import Testing
     // MARK: - Device sign-in
 
     @Test
+    func forgetClosesChatButKeepsTheSavedTokenUntilDeviceRevocationResponds() async throws {
+        let installation = UUID().uuidString.lowercased()
+        let device = UUID()
+        let revoke = "POST veetbot.test /v1/devices/\(device.uuidString)/revoke"
+        let server = DeviceFlowServer { request in
+            switch Self.route(request) {
+            case "GET veetbot.test /v1/devices":
+                return (200, """
+                    {"items":[{"id":"\(device.uuidString)","client_device_id":"\(installation)",
+                    "name":"Test phone","kind":"mobile","platform":"ios","app_bundle_id":"com.veetbot.apple",
+                    "push_provider":"apns","push_environment":"sandbox","push_token_fingerprint":"abcdef",
+                    "push_token_updated_at":"2026-08-22T12:00:00Z","push_token_invalidated_at":null,
+                    "muted_kinds":[],"status":"active","revoked_at":null,"last_seen_at":"2026-08-22T12:00:00Z",
+                    "created_at":"2026-08-22T12:00:00Z","updated_at":"2026-08-22T12:00:00Z"}],"next_cursor":null}
+                    """)
+            case revoke:
+                return (503, #"{"error":{"code":"service_unavailable","message":"Unavailable.","details":{},"request_id":"t"}}"#)
+            default: return nil
+            }
+        }
+        let tokens = InMemoryTokenStore()
+        let model = try await configuredModel(server, tokens: tokens, installation: installation)
+        _ = try #require(model.beginDeviceSignIn(websiteURL: "example.org"))
+        let held = server.hold(revoke)
+        defer { held.open() }
+        let forgetting = Task { await model.forgetCredentials() }
+        try #require(await server.arrival(of: revoke))
+        #expect(!model.isConfigured)
+        #expect(model.deviceSignInRequest == nil)
+        #expect(model.currentAPIClient == nil)
+        #expect(model.settledAPIClient == nil)
+        #expect(await tokens.readToken() == "test-token")
+        held.open()
+        #expect(await forgetting.value)
+        #expect(await tokens.readToken() == nil)
+        #expect(model.errorMessage != nil)
+    }
+
+    @Test
     func forgettingDoesNotWaitForThePostDeletionProfileList() async throws {
         let id = UUID()
         let list = "GET veetbot.test /v1/browser-profiles"
@@ -102,6 +141,8 @@ import Testing
         try #require(await tokens.readToken() != nil)
         let forgetting = Task { await model.forgetCredentials() }
         for _ in 0..<100 where !model.isChangingConnection { try await Task.sleep(nanoseconds: 10_000_000) }
+        #expect(!model.isConfigured)
+        #expect(model.currentAPIClient == nil)
         for _ in 0..<100 {
             if await tokens.readToken() == nil { break }
             try await Task.sleep(nanoseconds: 10_000_000)
@@ -2275,7 +2316,8 @@ import Testing
     private func configuredModel(
         _ server: DeviceFlowServer,
         timing: DeviceSignInTiming = DeviceSignInTiming(pollInterval: 0.01, pollLimit: 0.2),
-        tokens: any TokenStore = InMemoryTokenStore()
+        tokens: any TokenStore = InMemoryTokenStore(),
+        installation: String? = nil
     ) async throws -> ChatViewModel {
         let suiteName = "com.veetbot.tests.\(UUID().uuidString)"
         let defaults = try #require(UserDefaults(suiteName: suiteName))
@@ -2284,6 +2326,9 @@ import Testing
             tokenStore: tokens,
             configurationStore: ConnectionConfigurationStore(defaults: defaults),
             historyStore: VolatileSessionHistoryStore(),
+            deviceRegistrationCoordinator: installation.map {
+                DeviceRegistrationCoordinator(identityStore: InMemoryInstallationIdentityStore(installationID: $0))
+            } ?? DeviceRegistrationCoordinator(),
             urlSession: URLSession(configuration: server.configuration(base: .ephemeral)),
             deviceHandoffClient: DeviceSignInHandoffClient(
                 session: URLSession(
