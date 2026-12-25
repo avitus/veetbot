@@ -621,14 +621,22 @@ final class ConversationNavigationUITests: XCTestCase {
         let panel = app.descendants(matching: .any)["inspector.chat"]
         let link = app.staticTexts["Track the reel"]
         XCTAssertTrue(link.waitForExistence(timeout: 10))
-        if panel.exists { app.buttons["inspector.hide"].click() }
+        if panel.exists {
+            app.buttons["inspector.hide"].click()
+            XCTAssertTrue(panel.waitForNonExistence(timeout: 5))
+        }
         link.click()
         XCTAssertTrue(panel.waitForExistence(timeout: 5))
         XCTAssertTrue(panel.descendants(matching: .any)["inspector.chat.editProgress"].exists)
         XCTAssertTrue(panel.staticTexts["2 of 5 ranges processed"].waitForExistence(timeout: 5))
         app.buttons["inspector.hide"].click()
+        // The transcript relayout can outlast the hide button's click.
+        // Exercise the second reveal only from a settled, collapsed panel.
+        XCTAssertTrue(panel.waitForNonExistence(timeout: 5))
         try Data("publishing".utf8).write(to: completionFile, options: .atomic)
+        XCTAssertTrue(link.wait(for: \.isHittable, toEqual: true, timeout: 5))
         link.click()
+        XCTAssertTrue(panel.waitForExistence(timeout: 5))
         XCTAssertTrue(panel.staticTexts["Completed steps"].waitForExistence(timeout: 5))
         XCTAssertTrue(panel.staticTexts["Scanned folder"].waitForExistence(timeout: 5))
         let savedCount = panel.staticTexts["7 clips"]
