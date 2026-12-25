@@ -3,6 +3,7 @@
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from dataclasses import replace
+from pathlib import Path
 from typing import Any, cast
 from uuid import UUID
 
@@ -68,7 +69,9 @@ def proposal(*, job: bool = True) -> dict[str, Any]:
 
 
 @asynccontextmanager
-async def prepared(*, job: bool = True, change: Any = None) -> AsyncIterator[Any]:
+async def prepared(
+    *, job: bool = True, change: Any = None, config_dir: Path | None = None
+) -> AsyncIterator[Any]:
     """Run job reads, an offline trial and preparation through the composed runtime."""
     arguments = proposal(job=job)
     if change:
@@ -109,6 +112,7 @@ async def prepared(*, job: bool = True, change: Any = None) -> AsyncIterator[Any
     async with build(
         settings=replace(
             memory_settings(),
+            config_dir=config_dir,
             jobs_enabled=True,
             cockpit_enabled=True,
             schedule_api_enabled=True,
@@ -522,6 +526,53 @@ async def test_widget_script_guidance_limits_repeated_reads_and_partial_claims()
         assert "widget_preparations" in agent.instructions
         assert "page once" in agent.instructions
         assert "sample" in agent.instructions
+
+
+async def test_small_inline_limit_keeps_the_receipt_and_recovery_cursor(tmp_path: Path) -> None:
+    overlay = tmp_path / "tools"
+    overlay.mkdir()
+    (overlay / "limits.yaml").write_text("output:\n  inline_maximum_bytes: 1024\n")
+    async with prepared(config_dir=tmp_path) as (app, script, invocation, _, _):
+        context = replace(
+            tool_context(),
+            principal=app.principal,
+            tenant_id=app.principal.tenant_id,
+            session_id=invocation.session_id,
+            run_id=invocation.run_id,
+        )
+        plan = proposal()
+        plan["job"]["access"]["hosts"] = {f"host-{i}.example.org": None for i in range(20)}
+        prepare = app.tool_pipeline._registry.get("cockpit.prepare")
+        receipt = await prepare.execute(plan, context)
+        assert receipt.ok and receipt.structured
+        assert len(content_bytes(receipt.content)) <= 1024
+        assert receipt.structured["summary"]["access_details_omitted"]
+        script.turns.extend(
+            ScriptedTurn(
+                tool_calls=[
+                    ScriptedToolCall(
+                        name="cockpit.prepare", arguments=proposal(), call_id=f"prepare-{i}"
+                    )
+                ]
+            )
+            for i in range(3)
+        )
+        script.turns.append(ScriptedTurn(text="Done."))
+        run_id = await app.runs.submit("Prepare again.", session_id=invocation.session_id)
+        inspect = app.tool_pipeline._registry.get("run.inspect")
+        args: dict[str, Any] = {"operation": "run", "run_id": str(run_id)}
+        while True:
+            page = await inspect.execute(args, context)
+            assert page.ok and page.structured
+            assert len(content_bytes(page.content)) <= 1024
+            if "after_sequence" not in args:
+                assert page.structured["widget_preparations"][0]["access_sha256"]
+                assert page.structured["more_widget_preparations"]
+            following = page.structured["next_after_sequence"]
+            if following is None:
+                break
+            assert following > args.get("after_sequence", 0)
+            args["after_sequence"] = following
 
 
 async def test_recovery_distinguishes_different_collections_for_the_same_widget() -> None:

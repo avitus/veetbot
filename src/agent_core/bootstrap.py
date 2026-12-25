@@ -4081,10 +4081,14 @@ async def _compose(
         registry.register(MCPJobRunTool(job_toolset))
         if integration_secrets is not None:
             registry.register(MCPStoredKeyJobRunTool(job_toolset))
-    registry.register(RunInspectTool(uow_factory, legacy=True))
+    registry.register(
+        RunInspectTool(uow_factory, legacy=True, inline_output_bytes=inline_output_bytes)
+    )
     registry.register(
         RunInspectTool(
-            uow_factory, code_release=settings.release_id if settings.code_tools_enabled else None
+            uow_factory,
+            code_release=settings.release_id if settings.code_tools_enabled else None,
+            inline_output_bytes=inline_output_bytes,
         )
     )
     if settings.code_tools_enabled and settings.code_source_root is not None:
@@ -4293,6 +4297,7 @@ async def _compose(
                             uow_factory=uow_factory,
                         ),
                         settings.jobs_allowed_hosts,
+                        inline_output_bytes=inline_output_bytes,
                     )
                 )
         registry.register(SchedulePauseTool(schedule_service))

@@ -1015,7 +1015,8 @@ changes its origins. Only the latest profile refresh on the current
 connection may reconcile bindings and publish the list. Sign-in checks
 wait for that refresh before selecting a login. Saving connection settings
 waits for registered removals before retiring the original transport,
-including when the address and credential stay the same. Local Forget
+including when the address and credential stay the same. During the change
+Remove is disabled and a racing request tells the owner to retry. Local Forget
 alone still allows a fresh opt-in.
 When removing a login, the client replaces
 the binding with a pending store identifier in the same preferences write.

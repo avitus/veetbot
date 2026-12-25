@@ -339,6 +339,8 @@ import Testing
         #expect(model.connectionGeneration != before)
         #expect(model.isReconfiguring)
         #expect(model.settledAPIClient == nil)
+        await model.removeBrowserProfile(UUID())
+        #expect(model.errorMessage?.contains("try removing the login again") == true)
         history.open()
         #expect(await changing.value)
         #expect(!model.isReconfiguring)

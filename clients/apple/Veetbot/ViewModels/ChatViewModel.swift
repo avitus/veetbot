@@ -3286,7 +3286,11 @@ public final class ChatViewModel: ObservableObject {
     }
 
     public func removeBrowserProfile(_ profileID: UUID) async {
-        guard !isChangingConnection, let api else { return }
+        guard !isChangingConnection else {
+            errorMessage = "The connection is changing. Check the saved connection and try removing the login again."
+            return
+        }
+        guard let api else { return }
         let generation = connectionGeneration
         // Reinstalling even the same connection retires its transport. Join
         // the removal before doing so, including any WebKit detachment.

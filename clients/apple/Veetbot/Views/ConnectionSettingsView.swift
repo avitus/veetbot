@@ -677,6 +677,7 @@ public struct ConnectionSettingsView: View {
                         Button("Remove", role: .destructive) {
                             Task { await model.removeBrowserProfile(profile.id) }
                         }
+                        .disabled(model.isChangingConnection)
                     }
                 } message: {
                     Text("Veetbot will lose access to the saved session for this website.")
@@ -1149,7 +1150,7 @@ public struct ConnectionSettingsView: View {
                 .disabled(model.isManagingWebsiteAccess)
             Button("Remove") { removingWebsite = profile }
                 .buttonStyle(QuietCapsuleButtonStyle())
-                .disabled(model.isManagingWebsiteAccess)
+                .disabled(model.isManagingWebsiteAccess || model.isChangingConnection)
         }
     }
 

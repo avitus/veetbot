@@ -75,12 +75,15 @@ class CockpitPrepareTool:
         jobs: JobToolset,
         schedule: JobScheduleCreateTool,
         operator_hosts: frozenset[str] | None = None,
+        *,
+        inline_output_bytes: int = 4096,
     ) -> None:
         """Bind existing publication and scheduling services with operator host limits."""
         self.cockpit = cockpit
         self.jobs = jobs
         self.schedule = schedule
         self.operator_hosts = operator_hosts
+        self._inline_bytes = min(inline_output_bytes, self.spec.maximum_output_bytes)
 
     async def _owner_chat(self, context: ToolExecutionContext) -> None:
         """Require every installation scope and an eligible interactive owner session."""
@@ -111,10 +114,14 @@ class CockpitPrepareTool:
                 "next": "Call cockpit.install with these IDs for one final approval.",
             }
             result = _ok(receipt)
-            if plan.job is not None and len(content_bytes(result.content)) > 4096:
+            if plan.job is not None and len(content_bytes(result.content)) > self._inline_bytes:
                 del summary["private_access"]
                 summary["access_details_omitted"] = True
-                return _ok(receipt)
+                result = _ok(receipt)
+                if len(content_bytes(result.content)) > self._inline_bytes:
+                    # At the 1 KiB floor keep the selection evidence and IDs.
+                    del summary["public_code"], summary["refresh"]
+                    result = _ok(receipt)
             return result
         except WidgetBuildFailedError:
             return cockpit_failure(

@@ -1545,8 +1545,9 @@ private inputs and preview-only feeds. New access waits for installation.
 
 A successful preparation's persisted invocation is the immutable private plan.
 The receipt reports the private input size in bytes and omits the input values.
-For collectors it keeps the other access details when the receipt fits
-inline. Otherwise it sets `access_details_omitted`. Both forms include host,
+For collectors it keeps the other access details when the serialized receipt
+fits the configured inline limit. Otherwise it sets `access_details_omitted`
+and can omit publication and refresh descriptions. Both forms include host,
 feed and MCP server counts and `access_sha256` over the entire proposed access,
 including inputs. The digest uses compact JSON with sorted keys, sorted
 feed and server sets, and the original order of input arrays. For both the
@@ -1561,7 +1562,10 @@ A trial with a grant remains limited to that grant's feeds. Neither writes live 
 If a script loses the receipt, the first page of `run.inspect` for that run
 returns up to three successful `widget_preparations`, newest first, only in
 the same interactive chat with installation scopes. It flags older results
-with `more_widget_preparations`. Compare the widget, collector, input size,
+with `more_widget_preparations`. The page reserves the cursor and the newest
+receipt first, reducing the number of receipts or shortening failure text
+as needed. An oversized timeline entry is shortened to advance the cursor.
+Compare the widget, collector, input size,
 access counts and digest against the intended proposal. The digest covers
 access only, so check the preparation IDs for the intended code and schedule.
 If the match is missing or uncertain, prepare again. A receipt grants no authority.
