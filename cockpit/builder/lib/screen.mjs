@@ -27,7 +27,31 @@ function escape(text) {
 }
 
 function termPattern(term) {
-  return new RegExp(`(?<![\\p{L}\\p{N}])${escape(term)}(?![\\p{L}\\p{N}])`, 'iu');
+  // V8 can overflow compiling a single case-insensitive expression for a
+  // large private input. Match adjacent literal chunks with the same Unicode
+  // folding. Only the two outer edges are word boundaries.
+  const chunks = term.match(/.{1,256}/gsu);
+  const start = '(?<![\\p{L}\\p{N}])';
+  const end = '(?![\\p{L}\\p{N}])';
+  if (chunks.length === 1) return new RegExp(start + escape(term) + end, 'iu');
+  const head = new RegExp(start + '(?=' + escape(chunks[0]) + ')', 'giu');
+  const tail = chunks.slice(1).map((part, i) =>
+    new RegExp(escape(part) + (i === chunks.length - 2 ? end : ''), 'iuy'));
+  return {
+    test(text) {
+      if (text.length < term.length) return false;
+      for (const match of text.matchAll(head)) {
+        let offset = match.index + chunks[0].length;
+        if (tail.every((pattern) => {
+          pattern.lastIndex = offset;
+          const matched = pattern.test(text);
+          offset = pattern.lastIndex;
+          return matched;
+        })) return true;
+      }
+      return false;
+    },
+  };
 }
 
 function screenable(term) {

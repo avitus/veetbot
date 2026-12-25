@@ -650,6 +650,30 @@ async def test_lease_renews_in_fifteen_minute_steps_for_at_most_an_hour(
     assert runtimes[0].closed is True
 
 
+async def test_renewal_cannot_checkpoint_a_lease_that_expired_after_validation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    lifecycle, sessions, runtimes, times = services(tmp_path)
+    await provision(lifecycle)
+    lease = await _acquire_named(sessions, NAME_A)
+    await sessions.navigate(lease.lease_ref, "https://example.org/notebook")
+    writes = record_writes(sessions)
+    require = sessions._require_lease
+
+    async def expire_before_extension(lease_ref: str) -> Any:
+        state = await require(lease_ref)
+        times[0] = lease.expires_at
+        return state
+
+    monkeypatch.setattr(sessions, "_require_lease", expire_before_extension)
+    with pytest.raises(BrowserProviderError, match="profile_unavailable"):
+        await sessions.renew(lease.lease_ref, deadline_at=NOW + timedelta(hours=1))
+    with pytest.raises(BrowserProviderError, match="profile_not_saved"):
+        await sessions.close(lease.lease_ref)
+    assert runtimes[0].closed
+    assert writes == []
+
+
 async def test_lease_renewal_is_refused_once_the_profile_is_revoked(tmp_path: Path) -> None:
     lifecycle, sessions, _runtimes, _times = services(tmp_path)
     await provision(lifecycle)
@@ -4372,6 +4396,135 @@ async def test_retrying_a_release_never_extends_its_hour(tmp_path: Path) -> None
     times[0] = NOW + timedelta(hours=1, seconds=1)
     sessions._names.forget_old_releases()
     assert len(sessions._names.remembered) == 0
+
+
+async def test_a_long_approval_wait_keeps_the_session_refreshed_before_expiry(
+    tmp_path: Path,
+) -> None:
+    lifecycle, sessions, runtimes, times = services(tmp_path)
+    await provision(lifecycle)
+    lease = await _acquire_named(sessions, NAME_A)
+    await sessions.navigate(lease.lease_ref, "https://example.org/notebook")
+    refreshed = runtimes[0].sealed_material
+
+    # A successful read rotated the session. Upkeep runs while the owner is away.
+    times[0] += timedelta(minutes=4)
+    renewed = await sessions.renew(lease.lease_ref, deadline_at=NOW + timedelta(hours=2))
+    assert not runtimes[0].closed
+    assert renewed.lease_ref == lease.lease_ref
+    assert renewed.sequence == lease.sequence
+    runtimes[0].sealed_material = b"must never be captured after expiry"
+    times[0] = renewed.expires_at + timedelta(hours=9)
+    with pytest.raises(BrowserProviderError, match="profile_not_saved"):
+        await sessions.close(lease.lease_ref)
+
+    next_lease = await sessions.acquire(
+        PROFILE_ID,
+        principal(),
+        PROVIDER_REF,
+        run_id=RUN_ID,
+        attempt_number=1,
+        deadline_at=times[0] + timedelta(minutes=5),
+        acquisition_id=NAME_B,
+    )
+    assert runtimes[1].initial_material == refreshed
+    await sessions.close(next_lease.lease_ref)
+
+
+async def test_renewal_skips_a_failed_page_and_a_repeated_deadline(tmp_path: Path) -> None:
+    lifecycle, sessions, runtimes, _times = services(tmp_path)
+    await provision(lifecycle)
+    writes = record_writes(sessions)
+    lease = await _acquire_named(sessions, NAME_A)
+    await sessions.navigate(lease.lease_ref, "https://example.org/notebook")
+    await sessions.renew(lease.lease_ref, deadline_at=lease.expires_at)
+    runtimes[0].observe_error = BrowserProviderError("tool.browser.needs_user", retryable=False)
+    with pytest.raises(BrowserProviderError):
+        await sessions.observe(lease.lease_ref)
+    await sessions.renew(lease.lease_ref, deadline_at=NOW + timedelta(minutes=10))
+    assert writes == []
+    await lifecycle.revoke(PROFILE_ID, principal(), PROVIDER_REF)
+
+
+async def test_renewal_skips_an_interrupted_action(tmp_path: Path) -> None:
+    lifecycle, sessions, runtimes, _times = services(tmp_path)
+    await provision(lifecycle)
+    writes = record_writes(sessions)
+    lease = await _acquire_named(sessions, NAME_A)
+    await sessions.navigate(lease.lease_ref, "https://example.org/notebook")
+    act = runtimes[0].act
+
+    async def challenged(action: BrowserAction) -> BrowserObservation:
+        return (await act(action)).model_copy(update={"interruption": "needs_user"})
+
+    runtimes[0].act = challenged  # type: ignore[method-assign]
+    result = await sessions.act(
+        lease.lease_ref,
+        BrowserAction(
+            kind=BrowserActionKind.CLICK, expected_revision="revision-1", ref="revision-1:0"
+        ),
+        sequence=1,
+    )
+    assert result.interruption == "needs_user"
+    await sessions.renew(lease.lease_ref, deadline_at=NOW + timedelta(minutes=10))
+    assert writes == []
+    await lifecycle.revoke(PROFILE_ID, principal(), PROVIDER_REF)
+
+
+async def test_checkpoint_failure_leaves_renewal_and_final_save_available(tmp_path: Path) -> None:
+    scenario = HandoffScenario(storage_error=OSError("capture failed"))
+    lifecycle, sessions, runtimes, _times = services(tmp_path, scenario=scenario)
+    await provision(lifecycle)
+    writes = record_writes(sessions)
+    lease = await _acquire_named(sessions, NAME_A)
+    await sessions.navigate(lease.lease_ref, "https://example.org/notebook")
+    renewed = await sessions.renew(lease.lease_ref, deadline_at=NOW + timedelta(minutes=10))
+    assert renewed.expires_at > lease.expires_at
+    assert writes == []
+    scenario.storage_error = None
+    await sessions.close(lease.lease_ref)
+    assert writes == [runtimes[0].sealed_material]
+
+
+@pytest.mark.parametrize("slow_write", [False, True])
+async def test_a_cancelled_renewal_cannot_overwrite_the_final_save(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, slow_write: bool
+) -> None:
+    lifecycle, sessions, runtimes, _times = services(tmp_path)
+    await provision(lifecycle)
+    lease = await _acquire_named(sessions, NAME_A)
+    await sessions.navigate(lease.lease_ref, "https://example.org/notebook")
+    writes = record_writes(sessions)
+    write = sessions._store.write
+    started, release = asyncio.Event(), asyncio.Event()
+
+    async def pause(identity: ProfileMaterialIdentity, material: bytes) -> ProfileMaterialMetadata:
+        started.set()
+        await release.wait()
+        return await write(identity, material)
+
+    sessions._store.write = pause  # type: ignore[method-assign]
+    renewal = asyncio.create_task(
+        sessions.renew(lease.lease_ref, deadline_at=NOW + timedelta(minutes=10))
+    )
+    await asyncio.wait_for(started.wait(), timeout=5)
+    renewal.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await renewal
+    original = runtimes[0].sealed_material
+    runtimes[0].sealed_material = b"newer session"
+    if slow_write:
+        monkeypatch.setattr(sessions_module, "LEASE_SEAL_SECONDS", 0.02)
+        monkeypatch.setattr(sessions_module, "CLOSE_ANSWER_SECONDS", 0.1)
+        with pytest.raises(BrowserProviderError, match="provider_unavailable") as unfinished:
+            await sessions.close(lease.lease_ref)
+        assert unfinished.value.retryable
+        assert not runtimes[0].closed
+    close = asyncio.create_task(sessions.close(lease.lease_ref))
+    await asyncio.sleep(0)
+    release.set()
+    await close
+    assert writes == [original, b"newer session"]
 
 
 async def test_a_failed_start_answers_while_its_shutdown_is_stalled(

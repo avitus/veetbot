@@ -10,6 +10,7 @@ from copy import deepcopy
 from typing import Any
 from uuid import UUID
 
+from agent_core.application.cockpit_installation import INSTALL_SCOPES, ready_proposal
 from agent_core.domain.code import RUN_INSPECT_TOOL_NAME
 from agent_core.domain.errors import NotFoundError
 from agent_core.domain.events import EventEnvelope
@@ -17,6 +18,7 @@ from agent_core.domain.messages import TextPart
 from agent_core.domain.policies import IdempotencyClass, RiskLevel, SideEffectClass, TrustLevel
 from agent_core.domain.runs import FailureReason, Run
 from agent_core.domain.schedules import OccurrenceDisposition
+from agent_core.domain.tool_output import content_bytes
 from agent_core.domain.tools import (
     ToolExecutionContext,
     ToolFailure,
@@ -31,7 +33,7 @@ _DEFAULT_SCAN = 50
 _MAXIMUM_SCAN = 200
 _MAXIMUM_FAILURES = 8
 _PAGE_EVENTS = 100
-# Tool results reach the model whole only up to the 4 KiB inline budget.
+# Also respect the deployment's inline limit, which can be as low as 1 KiB.
 _PAGE_BYTES = 3400
 _LOG_CHARACTERS = 300
 _FAILURE_CODE = re.compile(r"^job\.[a-z_]+$")
@@ -120,6 +122,10 @@ def _timeline_line(event: EventEnvelope, base: Run) -> tuple[str, bool]:
     return " ".join(parts), untrusted
 
 
+def _page_text(body: dict[str, Any], lines: list[str]) -> str:
+    return json.dumps(body, separators=(",", ":")) + "\n" + "\n".join(lines)
+
+
 class RunInspectTool:
     spec = ToolSpec(
         name=RUN_INSPECT_TOOL_NAME,
@@ -160,9 +166,11 @@ class RunInspectTool:
         *,
         legacy: bool = False,
         code_release: str | None = None,
+        inline_output_bytes: int = 4096,
     ) -> None:
         self._uow_factory = uow_factory
         self._code_release = code_release
+        self._page_bytes = min(_PAGE_BYTES, self.spec.maximum_output_bytes, inline_output_bytes)
         if not legacy:
             schema = deepcopy(self.spec.input_schema)
             schema["properties"]["operation"]["enum"].append("incidents")
@@ -378,11 +386,35 @@ class RunInspectTool:
     ) -> ToolResult:
         """One run's status, failure and paged timed event timeline."""
         principal = context.principal
+        preparations: list[dict[str, Any]] = []
+        more_preparations = False
         async with self._uow_factory() as uow:
             run = await uow.runs.get(run_id, principal)
             events = await uow.events.list_after(
                 run.session_id, after_sequence, principal, run_id=run_id, limit=_PAGE_EVENTS + 1
             )
+            if (
+                not after_sequence
+                and run.session_id == context.session_id
+                and context.run_kind == "interactive"
+                and principal.scopes >= INSTALL_SCOPES
+            ):
+                for item in reversed(await uow.invocations.list_for_run(run_id, principal)):
+                    plan = ready_proposal(item, context.session_id)
+                    if plan is None:
+                        continue
+                    if len(preparations) == 3:
+                        more_preparations = True
+                        break
+                    preparations.append(
+                        {
+                            "preparation_run_id": str(run_id),
+                            "preparation_id": str(item.id),
+                            "widget": plan.slug,
+                            "collector": plan.job.slug if plan.job else None,
+                            **plan.access_receipt(),
+                        }
+                    )
         failure: dict[str, Any] | None = None
         untrusted = False
         if run.failure is not None:
@@ -395,28 +427,52 @@ class RunInspectTool:
             untrusted = (
                 _code(run) is None and run.failure.error_class not in _PLATFORM_ERROR_CLASSES
             )
-        header = {
+        header: dict[str, Any] = {
             "status": run.status.value,
             "seconds": _seconds(run),
             "steps": run.step_count,
             "failure": failure,
         }
+        if preparations:
+            header["widget_preparations"] = preparations
+            header["more_widget_preparations"] = more_preparations
+        # Reserve the full cursor and the serialized text envelope before
+        # adding timeline lines. Keep at least the newest complete receipt.
+        header["next_after_sequence"] = (1 << 63) - 1
+
+        def fits(lines: list[str]) -> bool:
+            return (
+                len(content_bytes([TextPart(text=_page_text(header, lines))])) <= self._page_bytes
+            )
+
+        while len(preparations) > 1 and not fits(["…"]):
+            preparations.pop()
+            header["more_widget_preparations"] = True
+        if failure and not fits(["…"]):
+            failure["message"] = "…"
+            if not fits(["…"]):
+                failure["hint"] = None
+            if not fits(["…"]):
+                failure["error_class"] = "…"
+
         lines: list[str] = []
-        size = len(json.dumps(header).encode())
-        next_after: int | None = None
-        for index, event in enumerate(events):
+        for event in events[:_PAGE_EVENTS]:
             line, wrote = _timeline_line(event, run)
-            size += len(line.encode()) + 1
-            if size > _PAGE_BYTES or index == _PAGE_EVENTS:
-                next_after = events[index - 1].sequence if index else after_sequence
-                break
+            if not fits([*lines, line]):
+                if lines:
+                    break
+                # Advance even when one event alone would fill the page.
+                while line and not fits([line + "…"]):
+                    line = line[: len(line) // 2]
+                line += "…"
             lines.append(line)
             untrusted = untrusted or wrote
-        body = {**header, "next_after_sequence": next_after}
-        text = json.dumps(body, separators=(",", ":")) + "\n" + "\n".join(lines)
+        header["next_after_sequence"] = (
+            events[len(lines) - 1].sequence if len(lines) < len(events) else None
+        )
         return ToolResult(
             ok=True,
-            content=[TextPart(text=text)],
-            structured=body,
+            content=[TextPart(text=_page_text(header, lines))],
+            structured=header,
             output_trust=TrustLevel.EXTERNAL_UNTRUSTED if untrusted else TrustLevel.INTERNAL_TOOL,
         )

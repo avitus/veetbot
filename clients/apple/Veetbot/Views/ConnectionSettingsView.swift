@@ -78,7 +78,7 @@ public struct ConnectionSettingsView: View {
     @State private var addingWebsite = false
     @State private var pendingSignIn: BrowserAuthenticationMode?
     @State private var websiteDetails: UUID?
-    @State private var removingWebsite: BrowserProfileView?
+    @State private var removingWebsite: (id: UUID, generation: UUID)?
     @State private var confirmingForget = false
     @State private var websiteURL = ""
     @State private var websiteURLError: String?
@@ -114,6 +114,20 @@ public struct ConnectionSettingsView: View {
 
     public var body: some View {
         content
+        .safeAreaInset(edge: .top) {
+            if model.removalRefused {
+                HStack {
+                    Text("Login removal wasn’t confirmed. Check Website Access on the original connection and retry if needed.")
+                        .veetType(.meta).fixedSize(horizontal: false, vertical: true)
+                    Spacer()
+                    Button("Dismiss") { model.acknowledgeRemovalRefusal() }
+                        .buttonStyle(QuietCapsuleButtonStyle())
+                }
+                .padding(12)
+                .background(AppTheme.amberText.opacity(0.08))
+                .accessibilityIdentifier("website-access.removal-refused")
+            }
+        }
         .background(AppTheme.paper)
         .tint(AppTheme.tealFill)
         .toastHost()
@@ -558,6 +572,7 @@ public struct ConnectionSettingsView: View {
             ModelSettingsCard(isConfigured: model.isConfigured)
 
         case .websiteAccess:
+            KindleCleanupStatus(logins: model.kindleLogins)
             if model.isConfigured {
                 SettingsPageHeader(
                     title: "Website access",
@@ -675,8 +690,9 @@ public struct ConnectionSettingsView: View {
                 )) {
                     if let profile = removingWebsite {
                         Button("Remove", role: .destructive) {
-                            Task { await model.removeBrowserProfile(profile.id) }
+                            model.beginBrowserProfileRemoval(profile.id, generation: profile.generation)
                         }
+                        .disabled(model.isChangingConnection)
                     }
                 } message: {
                     Text("Veetbot will lose access to the saved session for this website.")
@@ -1145,9 +1161,11 @@ public struct ConnectionSettingsView: View {
             .accessibilityIdentifier("website-access.sign-in-device.\(profile.id.uuidString)")
         }
         if websiteDetails == profile.id || profile.status == .revoked {
-            Button("Remove") { removingWebsite = profile }
-                .buttonStyle(QuietCapsuleButtonStyle())
+            ForgetKindleLoginButton(logins: model.kindleLogins, profileID: profile.id)
                 .disabled(model.isManagingWebsiteAccess)
+            Button("Remove") { removingWebsite = (profile.id, model.connectionGeneration) }
+                .buttonStyle(QuietCapsuleButtonStyle())
+                .disabled(model.isManagingWebsiteAccess || model.isChangingConnection)
         }
     }
 
@@ -1195,7 +1213,7 @@ public struct ConnectionSettingsView: View {
             isSaving = false
             token = ""
             // A token still on the device keeps Settings open beside its error.
-            if forgotten, !embedded { close() }
+            if forgotten, !embedded && !model.removalRefused { close() }
         }
     }
 
@@ -1207,7 +1225,7 @@ public struct ConnectionSettingsView: View {
             isSaving = false
             if configured {
                 token = ""
-                if !embedded { close() }
+                if !embedded && !model.removalRefused { close() }
             }
         }
     }
@@ -1287,6 +1305,36 @@ private extension BrowserAuthenticationStatus {
         case .ready: return "checkmark.shield.fill"
         case .expired, .cancelled: return "xmark.circle"
         case .authenticationRequired, .needsUser: return "person.crop.circle.badge.clock"
+        }
+    }
+}
+
+/// Independent of the hosted profile list and the current connection.
+private struct KindleCleanupStatus: View {
+    @ObservedObject var logins: KindleDeviceLogins
+
+    var body: some View {
+        if let status = logins.cleanupStatus {
+            Text(status)
+                .veetType(.meta)
+                .fixedSize(horizontal: false, vertical: true)
+                .accessibilityIdentifier("website-access.kindle-cleanup")
+        }
+    }
+}
+
+/// Clear the local copy without first opening Amazon or deleting the hosted login.
+private struct ForgetKindleLoginButton: View {
+    @ObservedObject var logins: KindleDeviceLogins
+    let profileID: UUID
+
+    var body: some View {
+        if logins.remembers(profileID) {
+            Button("Forget on this device") {
+                Task { await logins.forget(profileID) }
+            }
+            .buttonStyle(QuietCapsuleButtonStyle())
+            .accessibilityIdentifier("website-access.forget-kindle.\(profileID.uuidString)")
         }
     }
 }

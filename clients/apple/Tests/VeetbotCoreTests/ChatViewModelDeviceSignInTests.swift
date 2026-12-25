@@ -14,6 +14,368 @@ import Testing
 
     // MARK: - Device sign-in
 
+    @Test(arguments: ["profile", "new", "saved"], [true, false])
+    func forgetStopsWebsiteStartsAndCancelsLateCeremonies(stage: String, devicesFirst: Bool) async throws {
+        let id = UUID(), ceremony = UUID()
+        let profile = "/v1/browser-profiles/\(id.uuidString)"
+        let create = "POST veetbot.test /v1/browser-profiles"
+        let begin = "POST veetbot.test \(profile)/authentication-ceremonies"
+        let cancel = "POST veetbot.test /v1/browser-authentication-ceremonies/\(ceremony.uuidString)/cancel"
+        let devices = "GET veetbot.test /v1/devices"
+        let delete = "DELETE veetbot.test \(profile)"
+        let server = DeviceFlowServer { request in
+            switch Self.route(request) {
+            case devices: return (200, Self.emptyPage)
+            case create: return (201, Self.profile(id, origins: ["https://example.org"], status: "authentication_required"))
+            case begin: return (201, Self.ceremony(ceremony, profileID: id, launch: true, remote: true))
+            case cancel: return (200, Self.ceremony(ceremony, profileID: id, status: "cancelled"))
+            case "POST veetbot.test \(profile)/revoke":
+                return (200, Self.profile(id, origins: ["https://example.org"], status: "revoked"))
+            case delete: return (204, "")
+            case "GET veetbot.test /v1/browser-profiles": return (200, Self.emptyPage)
+            default: return nil
+            }
+        }
+        let tokens = InMemoryTokenStore()
+        let model = try await configuredModel(server, tokens: tokens, installation: UUID().uuidString)
+        let route = stage == "profile" ? create : begin
+        let pending = server.hold(route), revoking = server.hold(devices)
+        defer { pending.open(); revoking.open() }
+        let start = Task { () throws -> URL? in
+            if stage == "saved" {
+                let request = try #require(model.beginDeviceSignIn(profile: Self.profileView(id)))
+                return await model.switchDeviceSignInToRemoteBrowser(request)
+            }
+            return await model.createWebsiteAccess(websiteURL: "example.org")
+        }
+        try #require(await server.arrival(of: route))
+        let forgetting = Task { await model.forgetCredentials() }
+        try #require(await server.arrival(of: devices))
+        if devicesFirst {
+            revoking.open()
+            for _ in 0..<100 {
+                if await tokens.readToken() == nil { break }
+                try await Task.sleep(nanoseconds: 10_000_000)
+            }
+            #expect(await tokens.readToken() == nil)
+            #expect(model.isChangingConnection)
+        }
+        pending.open()
+        #expect(try await start.value == nil)
+        #expect(model.websiteAuthenticationLaunchURL == nil)
+        #expect(model.browserAuthentication == nil)
+        #expect(server.routes.contains(begin) == (stage != "profile"))
+        #expect(server.routes.contains(delete) == (stage != "saved"))
+        #expect(server.routes.filter { $0 == cancel }.count == (stage == "profile" ? 0 : 1))
+        revoking.open()
+        #expect(await forgetting.value)
+    }
+
+    @Test
+    func forgetClosesChatButKeepsTheSavedTokenUntilDeviceRevocationResponds() async throws {
+        let installation = UUID().uuidString.lowercased()
+        let device = UUID()
+        let revoke = "POST veetbot.test /v1/devices/\(device.uuidString)/revoke"
+        let server = DeviceFlowServer { request in
+            switch Self.route(request) {
+            case "GET veetbot.test /v1/devices":
+                return (200, """
+                    {"items":[{"id":"\(device.uuidString)","client_device_id":"\(installation)",
+                    "name":"Test phone","kind":"mobile","platform":"ios","app_bundle_id":"com.veetbot.apple",
+                    "push_provider":"apns","push_environment":"sandbox","push_token_fingerprint":"abcdef",
+                    "push_token_updated_at":"2026-08-22T12:00:00Z","push_token_invalidated_at":null,
+                    "muted_kinds":[],"status":"active","revoked_at":null,"last_seen_at":"2026-08-22T12:00:00Z",
+                    "created_at":"2026-08-22T12:00:00Z","updated_at":"2026-08-22T12:00:00Z"}],"next_cursor":null}
+                    """)
+            case revoke:
+                return (503, #"{"error":{"code":"service_unavailable","message":"Unavailable.","details":{},"request_id":"t"}}"#)
+            default: return nil
+            }
+        }
+        let tokens = InMemoryTokenStore()
+        let model = try await configuredModel(server, tokens: tokens, installation: installation)
+        _ = try #require(model.beginDeviceSignIn(websiteURL: "example.org"))
+        let held = server.hold(revoke)
+        defer { held.open() }
+        let forgetting = Task { await model.forgetCredentials() }
+        try #require(await server.arrival(of: revoke))
+        #expect(!model.isConfigured)
+        #expect(model.deviceSignInRequest == nil)
+        #expect(model.currentAPIClient == nil)
+        #expect(model.settledAPIClient == nil)
+        #expect(await tokens.readToken() == "test-token")
+        held.open()
+        #expect(await forgetting.value)
+        #expect(await tokens.readToken() == nil)
+        #expect(model.errorMessage != nil)
+    }
+
+    @Test
+    func forgettingDoesNotWaitForThePostDeletionProfileList() async throws {
+        let id = UUID()
+        let list = "GET veetbot.test /v1/browser-profiles"
+        let server = DeviceFlowServer { request in
+            switch Self.route(request) {
+            case "POST veetbot.test /v1/browser-profiles/\(id.uuidString)/revoke":
+                return (200, Self.profile(id, origins: ["https://example.org"], status: "revoked"))
+            case "DELETE veetbot.test /v1/browser-profiles/\(id.uuidString)": return (204, "")
+            case list: return (200, Self.emptyPage)
+            default: return nil
+            }
+        }
+        let tokens = InMemoryTokenStore()
+        let model = try await configuredModel(server, tokens: tokens)
+        let held = server.hold(list)
+        defer { held.open() }
+        let removal = try #require(model.beginBrowserProfileRemoval(id, generation: model.connectionGeneration))
+        try #require(await server.arrival(of: list))
+        let forgetting = Task { await model.forgetCredentials() }
+        for _ in 0..<500 {
+            if await tokens.readToken() == nil { break }
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
+        #expect(await tokens.readToken() == nil)
+        held.open()
+        await removal.value
+        #expect(await forgetting.value)
+        #expect(!model.removalRefused)
+    }
+
+    @Test(arguments: [false, true])
+    func changingConnectionKeepsAnAdmittedRemovalFailureVisible(forget: Bool) async throws {
+        let id = UUID()
+        let route = "POST veetbot.test /v1/browser-profiles/\(id.uuidString)/revoke"
+        let server = DeviceFlowServer { request in
+            guard Self.route(request) == route else { return nil }
+            return (409, #"{"error":{"code":"conflict","message":"Unable to revoke."}}"#)
+        }
+        let model = try await configuredModel(server)
+        let held = server.hold(route)
+        defer { held.open() }
+        let generation = model.connectionGeneration
+        let removing = try #require(model.beginBrowserProfileRemoval(id, generation: generation))
+        try #require(await server.arrival(of: route))
+        let changing = Task {
+            if forget { return await model.forgetCredentials() }
+            return await model.configure(baseURLString: "https://veetbot.test", token: "test-token")
+        }
+        for _ in 0..<100 where !model.isChangingConnection && generation == model.connectionGeneration {
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
+        #expect(model.connectionGeneration == generation)
+        held.open()
+        await removing.value
+        #expect(await changing.value)
+        #expect(model.errorMessage != nil)
+        model.clearError()
+        #expect(model.removalRefused)
+    }
+
+    @Test
+    func forgetCancelsAnOpenHostedSignInBeforeDeletingTheSavedToken() async throws {
+        let id = UUID(), ceremony = UUID()
+        let cancel = "POST veetbot.test /v1/browser-authentication-ceremonies/\(ceremony.uuidString)/cancel"
+        let server = DeviceFlowServer { request in
+            switch Self.route(request) {
+            case "POST veetbot.test /v1/browser-profiles/\(id.uuidString)/authentication-ceremonies":
+                return (201, Self.ceremony(ceremony, profileID: id, launch: true, remote: true))
+            case cancel: return (200, Self.ceremony(ceremony, profileID: id, status: "cancelled"))
+            case "GET veetbot.test /v1/browser-profiles": return (200, Self.emptyPage)
+            default: return nil
+            }
+        }
+        let tokens = InMemoryTokenStore()
+        let model = try await configuredModel(server, tokens: tokens)
+        let request = try #require(model.beginDeviceSignIn(profile: Self.profileView(id)))
+        _ = try #require(await model.switchDeviceSignInToRemoteBrowser(request))
+        let held = server.hold(cancel)
+        defer { held.open() }
+        let forgetting = Task { await model.forgetCredentials() }
+        try #require(await server.arrival(of: cancel))
+        #expect(model.websiteAuthenticationLaunchURL == nil)
+        #expect(await tokens.readToken() == "test-token")
+        held.open()
+        #expect(await forgetting.value)
+        #expect(await tokens.readToken() == nil)
+        #expect(server.routes.filter { $0 == cancel }.count == 1)
+    }
+
+    @Test
+    func forgettingCredentialsFinishesRemovalAfterCancellingAnOpenCeremony() async throws {
+        let id = UUID(), ceremony = UUID()
+        let cancel = "POST veetbot.test /v1/browser-authentication-ceremonies/\(ceremony.uuidString)/cancel"
+        let revoke = "POST veetbot.test /v1/browser-profiles/\(id.uuidString)/revoke"
+        let server = DeviceFlowServer { request in
+            switch Self.route(request) {
+            case "POST veetbot.test /v1/browser-profiles/\(id.uuidString)/authentication-ceremonies":
+                return (201, Self.ceremony(ceremony, profileID: id, launch: true, remote: true))
+            case cancel: return (200, Self.ceremony(ceremony, profileID: id, status: "cancelled"))
+            case revoke: return (200, Self.profile(id, origins: ["https://example.org"], status: "revoked"))
+            case "DELETE veetbot.test /v1/browser-profiles/\(id.uuidString)": return (204, "")
+            case "GET veetbot.test /v1/browser-profiles": return (200, Self.emptyPage)
+            default: return nil
+            }
+        }
+        let tokens = InMemoryTokenStore()
+        let model = try await configuredModel(server, tokens: tokens)
+        let request = try #require(model.beginDeviceSignIn(profile: Self.profileView(id)))
+        _ = try #require(await model.switchDeviceSignInToRemoteBrowser(request))
+        let held = server.hold(cancel)
+        defer { held.open() }
+        let removal = try #require(model.beginBrowserProfileRemoval(id, generation: model.connectionGeneration))
+        try #require(await server.arrival(of: cancel))
+        try #require(await tokens.readToken() != nil)
+        let forgetting = Task { await model.forgetCredentials() }
+        for _ in 0..<100 where !model.isChangingConnection { try await Task.sleep(nanoseconds: 10_000_000) }
+        #expect(!model.isConfigured)
+        #expect(model.currentAPIClient == nil)
+        for _ in 0..<100 {
+            if await tokens.readToken() == nil { break }
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
+        #expect(await tokens.readToken() == nil)
+        held.open()
+        await removal.value
+        #expect(await forgetting.value)
+        #expect(server.entry(of: revoke)?.authorization == "Bearer test-token")
+        #expect(server.routes.filter { $0 == cancel }.count == 1)
+        #expect(!model.removalRefused)
+    }
+
+    @Test
+    func remoteSignInUsesTheSupersedingProfileRefresh() async throws {
+        let id = UUID(), ceremony = UUID()
+        let route = "GET veetbot.test /v1/browser-profiles"
+        let replies = Counter()
+        let server = DeviceFlowServer { request in
+            switch Self.route(request) {
+            case "POST veetbot.test /v1/browser-profiles/\(id.uuidString)/authentication-ceremonies":
+                return (201, Self.ceremony(ceremony, profileID: id, launch: true, remote: true))
+            case "GET veetbot.test /v1/browser-authentication-ceremonies/\(ceremony.uuidString)":
+                return (200, Self.ceremony(ceremony, profileID: id, status: "ready"))
+            case route:
+                let status = replies.next() < 3 ? "needs_user" : "ready"
+                return (200, Self.page([Self.profile(id, origins: ["https://example.org"], status: status)]))
+            default: return nil
+            }
+        }
+        let model = try await configuredModel(server)
+        let request = try #require(model.beginDeviceSignIn(profile: Self.profileView(id)))
+        _ = try #require(await model.switchDeviceSignInToRemoteBrowser(request))
+        server.clear()
+        let older = server.hold(route)
+        defer { older.open() }
+        let checking = Task { await model.refreshBrowserAuthentication() }
+        try #require(await server.arrival(of: route))
+        server.clear()
+        let newer = server.hold(route)
+        defer { newer.open() }
+        let refreshing = Task { await model.refreshBrowserProfiles() }
+        try #require(await server.arrival(of: route))
+        older.open()
+        for _ in 0..<500 where replies.value < 2 { try await Task.sleep(nanoseconds: 10_000_000) }
+        try #require(replies.value == 2)
+        newer.open()
+        await refreshing.value
+        await checking.value
+        #expect(model.selectedBrowserProfileID == id)
+    }
+
+    @Test
+    func savingTheSameConnectionWaitsForRememberedLoginRemoval() async throws {
+        let id = UUID()
+        let origins = ["https://read.amazon.com"]
+        let revoke = "POST veetbot.test /v1/browser-profiles/\(id.uuidString)/revoke"
+        let server = DeviceFlowServer { request in
+            switch Self.route(request) {
+            case revoke: return (200, Self.profile(id, origins: origins, status: "revoked"))
+            case "DELETE veetbot.test /v1/browser-profiles/\(id.uuidString)": return (204, "")
+            case "GET veetbot.test /v1/browser-profiles": return (200, Self.emptyPage)
+            default: return nil
+            }
+        }
+        let model = try await configuredModel(server)
+        let profile = try JSONDecoder.server.decode(
+            BrowserProfileView.self, from: Data(Self.profile(id, origins: origins, status: "ready").utf8)
+        )
+        let login = try #require(model.beginDeviceSignIn(profile: profile))
+        model.kindleLogins.remember(login)
+        try #require(model.kindleLogins.remembers(id))
+        let generation = model.connectionGeneration
+        let held = server.hold(revoke)
+        defer { held.open() }
+        let removal = Task { await model.removeBrowserProfile(id) }
+        try #require(await server.arrival(of: revoke))
+        let update = Task { await model.configure(baseURLString: "https://veetbot.test", token: "test-token") }
+        for _ in 0..<30 where generation == model.connectionGeneration {
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
+        #expect(model.connectionGeneration == generation)
+        held.open()
+        await removal.value
+        #expect(await update.value)
+        #expect(!model.kindleLogins.remembers(id))
+        #expect(!model.kindleLogins.canRemember(login))
+    }
+
+    @Test
+    func aLateProfileRefreshCannotEraseANewerRememberedLogin() async throws {
+        let id = UUID()
+        let route = "GET veetbot.test /v1/browser-profiles"
+        let profile = Self.profile(id, origins: ["https://read.amazon.com"], status: "ready")
+        let replies = Counter()
+        let server = DeviceFlowServer { request in
+            guard Self.route(request) == route else { return nil }
+            // The newer refresh answers first. The held response and the
+            // subsequent authoritative removal both have empty lists.
+            return (200, replies.next() == 1 ? Self.page([profile]) : Self.emptyPage)
+        }
+        let model = try await configuredModel(server)
+        let older = server.hold(route)
+        defer { older.open() }
+        let first = Task { await model.refreshBrowserProfiles() }
+        try #require(await server.arrival(of: route))
+        server.hold(route).open()
+        await model.refreshBrowserProfiles()
+        let current = try #require(model.browserProfiles.first)
+        let login = try #require(model.beginDeviceSignIn(profile: current))
+        model.kindleLogins.remember(login)
+        let store = try #require(model.kindleLogins.identifier(for: login))
+        older.open()
+        await first.value
+        #expect(model.browserProfiles.first?.id == id)
+        #expect(model.kindleLogins.identifier(for: login) == store)
+        await model.refreshBrowserProfiles()
+        #expect(model.browserProfiles.isEmpty)
+        #expect(!model.kindleLogins.remembers(id))
+    }
+
+    @Test
+    func revocationDisablesRememberEvenWhenDeletionFails() async throws {
+        let id = UUID()
+        let origins = ["https://read.amazon.com"]
+        let server = DeviceFlowServer { request in
+            switch Self.route(request) {
+            case "POST veetbot.test /v1/browser-profiles/\(id.uuidString)/revoke":
+                return (200, Self.profile(id, origins: origins, status: "revoked"))
+            case "DELETE veetbot.test /v1/browser-profiles/\(id.uuidString)":
+                return (503, #"{"error":{"code":"unavailable","message":"Unavailable."}}"#)
+            default:
+                return nil
+            }
+        }
+        let model = try await configuredModel(server)
+        let profile = try JSONDecoder.server.decode(
+            BrowserProfileView.self,
+            from: Data(Self.profile(id, origins: origins, status: "needs_user").utf8)
+        )
+        let request = try #require(model.beginDeviceSignIn(profile: profile))
+        #expect(model.kindleLogins.canRemember(request))
+        await model.removeBrowserProfile(id)
+        #expect(server.routes.contains("DELETE veetbot.test /v1/browser-profiles/\(id.uuidString)"))
+        #expect(!model.kindleLogins.canRemember(request))
+    }
+
     @Test(arguments: [true, false])
     func temporaryVerificationFailuresUseFreshCeremoniesAtMostThreeTimes(succeeds: Bool) async throws {
         let profileID = UUID()
@@ -205,10 +567,18 @@ import Testing
         #expect(model.connectionGeneration != before)
         #expect(model.isReconfiguring)
         #expect(model.settledAPIClient == nil)
+        await model.removeBrowserProfile(UUID())
+        #expect(model.errorMessage?.contains("try removing the login again") == true)
         history.open()
         #expect(await changing.value)
         #expect(!model.isReconfiguring)
         #expect(model.settledAPIClient != nil)
+        model.clearError()
+        #expect(model.removalRefused)
+        model.acknowledgeRemovalRefusal()
+        #expect(!model.removalRefused)
+        #expect(model.beginBrowserProfileRemoval(UUID(), generation: before) == nil)
+        #expect(model.removalRefused)
     }
 
     @Test func cancellingAnEarlierAttemptPreservesTheClosedNewWindow() async throws {
@@ -2033,7 +2403,8 @@ import Testing
     private func configuredModel(
         _ server: DeviceFlowServer,
         timing: DeviceSignInTiming = DeviceSignInTiming(pollInterval: 0.01, pollLimit: 0.2),
-        tokens: any TokenStore = InMemoryTokenStore()
+        tokens: any TokenStore = InMemoryTokenStore(),
+        installation: String? = nil
     ) async throws -> ChatViewModel {
         let suiteName = "com.veetbot.tests.\(UUID().uuidString)"
         let defaults = try #require(UserDefaults(suiteName: suiteName))
@@ -2042,6 +2413,9 @@ import Testing
             tokenStore: tokens,
             configurationStore: ConnectionConfigurationStore(defaults: defaults),
             historyStore: VolatileSessionHistoryStore(),
+            deviceRegistrationCoordinator: installation.map {
+                DeviceRegistrationCoordinator(identityStore: InMemoryInstallationIdentityStore(installationID: $0))
+            } ?? DeviceRegistrationCoordinator(),
             urlSession: URLSession(configuration: server.configuration(base: .ephemeral)),
             deviceHandoffClient: DeviceSignInHandoffClient(
                 session: URLSession(

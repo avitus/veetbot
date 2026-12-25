@@ -62,3 +62,15 @@ test('a diagnostic never repeats what it matched', () => {
     }
   }
 });
+
+test('large private inputs are screened as whole Unicode literals without overflowing', () => {
+  const value = 'x.*K𐐀'.repeat(8000);
+  const check = (text) => screenFiles(new Map([['main.py', text]]), { settingsValues: [value] });
+  assert.deepEqual(check('return inputs["library"]'), []);
+  const folded = 'X.*k𐐨'.repeat(8000);
+  assert.deepEqual(check(folded + 'Z'), []);
+  assert.deepEqual(check(folded.slice(0, -2) + 'Q'), []);
+  const found = check('(' + folded + ')');
+  assert.deepEqual(found.map(({ rule }) => rule), ['screen.setting']);
+  assert.ok(!JSON.stringify(found).includes('X.*k'));
+});

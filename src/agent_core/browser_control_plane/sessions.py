@@ -171,6 +171,20 @@ class _LeaseState:
     # Whether any operation reached the page: a browser no one used has
     # nothing to save, so its close writes nothing (ADR-0387).
     used: bool = False
+    # Only a completed page operation permits a live checkpoint (ADR-0393).
+    can_checkpoint: bool = False
+    checkpoint: asyncio.Task[None] | None = None
+
+    def begin_operation(self) -> None:
+        self.used = True
+        self.can_checkpoint = False
+
+    def snapshot(self, observation: BrowserObservation) -> BrowserSnapshot:
+        result = BrowserSnapshot(
+            observation=observation, facts=_bounded_facts(self.runtime.facts(observation.revision))
+        )
+        self.can_checkpoint = observation.interruption is None
+        return result
 
     def join(self, named: bytes) -> None:
         """Add an acquisition of this lease's attempt to its holders (ADR-0387).
@@ -889,8 +903,8 @@ class HostedProfileSessionService:
                 and not requested.fragment
             ):
                 target = state.entry_url
-            state.used = True
-            return _snapshot(state.runtime, await state.runtime.navigate(target))
+            state.begin_operation()
+            return state.snapshot(await state.runtime.navigate(target))
 
     async def observe_snapshot(
         self,
@@ -904,7 +918,7 @@ class HostedProfileSessionService:
                 raise BrowserProviderError("tool.browser.profile_unavailable", retryable=False)
             if extraction is not None and expansion is not None:
                 raise BrowserProviderError("tool.browser.action_not_allowed", retryable=False)
-            state.used = True
+            state.begin_operation()
             observation = (
                 await extract_browser_observation(state.runtime, extraction)
                 if extraction is not None
@@ -914,7 +928,7 @@ class HostedProfileSessionService:
                     else await expand_browser_observation(state.runtime, expansion)
                 )
             )
-            return _snapshot(state.runtime, observation)
+            return state.snapshot(observation)
 
     async def act_snapshot(
         self,
@@ -947,7 +961,7 @@ class HostedProfileSessionService:
             if image is not None and constraint is not None:
                 raise BrowserProviderError("tool.browser.grant_not_applicable", retryable=False)
             # A dispatch has begun: whatever it does next, the page may change.
-            state.used = True
+            state.begin_operation()
             try:
                 if image is not None:
                     observation = await upload_browser_image(state.runtime, action, image)
@@ -963,7 +977,7 @@ class HostedProfileSessionService:
                     retryable=False,
                 ) from exc
             state.sequence = sequence
-            return _snapshot(state.runtime, observation)
+            return state.snapshot(observation)
 
     async def renew(self, lease_ref: str, *, deadline_at: datetime) -> BrowserLease:
         """Extend a live lease by at most fifteen minutes, never past an hour.
@@ -976,16 +990,54 @@ class HostedProfileSessionService:
             if state.closed:
                 raise BrowserProviderError("tool.browser.profile_unavailable", retryable=False)
             now = self._now()
+            # Validation released the service lock. Expiry while waiting to
+            # reacquire it must fence this lease before any extension or save.
+            if state.expires_at <= now:
+                self._close_locked(self._lookup_digest(lease_ref), state, seal=False)
+                raise BrowserProviderError("tool.browser.profile_unavailable", retryable=False)
             extended = min(
                 deadline_at,
                 now + timedelta(seconds=MAXIMUM_LEASE_SECONDS),
                 state.acquired_at + timedelta(seconds=MAXIMUM_LEASE_LIFETIME_SECONDS),
             )
-            state.expires_at = max(state.expires_at, extended)
-            return BrowserLease(
+            if extended > state.expires_at:
+                state.expires_at = extended
+                if (
+                    state.can_checkpoint
+                    and not state.lock.locked()
+                    and (state.checkpoint is None or state.checkpoint.done())
+                ):
+                    state.checkpoint = asyncio.create_task(self._checkpoint(state))
+            lease = BrowserLease(
                 lease_ref=lease_ref,
                 expires_at=state.expires_at,
                 sequence=state.sequence,
+            )
+        # A slow save must not stall upkeep of other profiles. The service owns
+        # the task even if the renewal request goes away during a disk write.
+        if state.checkpoint is not None:
+            await asyncio.wait({state.checkpoint}, timeout=2)
+        return lease
+
+    async def _checkpoint(self, state: _LeaseState) -> None:
+        """Keep a refreshed session while the lease is healthy, before a long wait."""
+        # A page operation may have started since renewal scheduled this task.
+        # Never queue a checkpoint behind it, since close joins the checkpoint.
+        if state.lock.locked():
+            return
+        try:
+            async with state.lock:
+                if state.closed or not state.can_checkpoint or state.expires_at <= self._now():
+                    return
+                async with asyncio.timeout(LEASE_SEAL_SECONDS):
+                    material = await state.runtime.storage_state()
+                # Close and revoke can fence the lease during capture. A write
+                # already admitted must finish before close can save newer state.
+                if not state.closed and state.expires_at > self._now():
+                    await self._watched(self._store.write(state.identity, material), "checkpoint")
+        except Exception as exc:
+            _LOGGER.warning(
+                "browser_lease_checkpoint_failed", extra={"error_class": type(exc).__name__}
             )
 
     async def close(self, lease_ref: str) -> None:
@@ -1123,6 +1175,11 @@ class HostedProfileSessionService:
         operation holds while it reaches the page, so none can slip in between.
         """
 
+        # Closing has fenced new renewals. Let an admitted write finish under
+        # the lease lock before starting the page and capture budget. The
+        # caller's answer deadline still applies while this service task runs.
+        if state.checkpoint is not None:
+            await asyncio.wait({state.checkpoint})
         try:
             async with asyncio.timeout(LEASE_SEAL_SECONDS), state.lock:
                 state.closed = True
@@ -2391,13 +2448,6 @@ class HostedProfileSessionService:
         ):
             raise ConflictError("browser profile session scope mismatch")
         return by_profile
-
-
-def _snapshot(runtime: BrowserSessionRuntime, observation: BrowserObservation) -> BrowserSnapshot:
-    """The observation and, when the runtime has them, its element facts (ADR-0129)."""
-    return BrowserSnapshot(
-        observation=observation, facts=_bounded_facts(runtime.facts(observation.revision))
-    )
 
 
 def _bounded_facts(facts: BrowserObservationFacts | None) -> BrowserObservationFacts | None:

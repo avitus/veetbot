@@ -3,6 +3,7 @@
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from dataclasses import replace
+from pathlib import Path
 from typing import Any, cast
 from uuid import UUID
 
@@ -15,6 +16,7 @@ from agent_core.domain.approvals import ApprovalResolutionType
 from agent_core.domain.messages import FakeModelScript, ScriptedToolCall, ScriptedTurn, TextPart
 from agent_core.domain.policies import SideEffectClass
 from agent_core.domain.runs import RunStatus
+from agent_core.domain.tool_output import content_bytes
 from agent_core.tools.cockpit_installation import CockpitInstallTool
 from agent_core.tools.registry import RegisteredTool
 from tests.contract.support import tool_context
@@ -67,7 +69,9 @@ def proposal(*, job: bool = True) -> dict[str, Any]:
 
 
 @asynccontextmanager
-async def prepared(*, job: bool = True, change: Any = None) -> AsyncIterator[Any]:
+async def prepared(
+    *, job: bool = True, change: Any = None, config_dir: Path | None = None
+) -> AsyncIterator[Any]:
     """Run job reads, an offline trial and preparation through the composed runtime."""
     arguments = proposal(job=job)
     if change:
@@ -108,6 +112,7 @@ async def prepared(*, job: bool = True, change: Any = None) -> AsyncIterator[Any
     async with build(
         settings=replace(
             memory_settings(),
+            config_dir=config_dir,
             jobs_enabled=True,
             cockpit_enabled=True,
             schedule_api_enabled=True,
@@ -162,6 +167,11 @@ async def test_preparation_is_private_and_screens_new_private_inputs() -> None:
     """Screen proposed private values without publishing, granting or scheduling."""
     async with prepared() as (composition, _, invocation, builder, screen):
         assert invocation.structured_result["ready"] is True
+        summary = invocation.structured_result["summary"]
+        assert summary["private_access"]["hosts"] == {"api.github.com": "github-reader"}
+        assert summary["private_access"]["feeds"] == ["agent.counts"]
+        assert "inputs" not in summary["private_access"]
+        assert "private-repo" not in str(summary)
         assert "private-repo" in screen.seen[-1].settings_values
         assert "private-repo" in builder.screens[-1].settings_values
         assert await composition.approvals.list_pending() == []
@@ -395,3 +405,218 @@ async def test_installation_retry_rechecks_constraints_before_creating_component
                 == []
             )
         assert (await composition.schedules.list(composition.principal, 10, None)).items == []
+
+
+async def test_preparation_receipt_stays_small_and_recoverable_in_its_chat() -> None:
+    from agent_core.tools.run_inspect import RunInspectTool
+
+    async with prepared() as (composition, _, invocation, _, _):
+        context = replace(
+            tool_context(),
+            principal=composition.principal,
+            session_id=invocation.session_id,
+            run_id=invocation.run_id,
+        )
+        inspect = RunInspectTool(composition.uow_factory)
+        args = {"operation": "run", "run_id": str(invocation.run_id)}
+        result = await inspect.execute(args, context)
+        digest = invocation.structured_result["summary"]["access_sha256"]
+        assert len(digest) == 64
+        assert result.structured and result.structured.get("widget_preparations") == [
+            {
+                **reference(invocation),
+                "widget": "weather",
+                "collector": "count-items",
+                "input_bytes": 27,
+                "access_sha256": digest,
+                "host_count": 1,
+                "feed_count": 1,
+                "mcp_server_count": 0,
+            }
+        ]
+        assert "private-repo" not in str(result.content)
+        other = await inspect.execute(args, replace(context, session_id=UUID(int=991)))
+        assert other.structured and "widget_preparations" not in other.structured
+
+
+async def test_large_collector_inputs_do_not_overflow_the_preparation_receipt() -> None:
+    async with prepared() as (composition, _, invocation, builder, screen):
+        context = replace(
+            tool_context(),
+            principal=composition.principal,
+            tenant_id=composition.principal.tenant_id,
+            session_id=invocation.session_id,
+            run_id=invocation.run_id,
+        )
+        plan = proposal()
+        private = "private-repo" * 5000
+        plan["job"]["access"]["inputs"]["items"] = [private]
+        prepare = composition.tool_pipeline._registry.get("cockpit.prepare")
+        result = await prepare.execute(plan, context)
+        assert result.ok and result.structured["ready"]
+        assert (
+            private in screen.seen[-1].settings_values
+            and private in builder.screens[-1].settings_values
+        )
+        assert len(str(result.content)) < 4096
+        assert "private-repo" not in str(result.structured)
+
+
+async def test_many_destinations_keep_a_bounded_receipt_with_access_evidence() -> None:
+    async with prepared() as (composition, _, invocation, _, _):
+        context = replace(
+            tool_context(),
+            principal=composition.principal,
+            tenant_id=composition.principal.tenant_id,
+            session_id=invocation.session_id,
+            run_id=invocation.run_id,
+        )
+        plan = proposal()
+        hosts = {f"provider-{i}.example.org": None for i in range(160)}
+        plan["job"]["access"]["hosts"] = hosts
+        prepare = composition.tool_pipeline._registry.get("cockpit.prepare")
+        result = await prepare.execute(plan, context)
+        assert result.ok and result.structured and len(content_bytes(result.content)) <= 4096
+        summary = result.structured["summary"]
+        assert summary["host_count"] == 160
+        assert summary["access_details_omitted"] is True
+        assert "private_access" not in summary
+        assert "private-repo" not in str(summary)
+        plan["job"]["access"]["hosts"] = dict(reversed(hosts.items()))
+        reordered = await prepare.execute(plan, context)
+        assert reordered.ok and reordered.structured
+        assert reordered.structured["summary"]["access_sha256"] == summary["access_sha256"]
+        plan["job"]["access"]["hosts"].pop("provider-0.example.org")
+        changed = await prepare.execute(plan, context)
+        assert changed.ok and changed.structured
+        assert changed.structured["summary"]["access_sha256"] != summary["access_sha256"]
+
+
+async def test_builder_outage_during_preparation_reports_retryable_verdict(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from agent_core.ports.cockpit import WidgetBuildFailedError
+
+    async def broken(*args: Any, **kwargs: Any) -> None:
+        raise WidgetBuildFailedError("private build detail")
+
+    monkeypatch.setattr(ScriptedBuilder, "build", broken)
+    async with prepared() as (_, _, invocation, _, _):
+        assert invocation.outcome.reason_code == "cockpit.build_unavailable"
+        assert invocation.outcome.retryable
+        assert "private build detail" not in str(invocation.result_item)
+
+
+async def test_widget_script_guidance_limits_repeated_reads_and_partial_claims() -> None:
+    async with build(
+        settings=replace(
+            memory_settings(),
+            jobs_enabled=True,
+            cockpit_enabled=True,
+            code_mode_enabled=True,
+            schedule_api_enabled=True,
+            schedule_worker_enabled=True,
+        ),
+        enabled_tools=["sandbox.run_code", "cockpit.prepare", "cockpit.install", "run.inspect"],
+        script=FakeModelScript(turns=[ScriptedTurn(text="Ready.")]),
+    ) as app:
+        run = await app.runs.get(await app.runs.submit("Hello."))
+        async with app.uow_factory() as uow:
+            agent = await uow.agents.get_version(run.agent_id, run.agent_version)
+        assert "widget_preparations" in agent.instructions
+        assert "page once" in agent.instructions
+        assert "sample" in agent.instructions
+
+
+async def test_small_inline_limit_keeps_the_receipt_and_recovery_cursor(tmp_path: Path) -> None:
+    overlay = tmp_path / "tools"
+    overlay.mkdir()
+    (overlay / "limits.yaml").write_text("output:\n  inline_maximum_bytes: 1024\n")
+    async with prepared(config_dir=tmp_path) as (app, script, invocation, _, _):
+        context = replace(
+            tool_context(),
+            principal=app.principal,
+            tenant_id=app.principal.tenant_id,
+            session_id=invocation.session_id,
+            run_id=invocation.run_id,
+        )
+        plan = proposal()
+        plan["job"]["access"]["hosts"] = {f"host-{i}.example.org": None for i in range(20)}
+        prepare = app.tool_pipeline._registry.get("cockpit.prepare")
+        receipt = await prepare.execute(plan, context)
+        assert receipt.ok and receipt.structured
+        assert len(content_bytes(receipt.content)) <= 1024
+        assert receipt.structured["summary"]["access_details_omitted"]
+        script.turns.extend(
+            ScriptedTurn(
+                tool_calls=[
+                    ScriptedToolCall(
+                        name="cockpit.prepare", arguments=proposal(), call_id=f"prepare-{i}"
+                    )
+                ]
+            )
+            for i in range(3)
+        )
+        script.turns.append(ScriptedTurn(text="Done."))
+        run_id = await app.runs.submit("Prepare again.", session_id=invocation.session_id)
+        inspect = app.tool_pipeline._registry.get("run.inspect")
+        args: dict[str, Any] = {"operation": "run", "run_id": str(run_id)}
+        while True:
+            page = await inspect.execute(args, context)
+            assert page.ok and page.structured
+            assert len(content_bytes(page.content)) <= 1024
+            if "after_sequence" not in args:
+                assert page.structured["widget_preparations"][0]["access_sha256"]
+                assert page.structured["more_widget_preparations"]
+            following = page.structured["next_after_sequence"]
+            if following is None:
+                break
+            assert following > args.get("after_sequence", 0)
+            args["after_sequence"] = following
+
+
+async def test_recovery_distinguishes_different_collections_for_the_same_widget() -> None:
+    from agent_core.tools.run_inspect import RunInspectTool
+
+    async with prepared() as (composition, script, invocation, _, _):
+        plan = proposal()
+        plan["job"]["access"]["inputs"]["items"] = ["small"]
+        larger = proposal()
+        larger["job"]["access"]["inputs"]["items"] = ["larger collection"]
+        other_input = proposal()
+        other_input["job"]["access"]["inputs"]["items"] = ["equal"]
+        offline = proposal()
+        offline["job"]["access"]["inputs"]["items"] = ["equal"]
+        offline["job"]["access"]["hosts"] = {}
+        script.turns.extend(
+            [
+                ScriptedTurn(
+                    tool_calls=[
+                        ScriptedToolCall(
+                            name="cockpit.prepare", arguments=body, call_id=f"retry-{i}"
+                        )
+                    ]
+                )
+                for i, body in enumerate((offline, other_input, plan, larger))
+            ]
+        )
+        script.turns.append(ScriptedTurn(text="Prepared."))
+        run_id = await composition.runs.submit("Prepare again.", session_id=invocation.session_id)
+        context = replace(
+            tool_context(), principal=composition.principal, session_id=invocation.session_id
+        )
+        inspect = RunInspectTool(composition.uow_factory)
+        args = {"operation": "run", "run_id": str(run_id)}
+        result = await inspect.execute(args, context)
+        assert result.structured
+        recent = result.structured["widget_preparations"]
+        assert [item["input_bytes"] for item in recent] == [32, 20, 20]
+        assert recent[1]["access_sha256"] != recent[2]["access_sha256"]
+        assert result.structured["more_widget_preparations"] is True
+        assert "equal" not in str(result.content)
+        assert "larger collection" not in str(result.content)
+        limited = replace(
+            context, principal=context.principal.model_copy(update={"scopes": {"run.read"}})
+        )
+        other = await inspect.execute(args, limited)
+        assert other.structured and "widget_preparations" not in other.structured

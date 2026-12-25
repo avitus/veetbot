@@ -19,9 +19,10 @@ from agent_core.domain.policies import (
     TrustLevel,
 )
 from agent_core.domain.runs import Run, RunKind
-from agent_core.domain.tools import ToolInvocationStatus
+from agent_core.domain.tools import ToolInvocation, ToolInvocationStatus
 from agent_core.ports.persistence import UnitOfWorkFactory
 
+INSTALL_SCOPES = frozenset({"cockpit.write", "jobs.write", "jobs.run", "schedule.write"})
 INSTALL_ARGUMENTS = {
     "type": "object",
     "properties": {
@@ -38,6 +39,20 @@ def installation_key(principal: Principal, preparation_id: UUID) -> str:
     return f"cockpit.install:{principal.tenant_id}:{principal.principal_id}:{preparation_id}"
 
 
+def ready_proposal(item: ToolInvocation, session_id: UUID) -> WidgetInstallation | None:
+    """Inspection and installation recognize the same private receipts."""
+    if (
+        item.session_id != session_id
+        or item.tool_name != "cockpit.prepare"
+        or item.status is not ToolInvocationStatus.SUCCEEDED
+        or item.structured_result is None
+        or item.structured_result.get("ready") is not True
+        or item.normalized_arguments is None
+    ):
+        return None
+    return WidgetInstallation.model_validate(item.normalized_arguments)
+
+
 async def prepared_installation(
     factory: UnitOfWorkFactory, principal: Principal, session_id: UUID, arguments: dict[str, Any]
 ) -> WidgetInstallation:
@@ -49,16 +64,10 @@ async def prepared_installation(
             raise ValueError("Prepare the installation in this conversation.")
         invocations = await uow.invocations.list_for_run(run.id, principal)
     for item in invocations:
-        if (
-            item.id == preparation_id
-            and item.session_id == session_id
-            and item.tool_name == "cockpit.prepare"
-            and item.status is ToolInvocationStatus.SUCCEEDED
-            and item.structured_result is not None
-            and item.structured_result.get("ready") is True
-            and item.normalized_arguments is not None
-        ):
-            return WidgetInstallation.model_validate(item.normalized_arguments)
+        if item.id == preparation_id:
+            plan = ready_proposal(item, session_id)
+            if plan is not None:
+                return plan
     raise ValueError("Select a successful cockpit.prepare result before installing.")
 
 

@@ -1998,11 +1998,22 @@ class ToolPipeline:
                 except ValueError:
                     pass
                 else:
-                    return {
+                    response: dict[str, Any] = {
                         "status": outcome.status.value,
                         "reason_code": outcome.reason_code,
                         "retryable": outcome.retryable,
                     }
+                    # Only the public, untrusted repair text that the tool
+                    # already returned. Never forward exception details.
+                    if name in {"job.manage", "cockpit.prepare"}:
+                        response["feedback"] = (
+                            item.content[1].text[:2000]
+                            if len(item.content) > 1
+                            and isinstance(item.content[1], TextPart)
+                            and item.trust is TrustLevel.EXTERNAL_UNTRUSTED
+                            else outcome.message
+                        )
+                    return response
             return {
                 "status": "failed",
                 "reason_code": "bridge.invalid_tool_result",

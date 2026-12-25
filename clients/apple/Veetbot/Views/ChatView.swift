@@ -1212,6 +1212,9 @@ private struct TimelineBubble: View {
     @State private var hovering = false
     @State private var hoverEnd: Task<Void, Never>?
     @State private var revealed = false
+    #if os(macOS)
+    @State private var progressActivation = 0
+    #endif
 
     var body: some View {
         bubble
@@ -1325,11 +1328,16 @@ private struct TimelineBubble: View {
                     if item.role == .assistant && !item.isStreaming {
                         let receipts = EditJobReceipt.find(in: text)
                         MarkdownContentView(text: text)
+                            // A selectable Mac text view can retain focus on
+                            // the activated link and swallow its next click.
+                            // Renew only this message's progress link view.
+                            .id(receipts.isEmpty ? 0 : progressActivation)
                             .environment(\.openURL, OpenURLAction { url in
                                 guard let inspectorReveal, receipts.contains(where: { $0.url == url }) else {
                                     return .systemAction
                                 }
                                 inspectorReveal.progress(url)
+                                progressActivation += 1
                                 return .handled
                             })
                         if !receipts.isEmpty {

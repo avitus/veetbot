@@ -10,6 +10,7 @@ from agent_core.application.authorization import require_scope
 from agent_core.application.cockpit import screen_names, screen_settings_values
 from agent_core.application.cockpit_installation import (
     INSTALL_ARGUMENTS,
+    INSTALL_SCOPES,
     installation_approval,
     installation_key,
     prepared_installation,
@@ -22,14 +23,15 @@ from agent_core.domain.errors import AgentCoreError, NotFoundError
 from agent_core.domain.events import ProcessEvent
 from agent_core.domain.jobs import JobGrant, JobProgram
 from agent_core.domain.policies import IdempotencyClass, RiskLevel, SideEffectClass, TrustLevel
-from agent_core.domain.tools import ToolExecutionContext, ToolResult, ToolSpec
-from agent_core.ports.cockpit import BuildScreen
+from agent_core.domain.tool_output import content_bytes
+from agent_core.domain.tools import ToolExecutionContext, ToolFailureKind, ToolResult, ToolSpec
+from agent_core.ports.cockpit import BuildScreen, WidgetBuildFailedError
 from agent_core.tools.cockpit import CockpitToolset, CockpitWidgetWriteTool, offers_widget_writes
+from agent_core.tools.cockpit import _failure as cockpit_failure
 from agent_core.tools.job_schedules import JobScheduleCreateTool
 from agent_core.tools.jobs import JobToolset, _failure, _ok
 
 INSTALL_TOOL_NAMES = ("cockpit.prepare", "cockpit.install")
-_INSTALL_SCOPES = {"cockpit.write", "jobs.write", "jobs.run", "schedule.write"}
 
 
 def _spec(name: str, description: str, schema: dict[str, Any], *, prepare: bool) -> ToolSpec:
@@ -45,7 +47,7 @@ def _spec(name: str, description: str, schema: dict[str, Any], *, prepare: bool)
         idempotency=IdempotencyClass.READ_ONLY
         if prepare
         else IdempotencyClass.CONDITIONALLY_IDEMPOTENT,
-        required_scopes=_INSTALL_SCOPES,
+        required_scopes=set(INSTALL_SCOPES),
         timeout_seconds=660,
         maximum_output_bytes=65536,
         allow_parallel=False,
@@ -73,16 +75,19 @@ class CockpitPrepareTool:
         jobs: JobToolset,
         schedule: JobScheduleCreateTool,
         operator_hosts: frozenset[str] | None = None,
+        *,
+        inline_output_bytes: int = 4096,
     ) -> None:
         """Bind existing publication and scheduling services with operator host limits."""
         self.cockpit = cockpit
         self.jobs = jobs
         self.schedule = schedule
         self.operator_hosts = operator_hosts
+        self._inline_bytes = min(inline_output_bytes, self.spec.maximum_output_bytes)
 
     async def _owner_chat(self, context: ToolExecutionContext) -> None:
         """Require every installation scope and an eligible interactive owner session."""
-        for scope in _INSTALL_SCOPES:
+        for scope in INSTALL_SCOPES:
             require_scope(context.principal, scope)
         async with self.cockpit.uow_factory() as uow:
             session = await uow.sessions.get(context.session_id, context.principal)
@@ -95,14 +100,35 @@ class CockpitPrepareTool:
             await self._owner_chat(context)
             plan = WidgetInstallation.model_validate(arguments)
             await self._check(plan, context)
-            return _ok(
-                {
-                    "ready": True,
-                    "preparation_run_id": str(context.run_id),
-                    "preparation_id": str(context.invocation_id),
-                    "summary": plan.summary(),
-                    "next": "Call cockpit.install with these IDs for one final approval.",
-                }
+            # Keep the receipt inline. The approval still resolves the exact
+            # inputs and access from the immutable invocation.
+            summary = plan.summary()
+            if plan.job is not None:
+                del summary["private_access"]["inputs"]
+                summary.update(plan.access_receipt())
+            receipt = {
+                "ready": True,
+                "preparation_run_id": str(context.run_id),
+                "preparation_id": str(context.invocation_id),
+                "summary": summary,
+                "next": "Call cockpit.install with these IDs for one final approval.",
+            }
+            result = _ok(receipt)
+            if plan.job is not None and len(content_bytes(result.content)) > self._inline_bytes:
+                del summary["private_access"]
+                summary["access_details_omitted"] = True
+                result = _ok(receipt)
+                if len(content_bytes(result.content)) > self._inline_bytes:
+                    # At the 1 KiB floor keep the selection evidence and IDs.
+                    del summary["public_code"], summary["refresh"]
+                    result = _ok(receipt)
+            return result
+        except WidgetBuildFailedError:
+            return cockpit_failure(
+                ToolFailureKind.UPSTREAM_ERROR,
+                "cockpit.build_unavailable",
+                "The builder did not return a verdict.",
+                retryable=True,
             )
         except (ValueError, SyntaxError, AgentCoreError) as exc:
             return _failure("cockpit.install_invalid", str(exc))
@@ -262,6 +288,13 @@ class CockpitInstallTool(CockpitPrepareTool):
                     )
             await context.mark_effect_sent()
             return await self._install(plan, context, key, approval.id)
+        except WidgetBuildFailedError:
+            return cockpit_failure(
+                ToolFailureKind.UPSTREAM_ERROR,
+                "cockpit.build_unavailable",
+                "The builder did not return a verdict.",
+                retryable=True,
+            )
         except (ValueError, KeyError, AgentCoreError) as exc:
             return _failure("cockpit.install_invalid", str(exc))
 

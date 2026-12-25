@@ -615,7 +615,14 @@ acquisition and never past the run's deadline, only while its run is running,
 queued to resume, or parked on its own approval (ADR-0127). The run worker that
 holds the lease runs this upkeep about once a minute. It renews a lease within
 five minutes of expiry and closes one whose run has ended, including a run
-cancelled while parked. Renewing an expired or revoked lease fails.
+cancelled while parked. Renewing an expired or revoked lease fails. The
+service rechecks expiry under the same lock that extends the deadline.
+When renewal extends a live lease after a successful operation, the service
+can save the idle browser's current session under its lease lock (ADR-0393).
+A sign-in interruption leaves the page ineligible. A capture that meets
+expiry or closure is discarded. A started write finishes before the close
+starts its page and capture timeout. The caller's answer deadline still
+applies, and a retry joins the same close. A checkpoint never confirms a close.
 
 Every navigate, observe, and act request authenticates the service caller and
 revalidates the complete lease tuple, expiry, revocation fence, allowed origins,
@@ -1000,8 +1007,38 @@ begin response is `Cache-Control: private, no-store`. The isolated service can
 refuse device begins by configuration, with
 `tool.browser.provider_unavailable`, without affecting remote ones.
 
-The client signs the user in inside its own app. It uses a web view with a
-non-persistent data store and its platform's default user agent, with no user
+The client signs the user in inside its own app. By default it uses a private,
+non-persistent store. An existing Kindle login can opt into a separate WebKit
+store on this device (ADR-0393). An open window loses the option to remember
+a login on revocation or when the latest profile list omits the login or
+changes its origins. Only the latest profile refresh on the current
+connection may reconcile bindings and publish the list. Sign-in checks
+wait for that refresh before selecting a login. Saving or forgetting a connection
+waits for registered removals before retiring the original transport,
+including when the address and credential stay the same. Forget closes chat
+and detaches the API client and remembered stores immediately. It attempts
+notification device revocation and cancellation of a known open hosted
+sign-in before deleting the saved token. Only after local deletion does
+Forget wait for outstanding remote sign-in starts and their cleanup on
+the original connection. A late profile cannot start a ceremony. A late ceremony is
+cancelled without publishing its link, and only a newly created, unused
+profile is removed. A subsequent list refresh is outside this wait.
+When a confirmed removal has
+already sent that cancellation, the original transport finishes the request
+and removal with its in-memory credential. Confirmed deletion
+removes the row immediately. The subsequent profile refresh runs separately
+so a slow list response cannot delay local credential deletion. During the change
+Remove is disabled. Confirmation registers removal immediately for the
+connection shown. A refused or unconfirmed removal keeps its retry notice
+in Settings until the owner dismisses it, even after the connection changes. Local Forget
+alone still allows a fresh opt-in.
+When removing a login, the client replaces
+the binding with a pending store identifier in the same preferences write.
+It retries interrupted erasure on launch. Only successful removal of the
+store retires its identifier because a closing window can still write data.
+Website access shows pending erasure independently of the hosted login list.
+It reports completion only after all bindings and pending stores are gone.
+Both modes use the platform's default user agent, with no user
 script, script message handler, or automation setting, so it reads nothing the
 user types. Top-level navigation stays on the profile's allowed origins. New
 windows, downloads, and other schemes are refused; subframes load as the site's
@@ -1016,9 +1053,10 @@ stays refused, and an existing profile's origins never change. When
 the user confirms, the client reads the store's cookies and keeps those whose
 domain is an allowed host or a parent of one. It reads `localStorage` of the
 allowed origins it visited in an isolated script world, and sends them once per ceremony with
-the confirmed page's URL. It then clears the store. It never persists or logs a
-cookie, storage value, or capability, never places one in durable or published
-client state, and never sends the handoff with its Veetbot API credential or to
+the confirmed page's URL. It then clears a private store. Only the opted-in
+Kindle store keeps website data, until forgotten or disconnected. The app never logs
+a cookie, storage value or capability, never copies one into preferences or
+published state, and never sends the handoff with its Veetbot API credential or to
 any address but the launch URL. A begin whose answer is lost, or that meets an
 open ceremony, is recovered once by cancelling the newest open ceremony and
 beginning again.
@@ -1309,7 +1347,8 @@ constraint admits the exact inert anchor placeholders listed in the ADR.
 On `https://read.amazon.com/notebook` alone, the worker and runtime read
 bylined book selectors in context. In an inert link, “A Report on” and
 “A … Account of” in a subtitle, “Among Friends” before a subtitle, a
-parenthesized publishing imprint and the given name Bill in a byline
+parenthesized publishing imprint, “Authorized Edition” or “Authorised Edition”
+in the title and the given name Bill in a byline
 describe the book. Every other word, label, dialog and target still goes
 through the consequence checks.
 The runtime also limits routed requests to GET and HEAD, blocks pings and
@@ -2724,8 +2763,12 @@ the clipping ancestors spends the row budget. If the walk runs out of visits,
 omit the unchecked article and set `row_scan_limit_reached`. Per-article text and
 link walks each inspect at most 256 nodes. Excerpts retain 256 characters and
 explicit truncation; incomplete or ambiguous link walks supply no link. Hidden,
-editable, nested-article and frame content is excluded. Links must be public
-HTTPS on the document origin, without credentials, query or fragment. They are
+editable, nested-article and frame content is excluded. The excerpt also
+omits the contents of `time` elements inside article anchors, even when
+the anchor loses its `href`. The separate timestamp-link scan still returns
+eligible URLs. Dates in prose outside anchors remain part of the excerpt.
+Links must use public HTTPS on the document origin and contain no credentials,
+query or fragment. They are
 resolved against the anchor's document base before checking the origin and
 comparing destinations. Visible timestamp links must agree on one eligible
 URL. A blank or rejected destination, including an empty query or fragment,
@@ -2746,7 +2789,9 @@ first call also acquires and verifies the signed-in browser, which can leave the
 page load too little of its allowance. A repeat joins the browser the call
 before it was starting (ADR-0387). Exhausted startup recovery stays final.
 The empty home shell cannot complete collection. Only an extraction with no
-usable excerpts can spend an empty-window retry. A linked post counts as
+usable excerpts can spend an empty-window retry. A window of timestamp links
+alone uses this retry while post bodies load. Changing the age label on an
+unlinked article cannot make the same excerpt new. A linked post counts as
 progress only when its post ID is new, even if its timestamp or text changes.
 An unlinked article (an ad, or an incomplete or ambiguous link walk) can
 justify scrolling past it when its excerpt has not appeared before. Retain

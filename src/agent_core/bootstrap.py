@@ -4081,10 +4081,14 @@ async def _compose(
         registry.register(MCPJobRunTool(job_toolset))
         if integration_secrets is not None:
             registry.register(MCPStoredKeyJobRunTool(job_toolset))
-    registry.register(RunInspectTool(uow_factory, legacy=True))
+    registry.register(
+        RunInspectTool(uow_factory, legacy=True, inline_output_bytes=inline_output_bytes)
+    )
     registry.register(
         RunInspectTool(
-            uow_factory, code_release=settings.release_id if settings.code_tools_enabled else None
+            uow_factory,
+            code_release=settings.release_id if settings.code_tools_enabled else None,
+            inline_output_bytes=inline_output_bytes,
         )
     )
     if settings.code_tools_enabled and settings.code_source_root is not None:
@@ -4293,6 +4297,7 @@ async def _compose(
                             uow_factory=uow_factory,
                         ),
                         settings.jobs_allowed_hosts,
+                        inline_output_bytes=inline_output_bytes,
                     )
                 )
         registry.register(SchedulePauseTool(schedule_service))
@@ -8013,10 +8018,34 @@ async def build(
             "each with key and fields. Submit the write so the tool can collect any required "
             "approval. Use records.read_table to find existing catalogs or read back saved rows. "
             "Verify the write before reporting counts. Keep missing source fields unknown."
-            if {"records.read_table", "records.write_table"}.issubset(agent_tools)
+            if set(project_table_tools).issubset(agent_tools)
             else ""
         )
         + (CODE_MODE_AGENT_INSTRUCTIONS if SANDBOX_RUN_CODE_TOOL_NAME in agent_tools else "")
+        + (
+            " For a collection widget, page once and reuse the rows. Saved jobs cannot call "
+            "records.read_table. Keep the complete script tool request under 63 KiB, "
+            "including files and private inputs. Test the declared feed in a trial. "
+            "Print preparation IDs, access_sha256 and record counts. If interrupted, check "
+            "run.inspect for widget_preparations. Compare the access digest and intended "
+            "proposal before calling cockpit.install directly. Prepare again if missing "
+            "or uncertain. Distinguish a sample from the full collection "
+            "and report only the counts actually submitted."
+            if {SANDBOX_RUN_CODE_TOOL_NAME, RUN_INSPECT_TOOL_NAME, *INSTALL_TOOL_NAMES}.issubset(
+                agent_tools
+            )
+            else ""
+        )
+        + (
+            " One exception to direct changes applies to requested private imports. "
+            "Save new rows as you collect them in the same script with "
+            "tools.call('records.write_table', {'table': name, 'rows': rows}). "
+            "Use stable keys and batches of at most 300 rows under 60 KiB encoded. "
+            "For Kindle highlights use kindle_highlights with book and quote fields. "
+            "Check saved counts and read back progress before resuming. Scratch files can expire."
+            if {SANDBOX_RUN_CODE_TOOL_NAME, *project_table_tools}.issubset(agent_tools)
+            else ""
+        )
         + (
             " For a highlight reel, submit the brief once to mcp.final_cut.highlight_reel. "
             "The paired Mac handles its configured footage catalog, editorial sequence and "

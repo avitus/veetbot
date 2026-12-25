@@ -318,6 +318,16 @@ TOOL_MESSAGES: dict[str, str] = {
         "An argument has an invalid shape or value; check the observed time or window "
         "edge format and the component names."
     ),
+    "sandbox.bridge_interrupted": (
+        "The script lost its connection after starting tool calls. Inspect the run before "
+        "repeating any work. Completed calls may have taken effect."
+    ),
+    "job.invalid_request": (
+        "Check the job diagnostic and correct the manifest, inputs or program before retrying."
+    ),
+    "cockpit.install_invalid": (
+        "Check the widget and collector diagnostics. Correct the proposal and prepare it again."
+    ),
     "cockpit.not_found": (
         "No such Cockpit widget or feed. Call cockpit.read with list_widgets or list_feeds."
     ),

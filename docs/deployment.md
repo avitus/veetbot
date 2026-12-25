@@ -790,6 +790,30 @@ compatibility for an older peer: a rollback past the release that changed that
 contract must restore both, since authenticated browsing fails while they
 differ.
 
+**Stalled browser saves.** A live checkpoint serializes with page work and
+teardown (ADR-0393). Renewal waits up to two seconds for the checkpoint and
+close answers within 25 seconds. Neither deadline cancels an admitted write.
+If `browser_lease_close_stalled` reports the checkpoint phase, check the
+profile service's storage and restore write progress. The profile stays
+reserved to prevent an old write from overwriting a successor. Retry the
+close after storage recovers. Repeated closes join the same operation.
+The filesystem lock covers the entire profile store. A stalled save can
+also delay validation and revocation for other logins on that store, even
+before the revocation is recorded. Treat a timed-out revocation as
+unconfirmed. Restore storage progress, retry revocation and verify the
+revoked status. Keep the store lock and staging files intact.
+
+**Apple client downgrade.** Before installing a build that predates
+**Remember on this device**, close sign-in windows and use **Forget on this
+device** for each remembered Kindle login. In **Settings → Website access**,
+wait for confirmation that removal of remembered Kindle data is complete.
+If removal is pending, close sign-in windows and relaunch the current
+build to retry WebKit cleanup. Keep that build until removal is confirmed.
+An older build cannot finish erasing a
+detached store or offer Forget. If the device was downgraded with data
+intact, run an updated build again to resume cleanup. Server rollback alone
+does not clear device data.
+
 The reviewed morning X briefing has a separate default-off application switch,
 `BROWSER_FEED_WORKFLOW_ENABLED=1` (ADR-0176). Before enabling it in the application
 environment shared by all roles, deploy matching application and browser-service
