@@ -36,7 +36,8 @@ import Testing
             default: return nil
             }
         }
-        let model = try await configuredModel(server, installation: UUID().uuidString)
+        let tokens = InMemoryTokenStore()
+        let model = try await configuredModel(server, tokens: tokens, installation: UUID().uuidString)
         let route = stage == "profile" ? create : begin
         let pending = server.hold(route), revoking = server.hold(devices)
         defer { pending.open(); revoking.open() }
@@ -52,7 +53,11 @@ import Testing
         try #require(await server.arrival(of: devices))
         if devicesFirst {
             revoking.open()
-            try await Task.sleep(for: .milliseconds(100))
+            for _ in 0..<100 {
+                if await tokens.readToken() == nil { break }
+                try await Task.sleep(nanoseconds: 10_000_000)
+            }
+            #expect(await tokens.readToken() == nil)
             #expect(model.isChangingConnection)
         }
         pending.open()

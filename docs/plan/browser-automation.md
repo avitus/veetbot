@@ -1018,9 +1018,9 @@ waits for registered removals before retiring the original transport,
 including when the address and credential stay the same. Forget closes chat
 and detaches the API client and remembered stores immediately. It attempts
 notification device revocation and cancellation of a known open hosted
-sign-in before deleting the saved token. Forget waits for outstanding
-remote sign-in starts so their replies can be cleaned up on the original
-connection. A late profile cannot start a ceremony. A late ceremony is
+sign-in before deleting the saved token. Only after local deletion does
+Forget wait for outstanding remote sign-in starts and their cleanup on
+the original connection. A late profile cannot start a ceremony. A late ceremony is
 cancelled without publishing its link, and only a newly created, unused
 profile is removed. A subsequent list refresh is outside this wait.
 When a confirmed removal has

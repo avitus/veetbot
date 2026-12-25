@@ -618,11 +618,6 @@ public final class ChatViewModel: ObservableObject {
                 revokeError = error
             }
         }
-        // Admission is closed. Keep the original transport until every
-        // pending start has accounted for its reply, including late IDs.
-        if !websiteStarts.isEmpty {
-            await withCheckedContinuation { websiteStartsDrained = $0 }
-        }
         // A process exit after deleting the token can strand a hosted
         // sign-in. Attempt cancellation while the connection is recoverable.
         await abandonWebsiteAuthenticationCeremony(using: retiring)
@@ -631,6 +626,11 @@ public final class ChatViewModel: ObservableObject {
             try await tokenStore.deleteToken()
         } catch {
             tokenDeletionError = error
+        }
+        // A start without a published ceremony only needs the retiring
+        // transport for its reply and cleanup, never the saved credential.
+        if !websiteStarts.isEmpty {
+            await withCheckedContinuation { websiteStartsDrained = $0 }
         }
         await finishWebsiteCleanup()
         connectionGeneration = UUID()
