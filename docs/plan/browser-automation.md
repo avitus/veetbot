@@ -1017,9 +1017,10 @@ wait for that refresh before selecting a login. Saving or forgetting a connectio
 waits for registered removals before retiring the original transport,
 including when the address and credential stay the same. Forget closes chat
 and detaches the API client and remembered stores immediately. It attempts
-notification device revocation before deleting the saved token, independently
-of WebKit and hosted login cleanup. The original transport finishes accepted
-removals with its in-memory credential. Confirmed deletion
+notification device revocation and cancellation of a known open hosted
+sign-in before deleting the saved token. When a confirmed removal has
+already sent that cancellation, the original transport finishes the request
+and removal with its in-memory credential. Confirmed deletion
 removes the row immediately. The subsequent profile refresh runs separately
 so a slow list response cannot delay local credential deletion. During the change
 Remove is disabled. Confirmation registers removal immediately for the

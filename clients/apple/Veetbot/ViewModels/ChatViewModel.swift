@@ -270,6 +270,7 @@ public final class ChatViewModel: ObservableObject {
     /// began the attempt is being replaced.
     private var closedDuringDeviceSignInID: UUID?
     private var deviceSignInCleanupTasks: [UUID: Task<Void, Never>] = [:]
+    private var ceremoniesBeingCancelledByRemoval: Set<UUID> = []
     private var deviceSignInConnectionChanges = 0
     var notificationAttention = NotificationAttentionCoordinator(store: SystemDeliveredNotificationStore())
     @Published var notificationSyncActive = false
@@ -586,6 +587,7 @@ public final class ChatViewModel: ObservableObject {
         // Invalidate an open handoff now. Retain the created profile and
         // remote ceremony for cleanup through the original transport.
         deviceSignInRequest = nil
+        websiteAuthenticationLaunchURL = nil
         deviceSignInConnectionChanges += 1
         defer { deviceSignInConnectionChanges -= 1 }
         selectionRequestID = nil
@@ -614,6 +616,9 @@ public final class ChatViewModel: ObservableObject {
                 revokeError = error
             }
         }
+        // A process exit after deleting the token can strand a hosted
+        // sign-in. Attempt cancellation while the connection is recoverable.
+        await abandonWebsiteAuthenticationCeremony(using: retiring)
         var tokenDeletionError: Error?
         do {
             try await tokenStore.deleteToken()
@@ -622,6 +627,7 @@ public final class ChatViewModel: ObservableObject {
         }
         await finishWebsiteCleanup()
         connectionGeneration = UUID()
+        // An outstanding begin may have returned during cleanup.
         await abandonWebsiteAuthenticationCeremony(using: retiring)
         await retiring?.transport.retire()
         await erasure.value
@@ -3340,7 +3346,12 @@ public final class ChatViewModel: ObservableObject {
                 authentication.profileID == profileID,
                 !authentication.status.isTerminal
             {
+                ceremoniesBeingCancelledByRemoval.insert(authentication.id)
+                defer { ceremoniesBeingCancelledByRemoval.remove(authentication.id) }
                 _ = try await api.cancelBrowserAuthentication(authentication.id)
+                if browserAuthentication?.id == authentication.id {
+                    clearWebsiteAuthenticationState()
+                }
             }
             guard generation == connectionGeneration else { return }
             _ = try await api.revokeBrowserProfile(profileID)
@@ -3449,13 +3460,18 @@ public final class ChatViewModel: ObservableObject {
         // removed here, under the credential that created it.
         closedDuringDeviceSignInID = nil
         guard let api else { return }
+        // A confirmed removal may already have sent this cancellation.
+        // It retains the transport and reports any failure in Settings.
+        if let ceremony, !ceremony.status.isTerminal,
+            !ceremoniesBeingCancelledByRemoval.contains(ceremony.id)
+        {
+            _ = try? await api.cancelBrowserAuthentication(ceremony.id)
+        }
         if let createdByDeviceSignIn {
             _ = await discardUnusedBrowserProfile(
                 using: api, profileID: createdByDeviceSignIn, authenticationID: nil
             )
         }
-        guard let ceremony, !ceremony.status.isTerminal else { return }
-        _ = try? await api.cancelBrowserAuthentication(ceremony.id)
     }
 
     /// Forgets the in-flight ceremony and its one-time launch capability.

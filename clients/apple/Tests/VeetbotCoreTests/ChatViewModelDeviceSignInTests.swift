@@ -115,6 +115,35 @@ import Testing
     }
 
     @Test
+    func forgetCancelsAnOpenHostedSignInBeforeDeletingTheSavedToken() async throws {
+        let id = UUID(), ceremony = UUID()
+        let cancel = "POST veetbot.test /v1/browser-authentication-ceremonies/\(ceremony.uuidString)/cancel"
+        let server = DeviceFlowServer { request in
+            switch Self.route(request) {
+            case "POST veetbot.test /v1/browser-profiles/\(id.uuidString)/authentication-ceremonies":
+                return (201, Self.ceremony(ceremony, profileID: id, launch: true, remote: true))
+            case cancel: return (200, Self.ceremony(ceremony, profileID: id, status: "cancelled"))
+            case "GET veetbot.test /v1/browser-profiles": return (200, Self.emptyPage)
+            default: return nil
+            }
+        }
+        let tokens = InMemoryTokenStore()
+        let model = try await configuredModel(server, tokens: tokens)
+        let request = try #require(model.beginDeviceSignIn(profile: Self.profileView(id)))
+        _ = try #require(await model.switchDeviceSignInToRemoteBrowser(request))
+        let held = server.hold(cancel)
+        defer { held.open() }
+        let forgetting = Task { await model.forgetCredentials() }
+        try #require(await server.arrival(of: cancel))
+        #expect(model.websiteAuthenticationLaunchURL == nil)
+        #expect(await tokens.readToken() == "test-token")
+        held.open()
+        #expect(await forgetting.value)
+        #expect(await tokens.readToken() == nil)
+        #expect(server.routes.filter { $0 == cancel }.count == 1)
+    }
+
+    @Test
     func forgettingCredentialsFinishesRemovalAfterCancellingAnOpenCeremony() async throws {
         let id = UUID(), ceremony = UUID()
         let cancel = "POST veetbot.test /v1/browser-authentication-ceremonies/\(ceremony.uuidString)/cancel"
@@ -152,6 +181,7 @@ import Testing
         await removal.value
         #expect(await forgetting.value)
         #expect(server.entry(of: revoke)?.authorization == "Bearer test-token")
+        #expect(server.routes.filter { $0 == cancel }.count == 1)
         #expect(!model.removalRefused)
     }
 
