@@ -688,3 +688,46 @@ async def test_execution_service_rejects_malformed_operation_payloads(
 
     with pytest.raises(ExecutionRejected, match=rf"field {field} is invalid"):
         await client._call(operation, payload)
+
+
+async def test_timeout_frame_survives_a_late_bridge_callback(socket_dir: Path) -> None:
+    """The service can end the script while its last tool is still finishing."""
+    socket_path = socket_dir / "late.sock"
+    closed = asyncio.Event()
+    calls = []
+
+    async def expire(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        await service_adapter._read_frame(reader)
+        await service_adapter._write_frame(
+            writer,
+            {
+                "kind": "callback",
+                "id": 1,
+                "callback": "bridge",
+                "payload": service_adapter._encode(b"prepare"),
+            },
+        )
+        await service_adapter._write_frame(
+            writer,
+            {
+                "kind": "response",
+                "ok": True,
+                "payload": service_adapter._encode({"timed_out": True}),
+            },
+        )
+        writer.close()
+        await writer.wait_closed()
+        closed.set()
+
+    async def complete(name: str, value: object) -> object:
+        calls.append((name, value))
+        await closed.wait()
+        await asyncio.sleep(0)
+        return b"prepared"
+
+    async with await asyncio.start_unix_server(expire, path=str(socket_path)):
+        result = await asyncio.wait_for(
+            ExecutionServiceClient(socket_path)._call("execute_with_bridge", {}, complete), 5
+        )
+    assert result == {"timed_out": True}
+    assert calls == [("bridge", b"prepare")]

@@ -111,8 +111,10 @@ class JobExecution:
         grant_id: UUID | None = None,
     ) -> JobResult:
         """Preview supplied source offline or under an existing grant without live feed writes."""
-        access = JobAccess(inputs, {})
-        if grant_id is not None:
+        if grant_id is None:
+            # The broker validates these declared feeds in preview mode only.
+            access = JobAccess(inputs, {}, feeds=manifest.feeds)
+        else:
             if slug is None:
                 raise JobBrokerError("job.grant_missing")
             async with self.uow_factory() as uow:

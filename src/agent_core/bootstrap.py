@@ -8017,6 +8017,19 @@ async def build(
         )
         + (CODE_MODE_AGENT_INSTRUCTIONS if SANDBOX_RUN_CODE_TOOL_NAME in agent_tools else "")
         + (
+            " For a collection widget, page once and reuse the rows. Saved jobs cannot call "
+            "records.read_table. Keep the complete script tool request under 63 KiB, "
+            "including files and private inputs. Test the declared feed in a trial. "
+            "Print preparation IDs and record counts. If interrupted, check run.inspect "
+            "for widget_preparations before rebuilding. Match the intended proposal and "
+            "call cockpit.install directly. Distinguish a sample from the full collection "
+            "and report only the counts actually submitted."
+            if {SANDBOX_RUN_CODE_TOOL_NAME, RUN_INSPECT_TOOL_NAME, *INSTALL_TOOL_NAMES}.issubset(
+                agent_tools
+            )
+            else ""
+        )
+        + (
             " One exception to direct changes applies to requested private imports. "
             "Save new rows as you collect them in the same script with "
             "tools.call('records.write_table', {'table': name, 'rows': rows}). "

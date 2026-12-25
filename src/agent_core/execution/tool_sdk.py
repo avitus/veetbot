@@ -28,8 +28,12 @@ _UNCOUNTED = frozenset(
 class ToolCallError(RuntimeError):
     """A bridged tool call did not succeed; the fields are the bridge's outcome."""
 
-    def __init__(self, status: str, reason_code: str, *, retryable: bool = False) -> None:
-        super().__init__(f"{status}: {reason_code}")
+    def __init__(
+        self, status: str, reason_code: str, *, retryable: bool = False, feedback: str = ""
+    ) -> None:
+        self.feedback = feedback[:2000]
+        suffix = f" — {self.feedback}" if self.feedback else ""
+        super().__init__(f"{status}: {reason_code}{suffix}")
         self.status = status
         self.reason_code = reason_code
         self.retryable = retryable
@@ -81,8 +85,13 @@ class Tools:
             separators=(",", ":"),
         ).encode()
         # Leave room for the relay's token and the newline in the existing frame.
-        if len(encoded) > _MESSAGE_BYTES - 1024:
-            raise ValueError("Tool arguments exceed the bridge message limit.")
+        limit = _MESSAGE_BYTES - 1024
+        if len(encoded) > limit:
+            raise ValueError(
+                f"{name[:100]} request uses {len(encoded)} bytes. The bridge message limit is "
+                f"{limit} bytes including the tool name and all arguments. "
+                "Reduce the request before retrying. Nothing was sent."
+            )
         path = os.environ.get("AGENT_TOOL_BRIDGE_SOCKET")
         if not path:
             raise ToolCallError("unavailable", "bridge.unavailable")
@@ -102,6 +111,7 @@ class Tools:
                 str(status or "failed")[:64],
                 str(outcome.get("reason_code") or "bridge.failed")[:200],
                 retryable=outcome.get("retryable") is True,
+                feedback=outcome["feedback"] if isinstance(outcome.get("feedback"), str) else "",
             )
         return _value(outcome.get("result"))
 

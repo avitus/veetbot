@@ -784,3 +784,91 @@ def test_script_tool_explains_workspace_loss_on_approval_replay() -> None:
     assert "Rebuild scratch files in Python" in summary.text
     assert "replay results only" in spec.description
     assert "Rebuild scratch files in Python" in spec.description
+
+
+async def test_script_receives_bounded_widget_repair_feedback(tmp_path: Path) -> None:
+    from agent_core.domain.tools import ToolFailure
+
+    class Rejected(_Probe):
+        async def execute(
+            self, arguments: dict[str, Any], context: ToolExecutionContext
+        ) -> ToolResult:
+            return ToolResult(
+                ok=False,
+                content=[],
+                failure=ToolFailure(
+                    kind=ToolFailureKind.INVALID_ARGUMENTS,
+                    reason_code="cockpit.install_invalid",
+                    detail="private implementation detail",
+                    external_text="Missing feed declaration.",
+                    retryable=False,
+                ),
+            )
+
+    script, _ = await _bridged(tmp_path, [Rejected(_spec("cockpit.prepare"))], ["cockpit.prepare"])
+
+    async def dispatch(*args: Any) -> dict[str, Any]:
+        return script.responses[0]
+
+    session = ProgrammaticBridgeSession(script_hash="a" * 64, token="test", dispatch=dispatch)
+    frame = await session.handle(
+        b'{"call":"cockpit.prepare","arguments":{},"ordinal":0,"token":"test"}'
+    )
+    exit_code, stdout, _, _ = await _run_script(
+        "try: tools.cockpit.prepare()\nexcept ToolCallError as e: print(e)", [json.loads(frame)]
+    )
+    assert exit_code == 0
+    assert "Missing feed declaration." in stdout
+    assert "private implementation detail" not in stdout
+
+
+async def test_lost_bridge_reply_points_to_inspection_without_replaying() -> None:
+    from agent_core.domain.errors import ExecutionUnavailable
+
+    class LostReply(_Manager):
+        async def execute_for(self, *args: Any, **kwargs: Any) -> ExecutionResult:
+            await super().execute_for(*args, **kwargs)
+            raise ExecutionUnavailable("connection closed")
+
+    async def dispatch(*args: Any) -> dict[str, Any]:
+        return _text_result("private bridged result")
+
+    manager = LostReply([("cockpit.prepare", {})])
+    tool = SandboxRunCodeTool(cast(Any, manager))
+    context = _context(dispatch)
+    result = await tool.execute({"code": "print(tools.cockpit.prepare())"}, context)
+    assert result.failure and not result.failure.retryable
+    assert "run.inspect" in str(result.failure.external_text)
+    assert str(context.run_id) in str(result.failure.external_text)
+    assert "private bridged result" not in str(result.failure)
+    assert len(manager.responses) == 1
+
+
+async def test_timeout_after_preparation_shows_recovery_without_exposing_the_result() -> None:
+    from agent_core.domain.execution import KillReason
+
+    class TimedOut(_Manager):
+        async def execute_for(self, *args: Any, **kwargs: Any) -> ExecutionResult:
+            result = await super().execute_for(*args, **kwargs)
+            return replace(
+                result, stdout=b"", exit_code=None, timed_out=True, killed_by=KillReason.TIMEOUT
+            )
+
+    async def dispatch(*args: Any) -> dict[str, Any]:
+        return _text_result("private bridged result")
+
+    manager = TimedOut([("cockpit.prepare", {})])
+    context = _context(dispatch)
+    tool = SandboxRunCodeTool(cast(Any, manager))
+    result = await tool.execute({"code": "tools.cockpit.prepare()"}, context)
+    assert result.structured and result.structured["timed_out"]
+    assert "run.inspect" in str(result.content) and str(context.run_id) in str(result.content)
+    assert "private bridged result" not in str(result)
+
+
+async def test_oversized_bridge_request_explains_the_wire_budget_before_dispatch() -> None:
+    exit_code, stdout, _, calls = await _run_script(
+        "try: tools.cockpit.prepare(files={'x':'a'*65000})\nexcept ValueError as e: print(e)", []
+    )
+    assert exit_code == 0 and calls == []
+    assert "64512" in stdout and "bytes" in stdout and "cockpit.prepare" in stdout

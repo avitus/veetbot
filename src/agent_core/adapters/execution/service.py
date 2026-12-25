@@ -332,44 +332,40 @@ class ExecutionServiceClient:
                     writer,
                     {"kind": "request", "operation": operation, "payload": _encode(payload)},
                 )
-                while True:
-                    frame = await _read_frame(reader)
-                    kind = frame.get("kind")
-                    if kind == "callback":
-                        if callback is None:
-                            raise ExecutionRejected("execution service sent an unexpected callback")
-                        callback_id = frame.get("id")
+                frame = await _read_frame(reader)
+                while frame.get("kind") == "callback":
+                    if callback is None:
+                        raise ExecutionRejected("execution service sent an unexpected callback")
+                    # The command can expire while a bridged tool finishes.
+                    # Receive the service's terminal frame before a late write
+                    # to its closed socket can discard the buffered verdict.
+                    incoming = asyncio.create_task(_read_frame(reader))
+                    try:
+                        reply: dict[str, object] = {
+                            "kind": "callback_response",
+                            "id": frame.get("id"),
+                        }
                         try:
-                            callback_result = await callback(
+                            result = await callback(
                                 str(frame.get("callback")), _decode(frame.get("payload"))
                             )
                         except Exception as exc:
-                            await _write_frame(
-                                writer,
-                                {
-                                    "kind": "callback_response",
-                                    "id": callback_id,
-                                    "ok": False,
-                                    "error_type": type(exc).__name__,
-                                    "message": str(exc),
-                                },
-                            )
+                            reply.update(ok=False, error_type=type(exc).__name__, message=str(exc))
                         else:
-                            await _write_frame(
-                                writer,
-                                {
-                                    "kind": "callback_response",
-                                    "id": callback_id,
-                                    "ok": True,
-                                    "payload": _encode(callback_result),
-                                },
-                            )
-                        continue
-                    if kind != "response":
-                        raise ExecutionUnavailable("execution service returned an invalid frame")
-                    if not frame.get("ok"):
-                        _raise_remote(frame)
-                    return _decode(frame.get("payload"))
+                            reply.update(ok=True, payload=_encode(result))
+                        if incoming.done():
+                            frame = incoming.result()
+                            break
+                        await _write_frame(writer, reply)
+                        frame = await incoming
+                    finally:
+                        incoming.cancel()
+                        await asyncio.gather(incoming, return_exceptions=True)
+                if frame.get("kind") != "response":
+                    raise ExecutionUnavailable("execution service returned an invalid frame")
+                if not frame.get("ok"):
+                    _raise_remote(frame)
+                return _decode(frame.get("payload"))
         except TimeoutError as exc:
             raise ExecutionUnavailable("execution service request timed out") from exc
         except (asyncio.IncompleteReadError, ConnectionError, json.JSONDecodeError) as exc:

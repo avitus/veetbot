@@ -3062,6 +3062,17 @@ parsed value. Every other status raises `ToolCallError` with `status`,
 `reason_code` and `retryable`. An uncaught exception prints a traceback to
 standard error and the script exits nonzero.
 
+For `job.manage` and `cockpit.prepare`, the exception also carries up to
+2,000 characters of untrusted repair feedback already available to the caller.
+The SDK checks the encoded request against its 63 KiB allowance before dispatch.
+The remaining 1 KiB of the frame is reserved for the relay.
+
+The execution client reads the next frame while a callback finishes so a
+timeout can still reach the caller if the sandbox exits during the call.
+After a timeout or lost connection following tool dispatch, the script tool
+points to the run for inspection. It neither repeats the call nor includes
+the inner result in the conversation.
+
 ### What a script can reach
 
 A script reaches a tool by its own name when the run pins it, whether the

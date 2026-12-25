@@ -117,7 +117,7 @@ class ProgrammaticBridgeSession:
                 "reason_code": "bridge.approval_hold_expired",
                 "retryable": False,
             }
-        allowed = {"status", "result", "reason_code", "retryable"}
+        allowed = {"status", "result", "reason_code", "retryable", "feedback"}
         filtered = {key: value for key, value in response.items() if key in allowed}
         return json.dumps(filtered, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
 

@@ -30,6 +30,11 @@ class WidgetInstallation(BaseModel):
     expected_revision: UUID | None = None
     job: InstallationJob | None = None
 
+    @property
+    def input_bytes(self) -> int | None:
+        """Use the same JSON size as the private job input limit."""
+        return len(json.dumps(self.job.access.inputs).encode()) if self.job else None
+
     def summary(self) -> dict[str, Any]:
         """Show every proposed effect without putting source code on the approval card."""
         body: dict[str, Any] = {

@@ -10,6 +10,7 @@ from copy import deepcopy
 from typing import Any
 from uuid import UUID
 
+from agent_core.application.cockpit_installation import INSTALL_SCOPES, ready_proposal
 from agent_core.domain.code import RUN_INSPECT_TOOL_NAME
 from agent_core.domain.errors import NotFoundError
 from agent_core.domain.events import EventEnvelope
@@ -378,11 +379,33 @@ class RunInspectTool:
     ) -> ToolResult:
         """One run's status, failure and paged timed event timeline."""
         principal = context.principal
+        preparations = []
         async with self._uow_factory() as uow:
             run = await uow.runs.get(run_id, principal)
             events = await uow.events.list_after(
                 run.session_id, after_sequence, principal, run_id=run_id, limit=_PAGE_EVENTS + 1
             )
+            if (
+                not after_sequence
+                and run.session_id == context.session_id
+                and context.run_kind == "interactive"
+                and principal.scopes >= INSTALL_SCOPES
+            ):
+                for item in reversed(await uow.invocations.list_for_run(run_id, principal)):
+                    plan = ready_proposal(item, context.session_id)
+                    if plan is None:
+                        continue
+                    preparations.append(
+                        {
+                            "preparation_run_id": str(run_id),
+                            "preparation_id": str(item.id),
+                            "widget": plan.slug,
+                            "collector": plan.job.slug if plan.job else None,
+                            "input_bytes": plan.input_bytes,
+                        }
+                    )
+                    if len(preparations) == 3:
+                        break
         failure: dict[str, Any] | None = None
         untrusted = False
         if run.failure is not None:
@@ -395,12 +418,14 @@ class RunInspectTool:
             untrusted = (
                 _code(run) is None and run.failure.error_class not in _PLATFORM_ERROR_CLASSES
             )
-        header = {
+        header: dict[str, Any] = {
             "status": run.status.value,
             "seconds": _seconds(run),
             "steps": run.step_count,
             "failure": failure,
         }
+        if preparations:
+            header["widget_preparations"] = preparations
         lines: list[str] = []
         size = len(json.dumps(header).encode())
         next_after: int | None = None

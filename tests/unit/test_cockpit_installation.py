@@ -395,3 +395,127 @@ async def test_installation_retry_rechecks_constraints_before_creating_component
                 == []
             )
         assert (await composition.schedules.list(composition.principal, 10, None)).items == []
+
+
+async def test_preparation_receipt_stays_small_and_recoverable_in_its_chat() -> None:
+    from agent_core.tools.run_inspect import RunInspectTool
+
+    async with prepared() as (composition, _, invocation, _, _):
+        context = replace(
+            tool_context(),
+            principal=composition.principal,
+            session_id=invocation.session_id,
+            run_id=invocation.run_id,
+        )
+        inspect = RunInspectTool(composition.uow_factory)
+        args = {"operation": "run", "run_id": str(invocation.run_id)}
+        result = await inspect.execute(args, context)
+        assert result.structured and result.structured.get("widget_preparations") == [
+            {
+                **reference(invocation),
+                "widget": "weather",
+                "collector": "count-items",
+                "input_bytes": 27,
+            }
+        ]
+        assert "private-repo" not in str(result.content)
+        other = await inspect.execute(args, replace(context, session_id=UUID(int=991)))
+        assert other.structured and "widget_preparations" not in other.structured
+
+
+async def test_large_collector_inputs_do_not_overflow_the_preparation_receipt() -> None:
+    async with prepared() as (composition, _, invocation, builder, screen):
+        context = replace(
+            tool_context(),
+            principal=composition.principal,
+            tenant_id=composition.principal.tenant_id,
+            session_id=invocation.session_id,
+            run_id=invocation.run_id,
+        )
+        plan = proposal()
+        private = "private-repo" * 5000
+        plan["job"]["access"]["inputs"]["items"] = [private]
+        prepare = composition.tool_pipeline._registry.get("cockpit.prepare")
+        result = await prepare.execute(plan, context)
+        assert result.ok and result.structured["ready"]
+        assert (
+            private in screen.seen[-1].settings_values
+            and private in builder.screens[-1].settings_values
+        )
+        assert len(str(result.content)) < 4096
+        assert "private-repo" not in str(result.structured)
+
+
+async def test_builder_outage_during_preparation_reports_retryable_verdict(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from agent_core.ports.cockpit import WidgetBuildFailedError
+
+    async def broken(*args: Any, **kwargs: Any) -> None:
+        raise WidgetBuildFailedError("private build detail")
+
+    monkeypatch.setattr(ScriptedBuilder, "build", broken)
+    async with prepared() as (_, _, invocation, _, _):
+        assert invocation.outcome.reason_code == "cockpit.build_unavailable"
+        assert invocation.outcome.retryable
+        assert "private build detail" not in str(invocation.result_item)
+
+
+async def test_widget_script_guidance_limits_repeated_reads_and_partial_claims() -> None:
+    async with build(
+        settings=replace(
+            memory_settings(),
+            jobs_enabled=True,
+            cockpit_enabled=True,
+            code_mode_enabled=True,
+            schedule_api_enabled=True,
+            schedule_worker_enabled=True,
+        ),
+        enabled_tools=["sandbox.run_code", "cockpit.prepare", "cockpit.install", "run.inspect"],
+        script=FakeModelScript(turns=[ScriptedTurn(text="Ready.")]),
+    ) as app:
+        run = await app.runs.get(await app.runs.submit("Hello."))
+        async with app.uow_factory() as uow:
+            agent = await uow.agents.get_version(run.agent_id, run.agent_version)
+        assert "widget_preparations" in agent.instructions
+        assert "page once" in agent.instructions
+        assert "sample" in agent.instructions
+
+
+async def test_recovery_distinguishes_different_collections_for_the_same_widget() -> None:
+    from agent_core.tools.run_inspect import RunInspectTool
+
+    async with prepared() as (composition, script, invocation, _, _):
+        plan = proposal()
+        plan["job"]["access"]["inputs"]["items"] = ["small"]
+        larger = proposal()
+        larger["job"]["access"]["inputs"]["items"] = ["larger collection"]
+        script.turns.extend(
+            [
+                ScriptedTurn(
+                    tool_calls=[
+                        ScriptedToolCall(
+                            name="cockpit.prepare", arguments=body, call_id=f"retry-{i}"
+                        )
+                    ]
+                )
+                for i, body in enumerate((plan, larger))
+            ]
+        )
+        script.turns.append(ScriptedTurn(text="Prepared."))
+        run_id = await composition.runs.submit("Prepare again.", session_id=invocation.session_id)
+        context = replace(
+            tool_context(), principal=composition.principal, session_id=invocation.session_id
+        )
+        inspect = RunInspectTool(composition.uow_factory)
+        args = {"operation": "run", "run_id": str(run_id)}
+        result = await inspect.execute(args, context)
+        assert result.structured
+        recent = result.structured["widget_preparations"]
+        assert [item["input_bytes"] for item in recent] == [32, 20]
+        assert "larger collection" not in str(result.content)
+        limited = replace(
+            context, principal=context.principal.model_copy(update={"scopes": {"run.read"}})
+        )
+        other = await inspect.execute(args, limited)
+        assert other.structured and "widget_preparations" not in other.structured
