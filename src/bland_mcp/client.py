@@ -169,6 +169,7 @@ class BlandClient:
             timeout=httpx.Timeout(20, connect=5), follow_redirects=False, trust_env=False
         )
         self._owns_http = http_client is None
+        self._checked_request: str | None = None
 
     async def close(self) -> None:
         if self._owns_http:
@@ -225,6 +226,24 @@ class BlandClient:
                 uncertain=mutating,
             ) from exc
 
+    async def check_history(self, request_id: str) -> dict[str, Any]:
+        """Check this credential before the platform reserves the outbound line."""
+        self._checked_request = None
+        correlation = identifier(request_id)
+        try:
+            async with asyncio.timeout(5):
+                await self.list_call_ids(
+                    inbound=False, start_date=datetime.now(UTC).isoformat(), limit=1
+                )
+        except BlandError as exc:
+            if exc.code == "bland.credential_rejected":
+                raise
+            raise BlandError("bland.history_unavailable") from exc
+        except TimeoutError as exc:
+            raise BlandError("bland.history_unavailable") from exc
+        self._checked_request = correlation
+        return {"ready": True}
+
     async def start_call(self, payload: dict[str, Any]) -> dict[str, Any]:
         recipient = payload.get("phone_number")
         duration = payload.get("max_duration")
@@ -242,20 +261,12 @@ class BlandClient:
             or not _approved_voicemail(payload.get("voicemail"))
         ):
             raise BlandError("bland.arguments_invalid")
-        identifier(metadata["veetbot_request_id"])
-        # Prove this credential can read outcomes before sending the brief. Only
-        # failures before POST can safely be reported as an unsent call.
-        try:
-            async with asyncio.timeout(5):
-                await self.list_call_ids(
-                    inbound=False, start_date=datetime.now(UTC).isoformat(), limit=1
-                )
-        except BlandError as exc:
-            if exc.code == "bland.credential_rejected":
-                raise
-            raise BlandError("bland.history_unavailable") from exc
-        except TimeoutError as exc:
-            raise BlandError("bland.history_unavailable") from exc
+        request_id = identifier(metadata["veetbot_request_id"])
+        # The platform holds this connection through preflight and submission.
+        # Direct clients still have to prove history access before every POST.
+        if self._checked_request != request_id:
+            await self.check_history(request_id)
+        self._checked_request = None
         result = await self._request("POST", "/calls", payload=payload)
         try:
             call_id = identifier(result.get("call_id"))

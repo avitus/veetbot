@@ -22,7 +22,13 @@ from agent_core.application.jobs import _strings, job_commit_message
 from agent_core.domain.agents import Principal
 from agent_core.domain.approvals import ApprovalPresentation, ApprovalRequest
 from agent_core.domain.cockpit_installation import WidgetInstallation
-from agent_core.domain.errors import AgentCoreError, ConflictError, NotFoundError, RateLimitedError
+from agent_core.domain.errors import (
+    AgentCoreError,
+    ConflictError,
+    DatabaseCapacityError,
+    NotFoundError,
+    RateLimitedError,
+)
 from agent_core.domain.events import ProcessEvent
 from agent_core.domain.jobs import JobGrant, JobProgram
 from agent_core.domain.policies import IdempotencyClass, RiskLevel, SideEffectClass, TrustLevel
@@ -512,10 +518,12 @@ class CockpitInstallTool(CockpitPrepareTool):
         for entry in pending:
             try:
                 outcome = await self._resume(owner, entry)
-            except (WidgetBuildFailedError, RateLimitedError):
+            except (WidgetBuildFailedError, RateLimitedError, DatabaseCapacityError):
                 continue
             except ConflictError as error:
-                if error.reason == "layout_changed":
+                # A competing grant can change the record version without replacing
+                # the approved revision. The next pass reloads and fences both.
+                if error.reason in {"layout_changed", "job_changed"}:
                     continue
                 outcome = "conflict"
             except (ValueError, KeyError, AgentCoreError):
@@ -553,6 +561,8 @@ class CockpitInstallTool(CockpitPrepareTool):
             if payload["stage"] == "job":
                 job = await uow.jobs.get(owner, payload["slug"])
                 state = job.revisions[str(revision_id)].state
+                if state == "live" and (job.archived or job.live_revision_id != revision_id):
+                    return "conflict"
             else:
                 state = (await uow.cockpit_widgets.get_revision(owner, revision_id)).state
         if state in _WAITING:

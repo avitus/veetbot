@@ -102,6 +102,7 @@ class CallService:
         name: str,
         arguments: dict[str, Any],
         operation: CallOperation,
+        check_history: Callable[[], Awaitable[MCPCallResult]] | None = None,
     ) -> MCPCallResult:
         self._owner(context.principal)
         if context.tenant_id != self.owner.tenant_id:
@@ -151,7 +152,30 @@ class CallService:
         }
         try:
             await context.mark_effect_sent()
-            existing = await self._reserve_dispatch(context, key, reservation, cancellation)
+            history_failure = None
+            if check_history is not None:
+                # Reject stale approvals, replays and busy lines before the network read.
+                # Keep the durable awaiting_admission watermark throughout the read.
+                existing = await self._reserve_dispatch(
+                    context, key, reservation, cancellation, check_only=True
+                )
+                if existing is not None:
+                    return existing
+                try:
+                    history = await check_history()
+                except Exception:
+                    history_failure = "bland.history_unavailable"
+                else:
+                    if history.is_error or (history.structured or {}).get("ready") is not True:
+                        history_failure = (
+                            CALL_CREDENTIAL_REJECTED
+                            if history.content == (CALL_CREDENTIAL_REJECTED,)
+                            else "bland.history_unavailable"
+                        )
+            # Recheck cancellation, consent and competing attempts after the read.
+            existing = await self._reserve_dispatch(
+                context, key, reservation, cancellation, history_failure
+            )
             if existing is not None:
                 return existing
             cancellation.raise_if_cancelled()
@@ -239,6 +263,9 @@ class CallService:
         key: str,
         reservation: dict[str, Any],
         cancellation: CancellationToken,
+        history_failure: str | None = None,
+        *,
+        check_only: bool = False,
     ) -> MCPCallResult | None:
         seed = context.owner_call_seed_sequence
         async with (
@@ -288,6 +315,7 @@ class CallService:
                     refusal = CALL_PREVIOUS_UNCERTAIN if unresolved else "bland.busy"
                     if previous is None:
                         return failure(refusal)
+            refusal = refusal or history_failure
             if refusal is not None:
                 await self._put(
                     uow.calls,
@@ -302,6 +330,8 @@ class CallService:
                 )
                 return failure(refusal)
             cancellation.raise_if_cancelled()
+            if check_only:
+                return None
             await self._put(
                 uow.calls, "dispatch", key, {**reservation, "active": True, "status": "uncertain"}
             )

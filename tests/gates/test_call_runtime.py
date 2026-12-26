@@ -60,6 +60,10 @@ async def test_call_dispatch_occurs_only_after_the_bound_owner_approval(approved
                 discovery=discovered,
                 responses=(
                     ScriptedMCPResponse(
+                        name="provider_check_history",
+                        result=MCPCallResult(structured={"ready": True}),
+                    ),
+                    ScriptedMCPResponse(
                         name="start_call",
                         result=MCPCallResult(
                             structured={"provider_call_id": CALL_ID, "status": "accepted"}
@@ -106,7 +110,7 @@ async def test_call_dispatch_occurs_only_after_the_bound_owner_approval(approved
         )
         terminal = await asyncio.wait_for(app.runs.wait_terminal(run_id), timeout=5)
         assert terminal.status is RunStatus.COMPLETED
-        assert sum(client.call_count for client in factory.created) == int(approved)
+        assert sum(client.call_count for client in factory.created) == 2 * int(approved)
         async with app.uow_factory() as uow:
             reservations = await uow.calls.list(app.principal, "dispatch")
         assert len(reservations) == int(approved)

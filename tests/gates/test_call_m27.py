@@ -165,8 +165,10 @@ async def test_call_rosters_and_approved_configuration() -> None:
         assert {tool.name for tool in await call.list_tools()} == {
             "start_call",
             "provider_stop_call",
+            "provider_check_history",
         }
         catalog = {tool.name: tool for tool in await call.list_tools()}
+        assert catalog["provider_check_history"].meta == {"veetbot/application-only": True}
         assert catalog["provider_stop_call"].meta == {"veetbot/application-only": True}
         assert config.revision in (catalog["start_call"].description or "")
         args: dict[str, Any] = {
@@ -179,6 +181,9 @@ async def test_call_rosters_and_approved_configuration() -> None:
             "max_duration_minutes": 5,
             "record": False,
         }
+        ready = await call.call_tool("provider_check_history", {"request_id": CALL_ID})
+        assert isinstance(ready, CallToolResult) and not ready.is_error
+        assert [request.method for request in requests] == ["GET"]
         result = await call.call_tool("start_call", args)
         assert isinstance(result, CallToolResult)
         assert not result.is_error

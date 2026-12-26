@@ -830,3 +830,72 @@ async def test_full_dashboard_is_reported_without_displacing_tiles_or_losing_ref
             result.structured
             and result.structured["placement"] == last.structured_result["placement"]
         )
+
+
+@pytest.mark.parametrize("step", ["jobs", "resume"])
+async def test_widget_outbox_survives_an_earlier_sweep_failure(
+    step: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async with prepared(job=False, change=sized_widget) as (app, script, invocation, _, _):
+        await approve_install(app, script, invocation)
+        maintenance = app.cockpit_maintenance
+
+        async def unavailable(owner: Any) -> int:
+            raise RuntimeError("unavailable")
+
+        if step == "jobs":
+            monkeypatch.setattr(maintenance.jobs, "flush", unavailable)
+        else:
+            monkeypatch.setattr(maintenance.installer, "resume_pending", unavailable)
+        await maintenance.flush_publications(widget_worker(app))
+        async with app.uow_factory() as uow:
+            widget = await uow.cockpit_widgets.get_widget(app.principal, "weather")
+            assert widget.live_revision_id
+
+
+@pytest.mark.parametrize("step", ["grant", "schedule"])
+async def test_maintenance_retries_transient_installation_failures(
+    step: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from agent_core.domain.errors import DatabaseCapacityError
+
+    async with prepared(change=sized_widget) as (app, script, invocation, _, _):
+        installer = installer_for(app)
+        owner = app.principal
+        jobs = installer.jobs.publication
+        remote, jobs.repository = jobs.repository, None
+        await approve_install(app, script, invocation)
+        jobs.repository = remote
+        assert await jobs.flush(owner) == 1
+        worker = widget_worker(app)
+        if step == "grant":
+            async with app.uow_factory() as uow:
+                store = uow.jobs
+            put = store.put
+
+            async def race(record: Any, *, expected_version: int) -> Any:
+                saved = await store.get(owner, record.slug)
+                await put(
+                    saved.model_copy(update={"version": saved.version + 1}),
+                    expected_version=expected_version,
+                )
+                return await put(record, expected_version=expected_version)
+
+            with monkeypatch.context() as patch:
+                patch.setattr(store, "put", race)
+                assert await installer.resume_pending(owner) == 0
+        else:
+            assert await installer.resume_pending(owner) == 1
+            assert await worker.run_once() == 1
+            create = installer.schedule._service.create
+
+            async def unavailable(*args: Any) -> Any:
+                await create(*args)
+                raise DatabaseCapacityError("lost response")
+
+            with monkeypatch.context() as patch:
+                patch.setattr(installer.schedule._service, "create", unavailable)
+                assert await installer.resume_pending(owner) == 0
+        await app.cockpit_maintenance.flush_publications(worker)
+        assert len((await app.schedules.list(owner, 10, None)).items) == 1
+        assert await installer.resume_pending(owner) == 0

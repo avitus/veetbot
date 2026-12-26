@@ -1589,7 +1589,10 @@ Maintenance consumes only explicit pending events for this owner, after the
 job and widget outboxes run. It resumes the exact approved proposal after
 each commit, rechecks current permissions and constraints, and records the
 stage outcome. A rejected or superseded component stops the installation.
-The same preparation IDs can check or retry it.
+Database saturation and concurrent grant or layout edits leave the handoff
+pending. The next pass reloads the approved revision and uses the same
+component keys. A failed job sweep or handoff cannot skip widget publication.
+The same preparation IDs can check or retry the installation.
 
 The approval includes dashboard placement. After activation, append a new
 widget at its first supported size to each saved layout with space. Keep

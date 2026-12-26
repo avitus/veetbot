@@ -12,7 +12,7 @@ from agent_core.application.schedule_service import (
 )
 from agent_core.domain.agents import AgentSpec, Principal
 from agent_core.domain.approvals import ApprovalPresentation
-from agent_core.domain.errors import AgentCoreError
+from agent_core.domain.errors import AgentCoreError, DatabaseCapacityError
 from agent_core.domain.messages import TextPart
 from agent_core.domain.policies import IdempotencyClass
 from agent_core.domain.schedules import (
@@ -174,6 +174,9 @@ class JobScheduleCreateTool(CockpitScheduleCreateTool):
             return ToolResult(
                 ok=True, content=[TextPart(text="Job schedule created.")], structured=body
             )
+        except DatabaseCapacityError:
+            # Keep the approved installation pending when the database is saturated.
+            raise
         except (ValueError, KeyError, AgentCoreError) as exc:
             return _failure("schedule.job_invalid", str(exc))
 

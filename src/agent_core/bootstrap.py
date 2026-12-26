@@ -1130,13 +1130,30 @@ class _CockpitMaintenance:
 
     async def flush_publications(self, widget_outbox: CommitOutboxWorker) -> int:
         """Advance approved installations between the two outboxes and after activation."""
-        count = await self.jobs.flush(self._principal) if self.jobs is not None else 0
+
+        async def attempt(stage: str, work: Awaitable[int]) -> int:
+            try:
+                return await work
+            except Exception as error:
+                # Keep independent queues moving without logging private provider text.
+                logger.error(
+                    "cockpit_publication_failed",
+                    extra={
+                        "stage": stage,
+                        "error_class": type(error).__name__,
+                    },
+                )
+                return 0
+
+        count = 0
+        if self.jobs is not None:
+            count += await attempt("jobs", self.jobs.flush(self._principal))
         if self.installer is not None:
-            count += await self.installer.resume_pending(self._principal)
+            count += await attempt("after_jobs", self.installer.resume_pending(self._principal))
         if self._settings.cockpit_enabled:
-            count += await widget_outbox.run_once()
+            count += await attempt("widgets", widget_outbox.run_once())
         if self.installer is not None:
-            count += await self.installer.resume_pending(self._principal)
+            count += await attempt("after_widgets", self.installer.resume_pending(self._principal))
         return count
 
     def sweeps(self) -> dict[str, Any]:
