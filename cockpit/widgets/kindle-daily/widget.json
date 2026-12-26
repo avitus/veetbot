@@ -1,0 +1,1 @@
+{"schema":1,"slug":"kindle-daily","title":"Kindle · Daily highlight","purpose":"One saved Kindle highlight each local calendar day, with its author and book.","kit_api":1,"sizes":["tall","lg","wide"],"feeds":[{"id":"agent.kindle-daily","history":0}],"settings":{"type":"object","properties":{},"additionalProperties":false}}
