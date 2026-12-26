@@ -1,0 +1,21 @@
+{
+  "title": "Daily Kindle highlight rotation",
+  "input_schema": {
+    "type": "object",
+    "required": [
+      "library"
+    ],
+    "properties": {
+      "library": {
+        "type": "string"
+      }
+    },
+    "additionalProperties": false
+  },
+  "calls": [
+    "feed.publish"
+  ],
+  "feeds": [
+    "agent.kindle-daily"
+  ]
+}
