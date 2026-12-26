@@ -1590,8 +1590,11 @@ job and widget outboxes run. It resumes the exact approved proposal after
 each commit, rechecks current permissions and constraints, and records the
 stage outcome. A rejected or superseded component stops the installation.
 When creating the first collector schedule, lock and recheck the exact live
-widget and collector in the schedule transaction. Existing schedules and
-idempotent replays retain their pins (ADR-0268).
+widget and collector in the schedule transaction. PostgreSQL holds both
+row locks through commit. In memory, the widget and collector stores share
+the transaction's reentrant owner lock, so a competing activation or deletion
+waits for the schedule decision. Existing schedules and idempotent replays
+retain their pins (ADR-0268).
 Before writing components, the foreground tool records the approved
 invocation reference. Maintenance waits for that invocation to finish and
 retries it only on its explicit `retry_pending` result. This covers database
