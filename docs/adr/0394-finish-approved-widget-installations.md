@@ -13,9 +13,11 @@ could also consume the last tool turn before the assistant could arrange it.
 
 ## Decision
 
-When an approved installation returns pending, save a private process event
-for that stage. Keep only owner, session, approval, preparation and revision
-references, the component slug and stage. Reuse the existing outboxes and
+Before an approved installation writes components, record the foreground
+invocation reference. Only its explicit retry result lets maintenance retry
+that attempt. Pending publications have separate private events for each
+stage. Store only owner, session, approval, invocation, preparation and
+revision references, the component slug and stage. Reuse the existing outboxes and
 component keys. Maintenance checks for unfinished events after publishing
 collectors and again after publishing widgets. It waits for the referenced
 revision to settle before rechecking the owner chat, approval, immutable

@@ -784,13 +784,14 @@ async def test_maintenance_rechecks_operator_limits_before_granting_access() -> 
         installer.operator_hosts = frozenset()
         jobs.repository = remote
         assert await jobs.flush(app.principal) == 1
-        assert await installer.resume_pending(app.principal) == 1
+        assert await installer.resume_pending(app.principal) == 0
         async with app.uow_factory() as uow:
             [job] = await uow.jobs.list(app.principal)
             assert not job.grants
             assert not await uow.cockpit_widgets.list_widgets(app.principal)
-            [event] = await uow.process_events.list("cockpit.install.finished")
-            assert event.payload["outcome"] == "blocked"
+            assert not await uow.process_events.list("cockpit.install.finished")
+            [event] = await uow.process_events.unfinished(app.principal, "cockpit.install.pending")
+            assert event.payload["stage"] == "job"
 
 
 async def test_full_dashboard_is_reported_without_displacing_tiles_or_losing_refresh() -> None:
@@ -899,3 +900,92 @@ async def test_maintenance_retries_transient_installation_failures(
         await app.cockpit_maintenance.flush_publications(worker)
         assert len((await app.schedules.list(owner, 10, None)).items) == 1
         assert await installer.resume_pending(owner) == 0
+
+
+@pytest.mark.parametrize("error", ["capacity", "grant", "layout"])
+async def test_first_live_component_failure_hands_off_without_chat_retry(
+    error: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from agent_core.domain.errors import ConflictError, DatabaseCapacityError
+
+    async with prepared(change=sized_widget) as (app, script, invocation, _, _):
+        owner = app.principal
+        installer = installer_for(app)
+        worker = widget_worker(app)
+        async with app.uow_factory() as uow:
+            store = uow.jobs
+        put = store.put
+
+        async def fail_grant(record: Any, *, expected_version: int | None) -> Any:
+            if record.grants:
+                if error == "capacity":
+                    raise DatabaseCapacityError("grant unavailable")
+                raise ConflictError("competing update", reason="job_changed")
+            return await put(record, expected_version=expected_version)
+
+        async def fail_layout(*args: Any, **kwargs: Any) -> None:
+            raise ConflictError("layout changed", reason="layout_changed")
+
+        with monkeypatch.context() as patch:
+            if error == "layout":
+                publish = installer.cockpit.publication.write
+
+                async def immediate(*args: Any, **kwargs: Any) -> Any:
+                    revision = await publish(*args, **kwargs)
+                    assert await worker.run_once() == 1
+                    return revision
+
+                patch.setattr(installer.cockpit.publication, "write", immediate)
+                patch.setattr("agent_core.tools.cockpit_installation.place_widget", fail_layout)
+            else:
+                patch.setattr(store, "put", fail_grant)
+            call = await approve_install(app, script, invocation)
+        assert call.structured_result and call.structured_result["automatic_resume"] is True
+        assert call.structured_result["complete"] is False
+        async with app.uow_factory() as uow:
+            assert await uow.process_events.unfinished(owner, "cockpit.install.pending")
+        await app.cockpit_maintenance.flush_publications(worker)
+        assert len((await app.schedules.list(owner, 10, None)).items) == 1
+        assert await installer.resume_pending(owner) == 0
+
+
+async def test_operator_host_restoration_resumes_the_same_approved_installation() -> None:
+    async with prepared(change=sized_widget) as (app, script, invocation, _, _):
+        owner = app.principal
+        installer = installer_for(app)
+        jobs = installer.jobs.publication
+        remote, jobs.repository = jobs.repository, None
+        await approve_install(app, script, invocation)
+        jobs.repository = remote
+        installer.operator_hosts = frozenset()
+        worker = widget_worker(app)
+        await app.cockpit_maintenance.flush_publications(worker)
+        async with app.uow_factory() as uow:
+            [job] = await uow.jobs.list(owner)
+            assert not job.grants
+            assert not await uow.cockpit_widgets.list_widgets(owner)
+        installer.operator_hosts = frozenset({"api.github.com"})
+        await app.cockpit_maintenance.flush_publications(worker)
+        assert len((await app.schedules.list(owner, 10, None)).items) == 1
+        assert await installer.resume_pending(owner) == 0
+
+
+async def test_stale_publication_is_terminal_before_a_grant_exists(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from agent_core.domain.errors import ConflictError
+
+    async with prepared(change=sized_widget) as (app, script, invocation, _, _):
+        installer = installer_for(app)
+
+        async def stale(**kwargs: Any) -> None:
+            raise ConflictError("Head replaced.", reason="job_changed")
+
+        with monkeypatch.context() as patch:
+            patch.setattr(installer.jobs.publication, "write", stale)
+            call = await approve_install(app, script, invocation)
+        assert call.outcome.reason_code == "cockpit.install_invalid"
+        assert await installer.resume_pending(app.principal) == 0
+        async with app.uow_factory() as uow:
+            assert not await uow.jobs.list(app.principal)
+            assert not await uow.process_events.unfinished(app.principal, "cockpit.install.pending")

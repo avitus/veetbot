@@ -1589,9 +1589,14 @@ Maintenance consumes only explicit pending events for this owner, after the
 job and widget outboxes run. It resumes the exact approved proposal after
 each commit, rechecks current permissions and constraints, and records the
 stage outcome. A rejected or superseded component stops the installation.
-Database saturation and concurrent grant or layout edits leave the handoff
-pending. The next pass reloads the approved revision and uses the same
-component keys. A failed job sweep or handoff cannot skip widget publication.
+Before writing components, the foreground tool records the approved
+invocation reference. Maintenance waits for that invocation to finish and
+retries it only on its explicit `retry_pending` result. This covers database
+saturation and concurrent grant or layout edits even if the revision went
+live during the first call. A stale publication remains terminal. A disabled
+collector host pauses pending work until the operator permits it again.
+Each pass rechecks the approval, revisions, permissions and privacy constraints
+and uses the same component keys. A failed job sweep or handoff cannot skip widget publication.
 The same preparation IDs can check or retry the installation.
 
 The approval includes dashboard placement. After activation, append a new

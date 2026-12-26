@@ -34,7 +34,13 @@ from agent_core.domain.jobs import JobGrant, JobProgram
 from agent_core.domain.policies import IdempotencyClass, RiskLevel, SideEffectClass, TrustLevel
 from agent_core.domain.runs import RunKind
 from agent_core.domain.tool_output import content_bytes
-from agent_core.domain.tools import ToolExecutionContext, ToolFailureKind, ToolResult, ToolSpec
+from agent_core.domain.tools import (
+    ToolExecutionContext,
+    ToolFailureKind,
+    ToolInvocationStatus,
+    ToolResult,
+    ToolSpec,
+)
 from agent_core.ports.cockpit import BuildScreen, WidgetBuildFailedError
 from agent_core.tools.cockpit import (
     CockpitToolset,
@@ -49,7 +55,12 @@ from agent_core.tools.jobs import JobToolset, _failure, _ok
 logger = logging.getLogger(__name__)
 _PENDING = "cockpit.install.pending"
 _WAITING = {"pending_commit", "committed"}
+_RETRY_CONFLICTS = {"layout_changed", "grant_changed"}
 INSTALL_TOOL_NAMES = ("cockpit.prepare", "cockpit.install")
+
+
+class _HostUnavailableError(ValueError):
+    """An operator may restore a previously approved host without changing the plan."""
 
 
 def _spec(name: str, description: str, schema: dict[str, Any], *, prepare: bool) -> ToolSpec:
@@ -175,7 +186,9 @@ class CockpitPrepareTool:
                     "A collector schedule needs granted feeds declared by its manifest."
                 )
             if self.operator_hosts is not None and not set(access.hosts) <= self.operator_hosts:
-                raise ValueError("The proposed hosts are outside the operator's enabled job hosts.")
+                raise _HostUnavailableError(
+                    "The proposed hosts are outside the operator's enabled job hosts."
+                )
             schema = self.jobs.publication.schema_check
             if schema.schema_violations(job.manifest.input_schema) or schema.violations(
                 job.manifest.input_schema, access.inputs
@@ -305,7 +318,39 @@ class CockpitInstallTool(CockpitPrepareTool):
                         )
                     )
             await context.mark_effect_sent()
-            return await self._install(plan, context.principal, key, approval, arguments)
+            # Persist the retry reference before attempting any component. A saturated
+            # database may not be able to accept a handoff in the exception handler.
+            await self._enqueue(
+                context.principal,
+                key + ":attempt:" + str(context.invocation_id),
+                approval,
+                arguments,
+                stage="foreground",
+                run_id=str(context.run_id),
+                invocation_id=str(context.invocation_id),
+            )
+            try:
+                return await self._install(plan, context.principal, key, approval, arguments)
+            except ConflictError as error:
+                if error.reason not in _RETRY_CONFLICTS:
+                    raise
+            except DatabaseCapacityError:
+                pass
+            return _ok(
+                {
+                    "state": "retry_pending",
+                    "stage": "foreground",
+                    "complete": False,
+                    "automatic_resume": True,
+                }
+            )
+        except DatabaseCapacityError:
+            return cockpit_failure(
+                ToolFailureKind.UPSTREAM_ERROR,
+                "cockpit.install_unavailable",
+                "The installation could not start. Retry the same preparation IDs.",
+                retryable=True,
+            )
         except WidgetBuildFailedError:
             return cockpit_failure(
                 ToolFailureKind.UPSTREAM_ERROR,
@@ -359,15 +404,21 @@ class CockpitInstallTool(CockpitPrepareTool):
                         approval_id=approval_id,
                         created_at=self.cockpit.clock.now(),
                     )
-                    await uow.jobs.put(
-                        saved.model_copy(
-                            update={
-                                "version": saved.version + 1,
-                                "grants": {**saved.grants, str(grant_id): grant},
-                            }
-                        ),
-                        expected_version=saved.version,
-                    )
+                    try:
+                        await uow.jobs.put(
+                            saved.model_copy(
+                                update={
+                                    "version": saved.version + 1,
+                                    "grants": {**saved.grants, str(grant_id): grant},
+                                }
+                            ),
+                            expected_version=saved.version,
+                        )
+                    except ConflictError as error:
+                        if error.reason != "job_changed":
+                            raise
+                        # The same store conflict during publication is terminal.
+                        raise ConflictError("Reload this grant.", reason="grant_changed") from error
             if not job_ready:
                 return await self._incomplete(
                     owner, key, approval, arguments, "job", job.slug, revision.id, revision.state
@@ -476,28 +527,15 @@ class CockpitInstallTool(CockpitPrepareTool):
         """Hand only pending revisions to maintenance. Never replay historical receipts."""
         waiting = state in _WAITING
         if waiting:
-            marker = key + ":pending:" + stage
-            async with self.cockpit.uow_factory() as uow:
-                await uow.process_events.append(
-                    ProcessEvent(
-                        id=uuid5(NAMESPACE_URL, marker),
-                        event_type=_PENDING,
-                        actor_type="cockpit",
-                        actor_id=owner.principal_id,
-                        derivation_key=marker,
-                        payload={
-                            "tenant_id": owner.tenant_id,
-                            "principal_id": owner.principal_id,
-                            "session_id": str(approval.session_id),
-                            "approval_id": str(approval.id),
-                            "arguments": arguments,
-                            "stage": stage,
-                            "slug": slug,
-                            "revision_id": str(revision_id),
-                        },
-                        created_at=self.cockpit.clock.now(),
-                    )
-                )
+            await self._enqueue(
+                owner,
+                key + ":pending:" + stage,
+                approval,
+                arguments,
+                stage=stage,
+                slug=slug,
+                revision_id=str(revision_id),
+            )
         result = _ok(
             {
                 **(widget or {}),
@@ -510,6 +548,35 @@ class CockpitInstallTool(CockpitPrepareTool):
         result.evidence_key = cockpit_evidence([stage, str(revision_id), state])
         return result
 
+    async def _enqueue(
+        self,
+        owner: Principal,
+        marker: str,
+        approval: ApprovalRequest,
+        arguments: dict[str, Any],
+        **references: str,
+    ) -> None:
+        """Persist only private references, never component contents or access values."""
+        async with self.cockpit.uow_factory() as uow:
+            await uow.process_events.append(
+                ProcessEvent(
+                    id=uuid5(NAMESPACE_URL, marker),
+                    event_type=_PENDING,
+                    actor_type="cockpit",
+                    actor_id=owner.principal_id,
+                    derivation_key=marker,
+                    payload={
+                        "tenant_id": owner.tenant_id,
+                        "principal_id": owner.principal_id,
+                        "session_id": str(approval.session_id),
+                        "approval_id": str(approval.id),
+                        "arguments": arguments,
+                        **references,
+                    },
+                    created_at=self.cockpit.clock.now(),
+                )
+            )
+
     async def resume_pending(self, owner: Principal) -> int:
         """Drain durable handoffs only after their exact outbox revision settles."""
         async with self.cockpit.uow_factory() as uow:
@@ -518,12 +585,17 @@ class CockpitInstallTool(CockpitPrepareTool):
         for entry in pending:
             try:
                 outcome = await self._resume(owner, entry)
-            except (WidgetBuildFailedError, RateLimitedError, DatabaseCapacityError):
+            except (
+                _HostUnavailableError,
+                WidgetBuildFailedError,
+                RateLimitedError,
+                DatabaseCapacityError,
+            ):
                 continue
             except ConflictError as error:
                 # A competing grant can change the record version without replacing
                 # the approved revision. The next pass reloads and fences both.
-                if error.reason in {"layout_changed", "job_changed"}:
+                if error.reason in _RETRY_CONFLICTS:
                     continue
                 outcome = "conflict"
             except (ValueError, KeyError, AgentCoreError):
@@ -539,7 +611,9 @@ class CockpitInstallTool(CockpitPrepareTool):
                 await uow.process_events.append(
                     ProcessEvent(
                         id=uuid5(NAMESPACE_URL, marker),
-                        event_type="cockpit.install.finished",
+                        event_type="cockpit.install.attempt_closed"
+                        if outcome == "settled"
+                        else "cockpit.install.finished",
                         actor_type="cockpit",
                         actor_id=owner.principal_id,
                         derivation_key=marker,
@@ -547,28 +621,46 @@ class CockpitInstallTool(CockpitPrepareTool):
                         created_at=self.cockpit.clock.now(),
                     )
                 )
-            count += 1
+            if outcome != "settled":
+                count += 1
         return count
 
     async def _resume(self, owner: Principal, entry: ProcessEvent) -> str | None:
         """Reauthorize against the original session, proposal and current operator limits."""
         payload = entry.payload
         session_id = UUID(payload["session_id"])
-        revision_id = UUID(payload["revision_id"])
         arguments = payload["arguments"]
         key = installation_key(owner, UUID(arguments["preparation_id"]))
         async with self.cockpit.uow_factory() as uow:
-            if payload["stage"] == "job":
-                job = await uow.jobs.get(owner, payload["slug"])
-                state = job.revisions[str(revision_id)].state
-                if state == "live" and (job.archived or job.live_revision_id != revision_id):
-                    return "conflict"
+            if payload["stage"] == "foreground":
+                # Never race the interactive caller or retry a terminal refusal.
+                calls = await uow.invocations.list_for_run(UUID(payload["run_id"]), owner)
+                call = next(
+                    (item for item in calls if str(item.id) == payload["invocation_id"]), None
+                )
+                if call and call.status is ToolInvocationStatus.RUNNING:
+                    return None
+                if (
+                    not call
+                    or call.session_id != session_id
+                    or call.tool_name != "cockpit.install"
+                    or call.status is not ToolInvocationStatus.SUCCEEDED
+                    or (call.structured_result or {}).get("state") != "retry_pending"
+                ):
+                    return "settled"
             else:
-                state = (await uow.cockpit_widgets.get_revision(owner, revision_id)).state
-        if state in _WAITING:
-            return None
-        if state != "live":
-            return state
+                revision_id = UUID(payload["revision_id"])
+                if payload["stage"] == "job":
+                    job = await uow.jobs.get(owner, payload["slug"])
+                    state = job.revisions[str(revision_id)].state
+                    if state == "live" and (job.archived or job.live_revision_id != revision_id):
+                        return "conflict"
+                else:
+                    state = (await uow.cockpit_widgets.get_revision(owner, revision_id)).state
+                if state in _WAITING:
+                    return None
+                if state != "live":
+                    return state
         for scope in INSTALL_SCOPES:
             require_scope(owner, scope)
         approval = await installation_approval(
