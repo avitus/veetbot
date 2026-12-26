@@ -989,3 +989,74 @@ async def test_stale_publication_is_terminal_before_a_grant_exists(
         async with app.uow_factory() as uow:
             assert not await uow.jobs.list(app.principal)
             assert not await uow.process_events.unfinished(app.principal, "cockpit.install.pending")
+
+
+@pytest.mark.parametrize("initially_saved", [True, False])
+async def test_owner_can_hide_between_activation_and_automatic_placement(
+    initially_saved: bool,
+) -> None:
+    from agent_core.domain.cockpit_views import CockpitLayoutWrite
+
+    async with prepared(job=False, change=sized_widget) as (app, script, invocation, _, _):
+        owner = app.principal
+        installer = installer_for(app)
+        board = installer.cockpit.board
+        device = DeviceClass.COMPACT
+        if initially_saved:
+            await board.put_layout(
+                owner, device, CockpitLayoutWrite(placements=(), expected_revision=None)
+            )
+        await approve_install(app, script, invocation)
+        assert await widget_worker(app).run_once() == 1
+        # Save an empty board after activation, before maintenance resumes.
+        hidden = await board.put_layout(
+            owner,
+            device,
+            CockpitLayoutWrite(
+                placements=(),
+                expected_revision=1 if initially_saved else None,
+            ),
+        )
+        await installer.resume_pending(owner)
+        async with app.uow_factory() as uow:
+            layout = await uow.cockpit_widgets.get_layout(owner, device)
+            assert layout.placements == () and layout.revision == hidden.revision
+
+
+async def test_automatic_appends_after_shared_activation_preserve_both_tiles() -> None:
+    from agent_core.application.cockpit_installation import place_widget
+    from agent_core.domain.cockpit_installation import WidgetInstallation
+    from agent_core.domain.cockpit_views import CockpitLayoutWrite
+
+    async with prepared(job=False, change=sized_widget) as (app, script, invocation, _, _):
+        owner = app.principal
+        installer = installer_for(app)
+        device = DeviceClass.REGULAR
+        await installer.cockpit.board.put_layout(
+            owner, device, CockpitLayoutWrite(placements=(), expected_revision=None)
+        )
+        await approve_install(app, script, invocation)
+        other = proposal(job=False)
+        sized_widget(other)
+        other["slug"] = "second"
+        other["files"]["widget.json"] = other["files"]["widget.json"].replace("weather", "second")
+        revision = await installer.cockpit.publication.write(
+            owner,
+            "second",
+            other["files"],
+            expected_revision=None,
+        )
+        assert await widget_worker(app).run_once() == 2
+        await installer.resume_pending(owner)
+        await place_widget(
+            app.uow_factory,
+            owner,
+            WidgetInstallation.model_validate(other),
+            revision.id,
+            "synthetic-second",
+            app.clock.now(),
+            approved=True,
+        )
+        async with app.uow_factory() as uow:
+            layout = await uow.cockpit_widgets.get_layout(owner, device)
+            assert [tile.slug for tile in layout.placements] == ["weather", "second"]

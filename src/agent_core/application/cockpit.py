@@ -27,6 +27,7 @@ from agent_core.domain.cockpit import (
     CockpitEventKind,
     CommitOperation,
     CommitOutboxEntry,
+    DeviceClass,
     ImportFailure,
     OutboxOperation,
     RevisionSource,
@@ -851,6 +852,7 @@ class CommitOutboxWorker:
         now = self._clock.now()
         async with self._uow_factory() as uow:
             outcome: str
+            layout_revisions: dict[str, int] = {}
             if conflicted and revision is not None:
                 await uow.cockpit_widgets.set_revision_state(
                     principal,
@@ -888,6 +890,11 @@ class CommitOutboxWorker:
                     subject=entry.slug,
                     occurred_at=now,
                 )
+                # Capture the placement baseline in the activation transaction.
+                # A layout first saved after activation also counts as a newer edit.
+                for device in DeviceClass:
+                    layout = await uow.cockpit_widgets.get_layout(principal, device)
+                    layout_revisions[device.value] = layout.revision if layout else 0
                 outcome = "live"
             await uow.cockpit_outbox.complete(principal, entry.revision_id)
             await self._events.record(
@@ -899,6 +906,7 @@ class CommitOutboxWorker:
                 slug=entry.slug,
                 outcome=outcome,
                 commit_sha=commit_sha,
+                layout_revisions=layout_revisions,
             )
 
 

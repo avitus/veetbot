@@ -1603,9 +1603,12 @@ The approval includes dashboard placement. After activation, append a new
 widget at its first supported size to each saved layout with space. Keep
 tile order, compatible sizes and the automatic display on devices without
 a saved layout. Updates repair unsupported sizes in place and respect hidden
-tiles. Placement checks the live revision, uses each layout's expected
-revision and emits `layout.updated` only for changes. Record placement once
-so a retry respects subsequent removals. Older approvals cannot add tiles.
+tiles. Activation records the layout revisions. If the owner saves a board
+without the tile after activation, that choice wins even before first placement.
+Consecutive automatic placements preserve the last non-installation revision
+so multiple new widgets can share a board. Placement checks the live revision,
+uses each layout's expected revision and emits `layout.updated` only for changes.
+Record placement once so a retry respects subsequent removals. Older approvals cannot add tiles.
 Diagnostics distinguish automatic display, placement, hidden tiles, full
 boards and unsupported sizes. A missing placement leaves installation
 incomplete even when the collector schedule is active. Use `cockpit.configure`

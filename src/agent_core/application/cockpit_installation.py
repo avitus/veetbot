@@ -1,11 +1,12 @@
 """Bind a complete widget installation to one immutable preparation (ADR-0270)."""
 
 import json
-from datetime import datetime
+from datetime import UTC, datetime
 from hashlib import sha256
 from typing import Any
 from uuid import NAMESPACE_URL, UUID, uuid5
 
+from agent_core.application.cockpit import _commit_key
 from agent_core.domain.agents import Principal
 from agent_core.domain.approvals import ApprovalRequest, ApprovalStatus
 from agent_core.domain.canonical import canonical_json
@@ -114,6 +115,17 @@ async def installation_approval(
     return None
 
 
+def _automatic_layout_key(layout: Layout) -> str:
+    identity = [
+        layout.tenant_id,
+        layout.principal_id,
+        layout.device_class.value,
+        layout.revision,
+        layout.updated_at.astimezone(UTC).isoformat(),
+    ]
+    return "cockpit.layout.automatic:" + str(uuid5(NAMESPACE_URL, canonical_json(identity)))
+
+
 async def place_widget(
     factory: UnitOfWorkFactory,
     owner: Principal,
@@ -138,7 +150,10 @@ async def place_widget(
             raise ValueError("The approved widget is no longer the active revision.")
         first = approved and await uow.process_events.get_by_derivation(marker) is None
         sizes = json.loads(plan.files["widget.json"]).get("sizes", [])
+        activation = await uow.process_events.get_by_derivation(_commit_key(owner, revision_id))
+        baseline = activation.payload.get("layout_revisions", {}) if activation else {}
         changes: list[Layout] = []
+        manual_revision: dict[DeviceClass, int] = {}
         for device in DeviceClass:
             layout = await widgets.get_layout(owner, device)
             current = placement_state(layout, plan.slug, sizes)
@@ -146,6 +161,12 @@ async def place_widget(
             if not first or layout is None or current in {"placed", "full"}:
                 continue
             if current == "hidden" and plan.expected_revision is not None:
+                continue
+            # Carry the last non-installation revision through consecutive automatic
+            # placements. Another install is not an owner decision to hide this tile.
+            prior = await uow.process_events.get_by_derivation(_automatic_layout_key(layout))
+            manual_revision[device] = prior.payload["base_revision"] if prior else layout.revision
+            if manual_revision[device] > baseline.get(device.value, 0):
                 continue
             if not sizes:
                 raise ValueError("The widget has no supported dashboard size.")
@@ -165,7 +186,19 @@ async def place_widget(
             )
             status[device.value] = "placed"
         for change in changes:
-            await widgets.put_layout(change, expected_revision=change.revision - 1)
+            stored = await widgets.put_layout(change, expected_revision=change.revision - 1)
+            layout_key = _automatic_layout_key(stored)
+            await uow.process_events.append(
+                ProcessEvent(
+                    id=uuid5(NAMESPACE_URL, layout_key),
+                    event_type="cockpit.layout.automatic",
+                    actor_type="cockpit",
+                    actor_id=owner.principal_id,
+                    derivation_key=layout_key,
+                    payload={"base_revision": manual_revision[change.device_class]},
+                    created_at=now,
+                )
+            )
             await uow.cockpit_events.append(
                 owner,
                 kind=CockpitEventKind.LAYOUT_UPDATED,
