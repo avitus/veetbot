@@ -1126,6 +1126,18 @@ class _CockpitMaintenance:
         self._profiles = profiles
         self._client: httpx.AsyncClient | None = None
         self.jobs: JobPublication | None = None
+        self.installer: CockpitInstallTool | None = None
+
+    async def flush_publications(self, widget_outbox: CommitOutboxWorker) -> int:
+        """Advance approved installations between the two outboxes and after activation."""
+        count = await self.jobs.flush(self._principal) if self.jobs is not None else 0
+        if self.installer is not None:
+            count += await self.installer.resume_pending(self._principal)
+        if self._settings.cockpit_enabled:
+            count += await widget_outbox.run_once()
+        if self.installer is not None:
+            count += await self.installer.resume_pending(self._principal)
+        return count
 
     def sweeps(self) -> dict[str, Any]:
         """Bind maintenance credentials and compose publication, import, and feed sweeps."""
@@ -1252,8 +1264,7 @@ class _CockpitMaintenance:
 
         async def flush_packages() -> int:
             """Flush enabled widget, job and code proposal queues through their own adapters."""
-            count = await widget_outbox.run_once() if settings.cockpit_enabled else 0
-            count += await self.jobs.flush(self._principal) if self.jobs is not None else 0
+            count = await self.flush_publications(widget_outbox)
             return count + (await code_proposals.run_once() if code_proposals is not None else 0)
 
         async def import_packages() -> int:
@@ -1478,7 +1489,9 @@ DEFAULT_AGENT_INSTRUCTIONS = (
     "widget and collector before calling cockpit.install for one final summarized approval. "
     "Do not publish components or request new job access separately while preparing. Use "
     "offline trials or existing grants, then include all new access and the schedule "
-    "in the proposal."
+    "in the proposal. Pending installs continue automatically. Do not poll or claim completion. "
+    "For an existing live widget missing from a requested dashboard, check get_layouts and "
+    "use cockpit.configure to append it at a supported size, preserving other placements."
 )
 # ADR-0342: appended only while the agent has the script tool, so an agent
 # without it keeps exactly the instructions above.
@@ -4286,20 +4299,22 @@ async def _compose(
             )
         if settings.jobs_enabled and cockpit_toolset is not None:
             for installation_tool in (CockpitPrepareTool, CockpitInstallTool):
-                registry.register(
-                    installation_tool(
-                        cockpit_toolset,
-                        job_toolset,
-                        JobScheduleCreateTool(
-                            schedule_service,
-                            agent,
-                            schedule_definition_limits,
-                            uow_factory=uow_factory,
-                        ),
-                        settings.jobs_allowed_hosts,
-                        inline_output_bytes=inline_output_bytes,
-                    )
+                installation = installation_tool(
+                    cockpit_toolset,
+                    job_toolset,
+                    JobScheduleCreateTool(
+                        schedule_service,
+                        agent,
+                        schedule_definition_limits,
+                        uow_factory=uow_factory,
+                    ),
+                    settings.jobs_allowed_hosts,
+                    inline_output_bytes=inline_output_bytes,
                 )
+                registry.register(installation)
+                if isinstance(installation, CockpitInstallTool):
+                    assert cockpit_maintenance is not None
+                    cockpit_maintenance.installer = installation
         registry.register(SchedulePauseTool(schedule_service))
         registry.register(ScheduleResumeTool(schedule_service))
         registry.register(ScheduleCancelTool(schedule_service))

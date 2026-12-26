@@ -4,6 +4,7 @@ from uuid import UUID
 import pytest
 
 from agent_core.adapters.persistence.memory import InMemoryProcessEventRepository
+from agent_core.domain.agents import Principal
 from agent_core.domain.errors import ConflictError
 from agent_core.domain.events import ProcessEvent
 from agent_core.ports.events import ProcessEventRepository
@@ -86,6 +87,19 @@ async def assert_process_event_repository_is_append_only_and_derivation_idempote
         limit=1,
     )
     assert filtered == [scoped[-1]]
+    owner = Principal(tenant_id="tenant-a", principal_id="principal-a")
+    item = scoped[-1]
+    assert await repository.unfinished(owner, item.event_type) == [item]
+    await repository.append(
+        item.model_copy(
+            update={
+                "id": UUID(int=706),
+                "event_type": "contract.finished",
+                "derivation_key": item.derivation_key + ":finished",
+            }
+        )
+    )
+    assert await repository.unfinished(owner, item.event_type) == []
     with pytest.raises(ConflictError):
         await repository.append(event.model_copy(update={"payload": {"changed": True}}))
 

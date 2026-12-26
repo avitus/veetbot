@@ -2863,6 +2863,24 @@ class PostgresProcessEventRepository:
         ).all()
         return [self._to_domain(row) for row in rows]
 
+    async def unfinished(
+        self, principal: Principal, event_type: str
+    ) -> builtins.list[ProcessEvent]:
+        finished = ProcessEventRow.__table__.alias("finished")
+        statement = (
+            select(ProcessEventRow)
+            .where(
+                ProcessEventRow.event_type == event_type,
+                ProcessEventRow.payload["tenant_id"].as_string() == principal.tenant_id,
+                ProcessEventRow.payload["principal_id"].as_string() == principal.principal_id,
+                ~select(finished.c.id)
+                .where(finished.c.derivation_key == ProcessEventRow.derivation_key + ":finished")
+                .exists(),
+            )
+            .order_by(ProcessEventRow.created_at, ProcessEventRow.id)
+        )
+        return [self._to_domain(row) for row in await self._session.scalars(statement)]
+
     async def list_filtered(
         self,
         *,

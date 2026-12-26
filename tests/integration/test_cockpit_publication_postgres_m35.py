@@ -8,6 +8,7 @@ that wins and is imported, the importer's cursor, delete and restore.
 from __future__ import annotations
 
 import asyncio
+from contextlib import AbstractAsyncContextManager
 from dataclasses import replace
 from datetime import timedelta
 from pathlib import Path
@@ -19,7 +20,7 @@ from sqlalchemy.dialects.postgresql import JSONB
 
 from agent_core.adapters.determinism import FixedClock
 from agent_core.adapters.persistence.database import create_engine
-from agent_core.bootstrap import build
+from agent_core.bootstrap import Composition, build
 from agent_core.domain.cockpit import RevisionSource, RevisionState, WidgetState
 from agent_core.domain.cockpit_installation import WidgetInstallation
 from agent_core.domain.errors import ConflictError
@@ -183,3 +184,86 @@ async def test_publication_commits_imports_and_round_trips_on_postgres(tmp_path:
             "widget.deleted",
             "widget.revised",
         ]
+
+
+async def test_approved_install_survives_worker_restart_and_places_the_live_widget(
+    tmp_path: Path,
+) -> None:
+    """Only persisted work can bridge the interactive and maintenance compositions."""
+    from agent_core.domain.approvals import ApprovalResolutionType
+    from agent_core.domain.cockpit import DeviceClass, Layout
+    from agent_core.domain.messages import FakeModelScript, ScriptedToolCall, ScriptedTurn
+    from tests.gates.cockpit_publication_support import ScriptedBuilder
+    from tests.integration.journey_support import run_worker_once
+    from tests.unit.test_cockpit_installation import add_install, proposal, reference, sized_widget
+    from tests.unit.test_job_execution import Runner
+    from tests.unit.test_job_publication import Screen
+
+    settings = replace(
+        database_settings(),
+        artifact_root=tmp_path / "artifacts",
+        jobs_enabled=True,
+        cockpit_enabled=True,
+        schedule_api_enabled=True,
+        schedule_worker_enabled=True,
+    )
+    arguments = proposal()
+    sized_widget(arguments)
+    script = FakeModelScript(
+        turns=[
+            ScriptedTurn(
+                tool_calls=[ScriptedToolCall(name="cockpit.prepare", arguments=arguments)]
+            ),
+            ScriptedTurn(text="Prepared."),
+        ]
+    )
+
+    def compose() -> AbstractAsyncContextManager[Composition]:
+        return build(
+            settings=settings,
+            storage="postgres",
+            script=script,
+            enabled_tools=["cockpit.prepare", "cockpit.install"],
+            job_runner_override=Runner(),
+            cockpit_builder_override=ScriptedBuilder(),
+            cockpit_local_branch=True,
+            job_screen_override=Screen(),
+        )
+
+    async with compose() as chat:
+        owner = chat.principal
+        assert chat.cockpit_maintenance and chat.cockpit_maintenance.jobs
+        chat.cockpit_maintenance.jobs.repository = None
+        run_id = await chat.runs.submit("Prepare.")
+        assert await run_worker_once(chat, "prepare")
+        async with chat.uow_factory() as uow:
+            [invocation] = await uow.invocations.list_for_run(run_id, owner)
+            await uow.cockpit_widgets.put_layout(
+                Layout(
+                    tenant_id=owner.tenant_id,
+                    principal_id=owner.principal_id,
+                    device_class=DeviceClass.REGULAR,
+                    revision=1,
+                    placements=(),
+                    updated_at=chat.clock.now(),
+                ),
+                expected_revision=None,
+            )
+        add_install(script, reference(invocation))
+        run_id = await chat.runs.submit("Install.", session_id=invocation.session_id)
+        assert await run_worker_once(chat, "install")
+        [approval] = await chat.approvals.list_pending(run_id=run_id)
+        await chat.approvals.resolve(approval.id, ApprovalResolutionType.APPROVE_ONCE)
+        assert await run_worker_once(chat, "approved")
+        assert not (await chat.schedules.list(owner, 10, None)).items
+    async with compose() as app:
+        maintenance = app.cockpit_maintenance
+        assert maintenance and app.cockpit_local_outbox
+        await maintenance.flush_publications(app.cockpit_local_outbox)
+        assert await maintenance.flush_publications(app.cockpit_local_outbox) == 0
+        assert len((await app.schedules.list(owner, 10, None)).items) == 1
+        async with app.uow_factory() as uow:
+            layout = await uow.cockpit_widgets.get_layout(owner, DeviceClass.REGULAR)
+            assert layout and layout.revision == 2
+            assert [tile.slug for tile in layout.placements] == ["weather"]
+            assert not await uow.process_events.unfinished(owner, "cockpit.install.pending")

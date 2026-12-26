@@ -1581,6 +1581,34 @@ that approval and component idempotency keys. A later conflicting edit is never
 overwritten. Collection starts at the next interval boundary, without an extra
 hidden run. Individual mutation tools retain their existing rules.
 
+### Finishing an approved installation (ADR-0394)
+
+A pending installation returns its stage, `complete: false` and
+`automatic_resume: true`. The chat can report pending and stop polling.
+Maintenance consumes only explicit pending events for this owner, after the
+job and widget outboxes run. It resumes the exact approved proposal after
+each commit, rechecks current permissions and constraints, and records the
+stage outcome. A rejected or superseded component stops the installation.
+The same preparation IDs can check or retry it.
+
+The approval includes dashboard placement. After activation, append a new
+widget at its first supported size to each saved layout with space. Keep
+tile order, compatible sizes and the automatic display on devices without
+a saved layout. Updates repair unsupported sizes in place and respect hidden
+tiles. Placement checks the live revision, uses each layout's expected
+revision and emits `layout.updated` only for changes. Record placement once
+so a retry respects subsequent removals. Older approvals cannot add tiles.
+Diagnostics distinguish automatic display, placement, hidden tiles, full
+boards and unsupported sizes. A missing placement leaves installation
+incomplete even when the collector schedule is active. Use `cockpit.configure`
+for requested layout changes, preserving the other tiles.
+
+Cockpit (ADR-0394) keys layout reads on saved layouts and live widget
+revisions. Diagnostics key revision, placement and failure observations,
+excluding publication retry counters and deadlines. Installation keys the
+component revision and stage or the live placement and schedule state.
+Unchanged polls still count toward the same limit.
+
 ### Refresh repair (ADR-0271)
 
 Widget upkeep is operational work. Every feed-keeping occurrence carries the

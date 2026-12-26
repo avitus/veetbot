@@ -13,10 +13,12 @@ from agent_core.adapters.cockpit.git import FakeWidgetRepository
 from agent_core.application.cockpit import CommitOutboxWorker
 from agent_core.bootstrap import build
 from agent_core.domain.approvals import ApprovalResolutionType
+from agent_core.domain.cockpit import DeviceClass, Layout, Placement, TileSize
 from agent_core.domain.messages import FakeModelScript, ScriptedToolCall, ScriptedTurn, TextPart
 from agent_core.domain.policies import SideEffectClass
 from agent_core.domain.runs import RunStatus
 from agent_core.domain.tool_output import content_bytes
+from agent_core.tools.cockpit import CockpitReadTool
 from agent_core.tools.cockpit_installation import CockpitInstallTool
 from agent_core.tools.registry import RegisteredTool
 from tests.contract.support import tool_context
@@ -119,7 +121,7 @@ async def prepared(
             schedule_worker_enabled=True,
         ),
         script=script,
-        enabled_tools=["job.manage", "cockpit.prepare", "cockpit.install"],
+        enabled_tools=["job.manage", "cockpit.prepare", "cockpit.install", "cockpit.read"],
         job_runner_override=Runner(),
         cockpit_builder_override=builder,
         cockpit_local_branch=True,
@@ -620,3 +622,211 @@ async def test_recovery_distinguishes_different_collections_for_the_same_widget(
         )
         other = await inspect.execute(args, limited)
         assert other.structured and "widget_preparations" not in other.structured
+
+
+def sized_widget(body: dict[str, Any]) -> None:
+    body["files"]["widget.json"] = (
+        '{"schema":1,"slug":"weather","sizes":["md","sm"],"feeds":[{"id":"agent.counts"}]}'
+    )
+
+
+def installer_for(composition: Any) -> CockpitInstallTool:
+    return cast(
+        CockpitInstallTool,
+        composition.tool_pipeline._registry.get("cockpit.install").implementation,
+    )
+
+
+async def approve_install(composition: Any, script: FakeModelScript, invocation: Any) -> Any:
+    add_install(script, reference(invocation))
+    run_id = await composition.runs.submit("Install.", session_id=invocation.session_id)
+    [approval] = await composition.approvals.list_pending(run_id=run_id)
+    await composition.approvals.resolve(approval.id, ApprovalResolutionType.APPROVE_ONCE)
+    async with composition.uow_factory() as uow:
+        [call] = await uow.invocations.list_for_run(run_id, composition.principal)
+    return call
+
+
+def widget_worker(composition: Any) -> CommitOutboxWorker:
+    return CommitOutboxWorker(
+        uow_factory=composition.uow_factory,
+        clock=composition.clock,
+        ids=composition.ids,
+        principal=composition.principal,
+        repository=FakeWidgetRepository(),
+    )
+
+
+async def test_maintenance_finishes_both_publications_without_another_turn() -> None:
+    async with prepared(change=sized_widget) as (composition, script, invocation, _, _):
+        installer = installer_for(composition)
+        owner = composition.principal
+        jobs = installer.jobs.publication
+        remote, jobs.repository = jobs.repository, None
+        call = await approve_install(composition, script, invocation)
+        assert call.structured_result["stage"] == "job"
+        assert call.structured_result["automatic_resume"] is True
+        assert await installer.resume_pending(owner) == 0
+        jobs.repository = remote
+        assert await jobs.flush(owner) == 1
+        assert await installer.resume_pending(owner) == 1
+        assert not (await composition.schedules.list(owner, 10, None)).items
+        assert await widget_worker(composition).run_once() == 1
+        assert await installer.resume_pending(owner) == 1
+        assert await installer.resume_pending(owner) == 0
+        assert len((await composition.schedules.list(owner, 10, None)).items) == 1
+        async with composition.uow_factory() as uow:
+            [job] = await uow.jobs.list(owner)
+            assert len(job.grants) == 1
+            assert await uow.cockpit_widgets.get_layout(owner, DeviceClass.COMPACT) is None
+
+
+async def test_new_widget_appends_once_and_replay_respects_later_removal() -> None:
+    async with prepared(job=False, change=sized_widget) as (composition, script, invocation, _, _):
+        owner = composition.principal
+        previous = Placement(slug="other", size=TileSize.SM)
+        async with composition.uow_factory() as uow:
+            for device in DeviceClass:
+                await uow.cockpit_widgets.put_layout(
+                    Layout(
+                        tenant_id=owner.tenant_id,
+                        principal_id=owner.principal_id,
+                        device_class=device,
+                        revision=1,
+                        placements=(previous,),
+                        updated_at=composition.clock.now(),
+                    ),
+                    expected_revision=None,
+                )
+        call = await approve_install(composition, script, invocation)
+        assert call.structured_result["state"] == "pending_commit"
+        assert await widget_worker(composition).run_once() == 1
+        add_install(script, reference(invocation))
+        await composition.runs.submit("Resume.", session_id=invocation.session_id)
+        async with composition.uow_factory() as uow:
+            for device in DeviceClass:
+                layout = await uow.cockpit_widgets.get_layout(owner, device)
+                assert layout.placements == (previous, Placement(slug="weather", size=TileSize.MD))
+                assert layout.revision == 2
+                await uow.cockpit_widgets.put_layout(
+                    layout.model_copy(update={"placements": (previous,), "revision": 3}),
+                    expected_revision=2,
+                )
+        await installer_for(composition).resume_pending(owner)
+        add_install(script, reference(invocation))
+        replay = await composition.runs.submit("Resume.", session_id=invocation.session_id)
+        async with composition.uow_factory() as uow:
+            [last] = await uow.invocations.list_for_run(replay, owner)
+            assert last.structured_result["complete"] is False
+            for device in DeviceClass:
+                layout = await uow.cockpit_widgets.get_layout(owner, device)
+                assert layout.revision == 3 and layout.placements == (previous,)
+
+
+async def test_layout_evidence_changes_on_activation_even_without_a_saved_layout() -> None:
+    async with prepared(job=False, change=sized_widget) as (composition, script, invocation, _, _):
+        reader = CockpitReadTool(installer_for(composition).cockpit)
+        context = replace(tool_context(), principal=composition.principal)
+        args = {"operation": "get_layouts"}
+        await approve_install(composition, script, invocation)
+        before = await reader.execute(args, context)
+        assert before.ok
+        assert await widget_worker(composition).run_once() == 1
+        after = await reader.execute(args, context)
+        repeat = await reader.execute(args, context)
+        assert before.evidence_key != after.evidence_key
+        assert after.evidence_key == repeat.evidence_key
+
+
+@pytest.mark.parametrize("activate", [True, False])
+async def test_layout_loop_still_stops_unchanged_polls(
+    activate: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from tests.gates.test_runtime_tool_budget import _control_texts, _requests
+
+    async with prepared(job=False, change=sized_widget) as (app, script, invocation, _, _):
+        await approve_install(app, script, invocation)
+        reader = app.tool_pipeline._registry.get("cockpit.read").implementation
+        execute = reader.execute
+
+        async def observe(arguments: Any, context: Any) -> Any:
+            if activate and context.call_id == "layout-2":
+                assert await widget_worker(app).run_once() == 1
+            return await execute(arguments, context)
+
+        monkeypatch.setattr(reader, "execute", observe)
+        script.turns.extend(
+            ScriptedTurn(
+                tool_calls=[
+                    ScriptedToolCall(
+                        name="cockpit.read",
+                        arguments={"operation": "get_layouts"},
+                        call_id=f"layout-{i}",
+                    )
+                ]
+            )
+            for i in range(4)
+        )
+        script.turns.append(ScriptedTurn(text="Layout observed."))
+        run_id = await app.runs.submit("Check my dashboard.", session_id=invocation.session_id)
+        run = await app.runs.get(run_id)
+        assert run.status is RunStatus.COMPLETED and run.tool_call_count == 4
+        controls = _control_texts(_requests(app)[-1])
+        assert any("repeated-tool synthesis" in text for text in controls) is (not activate)
+
+
+async def test_maintenance_rechecks_operator_limits_before_granting_access() -> None:
+    async with prepared(change=sized_widget) as (app, script, invocation, _, _):
+        installer = installer_for(app)
+        jobs = installer.jobs.publication
+        remote, jobs.repository = jobs.repository, None
+        await approve_install(app, script, invocation)
+        installer.operator_hosts = frozenset()
+        jobs.repository = remote
+        assert await jobs.flush(app.principal) == 1
+        assert await installer.resume_pending(app.principal) == 1
+        async with app.uow_factory() as uow:
+            [job] = await uow.jobs.list(app.principal)
+            assert not job.grants
+            assert not await uow.cockpit_widgets.list_widgets(app.principal)
+            [event] = await uow.process_events.list("cockpit.install.finished")
+            assert event.payload["outcome"] == "blocked"
+
+
+async def test_full_dashboard_is_reported_without_displacing_tiles_or_losing_refresh() -> None:
+    from agent_core.domain.cockpit import LAYOUT_MAX_PLACEMENTS
+
+    async with prepared(change=sized_widget) as (app, script, invocation, _, _):
+        owner = app.principal
+        full = Layout(
+            tenant_id=owner.tenant_id,
+            principal_id=owner.principal_id,
+            device_class=DeviceClass.COMPACT,
+            revision=1,
+            placements=tuple(
+                Placement(slug=f"tile-{i}", size=TileSize.SM) for i in range(LAYOUT_MAX_PLACEMENTS)
+            ),
+            updated_at=app.clock.now(),
+        )
+        async with app.uow_factory() as uow:
+            await uow.cockpit_widgets.put_layout(full, expected_revision=None)
+        await approve_install(app, script, invocation)
+        assert await widget_worker(app).run_once() == 1
+        installer = installer_for(app)
+        await installer.resume_pending(owner)
+        assert len((await app.schedules.list(owner, 10, None)).items) == 1
+        add_install(script, reference(invocation))
+        replay = await app.runs.submit("Status.", session_id=invocation.session_id)
+        async with app.uow_factory() as uow:
+            assert await uow.cockpit_widgets.get_layout(owner, DeviceClass.COMPACT) == full
+            [last] = await uow.invocations.list_for_run(replay, owner)
+            assert last.structured_result["complete"] is False
+            assert last.structured_result["placement"]["compact"] == "full"
+        result = await CockpitReadTool(installer.cockpit).execute(
+            {"operation": "diagnostics", "slug": "weather"},
+            replace(tool_context(), principal=owner),
+        )
+        assert (
+            result.structured
+            and result.structured["placement"] == last.structured_result["placement"]
+        )

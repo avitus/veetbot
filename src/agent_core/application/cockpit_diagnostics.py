@@ -9,7 +9,7 @@ from typing import Any
 from uuid import NAMESPACE_URL, UUID, uuid5
 
 from agent_core.domain.agents import Principal
-from agent_core.domain.cockpit import BuildDiagnostic
+from agent_core.domain.cockpit import BuildDiagnostic, DeviceClass, WidgetState, placement_state
 from agent_core.domain.cockpit_views import CockpitDeviceFailure, DeviceFailureCode
 from agent_core.domain.errors import NotFoundError
 from agent_core.domain.events import ProcessEvent
@@ -100,10 +100,18 @@ async def diagnostics(
                 observations.append(
                     {"code": code.value, "first_seen": observation.created_at.isoformat()}
                 )
+    placement = {}
+    if widget and widget.state is WidgetState.ACTIVE and widget.live_revision_id:
+        live = await uow.cockpit_widgets.get_revision(owner, widget.live_revision_id)
+        sizes = json.loads(live.files.get("widget.json", "{}")).get("sizes", [])
+        for device in DeviceClass:
+            layout = await uow.cockpit_widgets.get_layout(owner, device)
+            placement[device.value] = placement_state(layout, slug, sizes)
     publication = await uow.cockpit_outbox.first_for_widget(owner, slug)
     return {
         "slug": slug,
         "revision_id": str(revision.id) if revision else None,
+        "placement": placement,
         "live_revision_id": str(widget.live_revision_id)
         if widget and widget.live_revision_id
         else None,

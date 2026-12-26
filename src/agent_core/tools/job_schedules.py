@@ -1,5 +1,6 @@
 """Schedule tool versions that pin a saved job and its existing private grant."""
 
+from collections.abc import Awaitable, Callable
 from decimal import Decimal
 from typing import Any
 from uuid import UUID
@@ -120,6 +121,18 @@ class JobScheduleCreateTool(CockpitScheduleCreateTool):
         """Apply job schedule changes or delegate ordinary schedules to the existing tool."""
         if "task" not in arguments:
             return await super().execute(arguments, context)
+        return await self.create_job(
+            arguments, context.principal, context.idempotency_key, context.mark_effect_sent
+        )
+
+    async def create_job(
+        self,
+        arguments: dict[str, Any],
+        principal: Principal,
+        request_key: str,
+        mark_effect_sent: Callable[[], Awaitable[None]] | None = None,
+    ) -> ToolResult:
+        """Pin the exact job grant for a direct call or an already dispatched installation."""
         try:
             if any(
                 arguments.get(key)
@@ -143,13 +156,12 @@ class JobScheduleCreateTool(CockpitScheduleCreateTool):
             definition = await pin_job(
                 definition,
                 JobTask.model_validate(arguments["task"]),
-                context.principal,
+                principal,
                 self._uow_factory,
             )
-            await context.mark_effect_sent()
-            record = await self._service.create(
-                context.principal, definition, context.idempotency_key
-            )
+            if mark_effect_sent is not None:
+                await mark_effect_sent()
+            record = await self._service.create(principal, definition, request_key)
             schedule = record.schedule
             body = {
                 "schedule_id": str(schedule.id),

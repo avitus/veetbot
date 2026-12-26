@@ -1,15 +1,26 @@
 """Bind a complete widget installation to one immutable preparation (ADR-0270)."""
 
+import json
 from datetime import datetime
 from hashlib import sha256
 from typing import Any
-from uuid import UUID
+from uuid import NAMESPACE_URL, UUID, uuid5
 
 from agent_core.domain.agents import Principal
 from agent_core.domain.approvals import ApprovalRequest, ApprovalStatus
 from agent_core.domain.canonical import canonical_json
+from agent_core.domain.cockpit import (
+    CockpitEventKind,
+    DeviceClass,
+    Layout,
+    Placement,
+    TileSize,
+    WidgetState,
+    placement_state,
+)
 from agent_core.domain.cockpit_installation import WidgetInstallation
 from agent_core.domain.errors import NotFoundError
+from agent_core.domain.events import ProcessEvent
 from agent_core.domain.policies import (
     AuthorizationTurn,
     PolicyDecision,
@@ -101,6 +112,79 @@ async def installation_approval(
     ):
         return approval
     return None
+
+
+async def place_widget(
+    factory: UnitOfWorkFactory,
+    owner: Principal,
+    plan: WidgetInstallation,
+    revision_id: UUID,
+    key: str,
+    now: datetime,
+    *,
+    approved: bool,
+) -> dict[str, str]:
+    """Merge into saved boards once. Leave implicit boards and subsequent edits alone."""
+    marker = key + ":placed"
+    status: dict[str, str] = {}
+    async with factory() as uow:
+        widgets = uow.cockpit_widgets
+        widget = await widgets.get_widget(owner, plan.slug, lock=True)
+        if (
+            widget.state is not WidgetState.ACTIVE
+            or widget.live_revision_id != revision_id
+            or await uow.cockpit_outbox.removal_queued(owner, plan.slug)
+        ):
+            raise ValueError("The approved widget is no longer the active revision.")
+        first = approved and await uow.process_events.get_by_derivation(marker) is None
+        sizes = json.loads(plan.files["widget.json"]).get("sizes", [])
+        changes: list[Layout] = []
+        for device in DeviceClass:
+            layout = await widgets.get_layout(owner, device)
+            current = placement_state(layout, plan.slug, sizes)
+            status[device.value] = current
+            if not first or layout is None or current in {"placed", "full"}:
+                continue
+            if current == "hidden" and plan.expected_revision is not None:
+                continue
+            if not sizes:
+                raise ValueError("The widget has no supported dashboard size.")
+            tile = Placement(slug=plan.slug, size=TileSize(sizes[0]))
+            tiles = [tile if old.slug == plan.slug else old for old in layout.placements]
+            if current == "hidden":
+                tiles.append(tile)
+            changes.append(
+                Layout(
+                    tenant_id=owner.tenant_id,
+                    principal_id=owner.principal_id,
+                    device_class=device,
+                    placements=tuple(tiles),
+                    revision=layout.revision + 1,
+                    updated_at=now,
+                )
+            )
+            status[device.value] = "placed"
+        for change in changes:
+            await widgets.put_layout(change, expected_revision=change.revision - 1)
+            await uow.cockpit_events.append(
+                owner,
+                kind=CockpitEventKind.LAYOUT_UPDATED,
+                subject=change.device_class.value,
+                occurred_at=now,
+            )
+        if first:
+            await uow.process_events.append(
+                ProcessEvent(
+                    id=uuid5(NAMESPACE_URL, marker),
+                    event_type="cockpit.install.placed",
+                    actor_type="cockpit",
+                    actor_id=owner.principal_id,
+                    derivation_key=marker,
+                    payload={"revision_id": str(revision_id)},
+                    created_at=now,
+                )
+            )
+    return status
 
 
 class WidgetInstallationAuthorizer:

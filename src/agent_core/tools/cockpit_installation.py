@@ -2,9 +2,10 @@
 
 import ast
 import json
+import logging
 from dataclasses import replace
 from typing import Any
-from uuid import UUID
+from uuid import NAMESPACE_URL, UUID, uuid5
 
 from agent_core.application.authorization import require_scope
 from agent_core.application.cockpit import screen_names, screen_settings_values
@@ -13,24 +14,35 @@ from agent_core.application.cockpit_installation import (
     INSTALL_SCOPES,
     installation_approval,
     installation_key,
+    place_widget,
     prepared_installation,
 )
 from agent_core.application.job_grants import revision_grant_id
 from agent_core.application.jobs import _strings, job_commit_message
-from agent_core.domain.approvals import ApprovalPresentation
+from agent_core.domain.agents import Principal
+from agent_core.domain.approvals import ApprovalPresentation, ApprovalRequest
 from agent_core.domain.cockpit_installation import WidgetInstallation
-from agent_core.domain.errors import AgentCoreError, NotFoundError
+from agent_core.domain.errors import AgentCoreError, ConflictError, NotFoundError, RateLimitedError
 from agent_core.domain.events import ProcessEvent
 from agent_core.domain.jobs import JobGrant, JobProgram
 from agent_core.domain.policies import IdempotencyClass, RiskLevel, SideEffectClass, TrustLevel
+from agent_core.domain.runs import RunKind
 from agent_core.domain.tool_output import content_bytes
 from agent_core.domain.tools import ToolExecutionContext, ToolFailureKind, ToolResult, ToolSpec
 from agent_core.ports.cockpit import BuildScreen, WidgetBuildFailedError
-from agent_core.tools.cockpit import CockpitToolset, CockpitWidgetWriteTool, offers_widget_writes
+from agent_core.tools.cockpit import (
+    CockpitToolset,
+    CockpitWidgetWriteTool,
+    cockpit_evidence,
+    offers_widget_writes,
+)
 from agent_core.tools.cockpit import _failure as cockpit_failure
 from agent_core.tools.job_schedules import JobScheduleCreateTool
 from agent_core.tools.jobs import JobToolset, _failure, _ok
 
+logger = logging.getLogger(__name__)
+_PENDING = "cockpit.install.pending"
+_WAITING = {"pending_commit", "committed"}
 INSTALL_TOOL_NAMES = ("cockpit.prepare", "cockpit.install")
 
 
@@ -99,7 +111,7 @@ class CockpitPrepareTool:
         try:
             await self._owner_chat(context)
             plan = WidgetInstallation.model_validate(arguments)
-            await self._check(plan, context)
+            await self._check(plan, context.principal)
             # Keep the receipt inline. The approval still resolves the exact
             # inputs and access from the immutable invocation.
             summary = plan.summary()
@@ -136,12 +148,11 @@ class CockpitPrepareTool:
     async def _check(
         self,
         plan: WidgetInstallation,
-        context: ToolExecutionContext,
+        owner: Principal,
         *,
         resuming: bool = False,
     ) -> None:
         """Recheck constraints on every attempt; component services fence resumed revisions."""
-        owner = context.principal
         if not resuming:
             head = await self.cockpit.publication.head_revision(owner, plan.slug)
             if (None if head is None else head.id) != plan.expected_revision:
@@ -223,8 +234,9 @@ class CockpitInstallTool(CockpitPrepareTool):
     spec = _spec(
         "cockpit.install",
         "Install the exact successful cockpit.prepare proposal after ONE summarized approval. "
-        "The approval covers widget/job publication, private access and the refresh schedule. "
-        "If publication is pending, repeat these same IDs to resume without another approval. "
+        "Approval covers publication, dashboard placement, private access and scheduling. "
+        "Pending commits continue automatically. Report pending and stop polling. "
+        "Use the same IDs to check or retry. Report completion only when complete is true. "
         "Changed code or access needs a new preparation. Collection begins at the next interval.",
         INSTALL_ARGUMENTS,
         prepare=False,
@@ -244,7 +256,7 @@ class CockpitInstallTool(CockpitPrepareTool):
         )
         return ApprovalPresentation(
             summary=plan.headline(),
-            arguments={**plan.summary(), **arguments},
+            arguments={**plan.summary(), **arguments, "dashboard_placement": True},
         )
 
     async def execute(self, arguments: dict[str, Any], context: ToolExecutionContext) -> ToolResult:
@@ -272,7 +284,7 @@ class CockpitInstallTool(CockpitPrepareTool):
             async with self.cockpit.uow_factory() as uow:
                 receipt = await uow.process_events.get_by_derivation(key)
             # A receipt reuses approval, never mutable operator or privacy constraints.
-            await self._check(plan, context, resuming=receipt is not None)
+            await self._check(plan, context.principal, resuming=receipt is not None)
             if receipt is None:
                 async with self.cockpit.uow_factory() as uow:
                     await uow.process_events.append(
@@ -287,7 +299,7 @@ class CockpitInstallTool(CockpitPrepareTool):
                         )
                     )
             await context.mark_effect_sent()
-            return await self._install(plan, context, key, approval.id)
+            return await self._install(plan, context.principal, key, approval, arguments)
         except WidgetBuildFailedError:
             return cockpit_failure(
                 ToolFailureKind.UPSTREAM_ERROR,
@@ -301,12 +313,15 @@ class CockpitInstallTool(CockpitPrepareTool):
     async def _install(
         self,
         plan: WidgetInstallation,
-        context: ToolExecutionContext,
+        owner: Principal,
         key: str,
-        approval_id: UUID,
+        approval: ApprovalRequest,
+        arguments: dict[str, Any],
+        *,
+        background: bool = False,
     ) -> ToolResult:
         """Publish approved components idempotently, then schedule the live collector."""
-        owner = context.principal
+        approval_id = approval.id
         task: dict[str, Any] | None = None
         if plan.job is not None:
             job = plan.job
@@ -320,18 +335,18 @@ class CockpitInstallTool(CockpitPrepareTool):
                 request_key=key + ":job",
                 private_inputs=job.access.inputs,
             )
-            await publication.flush(owner)
+            if revision.state == "pending_commit" and not background:
+                await publication.flush(owner)
             async with self.cockpit.uow_factory() as uow:
                 saved = await uow.jobs.get(owner, job.slug)
                 revision = saved.revisions[str(revision.id)]
-                if (
-                    revision.state != "live"
-                    or saved.live_revision_id != revision.id
-                    or saved.archived
-                ):
-                    return _ok({"state": revision.state, "stage": "job", "complete": False})
+                job_ready = (
+                    revision.state == "live"
+                    and saved.live_revision_id == revision.id
+                    and not saved.archived
+                )
                 grant_id = revision_grant_id(approval_id, revision.id)
-                if str(grant_id) not in saved.grants:
+                if job_ready and str(grant_id) not in saved.grants:
                     grant = JobGrant(
                         id=grant_id,
                         access=job.access,
@@ -347,28 +362,75 @@ class CockpitInstallTool(CockpitPrepareTool):
                         ),
                         expected_version=saved.version,
                     )
+            if not job_ready:
+                return await self._incomplete(
+                    owner, key, approval, arguments, "job", job.slug, revision.id, revision.state
+                )
             task = {
                 "kind": "job",
                 "slug": job.slug,
                 "revision_id": str(revision.id),
                 "grant_id": str(grant_id),
             }
-        widget_arguments: dict[str, Any] = {
-            "operation": "create" if plan.expected_revision is None else "update",
-            "slug": plan.slug,
-            "files": plan.files,
-        }
-        if plan.expected_revision is not None:
-            widget_arguments["expected_revision"] = str(plan.expected_revision)
-        result = await CockpitWidgetWriteTool(self.cockpit).execute(
-            widget_arguments,
-            replace(context, idempotency_key=key + ":widget"),
+        publication_key = key + ":widget"
+        widgets = self.cockpit.publication
+        replay = await widgets.replayed(owner, publication_key)
+        if replay is None:
+            accepted = await widgets.write(
+                owner,
+                plan.slug,
+                plan.files,
+                expected_revision=plan.expected_revision,
+                origin_run_id=approval.run_id,
+                request_key=publication_key,
+            )
+            widget_id = accepted.id
+        else:
+            widget_id = replay.revision_id
+        # Do not spend the interactive deadline polling a separate worker.
+        tools = replace(self.cockpit, commit_wait_seconds=0)
+        result = await CockpitWidgetWriteTool(tools).publication_outcome(
+            owner, widget_id, "create" if plan.expected_revision is None else "update"
         )
-        if not result.ok or result.structured is None or result.structured.get("state") != "live":
-            return result
+        assert result.structured is not None
+        state = result.structured["state"]
+        if state != "live":
+            return await self._incomplete(
+                owner,
+                key,
+                approval,
+                arguments,
+                "widget",
+                plan.slug,
+                widget_id,
+                state,
+                result.structured,
+            )
+        placement = await place_widget(
+            self.cockpit.uow_factory,
+            owner,
+            plan,
+            widget_id,
+            key,
+            self.cockpit.clock.now(),
+            approved=approval.arguments.get("dashboard_placement") is True,
+        )
+        body: dict[str, Any] = {
+            "widget": result.structured,
+            "placement": placement,
+            "complete": True,
+        }
+        if set(placement.values()) - {"automatic", "placed"}:
+            body.update(
+                complete=False,
+                stage="placement",
+                next="Ask which tile to remove before changing a full layout."
+                if "full" in placement.values()
+                else "Use cockpit.configure for requested layout changes.",
+            )
         if task is not None:
             assert plan.job is not None
-            scheduled = await self.schedule.execute(
+            scheduled = await self.schedule.create_job(
                 {
                     "title": plan.job.manifest.title,
                     "instruction": "Refresh the approved widget feed.",
@@ -379,11 +441,145 @@ class CockpitInstallTool(CockpitPrepareTool):
                     },
                     "task": task,
                 },
-                replace(context, idempotency_key=key + ":schedule"),
+                owner,
+                key + ":schedule",
             )
             if not scheduled.ok:
                 return scheduled
-            return _ok(
-                {"complete": True, "widget": result.structured, "schedule": scheduled.structured}
-            )
-        return _ok({"complete": True, "widget": result.structured})
+            body["schedule"] = scheduled.structured
+            if not scheduled.structured or scheduled.structured.get("state") != "ACTIVE":
+                body.update(complete=False, stage="schedule")
+        result = _ok(body)
+        result.evidence_key = cockpit_evidence(
+            ["live", str(widget_id), placement, (body.get("schedule") or {}).get("state")]
+        )
+        return result
+
+    async def _incomplete(
+        self,
+        owner: Principal,
+        key: str,
+        approval: ApprovalRequest,
+        arguments: dict[str, Any],
+        stage: str,
+        slug: str,
+        revision_id: UUID,
+        state: str,
+        widget: dict[str, Any] | None = None,
+    ) -> ToolResult:
+        """Hand only pending revisions to maintenance. Never replay historical receipts."""
+        waiting = state in _WAITING
+        if waiting:
+            marker = key + ":pending:" + stage
+            async with self.cockpit.uow_factory() as uow:
+                await uow.process_events.append(
+                    ProcessEvent(
+                        id=uuid5(NAMESPACE_URL, marker),
+                        event_type=_PENDING,
+                        actor_type="cockpit",
+                        actor_id=owner.principal_id,
+                        derivation_key=marker,
+                        payload={
+                            "tenant_id": owner.tenant_id,
+                            "principal_id": owner.principal_id,
+                            "session_id": str(approval.session_id),
+                            "approval_id": str(approval.id),
+                            "arguments": arguments,
+                            "stage": stage,
+                            "slug": slug,
+                            "revision_id": str(revision_id),
+                        },
+                        created_at=self.cockpit.clock.now(),
+                    )
+                )
+        result = _ok(
+            {
+                **(widget or {}),
+                "stage": stage,
+                "state": state,
+                "complete": False,
+                "automatic_resume": waiting,
+            }
+        )
+        result.evidence_key = cockpit_evidence([stage, str(revision_id), state])
+        return result
+
+    async def resume_pending(self, owner: Principal) -> int:
+        """Drain durable handoffs only after their exact outbox revision settles."""
+        async with self.cockpit.uow_factory() as uow:
+            pending = await uow.process_events.unfinished(owner, _PENDING)
+        count = 0
+        for entry in pending:
+            try:
+                outcome = await self._resume(owner, entry)
+            except (WidgetBuildFailedError, RateLimitedError):
+                continue
+            except ConflictError as error:
+                if error.reason == "layout_changed":
+                    continue
+                outcome = "conflict"
+            except (ValueError, KeyError, AgentCoreError):
+                outcome = "blocked"
+            except Exception as error:
+                # One unavailable dependency must not block unrelated publications.
+                logger.error("cockpit_install_retry", extra={"error_class": type(error).__name__})
+                continue
+            if outcome is None:
+                continue
+            marker = entry.derivation_key + ":finished"
+            async with self.cockpit.uow_factory() as uow:
+                await uow.process_events.append(
+                    ProcessEvent(
+                        id=uuid5(NAMESPACE_URL, marker),
+                        event_type="cockpit.install.finished",
+                        actor_type="cockpit",
+                        actor_id=owner.principal_id,
+                        derivation_key=marker,
+                        payload={"outcome": outcome},
+                        created_at=self.cockpit.clock.now(),
+                    )
+                )
+            count += 1
+        return count
+
+    async def _resume(self, owner: Principal, entry: ProcessEvent) -> str | None:
+        """Reauthorize against the original session, proposal and current operator limits."""
+        payload = entry.payload
+        session_id = UUID(payload["session_id"])
+        revision_id = UUID(payload["revision_id"])
+        arguments = payload["arguments"]
+        key = installation_key(owner, UUID(arguments["preparation_id"]))
+        async with self.cockpit.uow_factory() as uow:
+            if payload["stage"] == "job":
+                job = await uow.jobs.get(owner, payload["slug"])
+                state = job.revisions[str(revision_id)].state
+            else:
+                state = (await uow.cockpit_widgets.get_revision(owner, revision_id)).state
+        if state in _WAITING:
+            return None
+        if state != "live":
+            return state
+        for scope in INSTALL_SCOPES:
+            require_scope(owner, scope)
+        approval = await installation_approval(
+            self.cockpit.uow_factory, owner, session_id, arguments
+        )
+        if approval is None or str(approval.id) != payload["approval_id"]:
+            return "blocked"
+        async with self.cockpit.uow_factory() as uow:
+            session = await uow.sessions.get(session_id, owner)
+            run = await uow.runs.get(approval.run_id, owner)
+        if (
+            run.kind is not RunKind.INTERACTIVE
+            or run.session_id != session_id
+            or not offers_widget_writes(session.metadata)
+        ):
+            return "blocked"
+        plan = await prepared_installation(self.cockpit.uow_factory, owner, session_id, arguments)
+        await self._check(plan, owner, resuming=True)
+        result = await self._install(plan, owner, key, approval, arguments, background=True)
+        if not result.ok or not result.structured:
+            return "blocked"
+        if result.structured.get("automatic_resume"):
+            return "advanced"
+        return "complete" if result.structured.get("complete") else "incomplete"

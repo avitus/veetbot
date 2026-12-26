@@ -952,6 +952,19 @@ class InMemoryProcessEventRepository:
             ]
         return sorted(rows, key=lambda event: (event.created_at, event.id.int))
 
+    async def unfinished(
+        self, principal: Principal, event_type: str
+    ) -> builtins.list[ProcessEvent]:
+        async with self._lock:
+            return [
+                event.model_copy(deep=True)
+                for event in self._events.values()
+                if event.event_type == event_type
+                and event.payload.get("tenant_id") == principal.tenant_id
+                and event.payload.get("principal_id") == principal.principal_id
+                and event.derivation_key + ":finished" not in self._events
+            ]
+
     async def list_filtered(
         self,
         *,

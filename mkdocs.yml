@@ -533,4 +533,5 @@ nav:
       - "ADR-0391 — Recheck selected browser branches before action proposals": adr/0391-recheck-browser-branches-before-actions.md
       - "ADR-0392 — A requested Kindle import covers each new batch": adr/0392-private-kindle-imports.md
       - "ADR-0393 — Remember Kindle sign-in on this device": adr/0393-remember-kindle-sign-in.md
+      - "ADR-0394 — Finish approved widget installations after publication": adr/0394-finish-approved-widget-installations.md
   - Changelog: changelog.md
