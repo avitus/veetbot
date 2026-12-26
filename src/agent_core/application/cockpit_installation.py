@@ -151,7 +151,10 @@ async def place_widget(
         first = approved and await uow.process_events.get_by_derivation(marker) is None
         sizes = json.loads(plan.files["widget.json"]).get("sizes", [])
         activation = await uow.process_events.get_by_derivation(_commit_key(owner, revision_id))
-        baseline = activation.payload.get("layout_revisions", {}) if activation else {}
+        baseline = activation.payload.get("layout_revisions") if activation else None
+        if not isinstance(baseline, dict):
+            baseline = {}
+        known = all(type(baseline.get(device.value)) is int for device in DeviceClass)
         changes: list[Layout] = []
         manual_revision: dict[DeviceClass, int] = {}
         for device in DeviceClass:
@@ -166,7 +169,13 @@ async def place_widget(
             # placements. Another install is not an owner decision to hide this tile.
             prior = await uow.process_events.get_by_derivation(_automatic_layout_key(layout))
             manual_revision[device] = prior.payload["base_revision"] if prior else layout.revision
-            if manual_revision[device] > baseline.get(device.value, 0):
+            at_activation = baseline.get(device.value)
+            if type(at_activation) is int:
+                if manual_revision[device] > at_activation:
+                    continue
+            elif layout.updated_at >= widget.updated_at:
+                # A previous outbox worker recorded no layout version. Only a board
+                # strictly older than activation is safe to extend. Ties favor the owner.
                 continue
             if not sizes:
                 raise ValueError("The widget has no supported dashboard size.")
@@ -205,7 +214,7 @@ async def place_widget(
                 subject=change.device_class.value,
                 occurred_at=now,
             )
-        if first:
+        if first and known:
             await uow.process_events.append(
                 ProcessEvent(
                     id=uuid5(NAMESPACE_URL, marker),

@@ -292,9 +292,27 @@ and installs/restarts the optional units. It then fails unless each enabled
 calling unit is still running without an automatic restart, so a unit that
 cannot start fails the release. The proxy includes its call route only when the
 active release enables ingress. Verify both units, HTTPS routing and release
-identity. During rollback, stop both calling units before switching releases;
-restart only units supported by the target release and restore its flags and
-proxy configuration.
+identity.
+
+### Roll back calling
+
+Stop both calling units before switching releases. If the target predates
+the outbound history check, keep `AGENT_CALL_ENABLED`,
+`AGENT_CALL_INGRESS_ENABLED` and `AGENT_CALL_NOTIFICATIONS_ENABLED` at zero
+in the applicable environments before starting that release. A rollback can
+restart services, and the older dispatcher ignores a recorded history denial.
+
+Before restoring calling, independently verify a successful read of outbound
+history for the configured account and originating number with the credentials
+the application and worker will actually use. Use the read-only list operation
+with a one-call limit and require a valid response. A retry timestamp, local
+call records and permission to submit calls do not establish read access.
+If verification fails or is unavailable, leave calling disabled and follow
+[the credential recovery steps](#recover-from-a-rejected-api-key). Never dial
+to test access. Keep uncertain reservations until separately reconciled.
+
+After the read succeeds, restore only the target's supported flags, units
+and proxy configuration. Confirm the worker advances its outbound scan.
 
 With an explicitly approved test recipient, verify one inbound call and one
 outbound call. Confirm the greeting, the truthful answer when asked about AI

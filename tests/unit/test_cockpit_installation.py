@@ -1060,3 +1060,43 @@ async def test_automatic_appends_after_shared_activation_preserve_both_tiles() -
         async with app.uow_factory() as uow:
             layout = await uow.cockpit_widgets.get_layout(owner, device)
             assert [tile.slug for tile in layout.placements] == ["weather", "second"]
+
+
+@pytest.mark.parametrize("age", [-1, 0, 1])
+async def test_old_activation_without_layout_revisions_respects_owner_saves(
+    age: int, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from datetime import timedelta
+
+    async with prepared(job=False, change=sized_widget) as (app, script, invocation, _, _):
+        owner = app.principal
+        await approve_install(app, script, invocation)
+        async with app.uow_factory() as uow:
+            events = uow.process_events
+        append = events.append
+
+        async def legacy_event(event: Any) -> Any:
+            if event.event_type == "cockpit.commit":
+                event = event.model_copy(deep=True)
+                event.payload.pop("layout_revisions", None)
+            return await append(event)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(events, "append", legacy_event)
+            assert await widget_worker(app).run_once() == 1
+        async with app.uow_factory() as uow:
+            live = await uow.cockpit_widgets.get_widget(owner, "weather")
+            layout = Layout(
+                tenant_id=owner.tenant_id,
+                principal_id=owner.principal_id,
+                device_class=DeviceClass.COMPACT,
+                revision=1,
+                placements=(),
+                updated_at=live.updated_at + timedelta(seconds=age),
+            )
+            await uow.cockpit_widgets.put_layout(layout, expected_revision=None)
+        await installer_for(app).resume_pending(owner)
+        async with app.uow_factory() as uow:
+            saved = await uow.cockpit_widgets.get_layout(owner, DeviceClass.COMPACT)
+            assert [tile.slug for tile in saved.placements] == (["weather"] if age < 0 else [])
+            assert not await uow.process_events.list("cockpit.install.placed")

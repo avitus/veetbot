@@ -1608,7 +1608,11 @@ without the tile after activation, that choice wins even before first placement.
 Consecutive automatic placements preserve the last non-installation revision
 so multiple new widgets can share a board. Placement checks the live revision,
 uses each layout's expected revision and emits `layout.updated` only for changes.
-Record placement once so a retry respects subsequent removals. Older approvals cannot add tiles.
+With all activation revisions known, record placement once so a retry respects
+subsequent removals. When an older worker omitted a revision, extend that
+board only if it was saved strictly before activation. Preserve later saves
+and ties and leave the placement marker unset. This fallback still requires
+explicit placement approval. Older approvals cannot add tiles.
 Diagnostics distinguish automatic display, placement, hidden tiles, full
 boards and unsupported sizes. A missing placement leaves installation
 incomplete even when the collector schedule is active. Use `cockpit.configure`
