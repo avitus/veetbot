@@ -11,6 +11,7 @@ from datetime import datetime, timedelta
 from uuid import UUID
 
 from agent_core.application.authorization import require_scope
+from agent_core.application.cockpit_installation import require_active_widget
 from agent_core.application.job_grants import grant_covers_revision
 from agent_core.domain.agents import Principal
 from agent_core.domain.browser import BrowserProfileStatus
@@ -67,12 +68,16 @@ class ScheduleService:
         principal: Principal,
         definition: ScheduleDefinition,
         idempotency_key: str,
+        *,
+        installation_widget: tuple[str, UUID] | None = None,
     ) -> ScheduleRecord:
         require_scope(principal, "schedule.write")
         key = _idempotency_key(idempotency_key)
         request_hash = _definition_hash(definition)
         try:
-            return await self._create_once(principal, definition, key, request_hash)
+            return await self._create_once(
+                principal, definition, key, request_hash, installation_widget
+            )
         except ConflictError:
             async with self._uow_factory() as uow:
                 existing = await uow.schedule_idempotency.get(
@@ -88,6 +93,7 @@ class ScheduleService:
         definition: ScheduleDefinition,
         key: str,
         request_hash: str,
+        installation_widget: tuple[str, UUID] | None,
     ) -> ScheduleRecord:
         async with self._uow_factory() as uow:
             existing = await uow.schedule_idempotency.get(
@@ -100,7 +106,16 @@ class ScheduleService:
                         reason="schedule.idempotency_mismatch",
                     )
                 return await self._record(uow, principal, existing.schedule_id, replayed=True)
-            await _validate_definition(uow, principal, definition, self._limits)
+            # Replays above and ordinary pinned schedules do not follow the live head.
+            if installation_widget is not None:
+                await require_active_widget(uow, principal, *installation_widget)
+            await _validate_definition(
+                uow,
+                principal,
+                definition,
+                self._limits,
+                require_live_job=installation_widget is not None,
+            )
             now = self._clock.now()
             next_fire_at = RecurrenceCalculator.next_after(
                 definition.cadence, now - timedelta(microseconds=1)
@@ -651,18 +666,25 @@ async def _validate_definition(
     limits: ScheduleDefinitionLimits,
     *,
     existing_task: JobTask | None = None,
+    require_live_job: bool = False,
 ) -> None:
     """Validate schedule authority, pinned resources, cadence, and deployment limits."""
     if isinstance(definition.task, JobTask):
         require_scope(principal, "jobs.run")
         task = definition.task
-        job = await uow.jobs.get(principal, task.slug)
+        job = await uow.jobs.get(principal, task.slug, lock=require_live_job)
         revision = job.revisions.get(str(task.revision_id))
         grant = job.grants.get(str(task.grant_id))
         if job.archived or revision is None or revision.commit_sha is None or grant is None:
             raise ScheduleValidationError(
                 "schedule.job_unavailable",
                 "Select a published job revision and its approved grant.",
+            )
+        if require_live_job and (
+            job.live_revision_id != task.revision_id or revision.state != "live"
+        ):
+            raise ScheduleValidationError(
+                "schedule.job_unavailable", "The approved collector is no longer current."
             )
         expected_scopes = (
             {"jobs.run"}

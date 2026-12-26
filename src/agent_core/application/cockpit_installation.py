@@ -32,7 +32,7 @@ from agent_core.domain.policies import (
 )
 from agent_core.domain.runs import Run, RunKind
 from agent_core.domain.tools import ToolInvocation, ToolInvocationStatus
-from agent_core.ports.persistence import UnitOfWorkFactory
+from agent_core.ports.persistence import RepositoryUnitOfWork, UnitOfWorkFactory
 
 INSTALL_SCOPES = frozenset({"cockpit.write", "jobs.write", "jobs.run", "schedule.write"})
 INSTALL_ARGUMENTS = {
@@ -126,6 +126,19 @@ def _automatic_layout_key(layout: Layout) -> str:
     return "cockpit.layout.automatic:" + str(uuid5(NAMESPACE_URL, canonical_json(identity)))
 
 
+async def require_active_widget(
+    uow: RepositoryUnitOfWork, owner: Principal, slug: str, revision_id: UUID
+) -> None:
+    """Keep the approved widget current until placement or schedule creation commits."""
+    widget = await uow.cockpit_widgets.get_widget(owner, slug, lock=True)
+    if (
+        widget.state is not WidgetState.ACTIVE
+        or widget.live_revision_id != revision_id
+        or await uow.cockpit_outbox.removal_queued(owner, slug)
+    ):
+        raise ValueError("The approved widget is no longer the active revision.")
+
+
 async def place_widget(
     factory: UnitOfWorkFactory,
     owner: Principal,
@@ -141,13 +154,7 @@ async def place_widget(
     status: dict[str, str] = {}
     async with factory() as uow:
         widgets = uow.cockpit_widgets
-        widget = await widgets.get_widget(owner, plan.slug, lock=True)
-        if (
-            widget.state is not WidgetState.ACTIVE
-            or widget.live_revision_id != revision_id
-            or await uow.cockpit_outbox.removal_queued(owner, plan.slug)
-        ):
-            raise ValueError("The approved widget is no longer the active revision.")
+        await require_active_widget(uow, owner, plan.slug, revision_id)
         first = approved and await uow.process_events.get_by_derivation(marker) is None
         sizes = json.loads(plan.files["widget.json"]).get("sizes", [])
         activation = await uow.process_events.get_by_derivation(_commit_key(owner, revision_id))
@@ -155,6 +162,13 @@ async def place_widget(
         if not isinstance(baseline, dict):
             baseline = {}
         known = all(type(baseline.get(device.value)) is int for device in DeviceClass)
+        if first and not known:
+            # The authorization receipt predates publication even with an older
+            # worker. Never infer save order from timestamps taken before commit.
+            receipt = await uow.process_events.get_by_derivation(key)
+            earlier = receipt.payload.get("layout_revisions") if receipt else None
+            if isinstance(earlier, dict):
+                baseline = {**earlier, **baseline}
         changes: list[Layout] = []
         manual_revision: dict[DeviceClass, int] = {}
         for device in DeviceClass:
@@ -169,13 +183,8 @@ async def place_widget(
             # placements. Another install is not an owner decision to hide this tile.
             prior = await uow.process_events.get_by_derivation(_automatic_layout_key(layout))
             manual_revision[device] = prior.payload["base_revision"] if prior else layout.revision
-            at_activation = baseline.get(device.value)
-            if type(at_activation) is int:
-                if manual_revision[device] > at_activation:
-                    continue
-            elif layout.updated_at >= widget.updated_at:
-                # A previous outbox worker recorded no layout version. Only a board
-                # strictly older than activation is safe to extend. Ties favor the owner.
+            bound = baseline.get(device.value)
+            if type(bound) is not int or manual_revision[device] > bound:
                 continue
             if not sizes:
                 raise ValueError("The widget has no supported dashboard size.")

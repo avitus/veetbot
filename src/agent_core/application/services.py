@@ -374,6 +374,8 @@ class ScheduleService(Protocol):
         principal: Principal,
         definition: ScheduleDefinition,
         idempotency_key: str,
+        *,
+        installation_widget: tuple[str, UUID] | None = None,
     ) -> ScheduleRecord: ...
 
     async def get(self, principal: Principal, schedule_id: UUID) -> ScheduleRecord: ...

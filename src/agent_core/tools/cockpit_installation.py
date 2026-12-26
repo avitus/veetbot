@@ -8,7 +8,11 @@ from typing import Any
 from uuid import NAMESPACE_URL, UUID, uuid5
 
 from agent_core.application.authorization import require_scope
-from agent_core.application.cockpit import screen_names, screen_settings_values
+from agent_core.application.cockpit import (
+    saved_layout_revisions,
+    screen_names,
+    screen_settings_values,
+)
 from agent_core.application.cockpit_installation import (
     INSTALL_ARGUMENTS,
     INSTALL_SCOPES,
@@ -313,7 +317,12 @@ class CockpitInstallTool(CockpitPrepareTool):
                             actor_type="cockpit",
                             actor_id=context.principal.principal_id,
                             derivation_key=key,
-                            payload={"approval_id": str(approval.id)},
+                            payload={
+                                "approval_id": str(approval.id),
+                                "layout_revisions": await saved_layout_revisions(
+                                    uow, context.principal
+                                ),
+                            },
                             created_at=self.cockpit.clock.now(),
                         )
                     )
@@ -500,6 +509,7 @@ class CockpitInstallTool(CockpitPrepareTool):
                 },
                 owner,
                 key + ":schedule",
+                installation_widget=(plan.slug, widget_id),
             )
             if not scheduled.ok:
                 return scheduled

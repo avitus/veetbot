@@ -890,8 +890,8 @@ async def test_maintenance_retries_transient_installation_failures(
             assert await worker.run_once() == 1
             create = installer.schedule._service.create
 
-            async def unavailable(*args: Any) -> Any:
-                await create(*args)
+            async def unavailable(*args: Any, **kwargs: Any) -> Any:
+                await create(*args, **kwargs)
                 raise DatabaseCapacityError("lost response")
 
             with monkeypatch.context() as patch:
@@ -1070,6 +1070,17 @@ async def test_old_activation_without_layout_revisions_respects_owner_saves(
 
     async with prepared(job=False, change=sized_widget) as (app, script, invocation, _, _):
         owner = app.principal
+        # A layout committed before authorization is safe even with a frozen clock.
+        async with app.uow_factory() as uow:
+            early = Layout(
+                tenant_id=owner.tenant_id,
+                principal_id=owner.principal_id,
+                device_class=next(d for d in DeviceClass if d != DeviceClass.COMPACT),
+                revision=1,
+                placements=(),
+                updated_at=app.clock.now(),
+            )
+            await uow.cockpit_widgets.put_layout(early, expected_revision=None)
         await approve_install(app, script, invocation)
         async with app.uow_factory() as uow:
             events = uow.process_events
@@ -1098,5 +1109,77 @@ async def test_old_activation_without_layout_revisions_respects_owner_saves(
         await installer_for(app).resume_pending(owner)
         async with app.uow_factory() as uow:
             saved = await uow.cockpit_widgets.get_layout(owner, DeviceClass.COMPACT)
-            assert [tile.slug for tile in saved.placements] == (["weather"] if age < 0 else [])
+            # A save can start before activation but commit after it.
+            assert saved == layout
+            eligible = await uow.cockpit_widgets.get_layout(owner, early.device_class)
+            assert [tile.slug for tile in eligible.placements] == ["weather"]
             assert not await uow.process_events.list("cockpit.install.placed")
+
+
+@pytest.mark.parametrize("component", ["collector", "widget"])
+async def test_first_install_schedule_rechecks_components_in_creation_transaction(
+    component: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async with prepared(change=sized_widget) as (app, script, invocation, _, _):
+        installer = installer_for(app)
+        owner = app.principal
+        await approve_install(app, script, invocation)
+        assert await widget_worker(app).run_once() == 1
+        create = installer.schedule._service.create
+
+        async def supersede(*args: Any, **kwargs: Any) -> Any:
+            async with app.uow_factory() as uow:
+                if component == "collector":
+                    [job] = await uow.jobs.list(owner)
+                    old = job.revisions[str(job.live_revision_id)]
+                    newer = old.model_copy(update={"id": UUID(int=787), "commit_sha": "e" * 40})
+                    await uow.jobs.put(
+                        job.model_copy(
+                            update={
+                                "version": job.version + 1,
+                                "live_revision_id": newer.id,
+                                "revisions": {**job.revisions, str(newer.id): newer},
+                            }
+                        ),
+                        expected_version=job.version,
+                    )
+                else:
+                    await uow.cockpit_widgets.mark_deleted(
+                        owner, "weather", updated_at=app.clock.now()
+                    )
+            return await create(*args, **kwargs)
+
+        monkeypatch.setattr(installer.schedule._service, "create", supersede)
+        assert await installer.resume_pending(owner) == 1
+        assert not (await app.schedules.list(owner, 10, None)).items
+        async with app.uow_factory() as uow:
+            [finished] = await uow.process_events.list("cockpit.install.finished")
+            assert finished.payload["outcome"] == "blocked"
+
+
+async def test_install_collector_lock_blocks_replacement_until_commit() -> None:
+    import asyncio
+
+    from tests.contract.test_job_store_contract import record
+
+    async with build(settings=memory_settings()) as app:
+        owner = app.principal
+        saved = record(owner)
+        async with app.uow_factory() as uow:
+            await uow.jobs.put(saved, expected_version=None)
+        entered = asyncio.Event()
+
+        async def replace_job() -> None:
+            async with app.uow_factory() as writer:
+                entered.set()
+                await writer.jobs.put(
+                    saved.model_copy(update={"archived": True, "version": 2}), expected_version=1
+                )
+
+        async with asyncio.TaskGroup() as group, app.uow_factory() as reader:
+            assert await reader.jobs.get(owner, saved.slug, lock=True) == saved
+            attempt = group.create_task(replace_job())
+            await entered.wait()
+            assert not attempt.done()
+        async with app.uow_factory() as check:
+            assert (await check.jobs.get(owner, saved.slug)).archived

@@ -131,6 +131,8 @@ class JobScheduleCreateTool(CockpitScheduleCreateTool):
         principal: Principal,
         request_key: str,
         mark_effect_sent: Callable[[], Awaitable[None]] | None = None,
+        *,
+        installation_widget: tuple[str, UUID] | None = None,
     ) -> ToolResult:
         """Pin the exact job grant for a direct call or an already dispatched installation."""
         try:
@@ -161,7 +163,9 @@ class JobScheduleCreateTool(CockpitScheduleCreateTool):
             )
             if mark_effect_sent is not None:
                 await mark_effect_sent()
-            record = await self._service.create(principal, definition, request_key)
+            record = await self._service.create(
+                principal, definition, request_key, installation_widget=installation_widget
+            )
             schedule = record.schedule
             body = {
                 "schedule_id": str(schedule.id),

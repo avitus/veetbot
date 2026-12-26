@@ -2371,7 +2371,7 @@ def _memory_uow_repositories(
         records=records,
         recall_questions=recall_questions,
         integration_secrets=InMemoryIntegrationSecretStore(),
-        jobs=InMemoryJobStore(),
+        jobs=InMemoryJobStore(memories._transaction),
         code_drafts=InMemoryCodeDraftRepository(),
         job_outbox=InMemoryWidgetCommitOutbox(),
         cockpit_widgets=InMemoryWidgetStore(),

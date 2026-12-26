@@ -79,6 +79,15 @@ class CockpitPublicationLimits:
     retry_max_seconds: int = 900
 
 
+async def saved_layout_revisions(uow: RepositoryUnitOfWork, principal: Principal) -> dict[str, int]:
+    """Capture saved board versions without inferring commit order from wall time."""
+    revisions: dict[str, int] = {}
+    for device in DeviceClass:
+        layout = await uow.cockpit_widgets.get_layout(principal, device)
+        revisions[device.value] = layout.revision if layout else 0
+    return revisions
+
+
 def _commit_key(principal: Principal, revision_id: UUID) -> str:
     return f"{COMMIT_EVENT}:{principal.tenant_id}:{principal.principal_id}:{revision_id}"
 
@@ -892,9 +901,7 @@ class CommitOutboxWorker:
                 )
                 # Capture the placement baseline in the activation transaction.
                 # A layout first saved after activation also counts as a newer edit.
-                for device in DeviceClass:
-                    layout = await uow.cockpit_widgets.get_layout(principal, device)
-                    layout_revisions[device.value] = layout.revision if layout else 0
+                layout_revisions = await saved_layout_revisions(uow, principal)
                 outcome = "live"
             await uow.cockpit_outbox.complete(principal, entry.revision_id)
             await self._events.record(

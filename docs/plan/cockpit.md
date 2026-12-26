@@ -1589,6 +1589,9 @@ Maintenance consumes only explicit pending events for this owner, after the
 job and widget outboxes run. It resumes the exact approved proposal after
 each commit, rechecks current permissions and constraints, and records the
 stage outcome. A rejected or superseded component stops the installation.
+When creating the first collector schedule, lock and recheck the exact live
+widget and collector in the schedule transaction. Existing schedules and
+idempotent replays retain their pins (ADR-0268).
 Before writing components, the foreground tool records the approved
 invocation reference. Maintenance waits for that invocation to finish and
 retries it only on its explicit `retry_pending` result. This covers database
@@ -1609,10 +1612,11 @@ Consecutive automatic placements preserve the last non-installation revision
 so multiple new widgets can share a board. Placement checks the live revision,
 uses each layout's expected revision and emits `layout.updated` only for changes.
 With all activation revisions known, record placement once so a retry respects
-subsequent removals. When an older worker omitted a revision, extend that
-board only if it was saved strictly before activation. Preserve later saves
-and ties and leave the placement marker unset. This fallback still requires
-explicit placement approval. Older approvals cannot add tiles.
+subsequent removals. If an older worker omitted a revision, use the earlier
+layout revision saved in the authorization receipt before publication and
+leave the placement marker unset. Without either revision, leave the board
+unchanged. Save timestamps precede commit and cannot establish save order.
+Older approvals without explicit placement permission cannot add tiles.
 Diagnostics distinguish automatic display, placement, hidden tiles, full
 boards and unsupported sizes. A missing placement leaves installation
 incomplete even when the collector schedule is active. Use `cockpit.configure`
