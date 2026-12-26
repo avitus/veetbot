@@ -18,7 +18,10 @@ from agent_core.domain.agents import Principal
 from agent_core.domain.calls import (
     CALL_AWAITING_ADMISSION,
     CALL_CONSENT_EXPIRED,
+    CALL_CREDENTIAL_REJECTED,
     CALL_DISPATCH_INTERRUPTED,
+    CALL_PREFLIGHT_FAILURES,
+    CALL_PREVIOUS_UNCERTAIN,
     CALL_SUPERSEDED,
     MAX_CALLBACK_BYTES,
     CallConfiguration,
@@ -187,6 +190,11 @@ class CallService:
         value = response.structured or {}
         if response.is_error:
             if value.get("effect_status") == "not_applied":
+                reason = (
+                    response.content[0]
+                    if len(response.content) == 1 and response.content[0] in CALL_PREFLIGHT_FAILURES
+                    else "bland.dispatch_rejected"
+                )
                 async with self.uow_factory() as uow, uow.calls.lock(self.owner):
                     row = await uow.calls.get(self.owner, "dispatch", key)
                     assert row is not None
@@ -194,9 +202,14 @@ class CallService:
                         uow.calls,
                         "dispatch",
                         key,
-                        {**row.payload, "active": False, "status": "not_dispatched"},
+                        {
+                            **row.payload,
+                            "active": False,
+                            "status": "not_dispatched",
+                            "reason": reason,
+                        },
                     )
-                return failure("bland.dispatch_rejected")
+                return failure(reason)
             return failure("bland.outcome_unknown", uncertain=True)
         try:
             provider_id = call_identifier(value.get("provider_call_id"))
@@ -259,8 +272,23 @@ class CallService:
                 if reason := previous.undispatched_reason:
                     return failure(reason)
                 return failure("bland.outcome_unknown", uncertain=True)
+            cursor = await uow.calls.get(self.owner, "cursor", "outbound")
             active = await uow.calls.list(self.owner, "dispatch", limit=1, active=True)
-            if seed is not None and (refusal := await self._owner_call_refusal(uow, context, seed)):
+            refusal = (
+                await self._owner_call_refusal(uow, context, seed) if seed is not None else None
+            )
+            if refusal is None:
+                if cursor is not None and cursor.payload.get("credential_rejected") is True:
+                    refusal = CALL_CREDENTIAL_REJECTED
+                elif active:
+                    age = self.clock.now() - active[0].created_at
+                    unresolved = active[0].payload.get("status") == "uncertain" and age > timedelta(
+                        minutes=15
+                    )
+                    refusal = CALL_PREVIOUS_UNCERTAIN if unresolved else "bland.busy"
+                    if previous is None:
+                        return failure(refusal)
+            if refusal is not None:
                 await self._put(
                     uow.calls,
                     "dispatch",
@@ -273,20 +301,6 @@ class CallService:
                     },
                 )
                 return failure(refusal)
-            if active:
-                if previous is not None:
-                    await self._put(
-                        uow.calls,
-                        "dispatch",
-                        key,
-                        {
-                            **reservation,
-                            "active": False,
-                            "status": "not_dispatched",
-                            "reason": "bland.busy",
-                        },
-                    )
-                return failure("bland.busy")
             cancellation.raise_if_cancelled()
             await self._put(
                 uow.calls, "dispatch", key, {**reservation, "active": True, "status": "uncertain"}
@@ -719,18 +733,32 @@ class CallService:
                     else str(cursor.payload["start"])
                 )
                 offset = 0 if cursor is None else int(cast(int, cursor.payload.get("offset", 0)))
-                payload = {
+                payload: dict[str, Any] = {
                     "start": start,
                     "offset": offset,
                     "retry_at": (self.clock.now() + timedelta(seconds=60)).isoformat(),
                 }
-                await self._put(uow.calls, "cursor", key, payload)
+                if cursor is not None and cursor.payload.get("credential_rejected") is True:
+                    payload["credential_rejected"] = True
+                scan = await self._put(uow.calls, "cursor", key, payload)
             page = await self._provider(
                 "bland_read",
                 "provider_list_calls",
                 {"inbound": inbound, "start_date": start, "offset": offset, "limit": 25},
             )
             if page.is_error:
+                if (
+                    not inbound
+                    and page.content == (CALL_CREDENTIAL_REJECTED,)
+                    and not payload.get("credential_rejected")
+                ):
+                    async with self.uow_factory() as uow, uow.calls.lock(self.owner):
+                        current = await uow.calls.get(self.owner, "cursor", key)
+                        if current is not None and current.revision == scan.revision:
+                            await self._put(
+                                uow.calls, "cursor", key, {**payload, "credential_rejected": True}
+                            )
+                            logger.warning("calling.credential_rejected")
                 continue
             values = page.structured or {}
             ids = values.get("provider_call_ids")
@@ -746,6 +774,9 @@ class CallService:
             except ValueError:
                 continue
             async with self.uow_factory() as uow, uow.calls.lock(self.owner):
+                current = await uow.calls.get(self.owner, "cursor", key)
+                if current is None or current.revision != scan.revision:
+                    continue
                 for provider_id in validated:
                     await self._enqueue(uow.calls, provider_id)
                 # Keep an overlap after a completed scan for provider visibility delays.

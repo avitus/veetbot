@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import math
 import re
@@ -242,6 +243,19 @@ class BlandClient:
         ):
             raise BlandError("bland.arguments_invalid")
         identifier(metadata["veetbot_request_id"])
+        # Prove this credential can read outcomes before sending the brief. Only
+        # failures before POST can safely be reported as an unsent call.
+        try:
+            async with asyncio.timeout(5):
+                await self.list_call_ids(
+                    inbound=False, start_date=datetime.now(UTC).isoformat(), limit=1
+                )
+        except BlandError as exc:
+            if exc.code == "bland.credential_rejected":
+                raise
+            raise BlandError("bland.history_unavailable") from exc
+        except TimeoutError as exc:
+            raise BlandError("bland.history_unavailable") from exc
         result = await self._request("POST", "/calls", payload=payload)
         try:
             call_id = identifier(result.get("call_id"))

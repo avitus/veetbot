@@ -312,6 +312,30 @@ must settle first. Other devices refresh their presentation on the next fetch.
 Provider retention, recordings, external exports and backup retention remain
 separate operational controls: local deletion does not claim deletion at Bland.
 
+### Recover from a rejected API key
+
+If Chat reports a rejected Bland key or the call worker logs
+`calling.credential_rejected`, check the configured account and number. The
+worker logs the first refusal in an outage and retries the read every minute.
+Local call reads can still succeed while the provider refuses access.
+
+1. Verify the key has call history and outbound access in the correct account.
+   If a replacement is needed, use the hidden prompt above with a fresh path.
+   Apply the service ownership, permissions and ACLs above. Update both
+   `BLAND_API_KEY_FILE` bindings together and restart the application processes
+   that load the key and the call worker during authorized maintenance.
+   Leave the separate webhook signing secret alone.
+2. Confirm a successful outbound scan. In the owner's `call_records` row with
+   kind `cursor` and key `outbound`, the `credential_rejected` flag clears and
+   the scan advances. A change to `retry_at` alone only proves an attempt.
+3. If an earlier dispatch is still uncertain, check Bland's history and active
+   queue for the same account and number. Match the invocation key against
+   `metadata.veetbot_request_id` and let the worker reconcile a matching result.
+   If nothing matches, obtain provider confirmation that no call is pending
+   or active before an operator releases that specific reservation under the
+   owner call lock. Preserve the original uncertain outcome. Never infer failure
+   from a missing callback or replay the request. A new call needs a new request.
+
 ### Recovery after a retention worker OOM
 
 A stopped, enabled worker can start on reboot. The release script also enables

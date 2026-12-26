@@ -1199,3 +1199,43 @@ async def test_named_recipient_history_must_still_cover_dispatch(seconds_from_ex
                 dispatch = await uow.calls.get(app.principal, "dispatch", str(invocation.id))
                 assert dispatch and dispatch.undispatched_reason == "bland.owner_request_expired"
                 assert invocation.outcome and not invocation.outcome.retryable
+
+
+@pytest.mark.parametrize("code", ["bland.credential_rejected", "bland.history_unavailable"])
+async def test_preflight_failure_reaches_chat_without_reserving_the_line(
+    monkeypatch: pytest.MonkeyPatch, code: str
+) -> None:
+    factory = await call_factory()
+
+    async def reject(
+        client: ScriptedMCPClient, name: str, arguments: dict[str, object]
+    ) -> MCPCallResult:
+        assert name == "start_call"
+        return MCPCallResult(
+            is_error=True, content=(code,), structured={"effect_status": "not_applied"}
+        )
+
+    monkeypatch.setattr(ScriptedMCPClient, "call_tool", reject)
+    script = FakeModelScript(
+        turns=[
+            ScriptedTurn(
+                tool_calls=[
+                    ScriptedToolCall(name="mcp.bland_call.start_call", arguments=arguments())
+                ],
+                stop_reason=StopReason.TOOL_USE,
+            ),
+            ScriptedTurn(text="The call did not start."),
+        ]
+    )
+    async with build(
+        settings=call_settings(), script=script, sequential_ids=True, mcp_client_factory=factory
+    ) as app:
+        run_id = await app.runs.submit(f"Call {RECIPIENT} and ask about lunch.")
+        await app.runs.wait_terminal(run_id)
+        async with app.uow_factory() as uow:
+            [invocation] = await uow.invocations.list_for_run(run_id, app.principal)
+            [dispatch] = await uow.calls.list(app.principal, "dispatch")
+        assert dispatch.undispatched_reason == code and dispatch.payload["active"] is False
+        assert invocation.outcome and invocation.outcome.reason_code == code
+        assert not invocation.outcome.retryable
+        assert "Bland" in invocation.outcome.message
