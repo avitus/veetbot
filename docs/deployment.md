@@ -1622,7 +1622,9 @@ while a dependent widget is queued or an approved installation is unfinished.
 Activation removes the publication row before the first refresh and placement
 commit. The probe checks pending events without their matching completion
 keys separately, including foreground retries. Use a compatible release to
-settle those entries first. Keep incompatible maintenance workers
+settle those entries first. For a collector host that must stay disabled, see
+[Closing a paused installation](#closing-a-paused-installation).
+Keep incompatible maintenance workers
 stopped during the transition. A matching schema cannot protect a pending
 publication, and switching back cannot undo a public branch commit.
 
@@ -2632,6 +2634,79 @@ retained source tree before switching.
 Nginx backups are independent. To recover one, copy the selected file from
 `/etc/nginx/veetbot-backups` to `/etc/nginx/sites-available/veetbot`, run
 `sudo nginx -t`, and reload Nginx.
+
+### Closing a paused installation
+
+Keep the collector host disabled. On a compatible release let publication
+drain and maintenance close superseded attempts. If the owner wants the
+installation preserved, stay on that release or roll forward. To abandon
+automatic completion of one paused installation before rollback, first
+obtain the owner's decision for that approval and confirm its collector
+requires the disabled host. This procedure does not unpublish components,
+remove grants, change schedules or revoke approval. A later explicit retry
+can still use the approval subject to the current policy.
+
+Hold the deployment lock on descriptor 9 in the maintenance shell, stop
+the managed units listed in the rollback block, and verify no writers,
+timers or other database clients remain. Keep the lock through rollback.
+Use an authorized administrator's interactive `psql -X` session on the
+application database. Identify the exact owner, approval and accepted
+revision from the private audit record. List outstanding references only.
+
+```sql
+\set ON_ERROR_STOP on
+SET row_security = off;
+CREATE TEMP VIEW pending_installations AS
+SELECT p.id, p.derivation_key, p.payload->>'tenant_id' AS tenant,
+       p.payload->>'principal_id' AS owner_id, p.payload->>'session_id' AS chat,
+       p.payload->>'approval_id' AS approval, p.payload->>'stage' AS stage,
+       p.payload->>'revision_id' AS revision,
+       p.payload->'arguments'->>'preparation_id' AS preparation
+FROM process_events p
+WHERE p.event_type = 'cockpit.install.pending'
+  AND NOT EXISTS (SELECT FROM process_events f
+                  WHERE f.derivation_key = p.derivation_key || ':finished');
+SELECT id, tenant, owner_id, approval, stage, revision FROM pending_installations;
+```
+
+In that same session, proceed only for a single remaining job or widget
+handoff matching the owner's decision. Enter its event and approval UUIDs
+at the prompts. The statement appends a terminal audit event for that
+handoff alone. Leave foreground retries and queued publications to the
+compatible worker.
+
+```sql
+\prompt 'Pending event UUID: ' pending_id
+\prompt 'Approved installation UUID: ' approval_id
+INSERT INTO process_events
+  (id, event_type, payload_schema_version, actor_type, actor_id,
+   payload, derivation_key, created_at)
+SELECT gen_random_uuid(), 'cockpit.install.finished', 1, 'operator', session_user,
+       '{"outcome":"blocked","reason":"host_disabled_rollback"}'::jsonb,
+       p.derivation_key || ':finished', now()
+FROM pending_installations p
+WHERE p.id = :'pending_id'::uuid AND p.approval = :'approval_id'::uuid::text
+  AND p.stage IN ('job', 'widget') AND p.revision IS NOT NULL
+  AND NOT EXISTS (SELECT FROM pending_installations other
+                  WHERE other.approval = p.approval AND other.id <> p.id)
+  AND NOT EXISTS (SELECT FROM cockpit_commit_outbox o
+                  WHERE o.tenant_id = p.tenant AND o.principal_id = p.owner_id
+                    AND o.revision_id::text = p.revision)
+  AND NOT EXISTS (SELECT FROM runs r WHERE r.session_id::text = p.chat
+                  AND r.status NOT IN ('COMPLETED', 'FAILED', 'CANCELLED'))
+  AND NOT EXISTS (SELECT FROM process_events done
+                  WHERE done.derivation_key = 'cockpit.install:' || p.tenant || ':'
+                    || p.owner_id || ':' || p.preparation || ':installed')
+ON CONFLICT (derivation_key) DO NOTHING
+RETURNING id, derivation_key;
+SELECT id, tenant, owner_id, approval, stage, revision FROM pending_installations;
+```
+
+Require exactly one returned completion, the selected entry gone and every
+unrelated entry unchanged. On zero rows, errors or ambiguity, stop and
+reconcile on a compatible release. Disconnect and rerun the full rollback
+block under the lock. Both compatibility checks still apply. Never delete
+pending events or mark other installations finished to force a switch.
 
 ## Accepted limitations
 
