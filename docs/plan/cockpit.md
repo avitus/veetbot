@@ -534,18 +534,26 @@ back the application leaves the public tree in place. Treat that package as
 unreleased until reconciled. The original approval does not authorize a
 second public write to undo it.
 
-1. The operator matches the private event's tenant, principal, slug and
-   revision to the commit SHA and both trailers on `cockpit/widgets`.
+1. Read the effective `AGENT_COCKPIT_GITHUB_REPOSITORY` and
+   `AGENT_COCKPIT_GITHUB_BRANCH` from maintenance configuration for the
+   affected deployment. The branch defaults to `cockpit/widgets` only when
+   unset. Confirm the publisher at incident time and the current importer
+   use the same repository and branch. Stop on a mismatch or uncertain
+   configuration. Use that exact repository and branch for every step,
+   including the corrective push and import verification. The directory
+   prefix stays `cockpit/widgets/` even on a custom branch.
+2. The operator matches the private event's tenant, principal, slug and
+   revision to the commit SHA and both trailers on the configured branch.
    Confirm the outbox for that slug is empty and inspect Cockpit's current
    live revision, import failures and the history of `cockpit/widgets/<slug>/`.
    With a null SHA there is no confirmed landed write to undo.
-2. Fetch the current branch head and verify the conflicted commit is its
+3. Fetch the configured branch head and verify the conflicted commit is its
    ancestor. If history is incomplete or any later commit touched that
    directory, stop automatic recovery. Preserve the newer work, let the
    importer catch up and resolve any remaining differences with the owner.
    Never restore the whole branch or assume the conflicted commit's parent
    was live.
-3. If the directory is still exactly the conflicted version, the owner can
+4. If the directory is still exactly the conflicted version, the owner can
    make a new ordinary commit on the inspected head replacing just that
    directory with the verified last live package. For a first publication
    with no prior live package, the owner can instead remove just that
@@ -553,9 +561,10 @@ second public write to undo it.
    Keep unrelated paths unchanged. Omit platform trailers and private data.
    Push by fast-forward only. If the head moves, repeat the checks from
    the new head before attempting another write.
-4. Verify the importer recorded the corrective SHA as a live `owner_git`
-   revision with the expected files, or recorded the deletion. Check the
-   branch contents and import diagnostics. Resolve build failures before
+5. Recheck the effective repository and branch. Verify the corrective SHA
+   on that ref and confirm the importer for this deployment recorded it as
+   a live `owner_git` revision with the expected files or imported the
+   deletion. Check the branch contents and import diagnostics. Resolve build failures before
    using the package. Keep the original revision conflicted. Installing
    against a different collector requires a new preparation and approval.
 
