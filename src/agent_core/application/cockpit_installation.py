@@ -2,6 +2,7 @@
 
 import json
 from collections.abc import Awaitable, Callable
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from hashlib import sha256
 from typing import Any
@@ -141,6 +142,16 @@ async def require_active_widget(
         raise ValueError("The approved widget is no longer the active revision.")
 
 
+@dataclass(slots=True)
+class WidgetScheduleCreation:
+    """Share the placement transaction. Notify the worker only after it commits."""
+
+    uow: RepositoryUnitOfWork
+    slug: str
+    revision_id: UUID
+    wake: Callable[[], Awaitable[None]] | None = None
+
+
 async def place_widget(
     factory: UnitOfWorkFactory,
     owner: Principal,
@@ -151,18 +162,11 @@ async def place_widget(
     *,
     approved: bool,
     collector: tuple[str, UUID] | None = None,
-    ensure_refresh: Callable[[], Awaitable[tuple[UUID, JobTask] | None]] | None = None,
+    ensure_refresh: Callable[[WidgetScheduleCreation], Awaitable[tuple[UUID, JobTask] | None]]
+    | None = None,
 ) -> dict[str, str]:
-    """Commit the approved refresh before editing boards. Keep retries idempotent."""
-    refresh = None
-    if collector is not None:
-        # Never hold a layout transaction across a scheduler call. A lost response
-        # replays the same schedule key before any placement can be committed.
-        if ensure_refresh is None:
-            raise ValueError("The approved collector requires a refresh schedule.")
-        refresh = await ensure_refresh()
-        if refresh is None:
-            approved = False
+    """Commit the first refresh and the placement decision in one transaction."""
+    creation = None
     marker = key + ":placed"
     status: dict[str, str] = {}
     async with factory() as uow:
@@ -170,6 +174,14 @@ async def place_widget(
         await require_active_widget(uow, owner, plan.slug, revision_id)
         if collector is not None and not await current_collector(uow, owner, collector):
             raise ValueError("The approved collector is no longer current.")
+        refresh = None
+        if collector is not None:
+            if ensure_refresh is None:
+                raise ValueError("The approved collector requires a refresh schedule.")
+            creation = WidgetScheduleCreation(uow, plan.slug, revision_id)
+            refresh = await ensure_refresh(creation)
+            if refresh is None:
+                approved = False
         if refresh is not None:
             schedule_id, expected = refresh
             schedule = await uow.schedules.lock(schedule_id, owner)
@@ -256,6 +268,31 @@ async def place_widget(
                     created_at=now,
                 )
             )
+        if refresh is not None and not await uow.process_events.get_by_derivation(
+            key + ":installed"
+        ):
+            # A crash before the maintenance acknowledgement must not reclassify
+            # a committed installation after an unrelated later owner edit.
+            final = key + ":installed"
+            await uow.process_events.append(
+                ProcessEvent(
+                    id=uuid5(NAMESPACE_URL, final),
+                    event_type="cockpit.install.committed",
+                    actor_type="cockpit",
+                    actor_id=owner.principal_id,
+                    derivation_key=final,
+                    payload={
+                        "revision_id": str(revision_id),
+                        "schedule_id": str(refresh[0]),
+                        "outcome": "incomplete"
+                        if set(status.values()) - {"automatic", "placed"}
+                        else "complete",
+                    },
+                    created_at=now,
+                )
+            )
+    if creation is not None and creation.wake is not None:
+        await creation.wake()
     return status
 
 

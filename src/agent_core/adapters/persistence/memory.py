@@ -5,13 +5,14 @@ from __future__ import annotations
 import asyncio
 import builtins
 from collections import defaultdict, deque
-from collections.abc import AsyncIterator, Sequence
+from collections.abc import AsyncIterator, MutableMapping, Sequence
 from contextlib import asynccontextmanager
 from datetime import datetime
 from decimal import Decimal
 from uuid import UUID
 
 from agent_core.adapters.memory.reconsolidation_index import ReconsolidationIndex
+from agent_core.adapters.memory.transactions import MemoryTransaction
 from agent_core.adapters.persistence.people_erasure import ORIGINAL_EVENTS, redact
 from agent_core.domain.agents import AgentSpec, Principal
 from agent_core.domain.approvals import (
@@ -922,8 +923,10 @@ class InMemoryEventRepository:
 
 
 class InMemoryProcessEventRepository:
-    def __init__(self) -> None:
-        self._events: dict[str, ProcessEvent] = {}
+    def __init__(self, transaction: MemoryTransaction | None = None) -> None:
+        self._events: MutableMapping[str, ProcessEvent] = (
+            transaction or MemoryTransaction()
+        ).mapping()
         self._lock = asyncio.Lock()
 
     async def append(self, event: ProcessEvent) -> ProcessEvent:

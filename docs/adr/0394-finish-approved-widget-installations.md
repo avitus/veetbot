@@ -36,7 +36,9 @@ creation of the first recurring schedule.
 
 The approval describes dashboard placement. Once the approved revision is
 live and any required refresh schedule is active, merge new tiles into
-saved boards using their current revisions. Record
+saved boards using their current revisions. The first refresh schedule,
+placement decision and recovery receipt commit together. A later sweep can
+acknowledge that receipt without repeating an already committed installation. Record
 placement once with the changes, so later removals survive retries. Leave
 implicit boards implicit. Keep refresh independent of missing space. Report
 incomplete placement and expose the live widget's status per device class.

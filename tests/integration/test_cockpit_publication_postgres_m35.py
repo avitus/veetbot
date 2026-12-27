@@ -186,8 +186,11 @@ async def test_publication_commits_imports_and_round_trips_on_postgres(tmp_path:
         ]
 
 
+@pytest.mark.parametrize("interrupt", [None, "cockpit.install.placed", "cockpit.install.finished"])
 async def test_approved_install_survives_worker_restart_and_places_the_live_widget(
     tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    interrupt: str | None,
 ) -> None:
     """Only persisted work can bridge the interactive and maintenance compositions."""
     from agent_core.domain.approvals import ApprovalResolutionType
@@ -259,6 +262,44 @@ async def test_approved_install_survives_worker_restart_and_places_the_live_widg
     async with compose() as app:
         maintenance = app.cockpit_maintenance
         assert maintenance and app.cockpit_local_outbox
+        if interrupt:
+            from agent_core.adapters.persistence.repositories import PostgresProcessEventRepository
+            from agent_core.domain.errors import DatabaseCapacityError
+            from agent_core.domain.events import ProcessEvent
+
+            append = PostgresProcessEventRepository.append
+
+            async def interrupted(
+                store: PostgresProcessEventRepository, event: ProcessEvent
+            ) -> ProcessEvent:
+                if event.event_type == interrupt and (
+                    interrupt != "cockpit.install.finished"
+                    or event.payload["outcome"] == "complete"
+                ):
+                    raise DatabaseCapacityError("Interrupted at installation boundary.")
+                return await append(store, event)
+
+            with monkeypatch.context() as patch:
+                patch.setattr(PostgresProcessEventRepository, "append", interrupted)
+                await maintenance.flush_publications(app.cockpit_local_outbox)
+            committed = interrupt == "cockpit.install.finished"
+            assert len((await app.schedules.list(owner, 10, None)).items) == int(committed)
+            async with app.uow_factory() as uow:
+                board = await uow.cockpit_widgets.get_layout(owner, DeviceClass.REGULAR)
+                assert board and board.revision == 1 + int(committed)
+                assert await uow.process_events.unfinished(owner, "cockpit.install.pending")
+                if committed:
+                    # A later owner change cannot turn the successful install into a rejection.
+                    await uow.cockpit_widgets.mark_deleted(
+                        owner, "weather", updated_at=app.clock.now()
+                    )
+            if committed:
+                await maintenance.flush_publications(app.cockpit_local_outbox)
+                async with app.uow_factory() as uow:
+                    assert not await uow.process_events.unfinished(owner, "cockpit.install.pending")
+                    outcomes = await uow.process_events.list("cockpit.install.finished")
+                    assert any(event.payload["outcome"] == "complete" for event in outcomes)
+                return
         await maintenance.flush_publications(app.cockpit_local_outbox)
         assert await maintenance.flush_publications(app.cockpit_local_outbox) == 0
         assert len((await app.schedules.list(owner, 10, None)).items) == 1

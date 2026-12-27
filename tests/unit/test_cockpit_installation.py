@@ -1387,3 +1387,71 @@ async def test_schedule_paused_before_placement_keeps_owner_layout(
             saved = await uow.cockpit_widgets.get_layout(owner, DeviceClass.COMPACT)
             assert saved.revision == 1 and not saved.placements
             assert not await uow.process_events.list("cockpit.install.placed")
+
+
+async def test_rate_limited_widget_write_keeps_foreground_handoff(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from agent_core.domain.errors import RateLimitedError
+
+    async with prepared(change=sized_widget) as (app, script, invocation, _, _):
+        owner = app.principal
+        installer = installer_for(app)
+
+        async def limited(*args: Any, **kwargs: Any) -> None:
+            raise RateLimitedError("cockpit_principal_rate", "Hourly limit reached.")
+
+        with monkeypatch.context() as patch:
+            patch.setattr(installer.cockpit.publication, "write", limited)
+            call = await approve_install(app, script, invocation)
+            assert (call.structured_result or {}).get("state") == "retry_pending"
+            assert await installer.resume_pending(owner) == 0
+            async with app.uow_factory() as uow:
+                [job] = await uow.jobs.list(owner)
+                assert job.live_revision_id and len(job.grants) == 1
+                assert await uow.process_events.unfinished(owner, "cockpit.install.pending")
+        await app.cockpit_maintenance.flush_publications(widget_worker(app))
+        assert len((await app.schedules.list(owner, 10, None)).items) == 1
+
+
+async def test_placement_interruption_rolls_back_new_schedule_and_layout(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from agent_core.domain.cockpit_views import CockpitLayoutWrite
+    from agent_core.domain.errors import DatabaseCapacityError
+
+    async with prepared(change=sized_widget) as (app, script, invocation, _, _):
+        installer = installer_for(app)
+        owner = app.principal
+        await installer.cockpit.board.put_layout(
+            owner, DeviceClass.COMPACT, CockpitLayoutWrite(placements=(), expected_revision=None)
+        )
+        await approve_install(app, script, invocation)
+        assert await widget_worker(app).run_once() == 1
+        async with app.uow_factory() as uow:
+            events = uow.process_events
+            sequence = await uow.cockpit_events.latest_sequence(owner)
+        append = events.append
+
+        async def interrupt(event: Any) -> Any:
+            if event.event_type == "cockpit.install.placed":
+                raise DatabaseCapacityError("Placement interrupted.")
+            return await append(event)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(events, "append", interrupt)
+            assert await installer.resume_pending(owner) == 0
+        assert not (await app.schedules.list(owner, 10, None)).items
+        async with app.uow_factory() as uow:
+            assert not await uow.process_events.list("schedule.created")
+            assert not await uow.process_events.list("cockpit.layout.automatic")
+            assert await uow.cockpit_events.latest_sequence(owner) == sequence
+            saved = await uow.cockpit_widgets.get_layout(owner, DeviceClass.COMPACT)
+            assert saved.revision == 1 and not saved.placements
+            [job] = await uow.jobs.list(owner)
+            await uow.jobs.put(
+                job.model_copy(update={"version": job.version + 1, "archived": True}),
+                expected_version=job.version,
+            )
+        assert await installer.resume_pending(owner) == 1
+        assert not (await app.schedules.list(owner, 10, None)).items

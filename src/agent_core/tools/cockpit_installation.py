@@ -16,6 +16,7 @@ from agent_core.application.cockpit import (
 from agent_core.application.cockpit_installation import (
     INSTALL_ARGUMENTS,
     INSTALL_SCOPES,
+    WidgetScheduleCreation,
     installation_approval,
     installation_key,
     place_widget,
@@ -344,7 +345,7 @@ class CockpitInstallTool(CockpitPrepareTool):
             except ConflictError as error:
                 if error.reason not in _RETRY_CONFLICTS:
                     raise
-            except DatabaseCapacityError:
+            except (DatabaseCapacityError, RateLimitedError, WidgetBuildFailedError):
                 pass
             return _ok(
                 {
@@ -478,7 +479,7 @@ class CockpitInstallTool(CockpitPrepareTool):
             )
         scheduled: ToolResult | None = None
 
-        async def ensure_refresh() -> tuple[UUID, JobTask] | None:
+        async def ensure_refresh(creation: WidgetScheduleCreation) -> tuple[UUID, JobTask] | None:
             nonlocal scheduled
             assert task is not None
             assert plan.job is not None
@@ -495,7 +496,7 @@ class CockpitInstallTool(CockpitPrepareTool):
                 },
                 owner,
                 key + ":schedule",
-                installation_widget=(plan.slug, widget_id),
+                installation=creation,
             )
             if (
                 not scheduled.ok
@@ -661,6 +662,9 @@ class CockpitInstallTool(CockpitPrepareTool):
         arguments = payload["arguments"]
         key = installation_key(owner, UUID(arguments["preparation_id"]))
         async with self.cockpit.uow_factory() as uow:
+            committed = await uow.process_events.get_by_derivation(key + ":installed")
+            if committed is not None and payload["stage"] != "foreground":
+                return str(committed.payload["outcome"])
             if payload["stage"] == "foreground":
                 # Never race the interactive caller or retry a terminal refusal.
                 calls = await uow.invocations.list_for_run(UUID(payload["run_id"]), owner)
@@ -677,6 +681,8 @@ class CockpitInstallTool(CockpitPrepareTool):
                     or (call.structured_result or {}).get("state") != "retry_pending"
                 ):
                     return "settled"
+                if committed is not None:
+                    return str(committed.payload["outcome"])
             else:
                 revision_id = UUID(payload["revision_id"])
                 if payload["stage"] == "job":

@@ -11,6 +11,7 @@ from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from agent_core.adapters.memory.transactions import MemoryTransaction
 from agent_core.adapters.persistence.mappers import (
     schedule_idempotency_to_domain,
     schedule_idempotency_values,
@@ -58,7 +59,8 @@ def _positive_limit(limit: int) -> int:
 
 
 class InMemoryScheduleRepository:
-    def __init__(self) -> None:
+    def __init__(self, transaction: MemoryTransaction | None = None) -> None:
+        self._transaction = transaction or MemoryTransaction()
         self._schedules: dict[UUID, Schedule] = {}
         self._revisions: dict[tuple[UUID, int], ScheduleRevision] = {}
         self._occurrences: dict[UUID, ScheduleOccurrence] = {}
@@ -70,6 +72,10 @@ class InMemoryScheduleRepository:
             raise ConflictError("schedule and initial revision do not match")
         if schedule.id in self._schedules:
             raise ConflictError("schedule already exists")
+        self._transaction.remember(lambda: self._schedules.pop(schedule.id, None))
+        self._transaction.remember(
+            lambda: self._revisions.pop((schedule.id, revision.revision), None)
+        )
         self._schedules[schedule.id] = schedule
         self._revisions[(schedule.id, revision.revision)] = revision
         return schedule
@@ -378,6 +384,7 @@ class InMemoryScheduleRepository:
             schedule.tenant_id != record.tenant_id or schedule.principal_id != record.principal_id
         ):
             raise NotFoundError("schedule not found")
+        self._transaction.remember(lambda: self._idempotency.pop(key, None))
         self._idempotency[key] = record
         return record
 

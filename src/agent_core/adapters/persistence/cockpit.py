@@ -282,13 +282,22 @@ class InMemoryWidgetStore:
             return self._layouts.get(_owner(principal), {}).get(device_class)
 
     async def put_layout(self, layout: Layout, *, expected_revision: int | None) -> Layout:
-        async with self._lock:
-            owned = self._layouts.setdefault((layout.tenant_id, layout.principal_id), {})
+        scope = (layout.tenant_id, layout.principal_id)
+        async with self._transaction.owner(scope), self._lock:
+            owned = self._layouts.setdefault(scope, {})
             current = owned.get(layout.device_class)
             current_revision = None if current is None else current.revision
             if current_revision != expected_revision:
                 raise ConflictError("the layout changed", reason="layout_changed")
             stored = layout.model_copy(update={"revision": (expected_revision or 0) + 1})
+
+            def undo() -> None:
+                if current is None:
+                    owned.pop(layout.device_class, None)
+                else:
+                    owned[layout.device_class] = current
+
+            self._transaction.remember(undo)
             owned[layout.device_class] = stored
             return stored
 
@@ -564,7 +573,8 @@ class InMemoryFeedStore:
 
 
 class InMemoryCockpitEventLog:
-    def __init__(self) -> None:
+    def __init__(self, transaction: MemoryTransaction | None = None) -> None:
+        self._transaction = transaction or MemoryTransaction()
         self._events: list[CockpitEvent] = []
         self._sequence = itertools.count(1)
         self._lock = asyncio.Lock()
@@ -590,7 +600,7 @@ class InMemoryCockpitEventLog:
                 subject=subject,
                 occurred_at=occurred_at,
             )
-            self._events.append(event)
+            self._transaction.append(self._events, event)
             return event
 
     async def after(self, principal: Principal, *, sequence: int, limit: int) -> list[CockpitEvent]:

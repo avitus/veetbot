@@ -2295,7 +2295,7 @@ def _memory_uow_repositories(
     )
     traces = traces or InMemoryTraceStore(people, reconsolidation=reconsolidation, clock=clock)
     knowledge = knowledge or InMemoryKnowledgeStore(clock)
-    schedules = InMemoryScheduleRepository()
+    schedules = InMemoryScheduleRepository(memories._transaction)
     devices = InMemoryDeviceRegistry()
     notification_outbox = InMemoryNotificationOutbox(clock, devices)
     schedule_occurrences = InMemoryScheduleOccurrenceRepository(schedules)
@@ -2347,7 +2347,7 @@ def _memory_uow_repositories(
         browser_grants=InMemoryBrowserGrantRepository(),
         browser_task_grants=browser_task_grants,
         browser_authentications=InMemoryBrowserAuthenticationRepository(),
-        process_events=InMemoryProcessEventRepository(),
+        process_events=InMemoryProcessEventRepository(memories._transaction),
         sessions=sessions,
         session_deletions=session_deletions,
         runs=runs,
@@ -2387,7 +2387,7 @@ def _memory_uow_repositories(
         cockpit_widgets=InMemoryWidgetStore(memories._transaction),
         cockpit_outbox=InMemoryWidgetCommitOutbox(),
         cockpit_feeds=InMemoryFeedStore(),
-        cockpit_events=InMemoryCockpitEventLog(),
+        cockpit_events=InMemoryCockpitEventLog(memories._transaction),
         knowledge=knowledge,
         evaluations=InMemoryCapabilityEvaluationRepository(),
         schedules=schedules,

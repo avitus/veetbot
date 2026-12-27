@@ -1605,15 +1605,18 @@ row locks through commit. In memory, the widget and collector stores share
 the transaction's reentrant owner lock, so a competing activation or deletion
 waits for the schedule decision. Existing schedules and idempotent replays
 retain their pins (ADR-0268). For a collector-backed installation, confirm
-the approved schedule is active before editing saved layouts. Lock and
-recheck the schedule state, collector pin and grant during placement. On a lost
-response, replay the same schedule key before placing the tile. A failed
-or inactive schedule cannot leave a newly placed tile. A full board does
-not stop the approved refresh.
+the approved schedule is active before editing saved layouts. Create the
+first schedule and its idempotency record, check the locked schedule state,
+collector pin and grant, apply placement and record the outcome in one
+transaction. Wake the scheduler only after commit. A failure rolls the
+changes back together. After a lost acknowledgement, maintenance uses the
+committed outcome even if an owner subsequently edits a component. A full
+board is an incomplete placement and does not stop the approved refresh.
 Before writing components, the foreground tool records the approved
 invocation reference. Maintenance waits for that invocation to finish and
 retries it only on its explicit `retry_pending` result. This covers database
-saturation and concurrent grant or layout edits even if the revision went
+saturation, hourly publication limits, builder outages and concurrent
+grant or layout edits even if the revision went
 live during the first call. A stale publication remains terminal. A disabled
 collector host pauses pending work until the operator permits it again.
 Each pass rechecks the approval, revisions, permissions and privacy constraints
