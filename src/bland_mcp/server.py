@@ -221,6 +221,11 @@ def create_server(mode: str, client: BlandClient, configuration: dict[str, Any])
             )
 
         @server.tool(meta={"veetbot/application-only": True})
+        async def provider_check_history(request_id: str) -> CallToolResult:
+            """Check outbound history without receiving the recipient or brief."""
+            return await _call(lambda: client.check_history(request_id))
+
+        @server.tool(meta={"veetbot/application-only": True})
         async def provider_stop_call(provider_call_id: str) -> CallToolResult:
             """Terminate a verified call only through the platform cancellation lifecycle."""
             return await _call(lambda: client.stop_call(provider_call_id))

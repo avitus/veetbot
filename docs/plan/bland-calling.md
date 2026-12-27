@@ -145,7 +145,23 @@ Until reconciliation records an accepted call, reading its identifier returns
 a content-free pending view, not "call not found". The view gives the outbound
 direction, status `accepted` and `result_pending: true`.
 
+Before sending the brief, the adapter checks outbound history for the configured
+number with the same credential, a one-ID limit and a five-second timeout.
+The application-only history check receives just the request ID. The durable
+dispatch stays inactive and awaiting admission until the read succeeds. Under
+the same transport lease, recheck consent, cancellation and line availability
+before reserving the line for submission. The adapter consumes the check once
+for that request. A refused credential or unavailable history leaves the call
+unsent. The owner sees the reason. The worker also records a rejected
+credential on the outbound scan cursor and logs `calling.credential_rejected`
+once per outage. New requests stop before dispatch until a valid outbound page
+clears that flag. A rejected invocation stays unsent on replay.
+
 Use the executor's existing effect watermark and uncertain-outcome handling.
+After a submission may have reached Bland, even an HTTP error preserves the
+uncertain result. After fifteen minutes a new request reports the unresolved
+call instead of describing it as a live conversation. Neither elapsed time
+nor an empty history page releases that reservation.
 
 A timeout, disconnection, malformed success response, or crash after possible
 dispatch must never cause an automatic redial. Reconcile using provider call

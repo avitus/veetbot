@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+from collections.abc import Callable
 from datetime import timedelta
 from typing import Any
 from uuid import UUID
@@ -90,6 +91,7 @@ class JobPublication:
         request_key: str,
         archive: bool = False,
         private_inputs: dict[str, Any] | None = None,
+        continuation: Callable[[UUID], ProcessEvent] | None = None,
     ) -> JobRevision:
         """Screen source and atomically save a pending revision and publication request."""
         key = f"job.request:{principal.tenant_id}:{principal.principal_id}:{request_key}"
@@ -156,6 +158,8 @@ class JobPublication:
             }
         )
         async with self.uow_factory() as uow:
+            if continuation is not None:
+                await uow.process_events.append(continuation(revision_id))
             await uow.jobs.put(changed, expected_version=version)
             await uow.job_outbox.enqueue(
                 CommitOutboxEntry(

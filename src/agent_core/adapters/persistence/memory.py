@@ -5,13 +5,14 @@ from __future__ import annotations
 import asyncio
 import builtins
 from collections import defaultdict, deque
-from collections.abc import AsyncIterator, Sequence
+from collections.abc import AsyncIterator, MutableMapping, Sequence
 from contextlib import asynccontextmanager
 from datetime import datetime
 from decimal import Decimal
 from uuid import UUID
 
 from agent_core.adapters.memory.reconsolidation_index import ReconsolidationIndex
+from agent_core.adapters.memory.transactions import MemoryTransaction
 from agent_core.adapters.persistence.people_erasure import ORIGINAL_EVENTS, redact
 from agent_core.domain.agents import AgentSpec, Principal
 from agent_core.domain.approvals import (
@@ -922,35 +923,73 @@ class InMemoryEventRepository:
 
 
 class InMemoryProcessEventRepository:
-    def __init__(self) -> None:
-        self._events: dict[str, ProcessEvent] = {}
-        self._lock = asyncio.Lock()
+    def __init__(self, transaction: MemoryTransaction | None = None) -> None:
+        self._transaction = transaction
+        self._pending: dict[str, tuple[asyncio.Task[object] | None, asyncio.Event]] = {}
+        self._events: MutableMapping[str, ProcessEvent] = (
+            transaction.mapping() if transaction is not None else {}
+        )
+
+    def _visible(self, key: str) -> bool:
+        pending = self._pending.get(key)
+        return pending is None or pending[0] is asyncio.current_task()
+
+    def _get(self, key: str) -> ProcessEvent | None:
+        return self._events.get(key) if self._visible(key) else None
 
     async def append(self, event: ProcessEvent) -> ProcessEvent:
-        async with self._lock:
-            existing = self._events.get(event.derivation_key)
-            if existing is not None:
-                if existing.model_dump(exclude={"created_at"}) != event.model_dump(
-                    exclude={"created_at"}
-                ):
-                    raise ConflictError("process event derivation identifies different content")
-                return existing.model_copy(deep=True)
-            self._events[event.derivation_key] = event.model_copy(deep=True)
-            return event.model_copy(deep=True)
+        event = event.model_copy(deep=True)
+        key = event.derivation_key
+        # No suspension between claiming a free key and registering both exits.
+        # After a rollback, only the first waiter claims the now vacant key.
+        while not self._visible(key):
+            await self._pending[key][1].wait()
+        existing = self._events.get(key)
+        if existing is not None:
+            if existing.model_dump(exclude={"created_at"}) != event.model_dump(
+                exclude={"created_at"}
+            ):
+                raise ConflictError("process event derivation identifies different content")
+            return existing.model_copy(deep=True)
+
+        self._events[key] = event
+        if self._transaction is not None:
+            ready = asyncio.Event()
+            self._pending[key] = (asyncio.current_task(), ready)
+
+            def release() -> None:
+                del self._pending[key]
+                ready.set()
+
+            self._transaction.remember(release)
+            self._transaction.on_commit(release)
+        return event.model_copy(deep=True)
 
     async def get_by_derivation(self, derivation_key: str) -> ProcessEvent | None:
-        async with self._lock:
-            event = self._events.get(derivation_key)
-            return None if event is None else event.model_copy(deep=True)
+        event = self._get(derivation_key)
+        return None if event is None else event.model_copy(deep=True)
 
     async def list(self, event_type: str | None = None) -> list[ProcessEvent]:
-        async with self._lock:
-            rows = [
-                event.model_copy(deep=True)
-                for event in self._events.values()
-                if event_type is None or event.event_type == event_type
-            ]
+        rows = [
+            event.model_copy(deep=True)
+            for event in self._events.values()
+            if self._visible(event.derivation_key)
+            if event_type is None or event.event_type == event_type
+        ]
         return sorted(rows, key=lambda event: (event.created_at, event.id.int))
+
+    async def unfinished(
+        self, principal: Principal, event_type: str
+    ) -> builtins.list[ProcessEvent]:
+        return [
+            event.model_copy(deep=True)
+            for event in self._events.values()
+            if self._visible(event.derivation_key)
+            if event.event_type == event_type
+            and event.payload.get("tenant_id") == principal.tenant_id
+            and event.payload.get("principal_id") == principal.principal_id
+            and self._get(event.derivation_key + ":finished") is None
+        ]
 
     async def list_filtered(
         self,
@@ -965,15 +1004,15 @@ class InMemoryProcessEventRepository:
             raise ValueError("process event types cannot be empty")
         if limit <= 0:
             raise ValueError("process event limit must be positive")
-        async with self._lock:
-            rows = [
-                event.model_copy(deep=True)
-                for event in self._events.values()
-                if event.event_type in event_types
-                and event.payload.get("tenant_id") == tenant_id
-                and event.payload.get("principal_id") == principal_id
-                and (session_id is None or event.payload.get("session_id") == str(session_id))
-            ]
+        rows = [
+            event.model_copy(deep=True)
+            for event in self._events.values()
+            if self._visible(event.derivation_key)
+            if event.event_type in event_types
+            and event.payload.get("tenant_id") == tenant_id
+            and event.payload.get("principal_id") == principal_id
+            and (session_id is None or event.payload.get("session_id") == str(session_id))
+        ]
         rows.sort(key=lambda event: (event.created_at, event.id.int), reverse=True)
         return list(reversed(rows[:limit]))
 

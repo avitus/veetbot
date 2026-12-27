@@ -177,6 +177,9 @@ async def _production(
         discovery=await _bland_discovery("call"),
         responses=(
             ScriptedMCPResponse(
+                name="provider_check_history", result=MCPCallResult(structured={"ready": True})
+            ),
+            ScriptedMCPResponse(
                 name="start_call",
                 result=MCPCallResult(
                     structured={"provider_call_id": CALL_ID, "status": "accepted"}
@@ -417,7 +420,7 @@ async def test_a_deferred_call_gets_the_same_authorization(
             reservations = await uow.calls.list(app.principal, "dispatch")
 
     assert terminal.status is RunStatus.COMPLETED, terminal.failure
-    assert sum(client.call_count for client in factory.created) == 1
+    assert sum(client.call_count for client in factory.created) == 2  # History read and submission.
     assert [reservation.payload["provider_call_id"] for reservation in reservations] == [CALL_ID]
     [response] = [event for event in events if event.event_type == "model.response.completed"][:1]
     [emitted] = response.payload["conversation_items"][-1:]

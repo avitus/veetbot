@@ -94,6 +94,11 @@ class WidgetInstallation(BaseModel):
     def headline(self) -> str:
         """Render bounded, redacted values in fixed copy visible above the approval buttons."""
         lines = [f"Install widget {self.slug} and publish its source code."]
+        lines.append(
+            "Add the widget to your dashboards after publication."
+            if self.expected_revision is None
+            else "Keep dashboard positions and adjust unsupported sizes."
+        )
         if self.job is not None:
             job = self.job
             access = job.access

@@ -108,6 +108,10 @@ class ProcessEventRepository(Protocol):
 
     async def list(self, event_type: str | None = None) -> list[ProcessEvent]: ...
 
+    async def unfinished(
+        self, principal: Principal, event_type: str
+    ) -> builtins.list[ProcessEvent]: ...
+
     async def list_filtered(
         self,
         *,

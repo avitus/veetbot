@@ -72,3 +72,23 @@ async def erasure_removes_only_the_owners_events(log: CockpitEventLog, owner: Pr
 @pytest.mark.parametrize("check", SCENARIOS, ids=lambda check: check.__name__)
 async def test_in_memory_cockpit_event_log(check: Scenario) -> None:
     await check(InMemoryCockpitEventLog(), principal())
+
+
+@pytest.mark.parametrize("erase", [True, False])
+async def test_cleanup_preserves_event_rollback(erase: bool) -> None:
+    from agent_core.adapters.memory.transactions import MemoryTransaction
+
+    transaction = MemoryTransaction()
+    log = InMemoryCockpitEventLog(transaction)
+    owner = principal()
+    await _append(log, foreign(owner), "expired", minutes=-1)
+    kept = await _append(log, owner, "committed")
+    with pytest.raises(RuntimeError, match="abort"):
+        async with transaction.transaction():
+            await _append(log, owner, "tentative")
+            if erase:
+                await log.erase_principal(foreign(owner))
+            else:
+                await log.prune_before(owner.tenant_id, before=NOW)
+            raise RuntimeError("abort")
+    assert await log.latest_sequence(owner) == kept

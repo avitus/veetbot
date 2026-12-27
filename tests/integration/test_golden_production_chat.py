@@ -143,6 +143,9 @@ async def _mcp_factory(settings: Settings) -> ScriptedMCPClientFactory:
         discovery=await _bland_discovery("call"),
         responses=(
             ScriptedMCPResponse(
+                name="provider_check_history", result=MCPCallResult(structured={"ready": True})
+            ),
+            ScriptedMCPResponse(
                 name="start_call",
                 result=MCPCallResult(
                     structured={"provider_call_id": CALL_ID, "status": "accepted"}
@@ -192,7 +195,11 @@ async def _restarted_worker_step(
             worker_id=worker_id,
         )
         assert await worker.run_once()
-        return sum(client.call_count for client in factory.created), list(model.requests)
+        return sum(
+            response.name != "provider_check_history"
+            for client in factory.created
+            for response in client._script.responses[: client.call_count]
+        ), list(model.requests)
 
 
 def _ask(question: str, call_id: str, reasoning_id: str) -> ScriptedTurn:

@@ -95,6 +95,8 @@ async def test_named_assistant_outbound_identity_and_approval_revision() -> None
 
     def handle(request: httpx.Request) -> httpx.Response:
         requests.append(request)
+        if request.method == "GET":
+            return httpx.Response(200, json={"calls": []})
         return httpx.Response(200, json={"status": "success", "call_id": CALL_ID})
 
     config = CallConfiguration.model_validate(
@@ -137,7 +139,7 @@ async def test_named_assistant_outbound_identity_and_approval_revision() -> None
         server = create_server("call", client, renamed.model_dump())
         rejected = await server.call_tool("start_call", args)
         assert isinstance(rejected, CallToolResult) and rejected.is_error
-        assert len(requests) == 1
+        assert [request.method for request in requests] == ["GET", "POST"]
 
 
 async def test_call_rosters_and_approved_configuration() -> None:
@@ -145,6 +147,8 @@ async def test_call_rosters_and_approved_configuration() -> None:
 
     def handle(request: httpx.Request) -> httpx.Response:
         requests.append(request)
+        if request.method == "GET":
+            return httpx.Response(200, json={"calls": []})
         return httpx.Response(200, json={"status": "success", "call_id": CALL_ID})
 
     config = call_configuration()
@@ -161,8 +165,10 @@ async def test_call_rosters_and_approved_configuration() -> None:
         assert {tool.name for tool in await call.list_tools()} == {
             "start_call",
             "provider_stop_call",
+            "provider_check_history",
         }
         catalog = {tool.name: tool for tool in await call.list_tools()}
+        assert catalog["provider_check_history"].meta == {"veetbot/application-only": True}
         assert catalog["provider_stop_call"].meta == {"veetbot/application-only": True}
         assert config.revision in (catalog["start_call"].description or "")
         args: dict[str, Any] = {
@@ -175,6 +181,9 @@ async def test_call_rosters_and_approved_configuration() -> None:
             "max_duration_minutes": 5,
             "record": False,
         }
+        ready = await call.call_tool("provider_check_history", {"request_id": CALL_ID})
+        assert isinstance(ready, CallToolResult) and not ready.is_error
+        assert [request.method for request in requests] == ["GET"]
         result = await call.call_tool("start_call", args)
         assert isinstance(result, CallToolResult)
         assert not result.is_error
@@ -189,7 +198,7 @@ async def test_call_rosters_and_approved_configuration() -> None:
         rejected = await call.call_tool("start_call", args)
         assert isinstance(rejected, CallToolResult)
         assert rejected.is_error
-        assert len(requests) == 1
+        assert [request.method for request in requests] == ["GET", "POST"]
 
 
 async def test_approved_voicemail_reaches_the_provider_and_is_bounded() -> None:
@@ -198,6 +207,8 @@ async def test_approved_voicemail_reaches_the_provider_and_is_bounded() -> None:
 
     def handle(request: httpx.Request) -> httpx.Response:
         requests.append(request)
+        if request.method == "GET":
+            return httpx.Response(200, json={"calls": []})
         return httpx.Response(200, json={"status": "success", "call_id": CALL_ID})
 
     config = call_configuration()
@@ -224,7 +235,7 @@ async def test_approved_voicemail_reaches_the_provider_and_is_bounded() -> None:
         # The SDK refuses the argument before the tool runs; in process that raises.
         with pytest.raises(ToolError, match="voicemail_message"):
             await server.call_tool("start_call", {**args, "voicemail_message": "x" * 1001})
-        assert len(requests) == 1
+        assert [request.method for request in requests] == ["GET", "POST"]
 
 
 @pytest.mark.parametrize(
@@ -564,6 +575,8 @@ async def test_pinned_agent_dispatch_carries_only_the_approved_brief_as_request_
 
     def handle(request: httpx.Request) -> httpx.Response:
         requests.append(request)
+        if request.method == "GET":
+            return httpx.Response(200, json={"calls": []})
         return httpx.Response(200, json={"status": "success", "call_id": CALL_ID})
 
     config = agent_configuration()
@@ -602,7 +615,7 @@ async def test_pinned_agent_dispatch_carries_only_the_approved_brief_as_request_
         }
         with pytest.raises(ToolError, match="max_duration_minutes"):
             await server.call_tool("start_call", {**args, "max_duration_minutes": 16})
-        assert len(requests) == 1
+        assert [request.method for request in requests] == ["GET", "POST"]
 
 
 async def test_unpinned_configuration_still_refuses_a_call_longer_than_its_own_ceiling() -> None:

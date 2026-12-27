@@ -85,6 +85,17 @@ from agent_core.ports.tools import ToolRegistry
 _SKILL_CHARACTERS = re.compile(r"[^a-z0-9-]")
 _SKILL_HYPHENS = re.compile(r"-+")
 type _RegistrationKey = tuple[str, str, str]
+type BlandInterceptor = Callable[
+    [
+        ToolExecutionContext,
+        str,
+        str,
+        dict[str, Any],
+        Callable[[dict[str, Any]], Awaitable[MCPCallResult]],
+        Callable[[], Awaitable[MCPCallResult]],
+    ],
+    Awaitable[MCPCallResult],
+]
 type CallInterceptor = Callable[
     [
         ToolExecutionContext,
@@ -232,7 +243,7 @@ class MCPRuntime:
         warmup_connect_timeout_seconds: float = 60,
         warmup_retry_seconds: float = 60,
         warmup_attempts: int = 5,
-        call_interceptor: CallInterceptor | None = None,
+        call_interceptor: BlandInterceptor | None = None,
         email_attachment_saver: EmailAttachmentSaver | None = None,
         email_draft_interceptor: CallInterceptor | None = None,
         access_tokens: MCPAccessTokens | None = None,
@@ -984,6 +995,9 @@ class MCPRuntime:
                     arguments,
                     lambda values: self._connected_client(connection).call_tool(
                         remote_name, values
+                    ),
+                    lambda: self._connected_client(connection).call_tool(
+                        "provider_check_history", {"request_id": str(context.invocation_id)}
                     ),
                 )
             if (

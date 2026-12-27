@@ -524,6 +524,50 @@ removed.
   before retrying, so a retry never commits twice. The write tool is
   therefore `CONDITIONALLY_IDEMPOTENT`.
 
+### Reconciling a landed but conflicted widget
+
+A `cockpit.commit` process event with `outcome=conflicted` and a non-null
+`commit_sha` identifies a public write that lost its collector dependency
+before activation. The live pointer stays unchanged. The importer recognizes
+the platform trailer and skips that commit. Restarting maintenance or rolling
+back the application leaves the public tree in place. Treat that package as
+unreleased until reconciled. The original approval does not authorize a
+second public write to undo it.
+
+1. Read the effective `AGENT_COCKPIT_GITHUB_REPOSITORY` and
+   `AGENT_COCKPIT_GITHUB_BRANCH` from maintenance configuration for the
+   affected deployment. The branch defaults to `cockpit/widgets` only when
+   unset. Confirm the publisher at incident time and the current importer
+   use the same repository and branch. Stop on a mismatch or uncertain
+   configuration. Use that exact repository and branch for every step,
+   including the corrective push and import verification. The directory
+   prefix stays `cockpit/widgets/` even on a custom branch.
+2. The operator matches the private event's tenant, principal, slug and
+   revision to the commit SHA and both trailers on the configured branch.
+   Confirm the outbox for that slug is empty and inspect Cockpit's current
+   live revision, import failures and the history of `cockpit/widgets/<slug>/`.
+   With a null SHA there is no confirmed landed write to undo.
+3. Fetch the configured branch head and verify the conflicted commit is its
+   ancestor. If history is incomplete or any later commit touched that
+   directory, stop automatic recovery. Preserve the newer work, let the
+   importer catch up and resolve any remaining differences with the owner.
+   Never restore the whole branch or assume the conflicted commit's parent
+   was live.
+4. If the directory is still exactly the conflicted version, the owner can
+   make a new ordinary commit on the inspected head replacing just that
+   directory with the verified last live package. For a first publication
+   with no prior live package, the owner can instead remove just that
+   directory after confirming deletion and its settings retention window.
+   Keep unrelated paths unchanged. Omit platform trailers and private data.
+   Push by fast-forward only. If the head moves, repeat the checks from
+   the new head before attempting another write.
+5. Recheck the effective repository and branch. Verify the corrective SHA
+   on that ref and confirm the importer for this deployment recorded it as
+   a live `owner_git` revision with the expected files or imported the
+   deletion. Check the branch contents and import diagnostics. Resolve build failures before
+   using the package. Keep the original revision conflicted. Installing
+   against a different collector requires a new preparation and approval.
+
 ### Rate limits
 
 At most twelve commits per widget per hour and sixty per principal per hour
@@ -1580,6 +1624,85 @@ components are reported rather than called complete. Identical resumes reuse
 that approval and component idempotency keys. A later conflicting edit is never
 overwritten. Collection starts at the next interval boundary, without an extra
 hidden run. Individual mutation tools retain their existing rules.
+
+### Finishing an approved installation (ADR-0394)
+
+A pending installation returns its stage, `complete: false` and
+`automatic_resume: true`. The chat can report pending and stop polling.
+Include this guidance only for agents with `cockpit.install`. Instructions
+for repairing a missing tile require both layout reads and configuration.
+Maintenance consumes only explicit pending events for this owner, after the
+job and widget outboxes run. It resumes the exact approved proposal after
+each commit, rechecks current permissions and constraints, and records the
+stage outcome. A rejected or superseded component stops the installation.
+Save the collector slug and revision privately with the accepted widget
+revision. Check that exact collector at acceptance, before each branch
+write, at activation and before placement. If an earlier write landed but
+the collector changed before recovery, settle the revision as conflicted
+without activating it. Preserve the public commit history and follow
+[the reconciliation procedure](#reconciling-a-landed-but-conflicted-widget).
+Maintenance serializes package publication and import sweeps with a separate
+session advisory lock (an in-process lock in memory). A competing sweep
+defers to the next pass. This keeps collector activation out of the widget
+write window without holding a database transaction across GitHub I/O.
+Code proposals have their own lock.
+When creating the first collector schedule, lock and recheck the exact live
+widget and collector in the schedule transaction. PostgreSQL holds both
+row locks through commit. In memory, the widget and collector stores share
+the transaction's reentrant owner lock, so a competing activation or deletion
+waits for the schedule decision. Existing schedules and idempotent replays
+retain their pins (ADR-0268). For a collector-backed installation, confirm
+the approved schedule is active before editing saved layouts. Create the
+first schedule and its idempotency record, check the locked schedule state,
+collector pin and grant, apply placement and record the outcome in one
+transaction. Wake the scheduler only after commit. A failure rolls the
+changes back together. Standalone widgets commit the same outcome with
+placement and a null schedule ID. After a lost acknowledgement, maintenance uses the
+committed outcome even if an owner subsequently edits a component. A full
+board is an incomplete placement and does not stop the approved refresh.
+Before writing components, the foreground tool records the approved
+invocation reference. Before acceptance, maintenance waits for that invocation
+to finish and retries it only on its explicit `retry_pending` result. Each
+accepted component records its own continuation in the same transaction as
+the revision and outbox entry. Maintenance follows the most advanced accepted
+stage even if the interactive worker stops before returning. This covers database
+saturation, hourly publication limits, builder outages and concurrent
+grant or layout edits even if the revision went
+live during the first call. A stale publication remains terminal. A disabled
+collector host pauses pending work until the operator permits it again.
+Each pass rechecks the approval, revisions, permissions and privacy constraints
+and uses the same component keys. A failed job sweep or handoff cannot skip widget publication.
+The same preparation IDs can check or retry the installation.
+
+The approval includes dashboard placement. After activation, append a new
+widget at its first supported size to each saved layout with space. Keep
+tile order, compatible sizes and the automatic display on devices without
+a saved layout. Updates repair unsupported sizes in place and respect hidden
+tiles. Snapshot layout revisions when presenting the approval and carry those
+revisions into the authorization receipt. For older approvals, snapshot them
+when recording the receipt. Also capture revisions in the activation transaction
+immediately before switching the live pointer. Prefer the earlier receipt
+for each device so an owner save while approval or publication is pending
+wins even if activation already sees the new layout.
+Consecutive automatic placements preserve the last non-installation revision
+so multiple new widgets can share a board. Placement checks the live revision,
+uses each layout's expected revision and emits `layout.updated` only for changes.
+With all activation revisions known, record placement once so a retry respects
+subsequent removals. If an older worker omitted a revision, use the earlier
+layout revision saved in the authorization receipt before publication and
+leave the placement marker unset. Without either revision, leave the board
+unchanged. Save timestamps precede commit and cannot establish save order.
+Older approvals without explicit placement permission cannot add tiles.
+Diagnostics distinguish automatic display, placement, hidden tiles, full
+boards and unsupported sizes. A missing placement leaves installation
+incomplete even when the collector schedule is active. Use `cockpit.configure`
+for requested layout changes, preserving the other tiles.
+
+Cockpit (ADR-0394) keys layout reads on saved layouts and live widget
+revisions. Diagnostics key revision, placement and failure observations,
+excluding publication retry counters and deadlines. Installation keys the
+component revision and stage or the live placement and schedule state.
+Unchanged polls still count toward the same limit.
 
 ### Refresh repair (ADR-0271)
 

@@ -1616,6 +1616,18 @@ failure and rerun the block for the compatible target to finish publication.
 Do not clear markers, repeat approved actions, or assume that switching back
 can repair decisions an older worker already left unsettled.
 
+Before starting either the target or the fallback, the block also refuses
+a worker without the Cockpit collector check and installation recovery
+while a dependent widget is queued or an approved installation is unfinished.
+Activation removes the publication row before the first refresh and placement
+commit. The probe checks pending events without their matching completion
+keys separately, including foreground retries. Use a compatible release to
+settle those entries first. For a collector host that must stay disabled, see
+[Closing a paused installation](#closing-a-paused-installation).
+Keep incompatible maintenance workers
+stopped during the transition. A matching schema cannot protect a pending
+publication, and switching back cannot undo a public branch commit.
+
 This block does not replace or check the browser-service container. A worker and
 a browser service from different sides of the release that dropped older lease
 peers (ADR-0387, amended 2026-12-20) cannot work together. When the target is on
@@ -2056,6 +2068,9 @@ rollback_on_exit() {
     if test -n "$abandoned_id"; then
       echo "Keep services stopped. Resume the recorded rollback and verify $target_id." >&2
       status=2
+    elif ! check_collector_handoffs "$previous_target"; then
+      echo "Keep services stopped until a compatible Cockpit worker can take over." >&2
+      status=2
     elif ! check_script_handoffs "$previous_target"; then
       # A boot also starts workers from current. Keep the selected release
       # and its matching images in place if the fallback cannot take over.
@@ -2279,6 +2294,39 @@ rollback_query() (
 )
 
 # Run with all writers stopped, including on the failure path where errexit is off.
+check_collector_handoffs() {
+  local release_path="$1" pending
+  pending="$(rollback_query "SELECT (SELECT count(*) FROM cockpit_commit_outbox o
+    JOIN process_events e ON e.event_type = 'cockpit.revision'
+      AND e.payload->>'tenant_id' = o.tenant_id
+      AND e.payload->>'principal_id' = o.principal_id
+      AND e.payload->>'revision_id' = o.revision_id::text
+    WHERE o.package_kind = 'widget' AND e.payload ? 'collector_revision')
+    + (SELECT count(*) FROM process_events p
+       WHERE p.event_type = 'cockpit.install.pending' AND NOT EXISTS (
+         SELECT 1 FROM process_events f
+         WHERE f.derivation_key = p.derivation_key || ':finished'));")" || {
+    echo "Cannot check pending widgets and installation handoffs." >&2; return 1;
+  }
+  case "$pending" in
+    0) return 0 ;;
+    '' | *[!0-9]*) echo "Unknown widget handoff count." >&2; return 1 ;;
+  esac
+  (cd "$release_path" && timeout --kill-after=5s 30s "$release_path/.venv/bin/python" -I - <<'PYTHON'
+from agent_core.adapters.persistence.code_drafts import ProposalSweepGuard
+from agent_core.application import cockpit
+from agent_core.application.cockpit_installation import WidgetScheduleCreation
+from agent_core.tools.cockpit_installation import CockpitInstallTool
+
+if not (callable(getattr(cockpit, "_can_publish", None))
+        and callable(getattr(ProposalSweepGuard, "package_guard", None))
+        and callable(getattr(CockpitInstallTool, "resume_pending", None))
+        and callable(WidgetScheduleCreation)):
+    raise SystemExit("Drain pending widget installations on a compatible release first.")
+PYTHON
+  ) || { echo "Refusing a worker without verified collector checks and installation recovery." >&2; return 1; }
+}
+
 check_script_handoffs() {
   local release_path="$1" support pending
   support="$(cd "$release_path" && timeout --kill-after=5s 30s "$release_path/.venv/bin/python" -I - <<'PYTHON'
@@ -2414,6 +2462,7 @@ switch_application() {
       exit 0
     fi
   fi
+  check_collector_handoffs "$target" || exit 1
   check_script_handoffs "$target" || exit 1
   if test "$delivery_compatibility" = incompatible; then
     # Discovery can change on reconnect. An old mapper cannot safely admit even
@@ -2585,6 +2634,93 @@ retained source tree before switching.
 Nginx backups are independent. To recover one, copy the selected file from
 `/etc/nginx/veetbot-backups` to `/etc/nginx/sites-available/veetbot`, run
 `sudo nginx -t`, and reload Nginx.
+
+### Closing a paused installation
+
+Keep the collector host disabled. On a compatible release let publication
+drain and maintenance close superseded attempts. If the owner wants the
+installation preserved, stay on that release or roll forward. To abandon
+automatic completion of one paused installation before rollback, first
+obtain the owner's decision for that approval and confirm its collector
+requires the disabled host. This procedure does not unpublish components,
+remove grants, change schedules or revoke approval. A later explicit retry
+can still use the approval subject to the current policy. Its own pending
+attempt can recover from a transient failure even after the earlier
+handoff has closed.
+
+Hold the deployment lock on descriptor 9 in the maintenance shell, stop
+the managed units listed in the rollback block, and verify no writers,
+timers or other database clients remain. Keep the lock through rollback.
+Use an authorized administrator's interactive `psql -X` session on the
+application database. Identify the exact owner, approval and accepted
+revision or foreground invocation from the private audit record. List
+outstanding references only.
+
+```sql
+\set ON_ERROR_STOP on
+SET row_security = off;
+CREATE TEMP VIEW pending_installations AS
+SELECT p.id, p.derivation_key, p.payload->>'tenant_id' AS tenant,
+       p.payload->>'principal_id' AS owner_id, p.payload->>'session_id' AS chat,
+       p.payload->>'approval_id' AS approval, p.payload->>'stage' AS stage,
+       p.payload->>'revision_id' AS revision, p.payload->>'run_id' AS run_ref,
+       p.payload->>'invocation_id' AS invocation,
+       p.payload->'arguments'->>'preparation_id' AS preparation
+FROM process_events p
+WHERE p.event_type = 'cockpit.install.pending'
+  AND NOT EXISTS (SELECT FROM process_events f
+                  WHERE f.derivation_key = p.derivation_key || ':finished');
+SELECT id, tenant, owner_id, approval, stage, revision, invocation FROM pending_installations;
+```
+
+In that same session, select one job or widget handoff, or one foreground
+attempt whose exact installation call returned `retry_pending` before
+acceptance. Enter the selected event and approval UUIDs at the prompts.
+The statement appends a terminal audit event for that handoff alone.
+When several foreground attempts remain for one approval, verify the
+owner's decision separately for each. Leave running calls, superseded
+attempts and queued publications to the compatible worker.
+
+```sql
+\prompt 'Pending event UUID: ' pending_id
+\prompt 'Approved installation UUID: ' approval_id
+INSERT INTO process_events
+  (id, event_type, payload_schema_version, actor_type, actor_id,
+   payload, derivation_key, created_at)
+SELECT gen_random_uuid(), 'cockpit.install.finished', 1, 'operator', session_user,
+       '{"outcome":"blocked","reason":"host_disabled_rollback"}'::jsonb,
+       p.derivation_key || ':finished', now()
+FROM pending_installations p
+WHERE p.id = :'pending_id'::uuid AND p.approval = :'approval_id'::uuid::text
+  AND ((p.stage IN ('job', 'widget') AND p.revision IS NOT NULL)
+       OR (p.stage = 'foreground' AND EXISTS (
+           SELECT FROM tool_invocations i JOIN sessions s ON s.id = i.session_id
+           WHERE i.id::text = p.invocation AND i.run_id::text = p.run_ref
+             AND s.id::text = p.chat AND s.tenant_id = p.tenant
+             AND s.principal_id = p.owner_id AND i.tool_name = 'cockpit.install'
+             AND i.status = 'SUCCEEDED' AND i.structured_result->>'state' = 'retry_pending'
+             AND i.arguments->>'preparation_id' = p.preparation)))
+  AND NOT EXISTS (SELECT FROM pending_installations other
+                  WHERE other.approval = p.approval AND other.id <> p.id
+                    AND (p.stage <> 'foreground' OR other.stage <> 'foreground'))
+  AND NOT EXISTS (SELECT FROM cockpit_commit_outbox o
+                  WHERE o.tenant_id = p.tenant AND o.principal_id = p.owner_id
+                    AND (p.stage = 'foreground' OR o.revision_id::text = p.revision))
+  AND NOT EXISTS (SELECT FROM runs r WHERE r.session_id::text = p.chat
+                  AND r.status NOT IN ('COMPLETED', 'FAILED', 'CANCELLED'))
+  AND NOT EXISTS (SELECT FROM process_events done
+                  WHERE done.derivation_key = 'cockpit.install:' || p.tenant || ':'
+                    || p.owner_id || ':' || p.preparation || ':installed')
+ON CONFLICT (derivation_key) DO NOTHING
+RETURNING id, derivation_key;
+SELECT id, tenant, owner_id, approval, stage, revision, invocation FROM pending_installations;
+```
+
+Require exactly one returned completion, the selected entry gone and every
+unrelated entry unchanged. On zero rows, errors or ambiguity, stop and
+reconcile on a compatible release. Disconnect and rerun the full rollback
+block under the lock. Both compatibility checks still apply. Never delete
+pending events or mark other installations finished to force a switch.
 
 ## Accepted limitations
 

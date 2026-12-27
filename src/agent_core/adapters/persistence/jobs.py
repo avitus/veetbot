@@ -2,12 +2,13 @@
 
 from __future__ import annotations
 
-import asyncio
+from contextlib import nullcontext
 
 from sqlalchemy import delete, insert, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from agent_core.adapters.memory.transactions import MemoryTransaction, owner_guard
 from agent_core.adapters.persistence.sqlalchemy_models import JobRecordRow
 from agent_core.domain.agents import Principal
 from agent_core.domain.errors import ConflictError, NotFoundError
@@ -27,13 +28,14 @@ def _next(record: JobRecord, expected_version: int | None) -> None:
 
 
 class InMemoryJobStore:
-    def __init__(self) -> None:
+    def __init__(self, transaction: MemoryTransaction | None = None) -> None:
         self._records: dict[tuple[str, str, str], JobRecord] = {}
-        self._lock = asyncio.Lock()
+        self._transaction = transaction
 
-    async def get(self, principal: Principal, slug: str) -> JobRecord:
+    async def get(self, principal: Principal, slug: str, *, lock: bool = False) -> JobRecord:
         """Read an owned job or report that it does not exist."""
-        async with self._lock:
+        scope = (principal.tenant_id, principal.principal_id)
+        async with owner_guard(self._transaction, scope) if lock else nullcontext():
             value = self._records.get((principal.tenant_id, principal.principal_id, slug))
             if value is None:
                 raise NotFoundError("Job not found.")
@@ -41,18 +43,17 @@ class InMemoryJobStore:
 
     async def list(self, principal: Principal) -> list[JobRecord]:
         """Return only jobs belonging to this tenant and principal."""
-        async with self._lock:
-            return [
-                value.model_copy(deep=True)
-                for key, value in sorted(self._records.items())
-                if key[:2] == (principal.tenant_id, principal.principal_id)
-            ]
+        return [
+            value.model_copy(deep=True)
+            for key, value in sorted(self._records.items())
+            if key[:2] == (principal.tenant_id, principal.principal_id)
+        ]
 
     async def put(self, record: JobRecord, *, expected_version: int | None) -> JobRecord:
         """Create or replace an owned job using the expected persisted version."""
         _next(record, expected_version)
         key = (record.tenant_id, record.principal_id, record.slug)
-        async with self._lock:
+        async with owner_guard(self._transaction, (record.tenant_id, record.principal_id)):
             previous = self._records.get(key)
             if (None if previous is None else previous.version) != expected_version:
                 raise _conflict()
@@ -61,7 +62,7 @@ class InMemoryJobStore:
 
     async def erase_principal(self, principal: Principal) -> int:
         """Remove only the selected owner's saved jobs."""
-        async with self._lock:
+        async with owner_guard(self._transaction, (principal.tenant_id, principal.principal_id)):
             keys = [
                 key
                 for key in self._records
@@ -76,16 +77,15 @@ class PostgresJobStore:
     def __init__(self, session: AsyncSession) -> None:
         self._session = session
 
-    async def get(self, principal: Principal, slug: str) -> JobRecord:
+    async def get(self, principal: Principal, slug: str, *, lock: bool = False) -> JobRecord:
         """Read an owned job or report that it does not exist."""
+        query = select(JobRecordRow.body).where(
+            JobRecordRow.tenant_id == principal.tenant_id,
+            JobRecordRow.principal_id == principal.principal_id,
+            JobRecordRow.slug == slug,
+        )
         body = (
-            await self._session.execute(
-                select(JobRecordRow.body).where(
-                    JobRecordRow.tenant_id == principal.tenant_id,
-                    JobRecordRow.principal_id == principal.principal_id,
-                    JobRecordRow.slug == slug,
-                )
-            )
+            await self._session.execute(query.with_for_update() if lock else query)
         ).scalar_one_or_none()
         if body is None:
             raise NotFoundError("Job not found.")
