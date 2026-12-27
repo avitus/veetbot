@@ -2717,6 +2717,16 @@ ordinary approval, fresh revision checks and read-only reconciliation apply.
 The optional field is limited to action steps, changes definition identity when
 present, and preserves legacy digests when omitted. No deployed recipe changes.
 
+[ADR-0395](../adr/0395-recheck-browser-workflow-regions.md) lets an action
+with `target_region` require `recheck_region: true`. Before using any focused
+control window, require exactly one complete region matching the reviewed
+kind and normalized text. Its reference must equal the current
+`focus.region_ref`. The browser binds these by node identity when the root
+is retained. An omitted root, a matching descendant alone or any failed
+recheck stops as `unverified` before continuation or approval. The strict
+boolean defaults to false. Only true changes the recipe digest. The check
+adds no reads and covers discovery through the action proposal.
+
 The shipped catalog includes the reviewed X home-feed briefing below; private
 account definitions remain deployment-owned. Engineering-owned definitions
 require site-specific fixtures and review before activation. Users do not author

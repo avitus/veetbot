@@ -26,11 +26,27 @@ from tests.unit.test_browser_workflow_regions import region_catalog
 from tests.unit.test_config import base_environment
 
 
-@pytest.mark.parametrize("mode", ["normal", "shadow", "lost_response", "replaced", "duplicate"])
+@pytest.mark.parametrize(
+    "mode",
+    [
+        "normal",
+        "shadow",
+        "lost_response",
+        "replaced",
+        "duplicate",
+        "recheck_changed",
+        "recheck_nested",
+        "recheck_shadow",
+        "recheck_lost_response",
+        "recheck_replaced",
+    ],
+)
 async def test_real_region_selects_only_the_intended_approved_effect(
     monkeypatch: pytest.MonkeyPatch, mode: str
 ) -> None:
     effects: list[str] = []
+    recheck = mode.startswith("recheck_")
+    scenario = mode.removeprefix("recheck_")
 
     async def home(request: Request) -> Response:
         del request
@@ -38,7 +54,7 @@ async def test_real_region_selects_only_the_intended_approved_effect(
             '<button id="outside">Open activity</button><div id="host"></div>'
             '<p id="status">Pending</p>',
             script="const host = document.querySelector('#host'); const root = "
-            + ("host.attachShadow({mode:'open'});" if mode == "shadow" else "host;")
+            + ("host.attachShadow({mode:'open'});" if scenario == "shadow" else "host;")
             + """
             root.innerHTML = '<form><p>Account activity</p>' +
                 '<button type="button">Open activity</button></form>';
@@ -72,6 +88,8 @@ async def test_real_region_selects_only_the_intended_approved_effect(
         recipe["steps"][0]["url"] = site.url("/account")
         recipe["steps"][1]["role"] = "button"
         recipe["steps"][1]["target_region"]["text"] = "Account activity Open activity"
+        if recheck:
+            recipe["steps"][1]["recheck_region"] = True
         monkeypatch.setattr(
             bootstrap,
             "load_config_document",
@@ -90,6 +108,34 @@ async def test_real_region_selects_only_the_intended_approved_effect(
                 return await runtime.observe()
 
             async def expand(self, request: BrowserObservationExpansion) -> BrowserObservation:
+                if mode == "recheck_changed":
+                    await (
+                        runtime._current_page()
+                        .locator("form p")
+                        .evaluate("node => node.textContent = 'Other account'")
+                    )
+                elif mode == "recheck_nested":
+                    # Only the descendant now carries the reviewed kind and text.
+                    await (
+                        runtime._current_page()
+                        .locator("form")
+                        .evaluate(
+                            """form => {
+                            form.setAttribute('role', 'dialog');
+                            const child = document.createElement('div');
+                            child.setAttribute('role', 'form');
+                            child.append(...form.childNodes);
+                            form.append(child);
+                        }"""
+                        )
+                    )
+                elif mode == "recheck_shadow":
+                    # A higher-priority region sorts before the root.
+                    await (
+                        runtime._current_page()
+                        .locator("form p")
+                        .evaluate("node => node.setAttribute('role', 'status')")
+                    )
                 return await runtime.expand(request)
 
             async def act(
@@ -97,7 +143,7 @@ async def test_real_region_selects_only_the_intended_approved_effect(
             ) -> BrowserObservation:
                 self.actions.append(action)
                 result = await runtime.act(action, constraint=constraint)
-                if mode == "lost_response":
+                if scenario == "lost_response":
                     raise BrowserProviderError("tool.browser.outcome_unknown", retryable=False)
                 return result
 
@@ -129,9 +175,10 @@ async def test_real_region_selects_only_the_intended_approved_effect(
             )
             run_id = await app.runs.submit("Read my saved report.", session.id)
             approvals = await app.approvals.list_pending(run_id=run_id)
-            assert len(approvals) == int(mode != "duplicate")
+            allowed = mode not in {"duplicate", "recheck_changed", "recheck_nested"}
+            assert len(approvals) == int(allowed)
             assert not effects and not provider.actions
-            if mode == "replaced":
+            if scenario == "replaced":
                 assert runtime._page is not None
                 await runtime._page.locator("#host button").evaluate(
                     "node => node.replaceWith(node.cloneNode(true))"
@@ -146,10 +193,10 @@ async def test_real_region_selects_only_the_intended_approved_effect(
                 "ambiguous_region"
                 if mode == "duplicate"
                 else "unverified"
-                if mode == "replaced"
+                if not allowed or scenario == "replaced"
                 else "verified"
             )
             assert saved.working_state["browser_workflow"]["status"] == expected
             assert saved.working_state["browser_workflow_report_only"]
-        assert effects == ([] if mode in {"duplicate", "replaced"} else ["inside"])
-        assert len(provider.actions) == int(mode != "duplicate")
+        assert effects == (["inside"] if allowed and scenario != "replaced" else [])
+        assert len(provider.actions) == int(allowed)

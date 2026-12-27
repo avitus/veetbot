@@ -464,7 +464,7 @@ async def _capture_regions(
     handles: list[ElementHandle] = []
     try:
         structure = await capture.evaluate(
-            "value => ({regions: value.regions, coverage: value.coverage})"
+            "({regions, coverage, rootIndex}) => ({regions, coverage, rootIndex})"
         )
         nodes = await capture.get_property("nodes")
         for _, handle in sorted(
@@ -1614,6 +1614,16 @@ class PythonPlaywrightRuntime:
             ]
             captured = await asyncio.gather(*captures)
             structure, region_handles = await _capture_regions(page, root)
+            regions = {f"{revision}:region:{i}": h for i, h in enumerate(region_handles)}
+            focus_ref = f"{revision}:focus"
+            if root is not None:
+                # The root can sort after its descendants or be omitted entirely.
+                # Only actual node identity can bind focus to a retained summary.
+                if structure["rootIndex"] >= 0:
+                    focus_ref = f"{revision}:region:{structure['rootIndex']}"
+                    root = regions[focus_ref]
+                else:
+                    regions[focus_ref] = root
             extracted = None
             if extraction is not None:
                 raw = await page.evaluate(EXTRACTION_SCRIPT, extraction.model_dump(mode="json"))
@@ -1635,7 +1645,7 @@ class PythonPlaywrightRuntime:
                 text_coverage=readable["coverage"],
                 focus=(
                     BrowserObservationFocus(
-                        region_ref=f"{revision}:focus",
+                        region_ref=focus_ref,
                         text_offset=text_offset,
                         text_total_bytes=len(encoded),
                         text_cursor=secrets.token_hex(16),
@@ -1662,9 +1672,6 @@ class PythonPlaywrightRuntime:
             observation_facts = BrowserObservationFacts(
                 revision=revision, read_navigation=True, elements=facts
             )
-            regions = {f"{revision}:region:{i}": h for i, h in enumerate(region_handles)}
-            if root is not None:
-                regions[f"{revision}:focus"] = root
             await _dispose(
                 [*self._elements.values(), *self._regions.values(), *found],
                 keep=[*handles.values(), *regions.values()],

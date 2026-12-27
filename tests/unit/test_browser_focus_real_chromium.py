@@ -71,10 +71,53 @@ async def test_focus_expands_omitted_text_and_controls_without_leaving_task_regi
             )
         assert seen == expected
         more = await runtime.expand(BrowserObservationExpansion(after=focused.elements[-1].ref))
+        for window in (focused, more):
+            assert window.focus is not None
+            assert window.focus.region_ref == next(
+                r.ref for r in window.regions if r.kind == "form"
+            )
+        assert focused.revision != more.revision
         assert more.elements[-1].name == "Answer 279"
         assert all("Answer" in e.name for e in more.elements)
         whole = await runtime.observe()
         assert whole.elements[0].name == "Navigation"
+
+
+async def test_omitted_root_keeps_focus_without_claiming_a_descendant_summary() -> None:
+    async def home(request: Request) -> Response:
+        del request
+        return html("<form><button>Continue</button></form>")
+
+    async with browsing([Route("/", home)]) as (site, runtime):
+        initial = await runtime.navigate(site.url("/"))
+        await (
+            runtime._current_page()
+            .locator("form")
+            .evaluate(
+                """form => {
+                for (let i = 0; i < 32; i++) {
+                    const status = document.createElement('div');
+                    status.setAttribute('role', 'status');
+                    status.textContent = 'Message';
+                    form.append(status);
+                }
+            }"""
+            )
+        )
+        focused = await runtime.expand(
+            BrowserObservationExpansion(
+                region_ref=initial.regions[0].ref, expected_revision=initial.revision
+            )
+        )
+        assert len(focused.regions) == 32
+        assert focused.focus is not None
+        assert focused.focus.region_ref not in {r.ref for r in focused.regions}
+        again = await runtime.expand(
+            BrowserObservationExpansion(
+                region_ref=focused.focus.region_ref, expected_revision=focused.revision
+            )
+        )
+        assert [e.name for e in again.elements] == ["Continue", *(["Message"] * 32)]
 
 
 async def test_focus_rejects_stale_detached_and_changed_text_continuations() -> None:

@@ -326,6 +326,12 @@ lets a reviewed action check that the branch that selected it still applies.
 If a report becomes ready while the browser looks for the button to open it,
 the workflow can stop before asking for approval.
 
+The W4/W6 continuation in [ADR-0395](adr/0395-recheck-browser-workflow-regions.md)
+lets reviewed actions verify the selected form again in every focused read.
+If the page switches accounts but keeps the same button, the workflow can
+stop before asking for approval. A nested form with the old label cannot
+stand in for the selected form.
+
 The W4/W6 progress repair for the reviewed X briefing distinguishes an empty
 feed from a repeated window. An unchanged unlinked post no longer spends
 six empty-page retries. A changing timestamp on a known post no longer

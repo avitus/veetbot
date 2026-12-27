@@ -1,3 +1,5 @@
+# ADR-0395: Reviewed actions can recheck the focused region before selecting
+# controls or continuing discovery. No deployed recipe, authority or gate moves.
 # ADR-0391: Reviewed actions can require the selected observe branch to hold
 # in every target window. No deployed recipe, authority or gate moves.
 # ADR-0390: Reviewed actions can require the precondition in each target

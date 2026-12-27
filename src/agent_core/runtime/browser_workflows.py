@@ -17,6 +17,7 @@ from agent_core.domain.browser import (
     browser_origin,
 )
 from agent_core.domain.browser_evidence import (
+    BrowserRegionEvidence,
     BrowserRowEvidence,
     browser_condition_status,
     evidence_status,
@@ -58,6 +59,7 @@ def _definition(recipe: BrowserWorkflowRecipe) -> str:
     defaults = {
         "branches": None,
         "target_region": None,
+        "recheck_region": False,
         "precondition": None,
         "recheck_precondition": False,
         "recheck_branch": False,
@@ -254,6 +256,17 @@ def workflow_observation(result: ToolResultItem | None) -> BrowserObservation | 
             except ValueError:
                 pass
     return None
+
+
+def _matching_region_refs(observed: BrowserObservation, target: BrowserRegionEvidence) -> list[str]:
+    text = " ".join(target.text.split())
+    return [
+        region.ref
+        for region in observed.regions
+        if region.kind == target.region_kind
+        and not region.text_truncated
+        and " ".join(region.text.split()) == text
+    ]
 
 
 def _branch_still_matches(
@@ -748,14 +761,7 @@ class BrowserWorkflowRunner:
                         return None
                 if state["phase"] == "before_region":
                     assert step.target_region is not None
-                    regions = [
-                        region
-                        for region in observed.regions
-                        if region.kind == step.target_region.region_kind
-                        and not region.text_truncated
-                        and " ".join(region.text.split())
-                        == " ".join(step.target_region.text.split())
-                    ]
+                    regions = _matching_region_refs(observed, step.target_region)
                     if len(regions) != 1:
                         await self._stop(
                             context, state, "ambiguous_region" if regions else "region_not_observed"
@@ -769,12 +775,19 @@ class BrowserWorkflowRunner:
                     if not await self._read_target_window(
                         context,
                         state,
-                        {"region_ref": regions[0].ref, "expected_revision": observed.revision},
+                        {"region_ref": regions[0], "expected_revision": observed.revision},
                     ):
                         return None
                     continue
                 if state["phase"] == "before_action":
-                    if step.target_region is not None and observed.focus is None:
+                    if step.target_region is not None and (
+                        observed.focus is None
+                        or (
+                            step.recheck_region
+                            and _matching_region_refs(observed, step.target_region)
+                            != [observed.focus.region_ref]
+                        )
+                    ):
                         await self._stop(context, state, "unverified")
                         return None
                     targets = [
