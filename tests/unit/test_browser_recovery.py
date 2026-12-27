@@ -75,6 +75,7 @@ async def test_verified_browser_authentication_resumes_once(
         run_id = await composition.runs.submit("Read the selected account.", created.id)
         worker = None
         if storage == "postgres":
+            from agent_core.adapters.determinism import heartbeat_wait_for
             from agent_core.runtime.worker import DurableWorker
 
             worker = DurableWorker(
@@ -82,6 +83,7 @@ async def test_verified_browser_authentication_resumes_once(
                 executor=composition.executor,
                 clock=composition.clock,
                 worker_id="browser-continuation-fixture",
+                heartbeat_wait=heartbeat_wait_for(composition.clock),
             )
             if legacy_crash:
                 from agent_core.adapters.determinism import FixedClock
@@ -104,6 +106,8 @@ async def test_verified_browser_authentication_resumes_once(
                     with pytest.raises(WorkerLostError):
                         await worker.run_once()
                 assert isinstance(composition.clock, FixedClock)
+                # The simulated lease must age only when the fixture advances it.
+                assert composition.clock.now() == GRANT_NOW
                 composition.clock.advance(timedelta(seconds=31))
                 async with composition.uow_factory() as uow:
                     assert uow.queue is not None
