@@ -1611,7 +1611,8 @@ the approved schedule is active before editing saved layouts. Create the
 first schedule and its idempotency record, check the locked schedule state,
 collector pin and grant, apply placement and record the outcome in one
 transaction. Wake the scheduler only after commit. A failure rolls the
-changes back together. After a lost acknowledgement, maintenance uses the
+changes back together. Standalone widgets commit the same outcome with
+placement and a null schedule ID. After a lost acknowledgement, maintenance uses the
 committed outcome even if an owner subsequently edits a component. A full
 board is an incomplete placement and does not stop the approved refresh.
 Before writing components, the foreground tool records the approved

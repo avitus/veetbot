@@ -1597,3 +1597,52 @@ async def test_closed_stage_does_not_suppress_later_foreground_retry(
         await app.cockpit_maintenance.flush_publications(worker)
         assert len((await app.schedules.list(owner, 10, None)).items) == 1
         assert await installer.resume_pending(owner) == 0
+
+
+@pytest.mark.parametrize("delete", [False, True])
+async def test_standalone_install_remembers_placement_after_lost_acknowledgement(
+    delete: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from agent_core.domain.cockpit_views import CockpitLayoutWrite
+    from agent_core.domain.errors import DatabaseCapacityError
+
+    async with prepared(job=False, change=sized_widget) as (app, script, invocation, _, _):
+        owner = app.principal
+        installer = installer_for(app)
+        board = installer.cockpit.board
+        device = DeviceClass.COMPACT
+        await board.put_layout(
+            owner, device, CockpitLayoutWrite(placements=(), expected_revision=None)
+        )
+        await approve_install(app, script, invocation)
+        assert await widget_worker(app).run_once() == 1
+        async with app.uow_factory() as uow:
+            events = uow.process_events
+        append = events.append
+
+        async def lose_ack(event: Any) -> Any:
+            if event.event_type == "cockpit.install.finished":
+                raise DatabaseCapacityError("Lost acknowledgement.")
+            return await append(event)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(events, "append", lose_ack)
+            with pytest.raises(DatabaseCapacityError, match="Lost acknowledgement"):
+                await installer.resume_pending(owner)
+        async with app.uow_factory() as uow:
+            layout = await uow.cockpit_widgets.get_layout(owner, device)
+            assert [tile.slug for tile in layout.placements] == ["weather"]
+            if delete:
+                await uow.cockpit_widgets.mark_deleted(owner, "weather", updated_at=app.clock.now())
+        if not delete:
+            await board.put_layout(
+                owner, device, CockpitLayoutWrite(placements=(), expected_revision=layout.revision)
+            )
+        assert await installer.resume_pending(owner) == 1
+        [finished] = await events.list("cockpit.install.finished")
+        assert finished.payload["outcome"] == "complete"
+        assert not (await app.schedules.list(owner, 10, None)).items
+        if not delete:
+            async with app.uow_factory() as uow:
+                saved = await uow.cockpit_widgets.get_layout(owner, device)
+                assert not saved.placements

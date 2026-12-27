@@ -268,12 +268,12 @@ async def place_widget(
                     created_at=now,
                 )
             )
-        if refresh is not None and not await uow.process_events.get_by_derivation(
-            key + ":installed"
-        ):
+        final = key + ":installed"
+        if (
+            collector is None or refresh is not None
+        ) and not await uow.process_events.get_by_derivation(final):
             # A crash before the maintenance acknowledgement must not reclassify
             # a committed installation after an unrelated later owner edit.
-            final = key + ":installed"
             await uow.process_events.append(
                 ProcessEvent(
                     id=uuid5(NAMESPACE_URL, final),
@@ -283,7 +283,7 @@ async def place_widget(
                     derivation_key=final,
                     payload={
                         "revision_id": str(revision_id),
-                        "schedule_id": str(refresh[0]),
+                        "schedule_id": str(refresh[0]) if refresh is not None else None,
                         "outcome": "incomplete"
                         if set(status.values()) - {"automatic", "placed"}
                         else "complete",
