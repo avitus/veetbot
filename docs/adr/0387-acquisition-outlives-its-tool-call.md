@@ -252,8 +252,9 @@ its two browsers count and its profile stays reserved until both have stopped,
 and a cancel or revocation answers only then, or as retryable at the same
 bound. Until they stop, a decided sign-in's profile refuses a lease as
 retryable. A remote sign-in whose status request left stays open, and another
-check of it is refused as retryable until the first one's browsers stop. An
-acquisition whose start failed answers within that bound as well,
+status request is refused as retryable until the first one's browsers stop. The
+sweep, which checks a sign-in only once, waits for them within its own budget
+instead. An acquisition whose start failed answers within that bound as well,
 while the service goes on stopping its browser. A lease that expires while a
 repeat waits for other browsers to stop is closed rather than joined, and the
 repeat starts its own once that browser has stopped. Every teardown, expiry included, waits for an

@@ -4813,7 +4813,14 @@ async def test_ending_a_remote_check_answers_only_once_both_browsers_stop(
             with pytest.raises(ConflictError):
                 await begin_device(sessions)
         # The check ends at once: its caller need not wait for the page to settle.
-        await asyncio.wait_for(asyncio.gather(checking, return_exceptions=True), timeout=2)
+        [answer] = await asyncio.wait_for(
+            asyncio.gather(checking, return_exceptions=True), timeout=2
+        )
+        if checked_by == "sweep":
+            assert answer is None
+        else:
+            assert not isinstance(answer, BaseException)
+            assert answer.status is BrowserAuthenticationStatus.CANCELLED
     finally:
         stopped.set()
         assert scenario.gate is not None
@@ -4825,6 +4832,36 @@ async def test_ending_a_remote_check_answers_only_once_both_browsers_stop(
     assert writes == []
     assert await ceremony_status(sessions, ceremony_id) is BrowserAuthenticationStatus.CANCELLED
     assert (await begin_device(sessions))[0] != ceremony_id
+
+
+async def test_the_sweep_waits_out_a_check_its_caller_left(tmp_path: Path) -> None:
+    """The sweep tries once: refused, it would let a finished sign-in expire unsaved."""
+    scenario = HandoffScenario(gate=asyncio.Event())
+    lifecycle, sessions, runtimes, times = services(tmp_path, scenario=scenario)
+    await provision(lifecycle)
+    writes = record_writes(sessions)
+    ceremony_id = await begin_remote(sessions)
+    stopped = _slow_to_stop(sessions)
+    checking = asyncio.create_task(sessions.refresh_authentication(ceremony_id, principal()))
+    await verification_started(scenario, checking)
+    checking.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        # The caller waits for the browsers too, until it is cancelled again.
+        await asyncio.sleep(0)
+        checking.cancel()
+        await asyncio.wait_for(checking, timeout=2)
+
+    assert scenario.gate is not None
+    scenario.gate.set()
+    times[0] = NOW + timedelta(minutes=4, seconds=50)
+    sweeping = asyncio.create_task(sessions.sweep())
+    await asyncio.wait({sweeping}, timeout=0.2)
+    assert len(runtimes) == 3
+    stopped.set()
+    await asyncio.wait_for(sweeping, timeout=5)
+    assert len(writes) == 1
+    assert [runtime.closed for runtime in runtimes] == [True] * 5
+    assert await ceremony_status(sessions, ceremony_id) is BrowserAuthenticationStatus.READY
 
 
 async def test_a_caller_leaving_a_remote_check_never_cuts_its_shutdown_short(

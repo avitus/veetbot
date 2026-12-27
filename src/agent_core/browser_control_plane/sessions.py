@@ -1933,6 +1933,11 @@ class HostedProfileSessionService:
             if await self._sample(state) is not BrowserAuthenticationStatus.READY:
                 return
             async with state.runtime_lock:
+                earlier = self._verifications.get(state.id)
+                if earlier is not None and earlier.task is not None:
+                    # Its caller left. This is the sweep's one attempt, so wait
+                    # for those browsers to stop rather than be refused.
+                    await asyncio.wait({earlier.task})
                 async with self._lock:
                     # A status check may have ended it while this call waited its turn.
                     if (
