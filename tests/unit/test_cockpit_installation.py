@@ -1291,3 +1291,99 @@ async def test_package_sweeps_cannot_overlap_widget_commit(monkeypatch: pytest.M
         assert len((await app.schedules.list(app.principal, 10, None)).items) == 1
         await maintenance.flush_publications(other)
         assert attempts == [1]
+
+
+async def test_first_schedule_failure_does_not_commit_a_saved_tile(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from agent_core.domain.errors import DatabaseCapacityError
+
+    async with prepared(change=sized_widget) as (app, script, invocation, _, _):
+        installer = installer_for(app)
+        owner = app.principal
+        layout = Layout(
+            tenant_id=owner.tenant_id,
+            principal_id=owner.principal_id,
+            device_class=DeviceClass.COMPACT,
+            revision=1,
+            placements=(),
+            updated_at=app.clock.now(),
+        )
+        async with app.uow_factory() as uow:
+            await uow.cockpit_widgets.put_layout(layout, expected_revision=None)
+        await approve_install(app, script, invocation)
+        assert await widget_worker(app).run_once() == 1
+
+        async def saturated(*args: Any, **kwargs: Any) -> None:
+            raise DatabaseCapacityError("Schedule not written.")
+
+        with monkeypatch.context() as patch:
+            patch.setattr(installer.schedule._service, "create", saturated)
+            assert await installer.resume_pending(owner) == 0
+        async with app.uow_factory() as uow:
+            assert await uow.cockpit_widgets.get_layout(owner, DeviceClass.COMPACT) == layout
+            assert not await uow.process_events.list("cockpit.install.placed")
+        assert not (await app.schedules.list(owner, 10, None)).items
+        assert await installer.resume_pending(owner) == 1
+        assert len((await app.schedules.list(owner, 10, None)).items) == 1
+        async with app.uow_factory() as uow:
+            placed = await uow.cockpit_widgets.get_layout(owner, DeviceClass.COMPACT)
+            assert [tile.slug for tile in placed.placements] == ["weather"]
+
+
+async def test_save_between_activation_and_receipt_preserves_empty_board(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from agent_core.domain.cockpit_views import CockpitLayoutWrite
+
+    async with prepared(job=False, change=sized_widget) as (app, script, invocation, _, _):
+        owner = app.principal
+        installer = installer_for(app)
+        await approve_install(app, script, invocation)
+        async with app.uow_factory() as uow:
+            widgets = uow.cockpit_widgets
+        activate = widgets.activate
+
+        async def concurrent_save(*args: Any, **kwargs: Any) -> Any:
+            widget = await activate(*args, **kwargs)
+            await installer.cockpit.board.put_layout(
+                owner,
+                DeviceClass.COMPACT,
+                CockpitLayoutWrite(placements=(), expected_revision=None),
+            )
+            return widget
+
+        monkeypatch.setattr(widgets, "activate", concurrent_save)
+        assert await widget_worker(app).run_once() == 1
+        await installer.resume_pending(owner)
+        async with app.uow_factory() as uow:
+            saved = await uow.cockpit_widgets.get_layout(owner, DeviceClass.COMPACT)
+            assert saved.revision == 1 and not saved.placements
+
+
+async def test_schedule_paused_before_placement_keeps_owner_layout(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from agent_core.domain.cockpit_views import CockpitLayoutWrite
+
+    async with prepared(change=sized_widget) as (app, script, invocation, _, _):
+        installer = installer_for(app)
+        owner = app.principal
+        await installer.cockpit.board.put_layout(
+            owner, DeviceClass.COMPACT, CockpitLayoutWrite(placements=(), expected_revision=None)
+        )
+        await approve_install(app, script, invocation)
+        assert await widget_worker(app).run_once() == 1
+        create = installer.schedule._service.create
+
+        async def pause_after_create(*args: Any, **kwargs: Any) -> Any:
+            result = await create(*args, **kwargs)
+            await app.schedules.pause(owner, result.schedule.id, result.schedule.current_revision)
+            return result
+
+        monkeypatch.setattr(installer.schedule._service, "create", pause_after_create)
+        await installer.resume_pending(owner)
+        async with app.uow_factory() as uow:
+            saved = await uow.cockpit_widgets.get_layout(owner, DeviceClass.COMPACT)
+            assert saved.revision == 1 and not saved.placements
+            assert not await uow.process_events.list("cockpit.install.placed")

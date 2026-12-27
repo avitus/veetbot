@@ -37,6 +37,7 @@ from agent_core.domain.events import ProcessEvent
 from agent_core.domain.jobs import JobGrant, JobProgram
 from agent_core.domain.policies import IdempotencyClass, RiskLevel, SideEffectClass, TrustLevel
 from agent_core.domain.runs import RunKind
+from agent_core.domain.schedules import JobTask
 from agent_core.domain.tool_output import content_bytes
 from agent_core.domain.tools import (
     ToolExecutionContext,
@@ -475,30 +476,11 @@ class CockpitInstallTool(CockpitPrepareTool):
                 state,
                 result.structured,
             )
-        placement = await place_widget(
-            self.cockpit.uow_factory,
-            owner,
-            plan,
-            widget_id,
-            key,
-            self.cockpit.clock.now(),
-            approved=approval.arguments.get("dashboard_placement") is True,
-            collector=collector,
-        )
-        body: dict[str, Any] = {
-            "widget": result.structured,
-            "placement": placement,
-            "complete": True,
-        }
-        if set(placement.values()) - {"automatic", "placed"}:
-            body.update(
-                complete=False,
-                stage="placement",
-                next="Ask which tile to remove before changing a full layout."
-                if "full" in placement.values()
-                else "Use cockpit.configure for requested layout changes.",
-            )
-        if task is not None:
+        scheduled: ToolResult | None = None
+
+        async def ensure_refresh() -> tuple[UUID, JobTask] | None:
+            nonlocal scheduled
+            assert task is not None
             assert plan.job is not None
             scheduled = await self.schedule.create_job(
                 {
@@ -515,6 +497,39 @@ class CockpitInstallTool(CockpitPrepareTool):
                 key + ":schedule",
                 installation_widget=(plan.slug, widget_id),
             )
+            if (
+                not scheduled.ok
+                or not scheduled.structured
+                or scheduled.structured.get("state") != "ACTIVE"
+            ):
+                return None
+            return UUID(scheduled.structured["schedule_id"]), JobTask.model_validate(task)
+
+        placement = await place_widget(
+            self.cockpit.uow_factory,
+            owner,
+            plan,
+            widget_id,
+            key,
+            self.cockpit.clock.now(),
+            approved=approval.arguments.get("dashboard_placement") is True,
+            collector=collector,
+            ensure_refresh=ensure_refresh if task is not None else None,
+        )
+        body: dict[str, Any] = {
+            "widget": result.structured,
+            "placement": placement,
+            "complete": True,
+        }
+        if set(placement.values()) - {"automatic", "placed"}:
+            body.update(
+                complete=False,
+                stage="placement",
+                next="Ask which tile to remove before changing a full layout."
+                if "full" in placement.values()
+                else "Use cockpit.configure for requested layout changes.",
+            )
+        if scheduled is not None:
             if not scheduled.ok:
                 return scheduled
             body["schedule"] = scheduled.structured

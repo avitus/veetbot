@@ -35,7 +35,8 @@ collector before activation. A stale dependency prevents placement and
 creation of the first recurring schedule.
 
 The approval describes dashboard placement. Once the approved revision is
-live, merge new tiles into saved boards using their current revisions. Record
+live and any required refresh schedule is active, merge new tiles into
+saved boards using their current revisions. Record
 placement once with the changes, so later removals survive retries. Leave
 implicit boards implicit. Keep refresh independent of missing space. Report
 incomplete placement and expose the live widget's status per device class.

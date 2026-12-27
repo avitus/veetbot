@@ -1604,7 +1604,12 @@ widget and collector in the schedule transaction. PostgreSQL holds both
 row locks through commit. In memory, the widget and collector stores share
 the transaction's reentrant owner lock, so a competing activation or deletion
 waits for the schedule decision. Existing schedules and idempotent replays
-retain their pins (ADR-0268).
+retain their pins (ADR-0268). For a collector-backed installation, confirm
+the approved schedule is active before editing saved layouts. Lock and
+recheck the schedule state, collector pin and grant during placement. On a lost
+response, replay the same schedule key before placing the tile. A failed
+or inactive schedule cannot leave a newly placed tile. A full board does
+not stop the approved refresh.
 Before writing components, the foreground tool records the approved
 invocation reference. Maintenance waits for that invocation to finish and
 retries it only on its explicit `retry_pending` result. This covers database
@@ -1619,7 +1624,8 @@ The approval includes dashboard placement. After activation, append a new
 widget at its first supported size to each saved layout with space. Keep
 tile order, compatible sizes and the automatic display on devices without
 a saved layout. Updates repair unsupported sizes in place and respect hidden
-tiles. Activation records the layout revisions. If the owner saves a board
+tiles. Capture layout revisions immediately before switching the live
+pointer, in the same transaction. If the owner saves a board
 without the tile after activation, that choice wins even before first placement.
 Consecutive automatic placements preserve the last non-installation revision
 so multiple new widgets can share a board. Placement checks the live revision,

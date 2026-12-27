@@ -1,6 +1,7 @@
 """Bind a complete widget installation to one immutable preparation (ADR-0270)."""
 
 import json
+from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime
 from hashlib import sha256
 from typing import Any
@@ -31,6 +32,7 @@ from agent_core.domain.policies import (
     TrustLevel,
 )
 from agent_core.domain.runs import Run, RunKind
+from agent_core.domain.schedules import JobTask, ScheduleState
 from agent_core.domain.tools import ToolInvocation, ToolInvocationStatus
 from agent_core.ports.persistence import RepositoryUnitOfWork, UnitOfWorkFactory
 
@@ -149,8 +151,18 @@ async def place_widget(
     *,
     approved: bool,
     collector: tuple[str, UUID] | None = None,
+    ensure_refresh: Callable[[], Awaitable[tuple[UUID, JobTask] | None]] | None = None,
 ) -> dict[str, str]:
-    """Merge into saved boards once. Leave implicit boards and subsequent edits alone."""
+    """Commit the approved refresh before editing boards. Keep retries idempotent."""
+    refresh = None
+    if collector is not None:
+        # Never hold a layout transaction across a scheduler call. A lost response
+        # replays the same schedule key before any placement can be committed.
+        if ensure_refresh is None:
+            raise ValueError("The approved collector requires a refresh schedule.")
+        refresh = await ensure_refresh()
+        if refresh is None:
+            approved = False
     marker = key + ":placed"
     status: dict[str, str] = {}
     async with factory() as uow:
@@ -158,6 +170,12 @@ async def place_widget(
         await require_active_widget(uow, owner, plan.slug, revision_id)
         if collector is not None and not await current_collector(uow, owner, collector):
             raise ValueError("The approved collector is no longer current.")
+        if refresh is not None:
+            schedule_id, expected = refresh
+            schedule = await uow.schedules.lock(schedule_id, owner)
+            pinned = await uow.schedules.get_revision(schedule_id, schedule.current_revision, owner)
+            if schedule.state is not ScheduleState.ACTIVE or pinned.task != expected:
+                raise ValueError("The owner changed the approved refresh before placement.")
         first = approved and await uow.process_events.get_by_derivation(marker) is None
         sizes = json.loads(plan.files["widget.json"]).get("sizes", [])
         activation = await uow.process_events.get_by_derivation(_commit_key(owner, revision_id))

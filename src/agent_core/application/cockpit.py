@@ -942,6 +942,9 @@ class CommitOutboxWorker:
                     updated_at=now,
                     commit_sha=commit_sha,
                 )
+                # Read before changing the live pointer. A save racing activation
+                # must compare newer, including an empty layout with no widget rows.
+                layout_revisions = await saved_layout_revisions(uow, principal)
                 await uow.cockpit_widgets.activate(
                     principal, entry.slug, entry.revision_id, updated_at=now
                 )
@@ -951,9 +954,6 @@ class CommitOutboxWorker:
                     subject=entry.slug,
                     occurred_at=now,
                 )
-                # Capture the placement baseline in the activation transaction.
-                # A layout first saved after activation also counts as a newer edit.
-                layout_revisions = await saved_layout_revisions(uow, principal)
                 outcome = "live"
             await uow.cockpit_outbox.complete(principal, entry.revision_id)
             await self._events.record(
