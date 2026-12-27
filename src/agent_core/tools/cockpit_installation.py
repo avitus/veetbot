@@ -279,9 +279,16 @@ class CockpitInstallTool(CockpitPrepareTool):
             context["run"].session_id,
             arguments,
         )
+        async with self.cockpit.uow_factory() as uow:
+            revisions = await saved_layout_revisions(uow, context["principal"])
         return ApprovalPresentation(
             summary=plan.headline(),
-            arguments={**plan.summary(), **arguments, "dashboard_placement": True},
+            arguments={
+                **plan.summary(),
+                **arguments,
+                "dashboard_placement": True,
+                "layout_revisions": revisions,
+            },
         )
 
     async def execute(self, arguments: dict[str, Any], context: ToolExecutionContext) -> ToolResult:
@@ -312,6 +319,9 @@ class CockpitInstallTool(CockpitPrepareTool):
             await self._check(plan, context.principal, resuming=receipt is not None)
             if receipt is None:
                 async with self.cockpit.uow_factory() as uow:
+                    revisions = approval.arguments.get("layout_revisions")
+                    if not isinstance(revisions, dict):
+                        revisions = await saved_layout_revisions(uow, context.principal)
                     await uow.process_events.append(
                         ProcessEvent(
                             id=self.jobs.publication.ids.new_id(),
@@ -321,9 +331,7 @@ class CockpitInstallTool(CockpitPrepareTool):
                             derivation_key=key,
                             payload={
                                 "approval_id": str(approval.id),
-                                "layout_revisions": await saved_layout_revisions(
-                                    uow, context.principal
-                                ),
+                                "layout_revisions": revisions,
                             },
                             created_at=self.cockpit.clock.now(),
                         )

@@ -1629,9 +1629,12 @@ The approval includes dashboard placement. After activation, append a new
 widget at its first supported size to each saved layout with space. Keep
 tile order, compatible sizes and the automatic display on devices without
 a saved layout. Updates repair unsupported sizes in place and respect hidden
-tiles. Capture layout revisions immediately before switching the live
-pointer, in the same transaction. If the owner saves a board
-without the tile after activation, that choice wins even before first placement.
+tiles. Snapshot layout revisions when presenting the approval and carry those
+revisions into the authorization receipt. For older approvals, snapshot them
+when recording the receipt. Also capture revisions in the activation transaction
+immediately before switching the live pointer. Prefer the earlier receipt
+for each device so an owner save while approval or publication is pending
+wins even if activation already sees the new layout.
 Consecutive automatic placements preserve the last non-installation revision
 so multiple new widgets can share a board. Placement checks the live revision,
 uses each layout's expected revision and emits `layout.updated` only for changes.

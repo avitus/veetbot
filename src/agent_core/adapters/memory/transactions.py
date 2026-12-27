@@ -39,6 +39,7 @@ class _OwnerLock:
 class _TransactionState:
     def __init__(self) -> None:
         self.journal: list[Callable[[], object]] = []
+        self.commits: list[Callable[[], None]] = []
         self.savepoints: list[int] = []
         self.held: dict[tuple[str, str], _OwnerLock] = {}
 
@@ -78,20 +79,35 @@ class MemoryTransaction:
             raise RuntimeError("memory transactions require an asyncio task")
         state = self._states.setdefault(task, _TransactionState())
         start = len(state.journal)
+        commit_start = len(state.commits)
         state.savepoints.append(start)
         try:
             yield
         except BaseException:
+            del state.commits[commit_start:]
             for undo in reversed(state.journal[start:]):
                 undo()
             del state.journal[start:]
             raise
+        else:
+            if len(state.savepoints) == 1:
+                for commit in state.commits:
+                    commit()
         finally:
             state.savepoints.pop()
             if not state.savepoints:
                 del self._states[task]
                 for lock in reversed(state.held.values()):
                     lock.release()
+
+    def on_commit(self, publish: Callable[[], None]) -> None:
+        """Run a non-failing notification at outer commit or immediately outside a unit."""
+        task = asyncio.current_task()
+        state = None if task is None else self._states.get(task)
+        if state is None:
+            publish()
+        else:
+            state.commits.append(publish)
 
     def remember(self, undo: Callable[[], object]) -> None:
         task = asyncio.current_task()

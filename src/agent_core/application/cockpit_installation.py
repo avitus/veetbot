@@ -195,13 +195,13 @@ async def place_widget(
         if not isinstance(baseline, dict):
             baseline = {}
         known = all(type(baseline.get(device.value)) is int for device in DeviceClass)
-        if first and not known:
-            # The authorization receipt predates publication even with an older
-            # worker. Never infer save order from timestamps taken before commit.
+        if first:
+            # Activation can already include an owner save made during publication.
+            # Prefer the approval snapshot even when activation knows every device.
             receipt = await uow.process_events.get_by_derivation(key)
             earlier = receipt.payload.get("layout_revisions") if receipt else None
             if isinstance(earlier, dict):
-                baseline = {**earlier, **baseline}
+                baseline = {**baseline, **earlier}
         changes: list[Layout] = []
         manual_revision: dict[DeviceClass, int] = {}
         for device in DeviceClass:

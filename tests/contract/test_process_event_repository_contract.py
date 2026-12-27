@@ -108,3 +108,62 @@ async def test_process_event_repository_is_append_only_and_derivation_idempotent
     await assert_process_event_repository_is_append_only_and_derivation_idempotent(
         InMemoryProcessEventRepository()
     )
+
+
+@pytest.mark.parametrize("rollback", [True, False])
+async def test_duplicate_append_waits_for_outer_transaction(rollback: bool) -> None:
+    import asyncio
+
+    from agent_core.adapters.memory.transactions import MemoryTransaction
+
+    transaction = MemoryTransaction()
+    repository = InMemoryProcessEventRepository(transaction)
+    owner = Principal(tenant_id="tenant-a", principal_id="principal-a")
+    pending = ProcessEvent(
+        id=UUID(int=900),
+        event_type="contract.pending",
+        actor_type="contract",
+        payload={"tenant_id": owner.tenant_id, "principal_id": owner.principal_id},
+        derivation_key="test:pending",
+        created_at=NOW,
+    )
+    await repository.append(pending)
+    finished = pending.model_copy(
+        update={
+            "id": UUID(int=901),
+            "event_type": "contract.finished",
+            "derivation_key": pending.derivation_key + ":finished",
+        }
+    )
+    started = asyncio.Event()
+
+    async def duplicate() -> ProcessEvent:
+        started.set()
+        return await repository.append(
+            finished.model_copy(update={"created_at": NOW + timedelta(seconds=1)})
+        )
+
+    async with asyncio.timeout(5), asyncio.TaskGroup() as group:
+        try:
+            async with transaction.transaction():
+                with pytest.raises(RuntimeError, match="savepoint"):
+                    async with transaction.transaction():
+                        await repository.append(finished)
+                        raise RuntimeError("savepoint")
+                assert await repository.unfinished(owner, pending.event_type) == [pending]
+                async with transaction.transaction():
+                    await repository.append(finished)
+                assert not await repository.unfinished(owner, pending.event_type)
+                writer = group.create_task(duplicate())
+                await started.wait()
+                assert not writer.done()
+                reader = group.create_task(repository.unfinished(owner, pending.event_type))
+                assert await reader == [pending]
+                if rollback:
+                    raise ValueError("abort")
+        except ValueError as exc:
+            assert str(exc) == "abort"
+    stored = await repository.get_by_derivation(finished.derivation_key)
+    assert stored == writer.result()
+    assert stored is not None and stored.created_at == NOW + timedelta(seconds=int(rollback))
+    assert not await repository.unfinished(owner, pending.event_type)

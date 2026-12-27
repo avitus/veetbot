@@ -629,7 +629,7 @@ class InMemoryCockpitEventLog:
                 if item.tenant_id != tenant_id or item.occurred_at >= before
             ]
             removed = len(self._events) - len(kept)
-            self._events = kept
+            self._events[:] = kept
             return removed
 
     async def erase_principal(self, principal: Principal) -> int:
@@ -637,7 +637,7 @@ class InMemoryCockpitEventLog:
             owner = _owner(principal)
             kept = [item for item in self._events if (item.tenant_id, item.principal_id) != owner]
             removed = len(self._events) - len(kept)
-            self._events = kept
+            self._events[:] = kept
             return removed
 
 

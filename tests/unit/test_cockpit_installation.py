@@ -1468,3 +1468,29 @@ async def test_installation_guidance_tracks_available_tools() -> None:
             agent = await uow.agents.get_version(run.agent_id, run.agent_version)
         assert "Pending installs continue automatically" in agent.instructions
         assert "check get_layouts" not in agent.instructions
+
+
+@pytest.mark.parametrize("already_approved", [True, False])
+async def test_empty_save_during_install_before_activation_survives(already_approved: bool) -> None:
+    from agent_core.domain.cockpit_views import CockpitLayoutWrite
+
+    async with prepared(job=False, change=sized_widget) as (app, script, invocation, _, _):
+        owner = app.principal
+        installer = installer_for(app)
+        add_install(script, reference(invocation))
+        run_id = await app.runs.submit("Install.", session_id=invocation.session_id)
+        [approval] = await app.approvals.list_pending(run_id=run_id)
+        if already_approved:
+            await app.approvals.resolve(approval.id, ApprovalResolutionType.APPROVE_ONCE)
+        await installer.cockpit.board.put_layout(
+            owner,
+            DeviceClass.COMPACT,
+            CockpitLayoutWrite(placements=(), expected_revision=None),
+        )
+        if not already_approved:
+            await app.approvals.resolve(approval.id, ApprovalResolutionType.APPROVE_ONCE)
+        assert await widget_worker(app).run_once() == 1
+        await installer.resume_pending(owner)
+        async with app.uow_factory() as uow:
+            saved = await uow.cockpit_widgets.get_layout(owner, DeviceClass.COMPACT)
+            assert saved.revision == 1 and not saved.placements
