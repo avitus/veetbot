@@ -524,6 +524,41 @@ removed.
   before retrying, so a retry never commits twice. The write tool is
   therefore `CONDITIONALLY_IDEMPOTENT`.
 
+### Reconciling a landed but conflicted widget
+
+A `cockpit.commit` process event with `outcome=conflicted` and a non-null
+`commit_sha` identifies a public write that lost its collector dependency
+before activation. The live pointer stays unchanged. The importer recognizes
+the platform trailer and skips that commit. Restarting maintenance or rolling
+back the application leaves the public tree in place. Treat that package as
+unreleased until reconciled. The original approval does not authorize a
+second public write to undo it.
+
+1. The operator matches the private event's tenant, principal, slug and
+   revision to the commit SHA and both trailers on `cockpit/widgets`.
+   Confirm the outbox for that slug is empty and inspect Cockpit's current
+   live revision, import failures and the history of `cockpit/widgets/<slug>/`.
+   With a null SHA there is no confirmed landed write to undo.
+2. Fetch the current branch head and verify the conflicted commit is its
+   ancestor. If history is incomplete or any later commit touched that
+   directory, stop automatic recovery. Preserve the newer work, let the
+   importer catch up and resolve any remaining differences with the owner.
+   Never restore the whole branch or assume the conflicted commit's parent
+   was live.
+3. If the directory is still exactly the conflicted version, the owner can
+   make a new ordinary commit on the inspected head replacing just that
+   directory with the verified last live package. For a first publication
+   with no prior live package, the owner can instead remove just that
+   directory after confirming deletion and its settings retention window.
+   Keep unrelated paths unchanged. Omit platform trailers and private data.
+   Push by fast-forward only. If the head moves, repeat the checks from
+   the new head before attempting another write.
+4. Verify the importer recorded the corrective SHA as a live `owner_git`
+   revision with the expected files, or recorded the deletion. Check the
+   branch contents and import diagnostics. Resolve build failures before
+   using the package. Keep the original revision conflicted. Installing
+   against a different collector requires a new preparation and approval.
+
 ### Rate limits
 
 At most twelve commits per widget per hour and sixty per principal per hour
@@ -1595,7 +1630,8 @@ Save the collector slug and revision privately with the accepted widget
 revision. Check that exact collector at acceptance, before each branch
 write, at activation and before placement. If an earlier write landed but
 the collector changed before recovery, settle the revision as conflicted
-without activating it. Preserve the public commit history.
+without activating it. Preserve the public commit history and follow
+[the reconciliation procedure](#reconciling-a-landed-but-conflicted-widget).
 Maintenance serializes package publication and import sweeps with a separate
 session advisory lock (an in-process lock in memory). A competing sweep
 defers to the next pass. This keeps collector activation out of the widget
