@@ -26,6 +26,14 @@ event. A crash before that event can repeat the idempotent work. Historical
 approval receipts alone never enqueue work. The worker cannot start a new
 model turn or collect data early.
 
+The widget revision event records its collector dependency privately.
+Maintenance serializes publication and import of both package branches
+using a dedicated instance of the existing sweep guard. This closes the
+gap between checking the collector and writing the widget without keeping
+a transaction open during network calls. Recovery still checks the live
+collector before activation. A stale dependency prevents placement and
+creation of the first recurring schedule.
+
 The approval describes dashboard placement. Once the approved revision is
 live, merge new tiles into saved boards using their current revisions. Record
 placement once with the changes, so later removals survive retries. Leave

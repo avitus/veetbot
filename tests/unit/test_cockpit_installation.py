@@ -1183,3 +1183,111 @@ async def test_install_collector_lock_blocks_replacement_until_commit() -> None:
             assert not attempt.done()
         async with app.uow_factory() as check:
             assert (await check.jobs.get(owner, saved.slug)).archived
+
+
+@pytest.mark.parametrize("stage", ["build", "queued", "landed", "placement"])
+async def test_superseded_collector_stops_widget_at_each_boundary(
+    stage: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from agent_core.application.cockpit_installation import place_widget
+
+    async with prepared(change=sized_widget) as (app, script, invocation, _, _):
+        owner = app.principal
+        installer = installer_for(app)
+        worker = widget_worker(app)
+        repository = worker._repository
+        board = Layout(
+            tenant_id=owner.tenant_id,
+            principal_id=owner.principal_id,
+            device_class=DeviceClass.COMPACT,
+            revision=1,
+            placements=(),
+            updated_at=app.clock.now(),
+        )
+        async with app.uow_factory() as uow:
+            await uow.cockpit_widgets.put_layout(board, expected_revision=None)
+
+        async def archive() -> None:
+            async with app.uow_factory() as uow:
+                [job] = await uow.jobs.list(owner)
+                await uow.jobs.put(
+                    job.model_copy(update={"archived": True, "version": job.version + 1}),
+                    expected_version=job.version,
+                )
+
+        if stage == "build":
+            write = installer.cockpit.publication.write
+
+            async def build_after_edit(*args: Any, **kwargs: Any) -> Any:
+                await archive()
+                return await write(*args, **kwargs)
+
+            monkeypatch.setattr(installer.cockpit.publication, "write", build_after_edit)
+        call = await approve_install(app, script, invocation)
+        if stage == "build":
+            assert call.outcome.reason_code == "cockpit.install_invalid"
+            async with app.uow_factory() as uow:
+                assert not await uow.cockpit_outbox.first_for_widget(owner, "weather")
+            return
+        async with app.uow_factory() as uow:
+            entry = await uow.cockpit_outbox.first_for_widget(owner, "weather")
+        if stage == "queued":
+            await archive()
+        elif stage == "landed":
+            publish = repository.write_widget
+
+            async def landed(*args: Any, **kwargs: Any) -> Any:
+                result = await publish(*args, **kwargs)
+                await archive()
+                return result
+
+            monkeypatch.setattr(repository, "write_widget", landed)
+        else:
+
+            async def late_edit(*args: Any, **kwargs: Any) -> Any:
+                await archive()
+                return await place_widget(*args, **kwargs)
+
+            monkeypatch.setattr("agent_core.tools.cockpit_installation.place_widget", late_edit)
+
+        assert await worker.run_once() == 1
+        await installer.resume_pending(owner)
+        assert not (await app.schedules.list(owner, 10, None)).items
+        async with app.uow_factory() as uow:
+            assert not await uow.cockpit_outbox.first_for_widget(owner, "weather")
+            assert await uow.cockpit_widgets.get_layout(owner, DeviceClass.COMPACT) == board
+            assert not await uow.process_events.list("cockpit.install.placed")
+            if stage != "placement":
+                widget = await uow.cockpit_widgets.get_widget(owner, "weather")
+                assert widget.live_revision_id is None
+                revision = await uow.cockpit_widgets.get_revision(owner, entry.revision_id)
+                assert revision.state.value == "conflicted"
+        if stage == "queued":
+            assert await repository.find_revision(entry.revision_id, limit=20) is None
+
+
+async def test_package_sweeps_cannot_overlap_widget_commit(monkeypatch: pytest.MonkeyPatch) -> None:
+    async with prepared(change=sized_widget) as (app, script, invocation, _, _):
+        await approve_install(app, script, invocation)
+        worker = widget_worker(app)
+        maintenance = app.cockpit_maintenance
+        other = widget_worker(app)
+        attempts = []
+
+        async def concurrent() -> int:
+            attempts.append(1)
+            return 0
+
+        monkeypatch.setattr(other, "run_once", concurrent)
+        write = worker._repository.write_widget
+
+        async def overlap(*args: Any, **kwargs: Any) -> Any:
+            await maintenance.flush_publications(other)
+            return await write(*args, **kwargs)
+
+        monkeypatch.setattr(worker._repository, "write_widget", overlap)
+        await maintenance.flush_publications(worker)
+        assert attempts == []
+        assert len((await app.schedules.list(app.principal, 10, None)).items) == 1
+        await maintenance.flush_publications(other)
+        assert attempts == [1]

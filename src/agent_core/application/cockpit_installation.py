@@ -6,7 +6,7 @@ from hashlib import sha256
 from typing import Any
 from uuid import NAMESPACE_URL, UUID, uuid5
 
-from agent_core.application.cockpit import _commit_key
+from agent_core.application.cockpit import _commit_key, current_collector
 from agent_core.domain.agents import Principal
 from agent_core.domain.approvals import ApprovalRequest, ApprovalStatus
 from agent_core.domain.canonical import canonical_json
@@ -148,6 +148,7 @@ async def place_widget(
     now: datetime,
     *,
     approved: bool,
+    collector: tuple[str, UUID] | None = None,
 ) -> dict[str, str]:
     """Merge into saved boards once. Leave implicit boards and subsequent edits alone."""
     marker = key + ":placed"
@@ -155,6 +156,8 @@ async def place_widget(
     async with factory() as uow:
         widgets = uow.cockpit_widgets
         await require_active_widget(uow, owner, plan.slug, revision_id)
+        if collector is not None and not await current_collector(uow, owner, collector):
+            raise ValueError("The approved collector is no longer current.")
         first = approved and await uow.process_events.get_by_derivation(marker) is None
         sizes = json.loads(plan.files["widget.json"]).get("sizes", [])
         activation = await uow.process_events.get_by_derivation(_commit_key(owner, revision_id))

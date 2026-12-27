@@ -383,6 +383,7 @@ class CockpitInstallTool(CockpitPrepareTool):
         """Publish approved components idempotently, then schedule the live collector."""
         approval_id = approval.id
         task: dict[str, Any] | None = None
+        collector: tuple[str, UUID] | None = None
         if plan.job is not None:
             job = plan.job
             publication = self.jobs.publication
@@ -432,6 +433,7 @@ class CockpitInstallTool(CockpitPrepareTool):
                 return await self._incomplete(
                     owner, key, approval, arguments, "job", job.slug, revision.id, revision.state
                 )
+            collector = (job.slug, revision.id)
             task = {
                 "kind": "job",
                 "slug": job.slug,
@@ -449,6 +451,7 @@ class CockpitInstallTool(CockpitPrepareTool):
                 expected_revision=plan.expected_revision,
                 origin_run_id=approval.run_id,
                 request_key=publication_key,
+                collector=collector,
             )
             widget_id = accepted.id
         else:
@@ -480,6 +483,7 @@ class CockpitInstallTool(CockpitPrepareTool):
             key,
             self.cockpit.clock.now(),
             approved=approval.arguments.get("dashboard_placement") is True,
+            collector=collector,
         )
         body: dict[str, Any] = {
             "widget": result.structured,

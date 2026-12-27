@@ -267,3 +267,23 @@ async def test_approved_install_survives_worker_restart_and_places_the_live_widg
             assert layout and layout.revision == 2
             assert [tile.slug for tile in layout.placements] == ["weather"]
             assert not await uow.process_events.unfinished(owner, "cockpit.install.pending")
+
+
+async def test_cockpit_sweep_guard_excludes_other_workers_but_not_code_proposals() -> None:
+    from agent_core.adapters.persistence.code_drafts import ProposalSweepGuard
+
+    engine = create_engine(database_settings().database_url)
+    try:
+        proposals = ProposalSweepGuard(engine)
+        packages = proposals.package_guard()
+        competing = ProposalSweepGuard(engine).package_guard()
+        async with packages.hold() as publishing:
+            assert publishing
+            async with competing.hold() as importing:
+                assert not importing
+            async with proposals.hold() as independent:
+                assert independent
+        async with competing.hold() as recovered:
+            assert recovered
+    finally:
+        await engine.dispose()

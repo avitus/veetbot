@@ -1115,6 +1115,7 @@ class _CockpitMaintenance:
     ) -> None:
         self._settings = settings
         self._publication_guard = publication_guard
+        self._package_guard = publication_guard.package_guard()
         self._repair_screen = repair_screen
         self._feed_sources = tuple(feed_sources)
         self._uow_factory = uow_factory
@@ -1130,6 +1131,12 @@ class _CockpitMaintenance:
 
     async def flush_publications(self, widget_outbox: CommitOutboxWorker) -> int:
         """Advance approved installations between the two outboxes and after activation."""
+
+        async with self._package_guard.hold() as acquired:
+            return await self._flush_packages(widget_outbox) if acquired else 0
+
+    async def _flush_packages(self, widget_outbox: CommitOutboxWorker) -> int:
+        """Only maintenance can publish or import a new live collector."""
 
         async def attempt(stage: str, work: Awaitable[int]) -> int:
             try:
@@ -1286,10 +1293,13 @@ class _CockpitMaintenance:
 
         async def import_packages() -> int:
             """Import enabled widget and job branches without mixing their package namespaces."""
-            count = await widget_importer.run_once() if settings.cockpit_enabled else 0
-            return count + (
-                await self.jobs.import_changes(self._principal) if self.jobs is not None else 0
-            )
+            async with self._package_guard.hold() as acquired:
+                if not acquired:
+                    return 0
+                count = await widget_importer.run_once() if settings.cockpit_enabled else 0
+                return count + (
+                    await self.jobs.import_changes(self._principal) if self.jobs is not None else 0
+                )
 
         return {
             "sweep_cockpit_outbox": flush_packages,

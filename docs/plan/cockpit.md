@@ -1589,6 +1589,16 @@ Maintenance consumes only explicit pending events for this owner, after the
 job and widget outboxes run. It resumes the exact approved proposal after
 each commit, rechecks current permissions and constraints, and records the
 stage outcome. A rejected or superseded component stops the installation.
+Save the collector slug and revision privately with the accepted widget
+revision. Check that exact collector at acceptance, before each branch
+write, at activation and before placement. If an earlier write landed but
+the collector changed before recovery, settle the revision as conflicted
+without activating it. Preserve the public commit history.
+Maintenance serializes package publication and import sweeps with a separate
+session advisory lock (an in-process lock in memory). A competing sweep
+defers to the next pass. This keeps collector activation out of the widget
+write window without holding a database transaction across GitHub I/O.
+Code proposals have their own lock.
 When creating the first collector schedule, lock and recheck the exact live
 widget and collector in the schedule transaction. PostgreSQL holds both
 row locks through commit. In memory, the widget and collector stores share
