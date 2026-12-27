@@ -977,3 +977,55 @@ async def test_an_open_event_stream_does_not_prevent_session_verification(tmp_pa
             ).status is BrowserAuthenticationStatus.READY
         finally:
             release_stream.set()
+
+
+async def test_rotated_session_survives_a_long_approval_wait_and_a_new_task(
+    tmp_path: Path,
+) -> None:
+    """The site retires each session as soon as the notebook opens."""
+    require_real_browser()
+    members = MembersSite()
+
+    async def notebook(request: Request) -> Response:
+        if request.cookies.get("session") != members.token:
+            return RedirectResponse("/log-in", status_code=302)
+        members.token = secrets.token_urlsafe(24)
+        response = HTMLResponse(f"<h1>{MEMBERS_TEXT}</h1>")
+        response.set_cookie("session", members.token, secure=True, httponly=True)
+        return response
+
+    members.app.router.routes.append(Route("/notebook", notebook))
+    async with (
+        local_https_site(members.app) as site,
+        profile_service(site, tmp_path / "profiles") as service,
+    ):
+        response, _ = await hand_off(
+            service, cookie=await signed_in_cookie(members), confirmed_path="/learn"
+        )
+        assert response.status_code == 200
+        now = datetime.now(UTC)
+        service.sessions._now = lambda: now
+        for attempt in range(3):
+            lease = await service.sessions.acquire(
+                PROFILE_ID,
+                OWNER,
+                PROVIDER_REF,
+                run_id=RUN_ID if attempt < 2 else UUID(int=42),
+                attempt_number=1,
+                deadline_at=now + timedelta(minutes=5),
+                acquisition_id=secrets.token_urlsafe(32),
+            )
+            try:
+                page = await service.sessions.navigate(lease.lease_ref, site.url("/notebook"))
+                assert MEMBERS_TEXT in page.text
+                if attempt == 0:
+                    await service.sessions.renew(
+                        lease.lease_ref, deadline_at=now + timedelta(minutes=15)
+                    )
+                    now += timedelta(hours=9)
+            finally:
+                if attempt == 0:
+                    with pytest.raises(BrowserProviderError, match="profile_not_saved"):
+                        await service.sessions.close(lease.lease_ref)
+                else:
+                    await service.sessions.close(lease.lease_ref)

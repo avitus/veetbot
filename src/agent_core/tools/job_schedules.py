@@ -1,9 +1,12 @@
 """Schedule tool versions that pin a saved job and its existing private grant."""
 
+from collections.abc import Awaitable, Callable
+from contextlib import nullcontext
 from decimal import Decimal
 from typing import Any
 from uuid import UUID
 
+from agent_core.application.cockpit_installation import WidgetScheduleCreation
 from agent_core.application.schedule_service import (
     ScheduleService,
     _definition_from_revision,
@@ -11,7 +14,7 @@ from agent_core.application.schedule_service import (
 )
 from agent_core.domain.agents import AgentSpec, Principal
 from agent_core.domain.approvals import ApprovalPresentation
-from agent_core.domain.errors import AgentCoreError
+from agent_core.domain.errors import AgentCoreError, DatabaseCapacityError
 from agent_core.domain.messages import TextPart
 from agent_core.domain.policies import IdempotencyClass
 from agent_core.domain.schedules import (
@@ -37,17 +40,21 @@ from agent_core.tools.schedule_lifecycle import (
 
 
 async def pin_job(
-    definition: ScheduleDefinition, task: JobTask, principal: Principal, factory: UnitOfWorkFactory
+    definition: ScheduleDefinition,
+    task: JobTask,
+    principal: Principal,
+    factory: UnitOfWorkFactory,
+    *,
+    installation: WidgetScheduleCreation | None = None,
 ) -> ScheduleDefinition:
     """Bind a published revision and approved grant while deriving bounded schedule authority."""
-    async with factory() as uow:
+    async with factory() if installation is None else nullcontext(installation.uow) as uow:
         saved = await uow.jobs.get(principal, task.slug)
-    grant = saved.grants.get(str(task.grant_id))
-    revision = saved.revisions.get(str(task.revision_id))
-    if saved.archived or grant is None or revision is None or revision.commit_sha is None:
-        raise ValueError("Select a published revision and its approved grant.")
-    access = grant.access
-    async with factory() as uow:
+        grant = saved.grants.get(str(task.grant_id))
+        revision = saved.revisions.get(str(task.revision_id))
+        if saved.archived or grant is None or revision is None or revision.commit_sha is None:
+            raise ValueError("Select a published revision and its approved grant.")
+        access = grant.access
         server_scopes = await mcp_server_scopes(uow, principal.tenant_id, access.mcp_servers)
     cost = min(Decimal(access.model_cost), definition.limits.max_cost or Decimal(access.model_cost))
     limits = definition.limits.model_copy(
@@ -120,6 +127,20 @@ class JobScheduleCreateTool(CockpitScheduleCreateTool):
         """Apply job schedule changes or delegate ordinary schedules to the existing tool."""
         if "task" not in arguments:
             return await super().execute(arguments, context)
+        return await self.create_job(
+            arguments, context.principal, context.idempotency_key, context.mark_effect_sent
+        )
+
+    async def create_job(
+        self,
+        arguments: dict[str, Any],
+        principal: Principal,
+        request_key: str,
+        mark_effect_sent: Callable[[], Awaitable[None]] | None = None,
+        *,
+        installation: WidgetScheduleCreation | None = None,
+    ) -> ToolResult:
+        """Pin the exact job grant for a direct call or an already dispatched installation."""
         try:
             if any(
                 arguments.get(key)
@@ -143,13 +164,21 @@ class JobScheduleCreateTool(CockpitScheduleCreateTool):
             definition = await pin_job(
                 definition,
                 JobTask.model_validate(arguments["task"]),
-                context.principal,
+                principal,
                 self._uow_factory,
+                installation=installation,
             )
-            await context.mark_effect_sent()
-            record = await self._service.create(
-                context.principal, definition, context.idempotency_key
-            )
+            if mark_effect_sent is not None:
+                await mark_effect_sent()
+            if installation is None:
+                record = await self._service.create(principal, definition, request_key)
+            else:
+                # Only the local scheduler can join this placement transaction.
+                if not isinstance(self._service, ScheduleService):
+                    raise ValueError("Installation requires the local schedule service.")
+                record = await self._service.create(
+                    principal, definition, request_key, installation=installation
+                )
             schedule = record.schedule
             body = {
                 "schedule_id": str(schedule.id),
@@ -162,7 +191,12 @@ class JobScheduleCreateTool(CockpitScheduleCreateTool):
             return ToolResult(
                 ok=True, content=[TextPart(text="Job schedule created.")], structured=body
             )
+        except DatabaseCapacityError:
+            # Keep the approved installation pending when the database is saturated.
+            raise
         except (ValueError, KeyError, AgentCoreError) as exc:
+            if installation is not None:
+                raise  # Roll back the whole placement, including any schedule writes.
             return _failure("schedule.job_invalid", str(exc))
 
 

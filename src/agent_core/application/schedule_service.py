@@ -7,10 +7,15 @@ import hashlib
 import json
 import logging
 from collections.abc import Awaitable, Callable
+from contextlib import nullcontext
 from datetime import datetime, timedelta
 from uuid import UUID
 
 from agent_core.application.authorization import require_scope
+from agent_core.application.cockpit_installation import (
+    WidgetScheduleCreation,
+    require_active_widget,
+)
 from agent_core.application.job_grants import grant_covers_revision
 from agent_core.domain.agents import Principal
 from agent_core.domain.browser import BrowserProfileStatus
@@ -67,13 +72,18 @@ class ScheduleService:
         principal: Principal,
         definition: ScheduleDefinition,
         idempotency_key: str,
+        *,
+        installation: WidgetScheduleCreation | None = None,
     ) -> ScheduleRecord:
         require_scope(principal, "schedule.write")
         key = _idempotency_key(idempotency_key)
         request_hash = _definition_hash(definition)
         try:
-            return await self._create_once(principal, definition, key, request_hash)
+            return await self._create_once(principal, definition, key, request_hash, installation)
         except ConflictError:
+            if installation is not None:
+                # Only the placement owner can roll back its shared transaction.
+                raise
             async with self._uow_factory() as uow:
                 existing = await uow.schedule_idempotency.get(
                     principal.tenant_id, principal.principal_id, key
@@ -88,8 +98,10 @@ class ScheduleService:
         definition: ScheduleDefinition,
         key: str,
         request_hash: str,
+        installation: WidgetScheduleCreation | None,
     ) -> ScheduleRecord:
-        async with self._uow_factory() as uow:
+        transaction = self._uow_factory() if installation is None else nullcontext(installation.uow)
+        async with transaction as uow:
             existing = await uow.schedule_idempotency.get(
                 principal.tenant_id, principal.principal_id, key
             )
@@ -100,7 +112,18 @@ class ScheduleService:
                         reason="schedule.idempotency_mismatch",
                     )
                 return await self._record(uow, principal, existing.schedule_id, replayed=True)
-            await _validate_definition(uow, principal, definition, self._limits)
+            # Replays above and ordinary pinned schedules do not follow the live head.
+            if installation is not None:
+                await require_active_widget(
+                    uow, principal, installation.slug, installation.revision_id
+                )
+            await _validate_definition(
+                uow,
+                principal,
+                definition,
+                self._limits,
+                require_live_job=installation is not None,
+            )
             now = self._clock.now()
             next_fire_at = RecurrenceCalculator.next_after(
                 definition.cadence, now - timedelta(microseconds=1)
@@ -134,7 +157,10 @@ class ScheduleService:
                 )
             )
             await self._event(uow, "schedule.created", principal, schedule, None)
-        await self._wake()
+        if installation is None:
+            await self._wake()
+        else:
+            installation.wake = self._wake
         return ScheduleRecord(schedule=schedule, revision=revision)
 
     async def get(self, principal: Principal, schedule_id: UUID) -> ScheduleRecord:
@@ -651,18 +677,25 @@ async def _validate_definition(
     limits: ScheduleDefinitionLimits,
     *,
     existing_task: JobTask | None = None,
+    require_live_job: bool = False,
 ) -> None:
     """Validate schedule authority, pinned resources, cadence, and deployment limits."""
     if isinstance(definition.task, JobTask):
         require_scope(principal, "jobs.run")
         task = definition.task
-        job = await uow.jobs.get(principal, task.slug)
+        job = await uow.jobs.get(principal, task.slug, lock=require_live_job)
         revision = job.revisions.get(str(task.revision_id))
         grant = job.grants.get(str(task.grant_id))
         if job.archived or revision is None or revision.commit_sha is None or grant is None:
             raise ScheduleValidationError(
                 "schedule.job_unavailable",
                 "Select a published job revision and its approved grant.",
+            )
+        if require_live_job and (
+            job.live_revision_id != task.revision_id or revision.state != "live"
+        ):
+            raise ScheduleValidationError(
+                "schedule.job_unavailable", "The approved collector is no longer current."
             )
         expected_scopes = (
             {"jobs.run"}

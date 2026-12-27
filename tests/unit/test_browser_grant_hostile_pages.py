@@ -1067,13 +1067,14 @@ async def test_a_script_request_keeps_the_fence_it_started_under(headed: bool) -
             await runtime.close()
 
 
-async def test_notebook_book_link_rechecks_the_subtitle_in_chromium() -> None:
+@pytest.mark.parametrize("subtitle", ["A Report on the Pacific", "The Official Authorized Edition"])
+async def test_notebook_book_link_rechecks_the_subtitle_in_chromium(subtitle: str) -> None:
     require_real_browser()
 
     async def notebook(request: Request) -> Response:
-        return HTMLResponse("""<!doctype html><title>Notebook</title>
+        return HTMLResponse(f"""<!doctype html><title>Notebook</title>
         <a href="javascript:void(0);" onclick="document.title='Opened'">
-        <div>Voyages: A Report on the Pacific</div><div>By: A. Author</div></a>
+        <div>Voyages: {subtitle}</div><div>By: A. Author</div></a>
         <a href="javascript:void(0);" onclick="document.title='Reported'">Report spam</a>""")
 
     async with local_https_site(

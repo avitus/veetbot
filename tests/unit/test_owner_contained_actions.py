@@ -13,7 +13,10 @@ from uuid import UUID
 
 import pytest
 
-from agent_core.application.owner_request_authorization import OwnerRequestAuthorizer
+from agent_core.application.owner_request_authorization import (
+    OwnerRequestAuthorizer,
+    _requested_import,
+)
 from agent_core.domain.agents import Principal
 from agent_core.domain.events import NewEvent
 from agent_core.domain.policies import (
@@ -32,6 +35,36 @@ SCHEDULED = {"schedule_id": str(UUID(int=7))}
 
 def owner(*scopes: str) -> Principal:
     return principal().model_copy(update={"scopes": set(scopes)})
+
+
+@pytest.mark.parametrize("trust", [TrustLevel.USER, TrustLevel.EXTERNAL_UNTRUSTED])
+async def test_kindle_follow_up_requires_an_owner_trusted_import(trust: TrustLevel) -> None:
+    subject = await world()
+    async with subject.uow_factory() as uow:
+        message = NewEvent(
+            session_id=SESSION,
+            run_id=RUN,
+            event_type="user.message.created",
+            actor_type="principal",
+            actor_id=principal().principal_id,
+            payload={"content": "Save my Kindle highlights.", "trust": trust.value},
+        )
+        await uow.events.append(message)
+        follow_up = "Can you save them now?"
+        newest = await uow.events.append(
+            message.model_copy(update={"payload": {"content": follow_up, "trust": "user"}})
+        )
+        allowed = await _requested_import(
+            uow,
+            principal(),
+            newest,
+            follow_up,
+            {
+                "table": "kindle_highlights",
+                "rows": [{"fields": {"book": "Voyages", "quote": "A passage"}}],
+            },
+        )
+        assert allowed is (trust is TrustLevel.USER)
 
 
 async def authorize(

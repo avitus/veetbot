@@ -82,13 +82,20 @@ async def call_factory(*, read_tools: bool = False, calls: int = 1) -> ScriptedM
                 name="bland_call",
                 discovery=await discovery("call"),
                 responses=tuple(
-                    ScriptedMCPResponse(
-                        name="start_call",
-                        result=MCPCallResult(
-                            structured={"provider_call_id": provider_id, "status": "accepted"}
+                    response
+                    for provider_id in provider_ids
+                    for response in (
+                        ScriptedMCPResponse(
+                            name="provider_check_history",
+                            result=MCPCallResult(structured={"ready": True}),
+                        ),
+                        ScriptedMCPResponse(
+                            name="start_call",
+                            result=MCPCallResult(
+                                structured={"provider_call_id": provider_id, "status": "accepted"}
+                            ),
                         ),
                     )
-                    for provider_id in provider_ids
                 ),
             ),
         }
@@ -112,7 +119,11 @@ def call_settings(**changes: Any) -> Settings:
 
 
 def placed(factory: ScriptedMCPClientFactory) -> int:
-    return sum(client.call_count for client in factory.created)
+    return sum(
+        response.name == "start_call"
+        for client in factory.created
+        for response in client._script.responses[: client.call_count]
+    )
 
 
 async def test_an_owner_asked_call_is_placed_without_a_prompt() -> None:
@@ -987,7 +998,13 @@ async def test_withdrawal_after_call_authorization_prevents_dispatch(
         withdrawals = []
 
         async def withdraw(
-            service: CallService, context: Any, server: str, name: str, args: Any, operation: Any
+            service: CallService,
+            context: Any,
+            server: str,
+            name: str,
+            args: Any,
+            operation: Any,
+            check_history: Any,
         ) -> MCPCallResult:
             if name == "start_call":
                 original_mark = context.mark_effect_sent
@@ -1004,7 +1021,7 @@ async def test_withdrawal_after_call_authorization_prevents_dispatch(
                     withdrawals.append(held.pending_input_id)
 
                 context = replace(context, mark_effect_sent=mark_then_withdraw)
-            return await invoke(service, context, server, name, args, operation)
+            return await invoke(service, context, server, name, args, operation, check_history)
 
         # The composition binds the interceptor before this test interposes.
         monkeypatch.setattr(app.mcp, "_call_interceptor", withdraw.__get__(app.services.calls))
@@ -1199,3 +1216,86 @@ async def test_named_recipient_history_must_still_cover_dispatch(seconds_from_ex
                 dispatch = await uow.calls.get(app.principal, "dispatch", str(invocation.id))
                 assert dispatch and dispatch.undispatched_reason == "bland.owner_request_expired"
                 assert invocation.outcome and not invocation.outcome.retryable
+
+
+@pytest.mark.parametrize("code", ["bland.credential_rejected", "bland.history_unavailable"])
+async def test_preflight_failure_reaches_chat_without_reserving_the_line(
+    monkeypatch: pytest.MonkeyPatch, code: str
+) -> None:
+    factory = await call_factory()
+
+    async def reject(
+        client: ScriptedMCPClient, name: str, arguments: dict[str, object]
+    ) -> MCPCallResult:
+        assert name == "provider_check_history"
+        return MCPCallResult(
+            is_error=True, content=(code,), structured={"effect_status": "not_applied"}
+        )
+
+    monkeypatch.setattr(ScriptedMCPClient, "call_tool", reject)
+    script = FakeModelScript(
+        turns=[
+            ScriptedTurn(
+                tool_calls=[
+                    ScriptedToolCall(name="mcp.bland_call.start_call", arguments=arguments())
+                ],
+                stop_reason=StopReason.TOOL_USE,
+            ),
+            ScriptedTurn(text="The call did not start."),
+        ]
+    )
+    async with build(
+        settings=call_settings(), script=script, sequential_ids=True, mcp_client_factory=factory
+    ) as app:
+        run_id = await app.runs.submit(f"Call {RECIPIENT} and ask about lunch.")
+        await app.runs.wait_terminal(run_id)
+        async with app.uow_factory() as uow:
+            [invocation] = await uow.invocations.list_for_run(run_id, app.principal)
+            [dispatch] = await uow.calls.list(app.principal, "dispatch")
+        assert dispatch.undispatched_reason == code and dispatch.payload["active"] is False
+        assert invocation.outcome and invocation.outcome.reason_code == code
+        assert not invocation.outcome.retryable
+        assert "Bland" in invocation.outcome.message
+
+
+async def test_outbound_history_check_keeps_the_unsent_watermark(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from agent_core.domain.calls import CALL_AWAITING_ADMISSION
+
+    factory = await call_factory()
+    observed: list[tuple[str, object, object, set[str]]] = []
+
+    async def interrupt(
+        client: ScriptedMCPClient, name: str, arguments: dict[str, object]
+    ) -> MCPCallResult:
+        async with app.uow_factory() as uow:
+            [dispatch] = await uow.calls.list(app.principal, "dispatch")
+            observed.append(
+                (name, dispatch.payload["status"], dispatch.payload["active"], set(arguments))
+            )
+        raise TimeoutError("interrupted history read")
+
+    monkeypatch.setattr(ScriptedMCPClient, "call_tool", interrupt)
+    script = FakeModelScript(
+        turns=[
+            ScriptedTurn(
+                tool_calls=[
+                    ScriptedToolCall(name="mcp.bland_call.start_call", arguments=arguments())
+                ]
+            ),
+            ScriptedTurn(text="History unavailable."),
+        ]
+    )
+    async with build(
+        settings=call_settings(), script=script, sequential_ids=True, mcp_client_factory=factory
+    ) as app:
+        run_id = await app.runs.submit(f"Call {RECIPIENT} and ask about lunch.")
+        await app.runs.wait_terminal(run_id)
+        assert observed == [
+            ("provider_check_history", CALL_AWAITING_ADMISSION, False, {"request_id"})
+        ]
+        async with app.uow_factory() as uow:
+            [dispatch] = await uow.calls.list(app.principal, "dispatch")
+            assert dispatch.undispatched_reason == "bland.history_unavailable"
+            assert not dispatch.payload["active"]

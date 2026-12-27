@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from datetime import timedelta
 from uuid import UUID
 
@@ -32,7 +33,7 @@ from tests.contract.cockpit_support import (
     scenarios,
     widget,
 )
-from tests.contract.support import NOW, principal
+from tests.contract.support import NOW, memory_uow_factory, principal
 
 SCENARIOS, scenario = scenarios()
 LATER = NOW + timedelta(minutes=5)
@@ -283,3 +284,44 @@ async def erasure_removes_only_the_owners_cockpit(store: WidgetStore, owner: Pri
 @pytest.mark.parametrize("check", SCENARIOS, ids=lambda check: check.__name__)
 async def test_in_memory_widget_store(check: Scenario) -> None:
     await check(InMemoryWidgetStore(), principal())
+
+
+@pytest.mark.parametrize("operation", ["activate", "delete", "erase"])
+async def test_memory_widget_lock_serializes_live_changes_until_commit(operation: str) -> None:
+    _, factory = await memory_uow_factory()
+    owner = principal()
+    async with factory() as setup:
+        store = setup.cockpit_widgets
+        await store.create_widget(widget(owner))
+        first = await _live(store, owner)
+        second = await _live(store, owner, commit=COMMIT_B)
+    started = asyncio.Event()
+
+    async def edit() -> None:
+        async with factory() as writer:
+            widgets = writer.cockpit_widgets
+            started.set()
+            if operation == "activate":
+                await widgets.activate(owner, "weather", first, updated_at=LATER)
+            elif operation == "delete":
+                await widgets.mark_deleted(owner, "weather", updated_at=LATER)
+            else:
+                await widgets.erase_principal(owner)
+
+    async with asyncio.TaskGroup() as group, factory() as reader:
+        widgets = reader.cockpit_widgets
+        locked = await widgets.get_widget(owner, "weather", lock=True)
+        assert locked.live_revision_id == second
+        attempt = group.create_task(edit())
+        await started.wait()
+        assert not attempt.done()
+        assert await widgets.get_widget(owner, "weather") == locked
+    async with factory() as check:
+        if operation == "erase":
+            assert not await check.cockpit_widgets.list_widgets(owner, include_deleted=True)
+        else:
+            current = await check.cockpit_widgets.get_widget(owner, "weather")
+            if operation == "activate":
+                assert current.live_revision_id == first
+            else:
+                assert current.state is WidgetState.DELETED

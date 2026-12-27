@@ -271,6 +271,14 @@ write_stub docker '
     fi
     if [[ "${*: -1}" == *pg_stat_activity* ]]; then
       printf "%s\n" "${VEETBOT_TEST_OTHER_DB_CLIENTS:-0}"
+    elif [[ "${*: -1}" == *"FROM cockpit_commit_outbox"* ]]; then
+      [[ -f "$VEETBOT_TEST_SERVICES_STOPPED" ]]
+      [[ "${*: -1}" == *collector_revision* && "${*: -1}" == *process_events* ]]
+      if [[ "${*: -1}" == *cockpit.install.pending* && "${*: -1}" == *:finished* ]]; then
+        printf "%s\n" "$(( ${VEETBOT_TEST_PENDING_WIDGETS:-0} + ${VEETBOT_TEST_PENDING_INSTALLS:-0} ))"
+      else
+        printf "%s\n" "${VEETBOT_TEST_PENDING_WIDGETS:-0}"
+      fi
     elif [[ "${*: -1}" == *"FROM tool_invocations"* ]]; then
       [[ -f "$VEETBOT_TEST_SERVICES_STOPPED" ]]
       [[ "${*: -1}" == *bridge_approval* && "${*: -1}" == *bridge_replay* ]]
@@ -380,6 +388,11 @@ elif [[ "$program" == *ScriptDirectory* ]]; then
   [[ "${VEETBOT_TEST_RESTORING_SUPPORTED:-1}" == 1 ]]
 elif [[ "$program" == *EXPECTED_REVISION* ]]; then
   printf '%s\n' "${VEETBOT_TEST_TARGET_SCHEMA_COMPATIBILITY:-compatible}"
+elif [[ "$program" == *package_guard* ]]; then
+  [[ "${VEETBOT_TEST_WIDGET_SUPPORT:-0}" == 1 ]]
+  if [[ "$program" == *resume_pending* ]]; then
+    [[ "${VEETBOT_TEST_INSTALL_SUPPORT:-1}" == 1 ]]
+  fi
 elif [[ "$program" == *bridge_replay* ]]; then
   printf '%s\n' "${VEETBOT_TEST_BRIDGE_COMPATIBILITY:-incompatible}"
 elif [[ "$program" == *DIRECT_MESSAGES* ]]; then
@@ -404,6 +417,10 @@ chmod +x "$DEPLOY_ROOT/releases/$TARGET_ID/.venv/bin/alembic"
 cat >"$DEPLOY_ROOT/releases/$PREVIOUS_ID/.venv/bin/python" <<'STUB'
 #!/usr/bin/env bash
 program="$(cat)"
+if [[ "$program" == *package_guard* ]]; then
+  [[ "${VEETBOT_TEST_PREVIOUS_WIDGET_SUPPORT:-1}" == 1 ]]
+  exit
+fi
 if [[ "$program" == *bridge_replay* ]]; then
   printf '%s\n' "${VEETBOT_TEST_PREVIOUS_BRIDGE_COMPATIBILITY:-compatible}"
   exit
@@ -751,6 +768,45 @@ VEETBOT_TEST_BRIDGE_COMPATIBILITY=compatible VEETBOT_TEST_PENDING_SCRIPTS=1 run_
 for pointer in "$DEPLOY_ROOT/current" "$DOCS_ROOT/current" "$WEBSITE_ROOT/current"; do
   [[ "$(basename "$(readlink -f "$pointer")")" == "$TARGET_ID" ]]
 done
+[[ ! -f "$SERVICES_STOPPED" ]]
+rm -f -- "$FAIL_MARKER"
+reset_release_fixture
+: >"$LOG_FILE"
+
+# Activation removed the outbox row, but maintenance still owns a continuation.
+if VEETBOT_TEST_PENDING_INSTALLS=1 VEETBOT_TEST_WIDGET_SUPPORT=1 VEETBOT_TEST_INSTALL_SUPPORT=0 \
+  run_rollback >"$TEST_ROOT/install.out" 2>&1; then
+  echo "Rollback accepted a worker without installation recovery" >&2
+  exit 1
+fi
+grep -Fq "collector checks" "$TEST_ROOT/install.out"
+[[ ! -f "$SERVICES_STOPPED" ]]
+[[ "$(basename "$(readlink -f "$DEPLOY_ROOT/current")")" == "$PREVIOUS_ID" ]]
+: >"$LOG_FILE"
+
+# Neither direction may give a pending widget to a worker without collector checks.
+if VEETBOT_TEST_PENDING_WIDGETS=1 run_rollback >"$TEST_ROOT/widgets.out" 2>&1; then
+  echo "Rollback accepted a worker without collector checks" >&2
+  exit 1
+fi
+grep -Fq "collector checks" "$TEST_ROOT/widgets.out"
+[[ ! -f "$SERVICES_STOPPED" ]]
+[[ "$(basename "$(readlink -f "$DEPLOY_ROOT/current")")" == "$PREVIOUS_ID" ]]
+: >"$LOG_FILE"
+if VEETBOT_TEST_PENDING_WIDGETS=1 VEETBOT_TEST_WIDGET_SUPPORT=1 \
+  VEETBOT_TEST_PREVIOUS_WIDGET_SUPPORT=0 VEETBOT_TEST_FAIL_DOCS_SWITCH_ONCE=1 \
+  run_rollback >"$TEST_ROOT/widgets-fallback.out" 2>&1; then
+  echo "Rollback did not report the publication failure" >&2
+  exit 1
+fi
+grep -Fq "collector checks" "$TEST_ROOT/widgets-fallback.out"
+[[ -f "$SERVICES_STOPPED" ]]
+[[ "$(basename "$(readlink -f "$DEPLOY_ROOT/current")")" == "$TARGET_ID" ]]
+if grep -Fxq "restarted release $PREVIOUS_ID" "$LOG_FILE"; then
+  echo "Rollback restarted a worker without collector checks" >&2
+  exit 1
+fi
+VEETBOT_TEST_PENDING_WIDGETS=1 VEETBOT_TEST_WIDGET_SUPPORT=1 run_rollback
 [[ ! -f "$SERVICES_STOPPED" ]]
 rm -f -- "$FAIL_MARKER"
 reset_release_fixture

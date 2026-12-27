@@ -11,6 +11,7 @@ untrusted wherever it is read.
 
 from __future__ import annotations
 
+import hashlib
 import json
 from collections.abc import AsyncIterator, Mapping
 from dataclasses import dataclass
@@ -197,6 +198,11 @@ def _ok(sentence: str, body: dict[str, Any], *, trust: TrustLevel | None = None)
     )
 
 
+def cockpit_evidence(observation: object) -> str:
+    """Key only persisted changes, excluding poll time and retry counters."""
+    return hashlib.sha256(json.dumps(observation, sort_keys=True).encode()).hexdigest()
+
+
 def _stamp(value: datetime | None) -> str | None:
     return None if value is None else value.isoformat()
 
@@ -380,7 +386,15 @@ class PreviousCockpitReadTool(_CockpitTool):
                         "revision": layout.revision,
                         "placements": [p.model_dump(mode="json") for p in layout.placements],
                     }
-        return _ok(f"{len(layouts)} layouts.", {"layouts": layouts})
+            live = sorted(
+                (widget.slug, str(widget.live_revision_id))
+                for widget in await uow.cockpit_widgets.list_widgets(principal)
+                if widget.live_revision_id is not None
+            )
+        result = _ok(f"{len(layouts)} layouts.", {"layouts": layouts})
+        # A new live revision changes what can appear even on the implicit board.
+        result.evidence_key = cockpit_evidence([layouts, live])
+        return result
 
     def _describe_kit(self, arguments: dict[str, Any]) -> ToolResult:
         catalogue = self._toolset.catalogue
@@ -578,7 +592,7 @@ class CockpitReadTool(PreviousCockpitReadTool):
             "version": "1.1.0",
             "description": PreviousCockpitReadTool.spec.description
             + " Use diagnostics with slug and optional revision_id for build, import, "
-            "publication and device failures.",
+            "publication, dashboard placement and device failures.",
         },
     )
     spec.input_schema["properties"]["operation"]["enum"].append("diagnostics")
@@ -591,7 +605,11 @@ class CockpitReadTool(PreviousCockpitReadTool):
             revision = UUID(arguments["revision_id"]) if "revision_id" in arguments else None
             async with self._toolset.uow_factory() as uow:
                 details = await diagnostics(uow, context.principal, arguments["slug"], revision)
-            return _ok("Widget diagnostics.", details, trust=TrustLevel.EXTERNAL_UNTRUSTED)
+            result = _ok("Widget diagnostics.", details, trust=TrustLevel.EXTERNAL_UNTRUSTED)
+            result.evidence_key = cockpit_evidence(
+                {key: value for key, value in details.items() if key != "publication"}
+            )
+            return result
         return await super()._run(arguments, context)
 
 
@@ -871,7 +889,7 @@ class CockpitWidgetWriteTool(_CockpitTool):
         if replayed is not None:
             if replayed.operation is OutboxOperation.REMOVE:
                 return await self._removal(principal, replayed.slug)
-            return await self._outcome(principal, replayed.revision_id, operation)
+            return await self.publication_outcome(principal, replayed.revision_id, operation)
         if operation in {"create", "update"} and "files" not in arguments:
             return _invalid(f"{operation} carries the package's files")
         approval = await self._approval(context)
@@ -913,7 +931,7 @@ class CockpitWidgetWriteTool(_CockpitTool):
                 origin_run_id=context.run_id,
                 request_key=context.idempotency_key,
             )
-        return await self._outcome(principal, revision.id, operation)
+        return await self.publication_outcome(principal, revision.id, operation)
 
     async def _approval(self, context: ToolExecutionContext) -> ApprovalRequest | None:
         """This write's own approval. A write that never asked has none, and neither does one
@@ -947,7 +965,9 @@ class CockpitWidgetWriteTool(_CockpitTool):
                 return revision
             await clock.sleep(_COMMIT_POLL_SECONDS)
 
-    async def _outcome(self, principal: Principal, revision_id: UUID, operation: str) -> ToolResult:
+    async def publication_outcome(
+        self, principal: Principal, revision_id: UUID, operation: str
+    ) -> ToolResult:
         revision = await self._settled(principal, revision_id)
         state = revision.state.value
         body = {

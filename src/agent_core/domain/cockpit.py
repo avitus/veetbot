@@ -260,6 +260,16 @@ class Layout(_Owned):
         return placements
 
 
+def placement_state(layout: Layout | None, slug: str, sizes: list[str]) -> str:
+    """Match the native board's implicit layout and supported-size filter."""
+    if layout is None:
+        return "automatic"
+    for tile in layout.placements:
+        if tile.slug == slug:
+            return "placed" if tile.size.value in sizes else "unsupported"
+    return "full" if len(layout.placements) >= LAYOUT_MAX_PLACEMENTS else "hidden"
+
+
 def feed_trust(feed_id: str) -> FeedTrust:
     """Platform projections are trusted; anything the assistant publishes is not."""
 

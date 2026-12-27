@@ -158,6 +158,11 @@ class SandboxRunCodeTool:
                 token=secrets.token_urlsafe(32),
                 dispatch=cast(BridgeDispatch, context.bridge_dispatch),
             )
+        recovery = (
+            f"Call run.inspect with operation run and run_id {context.run_id}. "
+            "For widgets, check widget_preparations for successful cockpit.prepare IDs. "
+            "Verify the intended proposal before requesting installation."
+        )
         try:
             result = await self._manager.execute_for(
                 context.tenant_id,
@@ -167,6 +172,18 @@ class SandboxRunCodeTool:
                 bridge=bridge,
             )
         except ExecutionUnavailable:
+            if bridge is not None and bridge.call_count:
+                return ToolResult(
+                    ok=False,
+                    content=[],
+                    failure=ToolFailure(
+                        kind=ToolFailureKind.TRANSPORT,
+                        reason_code="sandbox.bridge_interrupted",
+                        detail="Sandbox connection lost after bridge dispatch.",
+                        external_text=recovery,
+                        retryable=False,
+                    ),
+                )
             return ToolResult(
                 ok=False,
                 content=[],
@@ -199,6 +216,8 @@ class SandboxRunCodeTool:
             "tool_call_limit_reached": bridge is not None and bridge.limit_exceeded,
         }
         content: list[ContentPart] = [TextPart(text=str(structured["stdout"]))]
+        if bridge is not None and bridge.call_count and result.timed_out:
+            content.insert(0, TextPart(text=f"The script timed out. {recovery}"))
         if structured["stderr"]:
             content.append(TextPart(text=str(structured["stderr"])))
         return ToolResult(

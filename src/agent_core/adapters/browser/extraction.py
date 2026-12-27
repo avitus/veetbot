@@ -21,8 +21,8 @@ EXTRACTION_SCRIPT = (
     const openShadow = request.scope === 'main_document_and_open_shadow';
     // A pinned text scope never disables composed-ancestor privacy checks.
     const cellSummary = (node, limit = 256, excludeCollections = true, budget = null,
-                         excludeArticles = false) =>
-        summary(node, limit, excludeCollections, budget, excludeArticles, openShadow, true);
+                         articleExcerpt = false) =>
+        summary(node, limit, excludeCollections, budget, articleExcerpt, openShadow, true);
     const cellSelector = 'td,th,[role="cell"],[role="gridcell"]'
         + ',[role="columnheader"],[role="rowheader"]';
     const kindOf = node => {

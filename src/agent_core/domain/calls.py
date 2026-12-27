@@ -14,6 +14,9 @@ from agent_core.domain.security import contains_credential
 
 MAX_CALLBACK_BYTES = 262_144
 OWNER_CALL_AUTHORIZATION_KIND = "owner_call_request"
+CALL_CREDENTIAL_REJECTED = "bland.credential_rejected"
+CALL_PREVIOUS_UNCERTAIN = "bland.previous_call_uncertain"
+CALL_PREFLIGHT_FAILURES = (CALL_CREDENTIAL_REJECTED, "bland.history_unavailable")
 CALL_DISPATCH_INTERRUPTED = "bland.dispatch_interrupted"
 CALL_AWAITING_ADMISSION = "awaiting_admission"
 CALL_SUPERSEDED = "bland.owner_request_superseded"
@@ -137,6 +140,10 @@ class CallRecord(BaseModel):
             return CALL_SUPERSEDED
         if reason == CALL_CONSENT_EXPIRED:
             return CALL_CONSENT_EXPIRED
+        if reason == CALL_PREVIOUS_UNCERTAIN:
+            return CALL_PREVIOUS_UNCERTAIN
+        if isinstance(reason, str) and reason in CALL_PREFLIGHT_FAILURES:
+            return reason
         if reason == CALL_DISPATCH_INTERRUPTED:
             return CALL_DISPATCH_INTERRUPTED
         return "bland.busy" if reason == "bland.busy" else "bland.dispatch_rejected"

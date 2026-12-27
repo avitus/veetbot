@@ -137,10 +137,12 @@ public final class ChatViewModel: ObservableObject {
     @Published public private(set) var isSending = false
     @Published public private(set) var sessionBusy = false
     @Published public private(set) var errorMessage: String?
+    @Published private(set) var removalRefused = false
     @Published public private(set) var notificationFeatureAvailable: Bool?
     @Published public private(set) var notificationFocus: NotificationFocus?
     @Published public private(set) var notificationNavigationID: UUID?
     @Published public private(set) var browserProfiles: [BrowserProfileView] = []
+    private var browserProfileReload: (id: UUID, task: Task<Void, Error>)?
     private var websiteConnectionSessionID: UUID?
     @Published public private(set) var selectedBrowserProfileID: UUID?
     /// ADR-0251: the open chat's offer to connect a website the owner named.
@@ -247,6 +249,7 @@ public final class ChatViewModel: ObservableObject {
     private let deviceRegistrationCoordinator: DeviceRegistrationCoordinator
     private let urlSession: URLSession?
     private let deviceHandoffClient: DeviceSignInHandoffClient
+    let kindleLogins = KindleDeviceLogins()
     private let deviceSignInTiming: DeviceSignInTiming
     /// How long after a watched reply ends the sidebar reads the list again,
     /// for the title the server writes a few seconds later (ADR-0155).
@@ -267,6 +270,9 @@ public final class ChatViewModel: ObservableObject {
     /// began the attempt is being replaced.
     private var closedDuringDeviceSignInID: UUID?
     private var deviceSignInCleanupTasks: [UUID: Task<Void, Never>] = [:]
+    private var ceremoniesBeingCancelledByRemoval: Set<UUID> = []
+    private var websiteStarts: Set<UUID> = []
+    private var websiteStartsDrained: CheckedContinuation<Void, Never>?
     private var deviceSignInConnectionChanges = 0
     var notificationAttention = NotificationAttentionCoordinator(store: SystemDeliveredNotificationStore())
     @Published var notificationSyncActive = false
@@ -491,6 +497,7 @@ public final class ChatViewModel: ObservableObject {
     @discardableResult
     public func configure(baseURLString: String, token: String) async -> Bool {
         guard !isChangingConnection else { return false }
+        errorMessage = nil
         isChangingConnection = true
         deviceSignInConnectionChanges += 1
         defer {
@@ -511,19 +518,16 @@ public final class ChatViewModel: ObservableObject {
                 !bearerToken.isEmpty
             else { throw HTTPTransportError.missingToken }
             let credentialsChanged = bearerToken != previousToken
-            // Finish registered cleanup on the original connection before retiring it.
-            for cleanup in Array(deviceSignInCleanupTasks.values) {
-                await cleanup.value
-            }
+            await finishWebsiteCleanup()
             if credentialsChanged || previousConfiguration?.baseURL != configuration.baseURL {
                 #if os(macOS)
                 WritableFolder.remove()
                 writableFolder = nil
                 folderAccount = nil
                 #endif
-                await abandonWebsiteAuthenticationCeremony()
+                await abandonWebsiteAuthenticationCeremony(using: api)
+                await kindleLogins.disconnect()
             }
-            errorMessage = nil
             try await install(configuration, bearerToken: bearerToken)
             if previousConfiguration?.baseURL != configuration.baseURL {
                 selectedBrowserProfileID = nil
@@ -559,6 +563,14 @@ public final class ChatViewModel: ObservableObject {
         }
     }
 
+    /// Both connection transitions close admission first. Let removals use
+    /// the original credential through cancellation, revocation and deletion.
+    private func finishWebsiteCleanup() async {
+        for cleanup in Array(deviceSignInCleanupTasks.values) {
+            await cleanup.value
+        }
+    }
+
     /// Waits for a connection change already under way, then forgets whatever
     /// it left. False when the token could not be deleted from this device.
     @discardableResult
@@ -568,6 +580,24 @@ public final class ChatViewModel: ObservableObject {
         }
         isChangingConnection = true
         defer { isChangingConnection = false }
+        // Close normal use before yielding. Already admitted cleanup holds
+        // this transport and needs its generation until it finishes.
+        let retiring = api
+        api = nil
+        eventStream = nil
+        isConfigured = false
+        // Invalidate an open handoff now. Retain the created profile and
+        // remote ceremony for cleanup through the original transport.
+        deviceSignInRequest = nil
+        websiteAuthenticationLaunchURL = nil
+        deviceSignInConnectionChanges += 1
+        defer { deviceSignInConnectionChanges -= 1 }
+        selectionRequestID = nil
+        historyReconciliationID = nil
+        watchTasks.cancel()
+        browserProfileReload?.task.cancel()
+        browserProfileReload = nil
+        let erasure = kindleLogins.beginDisconnect()
         #if os(macOS)
         WritableFolder.remove()
         writableFolder = nil
@@ -575,32 +605,39 @@ public final class ChatViewModel: ObservableObject {
         #endif
         dismissCallResult()
         resetFolderState()
-        isConfigured = false
-        connectionGeneration = UUID()
         unreadScheduledRunIDs = []
         composerText = ""
         clearAttachments()
-        await abandonWebsiteAuthenticationCeremony()
+        // Preserve the saved credential through the device revocation
+        // attempt, independently of any outstanding browser requests.
         var revokeError: Error?
-        if let api {
+        if let retiring {
             do {
-                _ = try await deviceRegistrationCoordinator.revoke(using: api)
+                _ = try await deviceRegistrationCoordinator.revoke(using: retiring)
             } catch {
                 revokeError = error
             }
         }
-        selectionRequestID = nil
-        historyReconciliationID = nil
-        watchTasks.cancel()
-        await api?.transport.retire()
+        // A process exit after deleting the token can strand a hosted
+        // sign-in. Attempt cancellation while the connection is recoverable.
+        await abandonWebsiteAuthenticationCeremony(using: retiring)
         var tokenDeletionError: Error?
         do {
             try await tokenStore.deleteToken()
         } catch {
             tokenDeletionError = error
         }
-        api = nil
-        eventStream = nil
+        // A start without a published ceremony only needs the retiring
+        // transport for its reply and cleanup, never the saved credential.
+        if !websiteStarts.isEmpty {
+            await withCheckedContinuation { websiteStartsDrained = $0 }
+        }
+        await finishWebsiteCleanup()
+        connectionGeneration = UUID()
+        // A device sign-in may have returned during cleanup.
+        await abandonWebsiteAuthenticationCeremony(using: retiring)
+        await retiring?.transport.retire()
+        await erasure.value
         browserProfiles = []
         selectedBrowserProfileID = nil
         clearWebsiteAuthenticationState()
@@ -614,10 +651,10 @@ public final class ChatViewModel: ObservableObject {
         activeTaskGrant = nil
         isConfigured = false
         requiresReauthentication = true
-        if let revokeError {
-            present(revokeError)
-        } else if let tokenDeletionError {
+        if let tokenDeletionError {
             present(tokenDeletionError)
+        } else if let revokeError {
+            present(revokeError)
         }
         return tokenDeletionError == nil
     }
@@ -2464,13 +2501,27 @@ public final class ChatViewModel: ObservableObject {
         }
     }
 
+    /// Only the start and its compensating cleanup hold the connection.
+    /// A list refresh after publication never delays Forget.
+    private func registerWebsiteStart() -> UUID {
+        let id = UUID()
+        websiteStarts.insert(id)
+        return id
+    }
+
+    private func finishWebsiteStart(_ id: UUID) {
+        guard websiteStarts.remove(id) != nil, websiteStarts.isEmpty else { return }
+        websiteStartsDrained?.resume()
+        websiteStartsDrained = nil
+    }
+
     @discardableResult
     /// Creates a new website's login and begins its remote ceremony, returning the launch link.
     public func createWebsiteAccess(
         websiteURL: String,
         additionalOrigins: String = ""
     ) async -> URL? {
-        guard let api else { return nil }
+        guard !isChangingConnection, let api else { return nil }
         guard let target = Self.websiteLoginTarget(websiteURL) else {
             errorMessage = Self.invalidWebsiteURLMessage
             return nil
@@ -2489,6 +2540,8 @@ public final class ChatViewModel: ObservableObject {
         isManagingWebsiteAccess = true
         defer { isManagingWebsiteAccess = false }
         var createdProfileID: UUID?
+        let start = registerWebsiteStart()
+        defer { finishWebsiteStart(start) }
         do {
             websiteConnectionSessionID = selectedSessionID
             let profile = try await api.createBrowserProfile(
@@ -2498,22 +2551,32 @@ public final class ChatViewModel: ObservableObject {
             // would carry the new credential.
             guard generation == connectionGeneration else { return nil }
             createdProfileID = profile.id
+            guard !isChangingConnection else {
+                await discardLateWebsite(profile.id, ceremony: nil, using: api)
+                return nil
+            }
             let ceremony = try await api.beginBrowserAuthentication(
                 profileID: profile.id,
                 loginURL: normalizedLoginURL
             )
             guard generation == connectionGeneration else { return nil }
+            guard !isChangingConnection else {
+                await discardLateWebsite(profile.id, ceremony: ceremony, using: api)
+                return nil
+            }
             browserAuthentication = ceremony
             websiteAuthenticationLaunchURL = ceremony.launchURL
             browserProfiles.removeAll { $0.id == profile.id }
             browserProfiles.append(profile)
             errorMessage = nil
+            finishWebsiteStart(start)
             do {
                 try await reloadBrowserProfiles(using: api)
             } catch {
-                if generation == connectionGeneration { present(error) }
+                if generation == connectionGeneration && !isChangingConnection { present(error) }
             }
-            guard generation == connectionGeneration else { return nil }
+            guard generation == connectionGeneration, !isChangingConnection,
+                browserAuthentication?.id == ceremony.id else { return nil }
             return ceremony.launchURL
         } catch {
             guard generation == connectionGeneration else { return nil }
@@ -2542,6 +2605,16 @@ public final class ChatViewModel: ObservableObject {
         }
     }
 
+    private func discardLateWebsite(
+        _ profileID: UUID, ceremony: BrowserAuthenticationView?, using api: VeetbotAPIClient
+    ) async {
+        let error = await discardUnusedBrowserProfile(
+            using: api, profileID: profileID,
+            authenticationID: ceremony?.status.isTerminal == false ? ceremony?.id : nil
+        )
+        if error != nil { removalRefused = true }
+    }
+
     /// The handoff succeeded, so the client stops offering the one-time launch
     /// capability. The ceremony itself stays live until the runtime reports it.
     public func websiteAuthenticationLaunchOpened() {
@@ -2563,15 +2636,21 @@ public final class ChatViewModel: ObservableObject {
 
     public func refreshBrowserAuthentication() async {
         guard let api, let browserAuthentication else { return }
+        let generation = connectionGeneration
+        func current() -> Bool {
+            generation == connectionGeneration && self.browserAuthentication?.id == browserAuthentication.id
+        }
         isManagingWebsiteAccess = true
         defer { isManagingWebsiteAccess = false }
         do {
             let updated = try await api.getBrowserAuthentication(browserAuthentication.id)
+            guard current() else { return }
             self.browserAuthentication = updated
             if updated.status.isTerminal {
                 websiteAuthenticationLaunchURL = nil
             }
             try await reloadBrowserProfiles(using: api)
+            guard current() else { return }
             errorMessage = nil
             if updated.status == .ready,
                 browserProfiles.contains(where: {
@@ -2580,9 +2659,11 @@ public final class ChatViewModel: ObservableObject {
             {
                 selectedBrowserProfileID = updated.profileID
                 await configurationStore.saveBrowserProfileID(updated.profileID)
+                guard current() else { return }
                 await connectWebsiteToConversation(updated.profileID, sessionID: websiteConnectionSessionID)
             }
         } catch {
+            guard current() else { return }
             present(error)
         }
     }
@@ -2968,8 +3049,11 @@ public final class ChatViewModel: ObservableObject {
     /// the window has one (ADR-0288).
     @discardableResult
     public func switchDeviceSignInToRemoteBrowser(_ request: DeviceSignInRequest) async -> URL? {
+        guard !isChangingConnection, deviceSignInRequest?.id == request.id else { return nil }
+        let generation = connectionGeneration
         let surface = deviceSignInSurface
         await abandonDeviceSignIn()
+        guard generation == connectionGeneration, !isChangingConnection else { return nil }
         guard let profileID = request.profileID else {
             return await createWebsiteAccess(websiteURL: request.startURL.absoluteString)
         }
@@ -2983,28 +3067,42 @@ public final class ChatViewModel: ObservableObject {
     private func beginRemoteSignIn(
         profileID: UUID, loginURL: String, from surface: DeviceSignInSurface
     ) async -> URL? {
-        guard let api else { return nil }
+        guard !isChangingConnection, let api else { return nil }
         let generation = connectionGeneration
+        let start = registerWebsiteStart()
+        defer { finishWebsiteStart(start) }
         isManagingWebsiteAccess = true
         defer { isManagingWebsiteAccess = false }
         switch await beginCeremony(
             using: api, profileID: profileID, loginURL: loginURL, mode: .remote,
-            while: { generation == connectionGeneration }
+            while: { generation == connectionGeneration && !isChangingConnection }
         ) {
         case .success(let ceremony):
             // After a connection change this sends nothing more: the old client
             // would carry the new credential.
             guard generation == connectionGeneration else { return nil }
+            guard !isChangingConnection else {
+                if !ceremony.status.isTerminal {
+                    do {
+                        _ = try await api.cancelBrowserAuthentication(ceremony.id)
+                    } catch {
+                        removalRefused = true
+                    }
+                }
+                return nil
+            }
             browserAuthentication = ceremony
             websiteAuthenticationLaunchURL = ceremony.launchURL
             remoteSignInKeepsProfileID = profileID
             errorMessage = nil
+            finishWebsiteStart(start)
             try? await reloadBrowserProfiles(using: api)
-            guard generation == connectionGeneration else { return nil }
+            guard generation == connectionGeneration, !isChangingConnection,
+                browserAuthentication?.id == ceremony.id else { return nil }
             if surface == .chat { isWebsiteAccessPresented = true }
             return ceremony.launchURL
         case .failure(let error):
-            guard generation == connectionGeneration else { return nil }
+            guard generation == connectionGeneration, !isChangingConnection else { return nil }
             errorMessage = error.message == DeviceSignInMessage.couldNotStart
                 ? DeviceSignInMessage.couldNotStartRemote : error.message
             return nil
@@ -3274,7 +3372,33 @@ public final class ChatViewModel: ObservableObject {
     }
 
     public func removeBrowserProfile(_ profileID: UUID) async {
-        guard let api else { return }
+        await beginBrowserProfileRemoval(profileID, generation: connectionGeneration)?.value
+    }
+
+    func acknowledgeRemovalRefusal() {
+        removalRefused = false
+    }
+
+    /// Register the confirmed removal on the main actor before the button
+    /// returns. A later settings save must see it in the cleanup list.
+    @discardableResult
+    func beginBrowserProfileRemoval(_ profileID: UUID, generation: UUID) -> Task<Void, Never>? {
+        guard !isChangingConnection, generation == connectionGeneration, let api else {
+            removalRefused = true
+            errorMessage = "The connection is changing. Check the saved connection and try removing the login again."
+            return nil
+        }
+        let id = UUID()
+        let cleanup = Task {
+            defer { deviceSignInCleanupTasks.removeValue(forKey: id) }
+            await removeBrowserProfile(profileID, using: api, generation: generation)
+        }
+        deviceSignInCleanupTasks[id] = cleanup
+        return cleanup
+    }
+
+    private func removeBrowserProfile(_ profileID: UUID, using api: VeetbotAPIClient, generation: UUID) async {
+        guard generation == connectionGeneration else { return }
         isManagingWebsiteAccess = true
         defer { isManagingWebsiteAccess = false }
         do {
@@ -3282,10 +3406,26 @@ public final class ChatViewModel: ObservableObject {
                 authentication.profileID == profileID,
                 !authentication.status.isTerminal
             {
+                ceremoniesBeingCancelledByRemoval.insert(authentication.id)
+                defer { ceremoniesBeingCancelledByRemoval.remove(authentication.id) }
                 _ = try await api.cancelBrowserAuthentication(authentication.id)
+                if browserAuthentication?.id == authentication.id {
+                    clearWebsiteAuthenticationState()
+                }
             }
+            guard generation == connectionGeneration else { return }
             _ = try await api.revokeBrowserProfile(profileID)
+            guard generation == connectionGeneration else { return }
+            await kindleLogins.profileRevoked(profileID)
+            guard generation == connectionGeneration else { return }
             try await api.deleteBrowserProfile(profileID)
+            guard generation == connectionGeneration else { return }
+            // Deletion is confirmed. Drop the row and supersede any older
+            // list before yielding. A refresh must never hold up token deletion.
+            browserProfiles.removeAll { $0.id == profileID }
+            if api.transport === self.api?.transport {
+                startBrowserProfileReload(using: api)
+            }
             if selectedBrowserProfileID == profileID {
                 selectedBrowserProfileID = nil
                 await configurationStore.saveBrowserProfileID(nil)
@@ -3293,9 +3433,9 @@ public final class ChatViewModel: ObservableObject {
             if browserAuthentication?.profileID == profileID {
                 clearWebsiteAuthenticationState()
             }
-            try await reloadBrowserProfiles(using: api)
             errorMessage = nil
         } catch {
+            removalRefused = true
             present(error)
         }
     }
@@ -3370,7 +3510,7 @@ public final class ChatViewModel: ObservableObject {
     /// changes. It is best effort: the old credential may already be rejected,
     /// and a failure here must not block the connection change. The client
     /// forgets the ceremony either way, so nothing can offer the capability.
-    private func abandonWebsiteAuthenticationCeremony() async {
+    private func abandonWebsiteAuthenticationCeremony(using api: VeetbotAPIClient?) async {
         let ceremony = browserAuthentication
         let createdByDeviceSignIn = deviceSignInCreatedProfile?.profileID
         clearWebsiteAuthenticationState()
@@ -3380,13 +3520,18 @@ public final class ChatViewModel: ObservableObject {
         // removed here, under the credential that created it.
         closedDuringDeviceSignInID = nil
         guard let api else { return }
+        // A confirmed removal may already have sent this cancellation.
+        // It retains the transport and reports any failure in Settings.
+        if let ceremony, !ceremony.status.isTerminal,
+            !ceremoniesBeingCancelledByRemoval.contains(ceremony.id)
+        {
+            _ = try? await api.cancelBrowserAuthentication(ceremony.id)
+        }
         if let createdByDeviceSignIn {
             _ = await discardUnusedBrowserProfile(
                 using: api, profileID: createdByDeviceSignIn, authenticationID: nil
             )
         }
-        guard let ceremony, !ceremony.status.isTerminal else { return }
-        _ = try? await api.cancelBrowserAuthentication(ceremony.id)
     }
 
     /// Forgets the in-flight ceremony and its one-time launch capability.
@@ -3426,18 +3571,48 @@ public final class ChatViewModel: ObservableObject {
         return firstError
     }
 
-    private func reloadBrowserProfiles(using api: VeetbotAPIClient) async throws {
+    private func startBrowserProfileReload(using api: VeetbotAPIClient) {
         let generation = connectionGeneration
+        let reloadID = UUID()
+        let task = Task {
+            guard generation == connectionGeneration, browserProfileReload?.id == reloadID else { return }
+            try await loadBrowserProfiles(using: api, generation: generation, reloadID: reloadID)
+        }
+        browserProfileReload = (reloadID, task)
+    }
+
+    private func reloadBrowserProfiles(using api: VeetbotAPIClient) async throws {
+        guard api.transport === self.api?.transport else { throw CancellationError() }
+        let generation = connectionGeneration
+        startBrowserProfileReload(using: api)
+        // Sign-in callers must decide readiness from the newest published
+        // list. Join a superseding load even when the earlier request failed.
+        while let current = browserProfileReload {
+            let result = await current.task.result
+            guard generation == connectionGeneration else { throw CancellationError() }
+            if browserProfileReload?.id == current.id {
+                try Task.checkCancellation()
+                return try result.get()
+            }
+        }
+    }
+
+    private func loadBrowserProfiles(using api: VeetbotAPIClient, generation: UUID, reloadID: UUID) async throws {
         var profiles: [BrowserProfileView] = []
         var cursor: String?
         var seen: Set<String> = []
         repeat {
             let page = try await api.listBrowserProfiles(cursor: cursor)
-            // These logins belong to the original connection.
-            guard generation == connectionGeneration else { return }
+            // Only this connection's most recent refresh can apply the page.
+            guard generation == connectionGeneration, browserProfileReload?.id == reloadID else { return }
             profiles.append(contentsOf: page.items)
             cursor = try nextPageCursor(page.nextCursor, seen: &seen)
         } while cursor != nil
+        // Only the latest reload may detach a store. Cleanup can suspend
+        // while a newer reload publishes a more recent profile list.
+        guard generation == connectionGeneration, browserProfileReload?.id == reloadID else { return }
+        await kindleLogins.reconcile(profiles)
+        guard generation == connectionGeneration, browserProfileReload?.id == reloadID else { return }
         browserProfiles = profiles
         if let selectedBrowserProfileID,
             !profiles.contains(where: {
@@ -3491,6 +3666,7 @@ public final class ChatViewModel: ObservableObject {
         isReconfiguring = true
         defer { isReconfiguring = false }
         connectionGeneration = UUID()
+        websiteStarts.removeAll()
         unreadScheduledRunIDs = []
         sessionsAwaitingApproval = []
         let installedGeneration = connectionGeneration
@@ -3515,6 +3691,9 @@ public final class ChatViewModel: ObservableObject {
             bearerToken: bearerToken,
             session: urlSession
         )
+        guard installedGeneration == connectionGeneration else { throw CancellationError() }
+        await kindleLogins.bind(server: configuration.baseURL, token: bearerToken)
+        guard installedGeneration == connectionGeneration else { throw CancellationError() }
         #if os(macOS)
         folderAccount = WritableFolder.accountKey(server: configuration.baseURL, token: bearerToken)
         writableFolder = folderAccount.flatMap { WritableFolder.load(for: $0) }

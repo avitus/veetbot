@@ -30,7 +30,14 @@ permission and registers with APNs. A client-minted installation identifier is
 stored once in the local, nonsynchronizing Data Protection Keychain beside the
 bearer credential; APNs tokens are uploaded to the feature-gated `/v1/devices`
 surface on launch and whenever Apple rotates them. Forgetting the connection
-revokes the server device before deleting the local bearer. A server release
+stops chat immediately and attempts device revocation and cancellation of
+any known open browser sign-in before deleting the local bearer. A login
+removal that already started cancellation can finish on the original
+connection. If the app quits during cleanup or cancellation fails, reconnect
+to the original server, check Website access and remove any unwanted login.
+If device revocation fails, Forget still deletes the saved token
+and reports the error. Check the device on the original server and retry
+revocation if necessary. A server release
 without the device routes is detected as an older compatible server and does not
 prevent normal conversation use.
 
@@ -86,6 +93,10 @@ appear in an alert. Every finished message
 has Copy, which writes formatted text (RTF and HTML, plus plain text without
 Markdown symbols), and Select Text, which opens the message in a native text view
 where any range can be selected.
+
+On Mac, clicking a reel progress link in a finished reply opens the editing
+job in Activity. After hiding the panel, click the same link to reopen it
+and see the current stage, completed steps and any verified preview.
 
 Settings shows one group at a time — Connection, Models, Website access, MCP
 servers, Integration keys, Notifications, Appearance, SMS integration (iOS), Folder access (Mac) and
@@ -158,6 +169,13 @@ website's sign-in cannot start on this device: the app opens the
 server-provided isolated login ceremony only after a separate Continue in web
 browser action, where the user enters website credentials directly. In either mode, usernames, passwords, cookies,
 and browser storage never pass through chat, the Veetbot API, or the agent.
+For a saved Kindle login, choose **Remember on this device** before signing
+in. The page reloads and the app keeps Amazon website data in a separate
+WebKit store, even if you cancel. When asked again, check the account and
+tap **I'm signed in** if Amazon still recognizes you. **Forget on this device**
+in the sign-in window or Website Access clears that local copy. The hosted login
+remains available until you remove it in Website Access.
+
 Selecting a ready profile binds only its opaque UUID to newly created
 conversations.
 Veetbot reuses the encrypted browser session across runs while the website

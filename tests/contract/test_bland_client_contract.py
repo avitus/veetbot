@@ -54,16 +54,18 @@ async def test_bland_dispatch_contract() -> None:
 
     def handle(request: httpx.Request) -> httpx.Response:
         requests.append(request)
+        if request.method == "GET":
+            return httpx.Response(200, json={"calls": []})
         return httpx.Response(200, json={"status": "success", "call_id": CALL_ID})
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as http:
         client = BlandClient(KEY, NUMBER, http_client=http)
         result = await client.start_call(call_payload())
     assert result == {"provider_call_id": CALL_ID, "status": "accepted"}
-    assert len(requests) == 1
-    assert str(requests[0].url) == "https://api.bland.ai/v1/calls"
-    assert requests[0].headers["authorization"] == KEY
-    assert json.loads(requests[0].content) == call_payload()
+    assert [request.method for request in requests] == ["GET", "POST"]
+    assert str(requests[1].url) == "https://api.bland.ai/v1/calls"
+    assert all(request.headers["authorization"] == KEY for request in requests)
+    assert json.loads(requests[1].content) == call_payload()
 
 
 @pytest.mark.parametrize(
@@ -101,6 +103,8 @@ async def test_bland_dispatched_failure_is_uncertain_and_never_retried(status: i
 
     def handle(request: httpx.Request) -> httpx.Response:
         requests.append(request)
+        if request.method == "GET":
+            return httpx.Response(200, json={"calls": []})
         return httpx.Response(status, headers={"location": "https://attacker.example/"}, text=KEY)
 
     async with httpx.AsyncClient(
@@ -111,7 +115,7 @@ async def test_bland_dispatched_failure_is_uncertain_and_never_retried(status: i
             await client.start_call(call_payload())
     assert error.value.code == "bland.outcome_unknown"
     assert error.value.uncertain
-    assert len(requests) == 1
+    assert [request.method for request in requests] == ["GET", "POST"]
     assert KEY not in str(error.value)
 
 
@@ -476,6 +480,8 @@ async def test_bland_pinned_agent_dispatch_contract() -> None:
 
     def handle(request: httpx.Request) -> httpx.Response:
         requests.append(request)
+        if request.method == "GET":
+            return httpx.Response(200, json={"calls": []})
         return httpx.Response(200, json={"status": "success", "call_id": CALL_ID})
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as http:
@@ -483,7 +489,8 @@ async def test_bland_pinned_agent_dispatch_contract() -> None:
         result = await client.start_call(agent_payload())
         legacy = await client.start_call({**call_payload(), "max_duration": 15})
     assert result == legacy == {"provider_call_id": CALL_ID, "status": "accepted"}
-    assert json.loads(requests[0].content) == agent_payload()
+    assert [request.method for request in requests] == ["GET", "POST", "GET", "POST"]
+    assert json.loads(requests[1].content) == agent_payload()
 
 
 @pytest.mark.parametrize(
@@ -541,3 +548,26 @@ async def test_bland_legacy_dispatch_cannot_name_an_agent() -> None:
         for change in changes:
             with pytest.raises(BlandError, match=r"bland\.arguments_invalid"):
                 await client.start_call({**call_payload(), **change})
+
+
+@pytest.mark.parametrize("status", [401, 403, 503])
+async def test_history_check_fails_before_any_dial_request(status: int) -> None:
+    requests: list[httpx.Request] = []
+
+    def reject(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        return httpx.Response(status, text=KEY)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(reject)) as http:
+        with pytest.raises(BlandError) as error:
+            await BlandClient(KEY, NUMBER, http_client=http).start_call(agent_payload())
+    assert [request.method for request in requests] == ["GET"]
+    assert requests[0].url.path == "/v1/calls"
+    assert requests[0].url.params["limit"] == "1"
+    assert requests[0].url.params["from_number"] == NUMBER
+    assert not requests[0].content and RECIPIENT not in str(requests[0].url)
+    assert not error.value.uncertain
+    assert error.value.code == (
+        "bland.credential_rejected" if status in {401, 403} else "bland.history_unavailable"
+    )
+    assert KEY not in str(error.value)

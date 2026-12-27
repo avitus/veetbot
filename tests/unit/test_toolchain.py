@@ -713,6 +713,25 @@ def test_documentation_verification_reads_the_resolved_release_identity() -> Non
     assert 'test "$(cat "$docs_release/release.txt")" = "$VEETBOT_RELEASE_ID"' in deployment
 
 
+def test_manual_rollback_checks_pending_collector_widgets_before_either_switch() -> None:
+    deployment = (ROOT / "docs" / "deployment.md").read_text(encoding="utf-8")
+    manual = deployment.partition("## Manual rollback")[2]
+    assert "check_collector_handoffs()" in manual
+    assert "FROM cockpit_commit_outbox" in manual
+    assert "collector_revision" in manual
+    guard = manual.split("check_collector_handoffs() {", 1)[1].split("check_script_handoffs()", 1)[
+        0
+    ]
+    assert "cockpit.install.pending" in guard
+    assert "NOT EXISTS" in guard and "p.derivation_key || ':finished'" in guard
+    assert "resume_pending" in guard and "WidgetScheduleCreation" in guard
+    for target, pointer in (("target", "app_next"), ("previous_target", "app_restore")):
+        probe = manual.index(f'check_collector_handoffs "${target}"')
+        switch = manual.index(f'mv -Tf "${pointer}" /opt/veetbot/current')
+        assert manual.rfind('systemctl stop "${managed_units[@]}"', 0, probe) >= 0
+        assert probe < switch
+
+
 def test_manual_rollback_keeps_documentation_and_application_releases_aligned() -> None:
     deployment = (ROOT / "docs" / "deployment.md").read_text(encoding="utf-8")
     manual = deployment.partition("## Manual rollback")[2].partition("## Accepted limitations")[0]

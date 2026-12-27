@@ -15,7 +15,7 @@ from __future__ import annotations
 
 import builtins
 import logging
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from typing import Any
@@ -27,6 +27,7 @@ from agent_core.domain.cockpit import (
     CockpitEventKind,
     CommitOperation,
     CommitOutboxEntry,
+    DeviceClass,
     ImportFailure,
     OutboxOperation,
     RevisionSource,
@@ -78,6 +79,47 @@ class CockpitPublicationLimits:
     retry_max_seconds: int = 900
 
 
+async def saved_layout_revisions(uow: RepositoryUnitOfWork, principal: Principal) -> dict[str, int]:
+    """Capture saved board versions without inferring commit order from wall time."""
+    revisions: dict[str, int] = {}
+    for device in DeviceClass:
+        layout = await uow.cockpit_widgets.get_layout(principal, device)
+        revisions[device.value] = layout.revision if layout else 0
+    return revisions
+
+
+def _collector_key(principal: Principal, revision_id: UUID) -> str:
+    return f"cockpit.collector:{principal.tenant_id}:{principal.principal_id}:{revision_id}"
+
+
+async def current_collector(
+    uow: RepositoryUnitOfWork, principal: Principal, collector: tuple[str, UUID]
+) -> bool:
+    """Verify the exact live package, locking it through this local decision."""
+    slug, expected = collector
+    try:
+        job = await uow.jobs.get(principal, slug, lock=True)
+    except NotFoundError:
+        return False
+    revision = job.revisions.get(str(expected))
+    return (
+        not job.archived
+        and job.live_revision_id == expected
+        and revision is not None
+        and revision.state == "live"
+    )
+
+
+async def _can_publish(uow: RepositoryUnitOfWork, principal: Principal, revision_id: UUID) -> bool:
+    """Look up the private dependency saved in the acceptance transaction."""
+    event = await uow.process_events.get_by_derivation(_collector_key(principal, revision_id))
+    if event is None:
+        return True
+    return await current_collector(
+        uow, principal, (event.payload["collector_slug"], UUID(event.payload["collector_revision"]))
+    )
+
+
 def _commit_key(principal: Principal, revision_id: UUID) -> str:
     return f"{COMMIT_EVENT}:{principal.tenant_id}:{principal.principal_id}:{revision_id}"
 
@@ -123,7 +165,7 @@ def _operation(
 
 
 class _PersonWonError(Exception):
-    """A person changed the widget on the branch after the change was based on it."""
+    """An intervening widget or collector edit superseded this publication."""
 
 
 class _Events:
@@ -333,6 +375,8 @@ class CockpitPublication:
         origin_run_id: UUID | None,
         request_key: str | None,
         expected_live: UUID | None = None,
+        collector: tuple[str, UUID] | None = None,
+        continuation: Callable[[UUID], ProcessEvent] | None = None,
     ) -> WidgetRevision:
         revision_id = self._ids.new_id()
         message = widget_commit_message(operation, slug, revision_id)
@@ -343,6 +387,10 @@ class CockpitPublication:
         async with self._uow_factory() as uow:
             # The row lock the worker's activation takes, so no head changes under this check.
             widget = await self._widget(uow, principal, slug, lock=True)
+            if collector is not None and not await current_collector(uow, principal, collector):
+                raise ConflictError("The approved collector changed.", reason="job_changed")
+            if build.ok and continuation is not None:
+                await uow.process_events.append(continuation(revision_id))
             if widget is None:
                 widget = await uow.cockpit_widgets.create_widget(
                     Widget(
@@ -372,6 +420,12 @@ class CockpitPublication:
                 uow,
                 principal,
                 REVISION_EVENT,
+                key=_collector_key(principal, revision_id) if collector else None,
+                **(
+                    {"collector_slug": collector[0], "collector_revision": str(collector[1])}
+                    if collector
+                    else {}
+                ),
                 revision_id=str(revision_id),
                 slug=slug,
                 state=revision.state.value,
@@ -529,6 +583,8 @@ class CockpitPublication:
         expected_revision: UUID | None,
         origin_run_id: UUID | None = None,
         request_key: str | None = None,
+        collector: tuple[str, UUID] | None = None,
+        continuation: Callable[[UUID], ProcessEvent] | None = None,
     ) -> WidgetRevision:
         """Create a widget (`expected_revision` None) or update its newest revision."""
 
@@ -551,6 +607,8 @@ class CockpitPublication:
             expected_parent_sha=parent,
             origin_run_id=origin_run_id,
             request_key=request_key,
+            collector=collector,
+            continuation=continuation,
         )
 
     async def _republish(
@@ -826,6 +884,11 @@ class CommitOutboxWorker:
                     return await self._repository.remove_widget(
                         entry.slug, parent_sha=head, message=message
                     )
+                # Recheck after every branch move. The maintenance sweep guard
+                # serializes live job changes without a transaction across GitHub.
+                async with self._uow_factory() as uow:
+                    if not await _can_publish(uow, self._principal, revision.id):
+                        raise _PersonWonError
                 return await self._repository.write_widget(
                     entry.slug, revision.files, parent_sha=head, message=message
                 )
@@ -851,6 +914,11 @@ class CommitOutboxWorker:
         now = self._clock.now()
         async with self._uow_factory() as uow:
             outcome: str
+            layout_revisions: dict[str, int] = {}
+            if not conflicted and revision is not None:
+                # A lost response can be reconciled in a later sweep after a job edit.
+                await uow.cockpit_widgets.get_widget(principal, entry.slug, lock=True)
+                conflicted = not await _can_publish(uow, principal, revision.id)
             if conflicted and revision is not None:
                 await uow.cockpit_widgets.set_revision_state(
                     principal,
@@ -879,6 +947,9 @@ class CommitOutboxWorker:
                     updated_at=now,
                     commit_sha=commit_sha,
                 )
+                # Read before changing the live pointer. A save racing activation
+                # must compare newer, including an empty layout with no widget rows.
+                layout_revisions = await saved_layout_revisions(uow, principal)
                 await uow.cockpit_widgets.activate(
                     principal, entry.slug, entry.revision_id, updated_at=now
                 )
@@ -899,6 +970,7 @@ class CommitOutboxWorker:
                 slug=entry.slug,
                 outcome=outcome,
                 commit_sha=commit_sha,
+                layout_revisions=layout_revisions,
             )
 
 

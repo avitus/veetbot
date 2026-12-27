@@ -6,6 +6,7 @@ import sys
 from collections.abc import AsyncIterator
 from dataclasses import replace
 from pathlib import Path
+from typing import Any, cast
 from uuid import UUID
 
 import pytest
@@ -14,8 +15,11 @@ from sqlalchemy import text
 from agent_core.adapters.persistence.database import create_engine
 from agent_core.adapters.persistence.project_tables import PostgresProjectTables
 from agent_core.bootstrap import build
-from agent_core.domain.messages import FakeModelScript, ScriptedTurn
+from agent_core.domain.messages import FakeModelScript, ScriptedToolCall, ScriptedTurn, TextPart
+from agent_core.domain.tools import ToolExecutionContext, ToolResult
 from agent_core.ports.project_tables import ProjectTableError
+from agent_core.tools.bridge import BridgeDispatch
+from agent_core.tools.sandbox_run_code import SandboxRunCodeTool
 from tests.contract.support import principal
 from tests.contract.test_project_tables_contract import assert_project_tables_contract
 from tests.integration.disposable_database import clone_recall_database, cloned_migration_database
@@ -34,6 +38,124 @@ from tests.integration.test_records_runtime_postgres_m34 import (
 async def catalog_database() -> AsyncIterator[str]:
     async with clone_recall_database() as url:
         yield url
+
+
+@pytest.mark.parametrize("follow_up", [False, True])
+async def test_owner_kindle_import_saves_each_batch_without_approval(
+    catalog_database: str, follow_up: bool
+) -> None:
+    table = "kindle_highlights"
+    rows: list[dict[str, Any]] = [
+        {"key": f"voyages-{i}", "fields": {"book": "Voyages", "quote": f"Passage {i}"}}
+        for i in range(3)
+    ]
+    script = FakeModelScript(
+        turns=[
+            *([ScriptedTurn(text="The import is incomplete.")] if follow_up else []),
+            _calls(_deferred("records.read_table", {}, "discover")),
+            *[
+                _calls(
+                    _deferred("records.write_table", {"table": table, "rows": [row]}, row["key"])
+                )
+                for row in rows
+            ],
+            ScriptedTurn(text="Saved."),
+        ]
+    )
+    settings = replace(database_settings(), database_url=catalog_database, records_enabled=True)
+    async with (
+        build(settings=settings, storage="postgres", script=script) as app,
+        api_client(app) as client,
+    ):
+        opened = await client.post("/v1/sessions", json={"agent_id": "general", "metadata": {}})
+        session = UUID(opened.json()["id"])
+        run = await _send(
+            client,
+            session,
+            "I previously asked you to get all my highlighted Kindle quotes and add them "
+            "to the database. Complete that task",
+            "import",
+        )
+        await _run_worker(app, "import")
+        if follow_up:
+            run = await _send(client, session, "Can you save them now?", "save")
+            await _run_worker(app, "save")
+        events = await app.runs.events(run)
+        assert not any(event.event_type == "approval.requested" for event in events)
+        assert _names(events, "tool.call.completed") == [
+            "records.read_table",
+            *(["records.write_table"] * len(rows)),
+        ]
+        engine = create_engine(catalog_database)
+        try:
+            result = await PostgresProjectTables(engine).read(
+                app.principal, table, key=None, after=None, limit=4
+            )
+            assert result["rows"] == [{**row, "revision": 1} for row in rows]
+        finally:
+            await engine.dispose()
+
+
+async def test_requested_import_can_save_before_script_scratch_expires(
+    catalog_database: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    rows = [
+        {"key": str(i), "fields": {"book": f"Book {i % 62}", "quote": f"Text {i}"}}
+        for i in range(461)
+    ]
+
+    async def collect(
+        self: SandboxRunCodeTool, arguments: dict[str, Any], context: ToolExecutionContext
+    ) -> ToolResult:
+        dispatch = cast(BridgeDispatch, context.bridge_dispatch)
+        for index in range(0, len(rows), 80):
+            await dispatch(
+                "records.write_table",
+                {"table": "kindle_highlights", "rows": rows[index : index + 80]},
+                f"batch-{index}",
+            )
+        return ToolResult(ok=True, content=[TextPart(text="Finished.")])
+
+    monkeypatch.setattr(SandboxRunCodeTool, "execute", collect)
+    script = FakeModelScript(
+        turns=[
+            _calls(_deferred("records.read_table", {}, "catalog")),
+            _calls(
+                ScriptedToolCall(
+                    name="sandbox.run_code", arguments={"code": "collect()"}, call_id="collect"
+                )
+            ),
+            ScriptedTurn(text="Saved."),
+        ]
+    )
+    settings = replace(
+        database_settings(),
+        database_url=catalog_database,
+        records_enabled=True,
+        code_mode_enabled=True,
+    )
+    async with (
+        build(settings=settings, storage="postgres", script=script) as app,
+        api_client(app) as client,
+    ):
+        opened = await client.post("/v1/sessions", json={"agent_id": "general", "metadata": {}})
+        session = UUID(opened.json()["id"])
+        run = await _send(client, session, "Import my Kindle highlights.", "import")
+        await _run_worker(app, "collect")
+        events = await app.runs.events(run)
+        assert not any(event.event_type == "approval.requested" for event in events)
+        assert _names(events, "tool.call.completed").count("records.write_table") == 6
+        async with app.uow_factory() as uow:
+            writes = [
+                call.structured_result
+                for call in await uow.invocations.list_for_run(run, app.principal)
+                if call.tool_name == "records.write_table"
+            ]
+            assert {"table": "kindle_highlights", "saved": 61, "total_rows": 461} in writes
+            chat = await uow.sessions.get(session, app.principal)
+            agent = await uow.agents.get_version(chat.agent_id, chat.agent_version)
+            assert "tools.call('records.write_table'" in agent.instructions
+            assert "kindle_highlights" in agent.instructions
 
 
 async def test_owner_saves_clip_metadata_and_reads_it_from_a_new_chat(
@@ -198,6 +320,13 @@ async def test_catalog_isolation_concurrency_atomicity_and_replay(catalog_databa
     [
         ("Create a highlight reel. Put saving on hold.", "highlight_reels", 0, "catalog"),
         ("List my project tables.", "unrequested", 0, "catalog"),
+        ("Save my Kindle highlights.", "other", 0, "catalog"),
+        ("Save my Kindle highlights.", "kindle_highlights", 1, "catalog"),
+        ("Get my Kindle highlights.", "kindle_highlights", 0, "catalog"),
+        ("Save my Kindle highlights later.", "kindle_highlights", 0, "catalog"),
+        ("Save my Kindle highlights.", "kindle_highlights", 0, "unrelated-fields"),
+        ("Do not save my Kindle highlights.", "kindle_highlights", 0, "catalog"),
+        ("Can you save them now?", "kindle_highlights", 0, "catalog"),
         ("Create a highlight reel.", "unrelated", 0, "catalog"),
         ("Create a highlight reel.", "highlight_reels", 1, "catalog"),
         ("Create a highlight reel.", "highlight_reels", 0, "mixed"),
@@ -250,7 +379,12 @@ async def test_outside_content_needs_owner_consent_before_a_new_table(
                             {
                                 "key": "unused",
                                 "expected_revision": revision,
-                                "fields": {"frames": 1},
+                                "fields": {"book": "Voyages", "quote": "A passage"}
+                                if source != "unrelated-fields"
+                                and (
+                                    "kindle" in instruction.lower() or table == "kindle_highlights"
+                                )
+                                else {"frames": 1},
                             }
                         ],
                     },

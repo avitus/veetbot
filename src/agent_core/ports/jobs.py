@@ -26,7 +26,9 @@ class JobRunner(Protocol):
 
 
 class JobStore(Protocol):
-    async def get(self, principal: Principal, slug: str) -> JobRecord: ...
+    async def get(self, principal: Principal, slug: str, *, lock: bool = False) -> JobRecord:
+        """Optionally lock this job against edits through the current transaction."""
+        ...
 
     async def list(self, principal: Principal) -> list[JobRecord]: ...
 

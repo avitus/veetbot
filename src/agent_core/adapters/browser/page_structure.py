@@ -55,16 +55,21 @@ PAGE_TEXT_HELPERS = (
         return {skip: false, visits, limited: false};
     };
     const summary = (root, limit = 512, excludeCollections = false, budget = null,
-                     excludeArticles = false, openShadow = false,
+                     articleExcerpt = false, openShadow = false,
                      composedPrivacy = false) => {
         let node = root, scanned = 0, text = '', clipped = false;
         const nodeLimit = budget ? Math.min(256, budget.remaining) : 256;
         while (node && scanned < nodeLimit && text.length < limit) {
             scanned++;
             let skip = blocked(node) || (excludeCollections && node !== root
-                && node.nodeType === 1 && node.matches(collectionSelector))
-                || (excludeArticles && node !== root && node.nodeType === 1
-                    && node.matches('article,[role="article"]'));
+                && node.nodeType === 1 && node.matches(collectionSelector));
+            if (!skip && articleExcerpt && node !== root && node.nodeType === 1) {
+                // Timestamp labels remain metadata even when the link loses its href.
+                // Stop at the article so a surrounding link cannot hide prose dates.
+                skip = node.matches('article,[role="article"]')
+                    || node.tagName === 'TIME'
+                        && node.closest('a,article,[role="article"]')?.tagName === 'A';
+            }
             if ((openShadow || composedPrivacy) && !skip) {
                 const ancestors = ancestorExclusion(node, root, nodeLimit - scanned);
                 scanned += ancestors.visits;

@@ -686,3 +686,79 @@ async def test_reservation_teardown_failure_retires_only_its_own_attempt(
     assert record and record.payload["active"] is earlier_sender
     assert record.payload["status"] == ("accepted" if earlier_sender else "not_dispatched")
     assert len(submitted) == int(earlier_sender)
+
+
+async def test_rejected_history_key_blocks_new_dispatch_until_scan_recovers(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    clock, factory = await memory_uow_factory()
+    refused = True
+    sent = []
+
+    async def provider(server: str, name: str, args: dict[str, Any]) -> MCPCallResult:
+        assert name == "provider_list_calls"
+        if refused:
+            return MCPCallResult(is_error=True, content=("bland.credential_rejected",))
+        return MCPCallResult(structured={"provider_call_ids": [], "next_offset": None})
+
+    async def dial(args: dict[str, Any]) -> MCPCallResult:
+        sent.append(args["request_id"])
+        return MCPCallResult(structured={"provider_call_id": CALL_ID, "status": "accepted"})
+
+    service = CallService(factory, clock, principal(), call_configuration(), provider)
+    await service.reconcile()
+    clock.advance(timedelta(minutes=2))
+    await service.reconcile()
+    assert caplog.messages.count("calling.credential_rejected") == 1
+    ctx = tool_context()
+    first = await service.invoke(ctx, "bland_call", "start_call", arguments(), dial)
+    assert first.is_error and first.content == ("bland.credential_rejected",)
+    assert first.structured == {"effect_status": "not_applied"}
+    assert not sent
+
+    refused = False
+    clock.advance(timedelta(minutes=2))
+    await service.reconcile()
+    replay = await service.invoke(ctx, "bland_call", "start_call", arguments(), dial)
+    assert replay == first
+    fresh = replace(ctx, invocation_id=UUID(int=999))
+    assert not (await service.invoke(fresh, "bland_call", "start_call", arguments(), dial)).is_error
+    assert sent == [str(fresh.invocation_id)]
+
+
+async def test_restored_access_cannot_clear_an_unconfirmed_call_or_redial_it() -> None:
+    clock, factory = await memory_uow_factory()
+    refused = True
+    attempts = 0
+
+    async def provider(server: str, name: str, args: dict[str, Any]) -> MCPCallResult:
+        if refused:
+            return MCPCallResult(is_error=True, content=("bland.credential_rejected",))
+        return MCPCallResult(structured={"provider_call_ids": [], "next_offset": None})
+
+    async def lost(args: dict[str, Any]) -> MCPCallResult:
+        nonlocal attempts
+        attempts += 1
+        raise TimeoutError
+
+    service = CallService(factory, clock, principal(), call_configuration(), provider)
+    ctx = tool_context()
+    original = await service.invoke(ctx, "bland_call", "start_call", arguments(), lost)
+    assert original.structured == {"effect_status": "unknown"}
+    await service.reconcile()
+    blocked = await service.invoke(
+        replace(ctx, invocation_id=UUID(int=998)), "bland_call", "start_call", arguments(), lost
+    )
+    assert blocked.content == ("bland.credential_rejected",)
+    refused = False
+    clock.advance(timedelta(days=1))
+    await service.reconcile()
+    later = await service.invoke(
+        replace(ctx, invocation_id=UUID(int=999)), "bland_call", "start_call", arguments(), lost
+    )
+    assert later.content == ("bland.previous_call_uncertain",)
+    assert await service.invoke(ctx, "bland_call", "start_call", arguments(), lost) == original
+    assert attempts == 1
+    async with factory() as uow:
+        [active] = await uow.calls.list(principal(), "dispatch", active=True)
+    assert active.key == str(ctx.invocation_id) and active.payload["status"] == "uncertain"

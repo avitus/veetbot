@@ -1115,6 +1115,7 @@ class _CockpitMaintenance:
     ) -> None:
         self._settings = settings
         self._publication_guard = publication_guard
+        self._package_guard = publication_guard.package_guard()
         self._repair_screen = repair_screen
         self._feed_sources = tuple(feed_sources)
         self._uow_factory = uow_factory
@@ -1126,6 +1127,41 @@ class _CockpitMaintenance:
         self._profiles = profiles
         self._client: httpx.AsyncClient | None = None
         self.jobs: JobPublication | None = None
+        self.installer: CockpitInstallTool | None = None
+
+    async def flush_publications(self, widget_outbox: CommitOutboxWorker) -> int:
+        """Advance approved installations between the two outboxes and after activation."""
+
+        async with self._package_guard.hold() as acquired:
+            return await self._flush_packages(widget_outbox) if acquired else 0
+
+    async def _flush_packages(self, widget_outbox: CommitOutboxWorker) -> int:
+        """Only maintenance can publish or import a new live collector."""
+
+        async def attempt(stage: str, work: Awaitable[int]) -> int:
+            try:
+                return await work
+            except Exception as error:
+                # Keep independent queues moving without logging private provider text.
+                logger.error(
+                    "cockpit_publication_failed",
+                    extra={
+                        "stage": stage,
+                        "error_class": type(error).__name__,
+                    },
+                )
+                return 0
+
+        count = 0
+        if self.jobs is not None:
+            count += await attempt("jobs", self.jobs.flush(self._principal))
+        if self.installer is not None:
+            count += await attempt("after_jobs", self.installer.resume_pending(self._principal))
+        if self._settings.cockpit_enabled:
+            count += await attempt("widgets", widget_outbox.run_once())
+        if self.installer is not None:
+            count += await attempt("after_widgets", self.installer.resume_pending(self._principal))
+        return count
 
     def sweeps(self) -> dict[str, Any]:
         """Bind maintenance credentials and compose publication, import, and feed sweeps."""
@@ -1252,16 +1288,18 @@ class _CockpitMaintenance:
 
         async def flush_packages() -> int:
             """Flush enabled widget, job and code proposal queues through their own adapters."""
-            count = await widget_outbox.run_once() if settings.cockpit_enabled else 0
-            count += await self.jobs.flush(self._principal) if self.jobs is not None else 0
+            count = await self.flush_publications(widget_outbox)
             return count + (await code_proposals.run_once() if code_proposals is not None else 0)
 
         async def import_packages() -> int:
             """Import enabled widget and job branches without mixing their package namespaces."""
-            count = await widget_importer.run_once() if settings.cockpit_enabled else 0
-            return count + (
-                await self.jobs.import_changes(self._principal) if self.jobs is not None else 0
-            )
+            async with self._package_guard.hold() as acquired:
+                if not acquired:
+                    return 0
+                count = await widget_importer.run_once() if settings.cockpit_enabled else 0
+                return count + (
+                    await self.jobs.import_changes(self._principal) if self.jobs is not None else 0
+                )
 
         return {
             "sweep_cockpit_outbox": flush_packages,
@@ -2255,7 +2293,7 @@ def _memory_uow_repositories(
     )
     traces = traces or InMemoryTraceStore(people, reconsolidation=reconsolidation, clock=clock)
     knowledge = knowledge or InMemoryKnowledgeStore(clock)
-    schedules = InMemoryScheduleRepository()
+    schedules = InMemoryScheduleRepository(memories._transaction)
     devices = InMemoryDeviceRegistry()
     notification_outbox = InMemoryNotificationOutbox(clock, devices)
     schedule_occurrences = InMemoryScheduleOccurrenceRepository(schedules)
@@ -2307,7 +2345,7 @@ def _memory_uow_repositories(
         browser_grants=InMemoryBrowserGrantRepository(),
         browser_task_grants=browser_task_grants,
         browser_authentications=InMemoryBrowserAuthenticationRepository(),
-        process_events=InMemoryProcessEventRepository(),
+        process_events=InMemoryProcessEventRepository(memories._transaction),
         sessions=sessions,
         session_deletions=session_deletions,
         runs=runs,
@@ -2341,13 +2379,13 @@ def _memory_uow_repositories(
         records=records,
         recall_questions=recall_questions,
         integration_secrets=InMemoryIntegrationSecretStore(),
-        jobs=InMemoryJobStore(),
+        jobs=InMemoryJobStore(memories._transaction),
         code_drafts=InMemoryCodeDraftRepository(),
         job_outbox=InMemoryWidgetCommitOutbox(),
-        cockpit_widgets=InMemoryWidgetStore(),
+        cockpit_widgets=InMemoryWidgetStore(memories._transaction),
         cockpit_outbox=InMemoryWidgetCommitOutbox(),
         cockpit_feeds=InMemoryFeedStore(),
-        cockpit_events=InMemoryCockpitEventLog(),
+        cockpit_events=InMemoryCockpitEventLog(memories._transaction),
         knowledge=knowledge,
         evaluations=InMemoryCapabilityEvaluationRepository(),
         schedules=schedules,
@@ -4081,10 +4119,14 @@ async def _compose(
         registry.register(MCPJobRunTool(job_toolset))
         if integration_secrets is not None:
             registry.register(MCPStoredKeyJobRunTool(job_toolset))
-    registry.register(RunInspectTool(uow_factory, legacy=True))
+    registry.register(
+        RunInspectTool(uow_factory, legacy=True, inline_output_bytes=inline_output_bytes)
+    )
     registry.register(
         RunInspectTool(
-            uow_factory, code_release=settings.release_id if settings.code_tools_enabled else None
+            uow_factory,
+            code_release=settings.release_id if settings.code_tools_enabled else None,
+            inline_output_bytes=inline_output_bytes,
         )
     )
     if settings.code_tools_enabled and settings.code_source_root is not None:
@@ -4282,19 +4324,22 @@ async def _compose(
             )
         if settings.jobs_enabled and cockpit_toolset is not None:
             for installation_tool in (CockpitPrepareTool, CockpitInstallTool):
-                registry.register(
-                    installation_tool(
-                        cockpit_toolset,
-                        job_toolset,
-                        JobScheduleCreateTool(
-                            schedule_service,
-                            agent,
-                            schedule_definition_limits,
-                            uow_factory=uow_factory,
-                        ),
-                        settings.jobs_allowed_hosts,
-                    )
+                installation = installation_tool(
+                    cockpit_toolset,
+                    job_toolset,
+                    JobScheduleCreateTool(
+                        schedule_service,
+                        agent,
+                        schedule_definition_limits,
+                        uow_factory=uow_factory,
+                    ),
+                    settings.jobs_allowed_hosts,
+                    inline_output_bytes=inline_output_bytes,
                 )
+                registry.register(installation)
+                if isinstance(installation, CockpitInstallTool):
+                    assert cockpit_maintenance is not None
+                    cockpit_maintenance.installer = installation
         registry.register(SchedulePauseTool(schedule_service))
         registry.register(ScheduleResumeTool(schedule_service))
         registry.register(ScheduleCancelTool(schedule_service))
@@ -8013,10 +8058,45 @@ async def build(
             "each with key and fields. Submit the write so the tool can collect any required "
             "approval. Use records.read_table to find existing catalogs or read back saved rows. "
             "Verify the write before reporting counts. Keep missing source fields unknown."
-            if {"records.read_table", "records.write_table"}.issubset(agent_tools)
+            if set(project_table_tools).issubset(agent_tools)
+            else ""
+        )
+        + (
+            " Pending installs continue automatically. Do not poll or claim completion."
+            if "cockpit.install" in agent_tools
+            else ""
+        )
+        + (
+            " For a live widget missing from a requested dashboard, check get_layouts and "
+            "use cockpit.configure to append it at a supported size, preserving other placements."
+            if {"cockpit.read", "cockpit.configure"}.issubset(agent_tools)
             else ""
         )
         + (CODE_MODE_AGENT_INSTRUCTIONS if SANDBOX_RUN_CODE_TOOL_NAME in agent_tools else "")
+        + (
+            " For a collection widget, page once and reuse the rows. Saved jobs cannot call "
+            "records.read_table. Keep the complete script tool request under 63 KiB, "
+            "including files and private inputs. Test the declared feed in a trial. "
+            "Print preparation IDs, access_sha256 and record counts. If interrupted, check "
+            "run.inspect for widget_preparations. Compare the access digest and intended "
+            "proposal before calling cockpit.install directly. Prepare again if missing "
+            "or uncertain. Distinguish a sample from the full collection "
+            "and report only the counts actually submitted."
+            if {SANDBOX_RUN_CODE_TOOL_NAME, RUN_INSPECT_TOOL_NAME, *INSTALL_TOOL_NAMES}.issubset(
+                agent_tools
+            )
+            else ""
+        )
+        + (
+            " One exception to direct changes applies to requested private imports. "
+            "Save new rows as you collect them in the same script with "
+            "tools.call('records.write_table', {'table': name, 'rows': rows}). "
+            "Use stable keys and batches of at most 300 rows under 60 KiB encoded. "
+            "For Kindle highlights use kindle_highlights with book and quote fields. "
+            "Check saved counts and read back progress before resuming. Scratch files can expire."
+            if {SANDBOX_RUN_CODE_TOOL_NAME, *project_table_tools}.issubset(agent_tools)
+            else ""
+        )
         + (
             " For a highlight reel, submit the brief once to mcp.final_cut.highlight_reel. "
             "The paired Mac handles its configured footage catalog, editorial sequence and "

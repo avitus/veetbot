@@ -189,6 +189,39 @@ async def test_timeline_pages_within_the_inline_budget() -> None:
     assert "http.request-0 " not in _text(second)
 
 
+async def test_small_page_handles_escaped_failure_and_log_without_repeating_a_cursor() -> None:
+    from agent_core.domain.tool_output import content_bytes
+
+    _, factory = await memory_uow_factory()
+    await _failed_job_run(factory, "🧪" * 300)
+    async with factory() as uow:
+        for _ in range(3):
+            await uow.events.append(
+                NewEvent(
+                    session_id=SESSION_ID,
+                    run_id=RUN_ID,
+                    event_type="job.log",
+                    actor_type="jobs",
+                    actor_id=principal().principal_id,
+                    payload={"message": "🧪" * 300},
+                )
+            )
+    tool = RunInspectTool(factory, inline_output_bytes=1024)
+    cursor = 0
+    for _ in range(4):
+        result = await tool.execute(
+            {"operation": "run", "run_id": str(RUN_ID), "after_sequence": cursor}, _context()
+        )
+        assert result.structured and len(content_bytes(result.content)) <= 1024
+        assert result.output_trust is TrustLevel.EXTERNAL_UNTRUSTED
+        following = result.structured["next_after_sequence"]
+        if following is None:
+            return
+        assert following > cursor
+        cursor = following
+    raise AssertionError("Three log entries must finish in at most three pages.")
+
+
 async def test_foreign_or_unknown_runs_read_as_not_found() -> None:
     _, factory = await memory_uow_factory()
     await _failed_job_run(factory)

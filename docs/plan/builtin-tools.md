@@ -2106,8 +2106,8 @@ an immutable private proposal; `cockpit.install` (`publication`, conditionally
 idempotent) publishes its exact components after approval. Both require
 `cockpit.write`, `jobs.write`, `jobs.run` and `schedule.write`, are interactive
 owner-chat-only, run serially, and have a 660-second timeout and 64-KiB output
-limit. The install tool may be repeated with the same preparation IDs to resume
-pending publication. Preparation and job errors carry bounded untrusted repair
+limit. Pending installations continue automatically through placement and
+scheduling (ADR-0394). Preparation and job errors carry bounded untrusted repair
 feedback. See [the installation design](cockpit.md#one-approval-for-widget-installation-adr-0270).
 
 ## Platform diagnostics and code tools

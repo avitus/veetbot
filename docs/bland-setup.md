@@ -292,9 +292,27 @@ and installs/restarts the optional units. It then fails unless each enabled
 calling unit is still running without an automatic restart, so a unit that
 cannot start fails the release. The proxy includes its call route only when the
 active release enables ingress. Verify both units, HTTPS routing and release
-identity. During rollback, stop both calling units before switching releases;
-restart only units supported by the target release and restore its flags and
-proxy configuration.
+identity.
+
+### Roll back calling
+
+Stop both calling units before switching releases. If the target predates
+the outbound history check, keep `AGENT_CALL_ENABLED`,
+`AGENT_CALL_INGRESS_ENABLED` and `AGENT_CALL_NOTIFICATIONS_ENABLED` at zero
+in the applicable environments before starting that release. A rollback can
+restart services, and the older dispatcher ignores a recorded history denial.
+
+Before restoring calling, independently verify a successful read of outbound
+history for the configured account and originating number with the credentials
+the application and worker will actually use. Use the read-only list operation
+with a one-call limit and require a valid response. A retry timestamp, local
+call records and permission to submit calls do not establish read access.
+If verification fails or is unavailable, leave calling disabled and follow
+[the credential recovery steps](#recover-from-a-rejected-api-key). Never dial
+to test access. Keep uncertain reservations until separately reconciled.
+
+After the read succeeds, restore only the target's supported flags, units
+and proxy configuration. Confirm the worker advances its outbound scan.
 
 With an explicitly approved test recipient, verify one inbound call and one
 outbound call. Confirm the greeting, the truthful answer when asked about AI
@@ -311,6 +329,30 @@ content in affected sessions; it preserves original owner messages. Active runs
 must settle first. Other devices refresh their presentation on the next fetch.
 Provider retention, recordings, external exports and backup retention remain
 separate operational controls: local deletion does not claim deletion at Bland.
+
+### Recover from a rejected API key
+
+If Chat reports a rejected Bland key or the call worker logs
+`calling.credential_rejected`, check the configured account and number. The
+worker logs the first refusal in an outage and retries the read every minute.
+Local call reads can still succeed while the provider refuses access.
+
+1. Verify the key has call history and outbound access in the correct account.
+   If a replacement is needed, use the hidden prompt above with a fresh path.
+   Apply the service ownership, permissions and ACLs above. Update both
+   `BLAND_API_KEY_FILE` bindings together and restart the application processes
+   that load the key and the call worker during authorized maintenance.
+   Leave the separate webhook signing secret alone.
+2. Confirm a successful outbound scan. In the owner's `call_records` row with
+   kind `cursor` and key `outbound`, the `credential_rejected` flag clears and
+   the scan advances. A change to `retry_at` alone only proves an attempt.
+3. If an earlier dispatch is still uncertain, check Bland's history and active
+   queue for the same account and number. Match the invocation key against
+   `metadata.veetbot_request_id` and let the worker reconcile a matching result.
+   If nothing matches, obtain provider confirmation that no call is pending
+   or active before an operator releases that specific reservation under the
+   owner call lock. Preserve the original uncertain outcome. Never infer failure
+   from a missing callback or replay the request. A new call needs a new request.
 
 ### Recovery after a retention worker OOM
 

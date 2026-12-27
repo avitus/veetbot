@@ -3062,6 +3062,17 @@ parsed value. Every other status raises `ToolCallError` with `status`,
 `reason_code` and `retryable`. An uncaught exception prints a traceback to
 standard error and the script exits nonzero.
 
+For `job.manage` and `cockpit.prepare`, the exception also carries up to
+2,000 characters of untrusted repair feedback already available to the caller.
+The SDK checks the encoded request against its 63 KiB allowance before dispatch.
+The remaining 1 KiB of the frame is reserved for the relay.
+
+The execution client reads the next frame while a callback finishes so a
+timeout can still reach the caller if the sandbox exits during the call.
+After a timeout or lost connection following tool dispatch, the script tool
+points to the run for inspection. It neither repeats the call nor includes
+the inner result in the conversation.
+
 ### What a script can reach
 
 A script reaches a tool by its own name when the run pins it, whether the
@@ -3274,7 +3285,10 @@ schedules pin their agent version, so an existing chat keeps what it has.
   `web.search` calls, then issue direct `web.fetch` calls for the sources.
   The script tool's description gives the same guidance. Chat uses a script
   when computation is needed, such as paging through records to join two lists.
-  Sends, deletes and other changes stay direct. Chat can run a command from
+  For requested private imports, save new rows in small batches through
+  `records.write_table` in the collecting script while the data is available
+  ([ADR-0392](../adr/0392-private-kindle-imports.md)). Sends, deletes and
+  other changes stay direct. Chat can run a command from
   the script where the base instructions name `sandbox.run_command`. A change
   that needs approval holds the sandbox and reruns the script on resume.
   The script description warns that suspension discards the workspace.

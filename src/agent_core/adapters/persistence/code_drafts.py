@@ -21,9 +21,16 @@ from agent_core.domain.errors import ConflictError, NotFoundError
 class ProposalSweepGuard:
     """Serialize selection, external publication and settlement without a DB transaction."""
 
-    def __init__(self, engine: AsyncEngine | None) -> None:
+    def __init__(
+        self, engine: AsyncEngine | None, *, name: str = "veetbot:code-proposal-sweep"
+    ) -> None:
         self._engine = engine
+        self._name = name
         self._memory = asyncio.Lock()
+
+    def package_guard(self) -> ProposalSweepGuard:
+        """Keep Cockpit branch sweeps independent of the code proposal queue."""
+        return ProposalSweepGuard(self._engine, name="veetbot:cockpit-package-sweep")
 
     @asynccontextmanager
     async def hold(self) -> AsyncIterator[bool]:
@@ -38,7 +45,7 @@ class ProposalSweepGuard:
         # before pool reuse, or discard the connection if cleanup was interrupted.
         async with self._engine.connect() as connection:
             await connection.execution_options(isolation_level="AUTOCOMMIT")
-            key = {"key": "veetbot:code-proposal-sweep"}
+            key = {"key": self._name}
             try:
                 acquired = bool(
                     await connection.scalar(

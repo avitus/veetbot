@@ -346,3 +346,54 @@ async def test_a_run_that_completes_leaves_its_feeds_alone() -> None:
     )
     reading = await feeds.read(owner, "agent.garden", history=0)
     assert reading.current == good
+
+
+@pytest.mark.parametrize("grant", [False, True])
+async def test_trial_previews_only_declared_or_granted_feeds_without_publication(
+    grant: bool,
+) -> None:
+    from agent_core.domain.jobs import JobManifest
+
+    class Preview:
+        async def run(self, *args: Any, dispatch: Any, **kwargs: Any) -> JobResult:
+            results = []
+            for feed_id in ["agent.garden", "agent.second", "agent.other"]:
+                results.append(
+                    await dispatch(
+                        "feed.publish",
+                        {
+                            "feed_id": feed_id,
+                            "data": {"tasks": []},
+                            "schema": FEED_SCHEMA,
+                            "expected_interval_seconds": 86400,
+                        },
+                        feed_id,
+                    )
+                )
+            return JobResult(results, "", 3)
+
+    service, feeds, owner, _ = await _feed_job(frozenset({"agent.garden"}), Preview())
+    result = await service.trial(
+        principal=owner,
+        source="def main(inputs, job): pass",
+        manifest=JobManifest(
+            title="Daily",
+            calls=frozenset({"feed.publish"}),
+            feeds=frozenset({"agent.garden", "agent.second"}),
+        ),
+        inputs={},
+        run_id=RUN_ID,
+        lease_epoch=1,
+        model=service.http,
+        slug=record(owner).slug,
+        grant_id=UUID(int=2) if grant else None,
+    )
+    first, second, other = result.value
+    assert first["status"] == "succeeded" and first["result"]["preview"]
+    assert first["result"]["data"] == {"tasks": []}
+    if grant:
+        assert second["reason_code"] == "job.feed_refused"
+    else:
+        assert second["result"]["preview"]
+    assert other["reason_code"] == "job.feed_refused"
+    assert await feeds.list_feeds(owner) == []

@@ -364,6 +364,13 @@ from a collapsed pane. The briefing now starts with the three visible posts
 and excludes the collapsed content from its final request. A separate fixture
 checks that a partially visible row remains eligible as the pane scrolls.
 
+The W3/W4 briefing repair keeps timestamp labels out of article excerpts.
+In local Chromium fixtures on 2026-12-24, a feed containing only timestamp
+links previously reached the six-post threshold. It now stops with insufficient
+evidence and no scrolls. When post bodies arrived on the next read, the
+briefing verified the sample after one retry. Changing age labels on a post
+with an unusable or disappearing link took two extractions instead of four.
+
 ### Production diagnosis — 2026-10-18
 
 A read-only inspection of retained October 11–18 production records found 12

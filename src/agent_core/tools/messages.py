@@ -53,6 +53,17 @@ TOOL_MESSAGES: dict[str, str] = {
         "The 30-minute permission to place this call expired. A new owner request is needed."
     ),
     "bland.owner_request_superseded": "A newer owner message stopped the call before dispatch.",
+    "bland.credential_rejected": (
+        "The call was not placed. Bland rejected the API key. Ask the operator to restore "
+        "Bland access before requesting another call. Never share the key in chat."
+    ),
+    "bland.history_unavailable": (
+        "The call was not placed because Veetbot could not check Bland call history."
+    ),
+    "bland.previous_call_uncertain": (
+        "This call was not placed. An earlier call still has an unknown outcome. "
+        "Ask the operator to check Bland history and the active queue. Do not redial."
+    ),
     "bland.busy": "Another call is already active.",
     "bland.dispatch_rejected": "The call was not placed.",
     "bland.dispatch_interrupted": "The call was interrupted before it reached the provider.",
@@ -317,6 +328,16 @@ TOOL_MESSAGES: dict[str, str] = {
     "records.invalid_arguments": (
         "An argument has an invalid shape or value; check the observed time or window "
         "edge format and the component names."
+    ),
+    "sandbox.bridge_interrupted": (
+        "The script lost its connection after starting tool calls. Inspect the run before "
+        "repeating any work. Completed calls may have taken effect."
+    ),
+    "job.invalid_request": (
+        "Check the job diagnostic and correct the manifest, inputs or program before retrying."
+    ),
+    "cockpit.install_invalid": (
+        "Check the widget and collector diagnostics. Correct the proposal and prepare it again."
     ),
     "cockpit.not_found": (
         "No such Cockpit widget or feed. Call cockpit.read with list_widgets or list_feeds."
