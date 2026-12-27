@@ -8,7 +8,7 @@ from sqlalchemy import delete, insert, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from agent_core.adapters.memory.transactions import MemoryTransaction
+from agent_core.adapters.memory.transactions import MemoryTransaction, owner_guard
 from agent_core.adapters.persistence.sqlalchemy_models import JobRecordRow
 from agent_core.domain.agents import Principal
 from agent_core.domain.errors import ConflictError, NotFoundError
@@ -30,12 +30,12 @@ def _next(record: JobRecord, expected_version: int | None) -> None:
 class InMemoryJobStore:
     def __init__(self, transaction: MemoryTransaction | None = None) -> None:
         self._records: dict[tuple[str, str, str], JobRecord] = {}
-        self._transaction = transaction or MemoryTransaction()
+        self._transaction = transaction
 
     async def get(self, principal: Principal, slug: str, *, lock: bool = False) -> JobRecord:
         """Read an owned job or report that it does not exist."""
         scope = (principal.tenant_id, principal.principal_id)
-        async with self._transaction.owner(scope) if lock else nullcontext():
+        async with owner_guard(self._transaction, scope) if lock else nullcontext():
             value = self._records.get((principal.tenant_id, principal.principal_id, slug))
             if value is None:
                 raise NotFoundError("Job not found.")
@@ -53,7 +53,7 @@ class InMemoryJobStore:
         """Create or replace an owned job using the expected persisted version."""
         _next(record, expected_version)
         key = (record.tenant_id, record.principal_id, record.slug)
-        async with self._transaction.owner((record.tenant_id, record.principal_id)):
+        async with owner_guard(self._transaction, (record.tenant_id, record.principal_id)):
             previous = self._records.get(key)
             if (None if previous is None else previous.version) != expected_version:
                 raise _conflict()
@@ -62,7 +62,7 @@ class InMemoryJobStore:
 
     async def erase_principal(self, principal: Principal) -> int:
         """Remove only the selected owner's saved jobs."""
-        async with self._transaction.owner((principal.tenant_id, principal.principal_id)):
+        async with owner_guard(self._transaction, (principal.tenant_id, principal.principal_id)):
             keys = [
                 key
                 for key in self._records

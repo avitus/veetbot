@@ -274,7 +274,11 @@ write_stub docker '
     elif [[ "${*: -1}" == *"FROM cockpit_commit_outbox"* ]]; then
       [[ -f "$VEETBOT_TEST_SERVICES_STOPPED" ]]
       [[ "${*: -1}" == *collector_revision* && "${*: -1}" == *process_events* ]]
-      printf "%s\n" "${VEETBOT_TEST_PENDING_WIDGETS:-0}"
+      if [[ "${*: -1}" == *cockpit.install.pending* && "${*: -1}" == *:finished* ]]; then
+        printf "%s\n" "$(( ${VEETBOT_TEST_PENDING_WIDGETS:-0} + ${VEETBOT_TEST_PENDING_INSTALLS:-0} ))"
+      else
+        printf "%s\n" "${VEETBOT_TEST_PENDING_WIDGETS:-0}"
+      fi
     elif [[ "${*: -1}" == *"FROM tool_invocations"* ]]; then
       [[ -f "$VEETBOT_TEST_SERVICES_STOPPED" ]]
       [[ "${*: -1}" == *bridge_approval* && "${*: -1}" == *bridge_replay* ]]
@@ -386,6 +390,9 @@ elif [[ "$program" == *EXPECTED_REVISION* ]]; then
   printf '%s\n' "${VEETBOT_TEST_TARGET_SCHEMA_COMPATIBILITY:-compatible}"
 elif [[ "$program" == *package_guard* ]]; then
   [[ "${VEETBOT_TEST_WIDGET_SUPPORT:-0}" == 1 ]]
+  if [[ "$program" == *resume_pending* ]]; then
+    [[ "${VEETBOT_TEST_INSTALL_SUPPORT:-1}" == 1 ]]
+  fi
 elif [[ "$program" == *bridge_replay* ]]; then
   printf '%s\n' "${VEETBOT_TEST_BRIDGE_COMPATIBILITY:-incompatible}"
 elif [[ "$program" == *DIRECT_MESSAGES* ]]; then
@@ -764,6 +771,17 @@ done
 [[ ! -f "$SERVICES_STOPPED" ]]
 rm -f -- "$FAIL_MARKER"
 reset_release_fixture
+: >"$LOG_FILE"
+
+# Activation removed the outbox row, but maintenance still owns a continuation.
+if VEETBOT_TEST_PENDING_INSTALLS=1 VEETBOT_TEST_WIDGET_SUPPORT=1 VEETBOT_TEST_INSTALL_SUPPORT=0 \
+  run_rollback >"$TEST_ROOT/install.out" 2>&1; then
+  echo "Rollback accepted a worker without installation recovery" >&2
+  exit 1
+fi
+grep -Fq "collector checks" "$TEST_ROOT/install.out"
+[[ ! -f "$SERVICES_STOPPED" ]]
+[[ "$(basename "$(readlink -f "$DEPLOY_ROOT/current")")" == "$PREVIOUS_ID" ]]
 : >"$LOG_FILE"
 
 # Neither direction may give a pending widget to a worker without collector checks.

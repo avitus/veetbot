@@ -1585,6 +1585,8 @@ hidden run. Individual mutation tools retain their existing rules.
 
 A pending installation returns its stage, `complete: false` and
 `automatic_resume: true`. The chat can report pending and stop polling.
+Include this guidance only for agents with `cockpit.install`. Instructions
+for repairing a missing tile require both layout reads and configuration.
 Maintenance consumes only explicit pending events for this owner, after the
 job and widget outboxes run. It resumes the exact approved proposal after
 each commit, rechecks current permissions and constraints, and records the

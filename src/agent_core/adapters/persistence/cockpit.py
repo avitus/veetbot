@@ -22,7 +22,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import aliased
 
-from agent_core.adapters.memory.transactions import MemoryTransaction
+from agent_core.adapters.memory.transactions import MemoryTransaction, owner_guard
 from agent_core.adapters.persistence.sqlalchemy_models import (
     CockpitCommitOutboxRow,
     CockpitEventRow,
@@ -105,7 +105,7 @@ def _without(layout: Layout, slug: str, updated_at: datetime) -> Layout | None:
 
 class InMemoryWidgetStore:
     def __init__(self, transaction: MemoryTransaction | None = None) -> None:
-        self._transaction = transaction or MemoryTransaction()
+        self._transaction = transaction
         self._widgets: dict[Owner, dict[str, Widget]] = {}
         self._revisions: dict[Owner, dict[UUID, WidgetRevision]] = {}
         self._settings: dict[Owner, dict[str, WidgetSettings]] = {}
@@ -126,7 +126,7 @@ class InMemoryWidgetStore:
 
     async def create_widget(self, widget: Widget) -> Widget:
         scope = (widget.tenant_id, widget.principal_id)
-        async with self._transaction.owner(scope), self._lock:
+        async with owner_guard(self._transaction, scope), self._lock:
             owned = self._widgets.setdefault(scope, {})
             if widget.slug in owned:
                 raise ConflictError(f"widget {widget.slug} exists", reason="widget_exists")
@@ -135,7 +135,7 @@ class InMemoryWidgetStore:
 
     async def get_widget(self, principal: Principal, slug: str, *, lock: bool = False) -> Widget:
         # A locked read and the collector check share one reentrant owner lock.
-        guard = self._transaction.owner(_owner(principal)) if lock else nullcontext()
+        guard = owner_guard(self._transaction, _owner(principal)) if lock else nullcontext()
         async with guard, self._lock:
             return self._widget(principal, slug)
 
@@ -193,7 +193,7 @@ class InMemoryWidgetStore:
         commit_sha: str | None = None,
         diagnostics: Sequence[BuildDiagnostic] = (),
     ) -> WidgetRevision:
-        async with self._transaction.owner(_owner(principal)), self._lock:
+        async with owner_guard(self._transaction, _owner(principal)), self._lock:
             stored = self._revision(principal, revision_id)
             if stored.state is not expected:
                 raise ConflictError(
@@ -216,7 +216,7 @@ class InMemoryWidgetStore:
     async def activate(
         self, principal: Principal, slug: str, revision_id: UUID, *, updated_at: datetime
     ) -> Widget:
-        async with self._transaction.owner(_owner(principal)), self._lock:
+        async with owner_guard(self._transaction, _owner(principal)), self._lock:
             widget = self._widget(principal, slug)
             target = self._revision(principal, revision_id)
             if target.slug != slug:
@@ -247,7 +247,7 @@ class InMemoryWidgetStore:
     async def mark_deleted(
         self, principal: Principal, slug: str, *, updated_at: datetime
     ) -> Widget:
-        async with self._transaction.owner(_owner(principal)), self._lock:
+        async with owner_guard(self._transaction, _owner(principal)), self._lock:
             deleted = self._widget(principal, slug).model_copy(
                 update={"state": WidgetState.DELETED, "updated_at": updated_at}
             )
@@ -283,7 +283,7 @@ class InMemoryWidgetStore:
 
     async def put_layout(self, layout: Layout, *, expected_revision: int | None) -> Layout:
         scope = (layout.tenant_id, layout.principal_id)
-        async with self._transaction.owner(scope), self._lock:
+        async with owner_guard(self._transaction, scope), self._lock:
             owned = self._layouts.setdefault(scope, {})
             current = owned.get(layout.device_class)
             current_revision = None if current is None else current.revision
@@ -297,12 +297,13 @@ class InMemoryWidgetStore:
                 else:
                     owned[layout.device_class] = current
 
-            self._transaction.remember(undo)
+            if self._transaction is not None:
+                self._transaction.remember(undo)
             owned[layout.device_class] = stored
             return stored
 
     async def erase_principal(self, principal: Principal) -> int:
-        async with self._transaction.owner(_owner(principal)), self._lock:
+        async with owner_guard(self._transaction, _owner(principal)), self._lock:
             owner = _owner(principal)
             removed = 0
             for table in (self._widgets, self._revisions, self._settings, self._layouts):
@@ -574,7 +575,7 @@ class InMemoryFeedStore:
 
 class InMemoryCockpitEventLog:
     def __init__(self, transaction: MemoryTransaction | None = None) -> None:
-        self._transaction = transaction or MemoryTransaction()
+        self._transaction = transaction
         self._events: list[CockpitEvent] = []
         self._sequence = itertools.count(1)
         self._lock = asyncio.Lock()
@@ -600,7 +601,10 @@ class InMemoryCockpitEventLog:
                 subject=subject,
                 occurred_at=occurred_at,
             )
-            self._transaction.append(self._events, event)
+            if self._transaction is None:
+                self._events.append(event)
+            else:
+                self._transaction.append(self._events, event)
             return event
 
     async def after(self, principal: Principal, *, sequence: int, limit: int) -> list[CockpitEvent]:

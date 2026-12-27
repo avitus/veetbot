@@ -170,9 +170,15 @@ class JobScheduleCreateTool(CockpitScheduleCreateTool):
             )
             if mark_effect_sent is not None:
                 await mark_effect_sent()
-            record = await self._service.create(
-                principal, definition, request_key, installation=installation
-            )
+            if installation is None:
+                record = await self._service.create(principal, definition, request_key)
+            else:
+                # Only the local scheduler can join this placement transaction.
+                if not isinstance(self._service, ScheduleService):
+                    raise ValueError("Installation requires the local schedule service.")
+                record = await self._service.create(
+                    principal, definition, request_key, installation=installation
+                )
             schedule = record.schedule
             body = {
                 "schedule_id": str(schedule.id),

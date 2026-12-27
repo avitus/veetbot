@@ -925,8 +925,8 @@ class InMemoryEventRepository:
 class InMemoryProcessEventRepository:
     def __init__(self, transaction: MemoryTransaction | None = None) -> None:
         self._events: MutableMapping[str, ProcessEvent] = (
-            transaction or MemoryTransaction()
-        ).mapping()
+            transaction.mapping() if transaction is not None else {}
+        )
         self._lock = asyncio.Lock()
 
     async def append(self, event: ProcessEvent) -> ProcessEvent:

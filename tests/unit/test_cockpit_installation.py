@@ -1455,3 +1455,16 @@ async def test_placement_interruption_rolls_back_new_schedule_and_layout(
             )
         assert await installer.resume_pending(owner) == 1
         assert not (await app.schedules.list(owner, 10, None)).items
+
+
+async def test_installation_guidance_tracks_available_tools() -> None:
+    from agent_core.bootstrap import DEFAULT_AGENT_INSTRUCTIONS
+
+    assert "Pending installs" not in DEFAULT_AGENT_INSTRUCTIONS
+    assert "check get_layouts" not in DEFAULT_AGENT_INSTRUCTIONS
+    async with prepared(job=False, change=sized_widget) as (app, _, invocation, _, _):
+        run = await app.runs.get(invocation.run_id)
+        async with app.uow_factory() as uow:
+            agent = await uow.agents.get_version(run.agent_id, run.agent_version)
+        assert "Pending installs continue automatically" in agent.instructions
+        assert "check get_layouts" not in agent.instructions

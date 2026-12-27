@@ -8,7 +8,6 @@ from datetime import datetime
 from typing import Any, Literal, Protocol
 from uuid import UUID
 
-from agent_core.application.cockpit_installation import WidgetScheduleCreation
 from agent_core.domain.agents import Principal
 from agent_core.domain.approvals import ApprovalResolutionType
 from agent_core.domain.browser import (
@@ -375,8 +374,6 @@ class ScheduleService(Protocol):
         principal: Principal,
         definition: ScheduleDefinition,
         idempotency_key: str,
-        *,
-        installation: WidgetScheduleCreation | None = None,
     ) -> ScheduleRecord: ...
 
     async def get(self, principal: Principal, schedule_id: UUID) -> ScheduleRecord: ...

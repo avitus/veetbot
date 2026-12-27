@@ -1516,9 +1516,7 @@ DEFAULT_AGENT_INSTRUCTIONS = (
     "widget and collector before calling cockpit.install for one final summarized approval. "
     "Do not publish components or request new job access separately while preparing. Use "
     "offline trials or existing grants, then include all new access and the schedule "
-    "in the proposal. Pending installs continue automatically. Do not poll or claim completion. "
-    "For an existing live widget missing from a requested dashboard, check get_layouts and "
-    "use cockpit.configure to append it at a supported size, preserving other placements."
+    "in the proposal."
 )
 # ADR-0342: appended only while the agent has the script tool, so an agent
 # without it keeps exactly the instructions above.
@@ -8061,6 +8059,17 @@ async def build(
             "approval. Use records.read_table to find existing catalogs or read back saved rows. "
             "Verify the write before reporting counts. Keep missing source fields unknown."
             if set(project_table_tools).issubset(agent_tools)
+            else ""
+        )
+        + (
+            " Pending installs continue automatically. Do not poll or claim completion."
+            if "cockpit.install" in agent_tools
+            else ""
+        )
+        + (
+            " For a live widget missing from a requested dashboard, check get_layouts and "
+            "use cockpit.configure to append it at a supported size, preserving other placements."
+            if {"cockpit.read", "cockpit.configure"}.issubset(agent_tools)
             else ""
         )
         + (CODE_MODE_AGENT_INSTRUCTIONS if SANDBOX_RUN_CODE_TOOL_NAME in agent_tools else "")

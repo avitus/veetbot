@@ -4,7 +4,14 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import AsyncIterator, Callable, Iterator, MutableMapping
-from contextlib import asynccontextmanager
+from contextlib import AbstractAsyncContextManager, asynccontextmanager, nullcontext
+
+
+def owner_guard(
+    transaction: MemoryTransaction | None, scope: tuple[str, str]
+) -> AbstractAsyncContextManager[None]:
+    """Join the composition's owner lock when the store belongs to a unit of work."""
+    return transaction.owner(scope) if transaction is not None else nullcontext()
 
 
 class _OwnerLock:

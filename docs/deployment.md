@@ -1617,9 +1617,12 @@ Do not clear markers, repeat approved actions, or assume that switching back
 can repair decisions an older worker already left unsettled.
 
 Before starting either the target or the fallback, the block also refuses
-a worker without the Cockpit collector check while a dependent widget is
-queued. Use a release that checks the collector and serializes package
-sweeps to settle those entries first. Keep incompatible maintenance workers
+a worker without the Cockpit collector check and installation recovery
+while a dependent widget is queued or an approved installation is unfinished.
+Activation removes the publication row before the first refresh and placement
+commit. The probe checks pending events without their matching completion
+keys separately, including foreground retries. Use a compatible release to
+settle those entries first. Keep incompatible maintenance workers
 stopped during the transition. A matching schema cannot protect a pending
 publication, and switching back cannot undo a public branch commit.
 
@@ -2291,27 +2294,35 @@ rollback_query() (
 # Run with all writers stopped, including on the failure path where errexit is off.
 check_collector_handoffs() {
   local release_path="$1" pending
-  pending="$(rollback_query "SELECT count(*) FROM cockpit_commit_outbox o
+  pending="$(rollback_query "SELECT (SELECT count(*) FROM cockpit_commit_outbox o
     JOIN process_events e ON e.event_type = 'cockpit.revision'
       AND e.payload->>'tenant_id' = o.tenant_id
       AND e.payload->>'principal_id' = o.principal_id
       AND e.payload->>'revision_id' = o.revision_id::text
-    WHERE o.package_kind = 'widget' AND e.payload ? 'collector_revision';")" || {
-    echo "Cannot check pending collector-dependent widgets." >&2; return 1;
+    WHERE o.package_kind = 'widget' AND e.payload ? 'collector_revision')
+    + (SELECT count(*) FROM process_events p
+       WHERE p.event_type = 'cockpit.install.pending' AND NOT EXISTS (
+         SELECT 1 FROM process_events f
+         WHERE f.derivation_key = p.derivation_key || ':finished'));")" || {
+    echo "Cannot check pending widgets and installation handoffs." >&2; return 1;
   }
   case "$pending" in
     0) return 0 ;;
     '' | *[!0-9]*) echo "Unknown widget handoff count." >&2; return 1 ;;
   esac
   (cd "$release_path" && timeout --kill-after=5s 30s "$release_path/.venv/bin/python" -I - <<'PYTHON'
-from agent_core.application import cockpit
 from agent_core.adapters.persistence.code_drafts import ProposalSweepGuard
+from agent_core.application import cockpit
+from agent_core.application.cockpit_installation import WidgetScheduleCreation
+from agent_core.tools.cockpit_installation import CockpitInstallTool
 
 if not (callable(getattr(cockpit, "_can_publish", None))
-        and callable(getattr(ProposalSweepGuard, "package_guard", None))):
-    raise SystemExit("Drain collector-dependent widgets on a compatible release first.")
+        and callable(getattr(ProposalSweepGuard, "package_guard", None))
+        and callable(getattr(CockpitInstallTool, "resume_pending", None))
+        and callable(WidgetScheduleCreation)):
+    raise SystemExit("Drain pending widget installations on a compatible release first.")
 PYTHON
-  ) || { echo "Refusing a worker without verified collector checks." >&2; return 1; }
+  ) || { echo "Refusing a worker without verified collector checks and installation recovery." >&2; return 1; }
 }
 
 check_script_handoffs() {

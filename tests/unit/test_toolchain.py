@@ -719,6 +719,12 @@ def test_manual_rollback_checks_pending_collector_widgets_before_either_switch()
     assert "check_collector_handoffs()" in manual
     assert "FROM cockpit_commit_outbox" in manual
     assert "collector_revision" in manual
+    guard = manual.split("check_collector_handoffs() {", 1)[1].split("check_script_handoffs()", 1)[
+        0
+    ]
+    assert "cockpit.install.pending" in guard
+    assert "NOT EXISTS" in guard and "p.derivation_key || ':finished'" in guard
+    assert "resume_pending" in guard and "WidgetScheduleCreation" in guard
     for target, pointer in (("target", "app_next"), ("previous_target", "app_restore")):
         probe = manual.index(f'check_collector_handoffs "${target}"')
         switch = manual.index(f'mv -Tf "${pointer}" /opt/veetbot/current')
