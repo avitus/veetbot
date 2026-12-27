@@ -20,12 +20,188 @@ from agent_core.domain.messages import FakeModelScript, ScriptedTurn
 from agent_core.domain.runs import RunStatus
 from agent_core.runtime.browser_workflows import _definition
 from tests.unit.test_browser_composition import PROFILE_ID, seed_browser_authority
+from tests.unit.test_browser_workflow_branches import branch_catalog
 from tests.unit.test_browser_workflow_expected_row import EXPECTED
 from tests.unit.test_browser_workflow_extraction import EXTRACT
 from tests.unit.test_browser_workflow_extraction_readiness import WAIT
 from tests.unit.test_browser_workflow_row_branches import RowProvider, row_branch_catalog
 from tests.unit.test_browser_workflows import CATALOG
 from tests.unit.test_config import base_environment
+
+
+def test_extraction_branch_recheck_binds_only_when_enabled() -> None:
+    recipe = branch_catalog()["recipes"][0]
+    step: dict[str, Any] = deepcopy(EXTRACT)
+    recipe["steps"][2] = step
+    legacy = _definition(BrowserWorkflowRecipe.model_validate(recipe))
+    step["recheck_branch"] = False
+    assert _definition(BrowserWorkflowRecipe.model_validate(recipe)) == legacy
+    step["recheck_branch"] = True
+    assert _definition(BrowserWorkflowRecipe.model_validate(recipe)) != legacy
+
+
+@pytest.mark.parametrize("value", [None, 1, "true", 0])
+def test_extraction_branch_recheck_requires_a_boolean(value: Any) -> None:
+    with pytest.raises(ValidationError):
+        BrowserWorkflowStep.model_validate({**EXTRACT, "recheck_branch": value})
+
+
+@pytest.mark.parametrize("mode", ["sequential", "typed", "unreachable", "mixed", "row_branch"])
+def test_extraction_branch_recheck_requires_direct_observe_branches(mode: str) -> None:
+    recipe = branch_catalog()["recipes"][0]
+    if mode == "sequential":
+        recipe = deepcopy(CATALOG["recipes"][0])
+    elif mode == "typed":
+        recipe["steps"][1]["postcondition"]["evidence"] = {
+            "kind": "row",
+            "collection_kind": "table",
+            "fields": EXPECTED,
+        }
+    elif mode == "unreachable":
+        recipe["steps"][1]["branches"]["failed"] = 3
+    elif mode == "mixed":
+        recipe["steps"].insert(2, {"kind": "observe"})
+    else:
+        recipe = row_branch_catalog(action=True)["recipes"][0]
+    step: dict[str, Any] = deepcopy(EXTRACT)
+    recipe["steps"][-1] = step
+    BrowserWorkflowRecipe.model_validate(recipe)
+    step["recheck_branch"] = True
+    with pytest.raises(ValidationError):
+        BrowserWorkflowRecipe.model_validate(recipe)
+
+
+@pytest.mark.parametrize(
+    "mode,status,requests",
+    [
+        ("held", "verified", 1),
+        ("held_failed", "verified", 1),
+        ("legacy", "verified", 1),
+        ("changed_before", "unverified", 0),
+        ("changed_result", "unverified", 1),
+        ("changed_failed", "unverified", 1),
+        ("missing", "unverified", 1),
+        ("conflict", "unverified", 1),
+        ("duplicate", "unverified", 1),
+        ("clipped", "unverified", 1),
+        ("no_coverage", "unverified", 1),
+        ("forged", "unverified", 1),
+        ("readiness_failure", "observed_failure", 1),
+        ("recover_held", "verified", 2),
+        ("recover_before", "unverified", 1),
+        ("recover_result", "unverified", 2),
+    ],
+)
+async def test_extraction_branch_must_hold_on_each_read(
+    monkeypatch: pytest.MonkeyPatch, mode: str, status: str, requests: int
+) -> None:
+    catalog = branch_catalog()
+    steps = catalog["recipes"][0]["steps"]
+    # Both alternatives can lead to the same extraction. The outcome still matters.
+    steps[1]["branches"] = {"satisfied": 2, "failed": 2}
+    steps[2] = {
+        **EXTRACT,
+        "recheck_branch": mode != "legacy",
+        "wait_before_extract": WAIT,
+        "recheck_readiness": True,
+        "retry_stale": True,
+    }
+    monkeypatch.setattr(
+        bootstrap,
+        "load_config_document",
+        lambda settings, path: (
+            catalog
+            if path == "runtime/browser-workflows.yaml"
+            else load_config_document(settings, path)
+        ),
+    )
+    retry = mode.startswith("recover_")
+    failed = mode.endswith("_failed")
+    selected = "Report closed" if failed else "Report ready"
+
+    def marked(observation: BrowserObservation, marker: str, *, result: bool) -> BrowserObservation:
+        readiness = (
+            "Report unavailable" if result and mode == "readiness_failure" else "Report loaded"
+        )
+        text = f"{readiness}\n{marker}"
+        coverage = BrowserTextCoverage(
+            scanned_nodes=2,
+            scanned_text_characters=len(text),
+            text_limit_reached=result and mode == "clipped",
+        )
+        return observation.model_copy(
+            update={
+                "text": text,
+                "text_coverage": None if result and mode == "no_coverage" else coverage,
+            }
+        )
+
+    class Provider(RowProvider):
+        async def observe(self) -> BrowserObservation:
+            self.observation_count += 1
+            changed = (mode == "changed_before" and self.observation_count == 2) or (
+                mode == "recover_before" and self.observation_count == 3
+            )
+            observed = self._observation("https://example.org/account").model_copy(
+                update={"revision": f"read-{self.observation_count}"}
+            )
+            return marked(observed, "Report closed" if changed else selected, result=False)
+
+        async def extract(self, request: BrowserExtractionRequest) -> BrowserObservation:
+            if retry and not self.requests:
+                self.requests.append(request)
+                raise BrowserProviderError("tool.browser.page_changed", retryable=False)
+            marker = {
+                "legacy": "Report closed",
+                "changed_result": "Report closed",
+                "recover_result": "Report closed",
+                "changed_failed": "Report ready",
+                "missing": "Pending",
+                "conflict": "Report ready\nReport closed",
+                "duplicate": "Report ready\nReport ready",
+                "forged": "Report closed",
+            }.get(mode, selected)
+            result = marked(await super().extract(request), marker, result=True)
+            if mode == "forged":
+                return result.model_copy(
+                    update={
+                        "condition": BrowserConditionResult(
+                            status="satisfied", observations=1, elapsed_ms=0
+                        )
+                    }
+                )
+            return result
+
+    provider = Provider("ready")
+    async with bootstrap.build(
+        settings=load_settings({**base_environment(), "SANDBOX_MECHANISM": "fake"}),
+        script=FakeModelScript(turns=[ScriptedTurn(text="Reported the observed result.")]),
+        enabled_tools=["browser.navigate", "browser.observe", "browser.act"],
+        browser_provider_override=provider,
+    ) as app:
+        await seed_browser_authority(app)
+        session = await app.services.sessions.create(
+            app.principal, "general", {}, browser_profile_id=PROFILE_ID
+        )
+        run_id = await app.runs.submit("Read my saved report.", session.id)
+        assert (await app.runs.wait_terminal(run_id)).status is RunStatus.COMPLETED
+        async with app.uow_factory() as uow:
+            saved = await uow.checkpoints.latest(run_id)
+        assert saved is not None
+        state = saved.working_state["browser_workflow"]
+        assert state["status"] == status
+        assert state["completed_steps"] == (3 if status == "verified" else 2)
+        assert state["last_branch"] == {
+            "step": 1,
+            "status": "failed" if failed else "satisfied",
+            "next_step": 2,
+        }
+        assert saved.working_state["browser_workflow_report_only"]
+        assert state["calls"] == 3 + int(retry) + requests
+        assert not await app.approvals.list_pending(run_id=run_id)
+    assert provider.observation_count == 2 + int(retry)
+    assert [r.expected_revision for r in provider.requests] == ["read-2", "read-3"][:requests]
+    assert not provider.actions
 
 
 def test_recheck_binds_only_when_enabled() -> None:

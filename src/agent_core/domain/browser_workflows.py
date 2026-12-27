@@ -94,6 +94,7 @@ class BrowserWorkflowStep(BaseModel):
                 "retry_stale",
                 "wait_before_extract",
                 "recheck_readiness",
+                "recheck_branch",
                 "expected_row",
                 "failure_row",
                 "branches",
@@ -241,7 +242,7 @@ class BrowserWorkflowRecipe(BaseModel):
             if step.recheck_branch:
                 sources = self.branch_sources(index)
                 if not sources:
-                    raise ValueError("branch rechecks require a reachable action")
+                    raise ValueError("branch rechecks require a reachable step")
                 for source in sources:
                     read = self.steps[source]
                     if read.kind != "observe" or read.branches is None:

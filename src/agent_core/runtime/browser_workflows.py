@@ -660,6 +660,18 @@ class BrowserWorkflowRunner:
                         {"wait_for": _condition(step.postcondition)},
                     )
                     continue
+                target_window = state["phase"] in {"before_region", "before_action"}
+                # Both the revision read and the rows must still belong to the
+                # selected branch, including after a stale extraction retry.
+                if (
+                    step.recheck_branch
+                    and (target_window or step.kind == "extract")
+                    and not _branch_still_matches(
+                        recipe, step_index, state.get("last_branch"), observed
+                    )
+                ):
+                    await self._stop(context, state, "unverified")
+                    return None
                 if state["phase"] in {"before_ready", "before_extract"}:
                     readiness = (
                         step.precondition
@@ -709,16 +721,6 @@ class BrowserWorkflowRunner:
                         },
                     )
                     continue
-                target_window = state["phase"] in {"before_region", "before_action"}
-                if (
-                    target_window
-                    and step.recheck_branch
-                    and not _branch_still_matches(
-                        recipe, step_index, state.get("last_branch"), observed
-                    )
-                ):
-                    await self._stop(context, state, "unverified")
-                    return None
                 if target_window and destination is not None:
                     asked = next(
                         (

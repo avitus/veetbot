@@ -1,3 +1,5 @@
+# ADR-0398: Reviewed extractions can recheck their incoming observe branch
+# before requesting and accepting rows. No deployed recipe, authority or gate moves.
 # ADR-0395: Reviewed actions can recheck the focused region before selecting
 # controls or continuing discovery. No deployed recipe, authority or gate moves.
 # ADR-0391: Reviewed actions can require the selected observe branch to hold

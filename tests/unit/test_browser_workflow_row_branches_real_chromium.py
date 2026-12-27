@@ -52,6 +52,13 @@ from tests.unit.test_config import base_environment
         ("RecheckFailed", True, False, "observed_failure"),
         ("RecheckConflict", True, False, "unverified"),
         ("RecheckShadow", True, False, "unverified"),
+        ("BranchHeld", True, False, "verified"),
+        ("BranchHeld", True, True, "verified"),
+        ("BranchBefore", True, False, "unverified"),
+        ("BranchResult", True, False, "unverified"),
+        ("BranchRetryBefore", True, False, "unverified"),
+        ("BranchRetryResult", True, False, "unverified"),
+        ("BranchRetryHeld", True, False, "verified"),
     ],
 )
 async def test_typed_row_branch_skips_or_approves_exactly_one_effect(
@@ -63,9 +70,11 @@ async def test_typed_row_branch_skips_or_approves_exactly_one_effect(
 ) -> None:
     effects: list[bool] = []
     keyed = initial in {"Distinct", "Repeated", "ShadowRepeated", "Partial"}
-    shadow = initial in {"Shadow", "ShadowRepeated", "RecheckShadow"}
+    guarded = initial.startswith("Branch")
+    retry = initial.startswith("BranchRetry")
+    shadow = initial in {"Shadow", "ShadowRepeated", "RecheckShadow"} or retry
     recheck = initial.startswith("Recheck")
-    if recheck:
+    if recheck or guarded:
         items = ["Closed"]
     elif keyed:
         items = ["Closed", "Other"]
@@ -84,6 +93,7 @@ async def test_typed_row_branch_skips_or_approves_exactly_one_effect(
         del request
         return html(
             '<div id="host"></div><p id="state">Pending</p>'
+            '<p id="account">Account A</p>'
             '<p id="loaded">Loaded</p>'
             '<button id="open">Open activity</button>',
             script="const host = document.querySelector('#host'); const root = "
@@ -132,6 +142,24 @@ async def test_typed_row_branch_skips_or_approves_exactly_one_effect(
         recipe["origin"] = site.origin
         recipe["steps"][0]["url"] = site.url("/account")
         recipe["steps"][2]["role"] = "button"
+        if guarded:
+            recipe["steps"][1].update(
+                recheck_branch=True,
+                retry_stale=retry,
+                branches={"satisfied": 4, "failed": 3},
+            )
+            recipe["steps"].insert(
+                1,
+                {
+                    "kind": "observe",
+                    "postcondition": {
+                        "evidence": {"kind": "text", "text": "Account A"},
+                        "failure_evidence": {"kind": "text", "text": "Account B"},
+                        "timeout_ms": 0,
+                    },
+                    "branches": {"satisfied": 2, "failed": 4},
+                },
+            )
         if initial == "Skip":
             from copy import deepcopy
 
@@ -151,6 +179,13 @@ async def test_typed_row_branch_skips_or_approves_exactly_one_effect(
         class Provider(FakeBrowserProvider):
             requests: list[BrowserExtractionRequest]
 
+            async def switch_account(self) -> None:
+                await (
+                    runtime._current_page()
+                    .locator("#account")
+                    .evaluate("node => node.textContent = 'Account B'")
+                )
+
             async def navigate(self, url: str) -> BrowserObservation:
                 self.navigations.append(url)
                 return await runtime.navigate(url)
@@ -158,6 +193,8 @@ async def test_typed_row_branch_skips_or_approves_exactly_one_effect(
             async def observe(self) -> BrowserObservation:
                 self.observation_count += 1
                 result = await runtime.observe()
+                if initial == "BranchBefore" and self.observation_count == 1:
+                    await self.switch_account()
                 if initial == "Changed":
                     await (
                         runtime._current_page()
@@ -168,6 +205,13 @@ async def test_typed_row_branch_skips_or_approves_exactly_one_effect(
 
             async def extract(self, request: BrowserExtractionRequest) -> BrowserObservation:
                 self.requests.append(request)
+                if retry and len(self.requests) == 1:
+                    if initial == "BranchRetryBefore":
+                        await self.switch_account()
+                    # Retire the revision to force a real stale extraction.
+                    await runtime.observe()
+                elif guarded and initial.endswith("Result"):
+                    await self.switch_account()
                 if recheck and initial != "RecheckReady":
                     marker = {
                         "RecheckFailed": "Unavailable",
@@ -229,7 +273,14 @@ async def test_typed_row_branch_skips_or_approves_exactly_one_effect(
             )
             run_id = await app.runs.submit("Read my saved report.", session.id)
             approvals = await app.approvals.list_pending(run_id=run_id)
-            needs_action = initial in {"Closed", "Skip", "Distinct", "RecheckReady"}
+            needs_action = initial in {
+                "Closed",
+                "Skip",
+                "Distinct",
+                "RecheckReady",
+                "BranchHeld",
+                "BranchRetryHeld",
+            }
             assert len(approvals) == int(needs_action)
             assert not effects and not provider.actions
             if needs_action:
@@ -237,13 +288,14 @@ async def test_typed_row_branch_skips_or_approves_exactly_one_effect(
                     paused = await uow.checkpoints.latest(run_id)
                 assert paused is not None
                 state = paused.working_state["browser_workflow"]
-                destination = 3 if initial == "Skip" else 2
+                destination = 3 if initial == "Skip" or guarded else 2
                 assert state["last_branch"] == {
-                    "step": 1,
+                    "step": 2 if guarded else 1,
                     "status": "satisfied" if initial == "Skip" else "failed",
                     "next_step": destination,
                 }
-                assert state["completed_steps"] == 2 and state["next_step"] == destination
+                assert state["completed_steps"] == 2 + int(guarded)
+                assert state["next_step"] == destination
                 await app.approvals.resolve(approvals[0].id, ApprovalResolutionType.APPROVE_ONCE)
             result = await app.runs.wait_terminal(run_id)
             assert result.status is RunStatus.COMPLETED
@@ -252,6 +304,9 @@ async def test_typed_row_branch_skips_or_approves_exactly_one_effect(
             assert checkpoint is not None
             state = checkpoint.working_state["browser_workflow"]
             assert state["status"] == expected
+            if guarded and not needs_action:
+                assert state["completed_steps"] == state["next_step"] == 2
+                assert state["last_branch"] == {"step": 1, "status": "satisfied", "next_step": 2}
             if (keyed or recheck) and not needs_action:
                 assert "last_branch" not in state and state["completed_steps"] == 1
             if initial == "Skip":
@@ -261,4 +316,4 @@ async def test_typed_row_branch_skips_or_approves_exactly_one_effect(
             assert not any(event.event_type == "run.waiting_for_user" for event in events)
         assert effects == [True] * int(needs_action)
         assert len(provider.actions) == int(needs_action)
-        assert len(provider.requests) == 1
+        assert len(provider.requests) == 1 + int(retry) - int(initial.endswith("Before"))

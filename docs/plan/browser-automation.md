@@ -2671,7 +2671,7 @@ changes do. The existing catalog is unchanged and no new site recipe is activate
 This is bounded execution construction, not broader live workflow acceptance.
 
 [ADR-0391](../adr/0391-recheck-browser-branches-before-actions.md) adds the
-action-only strict boolean `recheck_branch`. True requires a reachable action
+strict boolean `recheck_branch` for actions. True requires a reachable action
 whose incoming paths all branch directly from observe steps with predicates
 that can be evaluated in the target window. Typed rows are excluded. Verify
 the checkpointed source, outcome and destination against the recipe. Before
@@ -2682,6 +2682,16 @@ evidence or inconsistent branch record stops as `unverified` without rerouting,
 approval or dispatch. Action preconditions still apply. This adds no calls
 or retries. True binds the definition. Omission and false preserve existing
 behavior and recipe identity.
+
+[ADR-0398](../adr/0398-recheck-browser-branches-during-extraction.md) extends
+`recheck_branch` to extraction steps under the same reachability, evidence
+and definition rules. Recheck the selected outcome in the preliminary read
+before requesting rows and in the capture that returns them before using
+the rows. Repeat both checks on a stale retry. A mismatch stops as
+`unverified` and preserves the incoming branch, even when both alternatives
+lead to this extraction. Readiness and row requirements remain independent.
+Only an accepted extraction can select an outgoing row branch. No additional
+reads or retries are permitted by the flag.
 
 Under [ADR-0315](../adr/0315-bounded-workflow-target-discovery.md), an action
 step with no enabled exact role/name match follows only its current result's

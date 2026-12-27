@@ -332,6 +332,12 @@ If the page switches accounts but keeps the same button, the workflow can
 stop before asking for approval. A nested form with the old label cannot
 stand in for the selected form.
 
+The W4/W6 continuation in [ADR-0398](adr/0398-recheck-browser-branches-during-extraction.md)
+lets an extraction confirm that the condition that selected it still holds
+before requesting rows and when the rows arrive. If the account changes
+during either read, including on a stale retry, the workflow stops before
+the new account's rows can trigger an approval request.
+
 The W4/W6 progress repair for the reviewed X briefing distinguishes an empty
 feed from a repeated window. An unchanged unlinked post no longer spends
 six empty-page retries. A changing timestamp on a known post no longer

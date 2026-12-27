@@ -70,6 +70,7 @@ title: Architecture Decisions
 - [ADR-0395: Recheck the focused region before browser actions (Accepted)](0395-recheck-browser-workflow-regions.md)
 - [ADR-0396. Recover a stale MCP client registration on sign-in retry (Proposed)](0396-retry-mcp-registration.md)
 - [ADR-0397. An explicit MagicPath request covers discovery and private drafts (Proposed)](0397-magicpath-owner-request.md)
+- [ADR-0398. Recheck selected browser branches during extraction (Accepted)](0398-recheck-browser-branches-during-extraction.md)
 
 ADRs record deliberate architectural decisions. They are canonical Markdown. A
 material architectural change requires a new ADR; requirements in the
