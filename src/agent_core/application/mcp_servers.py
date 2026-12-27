@@ -382,29 +382,37 @@ class MCPServerSettingsService:
         assert config is not None
         if config.auth_scheme is not MCPAuthScheme.OAUTH2_AUTHORIZATION or authorization is None:
             raise ConflictError("MCP server needs no sign-in", reason="mcp_sign_in_not_needed")
-        if authorization.client_id is None or authorization.redirect_uri != self._callback_url:
+        # An issuer can reject a retired client in the browser without ever
+        # returning to our callback. A signed-out owner's next attempt can
+        # recover even when the previous state has already expired.
+        updates: dict[str, object] = {}
+        retry = not authorization.signed_in and authorization.pending_state_hash is not None
+        if (
+            authorization.client_id is None
+            or authorization.redirect_uri != self._callback_url
+            or retry
+        ):
             registration = await self._gateway.register(authorization.metadata, self._callback_url)
-            authorization = authorization.model_copy(
-                update={
-                    "redirect_uri": self._callback_url,
-                    "client_id": registration.client_id,
-                    "client_secret_sealed": (
-                        None
-                        if registration.client_secret is None
-                        else self._sealer.seal(
-                            registration.client_secret,
-                            self._context(authorization, "client_secret"),
-                        )
-                    ),
-                    "client_auth_method": registration.auth_method,
-                }
-            )
+            updates = {
+                "redirect_uri": self._callback_url,
+                "client_id": registration.client_id,
+                "client_secret_sealed": (
+                    None
+                    if registration.client_secret is None
+                    else self._sealer.seal(
+                        registration.client_secret, self._context(authorization, "client_secret")
+                    )
+                ),
+                "client_auth_method": registration.auth_method,
+                # An earlier exchange belongs to the previous registration.
+                "exchanging_state_hash": None,
+            }
         state = secrets.token_urlsafe(32)
         verifier, challenge = _pkce()
         now = self._clock.now()
         expires_at = now + SIGN_IN_WINDOW
-        pending = authorization.model_copy(
-            update={
+        updates.update(
+            {
                 "pending_state_hash": _state_hash(state),
                 "pending_verifier_sealed": self._sealer.seal(
                     verifier, self._context(authorization, "verifier")
@@ -422,24 +430,13 @@ class MCPServerSettingsService:
             )
             if current is None:
                 raise NotFoundError("MCP server not found")
+            # Do not install a registration over another attempt, a completed
+            # sign-in or a withdrawal that won the race while we were away.
+            if not authorization.signed_in and current != authorization:
+                raise MCPServerUnavailableError("MCP sign-in changed during registration")
             # Overlay only what this sign-in owns: a refresh may have rotated the
             # tokens while the client registered.
-            pending = current.model_copy(
-                update={
-                    field: getattr(pending, field)
-                    for field in (
-                        "redirect_uri",
-                        "client_id",
-                        "client_secret_sealed",
-                        "client_auth_method",
-                        "pending_state_hash",
-                        "pending_verifier_sealed",
-                        "pending_expires_at",
-                        "pending_principal_id",
-                        "updated_at",
-                    )
-                }
-            )
+            pending = current.model_copy(update=updates)
             await uow.mcp_servers.put_authorization(pending)
         query = {
             "response_type": "code",

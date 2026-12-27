@@ -465,6 +465,63 @@ async def test_access_changes_reclassify_and_removal_is_idempotent() -> None:
 # Signing in
 
 
+class _RotatingRegistration(FakeGateway):
+    async def register(
+        self, metadata: MCPAuthorizationMetadata, redirect_uri: str
+    ) -> MCPClientRegistration:
+        registration = await super().register(metadata, redirect_uri)
+        if self.calls.count(("register", redirect_uri)) == 1:
+            return registration
+        return MCPClientRegistration(client_id="replacement", auth_method="none")
+
+
+@pytest.mark.parametrize("minutes", [0, 11])
+async def test_retry_after_no_callback_replaces_a_stale_client(minutes: int) -> None:
+    """MagicPath refused the saved client in the browser, before any callback."""
+    clock = FixedClock(NOW)
+    gateway = _RotatingRegistration(refresh_error=MCPGrantRejectedError())
+    async with (
+        _composition(gateway=gateway, clock=clock) as composition,
+        _client(composition) as client,
+    ):
+        service = composition.services.mcp_servers
+        assert service is not None
+        await client.post("/v1/mcp-servers", json=_add("magicpath"))
+        await _signed_in(client, "magicpath")
+        with pytest.raises(PermissionError):
+            await service.access_token(TENANT, "magicpath", force_refresh=True)
+        first = await service.begin_sign_in(composition.principal, "magicpath")
+        stale = parse_qs(urlsplit(first.authorization_url).query)
+        assert stale["client_id"] == ["client-1"]
+        clock.advance(timedelta(minutes=minutes))
+        retry = await service.begin_sign_in(composition.principal, "magicpath")
+        fresh = parse_qs(urlsplit(retry.authorization_url).query)
+        assert fresh["client_id"] == ["replacement"]
+        assert fresh["code_challenge"] != stale["code_challenge"]
+        assert await service.complete_sign_in(stale["state"][0], "old", None) == (None, "expired")
+        assert await service.complete_sign_in(fresh["state"][0], "new", None) == (
+            "magicpath",
+            "signed_in",
+        )
+        assert gateway.calls[-1][1][3] == MCPClientRegistration(
+            client_id="replacement", auth_method="none"
+        )
+        assert (await service.access_token(TENANT, "magicpath")).reveal() == "access-1"
+
+
+async def test_retry_keeps_the_registration_while_signed_in() -> None:
+    gateway = _RotatingRegistration()
+    async with _composition(gateway=gateway) as composition, _client(composition) as client:
+        await client.post("/v1/mcp-servers", json=_add())
+        await _signed_in(client)
+        for _ in range(2):
+            started = await client.post("/v1/mcp-servers/docs/sign-in")
+            assert parse_qs(urlsplit(started.json()["authorization_url"]).query)["client_id"] == [
+                "client-1"
+            ]
+        assert gateway.calls.count(("register", CALLBACK)) == 1
+
+
 async def test_sign_in_registers_once_and_the_callback_stores_sealed_tokens() -> None:
     gateway = FakeGateway()
     async with _composition(gateway=gateway) as composition, _client(composition) as client:
@@ -942,6 +999,31 @@ class _HeldRegistration(FakeGateway):
         self.registering.set()
         await self.release.wait()
         return await super().register(metadata, redirect_uri)
+
+
+async def test_registration_retry_cannot_replace_a_sign_in_that_just_completed() -> None:
+    gateway = _HeldRegistration()
+    gateway.release.set()
+    async with _composition(gateway=gateway) as composition, _client(composition) as client:
+        await client.post("/v1/mcp-servers", json=_add())
+        service = composition.services.mcp_servers
+        assert service is not None
+        first = await service.begin_sign_in(composition.principal, "docs")
+        state = parse_qs(urlsplit(first.authorization_url).query)["state"][0]
+        gateway.registering.clear()
+        gateway.release.clear()
+        retry = asyncio.create_task(service.begin_sign_in(composition.principal, "docs"))
+        try:
+            await asyncio.wait_for(gateway.registering.wait(), timeout=5)
+            assert await service.complete_sign_in(state, "code", None) == ("docs", "signed_in")
+        finally:
+            gateway.release.set()
+        with pytest.raises(MCPServerUnavailableError):
+            await retry
+        assert (await service.access_token(TENANT, "docs")).reveal() == "access-1"
+        async with composition.uow_factory() as uow:
+            saved = await uow.mcp_servers.get_authorization(TENANT, "docs")
+        assert saved is not None and saved.pending_state_hash is None
 
 
 async def test_starting_a_sign_in_keeps_a_token_rotated_while_it_registered() -> None:

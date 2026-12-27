@@ -10,7 +10,8 @@
 - Amended by: ADR-0291, under which scheduled work is offered only the servers it names;
   ADR-0321, under which servers share the owner index in turn and the rest are named;
   ADR-0384, under which the Scale VP operator row offers the sign-in routes and a
-  refused refresh alerts the owner
+  refused refresh alerts the owner; ADR-0396, which replaces a registration
+  on a signed-out retry when the previous sign-in never reached the callback
 
 ## Context
 

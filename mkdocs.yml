@@ -535,4 +535,5 @@ nav:
       - "ADR-0393 — Remember Kindle sign-in on this device": adr/0393-remember-kindle-sign-in.md
       - "ADR-0394 — Finish approved widget installations after publication": adr/0394-finish-approved-widget-installations.md
       - "ADR-0395 — Recheck the focused region before browser actions": adr/0395-recheck-browser-workflow-regions.md
+      - "ADR-0396 — Recover a stale MCP client registration on sign-in retry": adr/0396-retry-mcp-registration.md
   - Changelog: changelog.md
