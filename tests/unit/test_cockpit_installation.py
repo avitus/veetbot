@@ -1494,3 +1494,56 @@ async def test_empty_save_during_install_before_activation_survives(already_appr
         async with app.uow_factory() as uow:
             saved = await uow.cockpit_widgets.get_layout(owner, DeviceClass.COMPACT)
             assert saved.revision == 1 and not saved.placements
+
+
+@pytest.mark.parametrize("stage", ["job", "widget"])
+@pytest.mark.parametrize("running", [True, False])
+async def test_interrupted_acceptance_has_durable_continuation(
+    stage: str, running: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from agent_core.domain.cockpit_views import CockpitLayoutWrite
+    from agent_core.domain.tools import ToolInvocationStatus
+
+    async with prepared(change=sized_widget) as (app, script, invocation, _, _):
+        owner = app.principal
+        installer = installer_for(app)
+        await installer.cockpit.board.put_layout(
+            owner, DeviceClass.COMPACT, CockpitLayoutWrite(placements=(), expected_revision=None)
+        )
+        publication = (
+            installer.jobs.publication if stage == "job" else installer.cockpit.publication
+        )
+        write = publication.write
+
+        async def interrupt(*args: Any, **kwargs: Any) -> None:
+            await write(*args, **kwargs)
+            raise ValueError("Stopped immediately after acceptance.")
+
+        with monkeypatch.context() as patch:
+            patch.setattr(publication, "write", interrupt)
+            call = await approve_install(app, script, invocation)
+        assert call.outcome.reason_code == "cockpit.install_invalid"
+        async with app.uow_factory() as uow:
+            invocations = uow.invocations
+            pending = await uow.process_events.unfinished(owner, "cockpit.install.pending")
+            assert any(entry.payload["stage"] == stage for entry in pending)
+        if running:
+            list_for_run = invocations.list_for_run
+
+            async def stale_call(*args: Any, **kwargs: Any) -> list[Any]:
+                return [
+                    item.model_copy(update={"status": ToolInvocationStatus.RUNNING})
+                    if item.id == call.id
+                    else item
+                    for item in await list_for_run(*args, **kwargs)
+                ]
+
+            monkeypatch.setattr(invocations, "list_for_run", stale_call)
+        worker = widget_worker(app)
+        await app.cockpit_maintenance.flush_publications(worker)
+        assert await app.cockpit_maintenance.flush_publications(worker) == 0
+        assert len((await app.schedules.list(owner, 10, None)).items) == 1
+        async with app.uow_factory() as uow:
+            saved = await uow.cockpit_widgets.get_layout(owner, DeviceClass.COMPACT)
+            assert saved.revision == 2 and [tile.slug for tile in saved.placements] == ["weather"]
+            assert not await uow.process_events.unfinished(owner, "cockpit.install.pending")

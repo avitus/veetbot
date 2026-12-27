@@ -15,7 +15,7 @@ from __future__ import annotations
 
 import builtins
 import logging
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from typing import Any
@@ -376,6 +376,7 @@ class CockpitPublication:
         request_key: str | None,
         expected_live: UUID | None = None,
         collector: tuple[str, UUID] | None = None,
+        continuation: Callable[[UUID], ProcessEvent] | None = None,
     ) -> WidgetRevision:
         revision_id = self._ids.new_id()
         message = widget_commit_message(operation, slug, revision_id)
@@ -388,6 +389,8 @@ class CockpitPublication:
             widget = await self._widget(uow, principal, slug, lock=True)
             if collector is not None and not await current_collector(uow, principal, collector):
                 raise ConflictError("The approved collector changed.", reason="job_changed")
+            if build.ok and continuation is not None:
+                await uow.process_events.append(continuation(revision_id))
             if widget is None:
                 widget = await uow.cockpit_widgets.create_widget(
                     Widget(
@@ -581,6 +584,7 @@ class CockpitPublication:
         origin_run_id: UUID | None = None,
         request_key: str | None = None,
         collector: tuple[str, UUID] | None = None,
+        continuation: Callable[[UUID], ProcessEvent] | None = None,
     ) -> WidgetRevision:
         """Create a widget (`expected_revision` None) or update its newest revision."""
 
@@ -604,6 +608,7 @@ class CockpitPublication:
             origin_run_id=origin_run_id,
             request_key=request_key,
             collector=collector,
+            continuation=continuation,
         )
 
     async def _republish(

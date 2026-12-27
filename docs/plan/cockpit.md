@@ -1615,8 +1615,11 @@ changes back together. After a lost acknowledgement, maintenance uses the
 committed outcome even if an owner subsequently edits a component. A full
 board is an incomplete placement and does not stop the approved refresh.
 Before writing components, the foreground tool records the approved
-invocation reference. Maintenance waits for that invocation to finish and
-retries it only on its explicit `retry_pending` result. This covers database
+invocation reference. Before acceptance, maintenance waits for that invocation
+to finish and retries it only on its explicit `retry_pending` result. Each
+accepted component records its own continuation in the same transaction as
+the revision and outbox entry. Maintenance follows the most advanced accepted
+stage even if the interactive worker stops before returning. This covers database
 saturation, hourly publication limits, builder outages and concurrent
 grant or layout edits even if the revision went
 live during the first call. A stale publication remains terminal. A disabled

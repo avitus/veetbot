@@ -391,6 +391,18 @@ class CockpitInstallTool(CockpitPrepareTool):
         background: bool = False,
     ) -> ToolResult:
         """Publish approved components idempotently, then schedule the live collector."""
+
+        def continuation(stage: str, slug: str, revision_id: UUID) -> ProcessEvent:
+            return self._pending_event(
+                owner,
+                key + ":pending:" + stage,
+                approval,
+                arguments,
+                stage=stage,
+                slug=slug,
+                revision_id=str(revision_id),
+            )
+
         approval_id = approval.id
         task: dict[str, Any] | None = None
         collector: tuple[str, UUID] | None = None
@@ -405,6 +417,7 @@ class CockpitInstallTool(CockpitPrepareTool):
                 expected_revision=job.expected_revision,
                 request_key=key + ":job",
                 private_inputs=job.access.inputs,
+                continuation=lambda revision_id: continuation("job", job.slug, revision_id),
             )
             if revision.state == "pending_commit" and not background:
                 await publication.flush(owner)
@@ -462,6 +475,7 @@ class CockpitInstallTool(CockpitPrepareTool):
                 origin_run_id=approval.run_id,
                 request_key=publication_key,
                 collector=collector,
+                continuation=lambda revision_id: continuation("widget", plan.slug, revision_id),
             )
             widget_id = accepted.id
         else:
@@ -594,26 +608,36 @@ class CockpitInstallTool(CockpitPrepareTool):
         arguments: dict[str, Any],
         **references: str,
     ) -> None:
-        """Persist only private references, never component contents or access values."""
         async with self.cockpit.uow_factory() as uow:
             await uow.process_events.append(
-                ProcessEvent(
-                    id=uuid5(NAMESPACE_URL, marker),
-                    event_type=_PENDING,
-                    actor_type="cockpit",
-                    actor_id=owner.principal_id,
-                    derivation_key=marker,
-                    payload={
-                        "tenant_id": owner.tenant_id,
-                        "principal_id": owner.principal_id,
-                        "session_id": str(approval.session_id),
-                        "approval_id": str(approval.id),
-                        "arguments": arguments,
-                        **references,
-                    },
-                    created_at=self.cockpit.clock.now(),
-                )
+                self._pending_event(owner, marker, approval, arguments, **references)
             )
+
+    def _pending_event(
+        self,
+        owner: Principal,
+        marker: str,
+        approval: ApprovalRequest,
+        arguments: dict[str, Any],
+        **references: str,
+    ) -> ProcessEvent:
+        """Persist only private references, never component contents or access values."""
+        return ProcessEvent(
+            id=uuid5(NAMESPACE_URL, marker),
+            event_type=_PENDING,
+            actor_type="cockpit",
+            actor_id=owner.principal_id,
+            derivation_key=marker,
+            payload={
+                "tenant_id": owner.tenant_id,
+                "principal_id": owner.principal_id,
+                "session_id": str(approval.session_id),
+                "approval_id": str(approval.id),
+                "arguments": arguments,
+                **references,
+            },
+            created_at=self.cockpit.clock.now(),
+        )
 
     async def resume_pending(self, owner: Principal) -> int:
         """Drain durable handoffs only after their exact outbox revision settles."""
@@ -671,10 +695,16 @@ class CockpitInstallTool(CockpitPrepareTool):
         key = installation_key(owner, UUID(arguments["preparation_id"]))
         async with self.cockpit.uow_factory() as uow:
             committed = await uow.process_events.get_by_derivation(key + ":installed")
-            if committed is not None and payload["stage"] != "foreground":
-                return str(committed.payload["outcome"])
+            # Once a component is accepted, its atomic handoff owns recovery
+            # even if the interactive worker never returns a tool result.
+            if payload["stage"] in {"foreground", "job"}:
+                widget = await uow.process_events.get_by_derivation(key + ":pending:widget")
+                if widget is not None:
+                    return "settled"
             if payload["stage"] == "foreground":
-                # Never race the interactive caller or retry a terminal refusal.
+                if await uow.process_events.get_by_derivation(key + ":pending:job") is not None:
+                    return "settled"
+                # Before acceptance only an explicit retry can start work.
                 calls = await uow.invocations.list_for_run(UUID(payload["run_id"]), owner)
                 call = next(
                     (item for item in calls if str(item.id) == payload["invocation_id"]), None
@@ -692,6 +722,8 @@ class CockpitInstallTool(CockpitPrepareTool):
                 if committed is not None:
                     return str(committed.payload["outcome"])
             else:
+                if committed is not None:
+                    return str(committed.payload["outcome"])
                 revision_id = UUID(payload["revision_id"])
                 if payload["stage"] == "job":
                     job = await uow.jobs.get(owner, payload["slug"])
