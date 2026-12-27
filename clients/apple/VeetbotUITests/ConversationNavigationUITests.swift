@@ -1323,6 +1323,12 @@ final class ConversationNavigationUITests: XCTestCase {
         #endif
         XCTAssertTrue(toggle.waitForExistence(timeout: 5))
         XCTAssertTrue(app.staticTexts["Research and discovery"].exists)
+        #if os(iOS)
+        if UIDevice.current.userInterfaceIdiom == .phone {
+            XCTAssertFalse(app.staticTexts["Reading view"].exists)
+            XCTAssertGreaterThan(toggle.frame.minY, app.staticTexts["Research and discovery"].frame.maxY)
+        }
+        #endif
         attachEmailScreenshot("Clean email reading view")
         // macOS carries a text's string in its value, iOS in its label.
         // The quoted chain below the message's own text waits to be asked for.
@@ -1431,7 +1437,10 @@ final class ConversationNavigationUITests: XCTestCase {
         activate(emailMode)
         let row = app.buttons["email.thread.00000000-0000-0000-0000-000000000801"]
         XCTAssertTrue(row.waitForExistence(timeout: 10))
-        XCTAssertTrue(app.textFields["email.search"].exists)
+        let search = app.buttons["email.search.toggle"]
+        if search.exists { activate(search) }
+        XCTAssertTrue(app.textFields["email.search"].waitForExistence(timeout: 3))
+        if search.exists { activate(search) }
         let important = app.buttons["email.collection.important"]
         let inbox = app.buttons["email.collection.inbox"]
         XCTAssertTrue(important.isHittable)
@@ -1447,6 +1456,9 @@ final class ConversationNavigationUITests: XCTestCase {
         if app.launchArguments.contains("--ui-testing-email-suspected-spam") {
             let spam = app.buttons["email.thread.00000000-0000-0000-0000-000000000898"]
             XCTAssertTrue(spam.waitForNonExistence(timeout: 5), "Important excludes suspected spam")
+            if !app.buttons["email.collection.suspectedSpam"].exists {
+                activate(app.buttons["email.other-mail-views"])
+            }
             activate(app.buttons["email.collection.suspectedSpam"])
             XCTAssertTrue(spam.waitForExistence(timeout: 5))
             XCTAssertTrue(row.waitForNonExistence(timeout: 5), "Suspected spam excludes ordinary mail")
@@ -3366,8 +3378,25 @@ final class ConversationNavigationUITests: XCTestCase {
         emailMode.tap()
         let row = app.buttons["email.thread.00000000-0000-0000-0000-000000000801"]
         XCTAssertTrue(row.waitForExistence(timeout: 10))
+        attachEmailScreenshot("Compact email inbox")
+        XCTAssertFalse(app.textFields["email.search"].exists)
+        XCTAssertTrue(app.buttons["email.search.toggle"].isHittable)
+        XCTAssertTrue(app.buttons["email.other-mail-views"].isHittable)
         row.tap()
         XCTAssertTrue(app.staticTexts["Please review the agenda before Friday."].waitForExistence(timeout: 5))
+        attachEmailScreenshot("Compact email reader")
+        let people = app.buttons["email.sender.people"]
+        XCTAssertFalse(people.exists)
+        XCTAssertFalse(app.textViews["email.draft-body"].exists, "Reading precedes editing a prepared draft")
+        XCTAssertFalse(app.staticTexts["Your reply"].exists)
+        let details = app.buttons["email.reader.details"]
+        XCTAssertTrue(details.waitForExistence(timeout: 3))
+        if details.exists {
+            details.tap()
+            XCTAssertTrue(people.waitForExistence(timeout: 3))
+            details.tap()
+            XCTAssertFalse(people.exists)
+        }
         XCTAssertFalse(row.isHittable, "Compact navigation must show the selected detail, not a side-by-side inbox")
         let back = app.navigationBars.buttons.firstMatch
         XCTAssertTrue(back.waitForExistence(timeout: 5))
@@ -3405,6 +3434,10 @@ final class ConversationNavigationUITests: XCTestCase {
         app.buttons["email.feedback-important"].tap()
         XCTAssertTrue(app.staticTexts["Marked this thread as important."].waitForExistence(timeout: 5))
         let editor = app.textViews["email.draft-body"]
+        if UIDevice.current.userInterfaceIdiom == .phone {
+            app.buttons["email.draft-with-veetbot"].tap()
+            XCTAssertTrue(editor.waitForExistence(timeout: 5))
+        }
         scrollEmailUntilVisible(editor)
         XCTAssertTrue(editor.isHittable, app.debugDescription)
         editor.tap()
