@@ -1547,3 +1547,53 @@ async def test_interrupted_acceptance_has_durable_continuation(
             saved = await uow.cockpit_widgets.get_layout(owner, DeviceClass.COMPACT)
             assert saved.revision == 2 and [tile.slug for tile in saved.placements] == ["weather"]
             assert not await uow.process_events.unfinished(owner, "cockpit.install.pending")
+
+
+@pytest.mark.parametrize("stage", ["job", "widget"])
+async def test_closed_stage_does_not_suppress_later_foreground_retry(
+    stage: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from agent_core.domain.errors import DatabaseCapacityError
+    from agent_core.domain.events import ProcessEvent
+
+    async with prepared(change=sized_widget) as (app, script, invocation, _, _):
+        owner = app.principal
+        installer = installer_for(app)
+        jobs = installer.jobs.publication
+        worker = widget_worker(app)
+        remote = jobs.repository
+        if stage == "job":
+            jobs.repository = None
+        await approve_install(app, script, invocation)
+        jobs.repository = remote
+        installer.operator_hosts = frozenset()
+        await app.cockpit_maintenance.flush_publications(worker)
+        async with app.uow_factory() as uow:
+            [paused] = await uow.process_events.unfinished(owner, "cockpit.install.pending")
+            assert paused.payload["stage"] == stage
+            await uow.process_events.append(
+                ProcessEvent(
+                    id=app.ids.new_id(),
+                    event_type="cockpit.install.finished",
+                    actor_type="operator",
+                    derivation_key=paused.derivation_key + ":finished",
+                    payload={"outcome": "blocked", "reason": "host_disabled_rollback"},
+                    created_at=app.clock.now(),
+                )
+            )
+        installer.operator_hosts = frozenset({"api.github.com"})
+
+        async def unavailable(*args: Any, **kwargs: Any) -> None:
+            raise DatabaseCapacityError("Temporarily unavailable.")
+
+        with monkeypatch.context() as patch:
+            patch.setattr(installer, "_install", unavailable)
+            add_install(script, reference(invocation))
+            run_id = await app.runs.submit("Retry.", session_id=invocation.session_id)
+            async with app.uow_factory() as uow:
+                [retry] = await uow.invocations.list_for_run(run_id, owner)
+                assert retry.structured_result["state"] == "retry_pending"
+                assert retry.structured_result["automatic_resume"]
+        await app.cockpit_maintenance.flush_publications(worker)
+        assert len((await app.schedules.list(owner, 10, None)).items) == 1
+        assert await installer.resume_pending(owner) == 0

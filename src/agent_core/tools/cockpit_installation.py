@@ -643,10 +643,13 @@ class CockpitInstallTool(CockpitPrepareTool):
         """Drain durable handoffs only after their exact outbox revision settles."""
         async with self.cockpit.uow_factory() as uow:
             pending = await uow.process_events.unfinished(owner, _PENDING)
+        # Use the same unfinished set for the whole sweep, independent of
+        # whether a stage sorts before its foreground attempt.
+        open_keys = frozenset(entry.derivation_key for entry in pending)
         count = 0
         for entry in pending:
             try:
-                outcome = await self._resume(owner, entry)
+                outcome = await self._resume(owner, entry, open_keys)
             except (
                 _HostUnavailableError,
                 WidgetBuildFailedError,
@@ -687,7 +690,9 @@ class CockpitInstallTool(CockpitPrepareTool):
                 count += 1
         return count
 
-    async def _resume(self, owner: Principal, entry: ProcessEvent) -> str | None:
+    async def _resume(
+        self, owner: Principal, entry: ProcessEvent, open_keys: frozenset[str]
+    ) -> str | None:
         """Reauthorize against the original session, proposal and current operator limits."""
         payload = entry.payload
         session_id = UUID(payload["session_id"])
@@ -697,12 +702,15 @@ class CockpitInstallTool(CockpitPrepareTool):
             committed = await uow.process_events.get_by_derivation(key + ":installed")
             # Once a component is accepted, its atomic handoff owns recovery
             # even if the interactive worker never returns a tool result.
-            if payload["stage"] in {"foreground", "job"}:
-                widget = await uow.process_events.get_by_derivation(key + ":pending:widget")
-                if widget is not None:
-                    return "settled"
+            if (
+                payload["stage"] == "job"
+                and await uow.process_events.get_by_derivation(key + ":pending:widget") is not None
+            ):
+                return "settled"
             if payload["stage"] == "foreground":
-                if await uow.process_events.get_by_derivation(key + ":pending:job") is not None:
+                # A finished stage is historical. A later explicit retry has
+                # its own invocation and must survive transient failures.
+                if key + ":pending:widget" in open_keys or key + ":pending:job" in open_keys:
                     return "settled"
                 # Before acceptance only an explicit retry can start work.
                 calls = await uow.invocations.list_for_run(UUID(payload["run_id"]), owner)

@@ -2644,7 +2644,9 @@ automatic completion of one paused installation before rollback, first
 obtain the owner's decision for that approval and confirm its collector
 requires the disabled host. This procedure does not unpublish components,
 remove grants, change schedules or revoke approval. A later explicit retry
-can still use the approval subject to the current policy.
+can still use the approval subject to the current policy. Its own pending
+attempt can recover from a transient failure even after the earlier
+handoff has closed.
 
 Hold the deployment lock on descriptor 9 in the maintenance shell, stop
 the managed units listed in the rollback block, and verify no writers,
