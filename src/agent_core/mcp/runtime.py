@@ -28,7 +28,7 @@ from agent_core.domain.errors import (
 )
 from agent_core.domain.events import NewEvent
 from agent_core.domain.failures import log_failure
-from agent_core.domain.magicpath_request_grants import MAGICPATH_ENDPOINT, MAGICPATH_TOOLS
+from agent_core.domain.magicpath_request_grants import MAGICPATH_ENDPOINT, MAGICPATH_OWNER_TOOLS
 from agent_core.domain.mcp import (
     MCPAuthScheme,
     MCPCallResult,
@@ -473,7 +473,7 @@ class MCPRuntime:
         if (
             not self._owner_servers_enabled
             or connection is None
-            or tool_name not in MAGICPATH_TOOLS
+            or tool_name not in MAGICPATH_OWNER_TOOLS
             or not connection.config.owner_managed
             or connection.config.endpoint != MAGICPATH_ENDPOINT
             or connection.config.auth_scheme is not MCPAuthScheme.OAUTH2_AUTHORIZATION

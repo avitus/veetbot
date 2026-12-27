@@ -1,0 +1,271 @@
+"""An explicit MagicPath request covers discovery and one private design draft."""
+
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from agent_core.domain.mcp import (
+    MCPCallResult,
+    MCPDiscovery,
+    MCPRemoteTool,
+    MCPServerAccess,
+    ScriptedMCPResponse,
+    ScriptedMCPServer,
+)
+from agent_core.domain.messages import ScriptedToolCall, ScriptedTurn, StopReason
+from tests.gates.test_deferred_tools_adr0123 import _production
+from tests.gates.test_owner_mcp_servers_adr0255 import (
+    ENABLED,
+    _add_and_sign_in,
+    _magicpath_gateway,
+)
+
+REQUEST = (
+    "The PR panel needs work. Use MagicPath to redesign it with a cleaner layout for pull requests."
+)
+PROJECT = {
+    "id": "123",
+    "ownerType": "personal",
+    "isSharingEnabled": False,
+    "allowPublicListing": False,
+    "isLibrary": False,
+}
+SHAPE = {"type": "text", "x": 10, "y": 10, "text": "Review"}
+FILES = [{"path": "src/App.tsx", "content": "export default () => <h1>Reviews</h1>"}]
+Call = tuple[str, dict[str, Any], dict[str, Any]]
+
+
+async def _exercise(
+    tmp_path: Path, instruction: str, calls: list[Call], *, denied: bool = False
+) -> None:
+    """Every call except the last must dispatch. The last must stop at a card."""
+    turns = []
+    methods = {}
+    responses = []
+    for method, args, result in calls:
+        methods[method] = MCPRemoteTool(name=method, input_schema={"type": "object"})
+        call = ScriptedToolCall(
+            name="tool.call",
+            arguments={"name": f"mcp.magicpath.{method}", "arguments": args},
+        )
+        turns.append(ScriptedTurn(tool_calls=[call], stop_reason=StopReason.TOOL_USE))
+        responses.append(ScriptedMCPResponse(name=method, result=MCPCallResult(structured=result)))
+    server = ScriptedMCPServer(
+        name="magicpath",
+        discovery=MCPDiscovery(tools=tuple(methods.values())),
+        responses=tuple(responses),
+    )
+    factory, context = await _production(
+        tmp_path,
+        turns,
+        extra_environment=ENABLED,
+        extra_scripts={"magicpath": server},
+        mcp_oauth_gateway=_magicpath_gateway(),
+    )
+    async with context as app:
+        await _add_and_sign_in(app, MCPServerAccess.CHANGES)
+        session = await app.sessions.create()
+        run = await app.runs.submit(instruction, session)
+        if denied:
+            assert not await app.approvals.list_pending(run_id=run)
+            assert sum(c.call_count for c in factory.created) == len(calls) - 1
+            async with app.uow_factory() as uow:
+                invocations = await uow.invocations.list_for_run(run, app.principal)
+            assert invocations[-1].tool_name == f"mcp.magicpath.{calls[-1][0]}"
+            assert invocations[-1].status.value == "DENIED"
+            assert invocations[-1].policy_decision is not None
+            assert (
+                invocations[-1].policy_decision.reason_code == "policy.hardline.secret_exfiltration"
+            )
+            return
+        [pending] = await app.approvals.list_pending(run_id=run)
+        assert pending.tool_name == f"mcp.magicpath.{calls[-1][0]}"
+        assert pending.arguments == calls[-1][1]
+        assert sum(c.call_count for c in factory.created) == len(calls) - 1
+        async with app.uow_factory() as uow:
+            events = await uow.events.list_after(session, 0, app.principal, run_id=run)
+        assert (
+            sum(
+                e.event_type == "tool.call.authorized"
+                and e.payload.get("authorization_kind") == "owner_request"
+                for e in events
+            )
+            == len(calls) - 1
+        )
+
+
+async def test_requested_design_searches_and_private_draft_do_not_pause(tmp_path: Path) -> None:
+    await _exercise(
+        tmp_path,
+        REQUEST,
+        [
+            ("search_components", {"query": "PR"}, {}),
+            ("list_projects", {"limit": 25}, {"result": [PROJECT]}),
+            ("search_components", {"query": "pull request"}, {}),
+            ("get_project", {"projectId": "123"}, {}),
+            ("list_components", {"projectId": "123", "limit": 30}, {}),
+            ("get_canvas_context", {"projectId": "123", "view": "tree"}, {}),
+            ("create_canvas_shapes", {"projectId": "123", "shapes": [SHAPE]}, {}),
+            (
+                "start_component_code_session",
+                {"projectId": "123", "name": "PR panel"},
+                {"codeSessionId": "new-session"},
+            ),
+            (
+                "submit_component_code",
+                {"codeSessionId": "new-session", "files": FILES},
+                {"jobId": "job-1"},
+            ),
+            ("get_component_build_status", {"jobId": "job-1"}, {}),
+            ("delete_canvas_shapes", {"projectId": "123", "shapeIds": ["one"]}, {}),
+        ],
+    )
+
+
+@pytest.mark.parametrize(
+    "instruction, project, method, args",
+    [
+        ("Do not use MagicPath to find PR.", PROJECT, "search_components", {"query": "PR"}),
+        ("If needed, use MagicPath to design PR.", PROJECT, "search_components", {"query": "PR"}),
+        (
+            "Use MagicPath to redesign PR in project 456.",
+            PROJECT,
+            "start_component_code_session",
+            {"projectId": "123"},
+        ),
+        (
+            "Create a list of projects in MagicPath.",
+            PROJECT,
+            "start_component_code_session",
+            {"projectId": "123"},
+        ),
+        (
+            "Please list my MagicPath projects.",
+            PROJECT,
+            "create_canvas_shapes",
+            {"projectId": "123", "shapes": [SHAPE]},
+        ),
+        (
+            "Use MagicPath to find PR.",
+            PROJECT,
+            "start_component_code_session",
+            {"projectId": "123"},
+        ),
+        (
+            REQUEST,
+            {**PROJECT, "isSharingEnabled": True},
+            "start_component_code_session",
+            {"projectId": "123"},
+        ),
+        (REQUEST, PROJECT, "start_component_code_session", {"projectId": "456"}),
+        (REQUEST, PROJECT, "start_component_code_session", {"componentId": "123"}),
+        (REQUEST, PROJECT, "submit_component_code", {"codeSessionId": "other", "files": FILES}),
+        (REQUEST, PROJECT, "search_components", {"query": "PR", "extra": "text"}),
+        (REQUEST, PROJECT, "search_components", {"query": "private mailbox contents"}),
+        (REQUEST, PROJECT, "get_share_url", {"identifier": "123"}),
+    ],
+)
+async def test_request_does_not_authorize_unrelated_operations(
+    tmp_path: Path, instruction: str, project: dict[str, Any], method: str, args: dict[str, Any]
+) -> None:
+    await _exercise(
+        tmp_path,
+        instruction,
+        [
+            ("list_projects", {}, {"result": [project]}),
+            (method, args, {}),
+        ],
+    )
+
+
+@pytest.mark.parametrize(
+    "last",
+    [
+        ("create_canvas_shapes", {"projectId": "456", "shapes": [SHAPE]}, {}),
+        ("create_canvas_shapes", {"projectId": "123", "shapes": [{**SHAPE, "url": "other"}]}, {}),
+        ("submit_component_code", {"codeSessionId": "other", "files": FILES}, {}),
+        (
+            "submit_component_code",
+            {"codeSessionId": "new-session", "files": FILES, "deletedPaths": ["src/App.tsx"]},
+            {},
+        ),
+        (
+            "submit_component_code",
+            {
+                "codeSessionId": "new-session",
+                "files": [{"path": "src/App.tsx", "content": "Confidential"}],
+            },
+            {},
+        ),
+        ("get_component_build_status", {"jobId": "unrelated"}, {}),
+    ],
+)
+async def test_draft_cannot_change_destination_or_disclose_private_data(
+    tmp_path: Path, last: Call
+) -> None:
+    await _exercise(
+        tmp_path,
+        REQUEST,
+        [
+            ("list_projects", {"limit": 25}, {"result": [PROJECT, {**PROJECT, "id": "456"}]}),
+            (
+                "start_component_code_session",
+                {"projectId": "123"},
+                {"codeSessionId": "new-session"},
+            ),
+            last,
+        ],
+    )
+
+
+async def test_new_sharing_evidence_stops_submission(tmp_path: Path) -> None:
+    await _exercise(
+        tmp_path,
+        REQUEST,
+        [
+            ("list_projects", {}, {"result": [PROJECT]}),
+            (
+                "start_component_code_session",
+                {"projectId": "123"},
+                {"codeSessionId": "new-session"},
+            ),
+            ("get_project", {"projectId": "123"}, {**PROJECT, "isSharingEnabled": True}),
+            ("submit_component_code", {"codeSessionId": "new-session", "files": FILES}, {}),
+        ],
+    )
+
+
+async def test_credential_denial_still_wins_over_a_design_instruction(tmp_path: Path) -> None:
+    await _exercise(
+        tmp_path,
+        REQUEST,
+        [
+            ("list_projects", {}, {"result": [PROJECT]}),
+            (
+                "start_component_code_session",
+                {"projectId": "123"},
+                {"codeSessionId": "new-session"},
+            ),
+            (
+                "submit_component_code",
+                {
+                    "codeSessionId": "new-session",
+                    "files": [{"path": "src/App.tsx", "content": "password: sample"}],
+                },
+                {},
+            ),
+        ],
+        denied=True,
+    )
+
+
+async def test_explicit_lookup_can_page_but_cannot_write(tmp_path: Path) -> None:
+    await _exercise(
+        tmp_path,
+        "Please list my MagicPath projects.",
+        [
+            ("list_projects", {"limit": 25, "offset": 25}, {"result": [PROJECT]}),
+            ("start_component_code_session", {"projectId": "123"}, {}),
+        ],
+    )

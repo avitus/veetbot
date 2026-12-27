@@ -69,6 +69,7 @@ title: Architecture Decisions
 - [ADR-0394. Finish approved widget installations after publication (Proposed)](0394-finish-approved-widget-installations.md)
 - [ADR-0395: Recheck the focused region before browser actions (Accepted)](0395-recheck-browser-workflow-regions.md)
 - [ADR-0396. Recover a stale MCP client registration on sign-in retry (Proposed)](0396-retry-mcp-registration.md)
+- [ADR-0397. An explicit MagicPath request covers discovery and private drafts (Proposed)](0397-magicpath-owner-request.md)
 
 ADRs record deliberate architectural decisions. They are canonical Markdown. A
 material architectural change requires a new ADR; requirements in the

@@ -1783,6 +1783,12 @@ scripts for the owner's current request. The server records a distinct
 approval. [ADR-0358](../adr/0358-magicpath-design-request-approval.md) defines
 the eligible methods, project binding and sign-in checks.
 
+[ADR-0397](../adr/0397-magicpath-owner-request.md) also recognizes the
+owner's explicit MagicPath instruction for scoped lookups. A design request
+can cover new shapes and component drafts in one personal, unshared project.
+Keep the card for edits to existing components, deletions, sharing and work
+outside that request. Existing approval cards still need a decision.
+
 ## Owner chat approval boundaries
 
 [ADR-0363](../adr/0363-owner-approval-boundaries.md) defines the exact private

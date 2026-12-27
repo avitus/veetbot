@@ -1,0 +1,278 @@
+"""Bound an explicit MagicPath instruction to discovery and a new personal draft."""
+
+import re
+from typing import Any
+
+from agent_core.domain.agents import Principal
+from agent_core.domain.events import EventEnvelope, NewEvent
+from agent_core.domain.magicpath_request_grants import MAGICPATH_OWNER_TOOLS
+from agent_core.domain.ordinary_message import message_needs_review
+from agent_core.domain.policies import AuthorizationTurn, ProposedAction
+from agent_core.domain.tools import ToolInvocation, ToolInvocationStatus
+from agent_core.ports.persistence import RepositoryUnitOfWork
+
+_PREFIX = "mcp.magicpath."
+_DRAFT_SOURCES = MAGICPATH_OWNER_TOOLS | {"cockpit.read", "sandbox.run_code"}
+_DESIGN = r"design|redesign|draw|create|make|build|mock up|sketch|prototype"
+_LOOKUP = r"find|search|list|look up|inspect|view|show"
+_DIRECT = re.compile(
+    r"(?:^|[.!]\s+)(?:(?:can|could|would|will) you |i want you to )?(?:please )?"
+    rf"(?:use magicpath (?:to |for )?(?P<verb>{_DESIGN}|{_LOOKUP})\b"
+    rf"|(?:{_LOOKUP}) (?:me )?(?:my |the )?magicpath\b"
+    rf"|(?P<leading>{_DESIGN}|{_LOOKUP})\b[^.!?]{{0,200}}?"
+    r"\b(?:in|with|using|on) magicpath\b)",
+    re.I,
+)
+_RESTRICTED = re.compile(
+    r"\b(?:no|not|never|without|unless|if|until|later|only|before|instead|avoid|"
+    r"wait|stop|cancel|hold|example|quote|said|says|hypothetically)\b|n['\u2019]t\b|[`“”\"]",
+    re.I,
+)
+
+
+def _numeric(value: object) -> bool:
+    return (
+        isinstance(value, str) and 0 < len(value) <= 128 and value.isascii() and value.isdecimal()
+    )
+
+
+def _terms(value: object, instruction: str) -> bool:
+    """A short search phrase from the owner's message, including singular forms."""
+    return (
+        isinstance(value, str)
+        and re.fullmatch(r"[\w][\w .-]{0,99}", value) is not None
+        and not message_needs_review(value)
+        and re.search(rf"(?<!\w){re.escape(value)}s?(?!\w)", instruction, re.I) is not None
+    )
+
+
+def _read(method: str, args: dict[str, Any], instruction: str) -> bool:
+    for key in ("projectId", "afterId", "createdBy", "componentId", "revisionId", "imageId"):
+        if key in args and not _numeric(args[key]):
+            return False
+    if "limit" in args and (type(args["limit"]) is not int or not 1 <= args["limit"] <= 500):
+        return False
+    if "personal" in args and type(args["personal"]) is not bool:
+        return False
+    if method == "list_projects":
+        offset = args.get("offset", 0)
+        return (
+            args.keys() <= {"limit", "offset", "personal"} and type(offset) is int and offset >= 0
+        )
+    if method == "search_components":
+        return args.keys() <= {"query", "personal", "limit", "projectId", "afterId"} and _terms(
+            args.get("query"), instruction
+        )
+    if method == "list_components":
+        return (
+            "projectId" in args
+            and args.keys()
+            <= {"projectId", "limit", "afterId", "createdBy", "sortBy", "order", "name"}
+            and args.get("sortBy", "name") in ("name", "createdAt")
+            and args.get("order", "asc") in ("asc", "desc")
+            and ("name" not in args or _terms(args["name"], instruction))
+        )
+    if method == "get_canvas_context":
+        return (
+            "projectId" in args
+            and args.keys() <= {"projectId", "limit", "view"}
+            and args.get("view", "flat") in ("flat", "tree")
+        )
+    if method in ("get_project", "list_project_images"):
+        return args.keys() == {"projectId"}
+    if method in ("get_component_code_context", "view_component"):
+        return "componentId" in args and args.keys() <= {"componentId", "revisionId"}
+    if method == "view_canvas_image":
+        return args.keys() == {"imageId"}
+    return method == "get_selection" and not args
+
+
+def _result(call: ToolInvocation) -> Any:
+    data = call.structured_result or {}
+    return data.get("result", data)
+
+
+def _private_project(calls: list[ToolInvocation], project: str) -> bool:
+    for call in sorted(calls, key=lambda item: item.step_number, reverse=True):
+        data = _result(call)
+        if call.tool_name == _PREFIX + "get_project":
+            data = [data]
+        elif call.tool_name != _PREFIX + "list_projects" or not isinstance(data, list):
+            continue
+        for row in data:
+            if isinstance(row, dict) and row.get("id") == project:
+                return (
+                    row.get("ownerType") == "personal"
+                    and row.get("isSharingEnabled") is False
+                    and row.get("allowPublicListing") is False
+                    and row.get("isLibrary") is False
+                )
+    return False
+
+
+def _safe_content(value: object) -> bool:
+    if isinstance(value, str):
+        return not message_needs_review(value)
+    if isinstance(value, dict):
+        return all(_safe_content(k) and _safe_content(v) for k, v in value.items())
+    if isinstance(value, list):
+        return all(_safe_content(v) for v in value)
+    return isinstance(value, int | float)
+
+
+def _new_shape(shape: object) -> bool:
+    return (
+        isinstance(shape, dict)
+        and {"type", "x", "y"} <= shape.keys()
+        and shape.keys()
+        <= {"type", "x", "y", "w", "h", "end", "geo", "name", "text", "style", "parentShapeId"}
+        and shape["type"] in ("geo", "text", "note", "arrow", "line", "frame")
+        and isinstance(shape.get("style", {}), dict)
+        and shape.get("style", {}).keys()
+        <= {"color", "fill", "dash", "size", "font", "align", "verticalAlign", "textAlign"}
+        and isinstance(shape.get("end", {}), dict)
+        and shape.get("end", {}).keys() <= {"x", "y"}
+        and _safe_content(shape)
+    )
+
+
+def _new_component(args: dict[str, Any]) -> bool:
+    return (
+        "projectId" in args
+        and args.keys()
+        <= {"projectId", "name", "width", "height", "idempotencyKey", "applyAttachedDesignSystem"}
+        and _safe_content({k: v for k, v in args.items() if k != "projectId"})
+    )
+
+
+def _inline_files(args: dict[str, Any]) -> bool:
+    files = args.get("files")
+    return (
+        args.keys() <= {"codeSessionId", "width", "height", "files", "waitForSeconds"}
+        and isinstance(files, list)
+        and 1 <= len(files) <= 30
+        and all(
+            isinstance(file, dict)
+            and file.keys() == {"path", "content"}
+            and isinstance(file["path"], str)
+            and re.fullmatch(
+                r"src/(?:App\.tsx|index\.css|components/generated/(?:[\w-]+/)*[\w-]+\.(?:tsx?|css))",
+                file["path"],
+            )
+            and isinstance(file["content"], str)
+            and not message_needs_review(file["content"])
+            for file in files
+        )
+    )
+
+
+async def requested_design_step(
+    uow: RepositoryUnitOfWork,
+    principal: Principal,
+    action: ProposedAction,
+    source: EventEnvelope,
+    instruction: str,
+    turn: AuthorizationTurn,
+) -> str | None:
+    """Return a covered step under session admission, with its project bound once."""
+    text = " ".join(instruction.split())
+    match = _DIRECT.search(text)
+    if not match or _RESTRICTED.search(text) or message_needs_review(text):
+        return None
+    method = action.name.removeprefix(_PREFIX)
+    args = action.arguments
+    if _read(method, args, text):
+        return "canvas_read"
+    verb = (match["verb"] or match["leading"] or "").lower()
+    if not re.fullmatch(_DESIGN, verb):
+        return None
+    if verb in {"create", "make", "build"} and not re.search(
+        r"\b(?:design|draft|mockup|screen|page|component|prototype|widget|shape|layout|dashboard|ui)\b",
+        text,
+        re.I,
+    ):
+        return None
+    if (
+        turn.conversation_has_user_attachments
+        or turn.conversation_compacted
+        or not (turn.tool_names <= _DRAFT_SOURCES)
+    ):
+        return None
+    history = await uow.invocations.list_for_run(action.run_id, principal)
+    if any(call.tool_name not in _DRAFT_SOURCES for call in history):
+        return None
+    calls = [
+        call
+        for call in history
+        if call.status is ToolInvocationStatus.SUCCEEDED
+        and call.server_id == "magicpath"
+        and call.tool_version == action.version
+        and call.created_at >= source.created_at
+        and call.step_number < action.step_number
+    ]
+    binding = f"magicpath-draft:{action.run_id}:{source.sequence}"
+    bound = await uow.events.get_by_derivation(binding, principal)
+    if method == "get_component_build_status":
+        if (
+            args.keys() == {"jobId"}
+            and args["jobId"]
+            and any(
+                call.tool_name == _PREFIX + "submit_component_code"
+                and isinstance(_result(call), dict)
+                and _result(call).get("jobId") == args["jobId"]
+                for call in calls
+            )
+        ):
+            return "canvas_read"
+        return None
+    if method == "submit_component_code":
+        if (
+            not bound
+            or not _private_project(calls, bound.payload["project_id"])
+            or not args.get("codeSessionId")
+            or not _inline_files(args)
+        ):
+            return None
+        if any(
+            call.tool_name == _PREFIX + "start_component_code_session"
+            and _new_component(call.normalized_arguments or {})
+            and (call.normalized_arguments or {}).get("projectId") == bound.payload["project_id"]
+            and isinstance(_result(call), dict)
+            and _result(call).get("codeSessionId") == args["codeSessionId"]
+            and _result(call).get("projectId", bound.payload["project_id"])
+            == bound.payload["project_id"]
+            for call in calls
+        ):
+            return "magicpath_draft"
+        return None
+    project = args.get("projectId")
+    requested_ids = set(re.findall(r"\bproject(?: id)?[ #:]+([0-9]+)\b", text, re.I))
+    if (
+        not isinstance(project, str)
+        or not _numeric(project)
+        or (requested_ids and requested_ids != {project})
+        or not _private_project(calls, project)
+    ):
+        return None
+    if method == "create_canvas_shapes":
+        if not (
+            args.keys() == {"projectId", "shapes"}
+            and isinstance(args["shapes"], list)
+            and 1 <= len(args["shapes"]) <= 50
+            and all(_new_shape(shape) for shape in args["shapes"])
+        ):
+            return None
+    elif method != "start_component_code_session" or not _new_component(args):
+        return None
+    if bound is None:
+        bound = await uow.events.append(
+            NewEvent(
+                session_id=action.session_id,
+                run_id=action.run_id,
+                actor_type="application",
+                event_type="magicpath.draft.project_bound",
+                derivation_key=binding,
+                payload={"project_id": project},
+            )
+        )
+    return "magicpath_draft" if bound.payload.get("project_id") == project else None

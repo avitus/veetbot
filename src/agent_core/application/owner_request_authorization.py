@@ -12,6 +12,7 @@ from agent_core.application.highlight_reel_request import (
     requested_highlight_reel,
 )
 from agent_core.application.job_request_grants import run_allows_job_request_grant
+from agent_core.application.magicpath_design import requested_design_step
 from agent_core.application.magicpath_request_grants import magicpath_login, magicpath_read
 from agent_core.domain.agents import Principal, owned_by
 from agent_core.domain.events import EventEnvelope, NewEvent
@@ -336,10 +337,12 @@ class OwnerRequestAuthorizer:
             action.target.kind == "mcp"
             and server == "magicpath"
             and action.side_effect is SideEffectClass.EXTERNAL_WRITE
-            and magicpath_read(action.name, action.arguments)
-            and self._catalog(run.session_id, action.name)
+            and action.version
+            and self._catalog(run.session_id, action.name) == action.version
         ):
-            operation = "canvas_read"
+            operation = (
+                "canvas_read" if magicpath_read(action.name, action.arguments) else "magicpath"
+            )
         elif (
             account
             and server
@@ -444,8 +447,24 @@ class OwnerRequestAuthorizer:
             ):
                 return refused
             instruction = owner_message_instruction(newest.payload.get("content"))
-            if operation == "canvas_read" and await magicpath_login(uow, principal) is None:
-                return refused
+            if operation in {"canvas_read", "magicpath"}:
+                login = await magicpath_login(uow, principal)
+                if login is None:
+                    return refused
+                if operation == "magicpath":
+                    if (
+                        newest.sequence != run.seed_event_sequence
+                        or newest.payload.get("trust", "user") != "user"
+                        or login > newest.created_at
+                        or self._now() >= newest.created_at + timedelta(hours=2)
+                    ):
+                        return refused
+                    covered = await requested_design_step(
+                        uow, principal, action, newest, instruction, turn
+                    )
+                    if covered is None:
+                        return refused
+                    operation = covered
             if operation == "private_table":
                 reel_request = begins_highlight_reel_request(instruction)
                 if reel_request and (
@@ -518,7 +537,7 @@ class OwnerRequestAuthorizer:
                     ):
                         return refused
             reference = str(newest.id)
-            if operation in {"organize", "draft", "send", "highlight_reel"}:
+            if operation in {"organize", "draft", "send", "highlight_reel", "magicpath_draft"}:
                 receipt = await reserve_owner_request_receipt(
                     uow, principal, action, operation, newest.sequence
                 )

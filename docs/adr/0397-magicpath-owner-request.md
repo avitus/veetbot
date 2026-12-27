@@ -1,0 +1,38 @@
+# ADR-0397. An explicit MagicPath request covers discovery and private drafts
+
+- Status: Proposed following the owner's direction on 2026-12-27.
+- Amends ADR-0358 and ADR-0363 under engineering plan section 9.3.
+
+An owner who asked for a redesign had to approve two component searches and
+a page of project results separately. MagicPath classifies the entire
+connection as capable of writes. The prior read rule covered only project
+discovery without arguments and a canvas read by ID.
+
+Use the authenticated owner's current, direct instruction naming MagicPath
+as authority for the following calls in that interactive run. Require the
+official signed-in endpoint, the owner's login predating the request, the
+exact remote method and pinned catalog, and the ordinary owner authorization
+checks. The new authority ends with the next owner message or after two hours.
+
+- Allow project pagination, selection, project, component, image and canvas
+  lookups with bounded arguments. Search terms must come from the request.
+- For a design instruction, allow new shapes and new component sessions in
+  one project. A successful project lookup in this run must show a personal
+  project with sharing, public listing and library status all off. Bind the
+  project on the first draft operation. Check the latest available project
+  evidence again at submission. MagicPath can change sharing between calls.
+- A new component's inline files must target a session returned by a successful
+  creation in this run. Build checks must match a returned job. Keep the
+  normal content checks and require ordinary approval for unrecognized
+  arguments, other destinations, existing component edits or file deletions.
+  Check the tools used in the turn and run. Allow these MagicPath methods,
+  Cockpit reads and sandbox scripts. Compaction and attachments require review.
+- Each draft write consumes an owner request receipt under session admission,
+  with the existing 25-operation limit. Keep denials, explicit review flags,
+  the ordinary approval path and the original four-method card unchanged.
+
+The instruction and disclosure checks are conservative heuristics. A
+qualifier or a search term supplied by a tool can still require review.
+The scripted provider in `tests/gates/test_magicpath_owner_request.py`
+checks both dispatch counts and authorization evidence. No existing
+approval is resolved by this change.
