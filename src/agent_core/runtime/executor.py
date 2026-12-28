@@ -770,9 +770,24 @@ class RunExecutor:
             promote_follow_ups=self._promote_follow_ups,
         )
         context: RunContext | None = None
+        checkpoint_load_failed = False
         try:
-            async with self._uow_factory() as uow:
-                persisted_checkpoint = await uow.checkpoints.latest(run.id)
+            for attempt in range(2):
+                try:
+                    async with self._uow_factory() as uow:
+                        persisted_checkpoint = await uow.checkpoints.latest(run.id)
+                    break
+                except Exception as error:
+                    state = getattr(getattr(error, "orig", None), "sqlstate", None)
+                    if lease is None or state != "40P01":
+                        raise
+                    log_failure(
+                        logger, "checkpoint_load_deadlock", error, phase="run", run_id=str(run.id)
+                    )
+                    if attempt:
+                        # No authoritative version. Let the lease expire without a stale write.
+                        checkpoint_load_failed = True
+                        raise
             if persisted_checkpoint is not None:
                 checkpoint_state = persisted_checkpoint
                 finalization.checkpoint = persisted_checkpoint
@@ -1061,6 +1076,8 @@ class RunExecutor:
                 ),
             )
         except Exception as exc:
+            if checkpoint_load_failed:
+                raise
             if lease is not None and isinstance(exc, DatabaseCapacityError):
                 # Stop heartbeating. The lease reaper owns bounded checkpoint recovery.
                 raise
