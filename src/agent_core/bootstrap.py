@@ -1850,7 +1850,10 @@ async def operator_reliability(
             if journal_hours:
                 try:
                     records, truncated = await read_journal(principal.tenant_id, journal_hours)
-                except (OSError, TimeoutError, JournalUnavailableError):
+                except JournalUnavailableError as exc:
+                    records = exc.protected
+                    unavailable = True
+                except (OSError, TimeoutError):
                     unavailable = True
             if notify:
                 report = await check_reliability(

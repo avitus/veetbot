@@ -564,8 +564,10 @@ remain governed by the full milestone requirements above.
 
 ## Automatic journal investigations (ADR-0366)
 
-The optional five-minute reliability check also scans the most recent 1,024
-structured error, exception or critical messages across the named application systemd units. The
+The optional five-minute reliability check scans up to 1,024 structured errors,
+exceptions or critical messages across the named application systemd units.
+Select the newest fingerprinted run errors first. Use the remaining budget for
+other errors, newest first. A failed second read preserves the first sample. The
 journal window defaults to 24 hours and is independent of the run-rate window.
 The scanner has a twenty-second deadline, an eight MiB input budget and a
 bounded line reader. These limits apply across the selected units before tenant

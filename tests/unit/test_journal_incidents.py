@@ -62,6 +62,61 @@ async def test_no_matching_journal_entries_is_a_successful_observation(
     assert await read_journal("local", 24) == ([], False)
 
 
+@pytest.mark.parametrize("burst", ["count", "bytes", "failure"])
+async def test_service_burst_cannot_displace_fingerprinted_incidents(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, burst: str
+) -> None:
+    import os
+    import sys
+
+    from agent_core.observability import journal
+
+    run_id = UUID(int=42)
+    common = {"release_id": "20261201-063647-140c296", "tenant_id": "local", "level": "error"}
+    incident = {**common, "run_id": str(run_id), "error_fingerprint": "b" * 64}
+    diagnostic = {**common, "run_id": str(run_id)}
+    service = {
+        **common,
+        "event": "service error",
+        "message": "x" * (1000 if burst == "bytes" else 4),
+    }
+    rows = [
+        service,
+        {**service, "error_fingerprint": "c" * 64},
+        service,
+        diagnostic,
+        incident,
+        incident,
+    ]
+    binary = tmp_path / "journalctl"
+    binary.write_text(
+        f"#!{sys.executable}\n"
+        "import json, re, sys\n"
+        "pattern = sys.argv[sys.argv.index('--grep') + 1]\n"
+        "limit = int(sys.argv[sys.argv.index('--lines') + 1])\n"
+        f"lines = [json.dumps(row) for row in {rows!r}]\n"
+        "selected = [line for line in lines if re.search(pattern, line)][:limit]\n"
+        f"if {burst!r} == 'failure' and 'service error' in selected[0]: sys.exit(2)\n"
+        "for line in selected: print(line)\n"
+    )
+    binary.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{tmp_path}:{os.environ['PATH']}")
+    monkeypatch.setattr(journal, "MAX_RECORDS", 4)
+    if burst == "bytes":
+        monkeypatch.setattr(journal, "_MAX_BYTES", 900)
+    if burst == "failure":
+        with pytest.raises(journal.JournalUnavailableError) as error:
+            await journal.read_journal("local", 24)
+        records = error.value.protected
+    else:
+        records, truncated = await journal.read_journal("local", 24)
+        assert truncated and len(records) <= 4
+        if burst == "count":
+            assert journal.service_counts(records) == {"unscoped_error": 2}
+    (finding,) = investigate(records, {run_id: RunStatus.FAILED})
+    assert finding.occurrences == 2 and finding.fingerprint == "b" * 64
+
+
 def test_first_observation_can_request_repair_without_a_recurring_alarm() -> None:
     from agent_core.observability.journal import JournalFailure
 
@@ -191,3 +246,17 @@ def test_first_observation_diagnoses_adapter_failures(
     assert item
     (result,) = investigate([item], {run: RunStatus.COMPLETED}, minimum_occurrences=1)
     assert expected in result.finding.lower()
+
+
+async def test_truncation_does_not_hide_failed_journal_status(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from agent_core.observability import journal
+
+    binary = tmp_path / "journalctl"
+    binary.write_text("#!/bin/sh\nprintf 'one\\ntwo\\n'\nexit 2\n")
+    binary.chmod(0o755)
+    monkeypatch.setenv("PATH", str(tmp_path))
+    monkeypatch.setattr(journal, "MAX_RECORDS", 1)
+    with pytest.raises(journal.JournalUnavailableError):
+        await journal.read_journal("local", 24)

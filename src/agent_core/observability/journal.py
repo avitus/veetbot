@@ -48,6 +48,10 @@ _KNOWN_EVENTS = {
 class JournalUnavailableError(RuntimeError):
     """The source could not supply a bounded observation."""
 
+    def __init__(self, message: str, *, protected: list[JournalFailure] | None = None) -> None:
+        super().__init__(message)
+        self.protected = protected or []
+
 
 class JournalIncident(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
@@ -327,10 +331,43 @@ def journal_failure(line: bytes, tenant: str) -> JournalFailure | None:
     )
 
 
+# Partition at the source, before journalctl applies its line limit. The
+# second query excludes the first even when the JSON field order varies.
+_RUN_TRACE = r'(?=.*"run_id"\s*:\s*"[^"]+")(?=.*"error_fingerprint"\s*:\s*"[0-9a-f]{64}")'
+_ERROR = r'.*"level"\s*:\s*"(error|critical|exception)"'
+
+
 async def read_journal(tenant: str, hours: int) -> tuple[list[JournalFailure], bool]:
-    """Read only the most recent bounded matches from trusted service units."""
+    """Prioritize fingerprinted run evidence within one time, byte and record budget."""
     if not 1 <= hours <= 168:
         raise ValueError("journal window outside one hour to one week")
+    protected: list[JournalFailure] = []
+    try:
+        async with asyncio.timeout(20):
+            protected, count, size, truncated = await _read_sample(
+                tenant, hours, "^" + _RUN_TRACE + _ERROR, MAX_RECORDS, _MAX_BYTES
+            )
+            if truncated or size == _MAX_BYTES:
+                return protected, True
+            extra, _, _, truncated = await _read_sample(
+                tenant,
+                hours,
+                "^(?!" + _RUN_TRACE + ")" + _ERROR,
+                MAX_RECORDS - count,
+                _MAX_BYTES - size,
+            )
+            return protected + extra, truncated
+    except (OSError, TimeoutError, JournalUnavailableError) as exc:
+        if not protected:
+            raise
+        raise JournalUnavailableError(
+            "supplemental journal unavailable", protected=protected
+        ) from exc
+
+
+async def _read_sample(
+    tenant: str, hours: int, pattern: str, limit: int, byte_budget: int
+) -> tuple[list[JournalFailure], int, int, bool]:
     proc = await asyncio.create_subprocess_exec(
         "journalctl",
         "--system",
@@ -340,9 +377,9 @@ async def read_journal(tenant: str, hours: int) -> tuple[list[JournalFailure], b
         f"{hours} hours ago",
         "--reverse",
         "--grep",
-        r'"level"\s*:\s*"(error|critical|exception)"',
+        pattern,
         "--lines",
-        str(MAX_RECORDS + 1),
+        str(limit + 1),
         *(f"_SYSTEMD_UNIT=veetbot-{role}.service" for role in _ROLES),
         env={"PATH": os.environ.get("PATH", os.defpath), "LC_ALL": "C"},
         stdout=asyncio.subprocess.PIPE,
@@ -352,29 +389,35 @@ async def read_journal(tenant: str, hours: int) -> tuple[list[JournalFailure], b
     assert proc.stdout is not None and proc.stderr is not None
     records: list[JournalFailure] = []
     size = count = 0
+    selector = re.compile(pattern.encode())
     try:
-        async with asyncio.timeout(20):
-            async for line in proc.stdout:
-                size += len(line)
-                count += 1
-                if size > _MAX_BYTES or count > MAX_RECORDS + 1:
-                    raise JournalUnavailableError("journal read exceeded its evidence budget")
+        async for line in proc.stdout:
+            size += len(line)
+            count += 1
+            if count > limit + 1:
+                raise JournalUnavailableError("journal returned more than the requested sample")
+            if size > byte_budget:
+                if byte_budget < _MAX_BYTES:
+                    # Never use unverified supplemental output after an early stop.
+                    return [], count, size, True
+                raise JournalUnavailableError("journal read exceeded its evidence budget")
+            if count <= limit and selector.search(line):
                 record = journal_failure(line, tenant)
-                if record and count <= MAX_RECORDS:
+                if record is not None:
                     records.append(record)
-            # journalctl --grep exits 1 without output on a readable, quiet journal.
-            # Access errors and partial reads produce diagnostics on stderr.
-            has_diagnostic = bool(await proc.stderr.read(1))
-            status = await proc.wait()
-            if has_diagnostic or (status != 0 and not (status == 1 and count == 0)):
-                raise JournalUnavailableError("service journal unavailable")
+        # journalctl --grep exits 1 without output on a readable, quiet journal.
+        # Access errors and partial reads produce diagnostics on stderr.
+        has_diagnostic = bool(await proc.stderr.read(1))
+        status = await proc.wait()
+        if has_diagnostic or (status != 0 and not (status == 1 and count == 0)):
+            raise JournalUnavailableError("service journal unavailable")
     except ValueError as exc:
         raise JournalUnavailableError("journal record exceeded its evidence budget") from exc
     finally:
         if proc.returncode is None:
             proc.kill()
             await proc.communicate()
-    return records, count > MAX_RECORDS
+    return records, count, size, count > limit
 
 
 def service_counts(records: list[JournalFailure]) -> dict[str, int]:

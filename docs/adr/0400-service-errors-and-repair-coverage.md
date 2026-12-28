@@ -7,7 +7,10 @@ ADRs 0366, 0372 and 0373. No milestone gate moves.
 ## Decision
 
 Scan structured errors, including records without fingerprints. Keep the
-journal budget, release check and owner join. When a service has no run, count
+journal budget, release check and owner join. Read fingerprinted run errors
+first. Use the remaining time, record and byte allowance for other errors.
+If this supplemental read fails, report the failure and keep the completed
+run sample available for investigation. When a service has no run, count
 only a fixed category and alert the configured operator once per release and
 category. Discard the message, identifiers and frames. These observations cannot
 authorize repair. A pool connection reclaimed during garbage collection merits
