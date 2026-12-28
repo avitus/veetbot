@@ -57,6 +57,8 @@ cannot authorize a call through the previous account's client.
   run. Preserve the earlier basic canvas read when no target was specified,
   including questions about the owner's project activity log, timeline
   or who made changes to an unnamed project.
+  A possessive such as "my project's" separates the unnamed project
+  from its details. An additional project reference still needs resolution.
   Recognize detail nouns and their modifiers. An unknown phrase after
   "my project" can name a project even in lowercase and requires resolution.
   An unscoped search or selection cannot establish a scoped result.

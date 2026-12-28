@@ -215,6 +215,13 @@ _ROLE = r"(?:project|canvas) (?:members|collaborators|contributors|editors|owner
 
 def _describes_canvas(text: str) -> bool:
     """Distinguish what to inspect from a destination such as 'project Apollo'."""
+    # An explicit possessive ends the unnamed reference before the detail.
+    # An additional project reference still needs independent resolution.
+    possessive = re.fullmatch(_INTRO + r"(?:project|canvas)['\u2019]s (.+)", text)
+    if possessive:
+        return not re.search(
+            r"\b(?:projects?|canvases|canvas|named|called|id|in|from|to|for|on)\b", possessive[1]
+        )
     # A detail phrase has a known head and qualifiers. Arbitrary lowercase
     # words after "my project" can be a literal name, e.g. "apollo dashboard".
     if re.fullmatch(
@@ -233,10 +240,12 @@ def _describes_canvas(text: str) -> bool:
             + modifiers
             + r"(?:project|canvas)(?:['\u2019]s)? "
             + modifiers
-            + r"(?:(?:activity|revision|version|change|edit|update|design|component|image|event) )?"
+            + r"(?:(?:activity|revision|version|change|edit|update|design|component|image|event|"
+            r"sharing|access|visibility|security|privacy|export|collaboration|member) )?"
             r"(?:details|changes|updates|edits|activity|history|contents|information|"
             r"timeline|log|feed|progress|versions|revisions|assets|comments|layers|"
-            r"overview|summary|status|components|images|settings|metadata|layout|design)",
+            r"overview|summary|status|components|images|settings|metadata|layout|design|"
+            r"permissions|options|access|visibility|members|collaborators|owner)",
             text,
         )
         is not None
