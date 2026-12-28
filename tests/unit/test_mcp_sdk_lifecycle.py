@@ -42,6 +42,23 @@ def stdio_client() -> SDKMCPClient:
     return SDKMCPClient(config, credential, build_stdio_environment(config, credential))
 
 
+async def test_sdk_accepts_bound_operation_before_transport_io(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from unittest.mock import AsyncMock
+
+    client = stdio_client()
+    connected = AsyncMock(spec=ProtocolClient)
+    connected.call_tool.return_value = None
+    monkeypatch.setattr(client, "_client", connected)
+    args = {"items": [{"id": "123"}]}
+    accepted = client.call_tool("read", args)
+    connected.call_tool.assert_not_awaited()
+    args["items"][0]["id"] = "456"
+    await accepted
+    connected.call_tool.assert_awaited_once_with("read", {"items": [{"id": "123"}]})
+
+
 async def test_completed_runs_release_real_sdk_transports_without_accumulation() -> None:
     """Completed runs retire their actual stdio contexts before another session opens."""
     server = Path(__file__).resolve().parents[1] / "fixtures/mcp_stdio_environment_server.py"

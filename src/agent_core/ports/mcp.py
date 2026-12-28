@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Coroutine
 from datetime import datetime
 from types import TracebackType
 from typing import Any, Protocol, Self
@@ -39,7 +40,9 @@ class MCPClient(Protocol):
 
     async def discover(self) -> MCPDiscovery: ...
 
-    async def call_tool(self, name: str, arguments: dict[str, Any]) -> MCPCallResult: ...
+    def call_tool(self, name: str, arguments: dict[str, Any]) -> Coroutine[Any, Any, MCPCallResult]:
+        """Synchronously accept the call for this connection. Start I/O only when awaited."""
+        ...
 
     async def read_resource(self, uri: str | None) -> MCPCallResult: ...
 

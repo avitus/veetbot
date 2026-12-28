@@ -381,7 +381,7 @@ class MCPRuntime:
         ]
 
     async def _owner_access(
-        self, connection: _Connection, uow: RepositoryUnitOfWork
+        self, connection: _Connection, uow: RepositoryUnitOfWork, *, lock_sign_in: bool
     ) -> tuple[MCPServerAccess | None, str | None]:
         """Return current access or the reason Settings withdrew the whole connection.
 
@@ -397,7 +397,9 @@ class MCPRuntime:
         authorization = (
             None
             if current is None
-            else await uow.mcp_servers.get_authorization(pinned.tenant_id, pinned.server_id)
+            else await uow.mcp_servers.get_authorization(
+                pinned.tenant_id, pinned.server_id, for_update=lock_sign_in
+            )
         )
         if (
             current is None
@@ -1189,8 +1191,12 @@ class MCPRuntime:
             if connection.unavailable_reason is not None:
                 return self._unavailable(connection.unavailable_reason)
 
-            async def check_access(uow: RepositoryUnitOfWork) -> None:
-                access, connection.unavailable_reason = await self._owner_access(connection, uow)
+            async def check_access(
+                uow: RepositoryUnitOfWork, *, lock_sign_in: bool = False
+            ) -> None:
+                access, connection.unavailable_reason = await self._owner_access(
+                    connection, uow, lock_sign_in=lock_sign_in
+                )
                 if connection.unavailable_reason is not None:
                     raise MCPUnavailableError(connection.unavailable_reason)
                 if access is MCPServerAccess.READ_ONLY and remote_name in DIRECT_MESSAGE_METHODS:
@@ -1214,7 +1220,6 @@ class MCPRuntime:
                         self._uow_factory() as uow,
                         uow.sessions.admission(context.session_id, context.principal),
                     ):
-                        await check_access(uow)
                         newest = await uow.events.latest_before(
                             context.session_id,
                             (1 << 63) - 1,
@@ -1229,6 +1234,9 @@ class MCPRuntime:
                             )
                         ):
                             raise MCPUnavailableError("tool.withdrawn")
+                        # Take the same row lock as Settings sign-out last. No
+                        # suspension separates this read and client acceptance.
+                        await check_access(uow, lock_sign_in=True)
                         prepared = operation()
                         cleanup.callback(prepared.close)
                     if self._clock.now() >= request.expires_at:

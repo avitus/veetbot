@@ -178,22 +178,22 @@ def _complete_projects(calls: list[ToolInvocation]) -> list[dict[str, Any]] | No
 
 def _describes_canvas(text: str) -> bool:
     """Distinguish what to inspect from a destination such as 'project Apollo'."""
-    # In a possessive question the project is already specified generically.
-    # Allow open-ended descriptions, but keep explicit names and IDs scoped.
-    detail = re.fullmatch(
-        r"(?i:(?:me )?(?:my|our|this|that) (?:(?:current|selected|active|open) )?"
-        r"(?:magicpath )?(?:project|canvas)(?:['\u2019]s)?) ([a-z]+(?: [a-z]+)+)",
-        text,
+    # A detail phrase has a known head and qualifiers. Arbitrary lowercase
+    # words after "my project" can be a literal name, e.g. "apollo dashboard".
+    modifiers = (
+        r"(?:(?:recent|latest|new|last|all|previous|current|pending|full|complete|entire) )*"
     )
-    if detail:
-        return not re.search(r"\b(?:named|called|id|number|project|canvas)\b", detail[1])
     return (
         re.fullmatch(
-            _INTRO + r"(?:(?:recent|latest|new|last|all|previous|current|pending) )*"
-            r"(?:project|canvas)(?:['\u2019]s)? "
+            _INTRO
+            + modifiers
+            + r"(?:project|canvas)(?:['\u2019]s)? "
+            + modifiers
+            + r"(?:(?:activity|revision|version|change|edit|update|design|component|image|event) )?"
             r"(?:details|changes|updates|edits|activity|history|contents|information|"
+            r"timeline|log|feed|progress|versions|revisions|assets|comments|layers|"
             r"overview|summary|status|components|images|settings|metadata|layout|design)",
-            text.casefold(),
+            text,
         )
         is not None
     )
@@ -231,6 +231,7 @@ def _generic_subject(
         )
     return (
         _generic_reference(subject)
+        or (basic_canvas and _describes_canvas(subject))
         or subject in {"design", "the design", "projects", "my projects", "it", "this", "that"}
         or re.fullmatch(_OBJECT_ID, subject) is not None
     )
@@ -261,15 +262,11 @@ def _destinations(
     # punctuation. Unusually long runs of punctuation require approval.
     if re.search(r"[^\w\s]{17}", subject):
         return set()
-    original = subject
-    subject = subject.casefold()
     stem = subject.rstrip(".!?")
     punctuation = subject[len(stem) :]
     subject, endings = _split_endings(stem)
     location = re.fullmatch(r"(.+?) (in|from|of|for|about|on) (.+)", subject)
     generic = _generic_subject(subject, location, context, basic_canvas=basic_canvas)
-    if basic_canvas and not location:
-        generic |= _describes_canvas(original[: len(subject)])
     rows = _complete_projects(calls)
     if rows is None:
         if generic and (basic_canvas or not endings):
@@ -306,11 +303,12 @@ def _destinations(
 def _project_scope(
     text: str, calls: list[ToolInvocation], bound: EventEnvelope | None, *, basic_canvas: bool
 ) -> set[str] | None:
-    verb = re.search(rf"\b(?:{_DESIGN}|{_LOOKUP}|open)\s+(.+)$", text, re.I)
+    text = text.casefold()
+    verb = re.search(rf"\b(?:{_DESIGN}|{_LOOKUP}|open)\s+(.+)$", text)
     targets = _destinations(
         verb[1] if verb else text,
         calls,
-        text[: verb.start(1)].casefold() if verb else "",
+        text[: verb.start(1)] if verb else "",
         basic_canvas=basic_canvas,
     )
     if bound is None:

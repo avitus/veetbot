@@ -923,6 +923,7 @@ async def test_generic_prepositional_canvas_lookup(tmp_path: Path) -> None:
         "Show recent changes in my project.",
         "Show recent project changes in my project.",
         "Show my project activity log.",
+        "Show my project timeline.",
         "Show my canvas revision history.",
         "Show project details in my project.",
         "Show canvas details in my project.",
@@ -1125,7 +1126,7 @@ async def test_project_punctuation_survives_a_separator(tmp_path: Path, ending: 
     )
 
 
-@pytest.mark.parametrize("withdraw", ["message", "expiry", "queued"])
+@pytest.mark.parametrize("withdraw", ["message", "expiry", "queued", "settings"])
 @pytest.mark.parametrize(
     "method,args",
     [
@@ -1176,6 +1177,31 @@ async def test_request_withdrawn_between_admission_and_dispatch(
                             created_at=self._clock.now(),
                         )
                     )
+                elif withdraw == "settings":
+                    from agent_core.adapters.persistence.memory import (
+                        InMemoryRunPendingInputRepository,
+                    )
+
+                    pending = InMemoryRunPendingInputRepository.list_for_run
+
+                    async def change_login(
+                        repo: InMemoryRunPendingInputRepository, *args: Any
+                    ) -> Any:
+                        async with self._uow_factory() as update:
+                            auth = await update.mcp_servers.get_authorization(
+                                context.tenant_id, "magicpath"
+                            )
+                            assert auth is not None
+                            await update.mcp_servers.put_authorization(
+                                auth.model_copy(
+                                    update={"signed_in_at": seed.created_at + timedelta(seconds=1)}
+                                )
+                            )
+                        return await pending(repo, *args)
+
+                    monkeypatch.setattr(
+                        InMemoryRunPendingInputRepository, "list_for_run", change_login
+                    )
                 elif withdraw == "message":
                     await uow.events.append(
                         NewEvent(
@@ -1208,11 +1234,20 @@ async def test_mcp_dispatch_handoff_uses_session_admission_but_io_does_not(
     from collections.abc import AsyncIterator, Coroutine
     from contextlib import asynccontextmanager
 
+    from agent_core.adapters.mcp.memory import InMemoryMCPServerRepository
     from agent_core.adapters.mcp.scripted import ScriptedMCPClient
     from agent_core.adapters.persistence.memory import InMemorySessionRepository
 
     guards = 0
     observed = []
+    lock_requests: list[bool] = []
+    locked_at_handoff: list[bool] = []
+    read_auth = InMemoryMCPServerRepository.get_authorization
+
+    async def track_auth(self: InMemoryMCPServerRepository, *args: Any, **kwargs: Any) -> Any:
+        lock_requests.append(kwargs.get("for_update", False))
+        return await read_auth(self, *args, **kwargs)
+
     admission = InMemorySessionRepository.admission
     send = ScriptedMCPClient.call_tool
 
@@ -1232,13 +1267,16 @@ async def test_mcp_dispatch_handoff_uses_session_admission_but_io_does_not(
         self: ScriptedMCPClient, name: str, arguments: dict[str, object]
     ) -> Coroutine[Any, Any, MCPCallResult]:
         observed.append((name, "handoff", guards))
+        locked_at_handoff.append(lock_requests[-1])
+        accepted = send(self, name, arguments)
 
         async def run() -> MCPCallResult:
             observed.append((name, "io", guards))
-            return await send(self, name, arguments)
+            return await accepted
 
         return run()
 
+    monkeypatch.setattr(InMemoryMCPServerRepository, "get_authorization", track_auth)
     monkeypatch.setattr(InMemorySessionRepository, "admission", track)
     monkeypatch.setattr(ScriptedMCPClient, "call_tool", handoff)
     await _exercise(
@@ -1256,3 +1294,17 @@ async def test_mcp_dispatch_handoff_uses_session_admission_but_io_does_not(
         ("create_canvas_shapes", "handoff", 1),
         ("create_canvas_shapes", "io", 0),
     ]
+    assert locked_at_handoff == [True, True]
+
+
+@pytest.mark.parametrize("name", ["apollo dashboard", "my dashboard", "Apollo", "apollo"])
+async def test_unresolved_possessive_project_cannot_waive_canvas_approval(
+    tmp_path: Path, name: str
+) -> None:
+    await _exercise(
+        tmp_path,
+        f"Show my project {name}.",
+        [
+            ("get_canvas_context", {"projectId": "456"}, {}),
+        ],
+    )

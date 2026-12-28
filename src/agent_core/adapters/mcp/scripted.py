@@ -4,8 +4,9 @@ from __future__ import annotations
 
 import hmac
 from collections import deque
+from collections.abc import Coroutine
 from types import TracebackType
-from typing import Self
+from typing import Any, Self
 
 from agent_core.domain.credentials import SecretValue
 from agent_core.domain.errors import MCPTransportError, MCPUnauthorizedError
@@ -70,8 +71,13 @@ class ScriptedMCPClient:
             raise MCPUnauthorizedError
         return response.result.model_copy(deep=True)
 
-    async def call_tool(self, name: str, arguments: dict[str, object]) -> MCPCallResult:
+    def call_tool(
+        self, name: str, arguments: dict[str, object]
+    ) -> Coroutine[Any, Any, MCPCallResult]:
         del arguments
+        return self._send_tool(name)
+
+    async def _send_tool(self, name: str) -> MCPCallResult:
         return self._next("call_tool", name)
 
     async def read_resource(self, uri: str | None) -> MCPCallResult:
