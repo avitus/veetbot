@@ -37,7 +37,12 @@ Call = tuple[str, dict[str, Any], dict[str, Any]]
 
 
 async def _exercise(
-    tmp_path: Path, instruction: str, calls: list[Call], *, denied: bool = False
+    tmp_path: Path,
+    instruction: str,
+    calls: list[Call],
+    *,
+    denied: bool = False,
+    withdrawn: bool = False,
 ) -> None:
     """Every call except the last must dispatch. The last must stop at a card."""
     turns = []
@@ -67,6 +72,14 @@ async def _exercise(
         await _add_and_sign_in(app, MCPServerAccess.CHANGES)
         session = await app.sessions.create()
         run = await app.runs.submit(instruction, session)
+        if withdrawn:
+            assert sum(c.call_count for c in factory.created) == len(calls) - 1
+            async with app.uow_factory() as uow:
+                invocations = await uow.invocations.list_for_run(run, app.principal)
+                final = invocations[-1]
+                assert final.tool_name == f"mcp.magicpath.{calls[-1][0]}"
+                assert final.outcome and final.outcome.reason_code == "tool.withdrawn"
+            return
         if denied:
             assert not await app.approvals.list_pending(run_id=run)
             assert sum(c.call_count for c in factory.created) == len(calls) - 1
@@ -908,6 +921,9 @@ async def test_generic_prepositional_canvas_lookup(tmp_path: Path) -> None:
         "Tell me more about my project.",
         "What is the status of my project?",
         "Show recent changes in my project.",
+        "Show recent project changes in my project.",
+        "Show project details in my project.",
+        "Show canvas details in my project.",
         "Show me recent changes in my project in MagicPath.",
     ],
 )
@@ -1082,4 +1098,89 @@ async def test_partial_listing_cannot_disambiguate_generic_endings(
             ("list_projects", {}, {"hasMore": True, "result": [{**PROJECT, "name": "Other"}]}),
             (method, args, {}),
         ],
+    )
+
+
+@pytest.mark.parametrize("ending", [", please.", ", with MagicPath please.", "."])
+async def test_project_punctuation_survives_a_separator(tmp_path: Path, ending: str) -> None:
+    await _exercise(
+        tmp_path,
+        f"Use MagicPath to redesign Ship It!{ending}",
+        [
+            (
+                "list_projects",
+                {},
+                {
+                    "total": 2,
+                    "result": [
+                        {**PROJECT, "name": "Ship It!"},
+                        {**PROJECT, "id": "456", "name": "Ship It"},
+                    ],
+                },
+            ),
+            ("list_project_images", {"projectId": "456"}, {}),
+        ],
+    )
+
+
+@pytest.mark.parametrize("withdraw", ["message", "expiry"])
+@pytest.mark.parametrize(
+    "method,args",
+    [
+        ("list_project_images", {"projectId": "123"}),
+        ("create_canvas_shapes", {"projectId": "123", "shapes": [SHAPE]}),
+    ],
+)
+async def test_request_withdrawn_between_admission_and_dispatch(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    withdraw: str,
+    method: str,
+    args: dict[str, Any],
+) -> None:
+    from datetime import timedelta
+
+    from agent_core.adapters.determinism import FixedClock
+    from agent_core.domain.events import NewEvent
+    from agent_core.domain.tools import ToolExecutionContext, ToolResult, ToolSpec
+    from agent_core.mcp.runtime import MCPRuntime
+
+    call = MCPRuntime.call_tool
+
+    async def before_send(
+        self: MCPRuntime,
+        context: ToolExecutionContext,
+        spec: ToolSpec,
+        remote_name: str,
+        arguments: dict[str, Any],
+    ) -> ToolResult:
+        if remote_name == method:
+            async with self._uow_factory() as uow:
+                seed = await uow.events.latest_before(
+                    context.session_id, (1 << 63) - 1, "user.message.created", context.principal
+                )
+                assert seed is not None
+                if withdraw == "message":
+                    await uow.events.append(
+                        NewEvent(
+                            session_id=context.session_id,
+                            run_id=context.run_id,
+                            actor_type="principal",
+                            actor_id=context.principal.principal_id,
+                            event_type="user.message.created",
+                            payload={"content": "Stop."},
+                        )
+                    )
+                else:
+                    monkeypatch.setattr(
+                        self, "_clock", FixedClock(seed.created_at + timedelta(hours=2))
+                    )
+        return await call(self, context, spec, remote_name, arguments)
+
+    monkeypatch.setattr(MCPRuntime, "call_tool", before_send)
+    await _exercise(
+        tmp_path,
+        REQUEST,
+        [("list_projects", {}, {"result": [PROJECT]}), (method, args, {})],
+        withdrawn=True,
     )

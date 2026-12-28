@@ -162,6 +162,14 @@ class AdvisoryVerdict(BaseModel):
     advisor_version: str = Field(min_length=1, max_length=128)
 
 
+class MCPRequestConstraint(BaseModel):
+    """The exact session message and deadline that authorize an MCP dispatch."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+    event_id: int
+    expires_at: datetime
+
+
 class StandingAuthorization(BaseModel):
     """Auditable authority that may satisfy an approval-required decision."""
 
@@ -173,6 +181,7 @@ class StandingAuthorization(BaseModel):
     # which use of the grant this was, and the approval view of the action.
     dispatch_constraint: BrowserDispatchConstraint | None = None
     required_mcp_signed_in_at: datetime | None = None
+    required_mcp_request: MCPRequestConstraint | None = None
     owner_call_brief: str | None = Field(default=None, max_length=4000, repr=False)
     owner_call_expires_at: datetime | None = None
     use_ordinal: int | None = Field(default=None, ge=1)
@@ -187,6 +196,7 @@ class StandingAuthorization(BaseModel):
         if not self.allowed and (
             self.dispatch_constraint is not None
             or self.required_mcp_signed_in_at is not None
+            or self.required_mcp_request is not None
             or self.owner_call_brief is not None
             or self.use_ordinal is not None
             or self.authorization_view is not None

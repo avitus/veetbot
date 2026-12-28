@@ -676,10 +676,13 @@ def _remote(name: str, description: str = "Read a design.") -> MCPRemoteTool:
     )
 
 
-@pytest.mark.parametrize("withdraw", [None, "access", "login"])
+@pytest.mark.parametrize("withdraw", [None, "access", "login", "message", "expiry"])
 async def test_a_refused_call_forces_one_refresh_and_rechecks_access(
     withdraw: str | None, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    from agent_core.domain.events import NewEvent
+    from agent_core.domain.policies import MCPRequestConstraint
+
     script = ScriptedMCPServer(
         name="docs",
         discovery=MCPDiscovery(tools=(_remote("get_design"),)),
@@ -703,6 +706,24 @@ async def test_a_refused_call_forces_one_refresh_and_rechecks_access(
         assert stored is not None
         spec = map_discovered_tools(stored, script.discovery.tools).accepted[0].spec
         context = replace(tool_context(), session_id=session_id, tenant_id=TENANT)
+        if withdraw in {"message", "expiry"}:
+            message = NewEvent(
+                session_id=session_id,
+                run_id=None,
+                actor_type="principal",
+                actor_id=composition.principal.principal_id,
+                event_type="user.message.created",
+                payload={"content": "Inspect the design."},
+            )
+            async with composition.uow_factory() as uow:
+                seed = await uow.events.append(message)
+            context = replace(
+                context,
+                principal=composition.principal,
+                required_mcp_request=MCPRequestConstraint(
+                    event_id=seed.id, expires_at=clock.now() + timedelta(hours=2)
+                ),
+            )
         transport = factory.created[0]
         reauthenticate = transport.reauthenticate
 
@@ -714,6 +735,13 @@ async def test_a_refused_call_forces_one_refresh_and_rechecks_access(
             elif withdraw == "login":
                 clock.advance(timedelta(seconds=1))
                 await _signed_in(client)
+            elif withdraw == "message":
+                async with composition.uow_factory() as uow:
+                    await uow.events.append(
+                        message.model_copy(update={"payload": {"content": "Stop."}})
+                    )
+            elif withdraw == "expiry":
+                clock.advance(timedelta(hours=2))
             return changed
 
         monkeypatch.setattr(transport, "reauthenticate", refresh)

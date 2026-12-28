@@ -2066,6 +2066,9 @@ class ToolPipeline:
             required_mcp_signed_in_at=(
                 standing_authorization.required_mcp_signed_in_at if standing_authorization else None
             ),
+            required_mcp_request=(
+                standing_authorization.required_mcp_request if standing_authorization else None
+            ),
             request_approval_id=_job_request_approval_id(standing_authorization),
             owner_call_seed_sequence=owner_call_seed,
             owner_call_expires_at=(

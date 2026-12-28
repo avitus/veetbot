@@ -13,8 +13,9 @@ as authority for the following calls in that interactive run. Require the
 official signed-in endpoint, the owner's login predating the request, the
 exact remote method and pinned catalog, and the ordinary owner authorization
 checks. The new authority ends with the next owner message or after two hours.
-Bind each call to the admitting sign-in and catalog through dispatch,
-including after reconnect or authentication recovery. A replacement sign-in
+Bind each new call to the admitting message, its deadline, the sign-in
+and the catalog through dispatch, including after reconnect or
+authentication recovery. A replacement sign-in
 cannot authorize a call through the previous account's client.
 
 - Allow project pagination, selection, project, component, image and canvas
@@ -32,7 +33,8 @@ cannot authorize a call through the previous account's client.
   Check literal matches before treating a phrase as generic or as an
   object reference. Include both "Me Apollo" and "Apollo" for "Show me
   Apollo". Preserve both readings even when "please" precedes or follows
-  the service name, including punctuation at either boundary. For new
+  the service name, including punctuation at either boundary. The
+  exclamation point in "Ship It!, please" can belong to the name. For new
   reads and drafts these endings require a complete catalog even when
   the shorter wording appears generic. A qualifier such as "a layout for Apollo" specifies
   a destination. When the owner already identified the PR panel, a

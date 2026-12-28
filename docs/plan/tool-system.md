@@ -1611,6 +1611,10 @@ four things the owner, not the operator, now decides.
   sign-in withdraws an owner-added server's old client. A refresh must still
   belong to the client's sign-in. MagicPath calls covered by the owner's
   request also require the admitting sign-in and catalog at dispatch.
+  For the additional reads and private drafts in ADR-0397, carry the
+  admitting message ID and expiry through execution. Recheck the latest
+  session input and the deadline before each send, including a retry.
+  Withdrawal ends the call and leaves the connection available.
 
 Settings changes reach chats already open. Before every call to an
 owner-added server, in whichever process runs it, the runtime checks the

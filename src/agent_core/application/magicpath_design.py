@@ -176,6 +176,20 @@ def _complete_projects(calls: list[ToolInvocation]) -> list[dict[str, Any]] | No
     return rows
 
 
+def _describes_canvas(text: str) -> bool:
+    """Distinguish what to inspect from a destination such as 'project Apollo'."""
+    return (
+        re.fullmatch(
+            _INTRO + r"(?:(?:recent|latest|new|last|all|previous|current|pending) )*"
+            r"(?:project|canvas)(?:['\u2019]s)? "
+            r"(?:details|changes|updates|edits|activity|history|contents|information|"
+            r"overview|summary|status|components|images|settings|metadata|layout|design)",
+            text,
+        )
+        is not None
+    )
+
+
 def _generic_subject(
     subject: str, location: re.Match[str] | None, context: str, *, basic_canvas: bool
 ) -> bool:
@@ -184,7 +198,9 @@ def _generic_subject(
         if _generic_reference(right):
             # The older ID-only canvas permission covers questions about an
             # unnamed project regardless of the requested details.
-            if basic_canvas and not re.search(r"\b(?:project|canvas)\b", left):
+            if basic_canvas and (
+                not re.search(r"\b(?:project|canvas)\b", left) or _describes_canvas(left)
+            ):
                 return True
             return (
                 _generic_reference(left)
@@ -206,6 +222,7 @@ def _generic_subject(
         )
     return (
         _generic_reference(subject)
+        or (basic_canvas and _describes_canvas(subject))
         or subject in {"design", "the design", "projects", "my projects", "it", "this", "that"}
         or re.fullmatch(_OBJECT_ID, subject) is not None
     )
@@ -223,8 +240,8 @@ def _split_endings(subject: str) -> tuple[str, tuple[str, ...]]:
             separator = prefix[len(subject) :]
             variants = {separator + ending[0], " " + ending[0]}
             endings |= {part + tail for part in variants for tail in endings | {""}}
-            if separator.strip():
-                endings.add(separator.rstrip())
+            # In "Ship It!, please" the exclamation point can end the name.
+            endings.update(separator[:i] for i in range(1, len(separator.rstrip()) + 1))
     return subject, tuple(endings)
 
 
@@ -232,7 +249,13 @@ def _destinations(
     subject: str, calls: list[ToolInvocation], context: str, *, basic_canvas: bool
 ) -> set[str] | None:
     """None permits discovery. An empty set means the target could not be established."""
-    subject, endings = _split_endings(subject)
+    # Keep the possible boundary between name punctuation and sentence
+    # punctuation. Unusually long runs of punctuation require approval.
+    if re.search(r"[^\w\s]{17}", subject):
+        return set()
+    stem = subject.rstrip(".!?")
+    punctuation = subject[len(stem) :]
+    subject, endings = _split_endings(stem)
     location = re.fullmatch(r"(.+?) (in|from|of|for|about|on) (.+)", subject)
     generic = _generic_subject(subject, location, context, basic_canvas=basic_canvas)
     rows = _complete_projects(calls)
@@ -243,6 +266,11 @@ def _destinations(
         direct = re.fullmatch(rf"(?:{_OBJECT_ID}(?: and {_OBJECT_ID})* in )?{_PROJECT_ID}", subject)
         return {direct[1]} if direct and not endings else set()
 
+    endings += tuple(
+        ending + punctuation[:i]
+        for ending in ("", *endings)
+        for i in range(1, len(punctuation) + 1)
+    )
     targets = _matches(subject, rows, endings)
     if location:
         # A name preceding the preposition can veto a conflicting destination,
@@ -266,7 +294,7 @@ def _destinations(
 def _project_scope(
     text: str, calls: list[ToolInvocation], bound: EventEnvelope | None, *, basic_canvas: bool
 ) -> set[str] | None:
-    phrase = text.rstrip(".!?").casefold()
+    phrase = text.casefold()
     verb = re.search(rf"\b(?:{_DESIGN}|{_LOOKUP}|open)\s+(.+)$", phrase)
     targets = _destinations(
         verb[1] if verb else phrase,

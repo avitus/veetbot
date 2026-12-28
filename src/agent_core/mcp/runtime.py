@@ -381,7 +381,7 @@ class MCPRuntime:
         ]
 
     async def _owner_access(
-        self, connection: _Connection
+        self, connection: _Connection, context: ToolExecutionContext | None
     ) -> tuple[MCPServerAccess | None, str | None]:
         """Return current access or the reason Settings withdrew the whole connection.
 
@@ -400,6 +400,13 @@ class MCPRuntime:
                 if current is None
                 else await uow.mcp_servers.get_authorization(pinned.tenant_id, pinned.server_id)
             )
+            if context is not None and context.required_mcp_request is not None:
+                newest = await uow.events.latest_before(
+                    context.session_id, (1 << 63) - 1, "user.message.created", context.principal
+                )
+                if newest is None or newest.id != context.required_mcp_request.event_id:
+                    # Only this request ended. Keep the connection for later requests.
+                    raise MCPUnavailableError("tool.withdrawn")
         if (
             current is None
             or not current.owner_managed
@@ -992,6 +999,11 @@ class MCPRuntime:
             raise MCPUnavailableError("tool.server_unreachable")
 
         async def operation() -> MCPCallResult:
+            request = context.required_mcp_request
+            if request is not None and (
+                not connection.config.owner_managed or self._clock.now() >= request.expires_at
+            ):
+                raise MCPUnavailableError("tool.withdrawn")
             if (
                 context.required_mcp_signed_in_at is not None
                 and context.required_mcp_signed_in_at != connection.signed_in_at
@@ -1067,6 +1079,7 @@ class MCPRuntime:
             spec,
             operation,
             remote_name=remote_name,
+            context=context,
         )
 
     async def read_for_job(
@@ -1170,6 +1183,7 @@ class MCPRuntime:
         *,
         remote_name: str | None = None,
         resource_uri: str | None = None,
+        context: ToolExecutionContext | None = None,
     ) -> ToolResult:
         """Hold a transport lease through connection, invocation and auth recovery."""
         async with connection.lock:
@@ -1180,7 +1194,9 @@ class MCPRuntime:
 
             async def check_access() -> None:
                 if connection.config.owner_managed:
-                    access, connection.unavailable_reason = await self._owner_access(connection)
+                    access, connection.unavailable_reason = await self._owner_access(
+                        connection, context
+                    )
                     if connection.unavailable_reason is not None:
                         raise MCPUnavailableError(connection.unavailable_reason)
                     if (

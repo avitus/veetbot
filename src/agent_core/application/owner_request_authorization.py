@@ -21,6 +21,7 @@ from agent_core.domain.ordinary_message import DirectMessage
 from agent_core.domain.policies import (
     ActionKind,
     AuthorizationTurn,
+    MCPRequestConstraint,
     PolicyDecision,
     PolicyDecisionType,
     ProposedAction,
@@ -324,6 +325,7 @@ class OwnerRequestAuthorizer:
         account = self._accounts.get(server or "")
         message = None
         login: datetime | None = None
+        mcp_request = None
         catalog_lease: AbstractAsyncContextManager[bool] = nullcontext(True)
         reel_source: int | None = None
         method = action.name.removeprefix(f"mcp.{server}.")
@@ -452,13 +454,17 @@ class OwnerRequestAuthorizer:
                 login = await magicpath_login(uow, principal)
                 if login is None:
                     return refused
-                if operation == "magicpath" and (
-                    newest.sequence != run.seed_event_sequence
-                    or newest.payload.get("trust", "user") != "user"
-                    or login > newest.created_at
-                    or self._now() >= newest.created_at + timedelta(hours=2)
-                ):
-                    return refused
+                if operation == "magicpath":
+                    mcp_request = MCPRequestConstraint(
+                        event_id=newest.id, expires_at=newest.created_at + timedelta(hours=2)
+                    )
+                    if (
+                        newest.sequence != run.seed_event_sequence
+                        or newest.payload.get("trust", "user") != "user"
+                        or login > newest.created_at
+                        or self._now() >= mcp_request.expires_at
+                    ):
+                        return refused
                 if operation == "magicpath" or action.name == "mcp.magicpath.get_canvas_context":
                     covered = await requested_design_step(
                         uow,
@@ -557,4 +563,5 @@ class OwnerRequestAuthorizer:
             authorization_kind="owner_request",
             authorization_ref=reference,
             required_mcp_signed_in_at=login,
+            required_mcp_request=mcp_request,
         )
