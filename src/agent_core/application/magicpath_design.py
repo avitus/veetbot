@@ -103,32 +103,53 @@ def _requested_ids(text: str, kind: str) -> set[str]:
     return set(re.findall(rf"\b{kind}(?:\s*id)?[\s:#=/]+([0-9]+)\b", text, re.I))
 
 
-def _named_project(text: str, calls: list[ToolInvocation]) -> set[str] | None:
-    """Parse the owner's entire target before comparing it with any returned names."""
-    phrase = text.rstrip(".!?").casefold()
+def _destination(phrase: str) -> str | None:
+    """Keep the whole destination. None denotes a generic request or discovery."""
     if re.search(r"\b(?:my|our|a|the|this|that|current|selected|active) project$", phrase):
         return None
-    match = re.search(r"\bproject\s+(.+)$", phrase) or re.search(
-        r"\b(?:in|from|of|open|inspect|show|view) (?:the )?(.+) project$", phrase
-    )
-    if not match:
-        return set()
-    target = match[1]
+    named = re.search(r"\bproject\s+(.+)$", phrase)
+    if named:
+        return named[1]
+    # Resolve an explicit destination before considering the object of the verb.
+    location = re.search(r"\b(?:in|from|of)\s+(.+)$", phrase)
+    subject = location or re.search(rf"\b(?:{_DESIGN}|{_LOOKUP}|open)\s+(.+)$", phrase)
+    if not subject:
+        return "" if re.search(r"\bproject\b", phrase) else None
+    target = subject[1].removeprefix("the ")
+    if target.endswith(" project"):
+        return target.removesuffix(" project")
+    if not location and (
+        target in {"design", "selection", "my selection", "canvas", "projects", "my projects"}
+        or re.fullmatch(r"(?:it|this|that)(?: with .+)?", target)
+        or re.fullmatch(r"(?:component|image|revision) \d+", target)
+    ):
+        return None
+    return target
+
+
+def _named_project(target: str, calls: list[ToolInvocation]) -> set[str]:
+    """Match the complete name against a single unfiltered project listing."""
     projects = [call for call in calls if call.tool_name == _PREFIX + "list_projects"]
     if not projects:
         return set()
-    listing = max(projects, key=lambda item: item.step_number)
+    listing = max(projects, key=lambda item: (item.step_number, item.updated_at))
     args = listing.normalized_arguments or {}
     data = listing.structured_result or {}
     result = _result(listing)
     pages = (data, result) if isinstance(result, dict) else (data,)
     rows = _rows(listing, "projects")
+    limit = args.get("limit")
+    complete = any(
+        page.get("hasMore") is False
+        or (type(page.get("total")) is int and page["total"] == len(rows))
+        for page in pages
+    )
     if (
         listing.truncated
-        or not _read("list_projects", args, text)
+        or not _read("list_projects", args, target)
         or args.get("offset", 0) != 0
         or "personal" in args
-        or ("limit" in args and len(rows) >= args["limit"])
+        or (limit is not None and (len(rows) > limit or (len(rows) == limit and not complete)))
         or any(
             page.get("hasMore", False) is not False
             or page.get("nextCursor") is not None
@@ -152,15 +173,15 @@ def _project_scope(
 ) -> set[str] | None:
     """None permits discovery. An empty set means the target could not be established."""
     # A leading number can also be part of a longer project name.
-    targets = set(re.findall(r"\bproject(?:\s*id)?[\s:#=/]+([0-9]+)[.!?]?$", text, re.I))
-    mentions = re.findall(r"\bproject\b", text, re.I)
+    phrase = re.sub(r"\s+(?:in|with|using|on) magicpath$", "", text.rstrip(".!?").casefold())
+    targets = set(re.findall(r"\bproject(?:\s*id)?[\s:#=/]+([0-9]+)$", phrase))
+    mentions = re.findall(r"\bproject\b", phrase)
     if len(mentions) > 1:
         return set()
-    if not targets and mentions:
-        named = _named_project(text, calls)
-        if named is not None and len(named) != 1:
+    if not targets and (target := _destination(phrase)) is not None:
+        targets = _named_project(target, calls)
+        if len(targets) != 1:
             return set()
-        targets = named or set()
     if bound is not None:
         targets.add(bound.payload["project_id"])
     if len(targets) > 1:
@@ -223,20 +244,22 @@ def _read_in_scope(
 
 
 def _private_project(calls: list[ToolInvocation], project: str) -> bool:
-    for call in sorted(calls, key=lambda item: item.step_number, reverse=True):
-        data = _result(call)
+    for call in sorted(calls, key=lambda item: (item.step_number, item.updated_at), reverse=True):
         if call.tool_name == _PREFIX + "get_project":
-            data = [data]
-        elif call.tool_name != _PREFIX + "list_projects" or not isinstance(data, list):
+            rows = [_result(call)]
+        elif call.tool_name == _PREFIX + "list_projects":
+            rows = _rows(call, "projects")
+        else:
             continue
-        for row in data:
-            if isinstance(row, dict) and row.get("id") == project:
-                return (
-                    row.get("ownerType") == "personal"
-                    and row.get("isSharingEnabled") is False
-                    and row.get("allowPublicListing") is False
-                    and row.get("isLibrary") is False
-                )
+        matching = [row for row in rows if isinstance(row, dict) and row.get("id") == project]
+        if matching:
+            return not call.truncated and all(
+                row.get("ownerType") == "personal"
+                and row.get("isSharingEnabled") is False
+                and row.get("allowPublicListing") is False
+                and row.get("isLibrary") is False
+                for row in matching
+            )
     return False
 
 
@@ -327,6 +350,21 @@ async def requested_design_step(
     bound = await uow.events.get_by_derivation(binding, principal)
     scope = _project_scope(text, calls, bound)
     if _read(method, args, text):
+        # An explicit search phrase authorizes discovery alone. It cannot supply
+        # a project argument or override a draft binding.
+        if (
+            method == "search_components"
+            and bound is None
+            and "projectId" not in args
+            and not re.search(r"\b(?:project|in|from|of)\b", args["query"], re.I)
+            and re.fullmatch(
+                r"(?:please )?use magicpath to (?:find|search(?: for)?) "
+                rf"{re.escape(args['query'])}[.!?]?",
+                text,
+                re.I,
+            )
+        ):
+            return "canvas_read"
         return "canvas_read" if _read_in_scope(method, args, calls, scope, text) else None
     if not match or canvas_read:
         return None
@@ -364,6 +402,7 @@ async def requested_design_step(
     if method == "submit_component_code":
         if (
             not bound
+            or scope != {bound.payload["project_id"]}
             or not _private_project(calls, bound.payload["project_id"])
             or not args.get("codeSessionId")
             or not _inline_files(args)

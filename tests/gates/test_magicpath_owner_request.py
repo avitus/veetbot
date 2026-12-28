@@ -561,3 +561,119 @@ async def test_unscoped_search_cannot_supply_scoped_evidence(tmp_path: Path) -> 
             ("view_component", {"componentId": "789"}, {}),
         ],
     )
+
+
+@pytest.mark.parametrize("wrapper", ["projects", "result"])
+async def test_wrapped_listing_revokes_private_draft_submission(
+    tmp_path: Path, wrapper: str
+) -> None:
+    listing = {"projects": [{**PROJECT, "isSharingEnabled": True}]}
+    await _exercise(
+        tmp_path,
+        REQUEST,
+        [
+            ("list_projects", {}, {"result": [PROJECT]}),
+            (
+                "start_component_code_session",
+                {"projectId": "123"},
+                {"codeSessionId": "new-session"},
+            ),
+            ("list_projects", {}, listing if wrapper == "projects" else {"result": listing}),
+            ("submit_component_code", {"codeSessionId": "new-session", "files": FILES}, {}),
+        ],
+    )
+
+
+@pytest.mark.parametrize(
+    "instruction,listing_args",
+    [
+        ("Use MagicPath to redesign the Apollo project.", {}),
+        ("Use MagicPath to redesign project Apollo.", {"limit": 1}),
+        ("Use MagicPath to redesign Apollo.", {"limit": 1}),
+    ],
+)
+async def test_complete_listing_resolves_a_design_destination(
+    tmp_path: Path, instruction: str, listing_args: dict[str, int]
+) -> None:
+    await _exercise(
+        tmp_path,
+        instruction,
+        [
+            (
+                "list_projects",
+                listing_args,
+                {"result": [{**PROJECT, "name": "Apollo"}], "total": 1, "hasMore": False},
+            ),
+            ("create_canvas_shapes", {"projectId": "123", "shapes": [SHAPE]}, {}),
+            ("list_project_images", {"projectId": "456"}, {}),
+        ],
+    )
+
+
+@pytest.mark.parametrize(
+    "instruction",
+    [
+        "Use MagicPath to redesign Apollo.",
+        "Use MagicPath to redesign the dashboard in Apollo.",
+        "Redesign Apollo in MagicPath.",
+        "Use MagicPath to redesign Missing.",
+    ],
+)
+@pytest.mark.parametrize(
+    "method,args",
+    [
+        ("list_project_images", {"projectId": "456"}),
+        ("create_canvas_shapes", {"projectId": "456", "shapes": [SHAPE]}),
+    ],
+)
+async def test_prose_destination_cannot_authorize_a_different_project(
+    tmp_path: Path, instruction: str, method: str, args: dict[str, Any]
+) -> None:
+    await _exercise(
+        tmp_path,
+        instruction,
+        [
+            (
+                "list_projects",
+                {},
+                {
+                    "result": [
+                        {**PROJECT, "name": "Apollo"},
+                        {**PROJECT, "id": "456", "name": "Gemini"},
+                    ]
+                },
+            ),
+            (method, args, {}),
+        ],
+    )
+
+
+async def test_generic_project_before_magicpath_preserves_canvas_lookup(tmp_path: Path) -> None:
+    await _exercise(
+        tmp_path,
+        "Inspect my project in MagicPath.",
+        [
+            ("get_canvas_context", {"projectId": "123"}, {}),
+            ("delete_canvas_shapes", {"projectId": "123", "shapeIds": ["one"]}, {}),
+        ],
+    )
+
+
+@pytest.mark.parametrize(
+    "instruction,method,args",
+    [
+        ("Use MagicPath to find PR.", "search_components", {"query": "PR"}),
+        ("Use MagicPath to show my selection.", "get_selection", {}),
+    ],
+)
+async def test_request_for_discovery_is_not_a_project_name(
+    tmp_path: Path, instruction: str, method: str, args: dict[str, Any]
+) -> None:
+    await _exercise(
+        tmp_path,
+        instruction,
+        [
+            (method, args, {}),
+            ("delete_canvas_shapes", {"projectId": "123", "shapeIds": ["one"]}, {}),
+        ],
+    )

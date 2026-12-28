@@ -21,9 +21,11 @@ cannot authorize a call through the previous account's client.
   lookups with bounded arguments. Search terms must come from the request.
   Keep project discovery available. Limit targeted reads to the requested
   project and the draft binding when present. Match the full project name
-  against an unfiltered project listing. A partial page, multiple matches
-  or an unresolved name requires approval. A generic reference such as
-  "my project" specifies no target. Without
+  against an unfiltered project listing. This includes a name used directly
+  in an instruction such as "Redesign Apollo in MagicPath." A partial page,
+  multiple matches or an unresolved name requires approval. At the page
+  limit, require explicit evidence that the listing is complete.
+  A generic reference such as "my project" specifies no target. Without
   a specified project, new project reads need a project discovered in this
   run. Preserve the earlier basic canvas read when no target was specified.
   An unscoped search or selection cannot establish a scoped result.
@@ -35,7 +37,8 @@ cannot authorize a call through the previous account's client.
   one project. A successful project lookup in this run must show a personal
   project with sharing, public listing and library status all off. Bind the
   project on the first draft operation. Check the latest available project
-  evidence again at submission. MagicPath can change sharing between calls.
+  evidence again at submission, including listings wrapped in a projects
+  object. MagicPath can change sharing between calls.
 - A new component's inline files must target a session returned by a successful
   creation in this run. Build checks must match a returned job. Keep the
   normal content checks and require ordinary approval for unrecognized
