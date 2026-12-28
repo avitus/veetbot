@@ -714,10 +714,12 @@ public struct EmailModeView: View {
     }
 
     private var emailHeading: some View {
-        HStack(alignment: .top) {
+        HStack(alignment: directSelection ? .top : .center) {
             VStack(alignment: .leading, spacing: 4) {
                 Text("Email").veetType(.display)
-                Text(threadCount).veetType(.meta).foregroundColor(AppTheme.inkSoft)
+                if let emailSubtitle {
+                    Text(emailSubtitle).veetType(.meta).foregroundColor(AppTheme.inkSoft)
+                }
             }
             Spacer()
             #if os(iOS)
@@ -1089,20 +1091,19 @@ public struct EmailModeView: View {
         #endif
     }
 
-    /// Prefer the server's count across pages; older servers describe only the loaded rows.
-    private var threadCount: String {
-        // The compact heading describes the inbox overall. Each filter carries its own count.
-        let counts = !directSelection || EmailCollection(rawValue: model.listView) != nil ? model.collectionCounts : nil
-        let count = counts?.count(for: directSelection ? model.collection : .inbox) ?? model.items.count
-        let needing = counts?.needsYou ?? model.items.filter(\.needsOwnerReply).count
-        var line = "\(count) \(count == 1 ? "thread" : "threads")"
+    /// Compact filters already carry counts. Only identify a selection outside the filter row.
+    private var emailSubtitle: String? {
         if !directSelection {
-            let account = model.accounts.first { $0.id == model.selectedAccountID }
-            let prefix = account.map { "\($0.label) · " } ?? ""
+            let account = model.accounts.first { $0.id == model.selectedAccountID }?.label
+            let prefix = account.map { "\($0) · " } ?? ""
             if model.listView == "other" { return prefix + "Other mail" }
             if model.listView == "suspected_spam" { return prefix + "Suspected spam" }
-            return prefix + line + " · \(needing) \(needing == 1 ? "needs" : "need") you"
+            return account
         }
+        let counts = EmailCollection(rawValue: model.listView) != nil ? model.collectionCounts : nil
+        let count = counts?.count(for: model.collection) ?? model.items.count
+        let needing = counts?.needsYou ?? model.items.filter(\.needsOwnerReply).count
+        var line = "\(count) \(count == 1 ? "thread" : "threads")"
         if needing > 0 { line += " · \(needing) \(needing == 1 ? "needs" : "need") a reply" }
         return line
     }

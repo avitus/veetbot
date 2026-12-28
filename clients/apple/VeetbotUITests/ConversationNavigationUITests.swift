@@ -3379,6 +3379,10 @@ final class ConversationNavigationUITests: XCTestCase {
         let row = app.buttons["email.thread.00000000-0000-0000-0000-000000000801"]
         XCTAssertTrue(row.waitForExistence(timeout: 10))
         attachEmailScreenshot("Compact email inbox")
+        let totals = app.staticTexts.matching(NSPredicate(format: "label MATCHES %@", "[0-9]+ threads? · [0-9]+ needs? you"))
+        XCTAssertFalse(totals.firstMatch.exists, "The compact heading leaves counts to the mailbox filters")
+        XCTAssertTrue(app.buttons["email.collection.important"].isHittable)
+        XCTAssertTrue(app.buttons["email.collection.needsYou"].exists)
         XCTAssertFalse(app.textFields["email.search"].exists)
         XCTAssertTrue(app.buttons["email.search.toggle"].isHittable)
         XCTAssertTrue(app.buttons["email.other-mail-views"].isHittable)

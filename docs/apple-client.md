@@ -972,10 +972,12 @@ Sender and attachment reveals are consumed once the Email panel mounts, includin
 when it was closed; changing threads clears an unhandled reveal. Thread changes
 and panel dismissal also cancel transient highlights. Sender cards
 refresh People context for the selected message’s date, even for the same sender.
-On touch the main page has an Email heading, count and appearance toggle; on
-the Mac the window toolbar carries the title instead ("Inbox · 2 need you":
-the collection in semibold, then how many need the owner in faint ink) and the
-appearance toggle, above a hairline. Compact screens put the mailbox collections in horizontal
+On iPhone the Email heading has search and appearance controls. Counts appear
+on the mailbox filters only. A selected account or secondary mailbox still
+appears beneath the heading. On iPad the heading retains its count and
+appearance toggle. On the Mac the toolbar shows the collection in semibold,
+the attention count in faint ink ("Inbox · 2 need you") and the appearance
+toggle above a hairline. Compact screens put the mailbox collections in horizontal
 filter pills with Important first. Important uses the existing relevance threshold,
 including while searching; Suspected spam lists only uncleared flagged Inbox mail.
 On iPhone, tap the sidebar button to open Mailboxes for the account picker,
