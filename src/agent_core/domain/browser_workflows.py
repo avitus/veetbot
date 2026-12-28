@@ -95,6 +95,7 @@ class BrowserWorkflowStep(BaseModel):
                 "wait_before_extract",
                 "recheck_readiness",
                 "recheck_branch",
+                "recheck_destination",
                 "expected_row",
                 "failure_row",
                 "branches",
@@ -266,6 +267,8 @@ class BrowserWorkflowRecipe(BaseModel):
                     and previous.postcondition.evidence.kind == "row"
                 ):
                     raise ValueError("destination rechecks require capture-local evidence")
+                if step.kind == "extract" and self.branch_sources(index) != {index - 1}:
+                    raise ValueError("every path to extraction must verify the destination")
             if step.branches is not None and any(
                 not index < target <= len(self.steps)
                 for target in (step.branches.satisfied, step.branches.failed)

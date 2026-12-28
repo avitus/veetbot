@@ -338,6 +338,11 @@ before requesting rows and when the rows arrive. If the account changes
 during either read, including on a stale retry, the workflow stops before
 the new account's rows can trigger an approval request.
 
+The W4/W6 continuation in [ADR-0399](adr/0399-recheck-browser-destinations-during-extraction.md)
+lets a report extraction directly after navigation confirm that the browser
+is still showing the expected destination. A recipe can check the account
+and report readiness independently, even when a stale read needs a retry.
+
 The W4/W6 progress repair for the reviewed X briefing distinguishes an empty
 feed from a repeated window. An unchanged unlinked post no longer spends
 six empty-page retries. A changing timestamp on a known post no longer

@@ -59,6 +59,13 @@ from tests.unit.test_config import base_environment
         ("BranchRetryBefore", True, False, "unverified"),
         ("BranchRetryResult", True, False, "unverified"),
         ("BranchRetryHeld", True, False, "verified"),
+        ("DestinationHeld", True, False, "verified"),
+        ("DestinationHeld", True, True, "verified"),
+        ("DestinationBefore", True, False, "observed_failure"),
+        ("DestinationResult", True, False, "observed_failure"),
+        ("DestinationRetryBefore", True, False, "observed_failure"),
+        ("DestinationRetryResult", True, False, "observed_failure"),
+        ("DestinationRetryHeld", True, False, "verified"),
     ],
 )
 async def test_typed_row_branch_skips_or_approves_exactly_one_effect(
@@ -70,8 +77,10 @@ async def test_typed_row_branch_skips_or_approves_exactly_one_effect(
 ) -> None:
     effects: list[bool] = []
     keyed = initial in {"Distinct", "Repeated", "ShadowRepeated", "Partial"}
-    guarded = initial.startswith("Branch")
-    retry = initial.startswith("BranchRetry")
+    branch = initial.startswith("Branch")
+    destination_check = initial.startswith("Destination")
+    guarded = branch or destination_check
+    retry = "Retry" in initial
     shadow = initial in {"Shadow", "ShadowRepeated", "RecheckShadow"} or retry
     recheck = initial.startswith("Recheck")
     if recheck or guarded:
@@ -142,7 +151,15 @@ async def test_typed_row_branch_skips_or_approves_exactly_one_effect(
         recipe["origin"] = site.origin
         recipe["steps"][0]["url"] = site.url("/account")
         recipe["steps"][2]["role"] = "button"
-        if guarded:
+        account = {
+            "evidence": {"kind": "text", "text": "Account A"},
+            "failure_evidence": {"kind": "text", "text": "Account B"},
+            "timeout_ms": 0,
+        }
+        if destination_check:
+            recipe["steps"][0]["postcondition"] = account
+            recipe["steps"][1].update(recheck_destination=True, retry_stale=retry)
+        if branch:
             recipe["steps"][1].update(
                 recheck_branch=True,
                 retry_stale=retry,
@@ -152,11 +169,7 @@ async def test_typed_row_branch_skips_or_approves_exactly_one_effect(
                 1,
                 {
                     "kind": "observe",
-                    "postcondition": {
-                        "evidence": {"kind": "text", "text": "Account A"},
-                        "failure_evidence": {"kind": "text", "text": "Account B"},
-                        "timeout_ms": 0,
-                    },
+                    "postcondition": account,
                     "branches": {"satisfied": 2, "failed": 4},
                 },
             )
@@ -193,7 +206,12 @@ async def test_typed_row_branch_skips_or_approves_exactly_one_effect(
             async def observe(self) -> BrowserObservation:
                 self.observation_count += 1
                 result = await runtime.observe()
-                if initial == "BranchBefore" and self.observation_count == 1:
+                if (
+                    guarded
+                    and initial.endswith("Before")
+                    and not retry
+                    and self.observation_count == 1
+                ):
                     await self.switch_account()
                 if initial == "Changed":
                     await (
@@ -206,7 +224,7 @@ async def test_typed_row_branch_skips_or_approves_exactly_one_effect(
             async def extract(self, request: BrowserExtractionRequest) -> BrowserObservation:
                 self.requests.append(request)
                 if retry and len(self.requests) == 1:
-                    if initial == "BranchRetryBefore":
+                    if initial.endswith("Before"):
                         await self.switch_account()
                     # Retire the revision to force a real stale extraction.
                     await runtime.observe()
@@ -280,6 +298,8 @@ async def test_typed_row_branch_skips_or_approves_exactly_one_effect(
                 "RecheckReady",
                 "BranchHeld",
                 "BranchRetryHeld",
+                "DestinationHeld",
+                "DestinationRetryHeld",
             }
             assert len(approvals) == int(needs_action)
             assert not effects and not provider.actions
@@ -288,13 +308,13 @@ async def test_typed_row_branch_skips_or_approves_exactly_one_effect(
                     paused = await uow.checkpoints.latest(run_id)
                 assert paused is not None
                 state = paused.working_state["browser_workflow"]
-                destination = 3 if initial == "Skip" or guarded else 2
+                destination = 3 if initial == "Skip" or branch else 2
                 assert state["last_branch"] == {
-                    "step": 2 if guarded else 1,
+                    "step": 2 if branch else 1,
                     "status": "satisfied" if initial == "Skip" else "failed",
                     "next_step": destination,
                 }
-                assert state["completed_steps"] == 2 + int(guarded)
+                assert state["completed_steps"] == 2 + int(branch)
                 assert state["next_step"] == destination
                 await app.approvals.resolve(approvals[0].id, ApprovalResolutionType.APPROVE_ONCE)
             result = await app.runs.wait_terminal(run_id)
@@ -304,7 +324,10 @@ async def test_typed_row_branch_skips_or_approves_exactly_one_effect(
             assert checkpoint is not None
             state = checkpoint.working_state["browser_workflow"]
             assert state["status"] == expected
-            if guarded and not needs_action:
+            if destination_check and not needs_action:
+                assert state["completed_steps"] == 1
+                assert "last_branch" not in state
+            if branch and not needs_action:
                 assert state["completed_steps"] == state["next_step"] == 2
                 assert state["last_branch"] == {"step": 1, "status": "satisfied", "next_step": 2}
             if (keyed or recheck) and not needs_action:

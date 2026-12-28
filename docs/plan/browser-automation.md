@@ -2547,6 +2547,18 @@ Generation changes restart the unfinished read through
 the existing workflow binding checks. Both calls spend the existing workflow and
 run budgets, and final reporting retains the extraction's bounded coverage.
 
+[ADR-0399](../adr/0399-recheck-browser-destinations-during-extraction.md)
+extends `recheck_destination` to extractions. True requires a reachable
+extraction whose only incoming step is the immediately preceding navigation
+with a postcondition evaluable under ADR-0350. Reject paths that bypass
+that navigation and typed-row destinations. Require the destination in
+the preliminary read before requesting rows and in the returned capture
+before accepting them, including on stale recovery. A declared failure
+stops as `observed_failure`. Missing, clipped, ambiguous or conflicting
+evidence stops as `unverified`. These checks use the existing observations
+and leave readiness and row checks independent. The strict boolean defaults
+to false. Only true changes the definition digest.
+
 [ADR-0382](../adr/0382-browser-workflow-extraction-readiness.md) lets an
 extraction declare `wait_before_extract`. Its existing preliminary read uses
 the reviewed `wait_for` condition, including on a stale retry or restart after

@@ -123,7 +123,7 @@ def _readiness_failure(
     *,
     row_scope: BrowserExtractionScope = "main_document",
 ) -> Literal["observed_failure", "unverified"] | None:
-    """Recheck the preliminary wait using only the returned window's evidence."""
+    """Recheck a reviewed condition using only the returned window's evidence."""
     status = browser_condition_status(observed, condition, row_scope=row_scope, projected=True)
     if status == "satisfied":
         return None
@@ -672,6 +672,15 @@ class BrowserWorkflowRunner:
                 ):
                     await self._stop(context, state, "unverified")
                     return None
+                if step.kind == "extract" and step.recheck_destination:
+                    # Every incoming path passed through this navigation. Its
+                    # condition is independent of the extraction's readiness wait.
+                    condition = recipe.steps[step_index - 1].postcondition
+                    assert condition is not None
+                    failure = _readiness_failure(observed, condition)
+                    if failure is not None:
+                        await self._stop(context, state, failure)
+                        return None
                 if state["phase"] in {"before_ready", "before_extract"}:
                     readiness = (
                         step.precondition

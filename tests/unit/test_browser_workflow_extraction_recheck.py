@@ -24,9 +24,65 @@ from tests.unit.test_browser_workflow_branches import branch_catalog
 from tests.unit.test_browser_workflow_expected_row import EXPECTED
 from tests.unit.test_browser_workflow_extraction import EXTRACT
 from tests.unit.test_browser_workflow_extraction_readiness import WAIT
+from tests.unit.test_browser_workflow_navigation import navigation_catalog
 from tests.unit.test_browser_workflow_row_branches import RowProvider, row_branch_catalog
 from tests.unit.test_browser_workflows import CATALOG
 from tests.unit.test_config import base_environment
+
+
+def test_extraction_destination_recheck_binds_only_when_enabled() -> None:
+    recipe = navigation_catalog()["recipes"][0]
+    step: dict[str, Any] = deepcopy(EXTRACT)
+    recipe["steps"][1] = step
+    legacy = _definition(BrowserWorkflowRecipe.model_validate(recipe))
+    step["recheck_destination"] = False
+    assert _definition(BrowserWorkflowRecipe.model_validate(recipe)) == legacy
+    step["recheck_destination"] = True
+    assert _definition(BrowserWorkflowRecipe.model_validate(recipe)) != legacy
+
+
+@pytest.mark.parametrize("value", [None, 1, "true", 0])
+def test_extraction_destination_recheck_requires_a_boolean(value: Any) -> None:
+    with pytest.raises(ValidationError):
+        BrowserWorkflowStep.model_validate({**EXTRACT, "recheck_destination": value})
+
+
+@pytest.mark.parametrize(
+    "mode", ["plain", "typed", "intervening", "bypass", "skipped", "unreachable"]
+)
+def test_extraction_destination_recheck_requires_verified_navigation(mode: str) -> None:
+    recipe = navigation_catalog()["recipes"][0]
+    steps = recipe["steps"]
+    steps[1] = deepcopy(EXTRACT)
+    if mode == "plain":
+        del steps[0]["postcondition"]
+    elif mode == "typed":
+        steps[0]["postcondition"]["evidence"] = {
+            "kind": "row",
+            "collection_kind": "table",
+            "fields": EXPECTED,
+        }
+    elif mode == "intervening":
+        steps.insert(1, {"kind": "observe"})
+    else:
+        start, branch, _ = branch_catalog()["recipes"][0]["steps"]
+        branch["branches"] = {
+            "satisfied": 4 if mode == "unreachable" else 3,
+            "failed": 2 if mode == "bypass" else 4,
+        }
+        steps[:0] = [start, branch]
+    BrowserWorkflowRecipe.model_validate(recipe)
+    steps[-1]["recheck_destination"] = True
+    with pytest.raises(ValidationError):
+        BrowserWorkflowRecipe.model_validate(recipe)
+
+
+def test_extraction_destination_allows_a_branch_into_the_navigation() -> None:
+    recipe = branch_catalog()["recipes"][0]
+    navigation = navigation_catalog()["recipes"][0]["steps"][0]
+    recipe["steps"][1]["branches"] = {"satisfied": 2, "failed": 4}
+    recipe["steps"][2:] = [navigation, {**EXTRACT, "recheck_destination": True}]
+    BrowserWorkflowRecipe.model_validate(recipe)
 
 
 def test_extraction_branch_recheck_binds_only_when_enabled() -> None:
@@ -95,17 +151,55 @@ def test_extraction_branch_recheck_requires_direct_observe_branches(mode: str) -
 async def test_extraction_branch_must_hold_on_each_read(
     monkeypatch: pytest.MonkeyPatch, mode: str, status: str, requests: int
 ) -> None:
+    await _check_extraction_reads(monkeypatch, mode, status, requests, destination=False)
+
+
+@pytest.mark.parametrize(
+    "mode,status,requests",
+    [
+        ("held", "verified", 1),
+        ("legacy", "verified", 1),
+        ("changed_before", "observed_failure", 0),
+        ("changed_result", "observed_failure", 1),
+        ("missing_before", "unverified", 0),
+        ("missing", "unverified", 1),
+        ("conflict", "unverified", 1),
+        ("duplicate", "unverified", 1),
+        ("clipped", "unverified", 1),
+        ("no_coverage", "unverified", 1),
+        ("forged", "observed_failure", 1),
+        ("readiness_failure", "observed_failure", 1),
+        ("recover_held", "verified", 2),
+        ("recover_before", "observed_failure", 1),
+        ("recover_result", "observed_failure", 2),
+    ],
+)
+async def test_extraction_destination_must_hold_on_each_read(
+    monkeypatch: pytest.MonkeyPatch, mode: str, status: str, requests: int
+) -> None:
+    await _check_extraction_reads(monkeypatch, mode, status, requests, destination=True)
+
+
+async def _check_extraction_reads(
+    monkeypatch: pytest.MonkeyPatch, mode: str, status: str, requests: int, *, destination: bool
+) -> None:
     catalog = branch_catalog()
     steps = catalog["recipes"][0]["steps"]
-    # Both alternatives can lead to the same extraction. The outcome still matters.
-    steps[1]["branches"] = {"satisfied": 2, "failed": 2}
-    steps[2] = {
+    if destination:
+        steps[0]["postcondition"] = steps.pop(1)["postcondition"]
+    else:
+        # Both alternatives can lead to the same extraction. The outcome still matters.
+        steps[1]["branches"] = {"satisfied": 2, "failed": 2}
+    steps[-1] = {
         **EXTRACT,
-        "recheck_branch": mode != "legacy",
+        ("recheck_destination" if destination else "recheck_branch"): mode != "legacy",
         "wait_before_extract": WAIT,
         "recheck_readiness": True,
         "retry_stale": True,
     }
+    if destination and mode == "no_coverage":
+        # Only the destination check can reject this otherwise valid extraction.
+        steps[-1]["recheck_readiness"] = False
     monkeypatch.setattr(
         bootstrap,
         "load_config_document",
@@ -145,7 +239,10 @@ async def test_extraction_branch_must_hold_on_each_read(
             observed = self._observation("https://example.org/account").model_copy(
                 update={"revision": f"read-{self.observation_count}"}
             )
-            return marked(observed, "Report closed" if changed else selected, result=False)
+            marker = "Report closed" if changed else selected
+            if mode == "missing_before" and self.observation_count == 2:
+                marker = "Pending"
+            return marked(observed, marker, result=False)
 
         async def extract(self, request: BrowserExtractionRequest) -> BrowserObservation:
             if retry and not self.requests:
@@ -190,12 +287,15 @@ async def test_extraction_branch_must_hold_on_each_read(
         assert saved is not None
         state = saved.working_state["browser_workflow"]
         assert state["status"] == status
-        assert state["completed_steps"] == (3 if status == "verified" else 2)
-        assert state["last_branch"] == {
-            "step": 1,
-            "status": "failed" if failed else "satisfied",
-            "next_step": 2,
-        }
+        assert state["completed_steps"] == len(steps) - int(status != "verified")
+        if destination:
+            assert "last_branch" not in state
+        else:
+            assert state["last_branch"] == {
+                "step": 1,
+                "status": "failed" if failed else "satisfied",
+                "next_step": 2,
+            }
         assert saved.working_state["browser_workflow_report_only"]
         assert state["calls"] == 3 + int(retry) + requests
         assert not await app.approvals.list_pending(run_id=run_id)
