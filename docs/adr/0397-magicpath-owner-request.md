@@ -60,8 +60,9 @@ cannot authorize a call through the previous account's client.
   the activity. Check possible literal names against catalog evidence
   before treating a phrase such as "in Yesterday" as a time limit.
   This includes passive questions such as "When was my project last
-  updated?" Resolve the original destination independently when a time
-  qualifier could itself be the project name. Conflicting readings require approval.
+  updated by a collaborator?" Keep the original destination and each
+  possible name before removing a time, actor or activity. Conflicting
+  readings require approval.
   A possessive such as "my project's" separates the unnamed project
   from its details. A role qualifier such as "permissions for collaborators"
   describes the audience. An additional project reference still needs resolution.

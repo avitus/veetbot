@@ -344,10 +344,33 @@ _PASSIVE_ACTIVITY = re.compile(
     r"((?:me )?(?:(?:when|where|why|how|how often|how many times|how recently|how long ago) )?"
     r"(?:(?:was|is|has|had) )?(?:my|our|this|that|the) (?:current |active |selected )?"
     r"(?:magicpath )?(?:project|canvas))"
-    r" (?:was |is |has |had )?(?:been )?(?:(?:last|first|recently|ever|originally) )?"
+    r" (?:was |is |has |had )?(?:ever |recently )?(?:been )?"
+    r"(?:(?:last|first|recently|ever|originally) )?"
     r"(?:updated|created|modified|changed|edited|opened|accessed|viewed|saved|published|"
     r"shared|exported|renamed|revised|archived|restored|deleted|duplicated|moved|closed)"
 )
+_ACTOR = re.compile(
+    r" by (?!.*\b(?:projects?|canvas|named|called|id|in|on|of|to|for|from|with|using|at|into)\b)"
+    r"[^\W\d_][\w'\u2019-]*(?: [^\W\d_][\w'\u2019-]*){0,7}$"
+)
+
+
+def _passive_readings(subject: str) -> list[str]:
+    """Preserve each possible name boundary in an activity question."""
+    if not re.search(r"\b(?:when|where|why|how|was|is|has|had)\b", subject):
+        return []
+    readings = [subject]
+    # The time can precede or follow the actor. Only consume an actor
+    # after establishing an unnamed subject and a passive activity.
+    if actor := _ACTOR.search(subject):
+        readings.append(subject[: actor.start()])
+        if period := _PERIOD.search(readings[-1]):
+            readings.append(readings[-1][: period.start()])
+    activity = _PASSIVE_ACTIVITY.fullmatch(readings[-1])
+    if not activity:
+        return []
+    readings.append(activity[1])
+    return readings
 
 
 def _punctuated(endings: tuple[str, ...], punctuation: str) -> tuple[str, ...]:
@@ -370,7 +393,7 @@ def _destinations(
     punctuation = subject[len(stem) :]
     subject, endings = _split_endings(stem)
     original, original_endings = subject, endings
-    passive = False
+    alternatives: set[str] = set()
     if basic_canvas and (period := _PERIOD.search(subject)):
         # Time qualifies activity. Without a detail or question, "my
         # project Yesterday" can still be a name. Retain both readings
@@ -382,18 +405,16 @@ def _destinations(
             r"modified|changed|opened|shared|accessed|was|is|has|had)\b",
             earlier,
         ):
+            alternatives.add(subject)
             subject = earlier
             endings += tuple(period[0] + tail for tail in ("", *endings))
     # Only questions with an auxiliary or interrogative qualify. A
     # bare "my project Last Updated" remains a possible named target.
-    if (
-        basic_canvas
-        and (activity := _PASSIVE_ACTIVITY.fullmatch(subject))
-        and re.search(r"\b(?:when|where|why|how|was|is|has|had)\b", subject)
-    ):
-        passive = True
-        suffix = subject[activity.end(1) :]
-        subject = activity[1]
+    passive = _passive_readings(subject) if basic_canvas else []
+    for shortened in passive[1:]:
+        alternatives.add(subject)
+        suffix = subject[len(shortened) :]
+        subject = shortened
         endings += tuple(suffix + tail for tail in ("", *endings))
     location = _LOCATION.fullmatch(subject)
     # Parse the entire original destination independently. A time phrase
@@ -409,18 +430,21 @@ def _destinations(
             location = location or detail
         else:
             detail = None
-    generic = passive or _generic_subject(subject, location, context, basic_canvas=basic_canvas)
+    generic = bool(passive) or _generic_subject(
+        subject, location, context, basic_canvas=basic_canvas
+    )
     if detail and detail is not location:
         generic |= _generic_subject(subject, detail, context, basic_canvas=True)
     qualified = bool(endings)
     endings = _punctuated(endings, punctuation)
     rows = _complete_projects(calls)
     names, _ = _readings(subject, endings)
-    literals = {original} if original != subject else set()
-    if time_location:
-        literals.add(time_location[3])
-    if detail and original != subject:
-        literals.add(original[detail.start(3) :])
+    literals = alternatives.copy()
+    for phrase in alternatives:
+        if full_location := _LOCATION.fullmatch(phrase):
+            literals.add(full_location[3])
+        if detail:
+            literals.add(phrase[detail.start(3) :])
     if literals:
         original_endings = _punctuated(original_endings, punctuation)
         for literal in literals:

@@ -932,6 +932,11 @@ async def test_generic_prepositional_canvas_lookup(tmp_path: Path) -> None:
         "Who updated my project yesterday?",
         "Who updated my project this weekend?",
         "When was my project last updated?",
+        "When was my project last updated by a collaborator?",
+        "Was my canvas edited by our team yesterday?",
+        "Was my project viewed yesterday by Alice?",
+        "Has this project ever been changed by another editor?",
+        "When was my project last modified by a team member in MagicPath?",
         "When was my canvas created?",
         "Has my project been edited recently?",
         "Was my project modified yesterday?",
@@ -1051,6 +1056,47 @@ async def test_time_phrase_after_project_word_preserves_a_unique_name(
         ),
         [
             ("list_projects", {}, {"total": 1, "result": [{**PROJECT, "name": name}]}),
+            ("get_canvas_context", {"projectId": "123"}, {}),
+            ("get_canvas_context", {"projectId": "456"}, {}),
+        ],
+    )
+
+
+@pytest.mark.parametrize("tail", ["yesterday", "by a collaborator yesterday", "yesterday by Alice"])
+@pytest.mark.parametrize("project", ["123", "456"])
+async def test_intermediate_passive_reading_cannot_be_lost(
+    tmp_path: Path, tail: str, project: str
+) -> None:
+    await _exercise(
+        tmp_path,
+        f"Use MagicPath to show my project was last updated {tail}.",
+        [
+            (
+                "list_projects",
+                {},
+                {
+                    "total": 2,
+                    "result": [
+                        {**PROJECT, "name": "Was Last Updated"},
+                        {**PROJECT, "id": "456", "name": "Project Was Last Updated"},
+                    ],
+                },
+            ),
+            ("get_canvas_context", {"projectId": project}, {}),
+        ],
+    )
+
+
+async def test_intermediate_passive_reading_alone_limits_the_project(tmp_path: Path) -> None:
+    await _exercise(
+        tmp_path,
+        "Use MagicPath to show my project was last updated by a collaborator yesterday.",
+        [
+            (
+                "list_projects",
+                {},
+                {"total": 1, "result": [{**PROJECT, "name": "Was Last Updated"}]},
+            ),
             ("get_canvas_context", {"projectId": "123"}, {}),
             ("get_canvas_context", {"projectId": "456"}, {}),
         ],
@@ -1429,6 +1475,16 @@ async def test_unresolved_possessive_project_cannot_waive_canvas_approval(
     [
         ("Show changes to project Apollo.", "get_canvas_context", {"projectId": "456"}),
         ("Show changes to my project Apollo.", "get_canvas_context", {"projectId": "456"}),
+        (
+            "When was my project Apollo updated by a collaborator?",
+            "get_canvas_context",
+            {"projectId": "456"},
+        ),
+        (
+            "When was my project updated by a collaborator in Apollo?",
+            "get_canvas_context",
+            {"projectId": "456"},
+        ),
         ("Who updated my project Apollo yesterday?", "get_canvas_context", {"projectId": "456"}),
         ("Show my project Yesterday.", "get_canvas_context", {"projectId": "456"}),
         (
