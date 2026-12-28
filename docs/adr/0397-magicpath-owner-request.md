@@ -31,7 +31,8 @@ cannot authorize a call through the previous account's client.
   multiple matches or an unresolved name requires approval. Require a
   matching total or an explicit end of pagination even at the default limit.
   A literal candidate seen on any partial page or in a project lookup
-  blocks the generic fallback until a complete listing resolves the name.
+  blocks the generic fallback. A complete listing must confirm the same
+  name and ID. Disappearing names and reassigned names require approval.
   Consider the literal name as well as the name without an article or
   trailing "project". If those identify different projects, ask for approval.
   Preserve words inside a name such as "Project Management" and check

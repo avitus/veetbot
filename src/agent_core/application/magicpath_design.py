@@ -138,8 +138,16 @@ def _matches(phrase: str, rows: list[dict[str, Any]], endings: tuple[str, ...] =
     return targets | {row["id"] for row in rows if row["name"].strip().casefold() in names}
 
 
-def _observed_literal(calls: list[ToolInvocation], names: set[str]) -> bool:
-    """Partial evidence can veto a fallback but can never establish a destination."""
+def _conflicting_evidence(
+    calls: list[ToolInvocation], names: set[str], catalog: list[dict[str, Any]] | None
+) -> bool:
+    """Every observed literal must still resolve to its original project."""
+    confirmed = {
+        (row["id"], row["name"].strip().casefold())
+        for row in catalog or []
+        if row["name"].strip().casefold() in names
+    }
+    matched_ids = {project for project, _ in confirmed}
     for call in calls:
         if call.tool_name in PROJECT_LOOKUPS:
             rows = _rows(call, "projects")
@@ -149,7 +157,12 @@ def _observed_literal(calls: list[ToolInvocation], names: set[str]) -> bool:
             continue
         for row in rows:
             name = row.get("name") if isinstance(row, dict) else None
-            if isinstance(name, str) and name.strip().casefold() in names:
+            if not isinstance(name, str) or not name.strip():
+                continue
+            literal = name.strip().casefold()
+            project = row.get("id")
+            relevant = literal in names or (isinstance(project, str) and project in matched_ids)
+            if relevant and (not _numeric(project) or (project, literal) not in confirmed):
                 return True
     return False
 
@@ -287,13 +300,18 @@ def _destinations(
     punctuation = subject[len(stem) :]
     subject, endings = _split_endings(stem)
     location = re.fullmatch(r"(.+?) (in|from|of|for|about|on) (.+)", subject)
-    if basic_canvas and not location:
+    detail = None
+    if basic_canvas:
         # A question can end directly in an unnamed reference ("who edited
         # my project"). Leave any following name in the destination.
-        detail = re.fullmatch(r"(.+?)( )((?:my|our|this|that|the) .+)", subject)
+        detail = re.fullmatch(r"(.+)( )((?:my|our|this|that|the) .+)", subject)
         if detail and _generic_reference(detail[3]):
-            location = detail
+            location = location or detail
+        else:
+            detail = None
     generic = _generic_subject(subject, location, context, basic_canvas=basic_canvas)
+    if detail and detail is not location:
+        generic |= _generic_subject(subject, detail, context, basic_canvas=True)
     qualified = bool(endings)
     endings += tuple(
         ending + punctuation[:i]
@@ -301,13 +319,14 @@ def _destinations(
         for i in range(1, len(punctuation) + 1)
     )
     rows = _complete_projects(calls)
+    names, _ = _readings(subject, endings)
+    for reading in (location, detail):
+        if reading:
+            names.update(_readings(reading[1])[0])
+            names.update(_readings(reading[3], endings)[0])
+    if _conflicting_evidence(calls, names, rows):
+        return set()
     if rows is None:
-        names, _ = _readings(subject, endings)
-        if location:
-            names.update(_readings(location[1])[0])
-            names.update(_readings(location[3], endings)[0])
-        if _observed_literal(calls, names):
-            return set()
         if generic and (basic_canvas or not qualified):
             return None
         # Only ID-only instructions can rule out a competing name without a listing.
@@ -327,6 +346,9 @@ def _destinations(
         ):
             return set()
         targets.update(_matches(location[3], rows, endings))
+        if detail and detail is not location:
+            prefix.update(_matches(detail[1], rows))
+            targets.update(_matches(detail[3], rows, endings))
         if prefix and prefix != targets:
             return set()
     if generic and not targets:

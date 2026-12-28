@@ -925,6 +925,8 @@ async def test_generic_prepositional_canvas_lookup(tmp_path: Path) -> None:
         "Show who edited my project.",
         "Show who last viewed my canvas.",
         "Who has recently updated my project?",
+        "What changed in the layout of my project?",
+        "Show the history of changes to my canvas.",
         "Show the latest updates within my project.",
         "Show revisions made to my canvas.",
         "Show recent project changes in my project.",
@@ -1398,5 +1400,46 @@ async def test_later_page_cannot_erase_a_known_literal_name(tmp_path: Path) -> N
                 {"hasMore": False, "result": [{**PROJECT, "id": "456", "name": "Other"}]},
             ),
             ("create_canvas_shapes", {"projectId": "456", "shapes": [SHAPE]}, {}),
+        ],
+    )
+
+
+@pytest.mark.parametrize("later_name", ["Other", "My Project", "Project"])
+@pytest.mark.parametrize(
+    "method,args",
+    [
+        ("get_canvas_context", {"projectId": "456"}),
+        ("list_project_images", {"projectId": "456"}),
+        ("create_canvas_shapes", {"projectId": "456", "shapes": [SHAPE]}),
+    ],
+)
+async def test_complete_catalog_must_confirm_the_observed_name_and_identity(
+    tmp_path: Path, later_name: str, method: str, args: dict[str, Any]
+) -> None:
+    await _exercise(
+        tmp_path,
+        "Use MagicPath to redesign my project.",
+        [
+            ("list_projects", {}, {"hasMore": True, "result": [{**PROJECT, "name": "My Project"}]}),
+            (
+                "list_projects",
+                {},
+                {"total": 1, "result": [{**PROJECT, "id": "456", "name": later_name}]},
+            ),
+            (method, args, {}),
+        ],
+    )
+
+
+async def test_complete_catalog_can_confirm_the_same_literal_project(tmp_path: Path) -> None:
+    row = {**PROJECT, "name": "My Project"}
+    await _exercise(
+        tmp_path,
+        "Use MagicPath to redesign my project.",
+        [
+            ("list_projects", {}, {"hasMore": True, "result": [row]}),
+            ("list_projects", {}, {"total": 1, "result": [row]}),
+            ("create_canvas_shapes", {"projectId": "123", "shapes": [SHAPE]}, {}),
+            ("get_project", {"projectId": "456"}, {}),
         ],
     )
