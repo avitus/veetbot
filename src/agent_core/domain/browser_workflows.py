@@ -52,6 +52,9 @@ class BrowserWorkflowStep(BaseModel):
     distinct_by: list[StrictStr] | None = Field(
         default=None, min_length=1, max_length=8, strict=True
     )
+    all_rows_match: list[BrowserRowField] | None = Field(
+        default=None, min_length=1, max_length=8, strict=True
+    )
     require_complete: bool = Field(default=False, strict=True)
     retry_stale: bool = Field(default=False, strict=True)
     wait_before_extract: BrowserCondition | None = None
@@ -90,6 +93,7 @@ class BrowserWorkflowStep(BaseModel):
                 "minimum_rows",
                 "maximum_rows",
                 "distinct_by",
+                "all_rows_match",
                 "require_complete",
                 "retry_stale",
                 "wait_before_extract",
@@ -180,6 +184,23 @@ class BrowserWorkflowStep(BaseModel):
                 != [field.model_dump() for field in self.fields]
             ):
                 raise ValueError("expected row must match the extraction fields exactly")
+        if self.all_rows_match is not None:
+            fields = {field.name: field.model_dump() for field in self.fields}
+            constraints = self.all_rows_match
+            if (
+                len(fields) != len(self.fields)
+                or len({field.name for field in constraints}) != len(constraints)
+                or any(
+                    fields.get(field.name) != field.model_dump(exclude={"value"})
+                    for field in constraints
+                )
+            ):
+                raise ValueError("all_rows_match requires distinct required extraction fields")
+            if self.maximum_rows == 0:
+                raise ValueError("all_rows_match requires a nonempty extraction")
+            for row in (self.expected_row, self.failure_row, readiness_row):
+                if row is not None and any(field not in row for field in constraints):
+                    raise ValueError("row evidence conflicts with all_rows_match")
         return self
 
     def action_values(self) -> dict[str, str | int]:

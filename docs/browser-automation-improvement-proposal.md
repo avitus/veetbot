@@ -343,6 +343,11 @@ lets a report extraction directly after navigation confirm that the browser
 is still showing the expected destination. A recipe can check the account
 and report readiness independently, even when a stale read needs a retry.
 
+The W6 continuation in [ADR-0401](adr/0401-require-values-in-every-browser-row.md)
+lets a reviewed recipe require the expected account in every visible row.
+If a report mixes accounts or returns only part of the table, the workflow
+stops before using a matching row to request approval.
+
 The W4/W6 progress repair for the reviewed X briefing distinguishes an empty
 feed from a repeated window. An unchanged unlinked post no longer spends
 six empty-page retries. A changing timestamp on a known post no longer

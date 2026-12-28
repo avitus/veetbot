@@ -540,4 +540,5 @@ nav:
       - "ADR-0398 — Recheck selected browser branches during extraction": adr/0398-recheck-browser-branches-during-extraction.md
       - "ADR-0399 — Recheck browser destinations during extraction": adr/0399-recheck-browser-destinations-during-extraction.md
       - "ADR-0400 — Diagnose service failures and verify repairs at their callers": adr/0400-service-errors-and-repair-coverage.md
+      - "ADR-0401 — Require values in every extracted browser row": adr/0401-require-values-in-every-browser-row.md
   - Changelog: changelog.md

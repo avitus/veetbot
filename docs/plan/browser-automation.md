@@ -2633,6 +2633,18 @@ predicates, branches or later actions, including after stale-read recovery.
 No rows are removed. Empty results still follow the minimum count requirement.
 The list binds the reviewed recipe. Omission or null preserves its identity.
 
+[ADR-0401](../adr/0401-require-values-in-every-browser-row.md) lets an
+extraction declare `all_rows_match`. Supply one to eight distinct required
+fields with typed values using the same field format as `expected_row`.
+These may be a subset of the extraction fields, in any order. Each definition
+must match its named field exactly. Reject a zero maximum and conflicting
+expected, failure or rechecked readiness rows. Require a nonempty, complete
+visible collection even when `require_complete` is false. Every row must
+match every specified value. Empty, partial or mismatched results stop as
+`insufficient_evidence` before branching or proposing another action,
+including on stale recovery. Invalid rows remain `unverified`. Omission
+or null preserves recipe identity. Configured values bind the definition.
+
 [ADR-0354](../adr/0354-verify-expected-browser-extraction-rows.md) adds an optional
 extraction-only `expected_row`: one to eight required typed fields with values,
 whose definitions exactly match the extraction fields in order. Collection kind,

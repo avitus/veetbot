@@ -1,3 +1,5 @@
+# ADR-0401: Reviewed extractions can require specific typed values in every
+# visible row. No deployed recipe, authority or gate moves.
 # ADR-0399: Reviewed extractions can recheck the navigation destination
 # before requesting and accepting rows. No deployed recipe, authority or gate moves.
 # ADR-0398: Reviewed extractions can recheck their incoming observe branch

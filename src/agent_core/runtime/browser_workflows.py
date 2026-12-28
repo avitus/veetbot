@@ -66,6 +66,7 @@ def _definition(recipe: BrowserWorkflowRecipe) -> str:
         "minimum_rows": 0,
         "maximum_rows": None,
         "distinct_by": None,
+        "all_rows_match": None,
         "require_complete": False,
         "retry_stale": False,
         "wait_before_extract": None,
@@ -87,9 +88,12 @@ def _sufficient_rows(step: BrowserWorkflowStep, extracted: BrowserExtractionResu
     count = len(extracted.rows)
     if count < step.minimum_rows or (step.maximum_rows is not None and count > step.maximum_rows):
         return False
-    # A prefix can prove a minimum, but cannot rule out extra rows or duplicate keys.
+    # A prefix can prove a minimum, but cannot prove a property of every row.
     needs_all = (
-        step.require_complete or step.maximum_rows is not None or step.distinct_by is not None
+        step.require_complete
+        or step.maximum_rows is not None
+        or step.distinct_by is not None
+        or step.all_rows_match is not None
     )
     if needs_all and (
         extracted.omitted_rows
@@ -98,6 +102,17 @@ def _sufficient_rows(step: BrowserWorkflowStep, extracted: BrowserExtractionResu
         or extracted.byte_limit_reached
     ):
         return False
+    if step.all_rows_match is not None:
+        if not count or extracted.fields != step.fields:
+            return False
+        expected = {field.name: field.value for field in step.all_rows_match}
+        if any(
+            cell.value != expected[cell.field]
+            for row in extracted.rows
+            for cell in row.cells
+            if cell.field in expected
+        ):
+            return False
     if step.distinct_by is None:
         return True
     # Cells follow the validated request field order, independent of DOM column order.

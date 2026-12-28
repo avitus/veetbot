@@ -73,6 +73,7 @@ title: Architecture Decisions
 - [ADR-0397. An explicit MagicPath request covers discovery and private drafts (Proposed)](0397-magicpath-owner-request.md)
 - [ADR-0398. Recheck selected browser branches during extraction (Accepted)](0398-recheck-browser-branches-during-extraction.md)
 - [ADR-0399. Recheck browser destinations during extraction (Accepted)](0399-recheck-browser-destinations-during-extraction.md)
+- [ADR-0401. Require values in every extracted browser row (Accepted)](0401-require-values-in-every-browser-row.md)
 
 ADRs record deliberate architectural decisions. They are canonical Markdown. A
 material architectural change requires a new ADR; requirements in the
