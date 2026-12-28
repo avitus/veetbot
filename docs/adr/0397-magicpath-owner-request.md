@@ -19,6 +19,14 @@ cannot authorize a call through the previous account's client.
 
 - Allow project pagination, selection, project, component, image and canvas
   lookups with bounded arguments. Search terms must come from the request.
+  Keep project discovery available. Limit targeted reads to the requested
+  project and the draft binding when present. Resolve a named project from
+  project listings. Conflicting or ambiguous targets need approval. Without
+  a specified project, new project reads need a project discovered in this
+  run. Preserve the earlier basic canvas read when no target was specified.
+  An unscoped search or selection cannot establish a scoped result.
+  Require component and image IDs from matching successful listings or
+  searches in this run, with the requested revision on the same component.
 - For a design instruction, allow new shapes and new component sessions in
   one project. A successful project lookup in this run must show a personal
   project with sharing, public listing and library status all off. Bind the

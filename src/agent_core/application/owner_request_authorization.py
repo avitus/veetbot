@@ -452,16 +452,22 @@ class OwnerRequestAuthorizer:
                 login = await magicpath_login(uow, principal)
                 if login is None:
                     return refused
-                if operation == "magicpath":
-                    if (
-                        newest.sequence != run.seed_event_sequence
-                        or newest.payload.get("trust", "user") != "user"
-                        or login > newest.created_at
-                        or self._now() >= newest.created_at + timedelta(hours=2)
-                    ):
-                        return refused
+                if operation == "magicpath" and (
+                    newest.sequence != run.seed_event_sequence
+                    or newest.payload.get("trust", "user") != "user"
+                    or login > newest.created_at
+                    or self._now() >= newest.created_at + timedelta(hours=2)
+                ):
+                    return refused
+                if operation == "magicpath" or action.name == "mcp.magicpath.get_canvas_context":
                     covered = await requested_design_step(
-                        uow, principal, action, newest, instruction, turn
+                        uow,
+                        principal,
+                        action,
+                        newest,
+                        instruction,
+                        turn,
+                        canvas_read=operation == "canvas_read",
                     )
                     if covered is None:
                         return refused

@@ -5,7 +5,7 @@ from typing import Any
 
 from agent_core.domain.agents import Principal
 from agent_core.domain.events import EventEnvelope, NewEvent
-from agent_core.domain.magicpath_request_grants import MAGICPATH_OWNER_TOOLS
+from agent_core.domain.magicpath_request_grants import MAGICPATH_OWNER_TOOLS, PROJECT_LOOKUPS
 from agent_core.domain.ordinary_message import message_needs_review
 from agent_core.domain.policies import AuthorizationTurn, ProposedAction
 from agent_core.domain.tools import ToolInvocation, ToolInvocationStatus
@@ -92,6 +92,98 @@ def _result(call: ToolInvocation) -> Any:
     return data.get("result", data)
 
 
+def _rows(call: ToolInvocation, collection: str) -> list[dict[str, Any]]:
+    data = _result(call)
+    if isinstance(data, dict):
+        data = data.get(collection)
+    return [row for row in data if isinstance(row, dict)] if isinstance(data, list) else []
+
+
+def _requested_ids(text: str, kind: str) -> set[str]:
+    return set(re.findall(rf"\b{kind}(?:\s*id)?[\s:#=/]+([0-9]+)\b", text, re.I))
+
+
+def _project_scope(
+    text: str, calls: list[ToolInvocation], bound: EventEnvelope | None
+) -> set[str] | None:
+    """None permits discovery. An empty set means the target could not be established."""
+    targets = _requested_ids(text, "project")
+    if not targets and re.search(r"\bproject\b", text, re.I):
+        for call in calls:
+            if call.tool_name not in PROJECT_LOOKUPS:
+                continue
+            for row in _rows(call, "projects"):
+                name = row.get("name")
+                if not isinstance(name, str) or not name.strip() or not _numeric(row.get("id")):
+                    continue
+                literal = re.escape(name.strip())
+                if re.search(
+                    rf"\bproject\s+{literal}(?!\w)|(?<!\w){literal}\s+project\b", text, re.I
+                ):
+                    targets.add(row["id"])
+        if not targets:
+            return set()
+    if bound is not None:
+        targets.add(bound.payload["project_id"])
+    if len(targets) > 1:
+        return set()
+    return targets or None
+
+
+def _read_in_scope(
+    method: str,
+    args: dict[str, Any],
+    calls: list[ToolInvocation],
+    scope: set[str] | None,
+    text: str,
+) -> bool:
+    if method == "list_projects":
+        return True
+    if "projectId" in args:
+        if scope is not None:
+            return args["projectId"] in scope
+        if method == "get_canvas_context" and args.keys() == {"projectId"}:
+            return True
+        return any(
+            row.get("id") == args["projectId"]
+            for call in calls
+            if call.tool_name in PROJECT_LOOKUPS
+            for row in _rows(call, "projects")
+        )
+    if method in {"get_selection", "search_components"}:
+        return scope is None
+
+    image = method == "view_canvas_image"
+    key = "imageId" if image else "componentId"
+    for kind in ("image", "component", "revision"):
+        requested = _requested_ids(text, kind)
+        if requested and requested != {args.get(kind + "Id")}:
+            return False
+    sources = (
+        {_PREFIX + "list_project_images"}
+        if image
+        else {
+            _PREFIX + "list_components",
+            _PREFIX + "search_components",
+        }
+    )
+    for call in calls:
+        if call.tool_name not in sources:
+            continue
+        project = (call.normalized_arguments or {}).get("projectId")
+        for row in _rows(call, "images" if image else "components"):
+            origin = row.get("projectId", project)
+            if not _numeric(origin) or (project is not None and project != origin):
+                continue
+            if scope is not None and origin not in scope:
+                continue
+            if row.get(key, row.get("id")) != args[key]:
+                continue
+            if "revisionId" not in args or args["revisionId"] == row.get("revisionId"):
+                return True
+    return False
+
+
 def _private_project(calls: list[ToolInvocation], project: str) -> bool:
     for call in sorted(calls, key=lambda item: item.step_number, reverse=True):
         data = _result(call)
@@ -173,16 +265,33 @@ async def requested_design_step(
     source: EventEnvelope,
     instruction: str,
     turn: AuthorizationTurn,
+    *,
+    canvas_read: bool = False,
 ) -> str | None:
     """Return a covered step under session admission, with its project bound once."""
     text = " ".join(instruction.split())
     match = _DIRECT.search(text)
-    if not match or _RESTRICTED.search(text) or message_needs_review(text):
+    if not canvas_read and (not match or _RESTRICTED.search(text) or message_needs_review(text)):
         return None
     method = action.name.removeprefix(_PREFIX)
     args = action.arguments
+    history = await uow.invocations.list_for_run(action.run_id, principal)
+    calls = [
+        call
+        for call in history
+        if call.status is ToolInvocationStatus.SUCCEEDED
+        and call.server_id == "magicpath"
+        and call.tool_version == action.version
+        and call.created_at >= source.created_at
+        and call.step_number < action.step_number
+    ]
+    binding = f"magicpath-draft:{action.run_id}:{source.sequence}"
+    bound = await uow.events.get_by_derivation(binding, principal)
+    scope = _project_scope(text, calls, bound)
     if _read(method, args, text):
-        return "canvas_read"
+        return "canvas_read" if _read_in_scope(method, args, calls, scope, text) else None
+    if not match or canvas_read:
+        return None
     verb = (match["verb"] or match["leading"] or "").lower()
     if not re.fullmatch(_DESIGN, verb):
         return None
@@ -199,20 +308,8 @@ async def requested_design_step(
         or not (turn.tool_names <= _DRAFT_SOURCES)
     ):
         return None
-    history = await uow.invocations.list_for_run(action.run_id, principal)
     if any(call.tool_name not in _DRAFT_SOURCES for call in history):
         return None
-    calls = [
-        call
-        for call in history
-        if call.status is ToolInvocationStatus.SUCCEEDED
-        and call.server_id == "magicpath"
-        and call.tool_version == action.version
-        and call.created_at >= source.created_at
-        and call.step_number < action.step_number
-    ]
-    binding = f"magicpath-draft:{action.run_id}:{source.sequence}"
-    bound = await uow.events.get_by_derivation(binding, principal)
     if method == "get_component_build_status":
         if (
             args.keys() == {"jobId"}
@@ -247,11 +344,10 @@ async def requested_design_step(
             return "magicpath_draft"
         return None
     project = args.get("projectId")
-    requested_ids = set(re.findall(r"\bproject(?: id)?[ #:]+([0-9]+)\b", text, re.I))
     if (
         not isinstance(project, str)
         or not _numeric(project)
-        or (requested_ids and requested_ids != {project})
+        or (scope is not None and project not in scope)
         or not _private_project(calls, project)
     ):
         return None

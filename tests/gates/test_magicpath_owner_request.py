@@ -384,3 +384,108 @@ async def test_draft_authority_ends_at_request_boundaries(
             ("create_canvas_shapes", {"projectId": "123", "shapes": [SHAPE]}, {}),
         ],
     )
+
+
+@pytest.mark.parametrize(
+    "method,args",
+    [
+        ("list_project_images", {"projectId": "456"}),
+        ("list_components", {"projectId": "456"}),
+        ("get_project", {"projectId": "456"}),
+        ("get_canvas_context", {"projectId": "456"}),
+        ("get_canvas_context", {"projectId": "456", "view": "tree"}),
+        ("search_components", {"query": "PR"}),
+        ("search_components", {"query": "PR", "projectId": "456"}),
+        ("get_selection", {}),
+        ("view_canvas_image", {"imageId": "888"}),
+        ("get_component_code_context", {"componentId": "888"}),
+        ("view_component", {"componentId": "789", "revisionId": "888"}),
+    ],
+)
+async def test_targeted_lookup_cannot_leave_the_requested_project(
+    tmp_path: Path, method: str, args: dict[str, Any]
+) -> None:
+    await _exercise(
+        tmp_path,
+        "Use MagicPath to inspect PR in project 123.",
+        [
+            ("list_projects", {}, {"result": [PROJECT, {**PROJECT, "id": "456"}]}),
+            (
+                "list_components",
+                {"projectId": "123"},
+                {
+                    "result": [
+                        {"id": "789", "revisionId": "321"},
+                        {"id": "888", "projectId": "456"},
+                    ]
+                },
+            ),
+            ("view_component", {"componentId": "789", "revisionId": "321"}, {}),
+            ("get_component_code_context", {"componentId": "789"}, {}),
+            ("list_project_images", {"projectId": "123"}, {"result": [{"imageId": "567"}]}),
+            ("view_canvas_image", {"imageId": "567"}, {}),
+            (method, args, {}),
+        ],
+    )
+
+
+async def test_named_project_and_existing_draft_limit_later_reads(tmp_path: Path) -> None:
+    await _exercise(
+        tmp_path,
+        "Use MagicPath to redesign the dashboard in project Apollo.",
+        [
+            (
+                "list_projects",
+                {},
+                {
+                    "result": [
+                        {**PROJECT, "name": "Apollo"},
+                        {**PROJECT, "id": "456", "name": "Gemini"},
+                    ]
+                },
+            ),
+            ("list_project_images", {"projectId": "123"}, {}),
+            ("get_project", {"projectId": "456"}, {}),
+        ],
+    )
+    await _exercise(
+        tmp_path,
+        REQUEST,
+        [
+            ("list_projects", {}, {"result": [PROJECT, {**PROJECT, "id": "456"}]}),
+            ("create_canvas_shapes", {"projectId": "123", "shapes": [SHAPE]}, {}),
+            ("list_project_images", {"projectId": "456"}, {}),
+        ],
+    )
+
+
+@pytest.mark.parametrize(
+    "instruction,method,args",
+    [
+        (REQUEST, "get_project", {"projectId": "456"}),
+        ("Use MagicPath to inspect component 111.", "view_component", {"componentId": "333"}),
+        ("Use MagicPath to inspect image 222.", "view_canvas_image", {"imageId": "333"}),
+        (
+            "Use MagicPath to inspect revision 444.",
+            "view_component",
+            {"componentId": "333", "revisionId": "555"},
+        ),
+    ],
+)
+async def test_ungrounded_or_conflicting_lookup_needs_approval(
+    tmp_path: Path, instruction: str, method: str, args: dict[str, Any]
+) -> None:
+    await _exercise(
+        tmp_path,
+        instruction,
+        [
+            ("list_projects", {}, {"result": [PROJECT]}),
+            (
+                "list_components",
+                {"projectId": "123"},
+                {"result": [{"id": "333", "revisionId": "555"}]},
+            ),
+            ("list_project_images", {"projectId": "123"}, {"result": [{"id": "333"}]}),
+            (method, args, {}),
+        ],
+    )
