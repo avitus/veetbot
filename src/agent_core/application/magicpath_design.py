@@ -109,14 +109,11 @@ def _destinations(phrase: str) -> set[str] | None:
     subject = verb[1] if verb else phrase
     if re.fullmatch(
         r"(?:(?:my|our|a|the|this|that) )?(?:(?:current|selected|active|open) )?"
-        r"(?:project(?:(?:['\u2019]s)? canvas)?|canvas|selection)",
+        r"(?:magicpath )?(?:project(?:(?:['\u2019]s)? canvas)?|canvas|selection)",
         subject,
     ):
         return None
-    named = re.search(r"\bproject\s+(.+)$", phrase)
-    if named:
-        return {subject, named[0], named[1]}
-    # Resolve an explicit destination before considering the object of the verb.
+    # A preposition, article or the word "project" may itself belong to the name.
     location = re.search(r"\b(?:in|from|of)\s+(.+)$", subject)
     if not verb and not location:
         return set() if re.search(r"\bproject\b", phrase) else None
@@ -127,7 +124,8 @@ def _destinations(phrase: str) -> set[str] | None:
         or re.fullmatch(r"(?:component|image|revision) \d+", target)
     ):
         return None
-    names = {subject, target, target.removeprefix("the ")}
+    names = {subject, subject.removeprefix("the "), target, target.removeprefix("the ")}
+    names |= {name.removeprefix("project ") for name in names}
     return names | {name.removesuffix(" project") for name in names}
 
 
@@ -153,7 +151,8 @@ def _named_project(names: set[str], calls: list[ToolInvocation]) -> set[str]:
         or not _read("list_projects", args, "")
         or args.get("offset", 0) != 0
         or "personal" in args
-        or (limit is not None and (len(rows) > limit or (len(rows) == limit and not complete)))
+        or not complete
+        or (limit is not None and len(rows) > limit)
         or any(
             page.get("hasMore", False) is not False
             or page.get("nextCursor") is not None
@@ -178,12 +177,17 @@ def _project_scope(
     """None permits discovery. An empty set means the target could not be established."""
     # A leading number can also be part of a longer project name.
     phrase = re.sub(r"\s+(?:in|with|using|on) magicpath$", "", text.rstrip(".!?").casefold())
-    targets = set(re.findall(r"\bproject(?:\s*id)?[\s:#=/]+([0-9]+)$", phrase))
-    mentions = re.findall(r"\bproject\b", phrase)
-    if len(mentions) > 1:
+    if len(re.findall(r"\bproject\b", phrase)) > 1:
         return set()
-    if not targets and (names := _destinations(phrase)) is not None:
-        targets = _named_project(names, calls)
+    names = _destinations(phrase)
+    targets = set() if names is None else _named_project(names, calls)
+    # Only a complete destination such as "project 123" or "project ID: 123"
+    # denotes an ID. Never extract the number from "Apollo Project 123".
+    if names is not None:
+        for name in names:
+            identifier = re.fullmatch(r"project(?:\s*id)?[\s:#=/]+([0-9]+)", name)
+            if identifier:
+                targets.add(identifier[1])
         if len(targets) != 1:
             return set()
     if bound is not None:
@@ -360,6 +364,7 @@ async def requested_design_step(
             method == "search_components"
             and bound is None
             and "projectId" not in args
+            and not any(call.tool_name in PROJECT_LOOKUPS for call in calls)
             and not re.search(r"\b(?:project|in|from|of)\b", args["query"], re.I)
             and re.fullmatch(
                 r"(?:please )?use magicpath to (?:find|search(?: for)?) "

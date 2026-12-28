@@ -438,10 +438,11 @@ async def test_named_project_and_existing_draft_limit_later_reads(tmp_path: Path
                 "list_projects",
                 {},
                 {
+                    "total": 2,
                     "result": [
                         {**PROJECT, "name": "Apollo"},
                         {**PROJECT, "id": "456", "name": "Gemini"},
-                    ]
+                    ],
                 },
             ),
             ("list_project_images", {"projectId": "123"}, {}),
@@ -637,10 +638,11 @@ async def test_prose_destination_cannot_authorize_a_different_project(
                 "list_projects",
                 {},
                 {
+                    "total": 2,
                     "result": [
                         {**PROJECT, "name": "Apollo"},
                         {**PROJECT, "id": "456", "name": "Gemini"},
-                    ]
+                    ],
                 },
             ),
             (method, args, {}),
@@ -723,12 +725,83 @@ async def test_ambiguous_full_project_phrases_require_approval(
                 "list_projects",
                 {},
                 {
+                    "total": 2,
                     "result": [
                         {**PROJECT, "name": "Apollo"},
                         {**PROJECT, "id": "456", "name": other},
-                    ]
+                    ],
                 },
             ),
             (method, args, {}),
+        ],
+    )
+
+
+@pytest.mark.parametrize(
+    "name,other",
+    [
+        ("House of Cards project", "Cards"),
+        ("Apollo Project 123", "Unrelated"),
+    ],
+)
+@pytest.mark.parametrize(
+    "method,args",
+    [
+        ("list_project_images", {"projectId": "123"}),
+        ("create_canvas_shapes", {"projectId": "123", "shapes": [SHAPE]}),
+    ],
+)
+async def test_literal_name_cannot_be_shortened_to_another_destination(
+    tmp_path: Path, name: str, other: str, method: str, args: dict[str, Any]
+) -> None:
+    await _exercise(
+        tmp_path,
+        f"Use MagicPath to redesign the {name}.",
+        [
+            (
+                "list_projects",
+                {},
+                {
+                    "total": 2,
+                    "result": [
+                        {**PROJECT, "name": other},
+                        {**PROJECT, "id": "456", "name": name.removesuffix(" project")},
+                    ],
+                },
+            ),
+            (method, args, {}),
+        ],
+    )
+
+
+async def test_implicit_page_size_needs_proof_of_completeness(tmp_path: Path) -> None:
+    await _exercise(
+        tmp_path,
+        "Use MagicPath to redesign the Apollo project.",
+        [
+            ("list_projects", {}, {"result": [{**PROJECT, "name": "Apollo"}]}),
+            ("create_canvas_shapes", {"projectId": "123", "shapes": [SHAPE]}, {}),
+        ],
+    )
+
+
+async def test_project_match_blocks_unscoped_component_search(tmp_path: Path) -> None:
+    await _exercise(
+        tmp_path,
+        "Use MagicPath to find Apollo.",
+        [
+            ("list_projects", {}, {"total": 1, "result": [{**PROJECT, "name": "Apollo"}]}),
+            ("search_components", {"query": "Apollo"}, {}),
+        ],
+    )
+
+
+async def test_generic_magicpath_project_keeps_basic_canvas_read(tmp_path: Path) -> None:
+    await _exercise(
+        tmp_path,
+        "Inspect my MagicPath project.",
+        [
+            ("get_canvas_context", {"projectId": "123"}, {}),
+            ("delete_canvas_shapes", {"projectId": "123", "shapeIds": ["one"]}, {}),
         ],
     )
