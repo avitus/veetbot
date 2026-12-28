@@ -938,6 +938,9 @@ async def test_generic_prepositional_canvas_lookup(tmp_path: Path) -> None:
         "Show my project timeline.",
         "Show my project\u2019s sharing settings.",
         "Show me my project's default export options.",
+        "Show my project's access permissions for collaborators in MagicPath.",
+        "Show my canvas sharing settings for team members.",
+        "Show this project's permissions for guest editors.",
         "Show my project sharing settings.",
         "Show this canvas\u2019s access permissions.",
         "Show my canvas revision history.",
@@ -1337,6 +1340,17 @@ async def test_unresolved_possessive_project_cannot_waive_canvas_approval(
             {"projectId": "456"},
         ),
         ("Show the Apollo project's sharing settings.", "get_canvas_context", {"projectId": "456"}),
+        ("Show my project's permissions for Apollo.", "get_canvas_context", {"projectId": "456"}),
+        (
+            "Show my project's permissions for project Apollo.",
+            "get_canvas_context",
+            {"projectId": "456"},
+        ),
+        (
+            "Show my project's permissions for collaborators.",
+            "list_project_images",
+            {"projectId": "456"},
+        ),
         (
             "Use MagicPath to show changes to my project.",
             "list_project_images",

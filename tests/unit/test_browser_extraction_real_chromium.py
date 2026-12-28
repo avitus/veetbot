@@ -194,6 +194,58 @@ async def test_extraction_reports_bounds_and_unsupported_structure(fixture: str)
             assert "CANARY" not in str(data)
 
 
+@pytest.mark.parametrize("marker", ["text", "region", "control", "checked", "disabled"])
+async def test_extraction_never_pairs_prior_account_evidence_with_switched_rows(
+    marker: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from agent_core.adapters.browser.extraction import EXTRACTION_SCRIPT
+    from agent_core.domain.browser import BrowserProviderError
+    from agent_core.domain.browser_extraction import BrowserExtractionRequest
+
+    async def home(request: Request) -> Response:
+        del request
+        evidence = {
+            "text": "<p>Account A</p>",
+            "region": "<h1>Account A</h1>",
+            "control": "<button aria-label='Account A'></button>",
+            "checked": "<input type=checkbox checked>",
+            "disabled": "<button disabled></button>",
+        }[marker]
+        return html(evidence + "<table><tr><td>First</td></tr></table>")
+
+    async with browsing([Route("/", home)]) as (site, runtime):
+        first = await runtime.navigate(site.url("/"))
+        page = runtime._current_page()
+        original = page.evaluate
+        switched = False
+
+        async def evaluate(expression: str, arg: Any = None) -> Any:
+            nonlocal switched
+            if EXTRACTION_SCRIPT in expression:
+                await original("""() => {
+                    const marker = document.body.firstElementChild;
+                    if (marker.hasAttribute('aria-label'))
+                        marker.setAttribute('aria-label', 'Account B');
+                    else if (marker.checked) marker.checked = false;
+                    else if (marker.disabled) marker.disabled = false;
+                    else if (marker.tagName === 'H1') marker.setAttribute('role', 'alert');
+                    else {
+                        marker.textContent = 'Account B';
+                        document.querySelector('td').textContent = 'Second';
+                    }
+                }""")
+                switched = True
+            return await original(expression, arg)
+
+        monkeypatch.setattr(page, "evaluate", evaluate)
+        request = BrowserExtractionRequest.model_validate(
+            extraction_arguments(first.revision)["extract"]
+        )
+        with pytest.raises(BrowserProviderError, match="page_changed"):
+            await runtime.extract(request)
+        assert switched and runtime._revision is None
+
+
 @pytest.mark.parametrize("failure", ["error", "cancel", "navigation"])
 async def test_extraction_capture_failure_invalidates_all_action_references(
     failure: str, monkeypatch: pytest.MonkeyPatch
@@ -217,7 +269,7 @@ async def test_extraction_capture_failure_invalidates_all_action_references(
         started = asyncio.Event()
 
         async def evaluate(expression: str, arg: Any = None) -> Any:
-            if expression == EXTRACTION_SCRIPT:
+            if EXTRACTION_SCRIPT in expression:
                 started.set()
                 if failure == "error":
                     raise PlaywrightError("synthetic extraction failure")

@@ -211,6 +211,12 @@ def _complete_projects(calls: list[ToolInvocation]) -> list[dict[str, Any]] | No
 
 
 _ROLE = r"(?:project|canvas) (?:members|collaborators|contributors|editors|owners|users)"
+_AUDIENCE = (
+    r"(?:(?:the|my|our|all|other|new|current|existing|invited|external|guest|team|project|"
+    r"canvas) )*"
+    r"(?:members|collaborators|contributors|editors|owners|users|guests|viewers|commenters|admins|"
+    r"administrators|designers|teammates|everyone|anyone|the team)"
+)
 
 
 def _describes_canvas(text: str) -> bool:
@@ -257,6 +263,13 @@ def _generic_subject(
 ) -> bool:
     if location:
         left, relation, right = location.groups()
+        if (
+            basic_canvas
+            and relation in {"for", "of"}
+            and _describes_canvas(left)
+            and re.fullmatch(_AUDIENCE, right)
+        ):
+            return True
         if _generic_reference(right):
             # The older ID-only canvas permission covers questions about an
             # unnamed project regardless of the requested details.

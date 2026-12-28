@@ -30,6 +30,12 @@ still apply. Only then may a row branch replace the incoming decision.
 Repeat the checks on the existing bounded stale retry. A branch mismatch
 never starts a retry.
 
+For both this check and ADR-0399, Playwright verifies the bounded page
+text, semantic regions, location and visible controls in the same synchronous
+renderer evaluation that reads the rows. If the evidence no longer agrees
+with the observation, discard the capture and invalidate its references
+under the existing stale-page rules.
+
 The strict boolean defaults to false. Only true changes recipe identity.
 There are no new browser calls, permissions, tool schemas, dependencies,
 deployed recipes or gate changes. The check covers the two observations

@@ -1551,6 +1551,7 @@ class PythonPlaywrightRuntime:
                 raise BrowserProviderError("tool.browser.page_changed", retryable=False)
             document = self._main_frame_navigations
             readable = await page.evaluate(READABLE_TEXT_SCRIPT, root)
+            page_text = readable.copy() if extraction is not None else None
             known = await self._confirmed_draft(root)
             if known and len((known + readable["text"]).encode("utf-8")) <= 262_144:
                 readable["text"] = known + readable["text"]
@@ -1624,10 +1625,6 @@ class PythonPlaywrightRuntime:
                     root = regions[focus_ref]
                 else:
                     regions[focus_ref] = root
-            extracted = None
-            if extraction is not None:
-                raw = await page.evaluate(EXTRACTION_SCRIPT, extraction.model_dump(mode="json"))
-                extracted = extracted_observation(raw, extraction, revision)
             elements: list[BrowserElement] = []
             handles: dict[str, ElementHandle] = {}
             facts: dict[str, BrowserElementFacts] = {}
@@ -1637,8 +1634,29 @@ class PythonPlaywrightRuntime:
                     elements.append(element)
                     handles[element.ref] = handle
                     facts[element.ref] = element_facts
+            extracted = None
+            if extraction is not None:
+                draft = self._known_draft if known else None
+                result = await page.evaluate(
+                    _EXTRACTION_SNAPSHOT,
+                    [
+                        extraction.model_dump(mode="json"),
+                        list(handles.values()),
+                        region_handles,
+                        [draft[0], draft[1]] if draft else None,
+                    ],
+                )
+                if (
+                    result is None
+                    or result["url"] != page_url
+                    or result["readable"] != page_text
+                    or result["structure"] != structure
+                    or not _same_controls(result["controls"], elements)
+                ):
+                    raise BrowserProviderError("tool.browser.page_changed", retryable=False)
+                extracted = extracted_observation(result["raw"], extraction, revision)
             observation = BrowserObservation(
-                url=page.url,
+                url=page.url if extraction is None else page_url,
                 title=await page.title(),
                 revision=revision,
                 text=readable["text"],
@@ -2899,6 +2917,54 @@ _READ_ELEMENT_SCRIPT = """(node, inspected) => {
     return {metadata, read};
 }"""
 _ELEMENT_SCRIPT = "(node, inspected) => (" + _READ_ELEMENT_SCRIPT + ")(node, inspected).metadata"
+
+# An observation revision fences navigation, but an account can change without
+# navigating. Recheck every projected predicate in the very same synchronous
+# renderer turn as the rows. Keep handles and private element facts local.
+_EXTRACTION_SNAPSHOT = (
+    """([request, handles, regions, draft]) => {
+    const same = (nodes, prior) => nodes.length === prior.length
+        && nodes.every((node, index) => node === prior[index]);
+    const disabled = node => {
+        if (node.matches(':disabled')) return true;
+        for (let p = node; p; p = p.parentElement || p.getRootNode()?.host) {
+            const state = p.getAttribute('aria-disabled')?.toLowerCase();
+            if (state === 'true' || state === 'false') return state === 'true';
+        }
+        return false;
+    };
+    """
+    + f"const selector = {_CONTROL_SELECTOR};"
+    + f"const candidates = selector.queryAll(document, '0').slice(0, {MAXIMUM_SCANNED_ELEMENTS});"
+    + f"const flags = ({_VISIBLE_SCRIPT})(candidates);"
+    + f"const visible = candidates.filter((_, i) => flags[i]).slice(0, {MAXIMUM_ELEMENTS});"
+    + f"const {{nodes, ...structure}} = ({REGION_CAPTURE_SCRIPT})(null);"
+    + "if (!same(visible, handles) || !same(nodes, regions)) return null;"
+    + f"if (draft && !({CONFIRM_DRAFT_SCRIPT})(draft[0], [draft[1], null])) return null;"
+    + "const controls = visible.map(node => {"
+    + f"const {{tag, inputType, name, role}} = ({_ELEMENT_SCRIPT})(node);"
+    + """
+        const checked = tag === 'input' && ['checkbox','radio'].includes(inputType)
+            ? node.checked : null;
+        return {tag, inputType, name, role, checked, disabled: disabled(node)};
+    });
+    return {controls, structure, url: location.href,
+    """
+    + f"readable: ({READABLE_TEXT_SCRIPT})(null), raw: ({EXTRACTION_SCRIPT})(request)"
+    + "}; }"
+)
+
+
+def _same_controls(controls: list[dict[str, Any]], elements: list[BrowserElement]) -> bool:
+    return len(controls) == len(elements) and all(
+        (control["role"] or _default_role(control["tag"], control["inputType"])) == element.role
+        and control["name"] == element.name
+        and control["checked"] == element.checked
+        and control["disabled"] == element.disabled
+        for control, element in zip(controls, elements, strict=True)
+    )
+
+
 # The live read of a grant-constrained act, which also arms a click guard in
 # the same turn of the page's event loop: until released, a trusted click aimed
 # at any element the read did not cover is stopped with its default action.
