@@ -38,8 +38,9 @@ private extension EmailThreadView {
     /// Surface delivery and approval problems even when the row omits routine draft states.
     var compactAttention: String? {
         switch draft?.status {
-        case "failed", "uncertain", "awaiting_approval":
-            return EmailThreadSummary.state(thread: self, draft: draft).title
+        case "failed": return "Draft needs attention"
+        case "uncertain": return "Check send status"
+        case "awaiting_approval": return "Awaiting approval"
         default:
             return needsOwnerReply ? "Needs you" : nil
         }
@@ -1839,7 +1840,8 @@ private struct EmailThreadScreen: View {
         if draft.status == "sending" { return true }
         if composerClosed { return false }
         if !actionsInNavigationBar || composing || model.conflict != nil { return true }
-        return draft.status == "failed" || draft.status == "awaiting_approval" || draft.stale
+        return draft.status == "failed" || draft.status == "uncertain"
+            || draft.status == "awaiting_approval" || draft.stale
     }
 
     @ViewBuilder private var draftEditor: some View {

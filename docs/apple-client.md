@@ -1010,7 +1010,9 @@ subject, Veetbot's one-line gist, and a short state chip: an attention state
 draft state on teal, and a handled, archived or reported conversation in soft
 ink with no wash. The reason for inclusion is read in the conversation, not the
 row (ADR-0234). On iPhone a short amber line marks mail that needs a reply,
-approval or a delivery check. Routine state chips stay out of the list.
+approval or a delivery check. Handling or archiving a thread keeps draft
+warnings visible. If delivery is uncertain, reopen the thread to inspect
+the read-only draft. Routine state chips stay out of the list.
 The account label appears only when more than one account is
 connected. On the Mac the selected row takes the `selected`
 tint with no border; on touch the rows run full width above hairlines. The

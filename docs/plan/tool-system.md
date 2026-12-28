@@ -1607,6 +1607,10 @@ four things the owner, not the operator, now decides.
   replaces a rotated refresh token in the same transaction. A rejected refresh
   signs the server out. Step 2 of the ladder forces a refresh. A signed-out
   server disconnects with `tool.auth_failed`, and the rest load.
+  Read the sign-in timestamp with the token under the same lock. A replacement
+  sign-in withdraws an owner-added server's old client. A refresh must still
+  belong to the client's sign-in. MagicPath calls covered by the owner's
+  request also require the admitting sign-in and catalog at dispatch.
 
 Settings changes reach chats already open. Before every call to an
 owner-added server, in whichever process runs it, the runtime checks the

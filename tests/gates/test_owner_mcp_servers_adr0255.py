@@ -676,9 +676,9 @@ def _remote(name: str, description: str = "Read a design.") -> MCPRemoteTool:
     )
 
 
-@pytest.mark.parametrize("withdraw", [False, True])
+@pytest.mark.parametrize("withdraw", [None, "access", "login"])
 async def test_a_refused_call_forces_one_refresh_and_rechecks_access(
-    withdraw: bool, monkeypatch: pytest.MonkeyPatch
+    withdraw: str | None, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     script = ScriptedMCPServer(
         name="docs",
@@ -690,8 +690,9 @@ async def test_a_refused_call_forces_one_refresh_and_rechecks_access(
     )
     factory = ScriptedMCPClientFactory({"docs": script})
     gateway = FakeGateway()
+    clock = FixedClock(NOW)
     async with (
-        _composition(gateway=gateway, mcp_client_factory=factory) as composition,
+        _composition(gateway=gateway, mcp_client_factory=factory, clock=clock) as composition,
         _client(composition) as client,
     ):
         await client.post("/v1/mcp-servers", json=_add(access="read_only"))
@@ -707,9 +708,12 @@ async def test_a_refused_call_forces_one_refresh_and_rechecks_access(
 
         async def refresh(credential: Any, environment: dict[str, str]) -> bool:
             changed = await reauthenticate(credential, environment)
-            if withdraw:
+            if withdraw == "access":
                 response = await client.patch("/v1/mcp-servers/docs", json={"access": "changes"})
                 assert response.is_success
+            elif withdraw == "login":
+                clock.advance(timedelta(seconds=1))
+                await _signed_in(client)
             return changed
 
         monkeypatch.setattr(transport, "reauthenticate", refresh)
@@ -1256,3 +1260,34 @@ async def test_signing_out_during_a_callback_exchange_stores_no_tokens(
             await service.access_token(TENANT, "docs")
     assert outcome == ("docs", "failed")
     assert listed.json()["servers"][0]["status"] == "sign_in_required"
+
+
+@pytest.mark.parametrize("reconnect", [False, True])
+async def test_replacing_magicpath_login_blocks_cross_account_dispatch(reconnect: bool) -> None:
+    clock = FixedClock(NOW)
+    script = _magicpath(ScriptedMCPResponse(name="get_selection"))
+    factory = ScriptedMCPClientFactory({"magicpath": script})
+    async with _composition(
+        gateway=_magicpath_gateway(), mcp_client_factory=factory, clock=clock
+    ) as app:
+        await _add_and_sign_in(app, MCPServerAccess.CHANGES)
+        session = await app.sessions.create()
+        await app.mcp.prepare(session, app.principal)
+        stored = await _stored(app, "magicpath")
+        assert stored is not None
+        report = map_discovered_tools(stored, script.discovery.tools)
+        spec = next(t.spec for t in report.accepted if t.remote_name == "get_selection")
+        if reconnect:
+            await app.mcp.release_session_transports(session)
+        clock.advance(timedelta(seconds=1))
+        await _add_and_sign_in(app, MCPServerAccess.CHANGES)
+        # A retained client predates admission. A lazy reconnect can postdate it.
+        context = replace(
+            tool_context(),
+            session_id=session,
+            tenant_id=TENANT,
+            required_mcp_signed_in_at=NOW if reconnect else clock.now(),
+        )
+        result = await app.mcp.call_tool(context, spec, "get_selection", {"id": "a"})
+        assert sum(client.call_count for client in factory.created) == 0
+        assert result.failure and result.failure.reason_code == "tool.withdrawn"

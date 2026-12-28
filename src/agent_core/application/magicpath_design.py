@@ -193,7 +193,8 @@ async def requested_design_step(
     ):
         return None
     if (
-        turn.conversation_has_user_attachments
+        turn.earlier_turn_untrusted
+        or turn.conversation_has_user_attachments
         or turn.conversation_compacted
         or not (turn.tool_names <= _DRAFT_SOURCES)
     ):

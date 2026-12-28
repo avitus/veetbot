@@ -8,6 +8,19 @@ import Testing
 /// rule, feedback lives in one Teach Veetbot card, and every control keeps
 /// the identifier the journeys drive.
 @Suite struct EmailSurfaceStructureTests {
+    @Test func testCompactDraftWarningsSurviveHandledMailAndUncertainDraftsStayVisible() throws {
+        let email = try source(at: "Veetbot/Views/EmailModeView.swift")
+        let attention = try #require(email.range(of: "var compactAttention: String?")).upperBound
+        let fallback = try #require(email.range(of: "default:", range: attention..<email.endIndex)).lowerBound
+        let warnings = email[attention..<fallback]
+        #expect(warnings.contains(#"case "awaiting_approval": return "Awaiting approval""#))
+        #expect(warnings.contains(#"case "uncertain": return "Check send status""#))
+        #expect(warnings.contains(#"case "failed": return "Draft needs attention""#))
+        let predicate = try #require(email.range(of: "private func showsEditor")).upperBound
+        let end = try #require(email.range(of: "@ViewBuilder", range: predicate..<email.endIndex)).lowerBound
+        #expect(email[predicate..<end].contains(#"draft.status == "uncertain""#))
+    }
+
     /// The Mac reader must use the space the split view gives it on large displays.
     @Test func testMacReaderHasNoFixedWidthCeiling() throws {
         let email = try source(at: "Veetbot/Views/EmailModeView.swift")

@@ -230,15 +230,15 @@ def checkpoint_patch(source: str) -> str | None:
                         persisted_checkpoint = await uow.checkpoints.latest(run.id)
                     break
                 except Exception as error:
+                    # Any failed retry leaves the durable version unknown.
+                    checkpoint_load_failed = attempt == 1
                     state = getattr(getattr(error, "orig", None), "sqlstate", None)
                     if lease is None or state != "40P01":
                         raise
                     log_failure(
                         logger, "checkpoint_load_deadlock", error, phase="run", run_id=str(run.id)
                     )
-                    if attempt:
-                        # No authoritative version. Let the lease expire without a stale write.
-                        checkpoint_load_failed = True
+                    if checkpoint_load_failed:
                         raise
 """,
         )

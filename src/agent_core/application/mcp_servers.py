@@ -914,6 +914,20 @@ class MCPServerSettingsService:
         self, tenant_id: str, server_id: str, *, force_refresh: bool = False
     ) -> SecretValue:
         """A current token; PermissionError when there is no sign-in to use."""
+        token, _ = await self.access_token_with_sign_in(
+            tenant_id, server_id, force_refresh=force_refresh
+        )
+        return token
+
+    async def access_token_with_sign_in(
+        self,
+        tenant_id: str,
+        server_id: str,
+        *,
+        force_refresh: bool = False,
+        expected_sign_in: datetime | None = None,
+    ) -> tuple[SecretValue, datetime | None]:
+        """Bind the credential to the same locked row that supplied it."""
         signed_out: str | None = None
         ended: MCPServerAuthorization | None = None
         async with self._uow_factory() as uow:
@@ -922,6 +936,8 @@ class MCPServerSettingsService:
             )
             if authorization is None or not authorization.signed_in:
                 raise PermissionError("MCP server is not signed in")
+            if expected_sign_in is not None and authorization.signed_in_at != expected_sign_in:
+                raise PermissionError("MCP sign-in changed")
             now = self._clock.now()
             fresh = authorization.access_token_sealed is not None and (
                 authorization.access_expires_at is None
@@ -929,10 +945,11 @@ class MCPServerSettingsService:
             )
             if fresh and not force_refresh:
                 assert authorization.access_token_sealed is not None
-                return self._sealer.open(
+                token = self._sealer.open(
                     authorization.access_token_sealed,
                     self._context(authorization, "access_token"),
                 )
+                return token, authorization.signed_in_at
             if authorization.refresh_token_sealed is None:
                 # An expired or rejected token with nothing to refresh it is a sign-out.
                 await uow.mcp_servers.put_authorization(self._signed_out(authorization))
@@ -963,7 +980,7 @@ class MCPServerSettingsService:
                         }
                     )
                     await uow.mcp_servers.put_authorization(refreshed)
-                    return SecretValue(grant.access_token)
+                    return SecretValue(grant.access_token), authorization.signed_in_at
         # Raised only once the sign-out has committed; raising inside the unit of
         # work would roll it back and leave a rejected token to be spent again.
         assert signed_out is not None

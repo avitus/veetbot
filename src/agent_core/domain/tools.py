@@ -191,6 +191,7 @@ class ToolExecutionContext:
     monotonic_deadline: float | None = None
     # Owner-authorized previews bind the executing transport to the admitted catalog.
     required_mcp_catalog_hash: str | None = None
+    required_mcp_signed_in_at: datetime | None = None
 
 
 class ToolOutcomeStatus(StrEnum):

@@ -196,3 +196,14 @@ class MCPAccessTokens(Protocol):
     ) -> SecretValue:
         """Return a token, refreshing near expiry; PermissionError when signed out."""
         ...
+
+    async def access_token_with_sign_in(
+        self,
+        tenant_id: str,
+        server_id: str,
+        *,
+        force_refresh: bool = False,
+        expected_sign_in: datetime | None = None,
+    ) -> tuple[SecretValue, datetime | None]:
+        """Read the token and its sign-in together. Never refresh a replacement grant."""
+        ...

@@ -269,3 +269,118 @@ async def test_explicit_lookup_can_page_but_cannot_write(tmp_path: Path) -> None
             ("start_component_code_session", {"projectId": "123"}, {}),
         ],
     )
+
+
+@pytest.mark.parametrize(
+    "boundary",
+    [
+        "next_message",
+        "expired",
+        "later_login",
+        "conversation_compacted",
+        "conversation_has_user_attachments",
+        "earlier_read",
+        "other_tool",
+        "other_tool_in_run",
+        "spent",
+    ],
+)
+async def test_draft_authority_ends_at_request_boundaries(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, boundary: str
+) -> None:
+    from datetime import timedelta
+    from uuid import UUID
+
+    from agent_core.application import owner_request_authorization as authority
+    from agent_core.domain.events import NewEvent
+    from agent_core.domain.policies import StandingAuthorization, TrustLevel
+    from agent_core.tools.executor import _active_turn_facts
+    from tests.unit.test_active_turn_facts import call, checkpoint, result, user
+
+    authorize = authority.OwnerRequestAuthorizer.authorize
+
+    async def with_boundary(
+        self: authority.OwnerRequestAuthorizer, **kwargs: Any
+    ) -> StandingAuthorization:
+        action = kwargs["action"]
+        if action.name != "mcp.magicpath.create_canvas_shapes":
+            return await authorize(self, **kwargs)
+        run, principal = kwargs["run"], kwargs["principal"]
+        async with self._uow_factory() as uow:
+            seed = await uow.events.latest_before(
+                run.session_id, run.seed_event_sequence + 1, "user.message.created", principal
+            )
+            assert seed is not None
+            if boundary == "next_message":
+                await uow.events.append(
+                    NewEvent(
+                        session_id=run.session_id,
+                        run_id=run.id,
+                        actor_type="principal",
+                        actor_id=principal.principal_id,
+                        event_type="user.message.created",
+                        payload={"content": REQUEST},
+                    )
+                )
+            elif boundary == "spent":
+                await uow.events.append(
+                    NewEvent(
+                        session_id=run.session_id,
+                        run_id=run.id,
+                        actor_type="application",
+                        event_type="owner.request.magicpath_draft.consumed",
+                        payload={"total": 25},
+                    )
+                )
+            elif boundary == "later_login":
+                auth = await uow.mcp_servers.get_authorization(run.tenant_id, "magicpath")
+                assert auth is not None
+                await uow.mcp_servers.put_authorization(
+                    auth.model_copy(update={"signed_in_at": seed.created_at + timedelta(seconds=1)})
+                )
+            elif boundary == "expired":
+                now = seed.created_at + timedelta(hours=2)
+                monkeypatch.setattr(self, "_now", lambda: now)
+                kwargs["action_deadline"] = now + timedelta(minutes=1)
+            elif boundary == "earlier_read":
+                kwargs["turn"] = _active_turn_facts(
+                    checkpoint(
+                        user("Read my mail."),
+                        call("mcp.gmail_read.get_message", {}, 0),
+                        result(0, TrustLevel.EXTERNAL_UNTRUSTED),
+                        user(REQUEST),
+                        call("mcp.magicpath.list_projects", {}, 1),
+                        result(1, TrustLevel.EXTERNAL_UNTRUSTED),
+                    )
+                )
+            elif boundary == "other_tool":
+                kwargs["turn"] = kwargs["turn"].model_copy(
+                    update={"tool_names": frozenset({"web.search"})}
+                )
+            elif boundary == "other_tool_in_run":
+                # An earlier invocation can be absent from the active turn.
+                lookup = (await uow.invocations.list_for_run(run.id, principal))[0]
+                await uow.invocations.create(
+                    lookup.model_copy(
+                        update={
+                            "id": UUID(int=0),
+                            "call_id": "earlier-read",
+                            "idempotency_key": "earlier-read",
+                            "tool_name": "mcp.gmail_read.get_message",
+                            "server_id": "gmail_read",
+                        }
+                    )
+                )
+            else:
+                kwargs["turn"] = kwargs["turn"].model_copy(update={boundary: True})
+        return await authorize(self, **kwargs)
+
+    monkeypatch.setattr(authority.OwnerRequestAuthorizer, "authorize", with_boundary)
+    await _exercise(
+        tmp_path,
+        REQUEST,
+        [
+            ("list_projects", {}, {"result": [PROJECT]}),
+            ("create_canvas_shapes", {"projectId": "123", "shapes": [SHAPE]}, {}),
+        ],
+    )

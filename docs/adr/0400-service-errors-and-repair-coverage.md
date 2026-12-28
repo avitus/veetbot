@@ -31,8 +31,9 @@ why the upstream service returned that response.
 
 For a PostgreSQL deadlock while reading a leased run's checkpoint, exercise
 the executor with two failed transactions. The reviewed edit retries the initial
-load once in a new transaction before running tools. If both loads deadlock,
-lease recovery must handle the run. Finalizing from an uninitialized version
+load once in a new transaction before running tools. If the retry fails,
+even with a different database error, lease recovery must handle the run.
+Finalizing from an uninitialized version
 would cause another conflict. A write conflict alone never authorizes a retry
 or a change to version checks.
 

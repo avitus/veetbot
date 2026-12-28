@@ -498,3 +498,47 @@ async def test_execution_repair_verifies_behavior_and_rejects_model_side_effects
             assert checker.run.await_args_list[0].kwargs["files"][TEST] == result.files[TEST]
         else:
             assert generate.await_count == 1
+
+
+@pytest.mark.parametrize("retry_state", ["40P01", "08006", None])
+async def test_generated_retry_never_finalizes_after_an_unreadable_checkpoint(
+    tmp_path: Path, retry_state: str | None
+) -> None:
+    import runpy
+    from unittest.mock import MagicMock
+
+    from sqlalchemy.exc import DBAPIError
+
+    from agent_core.observability.boundary_repair import checkpoint_patch
+
+    # Keep the pre-repair control flow even once a repair has been promoted.
+    source = """class Executor:
+    async def execute(self, run, lease):
+        context: RunContext | None = None
+        try:
+            async with self._uow_factory() as uow:
+                persisted_checkpoint = await uow.checkpoints.latest(run.id)
+        except Exception as exc:
+            if lease is not None and isinstance(exc, DatabaseCapacityError):
+                raise
+        await self.finalize()
+"""
+    patched = checkpoint_patch(source)
+    assert patched
+    specimen = tmp_path / "executor.py"
+    specimen.write_text(patched)
+    namespace = runpy.run_path(
+        str(specimen),
+        init_globals={"log_failure": MagicMock(), "logger": None, "DatabaseCapacityError": OSError},
+    )
+    owner = MagicMock(finalize=AsyncMock())
+    transactions = [MagicMock(), MagicMock()]
+    owner._uow_factory.side_effect = transactions
+    for transaction, state in zip(transactions, ("40P01", retry_state), strict=True):
+        error = DBAPIError(None, None, MagicMock(sqlstate=state), False)
+        transaction.__aenter__.return_value.checkpoints.latest = AsyncMock(side_effect=error)
+    with pytest.raises(DBAPIError) as caught:
+        await namespace["Executor"].execute(owner, MagicMock(), object())
+    assert caught.value is error
+    owner.finalize.assert_not_awaited()
+    assert owner._uow_factory.call_count == 2

@@ -13,6 +13,9 @@ as authority for the following calls in that interactive run. Require the
 official signed-in endpoint, the owner's login predating the request, the
 exact remote method and pinned catalog, and the ordinary owner authorization
 checks. The new authority ends with the next owner message or after two hours.
+Bind each call to the admitting sign-in and catalog through dispatch,
+including after reconnect or authentication recovery. A replacement sign-in
+cannot authorize a call through the previous account's client.
 
 - Allow project pagination, selection, project, component, image and canvas
   lookups with bounded arguments. Search terms must come from the request.
@@ -26,7 +29,9 @@ checks. The new authority ends with the next owner message or after two hours.
   normal content checks and require ordinary approval for unrecognized
   arguments, other destinations, existing component edits or file deletions.
   Check the tools used in the turn and run. Allow these MagicPath methods,
-  Cockpit reads and sandbox scripts. Compaction and attachments require review.
+  Cockpit reads and sandbox scripts. Compaction, attachments and untrusted
+  content from earlier turns require review for draft writes. A project
+  lookup in the current turn can still establish the private destination.
 - Each draft write consumes an owner request receipt under session admission,
   with the existing 25-operation limit. Keep denials, explicit review flags,
   the ordinary approval path and the original four-method card unchanged.

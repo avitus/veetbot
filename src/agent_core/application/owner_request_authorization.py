@@ -323,6 +323,7 @@ class OwnerRequestAuthorizer:
         server = action.target.server_id
         account = self._accounts.get(server or "")
         message = None
+        login: datetime | None = None
         catalog_lease: AbstractAsyncContextManager[bool] = nullcontext(True)
         reel_source: int | None = None
         method = action.name.removeprefix(f"mcp.{server}.")
@@ -549,4 +550,5 @@ class OwnerRequestAuthorizer:
             reason_code=f"owner.request.{operation}",
             authorization_kind="owner_request",
             authorization_ref=reference,
+            required_mcp_signed_in_at=login,
         )

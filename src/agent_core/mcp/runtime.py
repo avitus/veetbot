@@ -141,6 +141,7 @@ class _Connection:
     report: MCPMappingReport
     last_used_at: datetime
     live_catalog_hash: str | None = None
+    signed_in_at: datetime | None = None
     lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     withdrawn_tools: frozenset[str] = frozenset()
     available_resources: frozenset[str] | None = None
@@ -162,6 +163,7 @@ class _DisconnectedServer:
 @dataclass(frozen=True, slots=True)
 class _Discovered:
     client: MCPClient | None
+    signed_in_at: datetime | None
     discovery: MCPDiscovery
     report: MCPMappingReport
     handshake_ms: int
@@ -349,18 +351,25 @@ class MCPRuntime:
             self._registration_owners.pop(key, None)
 
     async def _credential(
-        self, config: MCPServerConfig, *, refresh: bool = False
-    ) -> SecretValue | None:
+        self,
+        config: MCPServerConfig,
+        *,
+        refresh: bool = False,
+        expected_sign_in: datetime | None = None,
+    ) -> tuple[SecretValue | None, datetime | None]:
         if config.auth_scheme is MCPAuthScheme.OAUTH2_AUTHORIZATION:
             # The owner's sign-in, refreshed near expiry or when a call was refused.
             if self._access_tokens is None:
                 raise PermissionError("MCP sign-in is unavailable")
-            return await self._access_tokens.access_token(
-                config.tenant_id, config.server_id, force_refresh=refresh
+            return await self._access_tokens.access_token_with_sign_in(
+                config.tenant_id,
+                config.server_id,
+                force_refresh=refresh,
+                expected_sign_in=expected_sign_in,
             )
         if config.credential_ref is None:
-            return None
-        return await self._credentials.resolve(CredentialRef(config.credential_ref))
+            return None, None
+        return await self._credentials.resolve(CredentialRef(config.credential_ref)), None
 
     async def _configs(self, uow: RepositoryUnitOfWork, tenant_id: str) -> list[MCPServerConfig]:
         """Enabled rows; owner-added ones only while their feature is on (ADR-0255)."""
@@ -372,7 +381,7 @@ class MCPRuntime:
         ]
 
     async def _owner_access(
-        self, pinned: MCPServerConfig
+        self, connection: _Connection
     ) -> tuple[MCPServerAccess | None, str | None]:
         """Return current access or the reason Settings withdrew the whole connection.
 
@@ -383,6 +392,7 @@ class MCPRuntime:
         """
         if not self._owner_servers_enabled:
             return None, "tool.withdrawn"
+        pinned = connection.config
         async with self._uow_factory() as uow:
             current = await uow.mcp_servers.get(pinned.tenant_id, pinned.server_id)
             authorization = (
@@ -401,10 +411,14 @@ class MCPRuntime:
         current_access = server_access(current)
         if pinned_access is not current_access and pinned_access is not MCPServerAccess.CHANGES:
             return None, "tool.withdrawn"
-        if current.auth_scheme is MCPAuthScheme.OAUTH2_AUTHORIZATION and (
-            authorization is None or not authorization.signed_in
-        ):
-            return None, "tool.server_unauthorized"
+        if current.auth_scheme is MCPAuthScheme.OAUTH2_AUTHORIZATION:
+            if authorization is None or not authorization.signed_in:
+                return None, "tool.server_unauthorized"
+            if (
+                connection.client is not None
+                and connection.signed_in_at != authorization.signed_in_at
+            ):
+                return None, "tool.withdrawn"
         return current_access, None
 
     def direct_message(
@@ -563,6 +577,7 @@ class MCPRuntime:
             session_id=session_id,
             config=config,
             client=discovered.client,
+            signed_in_at=discovered.signed_in_at,
             discovery=discovered.discovery,
             report=discovered.report,
             live_catalog_hash=discovered.report.catalog_hash,
@@ -624,7 +639,7 @@ class MCPRuntime:
             entered: MCPClient | None = None
             started_at = self._clock.now()
             try:
-                credential = await self._credential(config)
+                credential, signed_in_at = await self._credential(config)
                 client = self._clients(
                     config,
                     credential,
@@ -693,6 +708,7 @@ class MCPRuntime:
             )
             return _Discovered(
                 client=entered,
+                signed_in_at=signed_in_at,
                 discovery=discovery,
                 report=report,
                 handshake_ms=_elapsed_ms(started_at, finished_at),
@@ -977,6 +993,11 @@ class MCPRuntime:
 
         async def operation() -> MCPCallResult:
             if (
+                context.required_mcp_signed_in_at is not None
+                and context.required_mcp_signed_in_at != connection.signed_in_at
+            ):
+                raise MCPUnavailableError("tool.withdrawn")
+            if (
                 context.required_mcp_catalog_hash is not None
                 and context.required_mcp_catalog_hash != connection.live_catalog_hash
             ):
@@ -1122,6 +1143,7 @@ class MCPRuntime:
             resource.uri for resource in replacement.discovery.resources
         )
         connection.client = replacement.client
+        connection.signed_in_at = replacement.signed_in_at
         connection.live_catalog_hash = replacement.report.catalog_hash
         # Every handshake is recorded with its duration, including this one (ADR-0131).
         await self._event(
@@ -1158,9 +1180,7 @@ class MCPRuntime:
 
             async def check_access() -> None:
                 if connection.config.owner_managed:
-                    access, connection.unavailable_reason = await self._owner_access(
-                        connection.config
-                    )
+                    access, connection.unavailable_reason = await self._owner_access(connection)
                     if connection.unavailable_reason is not None:
                         raise MCPUnavailableError(connection.unavailable_reason)
                     if (
@@ -1323,11 +1343,15 @@ class MCPRuntime:
         connection.reauthentication_attempted = True
         try:
             # Step 2 of the ladder: re-resolve, and for a sign-in, refresh (ADR-0255).
-            credential = await self._credential(connection.config, refresh=True)
+            credential, signed_in_at = await self._credential(
+                connection.config, refresh=True, expected_sign_in=connection.signed_in_at
+            )
             changed = await self._connected_client(connection).reauthenticate(
                 credential,
                 self._environment(connection.config, credential),
             )
+            if changed:
+                connection.signed_in_at = signed_in_at
         except (MCPTransportError, MCPUnauthorizedError, PermissionError):
             connection.unavailable_reason = "tool.server_unauthorized"
             await self._event(
