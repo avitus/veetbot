@@ -250,6 +250,7 @@ class RunInspectTool:
                             "test_sha256",
                             "controls",
                             "controls_passed",
+                            "diagnosis",
                             "error_class",
                             "location",
                             "case_id",

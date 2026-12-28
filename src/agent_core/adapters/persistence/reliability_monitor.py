@@ -24,7 +24,7 @@ from agent_core.domain.notifications import (
     NotificationPayload,
     NotificationSeverity,
 )
-from agent_core.observability.journal import JournalFailure
+from agent_core.observability.journal import SERVICE_EVENTS, JournalFailure, service_counts
 from agent_core.observability.reliability import (
     ReliabilityReport,
     ReliabilityThresholds,
@@ -154,6 +154,54 @@ async def check_reliability(
         incidents = [item for item in observations if item.occurrences >= 2]
         outbox = outbox_factory(session)
         events = events_factory(session)
+        # Keep host diagnostics separate from owner-linked evidence and write authority.
+        for category, count in service_counts(
+            [r for r in journal if r.release_id == release_id]
+        ).items():
+            key = f"ops.service:{scope}:{release_id}:{category}"
+            if await events.get_by_derivation(key) is not None:
+                continue
+            notification_id = ids.new_id()
+            await events.append(
+                ProcessEvent(
+                    id=ids.new_id(),
+                    event_type="ops.service.observed",
+                    actor_type="operator",
+                    actor_id=principal.principal_id,
+                    created_at=now,
+                    derivation_key=key,
+                    payload={
+                        "tenant_id": principal.tenant_id,
+                        "principal_id": principal.principal_id,
+                        "release_id": release_id,
+                        "category": category,
+                        "occurrences": count,
+                        "diagnosis": SERVICE_EVENTS[category],
+                    },
+                )
+            )
+            await outbox.enqueue(
+                NewNotification(
+                    id=notification_id,
+                    tenant_id=principal.tenant_id,
+                    principal_id=principal.principal_id,
+                    kind=NotificationKind.OPS_ALERT,
+                    dedupe_key=key,
+                    priority=10,
+                    payload=NotificationPayload(
+                        kind=NotificationKind.OPS_ALERT,
+                        title=NOTIFICATION_TITLES[NotificationKind.OPS_ALERT],
+                        signal="service_error",
+                        severity=NotificationSeverity.WARN,
+                        reason_code=f"ops.service.{category}",
+                        release_id=release_id,
+                        notification_id=notification_id,
+                    ),
+                    expires_at=now + timedelta(hours=24),
+                    next_attempt_at=now,
+                    created_at=now,
+                )
+            )
         if prepare_repairs:
             for item in observations:
                 if item.release_id != release_id:
@@ -217,7 +265,9 @@ async def check_reliability(
                     created_at=now,
                 )
             )
-    return report.model_copy(update={"incidents": incidents})
+    return report.model_copy(
+        update={"incidents": incidents, "service_errors": service_counts(journal)}
+    )
 
 
 @asynccontextmanager

@@ -66,7 +66,8 @@ async def test_incident_regression(
 
         assert factory.started == before
         dispatch.assert_not_called()
-        outcomes = {item.run_id: RunStatus.COMPLETED for item in records}
+        assert all(item.run_id is not None for item in records)
+        outcomes = {item.run_id: RunStatus.COMPLETED for item in records if item.run_id is not None}
         assert not investigate(records[:1], outcomes)
         (incident,) = investigate(records, outcomes)
         assert incident.event == "mcp_session_unavailable"

@@ -30,6 +30,14 @@ class RepairWriteUnconfirmedError(Exception):
     """A screened write might still land. Only observe the ref from now on."""
 
 
+class EquivalentRepairError(Exception):
+    """The observed branch already contains the tested source and regression."""
+
+    def __init__(self, commit_sha: str) -> None:
+        super().__init__("An equivalent repair is already on the review branch.")
+        self.commit_sha = commit_sha
+
+
 class PublishedRepairChangedError(Exception):
     """The tested commit is in branch history and the current files have changed."""
 

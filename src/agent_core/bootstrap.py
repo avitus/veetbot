@@ -750,6 +750,7 @@ from agent_core.observability.journal import (
     JournalIncident,
     JournalUnavailableError,
     read_journal,
+    service_counts,
 )
 from agent_core.observability.latency import ChatLatencyReport
 from agent_core.observability.logging import configure_logging
@@ -1876,6 +1877,7 @@ async def operator_reliability(
                 )
             return report.model_copy(
                 update={
+                    "service_errors": service_counts(records),
                     "journal_hours": journal_hours,
                     "journal_truncated": truncated,
                     "journal_unavailable": unavailable,

@@ -1,0 +1,21 @@
+from unittest.mock import AsyncMock, MagicMock, patch
+
+from agent_core.adapters.cockpit.builder import _verdict
+from agent_core.domain.tools import ToolResult
+from agent_core.tools.cockpit_installation import CockpitPrepareTool
+from tests.contract.support import tool_context
+from tests.contract.test_widget_builder_contract import _result
+from tests.unit.test_cockpit_installation import proposal
+
+
+async def probe(exit_code: int) -> ToolResult:
+    cockpit = MagicMock()
+    cockpit.publication.head_revision = AsyncMock(return_value=None)
+    cockpit.publication.check = AsyncMock(
+        side_effect=lambda *_args, **_kw: _verdict("weather", _result({}, exit_code=exit_code))
+    )
+    tool = CockpitPrepareTool(cockpit, MagicMock(), MagicMock())
+    with patch.object(tool, "_owner_chat", AsyncMock()):
+        result = await tool.execute(proposal(job=False), tool_context())
+    cockpit.publication.check.assert_awaited_once()
+    return result

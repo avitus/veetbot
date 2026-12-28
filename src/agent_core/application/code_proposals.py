@@ -37,6 +37,7 @@ from agent_core.domain.notifications import (
 from agent_core.ports.cockpit import WidgetRepositoryUnavailableError
 from agent_core.ports.code import (
     CodeProposalPublisher,
+    EquivalentRepairError,
     PublishedRepairChangedError,
     RepairPreflightUnavailableError,
     RepairWriteUnconfirmedError,
@@ -146,6 +147,12 @@ class CodeProposalWorker:
                 opened = proposal.model_copy(update={"commit_sha": sha, "last_error": None})
             else:
                 opened = self._opened(proposal, await self._publisher.publish(draft))
+        except EquivalentRepairError as existing:
+            if proposal.branch != REPAIR_BRANCH:
+                raise
+            opened = proposal.model_copy(
+                update={"commit_sha": existing.commit_sha, "last_error": "already_present"}
+            )
         except PublishedRepairChangedError as changed:
             opened = proposal.model_copy(
                 update={
@@ -241,7 +248,9 @@ class CodeProposalWorker:
             )
             waiting = state == CodeDraftState.PROPOSING and proposal.attempts >= _MAXIMUM_ATTEMPTS
             if proposal.branch == REPAIR_BRANCH and (waiting or state != CodeDraftState.PROPOSING):
-                if proposal.last_error == "branch_changed":
+                if proposal.last_error == "already_present":
+                    reason = "already_present"
+                elif proposal.last_error == "branch_changed":
                     reason = "branch_changed"
                 elif proposal.commit_sha:
                     reason = "branch_pushed"
@@ -298,7 +307,7 @@ class CodeProposalWorker:
                             notification_id=notification_id,
                             signal="incident_repair",
                             severity=NotificationSeverity.INFO
-                            if reason == "branch_pushed"
+                            if reason in ("branch_pushed", "already_present")
                             else NotificationSeverity.WARN,
                             reason_code=f"ops.repair.{reason}",
                             release_id=draft.base_release,

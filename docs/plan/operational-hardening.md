@@ -565,7 +565,7 @@ remain governed by the full milestone requirements above.
 ## Automatic journal investigations (ADR-0366)
 
 The optional five-minute reliability check also scans the most recent 1,024
-fingerprint-bearing messages across the named application systemd units. The
+structured error, exception or critical messages across the named application systemd units. The
 journal window defaults to 24 hours and is independent of the run-rate window.
 The scanner has a twenty-second deadline, an eight MiB input budget and a
 bounded line reader. These limits apply across the selected units before tenant
@@ -578,7 +578,11 @@ durable and permits a later timer tick to retry the incident.
 
 Two error-level observations sharing a release and fingerprint trigger a
 read-only investigation. Only records carrying the configured tenant and a run
-joined to the configured owner qualify. Distinct run outcomes, bounded class
+joined to the configured owner qualify for run investigation. Under ADR-0400,
+records without a run contribute to separate service counts. One alert per
+category on the installed release reports these errors to the operator. The
+worker cannot claim them. Without a fingerprint a fixed message category
+provides diagnostic identity only. Distinct run outcomes, bounded class
 chains and first-party code locations supply the evidence. Each initial finding
 and notification commit together under the existing owner lock. The push uses
 fixed wording for completed, failed or unresolved linked runs. Repeated checks
@@ -622,6 +626,14 @@ one failing regression at the recorded file, line and exception class, one pass
 of the identical test with the source edit, and a passing component suite with
 at least one test and no skips. Code and journal text stay out of push payloads.
 
+ADR-0400 adds caller-specific probes for rejected scripts, workspace reads,
+failed widget preparation and deadlocks during checkpoint loading. These
+verify typed failure handling or a bounded fresh-transaction retry. The
+published regression must fail at the observed adapter boundary or demonstrate
+unsafe checkpoint finalization, then pass unchanged alongside independent
+controls. The review command and incident inspection retain a diagnosis even
+when automatic editing is unavailable.
+
 The worker checks the released source and control suite before reserving a claim.
 Cases outside the supported components receive a disposition without consuming
 the model and sandbox quota. A claim lasts 25 minutes, with up to three attempts per case and 12 claims per
@@ -638,4 +650,7 @@ Under ADR-0373 a verified draft enters the maintenance publication queue with
 the fixed destination `dev-veetbot`. Maintenance checks the receipt, applies the
 publication privacy screen and appends the repair and its regression. The owner
 receives the GitHub review alert after publication settles. A blocked publication
-produces a distinct alert. The commit includes the tested base and case trailer.
+produces a distinct alert. A byte-identical fix and incident regression on
+the observed branch settle as already present without a write. A new push
+requires an independent read of the branch, case trailer and files. The commit
+includes the tested base and case trailer.

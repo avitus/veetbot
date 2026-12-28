@@ -309,3 +309,192 @@ async def test_reviewed_replay_requires_exact_failure_and_controls(
     assert await attempt(red, green, "5 passed in 1s") == "ready_for_review"
     source_file.write_text("# intervening source change")
     assert not isinstance(await inspect_repair_inputs(incident, tree), RepairInputs)
+
+
+def _untreated(probe: str, anchor: str) -> str:
+    """Pre-repair source, independent of which fixes have been promoted."""
+    if probe == "checkpoint":
+        return "async def _execute_running():\n    " + anchor + "\n"
+    return f"""class {probe}:
+    async def execute(self):
+        try:
+            return await self.call()
+        {anchor}
+            raise
+"""
+
+
+@pytest.mark.parametrize(
+    ("event", "target", "kind", "origin", "anchor"),
+    [
+        (
+            "sandbox_rejected",
+            "tools/sandbox_run_code",
+            "ExecutionRejected",
+            "adapters/execution/service",
+            "except ExecutionUnavailable:",
+        ),
+        (
+            "workspace_rejected",
+            "tools/workspace/read_text",
+            "ExecutionRejected",
+            "adapters/execution/service",
+            "except WorkspaceEscape:",
+        ),
+        (
+            "widget_prepare_failed",
+            "tools/cockpit_installation",
+            "WidgetBuildFailedError",
+            "adapters/cockpit/builder",
+            "except (ValueError, SyntaxError, AgentCoreError) as exc:",
+        ),
+        (
+            "checkpoint_load_deadlock",
+            "runtime/executor",
+            "DBAPIError",
+            "adapters/persistence/projections",
+            "persisted_checkpoint = await uow.checkpoints.latest(run.id)",
+        ),
+    ],
+)
+async def test_repair_routes_are_bound_to_the_observed_boundary(
+    tmp_path: Path, event: str, target: str, kind: str, origin: str, anchor: str
+) -> None:
+    from agent_core.observability.incident_repair import RepairInputs, inspect_repair_inputs
+
+    path = f"agent_core/{target}.py"
+    from agent_core.observability.boundary_repair import BOUNDARIES
+
+    subject = BOUNDARIES[event]
+    source = _untreated(subject.probe, anchor)
+    file = tmp_path / "src" / path
+    file.parent.mkdir(parents=True)
+    file.write_text(source)
+    origin_path = f"agent_core/{origin}.py"
+    fault = Path("src", origin_path).read_text()
+    marker = {
+        "ExecutionRejected": "raise exception_type(message)",
+        "WidgetBuildFailedError": 'raise WidgetBuildFailedError(f"the builder exited',
+        "DBAPIError": "pg_insert(SessionHistoryItemRow)",
+    }[kind]
+    line = fault.count("\n", 0, fault.index(marker)) + (0 if kind == "DBAPIError" else 1)
+    original = tmp_path / "src" / origin_path
+    original.parent.mkdir(parents=True)
+    original.write_text(fault)
+    tree = FilesystemSourceTree(Path.cwd(), release_id="release")
+
+    async def read(p: str) -> str:
+        if p.startswith("src/"):
+            return (tmp_path / p).read_text()
+        return await tree.read_text(p)
+
+    proxy = AsyncMock(release_id="release")
+    proxy.read_text.side_effect = read
+    incident = INCIDENT.model_copy(
+        update={
+            "event": event,
+            "error_class": kind,
+            "causes": (kind, "Error", "DeadlockDetectedError") if kind == "DBAPIError" else (kind,),
+            "deepest_location": f"{origin_path}:{line}",
+        }
+    )
+    inspected = await inspect_repair_inputs(incident, proxy)
+    assert isinstance(inspected, RepairInputs)
+    assert inspected.path == path and anchor in inspected.source
+    for change in (
+        {"deepest_location": f"{origin_path}:1"},
+        {"causes": ("Other",)},
+        {"release_id": "wrong"},
+    ):
+        assert not isinstance(
+            await inspect_repair_inputs(incident.model_copy(update=change), proxy), RepairInputs
+        )
+
+
+async def test_unmapped_failure_reports_the_released_function_without_source(
+    tmp_path: Path,
+) -> None:
+    path = tmp_path / "src/agent_core/adapters/sample.py"
+    path.parent.mkdir(parents=True)
+    path.write_text("def collect():\n    raise LookupError('PRIVATE')\n")
+    result = await prepare_incident_repair(
+        INCIDENT.model_copy(
+            update={
+                "error_class": "LookupError",
+                "deepest_location": "agent_core/adapters/sample.py:2",
+            }
+        ),
+        tree=FilesystemSourceTree(tmp_path, release_id="release"),
+        checker=AsyncMock(),
+        generate=AsyncMock(),
+        tenant="local",
+        case_id=CASE,
+    )
+    assert "collect" in getattr(result, "diagnosis", "")
+    assert "PRIVATE" not in repr(result)
+    assert result.files is None
+
+
+async def test_execution_repair_verifies_behavior_and_rejects_model_side_effects() -> None:
+    from agent_core.observability.boundary_repair import BOUNDARIES
+    from agent_core.observability.incident_repair import RepairInputs, inspect_repair_inputs
+
+    boundary = BOUNDARIES["sandbox_rejected"]
+    origin = Path("src", boundary.origin).read_text()
+    line = origin.count("\n", 0, origin.index(boundary.site)) + 1
+    incident = INCIDENT.model_copy(
+        update={
+            "event": "sandbox_rejected",
+            "error_class": "ExecutionRejected",
+            "causes": ("ExecutionRejected",),
+            "deepest_location": f"{boundary.origin}:{line}",
+        }
+    )
+    tree = AsyncMock(release_id="release")
+    tree.read_text.side_effect = lambda path: {
+        "src/" + boundary.target: _untreated(boundary.probe, boundary.anchor),
+        "src/" + boundary.origin: origin,
+        boundary.suite: "control",
+    }[path]
+    inputs = await inspect_repair_inputs(incident, tree)
+    assert isinstance(inputs, RepairInputs)
+    test = """async def test_incident_regression() -> None:
+    result = await probe("pass")
+    assert result.ok is False
+    assert result.failure is not None
+    assert result.failure.reason_code == "sandbox.execution_rejected"
+    assert result.failure.retryable is False
+"""
+    handler = """return ToolResult(ok=False,content=[],failure=ToolFailure(
+        kind=ToolFailureKind.UPSTREAM_ERROR,reason_code="sandbox.execution_rejected",
+        detail="Check the sandbox lease.",retryable=False))"""
+    assert boundary.handler(handler.replace("retryable=False", "retryable=True")) is None
+    assert boundary.handler(handler + "\nprint('injected')") is None
+    assert boundary.test(test.replace('probe("pass")', "probe(open('file'))")) is None
+    assert boundary.test(test.replace("is False", "is True")) is None
+    red = (
+        f"src/{boundary.origin}:{line}: ExecutionRejected\n"
+        f"FAILED {TEST}::test_incident_regression\n1 failed in 1s"
+    )
+    for output, status in [
+        (red, "ready_for_review"),
+        (red.replace("ExecutionRejected", "ValueError"), "not_reproduced"),
+    ]:
+        checker = AsyncMock()
+        checker.run.side_effect = [
+            CodeCheckResult(passed=False, exit_code=1, output=output),
+            CodeCheckResult(passed=True, exit_code=0, output="1 passed in 1s"),
+            CodeCheckResult(passed=True, exit_code=0, output="2 passed in 1s"),
+        ]
+        generate = AsyncMock(
+            side_effect=[json.dumps({"test": test}), json.dumps({"statement": handler})]
+        )
+        result = await prepare_incident_repair(
+            incident, tree=tree, checker=checker, generate=generate, tenant="local", case_id=CASE
+        )
+        assert result.status == status
+        if status == "ready_for_review":
+            assert result.files and set(result.files) == {TEST, "src/" + boundary.target}
+            assert checker.run.await_args_list[0].kwargs["files"][TEST] == result.files[TEST]
+        else:
+            assert generate.await_count == 1

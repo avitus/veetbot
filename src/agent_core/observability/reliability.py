@@ -4,7 +4,7 @@ from datetime import datetime
 
 from pydantic import BaseModel, ConfigDict, Field
 
-from agent_core.observability.journal import JournalIncident
+from agent_core.observability.journal import SERVICE_EVENTS, JournalIncident
 
 
 class FailureGroup(BaseModel):
@@ -41,6 +41,7 @@ class ReliabilityReport(BaseModel):
     nonfatal_model_failures: int = Field(default=0, ge=0)
     failures: list[FailureGroup] = Field(default_factory=list)
     failure_groups_truncated: bool = False
+    service_errors: dict[str, int] = Field(default_factory=dict)
     journal_hours: int = 0
     journal_truncated: bool = False
     journal_unavailable: bool = False
@@ -76,6 +77,8 @@ def degraded_signals(
         signals.add("stale_leases")
     if report.incidents:
         signals.add("recurring_error")
+    if report.service_errors:
+        signals.add("service_error")
     return frozenset(signals)
 
 
@@ -109,6 +112,8 @@ def render_reliability_report(report: ReliabilityReport) -> str:
         lines.append("Only the fifty most frequent failure groups are shown.")
     if report.journal_hours:
         lines.append(f"Recurring journal errors in the last {report.journal_hours} hours:")
+        for category, count in report.service_errors.items():
+            lines.append(f"  {count} without a run. {SERVICE_EVENTS[category]}")
         for incident in report.incidents:
             lines.append(
                 f"  {incident.release_id} {incident.fingerprint} "

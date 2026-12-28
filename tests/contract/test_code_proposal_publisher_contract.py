@@ -623,3 +623,67 @@ async def test_repair_commits_to_the_shared_review_branch_and_preserves_other_wo
     del remote.refs[target]
     first = await wired.adapter.push_repair(draft, proof)
     assert remote.refs[target] == first and remote.commits[first].parents == [base]
+
+
+async def test_equivalent_repair_requires_both_blobs_and_never_uploads(wired: Wired) -> None:
+    from agent_core.ports import code
+
+    remote = wired.remote
+    source = "src/agent_core/tools/example.py"
+    base = remote._commit(remote._tree({source: remote._blob("old")}), [], "base")
+    ref = "refs/heads/dev-veetbot"
+    remote.refs[ref] = base
+    test = f"tests/unit/test_incident_{DRAFT_ID.hex}.py"
+    earlier = f"tests/unit/test_incident_{OTHER_DRAFT_ID.hex}.py"
+    draft = _draft(
+        base, files={source: "fixed", test: "verified"}, branch="dev-veetbot"
+    ).model_copy(update={"slug": f"repair-{DRAFT_ID.hex}"})
+    proof = RepairProof(
+        case_id=DRAFT_ID,
+        regression_sha256="a" * 64,
+        controls="tests/unit/test_suite.py",
+        controls_passed=1,
+    )
+    head = remote.commit_as_person(
+        {source: "fixed", earlier: "verified"}, message="Prior case", branch="dev-veetbot"
+    )
+    with pytest.raises(code.EquivalentRepairError) as result:
+        await wired.adapter.push_repair(draft, proof)
+    assert result.value.commit_sha == head
+    assert remote.refs[ref] == head and not _writes(remote, "/git/trees")
+    for change in ({earlier: "different"}, {earlier: "verified", test: "unrelated"}):
+        remote.commit_as_person(change, message="Changed", branch="dev-veetbot")
+        with pytest.raises(CodeProposalRefusedError):
+            await wired.adapter.push_repair(draft, proof)
+
+
+async def test_success_response_requires_independent_branch_confirmation(
+    wired: Wired,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    remote = wired.remote
+    source = "src/agent_core/example.py"
+    base = remote._commit(remote._tree({source: remote._blob("old")}), [], "release")
+    test = f"tests/unit/test_incident_{DRAFT_ID.hex}.py"
+    draft = _draft(base, files={source: "fixed", test: "test"}, branch="dev-veetbot").model_copy(
+        update={"slug": f"repair-{DRAFT_ID.hex}"}
+    )
+    proof = RepairProof(
+        case_id=DRAFT_ID,
+        regression_sha256="a" * 64,
+        controls="tests/unit/test_demo.py",
+        controls_passed=1,
+    )
+    route = remote._route
+
+    def acknowledge_without_updating(
+        request: httpx.Request, path: str, body: Any
+    ) -> httpx.Response:
+        if request.method == "POST" and path == f"{REPOSITORY_PATH}/git/refs":
+            return httpx.Response(201, json={"object": {"sha": body["sha"]}})
+        return route(request, path, body)
+
+    monkeypatch.setattr(remote, "_route", acknowledge_without_updating)
+    with pytest.raises(WidgetRepositoryUnavailableError, match="confirm"):
+        await wired.adapter.push_repair(draft, proof)
+    assert "refs/heads/dev-veetbot" not in remote.refs

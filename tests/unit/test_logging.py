@@ -231,3 +231,16 @@ def test_domain_context_reaches_service_logs_and_restores_the_parent(
     assert parent["run_id"] == "parent" and "tool_invocation_id" not in parent
     assert "run_id" not in outside
     assert all(row["release_id"] == "test-release" for row in (child, parent, outside))
+
+
+@pytest.mark.usefixtures("restored_logging")
+def test_unreturned_pool_connection_log_omits_driver_representation(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    configure_logging(DeploymentMode.PRODUCTION)
+    logging.getLogger("sqlalchemy.pool.impl.AsyncAdaptedQueuePool").error(
+        "The garbage collector is trying to clean up non-checked-in connection %s", "PRIVATE"
+    )
+    row = json.loads(capsys.readouterr().out)
+    assert row["event"] == "database_connection_not_returned" and row["level"] == "error"
+    assert "PRIVATE" not in str(row)

@@ -125,3 +125,69 @@ def test_replay_identifies_only_the_reviewed_failure_path(
     for change in ({"logger": "other"}, {"event": "other"}, {"error_class": "OtherError"}):
         other = journal_failure(json.dumps({**row, **change}).encode(), "local")
         assert other and other.event == "service_error"
+
+
+@pytest.mark.parametrize(
+    ("logger", "event", "category"),
+    [
+        (
+            "sqlalchemy.pool.impl.AsyncAdaptedQueuePool",
+            "The garbage collector is trying to clean up non-checked-in connection PRIVATE",
+            "pool_checkout_leak",
+        ),
+        ("uvicorn.error", "Cancel 1 running task(s), timeout exceeded", "shutdown_cancellation"),
+        ("agent_core.runtime.worker", "Cockpit branch import sweep failed", "widget_import_failed"),
+        ("agent_core.runtime.worker", "durable_worker_iteration_failed", "worker_iteration_failed"),
+    ],
+)
+def test_unscoped_service_diagnostics_are_separate_and_content_free(
+    logger: str, event: str, category: str
+) -> None:
+    row = {
+        "logger": logger,
+        "event": event,
+        "level": "error",
+        "release_id": "20261224-060618-0eb59ed",
+    }
+    item = journal_failure(json.dumps(row).encode(), "local")
+    assert item and item.run_id is None and item.event == category
+    assert "PRIVATE" not in repr(item)
+    assert not investigate([item, item], {}, minimum_occurrences=1)
+    for change in ({"tenant_id": "foreign"}, {"run_id": "invalid"}, {"level": "warning"}):
+        assert journal_failure(json.dumps({**row, **change}).encode(), "local") is None
+
+
+@pytest.mark.parametrize(
+    ("path", "function", "kind", "causes", "expected"),
+    [
+        ("adapters/execution/service", "_raise_remote", "ExecutionRejected", [], "rejected"),
+        ("adapters/cockpit/builder", "_verdict", "WidgetBuildFailedError", [], "builder"),
+        (
+            "adapters/persistence/projections",
+            "apply",
+            "DBAPIError",
+            ["DBAPIError", "Error", "DeadlockDetectedError"],
+            "deadlock",
+        ),
+        ("adapters/persistence/repositories", "write", "ConflictError", [], "checkpoint"),
+    ],
+)
+def test_first_observation_diagnoses_adapter_failures(
+    path: str, function: str, kind: str, causes: list[str], expected: str
+) -> None:
+    run = UUID(int=43)
+    row = {
+        "tenant_id": "local",
+        "run_id": str(run),
+        "error_class": kind,
+        "error_causes": causes,
+        "release_id": "20261224-060618-0eb59ed",
+        "level": "error",
+        "error_fingerprint": "a" * 64,
+        "event": "tool_execution_failed",
+        "error_frames": [{"file": f"agent_core/{path}.py", "function": function, "line": 120}],
+    }
+    item = journal_failure(json.dumps(row).encode(), "local")
+    assert item
+    (result,) = investigate([item], {run: RunStatus.COMPLETED}, minimum_occurrences=1)
+    assert expected in result.finding.lower()
