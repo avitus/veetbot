@@ -1613,8 +1613,8 @@ four things the owner, not the operator, now decides.
   request also require the admitting sign-in and catalog at dispatch.
   For the additional reads and private drafts in ADR-0397, carry the
   admitting message ID and expiry through execution. Recheck the latest
-  session input and the deadline before each send, including a retry.
-  Withdrawal ends the call and leaves the connection available.
+  session input, pending follow-ups and deadline under session admission
+  at each client handoff. Await transport I/O only after commit.
 
 Settings changes reach chats already open. Before every call to an
 owner-added server, in whichever process runs it, the runtime checks the

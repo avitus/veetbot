@@ -922,6 +922,8 @@ async def test_generic_prepositional_canvas_lookup(tmp_path: Path) -> None:
         "What is the status of my project?",
         "Show recent changes in my project.",
         "Show recent project changes in my project.",
+        "Show my project activity log.",
+        "Show my canvas revision history.",
         "Show project details in my project.",
         "Show canvas details in my project.",
         "Show me recent changes in my project in MagicPath.",
@@ -1123,7 +1125,7 @@ async def test_project_punctuation_survives_a_separator(tmp_path: Path, ending: 
     )
 
 
-@pytest.mark.parametrize("withdraw", ["message", "expiry"])
+@pytest.mark.parametrize("withdraw", ["message", "expiry", "queued"])
 @pytest.mark.parametrize(
     "method,args",
     [
@@ -1142,6 +1144,8 @@ async def test_request_withdrawn_between_admission_and_dispatch(
 
     from agent_core.adapters.determinism import FixedClock
     from agent_core.domain.events import NewEvent
+    from agent_core.domain.messages import TextPart
+    from agent_core.domain.pending_inputs import PendingRunInput
     from agent_core.domain.tools import ToolExecutionContext, ToolResult, ToolSpec
     from agent_core.mcp.runtime import MCPRuntime
 
@@ -1160,7 +1164,19 @@ async def test_request_withdrawn_between_admission_and_dispatch(
                     context.session_id, (1 << 63) - 1, "user.message.created", context.principal
                 )
                 assert seed is not None
-                if withdraw == "message":
+                if withdraw == "queued":
+                    await uow.pending_inputs.add(
+                        PendingRunInput(
+                            id=context.invocation_id,
+                            run_id=context.run_id,
+                            session_id=context.session_id,
+                            tenant_id=context.tenant_id,
+                            principal_id=context.principal.principal_id,
+                            content=[TextPart(text="Stop.")],
+                            created_at=self._clock.now(),
+                        )
+                    )
+                elif withdraw == "message":
                     await uow.events.append(
                         NewEvent(
                             session_id=context.session_id,
@@ -1184,3 +1200,59 @@ async def test_request_withdrawn_between_admission_and_dispatch(
         [("list_projects", {}, {"result": [PROJECT]}), (method, args, {})],
         withdrawn=True,
     )
+
+
+async def test_mcp_dispatch_handoff_uses_session_admission_but_io_does_not(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from collections.abc import AsyncIterator, Coroutine
+    from contextlib import asynccontextmanager
+
+    from agent_core.adapters.mcp.scripted import ScriptedMCPClient
+    from agent_core.adapters.persistence.memory import InMemorySessionRepository
+
+    guards = 0
+    observed = []
+    admission = InMemorySessionRepository.admission
+    send = ScriptedMCPClient.call_tool
+
+    @asynccontextmanager
+    async def track(
+        self: InMemorySessionRepository, *args: Any, **kwargs: Any
+    ) -> AsyncIterator[Any]:
+        nonlocal guards
+        async with admission(self, *args, **kwargs) as session:
+            guards += 1
+            try:
+                yield session
+            finally:
+                guards -= 1
+
+    def handoff(
+        self: ScriptedMCPClient, name: str, arguments: dict[str, object]
+    ) -> Coroutine[Any, Any, MCPCallResult]:
+        observed.append((name, "handoff", guards))
+
+        async def run() -> MCPCallResult:
+            observed.append((name, "io", guards))
+            return await send(self, name, arguments)
+
+        return run()
+
+    monkeypatch.setattr(InMemorySessionRepository, "admission", track)
+    monkeypatch.setattr(ScriptedMCPClient, "call_tool", handoff)
+    await _exercise(
+        tmp_path,
+        REQUEST,
+        [
+            ("list_projects", {"limit": 25}, {"result": [PROJECT]}),
+            ("create_canvas_shapes", {"projectId": "123", "shapes": [SHAPE]}, {}),
+            ("delete_canvas_shapes", {"projectId": "123", "shapeIds": ["one"]}, {}),
+        ],
+    )
+    assert observed == [
+        ("list_projects", "handoff", 1),
+        ("list_projects", "io", 0),
+        ("create_canvas_shapes", "handoff", 1),
+        ("create_canvas_shapes", "io", 0),
+    ]

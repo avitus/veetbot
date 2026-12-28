@@ -15,7 +15,10 @@ exact remote method and pinned catalog, and the ordinary owner authorization
 checks. The new authority ends with the next owner message or after two hours.
 Bind each new call to the admitting message, its deadline, the sign-in
 and the catalog through dispatch, including after reconnect or
-authentication recovery. A replacement sign-in
+authentication recovery. Order each handoff against session admission.
+A queued owner follow-up also withdraws the call. Prepare the client
+operation under admission, then check expiry again and start transport
+I/O after commit. A replacement sign-in
 cannot authorize a call through the previous account's client.
 
 - Allow project pagination, selection, project, component, image and canvas
@@ -47,7 +50,8 @@ cannot authorize a call through the previous account's client.
   but cannot bypass a discovered project scope.
   A generic reference such as "my project" or "my canvas" specifies no target. Without
   a specified project, new project reads need a project discovered in this
-  run. Preserve the earlier basic canvas read when no target was specified.
+  run. Preserve the earlier basic canvas read when no target was specified,
+  including questions about the owner's project activity log.
   An unscoped search or selection cannot establish a scoped result.
   Require component and image IDs from matching successful listings or
   searches in this run, with the requested revision on the same component.

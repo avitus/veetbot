@@ -7,8 +7,8 @@ import hashlib
 import json
 import logging
 import re
-from collections.abc import AsyncIterator, Awaitable, Callable, Iterable
-from contextlib import AsyncExitStack, asynccontextmanager, suppress
+from collections.abc import AsyncIterator, Awaitable, Callable, Coroutine, Iterable
+from contextlib import AsyncExitStack, ExitStack, asynccontextmanager, suppress
 from dataclasses import dataclass, field, replace
 from datetime import datetime
 from math import isfinite
@@ -381,7 +381,7 @@ class MCPRuntime:
         ]
 
     async def _owner_access(
-        self, connection: _Connection, context: ToolExecutionContext | None
+        self, connection: _Connection, uow: RepositoryUnitOfWork
     ) -> tuple[MCPServerAccess | None, str | None]:
         """Return current access or the reason Settings withdrew the whole connection.
 
@@ -393,20 +393,12 @@ class MCPRuntime:
         if not self._owner_servers_enabled:
             return None, "tool.withdrawn"
         pinned = connection.config
-        async with self._uow_factory() as uow:
-            current = await uow.mcp_servers.get(pinned.tenant_id, pinned.server_id)
-            authorization = (
-                None
-                if current is None
-                else await uow.mcp_servers.get_authorization(pinned.tenant_id, pinned.server_id)
-            )
-            if context is not None and context.required_mcp_request is not None:
-                newest = await uow.events.latest_before(
-                    context.session_id, (1 << 63) - 1, "user.message.created", context.principal
-                )
-                if newest is None or newest.id != context.required_mcp_request.event_id:
-                    # Only this request ended. Keep the connection for later requests.
-                    raise MCPUnavailableError("tool.withdrawn")
+        current = await uow.mcp_servers.get(pinned.tenant_id, pinned.server_id)
+        authorization = (
+            None
+            if current is None
+            else await uow.mcp_servers.get_authorization(pinned.tenant_id, pinned.server_id)
+        )
         if (
             current is None
             or not current.owner_managed
@@ -998,7 +990,7 @@ class MCPRuntime:
         if connection.config.tenant_id != context.tenant_id:
             raise MCPUnavailableError("tool.server_unreachable")
 
-        async def operation() -> MCPCallResult:
+        def operation() -> Coroutine[Any, Any, MCPCallResult]:
             request = context.required_mcp_request
             if request is not None and (
                 not connection.config.owner_managed or self._clock.now() >= request.expires_at
@@ -1014,6 +1006,11 @@ class MCPRuntime:
                 and context.required_mcp_catalog_hash != connection.live_catalog_hash
             ):
                 raise MCPUnavailableError("tool.withdrawn")
+            if spec.server_id == "magicpath":
+                return self._connected_client(connection).call_tool(remote_name, arguments)
+            return other_server()
+
+        async def other_server() -> MCPCallResult:
             if spec.server_id in {"bland_read", "bland_call"}:
                 if self._call_interceptor is None:
                     return MCPCallResult(
@@ -1179,7 +1176,7 @@ class MCPRuntime:
         self,
         connection: _Connection,
         spec: ToolSpec,
-        operation: Callable[[], Awaitable[MCPCallResult]],
+        operation: Callable[[], Coroutine[Any, Any, MCPCallResult]],
         *,
         remote_name: str | None = None,
         resource_uri: str | None = None,
@@ -1192,27 +1189,55 @@ class MCPRuntime:
             if connection.unavailable_reason is not None:
                 return self._unavailable(connection.unavailable_reason)
 
-            async def check_access() -> None:
+            async def check_access(uow: RepositoryUnitOfWork) -> None:
+                access, connection.unavailable_reason = await self._owner_access(connection, uow)
+                if connection.unavailable_reason is not None:
+                    raise MCPUnavailableError(connection.unavailable_reason)
+                if access is MCPServerAccess.READ_ONLY and remote_name in DIRECT_MESSAGE_METHODS:
+                    raise MCPUnavailableError("tool.withdrawn")
+
+            async def check_settings() -> None:
                 if connection.config.owner_managed:
-                    access, connection.unavailable_reason = await self._owner_access(
-                        connection, context
-                    )
-                    if connection.unavailable_reason is not None:
-                        raise MCPUnavailableError(connection.unavailable_reason)
-                    if (
-                        access is MCPServerAccess.READ_ONLY
-                        and remote_name in DIRECT_MESSAGE_METHODS
-                    ):
-                        raise MCPUnavailableError("tool.withdrawn")
+                    async with self._uow_factory() as uow:
+                        await check_access(uow)
 
             async def dispatch() -> MCPCallResult:
                 # Reauthentication and lazy discovery can outlive a Settings change.
-                await check_access()
-                return await operation()
+                if context is None or context.required_mcp_request is None:
+                    await check_settings()
+                    return await operation()
+                request = context.required_mcp_request
+                # Order the client handoff against message admission, including
+                # queued follow-ups. No client I/O runs inside the transaction.
+                with ExitStack() as cleanup:
+                    async with (
+                        self._uow_factory() as uow,
+                        uow.sessions.admission(context.session_id, context.principal),
+                    ):
+                        await check_access(uow)
+                        newest = await uow.events.latest_before(
+                            context.session_id,
+                            (1 << 63) - 1,
+                            "user.message.created",
+                            context.principal,
+                        )
+                        if (
+                            newest is None
+                            or newest.id != request.event_id
+                            or await uow.pending_inputs.list_for_run(
+                                context.run_id, context.principal
+                            )
+                        ):
+                            raise MCPUnavailableError("tool.withdrawn")
+                        prepared = operation()
+                        cleanup.callback(prepared.close)
+                    if self._clock.now() >= request.expires_at:
+                        raise MCPUnavailableError("tool.withdrawn")
+                    return await prepared
 
             try:
                 if connection.client is None:
-                    await check_access()
+                    await check_settings()
                     failure = await self._reconnect(connection)
                     if failure is not None:
                         if not failure.cleanup_pending:
