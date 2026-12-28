@@ -489,3 +489,75 @@ async def test_ungrounded_or_conflicting_lookup_needs_approval(
             (method, args, {}),
         ],
     )
+
+
+@pytest.mark.parametrize(
+    "target,listing",
+    [
+        ("project Apollo Plus", {"result": [{**PROJECT, "name": "Apollo"}]}),
+        ("project 123 Plus", {"result": [{**PROJECT, "name": "Apollo"}]}),
+        (
+            "project Apollo",
+            {"result": {"projects": [{**PROJECT, "name": "Apollo"}], "hasMore": True}},
+        ),
+        ("the New Apollo project", {"result": [{**PROJECT, "name": "Apollo"}]}),
+        ("project Apollo", {"result": [{**PROJECT, "name": "Apollo"}], "hasMore": True}),
+        (
+            "project Apollo",
+            {"result": [{**PROJECT, "name": "Apollo"}, {**PROJECT, "id": "456", "name": "Apollo"}]},
+        ),
+    ],
+)
+@pytest.mark.parametrize(
+    "method,args",
+    [
+        ("list_project_images", {"projectId": "123"}),
+        ("create_canvas_shapes", {"projectId": "123", "shapes": [SHAPE]}),
+    ],
+)
+async def test_incomplete_or_ambiguous_project_name_cannot_select_a_destination(
+    tmp_path: Path, target: str, listing: dict[str, Any], method: str, args: dict[str, Any]
+) -> None:
+    await _exercise(
+        tmp_path,
+        f"Use MagicPath to redesign the dashboard in {target}.",
+        [("list_projects", {}, listing), (method, args, {})],
+    )
+
+
+async def test_generic_project_preserves_basic_canvas_read(tmp_path: Path) -> None:
+    await _exercise(
+        tmp_path,
+        "Use MagicPath to inspect my project.",
+        [
+            ("get_canvas_context", {"projectId": "123"}, {}),
+            ("delete_canvas_shapes", {"projectId": "123", "shapeIds": ["one"]}, {}),
+        ],
+    )
+
+
+async def test_combined_image_and_component_lookups_check_their_own_ids(tmp_path: Path) -> None:
+    await _exercise(
+        tmp_path,
+        "Use MagicPath to inspect component 789 and image 567 in project 123.",
+        [
+            ("list_components", {"projectId": "123"}, {"result": [{"id": "789"}]}),
+            ("list_project_images", {"projectId": "123"}, {"result": [{"imageId": "567"}]}),
+            ("view_component", {"componentId": "789"}, {}),
+            ("view_canvas_image", {"imageId": "567"}, {}),
+            ("view_canvas_image", {"imageId": "789"}, {}),
+        ],
+    )
+
+
+async def test_unscoped_search_cannot_supply_scoped_evidence(tmp_path: Path) -> None:
+    await _exercise(
+        tmp_path,
+        REQUEST,
+        [
+            ("list_projects", {}, {"result": [PROJECT]}),
+            ("search_components", {"query": "PR"}, {"result": [{"id": "789", "projectId": "123"}]}),
+            ("create_canvas_shapes", {"projectId": "123", "shapes": [SHAPE]}, {}),
+            ("view_component", {"componentId": "789"}, {}),
+        ],
+    )

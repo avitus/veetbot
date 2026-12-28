@@ -103,26 +103,64 @@ def _requested_ids(text: str, kind: str) -> set[str]:
     return set(re.findall(rf"\b{kind}(?:\s*id)?[\s:#=/]+([0-9]+)\b", text, re.I))
 
 
+def _named_project(text: str, calls: list[ToolInvocation]) -> set[str] | None:
+    """Parse the owner's entire target before comparing it with any returned names."""
+    phrase = text.rstrip(".!?").casefold()
+    if re.search(r"\b(?:my|our|a|the|this|that|current|selected|active) project$", phrase):
+        return None
+    match = re.search(r"\bproject\s+(.+)$", phrase) or re.search(
+        r"\b(?:in|from|of|open|inspect|show|view) (?:the )?(.+) project$", phrase
+    )
+    if not match:
+        return set()
+    target = match[1]
+    projects = [call for call in calls if call.tool_name == _PREFIX + "list_projects"]
+    if not projects:
+        return set()
+    listing = max(projects, key=lambda item: item.step_number)
+    args = listing.normalized_arguments or {}
+    data = listing.structured_result or {}
+    result = _result(listing)
+    pages = (data, result) if isinstance(result, dict) else (data,)
+    rows = _rows(listing, "projects")
+    if (
+        listing.truncated
+        or not _read("list_projects", args, text)
+        or args.get("offset", 0) != 0
+        or "personal" in args
+        or ("limit" in args and len(rows) >= args["limit"])
+        or any(
+            page.get("hasMore", False) is not False
+            or page.get("nextCursor") is not None
+            or page.get("nextOffset") is not None
+            or page.get("total", len(rows)) != len(rows)
+            for page in pages
+        )
+    ):
+        return set()
+    return {
+        row["id"]
+        for row in rows
+        if isinstance(row.get("name"), str)
+        and row["name"].strip().casefold() == target
+        and _numeric(row.get("id"))
+    }
+
+
 def _project_scope(
     text: str, calls: list[ToolInvocation], bound: EventEnvelope | None
 ) -> set[str] | None:
     """None permits discovery. An empty set means the target could not be established."""
-    targets = _requested_ids(text, "project")
-    if not targets and re.search(r"\bproject\b", text, re.I):
-        for call in calls:
-            if call.tool_name not in PROJECT_LOOKUPS:
-                continue
-            for row in _rows(call, "projects"):
-                name = row.get("name")
-                if not isinstance(name, str) or not name.strip() or not _numeric(row.get("id")):
-                    continue
-                literal = re.escape(name.strip())
-                if re.search(
-                    rf"\bproject\s+{literal}(?!\w)|(?<!\w){literal}\s+project\b", text, re.I
-                ):
-                    targets.add(row["id"])
-        if not targets:
+    # A leading number can also be part of a longer project name.
+    targets = set(re.findall(r"\bproject(?:\s*id)?[\s:#=/]+([0-9]+)[.!?]?$", text, re.I))
+    mentions = re.findall(r"\bproject\b", text, re.I)
+    if len(mentions) > 1:
+        return set()
+    if not targets and mentions:
+        named = _named_project(text, calls)
+        if named is not None and len(named) != 1:
             return set()
+        targets = named or set()
     if bound is not None:
         targets.add(bound.payload["project_id"])
     if len(targets) > 1:
@@ -155,7 +193,7 @@ def _read_in_scope(
 
     image = method == "view_canvas_image"
     key = "imageId" if image else "componentId"
-    for kind in ("image", "component", "revision"):
+    for kind in ("image",) if image else ("component", "revision"):
         requested = _requested_ids(text, kind)
         if requested and requested != {args.get(kind + "Id")}:
             return False
@@ -171,11 +209,11 @@ def _read_in_scope(
         if call.tool_name not in sources:
             continue
         project = (call.normalized_arguments or {}).get("projectId")
+        if scope is not None and (not _numeric(project) or project not in scope):
+            continue
         for row in _rows(call, "images" if image else "components"):
             origin = row.get("projectId", project)
             if not _numeric(origin) or (project is not None and project != origin):
-                continue
-            if scope is not None and origin not in scope:
                 continue
             if row.get(key, row.get("id")) != args[key]:
                 continue
