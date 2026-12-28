@@ -54,8 +54,30 @@ class WorkspaceReadTextTool:
 
     async def _read_text(self, arguments: dict[str, Any], workspace: WorkspaceHandle) -> ToolResult:
         path = str(arguments["path"])
+        from agent_core.domain.errors import ExecutionRejected
+
         try:
             data = await workspace.read_bounded(path, self.spec.maximum_output_bytes)
+        except ExecutionRejected as exc:
+            import logging
+
+            from agent_core.domain.failures import log_failure
+            from agent_core.domain.tools import ToolFailure
+
+            log_failure(logging.getLogger(__name__), "tool_execution_failed", exc, phase="tool")
+            return ToolResult(
+                ok=False,
+                content=[],
+                failure=ToolFailure(
+                    kind=ToolFailureKind.UPSTREAM_ERROR,
+                    reason_code="workspace.read_rejected",
+                    detail=(
+                        "The execution service rejected the workspace read. Check the "
+                        "workspace generation and lease."
+                    ),
+                    retryable=False,
+                ),
+            )
         except WorkspaceEscape:
             return failure(
                 ToolFailureKind.INVALID_ARGUMENTS,
