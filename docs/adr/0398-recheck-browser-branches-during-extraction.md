@@ -36,7 +36,8 @@ these calls carry the flag to the hosted browser. Ordinary extractions
 retain their existing behavior and tool arguments cannot set the flag.
 On guarded extractions, Playwright verifies the bounded page
 text, semantic regions, location and visible controls in the same synchronous
-renderer evaluation that reads the rows. If the evidence no longer agrees
+renderer evaluation that reads the rows. For disabled-state checks, follow
+the associated control and resolve role fallbacks in order. If the evidence no longer agrees
 with the observation, discard the capture and invalidate its references
 under the existing stale-page rules.
 

@@ -327,14 +327,27 @@ def _split_endings(subject: str) -> tuple[str, tuple[str, ...]]:
     return subject, tuple(endings)
 
 
+_DAY = r"(?:monday|tuesday|wednesday|thursday|friday|saturday|sunday)"
+_TIME_UNIT = r"(?:minute|hour|day|weekday|weekend|week|month|quarter|year)s?"
+_COUNT = r"(?:\d+|a|an|one|two|three|four|five|six|seven|eight|nine|ten|few|several|couple of)"
 _PERIOD = re.compile(
-    r" (?:since |on |during |over |in |within )?(?:the )?"
-    r"(?:today|yesterday|recently|lately|so far|just now|earlier|"
-    r"(?:this|last|past|previous|current)(?: \d+)? "
-    r"(?:minutes?|hours?|days?|weeks?|months?|quarters?|years?|morning|afternoon|evening|night)|"
-    r"(?:last )?(?:monday|tuesday|wednesday|thursday|friday|saturday|sunday)|"
-    r"\d+ (?:minutes?|hours?|days?|weeks?|months?|years?) ago)$"
+    r" (?:since |on |during |over |in |within |throughout )?(?:the )?"
+    r"(?:recently|lately|so far|just now|earlier|tonight|"
+    rf"(?:today|yesterday|(?:(?:last|this) )?{_DAY})"
+    r"(?: (?:morning|afternoon|evening|night))?|"
+    rf"(?:this|last|past|previous|current)(?: {_COUNT})? "
+    rf"(?:{_TIME_UNIT}|morning|afternoon|evening|night)|"
+    rf"{_COUNT} {_TIME_UNIT} ago)$"
 )
+_LOCATION = re.compile(r"(.+?) (in|from|of|for|about|on) (.+)")
+
+
+def _punctuated(endings: tuple[str, ...], punctuation: str) -> tuple[str, ...]:
+    return endings + tuple(
+        ending + punctuation[:i]
+        for ending in ("", *endings)
+        for i in range(1, len(punctuation) + 1)
+    )
 
 
 def _destinations(
@@ -348,6 +361,8 @@ def _destinations(
     stem = subject.rstrip(".!?")
     punctuation = subject[len(stem) :]
     subject, endings = _split_endings(stem)
+    original_location = _LOCATION.fullmatch(subject)
+    original_endings = endings
     if basic_canvas and (period := _PERIOD.search(subject)):
         # Time qualifies activity. Without a detail or question, "my
         # project Yesterday" can still be a name. Retain both readings
@@ -361,7 +376,10 @@ def _destinations(
         ):
             subject = earlier
             endings += tuple(period[0] + tail for tail in ("", *endings))
-    location = re.fullmatch(r"(.+?) (in|from|of|for|about|on) (.+)", subject)
+    location = _LOCATION.fullmatch(subject)
+    # A removed preposition can introduce a literal name ("in Yesterday").
+    # When the preposition remains, the saved endings already cover both.
+    time_location = original_location if not location else None
     detail = None
     if basic_canvas:
         # A question can end directly in an unnamed reference ("who edited
@@ -375,13 +393,12 @@ def _destinations(
     if detail and detail is not location:
         generic |= _generic_subject(subject, detail, context, basic_canvas=True)
     qualified = bool(endings)
-    endings += tuple(
-        ending + punctuation[:i]
-        for ending in ("", *endings)
-        for i in range(1, len(punctuation) + 1)
-    )
+    endings = _punctuated(endings, punctuation)
     rows = _complete_projects(calls)
     names, _ = _readings(subject, endings)
+    if time_location:
+        original_endings = _punctuated(original_endings, punctuation)
+        names.update(_readings(time_location[3], original_endings)[0])
     for reading in (location, detail):
         if reading:
             names.update(_readings(reading[1])[0])
@@ -396,6 +413,12 @@ def _destinations(
         return {direct[1]} if direct and not qualified else set()
 
     targets = _matches(subject, rows, endings)
+    if time_location:
+        literal = _matches(time_location[3], rows, original_endings)
+        # A matching prefix alone cannot supply a missing destination.
+        if not literal and targets and not _matches(time_location[0], rows, original_endings):
+            return set()
+        targets.update(literal)
     if location:
         # A name preceding the preposition can veto a conflicting destination,
         # but cannot substitute for a missing one.

@@ -2931,11 +2931,20 @@ _EXTRACTION_SNAPSHOT = (
         && nodes.every((node, index) => node === prior[index]);
     // Match Playwright's disabled-state target, including decorative
     // descendants of a button and controls linked by a wrapping label.
-    const ariaRoles = new Set(('application button composite gridcell group input link menuitem '
+    const ariaRoles = new Set(('application button gridcell group link menuitem '
         + 'scrollbar separator tab checkbox columnheader combobox grid listbox menu menubar '
         + 'menuitemcheckbox menuitemradio option radio radiogroup row rowheader searchbox '
-        + 'select slider spinbutton switch tablist textbox toolbar tree treegrid treeitem')
+        + 'slider spinbutton switch tablist textbox toolbar tree treegrid treeitem')
         .split(' '));
+    // An unsupported role is skipped. A valid role that does not support
+    // aria-disabled (e.g. img) still wins over any following fallback.
+    const otherRoles = new Set(('alert alertdialog article banner blockquote caption cell code '
+        + 'complementary contentinfo definition deletion dialog directory document emphasis feed '
+        + 'figure form generic heading img insertion list listitem log main mark marquee math '
+        + 'meter navigation none note paragraph presentation progressbar region rowgroup search '
+        + 'status strong subscript superscript table tabpanel term time timer tooltip').split(' '));
+    const effectiveRole = node => (node.getAttribute('role') || '').split(' ')
+        .map(role => role.trim()).find(role => ariaRoles.has(role) || otherRoles.has(role));
     const disabled = node => {
         if (!node.matches('input,textarea,select') && !node.isContentEditable) {
             node = node.closest('button,[role=button],[role=checkbox],[role=radio]') || node;
@@ -2944,9 +2953,14 @@ _EXTRACTION_SNAPSHOT = (
         }
         if (node.matches('button,input,select,textarea,option,optgroup')
             && node.matches(':disabled')) return true;
-        const role = node.getAttribute('role');
-        if (role ? !ariaRoles.has(role) : !node.matches('a[href],button,input,select,textarea,'
-                + 'option,optgroup,fieldset,summary,details,hr,menu')) return false;
+        const role = effectiveRole(node);
+        if (role && role !== 'none' && role !== 'presentation') {
+            if (!ariaRoles.has(role)) return false;
+        } else if (!node.matches('a[href],area[href],button,input:not([type=hidden]),select,'
+                + 'textarea,option,optgroup,fieldset,datalist,details,hr,tr,th')
+                && !(node.matches('td') && node.closest('table')
+                    && ['grid','treegrid'].includes(effectiveRole(node.closest('table')))))
+            return false;
         for (let p = node; p; p = p.parentElement || p.getRootNode()?.host) {
             const state = p.getAttribute('aria-disabled')?.toLowerCase();
             if (state === 'true' || state === 'false') return state === 'true';

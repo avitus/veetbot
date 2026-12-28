@@ -930,6 +930,11 @@ async def test_generic_prepositional_canvas_lookup(tmp_path: Path) -> None:
         "Show who last viewed my canvas.",
         "Who has recently updated my project?",
         "Who updated my project yesterday?",
+        "Who updated my project this weekend?",
+        "Who updated my canvas over the past few weeks?",
+        "What changed in my project since Friday evening?",
+        "Show changes in my project since last weekend.",
+        "Show updates to my project yesterday morning.",
         "Who edited my canvas last week?",
         "Show changes to my project in the last 30 days.",
         "Show my project's activity since Monday.",
@@ -963,6 +968,41 @@ async def test_indirect_object_does_not_name_a_canvas_destination(
         [
             ("get_canvas_context", {"projectId": "123"}, {}),
             ("delete_canvas_shapes", {"projectId": "123", "shapeIds": ["one"]}, {}),
+        ],
+    )
+
+
+@pytest.mark.parametrize("name", ["Yesterday", "This Weekend", "Last Week"])
+async def test_time_phrase_can_be_a_literal_destination(tmp_path: Path, name: str) -> None:
+    await _exercise(
+        tmp_path,
+        f"Use MagicPath to show changes in {name}.",
+        [
+            ("list_projects", {}, {"total": 1, "result": [{**PROJECT, "name": name}]}),
+            ("get_canvas_context", {"projectId": "123"}, {}),
+            ("get_canvas_context", {"projectId": "456"}, {}),
+        ],
+    )
+
+
+@pytest.mark.parametrize("name", ["Changes", "Changes in Yesterday"])
+async def test_time_phrase_must_agree_with_other_destinations(tmp_path: Path, name: str) -> None:
+    await _exercise(
+        tmp_path,
+        "Use MagicPath to show changes in Yesterday.",
+        [
+            (
+                "list_projects",
+                {},
+                {
+                    "total": 2,
+                    "result": [
+                        {**PROJECT, "name": name},
+                        {**PROJECT, "name": "Yesterday", "id": "456"},
+                    ],
+                },
+            ),
+            ("get_canvas_context", {"projectId": "123"}, {}),
         ],
     )
 

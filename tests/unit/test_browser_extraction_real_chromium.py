@@ -262,6 +262,12 @@ async def test_extraction_never_pairs_prior_account_evidence_with_switched_rows(
         "<label><span role=img>Icon</span><input disabled></label>",
         "<div role=button aria-disabled=true><span role=img>Icon</span></div>",
         "<div aria-disabled=true><span role=img>Icon</span></div>",
+        "<div role='switch' aria-disabled=true>Toggle</div>",
+        "<div role='switch checkbox' aria-disabled=true>Toggle</div>",
+        "<div role='unknown switch' aria-disabled=true>Toggle</div>",
+        "<div role='img button' aria-disabled=true>Icon</div>",
+        "<button role='presentation' aria-disabled=true>Save</button>",
+        "<button role='unknown' aria-disabled=true>Save</button>",
     ],
 )
 async def test_guarded_extraction_retains_stable_disabled_state(markup: str) -> None:
