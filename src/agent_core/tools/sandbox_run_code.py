@@ -163,6 +163,8 @@ class SandboxRunCodeTool:
             "For widgets, check widget_preparations for successful cockpit.prepare IDs. "
             "Verify the intended proposal before requesting installation."
         )
+        from agent_core.domain.errors import ExecutionRejected
+
         try:
             result = await self._manager.execute_for(
                 context.tenant_id,
@@ -170,6 +172,25 @@ class SandboxRunCodeTool:
                 context.lease_epoch,
                 command,
                 bridge=bridge,
+            )
+        except ExecutionRejected as exc:
+            import logging
+
+            from agent_core.domain.failures import log_failure
+
+            log_failure(logging.getLogger(__name__), "tool_execution_failed", exc, phase="tool")
+            return ToolResult(
+                ok=False,
+                content=[],
+                failure=ToolFailure(
+                    kind=ToolFailureKind.UPSTREAM_ERROR,
+                    reason_code="sandbox.execution_rejected",
+                    detail=(
+                        "Sandbox execution was rejected. Check the environment lease and "
+                        "bridge state."
+                    ),
+                    retryable=False,
+                ),
             )
         except ExecutionUnavailable:
             if bridge is not None and bridge.call_count:
