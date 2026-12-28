@@ -28,8 +28,11 @@ cannot authorize a call through the previous account's client.
   Consider the literal name as well as the name without an article or
   trailing "project". If those identify different projects, ask for approval.
   Preserve words inside a name such as "Project Management" and check
-  both readings of a name ending in a phrase such as "in MagicPath". An explicit
-  project ID alone or with numeric object IDs needs no name lookup. For
+  both readings of a name ending in a phrase such as "in MagicPath".
+  Check literal matches before treating a phrase as generic or as an
+  object reference. Include both "Me Apollo" and "Apollo" for "Show me
+  Apollo". An explicit project ID alone or with numeric object IDs needs
+  no name lookup. For
   an ID embedded in prose, require a complete listing to rule out a
   competing literal name. An unresolved or conflicting project reference
   requires approval. A direct search can precede discovery

@@ -628,6 +628,8 @@ async def test_complete_listing_resolves_a_design_destination(
         "Use MagicPath to redesign the dashboard in Apollo.",
         "Redesign Apollo in MagicPath.",
         "Use MagicPath to redesign Missing.",
+        "Use MagicPath to redesign it with a layout for project 123.",
+        "Use MagicPath to redesign it with a layout for the Apollo project.",
     ],
 )
 @pytest.mark.parametrize(
@@ -756,6 +758,8 @@ async def test_ambiguous_full_project_phrases_require_approval(
         ("Apollo with MagicPath", "Apollo"),
         ("Apollo using MagicPath", "Apollo"),
         ("Apollo on MagicPath", "Apollo"),
+        ("project in MagicPath", "project"),
+        ("details of my project in MagicPath", "my project"),
     ],
 )
 @pytest.mark.parametrize(
@@ -891,7 +895,13 @@ async def test_generic_prepositional_canvas_lookup(tmp_path: Path) -> None:
 
 @pytest.mark.parametrize(
     "instruction",
-    ["Show me my project.", "Show me the canvas of my project.", "Show me my MagicPath canvas."],
+    [
+        "Show me my project.",
+        "Show me the canvas of my project.",
+        "Show me my MagicPath canvas.",
+        "Show me the details of my project.",
+        "Inspect the details of my project in MagicPath.",
+    ],
 )
 async def test_indirect_object_does_not_name_a_canvas_destination(
     tmp_path: Path, instruction: str
@@ -912,6 +922,76 @@ async def test_integration_suffix_cannot_hide_a_literal_project_id(tmp_path: Pat
         "Use MagicPath to redesign project 123 in MagicPath.",
         [
             ("list_projects", {}, {"result": [PROJECT]}),
+            ("create_canvas_shapes", {"projectId": "123", "shapes": [SHAPE]}, {}),
+        ],
+    )
+
+
+@pytest.mark.parametrize(
+    "subject,alternative",
+    [
+        ("me Apollo", "Me Apollo"),
+        ("me the Apollo project", "Me the Apollo project"),
+        ("me Apollo please", "Apollo please"),
+        ("me my MagicPath project Apollo", "My MagicPath Project Apollo"),
+        ("me project 123", "Me Project 123"),
+    ],
+)
+async def test_named_lookup_preserves_both_indirect_object_readings(
+    tmp_path: Path, subject: str, alternative: str
+) -> None:
+    await _exercise(
+        tmp_path,
+        f"Use MagicPath to show {subject}.",
+        [
+            (
+                "list_projects",
+                {},
+                {
+                    "total": 2,
+                    "result": [
+                        {**PROJECT, "name": "Apollo"},
+                        {**PROJECT, "id": "456", "name": alternative},
+                    ],
+                },
+            ),
+            ("list_project_images", {"projectId": "456"}, {}),
+        ],
+    )
+
+
+async def test_unique_named_indirect_object_lookup(tmp_path: Path) -> None:
+    await _exercise(
+        tmp_path,
+        "Use MagicPath to show me the Apollo project.",
+        [
+            ("list_projects", {}, {"total": 1, "result": [{**PROJECT, "name": "Apollo"}]}),
+            ("list_project_images", {"projectId": "123"}, {}),
+            ("list_project_images", {"projectId": "456"}, {}),
+        ],
+    )
+
+
+@pytest.mark.parametrize("target", ["component 789", "my canvas"])
+@pytest.mark.parametrize("metadata", [{}, {"total": 2}])
+async def test_generic_and_object_readings_cannot_override_a_literal(
+    tmp_path: Path, target: str, metadata: dict[str, Any]
+) -> None:
+    await _exercise(
+        tmp_path,
+        f"Use MagicPath to redesign {target} in MagicPath.",
+        [
+            (
+                "list_projects",
+                {},
+                {
+                    **metadata,
+                    "result": [
+                        {**PROJECT, "name": target},
+                        {**PROJECT, "id": "456", "name": target + " in MagicPath"},
+                    ],
+                },
+            ),
             ("create_canvas_shapes", {"projectId": "123", "shapes": [SHAPE]}, {}),
         ],
     )

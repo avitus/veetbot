@@ -103,11 +103,14 @@ def _requested_ids(text: str, kind: str) -> set[str]:
     return set(re.findall(rf"\b{kind}(?:\s*id)?[\s:#=/]+([0-9]+)\b", text, re.I))
 
 
+_MODIFIERS = ("me", "my|our|a|the|this|that", "current|selected|active|open", "magicpath")
+_INTRO = "".join(rf"(?:(?:{words}) )?" for words in _MODIFIERS)
+
+
 def _generic_reference(subject: str) -> bool:
     return (
         re.fullmatch(
-            r"(?:me )?(?:(?:my|our|a|the|this|that) )?(?:(?:current|selected|active|open) )?"
-            r"(?:magicpath )?(?:project(?:(?:['\u2019]s)? canvas)?|canvas|selection)(?: please)?",
+            _INTRO + r"(?:project(?:(?:['\u2019]s)? canvas)?|canvas|selection)(?: please)?",
             subject,
         )
         is not None
@@ -120,15 +123,15 @@ _OBJECT_ID = r"(?:component|image|revision) [0-9]+"
 
 def _matches(phrase: str, rows: list[dict[str, Any]], suffix: str = "") -> set[str]:
     """Keep literal names alongside grammatical readings."""
-    names = {phrase, phrase.removeprefix("the ")}
+    names = {phrase, phrase.removesuffix(" please")}
+    for words in _MODIFIERS:
+        names |= {re.sub(rf"^(?:{words}) ", "", name) for name in names}
+    targets = {match[1] for name in names if (match := re.fullmatch(_PROJECT_ID, name))}
     names |= {name.removeprefix("project ") for name in names if not name.endswith(" project")}
     names |= {name.removesuffix(" project") for name in names}
     if suffix:
         names |= {name + suffix for name in names}
-    targets = {row["id"] for row in rows if row["name"].strip().casefold() in names}
-    if reference := re.fullmatch(_PROJECT_ID, phrase.removeprefix("the ")):
-        targets.add(reference[1])
-    return targets
+    return targets | {row["id"] for row in rows if row["name"].strip().casefold() in names}
 
 
 def _complete_projects(calls: list[ToolInvocation]) -> list[dict[str, Any]] | None:
@@ -174,26 +177,42 @@ def _complete_projects(calls: list[ToolInvocation]) -> list[dict[str, Any]] | No
     return rows
 
 
-def _destinations(subject: str, calls: list[ToolInvocation]) -> set[str] | None:
+def _generic_subject(subject: str, location: re.Match[str] | None) -> bool:
+    if location:
+        return _generic_reference(location[2]) and (
+            _generic_reference(location[1])
+            or re.fullmatch(
+                _INTRO
+                + r"(?:details|contents|information|overview|summary|status|components|images)",
+                location[1],
+            )
+            is not None
+        )
+    return (
+        _generic_reference(subject)
+        or subject in {"design", "the design", "projects", "my projects"}
+        or (
+            re.fullmatch(r"(?:it|this|that)(?: with .+)?", subject) is not None
+            and not re.search(r"\bprojects?\b", subject)
+        )
+        or re.fullmatch(_OBJECT_ID, subject) is not None
+    )
+
+
+def _destinations(
+    subject: str, calls: list[ToolInvocation], *, service_named: bool
+) -> set[str] | None:
     """None permits discovery. An empty set means the target could not be established."""
     # The service name may also be the end of a literal project name.
     integration = re.search(r" (?:in|with|using|on) magicpath$", subject)
     suffix = integration[0] if integration else ""
     subject = subject.removesuffix(suffix)
     location = re.fullmatch(r"(.+?) (?:in|from|of) (.+)", subject)
-    if location:
-        if _generic_reference(location[1]) and _generic_reference(location[2]):
-            return None
-    elif (
-        _generic_reference(subject)
-        or subject in {"design", "the design", "projects", "my projects"}
-        or re.fullmatch(r"(?:it|this|that)(?: with .+)?", subject)
-        or re.fullmatch(_OBJECT_ID, subject)
-    ):
-        return None
-
+    generic = _generic_subject(subject, location)
     rows = _complete_projects(calls)
     if rows is None:
+        if generic and not (suffix and service_named):
+            return None
         # Only ID-only instructions can rule out a competing name without a listing.
         direct = re.fullmatch(rf"(?:{_OBJECT_ID}(?: and {_OBJECT_ID})* in )?{_PROJECT_ID}", subject)
         return {direct[1]} if direct and not suffix else set()
@@ -213,6 +232,8 @@ def _destinations(subject: str, calls: list[ToolInvocation]) -> set[str] | None:
         targets.update(_matches(location[2], rows, suffix))
         if prefix and prefix != targets:
             return set()
+    if generic and not targets:
+        return None
     return targets if len(targets) == 1 else set()
 
 
@@ -221,7 +242,11 @@ def _project_scope(
 ) -> set[str] | None:
     phrase = text.rstrip(".!?").casefold()
     verb = re.search(rf"\b(?:{_DESIGN}|{_LOOKUP}|open)\s+(.+)$", phrase)
-    targets = _destinations(verb[1] if verb else phrase, calls)
+    targets = _destinations(
+        verb[1] if verb else phrase,
+        calls,
+        service_named=verb is not None and "magicpath" in phrase[: verb.start(1)],
+    )
     if bound is None:
         return targets
     binding = {bound.payload["project_id"]}
