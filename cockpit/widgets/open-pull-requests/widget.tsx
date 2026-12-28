@@ -79,18 +79,18 @@ export default function Widget({feeds,size}:any){
   total+=count;if(!ok)partial=true;
   const rows=(Array.isArray(r?.pullRequests)?r.pullRequests:[]).filter((p:any)=>p&&typeof p==='object').slice(0,Math.min(count,300)).map((p:any)=>({...classify(p),p})).sort((a:any,b:any)=>a.rank-b.rank||b.p.number-a.p.number);
   return {name,short,count,ok,rows,gap:count-rows.length,order:!ok?0:!count?9:rows[0]?.rank??4};
- }).sort((a,b)=>a.order-b.order||b.count-a.count||a.name.localeCompare(b.name));
+ }).filter(project=>project.count>0).sort((a,b)=>a.order-b.order||b.count-a.count||a.name.localeCompare(b.name));
  const sec=Number.isFinite(d?.expectedIntervalSec)&&d.expectedIntervalSec>0?d.expectedIntervalSec:180;
  const dt=Date.parse(d?.observedAt||'');const freshness={observedAt:Number.isFinite(dt)?dt:null,expectedIntervalSec:sec,error:f?.error?'Refresh failed':d&&partial?'Incomplete project data':null};
  const compact=size==='tall';
  return <Tile title={d&&total?`Open pull requests · ${total}${partial?'+':''}`:'Open pull requests'} size={size} freshness={freshness}>
- {!d?<PendingState/>:!projects.length?<EmptyState title={arr?'No projects configured':'Projects unavailable'}/>:<div tabIndex={0} role="region" aria-label="Pull requests by project" style={{minHeight:0,flex:1,height:'100%',overflowY:'auto',overflowWrap:'anywhere',lineHeight:1.35}}>
- {projects.map(({name,short,count,ok,rows,gap},i)=><section key={name} aria-label={name} style={{paddingBottom:compact?6:9}}>
+ {!d?<PendingState/>:!projects.length?<EmptyState title={!arr?'Projects unavailable':partial||f?.error?'No open PRs confirmed':!repos.length?'No projects configured':'No open pull requests'}/>:<div tabIndex={0} role="region" aria-label="Pull requests by project" style={{minHeight:0,flex:1,height:'100%',overflowY:'auto',overflowWrap:'anywhere',lineHeight:1.35}}>
+ {projects.map(({name,short,count,rows,gap},i)=><section key={name} aria-label={name} style={{paddingBottom:compact?6:9}}>
  {i>0&&<div style={{height:1,background:'currentColor',opacity:0.13,marginBottom:compact?6:9}}/>}
  <div style={{...line,minHeight:26,flexWrap:'wrap',rowGap:2}}>
  <svg aria-hidden="true" width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.45" strokeLinecap="round" strokeLinejoin="round" style={{opacity:0.65,flexShrink:0}}><path d="M13 14H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9v9H4a2 2 0 0 0-2 2M12 11v3M5 5h4"/></svg>
  <strong role="heading" aria-level={3} title={name} style={{fontSize:16,letterSpacing:'-0.02em',fontWeight:680}}>{short}</strong>
- {!ok?<StatusPill tone="error">Unavailable</StatusPill>:<span style={muted}>{count?count+' open':'No open PRs'}</span>}
+ <span style={muted}>{count} open</span>
  </div>
  {rows.map((row:any)=><Entry key={row.p.number} row={row} compact={compact}/>)}
  {gap>0&&<div style={{fontSize:13,marginTop:5}}>{gap} open without details</div>}
