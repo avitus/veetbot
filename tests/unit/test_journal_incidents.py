@@ -62,7 +62,7 @@ async def test_no_matching_journal_entries_is_a_successful_observation(
     assert await read_journal("local", 24) == ([], False)
 
 
-@pytest.mark.parametrize("burst", ["count", "bytes", "failure"])
+@pytest.mark.parametrize("burst", ["count", "bytes", "failure", "bytes_status", "bytes_stderr"])
 async def test_service_burst_cannot_displace_fingerprinted_incidents(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, burst: str
 ) -> None:
@@ -78,7 +78,7 @@ async def test_service_burst_cannot_displace_fingerprinted_incidents(
     service = {
         **common,
         "event": "service error",
-        "message": "x" * (1000 if burst == "bytes" else 4),
+        "message": "x" * (1000 if burst.startswith("bytes") else 4),
     }
     rows = [
         service,
@@ -98,13 +98,16 @@ async def test_service_burst_cannot_displace_fingerprinted_incidents(
         "selected = [line for line in lines if re.search(pattern, line)][:limit]\n"
         f"if {burst!r} == 'failure' and 'service error' in selected[0]: sys.exit(2)\n"
         "for line in selected: print(line)\n"
+        "if 'service error' in selected[0]:\n"
+        f"    if {burst!r} == 'bytes_status': sys.exit(2)\n"
+        f"    if {burst!r} == 'bytes_stderr': print('unavailable', file=sys.stderr)\n"
     )
     binary.chmod(0o755)
     monkeypatch.setenv("PATH", f"{tmp_path}:{os.environ['PATH']}")
     monkeypatch.setattr(journal, "MAX_RECORDS", 4)
-    if burst == "bytes":
+    if burst.startswith("bytes"):
         monkeypatch.setattr(journal, "_MAX_BYTES", 900)
-    if burst == "failure":
+    if burst in {"failure", "bytes_status", "bytes_stderr"}:
         with pytest.raises(journal.JournalUnavailableError) as error:
             await journal.read_journal("local", 24)
         records = error.value.protected

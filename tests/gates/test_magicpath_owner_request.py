@@ -925,6 +925,8 @@ async def test_generic_prepositional_canvas_lookup(tmp_path: Path) -> None:
         "Show who edited my project.",
         "Show when project members last edited my project.",
         "Which canvas collaborators changed my project?",
+        "Which project collaborators can edit my project?",
+        "Which project members still have access to my canvas?",
         "Show who last viewed my canvas.",
         "Who has recently updated my project?",
         "What changed in the layout of my project?",

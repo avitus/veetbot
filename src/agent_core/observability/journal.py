@@ -7,7 +7,9 @@ import hashlib
 import json
 import os
 import re
+import signal
 from collections import Counter, defaultdict
+from contextlib import suppress
 from dataclasses import dataclass
 from typing import Literal
 from uuid import UUID
@@ -365,6 +367,25 @@ async def read_journal(tenant: str, hours: int) -> tuple[list[JournalFailure], b
         ) from exc
 
 
+async def _check_overflow(proc: asyncio.subprocess.Process) -> None:
+    """Collect an exit report without draining an unbounded producer."""
+    stopped = False
+    try:
+        # A full stdout pipe can prevent exit. Allow an already finishing
+        # journalctl to publish its status before stopping a blocked writer.
+        async with asyncio.timeout(0.25):
+            await proc.wait()
+    except TimeoutError:
+        if proc.returncode is None:
+            with suppress(ProcessLookupError):
+                proc.kill()
+                stopped = True
+    _, diagnostic = await proc.communicate()
+    intentional = stopped and proc.returncode == -signal.SIGKILL
+    if diagnostic or (proc.returncode != 0 and not intentional):
+        raise JournalUnavailableError("service journal unavailable")
+
+
 async def _read_sample(
     tenant: str, hours: int, pattern: str, limit: int, byte_budget: int
 ) -> tuple[list[JournalFailure], int, int, bool]:
@@ -398,7 +419,7 @@ async def _read_sample(
                 raise JournalUnavailableError("journal returned more than the requested sample")
             if size > byte_budget:
                 if byte_budget < _MAX_BYTES:
-                    # Never use unverified supplemental output after an early stop.
+                    await _check_overflow(proc)
                     return [], count, size, True
                 raise JournalUnavailableError("journal read exceeded its evidence budget")
             if count <= limit and selector.search(line):
@@ -415,7 +436,8 @@ async def _read_sample(
         raise JournalUnavailableError("journal record exceeded its evidence budget") from exc
     finally:
         if proc.returncode is None:
-            proc.kill()
+            with suppress(ProcessLookupError):
+                proc.kill()
             await proc.communicate()
     return records, count, size, count > limit
 

@@ -210,14 +210,17 @@ def _complete_projects(calls: list[ToolInvocation]) -> list[dict[str, Any]] | No
     return rows
 
 
+_ROLE = r"(?:project|canvas) (?:members|collaborators|contributors|editors|owners|users)"
+
+
 def _describes_canvas(text: str) -> bool:
     """Distinguish what to inspect from a destination such as 'project Apollo'."""
     # A detail phrase has a known head and qualifiers. Arbitrary lowercase
     # words after "my project" can be a literal name, e.g. "apollo dashboard".
     if re.fullmatch(
         r"(?:(?:me|when|which|who|what|how|the|my|our|last|recently) )*"
-        r"(?:project|canvas) (?:members|collaborators|contributors|editors|owners|users)"
-        r"(?: (?:last|recently|have|had|edited|updated|changed|viewed|opened|modified))*",
+        + _ROLE
+        + r"(?: (?:last|recently|have|had|edited|updated|changed|viewed|opened|modified))*",
         text,
     ):
         return True
@@ -249,7 +252,14 @@ def _generic_subject(
             # The older ID-only canvas permission covers questions about an
             # unnamed project regardless of the requested details.
             if basic_canvas and (
-                not re.search(r"\b(?:project|canvas)\b", left) or _describes_canvas(left)
+                not re.search(r"\b(?:project|canvas)\b", left)
+                or _describes_canvas(left)
+                or re.fullmatch(
+                    r"(?:me )?(?:when|which|who|what|how|why|where) (?:the |my |our )?"
+                    + _ROLE
+                    + r" (?!.*\b(?:project|canvas|named|called|id)\b)[a-z ]+",
+                    left,
+                )
             ):
                 return True
             return (
