@@ -103,37 +103,37 @@ def _requested_ids(text: str, kind: str) -> set[str]:
     return set(re.findall(rf"\b{kind}(?:\s*id)?[\s:#=/]+([0-9]+)\b", text, re.I))
 
 
-def _destinations(phrase: str) -> set[str] | None:
-    """Keep literal names alongside grammatical readings. None denotes discovery."""
-    verb = re.search(rf"\b(?:{_DESIGN}|{_LOOKUP}|open)\s+(.+)$", phrase)
-    subject = verb[1] if verb else phrase
-    if re.fullmatch(
-        r"(?:(?:my|our|a|the|this|that) )?(?:(?:current|selected|active|open) )?"
-        r"(?:magicpath )?(?:project(?:(?:['\u2019]s)? canvas)?|canvas|selection)",
-        subject,
-    ):
-        return None
-    # A preposition, article or the word "project" may itself belong to the name.
-    location = re.search(r"\b(?:in|from|of)\s+(.+)$", subject)
-    if not verb and not location:
-        return set() if re.search(r"\bproject\b", phrase) else None
-    target = location[1] if location else subject
-    if not location and (
-        target in {"design", "the design", "projects", "my projects"}
-        or re.fullmatch(r"(?:it|this|that)(?: with .+)?", target)
-        or re.fullmatch(r"(?:component|image|revision) \d+", target)
-    ):
-        return None
-    names = {subject, subject.removeprefix("the "), target, target.removeprefix("the ")}
-    names |= {name.removeprefix("project ") for name in names}
-    return names | {name.removesuffix(" project") for name in names}
+def _generic_reference(subject: str) -> bool:
+    return (
+        re.fullmatch(
+            r"(?:(?:my|our|a|the|this|that) )?(?:(?:current|selected|active|open) )?"
+            r"(?:magicpath )?(?:project(?:(?:['\u2019]s)? canvas)?|canvas|selection)",
+            subject,
+        )
+        is not None
+    )
 
 
-def _named_project(names: set[str], calls: list[ToolInvocation]) -> set[str]:
-    """Match the complete name against a single unfiltered project listing."""
+_PROJECT_ID = r"project(?:\s*id)?[\s:#=/]+([0-9]+)"
+_OBJECT_ID = r"(?:component|image|revision) [0-9]+"
+
+
+def _matches(phrase: str, rows: list[dict[str, Any]]) -> set[str]:
+    """Keep literal names alongside grammatical readings."""
+    names = {phrase, phrase.removeprefix("the ")}
+    names |= {name.removeprefix("project ") for name in names if not name.endswith(" project")}
+    names |= {name.removesuffix(" project") for name in names}
+    targets = {row["id"] for row in rows if row["name"].strip().casefold() in names}
+    if reference := re.fullmatch(_PROJECT_ID, phrase.removeprefix("the ")):
+        targets.add(reference[1])
+    return targets
+
+
+def _complete_projects(calls: list[ToolInvocation]) -> list[dict[str, Any]] | None:
+    """An inconclusive listing cannot rule out a competing literal name."""
     projects = [call for call in calls if call.tool_name == _PREFIX + "list_projects"]
     if not projects:
-        return set()
+        return None
     listing = max(projects, key=lambda item: (item.step_number, item.updated_at))
     args = listing.normalized_arguments or {}
     data = listing.structured_result or {}
@@ -161,40 +161,65 @@ def _named_project(names: set[str], calls: list[ToolInvocation]) -> set[str]:
             for page in pages
         )
     ):
-        return set()
-    return {
-        row["id"]
+        return None
+    if any(
+        not _numeric(row.get("id"))
+        or not isinstance(row.get("name"), str)
+        or not row["name"].strip()
         for row in rows
-        if isinstance(row.get("name"), str)
-        and row["name"].strip().casefold() in names
-        and _numeric(row.get("id"))
-    }
+    ):
+        return None
+    return rows
+
+
+def _destinations(subject: str, calls: list[ToolInvocation]) -> set[str] | None:
+    """None permits discovery. An empty set means the target could not be established."""
+    location = re.fullmatch(r"(.+?) (?:in|from|of) (.+)", subject)
+    if location:
+        if _generic_reference(location[1]) and _generic_reference(location[2]):
+            return None
+    elif (
+        _generic_reference(subject)
+        or subject in {"design", "the design", "projects", "my projects"}
+        or re.fullmatch(r"(?:it|this|that)(?: with .+)?", subject)
+        or re.fullmatch(_OBJECT_ID, subject)
+    ):
+        return None
+
+    rows = _complete_projects(calls)
+    if rows is None:
+        # Only ID-only instructions can rule out a competing name without a listing.
+        direct = re.fullmatch(rf"(?:{_OBJECT_ID}(?: and {_OBJECT_ID})* in )?{_PROJECT_ID}", subject)
+        return {direct[1]} if direct else set()
+
+    targets = _matches(subject, rows)
+    if location:
+        # A name preceding the preposition can veto a conflicting destination,
+        # but cannot substitute for a missing one.
+        prefix = _matches(location[1], rows)
+        if (
+            not targets
+            and not prefix
+            and location[1].endswith(" project")
+            and not _generic_reference(location[1])
+        ):
+            return set()
+        targets.update(_matches(location[2], rows))
+        if prefix and prefix != targets:
+            return set()
+    return targets if len(targets) == 1 else set()
 
 
 def _project_scope(
     text: str, calls: list[ToolInvocation], bound: EventEnvelope | None
 ) -> set[str] | None:
-    """None permits discovery. An empty set means the target could not be established."""
-    # A leading number can also be part of a longer project name.
     phrase = re.sub(r"\s+(?:in|with|using|on) magicpath$", "", text.rstrip(".!?").casefold())
-    if len(re.findall(r"\bproject\b", phrase)) > 1:
-        return set()
-    names = _destinations(phrase)
-    targets = set() if names is None else _named_project(names, calls)
-    # Only a complete destination such as "project 123" or "project ID: 123"
-    # denotes an ID. Never extract the number from "Apollo Project 123".
-    if names is not None:
-        for name in names:
-            identifier = re.fullmatch(r"project(?:\s*id)?[\s:#=/]+([0-9]+)", name)
-            if identifier:
-                targets.add(identifier[1])
-        if len(targets) != 1:
-            return set()
-    if bound is not None:
-        targets.add(bound.payload["project_id"])
-    if len(targets) > 1:
-        return set()
-    return targets or None
+    verb = re.search(rf"\b(?:{_DESIGN}|{_LOOKUP}|open)\s+(.+)$", phrase)
+    targets = _destinations(verb[1] if verb else phrase, calls)
+    if bound is None:
+        return targets
+    binding = {bound.payload["project_id"]}
+    return binding if targets is None else targets & binding
 
 
 def _read_in_scope(

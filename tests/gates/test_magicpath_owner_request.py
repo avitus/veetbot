@@ -409,7 +409,17 @@ async def test_targeted_lookup_cannot_leave_the_requested_project(
         tmp_path,
         "Use MagicPath to inspect PR in project 123.",
         [
-            ("list_projects", {}, {"result": [PROJECT, {**PROJECT, "id": "456"}]}),
+            (
+                "list_projects",
+                {},
+                {
+                    "total": 2,
+                    "result": [
+                        {**PROJECT, "name": "Product"},
+                        {**PROJECT, "id": "456", "name": "Other"},
+                    ],
+                },
+            ),
             (
                 "list_components",
                 {"projectId": "123"},
@@ -800,6 +810,74 @@ async def test_generic_magicpath_project_keeps_basic_canvas_read(tmp_path: Path)
     await _exercise(
         tmp_path,
         "Inspect my MagicPath project.",
+        [
+            ("get_canvas_context", {"projectId": "123"}, {}),
+            ("delete_canvas_shapes", {"projectId": "123", "shapeIds": ["one"]}, {}),
+        ],
+    )
+
+
+async def test_project_word_in_the_literal_name_is_not_a_conflict(tmp_path: Path) -> None:
+    await _exercise(
+        tmp_path,
+        "Use MagicPath to redesign the Project Management project.",
+        [
+            (
+                "list_projects",
+                {},
+                {"total": 1, "result": [{**PROJECT, "name": "Project Management"}]},
+            ),
+            ("list_project_images", {"projectId": "123"}, {}),
+            ("create_canvas_shapes", {"projectId": "123", "shapes": [SHAPE]}, {}),
+            ("get_project", {"projectId": "456"}, {}),
+        ],
+    )
+
+
+@pytest.mark.parametrize(
+    "target,metadata",
+    [
+        ("the Apollo project in project 123", {"total": 2}),
+        ("the Missing project in project 123", {"total": 2}),
+        ("Other in project Missing", {"total": 2}),
+        ("the Apollo in project 123", {}),
+        ("the Work of Project 123", {"hasMore": True}),
+    ],
+)
+@pytest.mark.parametrize(
+    "method,args",
+    [
+        ("list_project_images", {"projectId": "123"}),
+        ("create_canvas_shapes", {"projectId": "123", "shapes": [SHAPE]}),
+    ],
+)
+async def test_prepositional_id_cannot_override_a_possible_literal(
+    tmp_path: Path, target: str, metadata: dict[str, Any], method: str, args: dict[str, Any]
+) -> None:
+    await _exercise(
+        tmp_path,
+        f"Use MagicPath to redesign {target}.",
+        [
+            (
+                "list_projects",
+                {},
+                {
+                    **metadata,
+                    "result": [
+                        {**PROJECT, "name": "Other"},
+                        {**PROJECT, "id": "456", "name": "Apollo"},
+                    ],
+                },
+            ),
+            (method, args, {}),
+        ],
+    )
+
+
+async def test_generic_prepositional_canvas_lookup(tmp_path: Path) -> None:
+    await _exercise(
+        tmp_path,
+        "Use MagicPath to inspect the canvas of my project.",
         [
             ("get_canvas_context", {"projectId": "123"}, {}),
             ("delete_canvas_shapes", {"projectId": "123", "shapeIds": ["one"]}, {}),

@@ -27,8 +27,11 @@ cannot authorize a call through the previous account's client.
   matching total or an explicit end of pagination even at the default limit.
   Consider the literal name as well as the name without an article or
   trailing "project". If those identify different projects, ask for approval.
-  Interpret "project 123" as an ID only as a whole destination, never
-  as the suffix of a longer name. A direct search can precede discovery
+  Preserve words inside a name such as "Project Management". An explicit
+  project ID alone or with numeric object IDs needs no name lookup. For
+  an ID embedded in prose, require a complete listing to rule out a
+  competing literal name. An unresolved or conflicting project reference
+  requires approval. A direct search can precede discovery
   but cannot bypass a discovered project scope.
   A generic reference such as "my project" or "my canvas" specifies no target. Without
   a specified project, new project reads need a project discovered in this
