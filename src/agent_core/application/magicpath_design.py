@@ -184,11 +184,7 @@ def _generic_subject(
         if _generic_reference(right):
             # The older ID-only canvas permission covers questions about an
             # unnamed project regardless of the requested details.
-            if (
-                basic_canvas
-                and relation in {"of", "about"}
-                and not re.search(r"\b(?:project|canvas)\b", left)
-            ):
+            if basic_canvas and not re.search(r"\b(?:project|canvas)\b", left):
                 return True
             return (
                 _generic_reference(left)
@@ -215,31 +211,39 @@ def _generic_subject(
     )
 
 
+def _split_endings(subject: str) -> tuple[str, tuple[str, ...]]:
+    """Keep the literal separator and endings as well as the unpunctuated name."""
+    endings: set[str] = set()
+    service = r"\b(?:in|with|using|on) magicpath$"
+    polite = r"\bplease$"
+    for pattern in (polite, service, polite):
+        if ending := re.search(pattern, subject):
+            prefix = subject[: ending.start()]
+            subject = prefix.rstrip(" ,;:.!?\u2013\u2014-")
+            separator = prefix[len(subject) :]
+            variants = {separator + ending[0], " " + ending[0]}
+            endings |= {part + tail for part in variants for tail in endings | {""}}
+            if separator.strip():
+                endings.add(separator.rstrip())
+    return subject, tuple(endings)
+
+
 def _destinations(
     subject: str, calls: list[ToolInvocation], context: str, *, basic_canvas: bool
 ) -> set[str] | None:
     """None permits discovery. An empty set means the target could not be established."""
-    # Accumulate all readings before matching. Politeness may precede or
-    # follow the service phrase, and either can belong to the literal name.
-    endings: set[str] = set()
-    service = r" (?:in|with|using|on) magicpath$"
-    polite = r",? please$"
-    for pattern in (polite, service, polite):
-        if ending := re.search(pattern, subject):
-            endings |= {ending[0], *(ending[0] + tail for tail in endings)}
-            subject = subject[: ending.start()]
-    suffix = any("magicpath" in ending for ending in endings)
+    subject, endings = _split_endings(subject)
     location = re.fullmatch(r"(.+?) (in|from|of|for|about|on) (.+)", subject)
     generic = _generic_subject(subject, location, context, basic_canvas=basic_canvas)
     rows = _complete_projects(calls)
     if rows is None:
-        if generic and not (suffix and "magicpath" in context):
+        if generic and (basic_canvas or not endings):
             return None
         # Only ID-only instructions can rule out a competing name without a listing.
         direct = re.fullmatch(rf"(?:{_OBJECT_ID}(?: and {_OBJECT_ID})* in )?{_PROJECT_ID}", subject)
-        return {direct[1]} if direct and not suffix else set()
+        return {direct[1]} if direct and not endings else set()
 
-    targets = _matches(subject, rows, tuple(endings))
+    targets = _matches(subject, rows, endings)
     if location:
         # A name preceding the preposition can veto a conflicting destination,
         # but cannot substitute for a missing one.
@@ -251,7 +255,7 @@ def _destinations(
             and not _generic_reference(location[1])
         ):
             return set()
-        targets.update(_matches(location[3], rows, tuple(endings)))
+        targets.update(_matches(location[3], rows, endings))
         if prefix and prefix != targets:
             return set()
     if generic and not targets:

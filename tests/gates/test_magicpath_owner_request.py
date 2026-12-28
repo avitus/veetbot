@@ -907,6 +907,8 @@ async def test_generic_prepositional_canvas_lookup(tmp_path: Path) -> None:
         "Show me the details about my project.",
         "Tell me more about my project.",
         "What is the status of my project?",
+        "Show recent changes in my project.",
+        "Show me recent changes in my project in MagicPath.",
     ],
 )
 async def test_indirect_object_does_not_name_a_canvas_destination(
@@ -1003,12 +1005,12 @@ async def test_generic_and_object_readings_cannot_override_a_literal(
     )
 
 
-@pytest.mark.parametrize("preposition", ["in", "with", "on", "using"])
+@pytest.mark.parametrize("preposition", ["in", "with", "on", "using", ", with", " — using", ": on"])
 @pytest.mark.parametrize("ending", [" please", ", please"])
 async def test_service_and_politeness_are_independent_name_ambiguities(
     tmp_path: Path, preposition: str, ending: str
 ) -> None:
-    name = f"Apollo {preposition} MagicPath"
+    name = f"Apollo {preposition} MagicPath".replace(" ,", ",").replace(" :", ":")
     await _exercise(
         tmp_path,
         f"Use MagicPath to redesign {name}{ending}.",
@@ -1051,5 +1053,33 @@ async def test_panel_initials_do_not_authorize_an_unresolved_project(
         [
             ("list_projects", {}, {"total": 1, "result": [{**PROJECT, "name": "Other"}]}),
             ("create_canvas_shapes", {"projectId": "123", "shapes": [SHAPE]}, {}),
+        ],
+    )
+
+
+@pytest.mark.parametrize(
+    "instruction",
+    [
+        "Redesign my canvas in MagicPath.",
+        "Redesign component 789 with MagicPath, please.",
+        "Use MagicPath to redesign my canvas please.",
+    ],
+)
+@pytest.mark.parametrize(
+    "method,args",
+    [
+        ("list_project_images", {"projectId": "123"}),
+        ("create_canvas_shapes", {"projectId": "123", "shapes": [SHAPE]}),
+    ],
+)
+async def test_partial_listing_cannot_disambiguate_generic_endings(
+    tmp_path: Path, instruction: str, method: str, args: dict[str, Any]
+) -> None:
+    await _exercise(
+        tmp_path,
+        instruction,
+        [
+            ("list_projects", {}, {"hasMore": True, "result": [{**PROJECT, "name": "Other"}]}),
+            (method, args, {}),
         ],
     )

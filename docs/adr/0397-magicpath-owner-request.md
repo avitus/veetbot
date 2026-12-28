@@ -32,7 +32,9 @@ cannot authorize a call through the previous account's client.
   Check literal matches before treating a phrase as generic or as an
   object reference. Include both "Me Apollo" and "Apollo" for "Show me
   Apollo". Preserve both readings even when "please" precedes or follows
-  the service name. A qualifier such as "a layout for Apollo" specifies
+  the service name, including punctuation at either boundary. For new
+  reads and drafts these endings require a complete catalog even when
+  the shorter wording appears generic. A qualifier such as "a layout for Apollo" specifies
   a destination. When the owner already identified the PR panel, a
   layout "for pull requests" can describe its contents. Check catalog
   matches first. Do not generalize this to arbitrary matching initials.
