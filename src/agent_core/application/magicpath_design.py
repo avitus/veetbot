@@ -121,7 +121,7 @@ _PROJECT_ID = r"project(?:\s*id)?[\s:#=/]+([0-9]+)"
 _OBJECT_ID = r"(?:component|image|revision) [0-9]+"
 
 
-def _matches(phrase: str, rows: list[dict[str, Any]], endings: tuple[str, ...] = ()) -> set[str]:
+def _readings(phrase: str, endings: tuple[str, ...] = ()) -> tuple[set[str], set[str]]:
     """Keep literal names alongside grammatical readings."""
     names = {phrase}
     for words in _MODIFIERS:
@@ -130,7 +130,28 @@ def _matches(phrase: str, rows: list[dict[str, Any]], endings: tuple[str, ...] =
     names |= {name.removeprefix("project ") for name in names if not name.endswith(" project")}
     names |= {name.removesuffix(" project") for name in names}
     names |= {name + ending for name in names for ending in endings}
+    return names, targets
+
+
+def _matches(phrase: str, rows: list[dict[str, Any]], endings: tuple[str, ...] = ()) -> set[str]:
+    names, targets = _readings(phrase, endings)
     return targets | {row["id"] for row in rows if row["name"].strip().casefold() in names}
+
+
+def _observed_literal(calls: list[ToolInvocation], names: set[str]) -> bool:
+    """Partial evidence can veto a fallback but can never establish a destination."""
+    for call in calls:
+        if call.tool_name in PROJECT_LOOKUPS:
+            rows = _rows(call, "projects")
+        elif call.tool_name == _PREFIX + "get_project":
+            rows = [_result(call)]
+        else:
+            continue
+        for row in rows:
+            name = row.get("name") if isinstance(row, dict) else None
+            if isinstance(name, str) and name.strip().casefold() in names:
+                return True
+    return False
 
 
 def _complete_projects(calls: list[ToolInvocation]) -> list[dict[str, Any]] | None:
@@ -267,25 +288,32 @@ def _destinations(
     subject, endings = _split_endings(stem)
     location = re.fullmatch(r"(.+?) (in|from|of|for|about|on) (.+)", subject)
     if basic_canvas and not location:
-        # "Changes to my project" describes an unnamed destination. Do not
-        # shorten a literal name such as "Road to Avalon" to its final word.
-        detail = re.fullmatch(r"(.+?) (to|within|inside|across|regarding|concerning) (.+)", subject)
+        # A question can end directly in an unnamed reference ("who edited
+        # my project"). Leave any following name in the destination.
+        detail = re.fullmatch(r"(.+?)( )((?:my|our|this|that|the) .+)", subject)
         if detail and _generic_reference(detail[3]):
             location = detail
     generic = _generic_subject(subject, location, context, basic_canvas=basic_canvas)
-    rows = _complete_projects(calls)
-    if rows is None:
-        if generic and (basic_canvas or not endings):
-            return None
-        # Only ID-only instructions can rule out a competing name without a listing.
-        direct = re.fullmatch(rf"(?:{_OBJECT_ID}(?: and {_OBJECT_ID})* in )?{_PROJECT_ID}", subject)
-        return {direct[1]} if direct and not endings else set()
-
+    qualified = bool(endings)
     endings += tuple(
         ending + punctuation[:i]
         for ending in ("", *endings)
         for i in range(1, len(punctuation) + 1)
     )
+    rows = _complete_projects(calls)
+    if rows is None:
+        names, _ = _readings(subject, endings)
+        if location:
+            names.update(_readings(location[1])[0])
+            names.update(_readings(location[3], endings)[0])
+        if _observed_literal(calls, names):
+            return set()
+        if generic and (basic_canvas or not qualified):
+            return None
+        # Only ID-only instructions can rule out a competing name without a listing.
+        direct = re.fullmatch(rf"(?:{_OBJECT_ID}(?: and {_OBJECT_ID})* in )?{_PROJECT_ID}", subject)
+        return {direct[1]} if direct and not qualified else set()
+
     targets = _matches(subject, rows, endings)
     if location:
         # A name preceding the preposition can veto a conflicting destination,

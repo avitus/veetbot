@@ -30,6 +30,8 @@ cannot authorize a call through the previous account's client.
   in an instruction such as "Redesign Apollo in MagicPath." A partial page,
   multiple matches or an unresolved name requires approval. Require a
   matching total or an explicit end of pagination even at the default limit.
+  A literal candidate seen on any partial page or in a project lookup
+  blocks the generic fallback until a complete listing resolves the name.
   Consider the literal name as well as the name without an article or
   trailing "project". If those identify different projects, ask for approval.
   Preserve words inside a name such as "Project Management" and check
@@ -53,7 +55,7 @@ cannot authorize a call through the previous account's client.
   a specified project, new project reads need a project discovered in this
   run. Preserve the earlier basic canvas read when no target was specified,
   including questions about the owner's project activity log, timeline
-  or changes to an unnamed project.
+  or who made changes to an unnamed project.
   Recognize detail nouns and their modifiers. An unknown phrase after
   "my project" can name a project even in lowercase and requires resolution.
   An unscoped search or selection cannot establish a scoped result.

@@ -922,6 +922,9 @@ async def test_generic_prepositional_canvas_lookup(tmp_path: Path) -> None:
         "What is the status of my project?",
         "Show recent changes in my project.",
         "Show changes to my project.",
+        "Show who edited my project.",
+        "Show who last viewed my canvas.",
+        "Who has recently updated my project?",
         "Show the latest updates within my project.",
         "Show revisions made to my canvas.",
         "Show recent project changes in my project.",
@@ -1339,5 +1342,61 @@ async def test_basic_detail_question_cannot_extend_other_permissions(
         [
             ("list_projects", {}, {"result": [{**PROJECT, "id": "456"}]}),
             (method, args, {}),
+        ],
+    )
+
+
+@pytest.mark.parametrize(
+    "target,literal",
+    [
+        ("my project", "My Project"),
+        ("the canvas", "Canvas"),
+        ("component 789", "Component 789"),
+        ("project 456", "Project 456"),
+    ],
+)
+@pytest.mark.parametrize(
+    "method,args",
+    [
+        ("get_canvas_context", {"projectId": "456"}),
+        ("list_project_images", {"projectId": "456"}),
+        ("create_canvas_shapes", {"projectId": "456", "shapes": [SHAPE]}),
+    ],
+)
+async def test_partial_project_evidence_can_veto_but_never_select_a_target(
+    tmp_path: Path, target: str, literal: str, method: str, args: dict[str, Any]
+) -> None:
+    await _exercise(
+        tmp_path,
+        f"Use MagicPath to redesign {target}.",
+        [
+            (
+                "list_projects",
+                {},
+                {
+                    "hasMore": True,
+                    "result": [
+                        {**PROJECT, "name": literal},
+                        {**PROJECT, "id": "456", "name": "Other"},
+                    ],
+                },
+            ),
+            (method, args, {}),
+        ],
+    )
+
+
+async def test_later_page_cannot_erase_a_known_literal_name(tmp_path: Path) -> None:
+    await _exercise(
+        tmp_path,
+        "Use MagicPath to redesign my project.",
+        [
+            ("list_projects", {}, {"hasMore": True, "result": [{**PROJECT, "name": "My Project"}]}),
+            (
+                "list_projects",
+                {"offset": 1},
+                {"hasMore": False, "result": [{**PROJECT, "id": "456", "name": "Other"}]},
+            ),
+            ("create_canvas_shapes", {"projectId": "456", "shapes": [SHAPE]}, {}),
         ],
     )
