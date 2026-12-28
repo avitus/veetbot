@@ -27,7 +27,8 @@ cannot authorize a call through the previous account's client.
   matching total or an explicit end of pagination even at the default limit.
   Consider the literal name as well as the name without an article or
   trailing "project". If those identify different projects, ask for approval.
-  Preserve words inside a name such as "Project Management". An explicit
+  Preserve words inside a name such as "Project Management" and check
+  both readings of a name ending in a phrase such as "in MagicPath". An explicit
   project ID alone or with numeric object IDs needs no name lookup. For
   an ID embedded in prose, require a complete listing to rule out a
   competing literal name. An unresolved or conflicting project reference

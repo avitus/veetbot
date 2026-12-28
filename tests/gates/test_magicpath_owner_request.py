@@ -752,6 +752,10 @@ async def test_ambiguous_full_project_phrases_require_approval(
     [
         ("House of Cards project", "Cards"),
         ("Apollo Project 123", "Unrelated"),
+        ("Apollo in MagicPath", "Apollo"),
+        ("Apollo with MagicPath", "Apollo"),
+        ("Apollo using MagicPath", "Apollo"),
+        ("Apollo on MagicPath", "Apollo"),
     ],
 )
 @pytest.mark.parametrize(
@@ -881,5 +885,33 @@ async def test_generic_prepositional_canvas_lookup(tmp_path: Path) -> None:
         [
             ("get_canvas_context", {"projectId": "123"}, {}),
             ("delete_canvas_shapes", {"projectId": "123", "shapeIds": ["one"]}, {}),
+        ],
+    )
+
+
+@pytest.mark.parametrize(
+    "instruction",
+    ["Show me my project.", "Show me the canvas of my project.", "Show me my MagicPath canvas."],
+)
+async def test_indirect_object_does_not_name_a_canvas_destination(
+    tmp_path: Path, instruction: str
+) -> None:
+    await _exercise(
+        tmp_path,
+        instruction,
+        [
+            ("get_canvas_context", {"projectId": "123"}, {}),
+            ("delete_canvas_shapes", {"projectId": "123", "shapeIds": ["one"]}, {}),
+        ],
+    )
+
+
+async def test_integration_suffix_cannot_hide_a_literal_project_id(tmp_path: Path) -> None:
+    await _exercise(
+        tmp_path,
+        "Use MagicPath to redesign project 123 in MagicPath.",
+        [
+            ("list_projects", {}, {"result": [PROJECT]}),
+            ("create_canvas_shapes", {"projectId": "123", "shapes": [SHAPE]}, {}),
         ],
     )
