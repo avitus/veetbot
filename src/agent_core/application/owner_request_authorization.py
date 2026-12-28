@@ -12,6 +12,7 @@ from agent_core.application.highlight_reel_request import (
     requested_highlight_reel,
 )
 from agent_core.application.job_request_grants import run_allows_job_request_grant
+from agent_core.application.magicpath_design import requested_design_step
 from agent_core.application.magicpath_request_grants import magicpath_login, magicpath_read
 from agent_core.domain.agents import Principal, owned_by
 from agent_core.domain.events import EventEnvelope, NewEvent
@@ -20,6 +21,7 @@ from agent_core.domain.ordinary_message import DirectMessage
 from agent_core.domain.policies import (
     ActionKind,
     AuthorizationTurn,
+    MCPRequestConstraint,
     PolicyDecision,
     PolicyDecisionType,
     ProposedAction,
@@ -322,6 +324,8 @@ class OwnerRequestAuthorizer:
         server = action.target.server_id
         account = self._accounts.get(server or "")
         message = None
+        login: datetime | None = None
+        mcp_request = None
         catalog_lease: AbstractAsyncContextManager[bool] = nullcontext(True)
         reel_source: int | None = None
         method = action.name.removeprefix(f"mcp.{server}.")
@@ -336,10 +340,12 @@ class OwnerRequestAuthorizer:
             action.target.kind == "mcp"
             and server == "magicpath"
             and action.side_effect is SideEffectClass.EXTERNAL_WRITE
-            and magicpath_read(action.name, action.arguments)
-            and self._catalog(run.session_id, action.name)
+            and action.version
+            and self._catalog(run.session_id, action.name) == action.version
         ):
-            operation = "canvas_read"
+            operation = (
+                "canvas_read" if magicpath_read(action.name, action.arguments) else "magicpath"
+            )
         elif (
             account
             and server
@@ -444,8 +450,34 @@ class OwnerRequestAuthorizer:
             ):
                 return refused
             instruction = owner_message_instruction(newest.payload.get("content"))
-            if operation == "canvas_read" and await magicpath_login(uow, principal) is None:
-                return refused
+            if operation in {"canvas_read", "magicpath"}:
+                login = await magicpath_login(uow, principal)
+                if login is None:
+                    return refused
+                if operation == "magicpath":
+                    mcp_request = MCPRequestConstraint(
+                        event_id=newest.id, expires_at=newest.created_at + timedelta(hours=2)
+                    )
+                    if (
+                        newest.sequence != run.seed_event_sequence
+                        or newest.payload.get("trust", "user") != "user"
+                        or login > newest.created_at
+                        or self._now() >= mcp_request.expires_at
+                    ):
+                        return refused
+                if operation == "magicpath" or action.name == "mcp.magicpath.get_canvas_context":
+                    covered = await requested_design_step(
+                        uow,
+                        principal,
+                        action,
+                        newest,
+                        instruction,
+                        turn,
+                        canvas_read=operation == "canvas_read",
+                    )
+                    if covered is None:
+                        return refused
+                    operation = covered
             if operation == "private_table":
                 reel_request = begins_highlight_reel_request(instruction)
                 if reel_request and (
@@ -518,7 +550,7 @@ class OwnerRequestAuthorizer:
                     ):
                         return refused
             reference = str(newest.id)
-            if operation in {"organize", "draft", "send", "highlight_reel"}:
+            if operation in {"organize", "draft", "send", "highlight_reel", "magicpath_draft"}:
                 receipt = await reserve_owner_request_receipt(
                     uow, principal, action, operation, newest.sequence
                 )
@@ -530,4 +562,6 @@ class OwnerRequestAuthorizer:
             reason_code=f"owner.request.{operation}",
             authorization_kind="owner_request",
             authorization_ref=reference,
+            required_mcp_signed_in_at=login,
+            required_mcp_request=mcp_request,
         )

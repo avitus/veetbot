@@ -29,13 +29,22 @@ async def assert_access_tokens_contract(
         await tokens.access_token(TENANT, "missing")
     assert callable(sign_in)
     await sign_in()
-    first = await tokens.access_token(TENANT, "design")
+    first, login = await tokens.access_token_with_sign_in(TENANT, "design")
+    assert login == clock.now()
     assert (await tokens.access_token(TENANT, "design")).reveal() == first.reveal()
     clock.advance(timedelta(seconds=expires_in - 59))
-    refreshed = await tokens.access_token(TENANT, "design")
+    refreshed, original_login = await tokens.access_token_with_sign_in(TENANT, "design")
+    assert original_login == login
     assert refreshed.reveal() != first.reveal()
     forced = await tokens.access_token(TENANT, "design", force_refresh=True)
     assert forced.reveal() not in {first.reveal(), refreshed.reveal()}
+    await sign_in()
+    with pytest.raises(PermissionError):
+        await tokens.access_token_with_sign_in(
+            TENANT, "design", force_refresh=True, expected_sign_in=login
+        )
+    _, replacement_login = await tokens.access_token_with_sign_in(TENANT, "design")
+    assert replacement_login == clock.now()
 
 
 async def test_the_settings_service_is_an_access_token_source() -> None:

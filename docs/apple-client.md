@@ -978,10 +978,13 @@ the collection in semibold, then how many need the owner in faint ink) and the
 appearance toggle, above a hairline. Compact screens put the mailbox collections in horizontal
 filter pills with Important first. Important uses the existing relevance threshold,
 including while searching; Suspected spam lists only uncleared flagged Inbox mail.
-Other mail remains available under Find other mail. Navigation counts cover the
+On iPhone, tap the sidebar button to open Mailboxes for the account picker,
+Other mail, Suspected spam and mailbox status. Update problems also appear
+on the inbox. The magnifier opens search above the four filters. Larger layouts
+keep Find other mail. Navigation counts cover the
 account and search before paging and are omitted when an older server supplies none.
 The canvas references for this navigation are Mac revision `470590720605032448`,
-iPad revision `470590874544406528` and iPhone revision `470590869133742080`, in
+iPad revision `470590874544406528` and iPhone revision `471323187783827456`, in
 MagicPath project `462051782995116032`.
 On the Mac all four Email columns take the width the owner gives them, each
 kept on this Mac and restored at the next launch (MagicPath cozy-evening-6871):
@@ -1006,7 +1009,11 @@ subject, Veetbot's one-line gist, and a short state chip: an attention state
 ("Needs reply", "For your attention", "Check send status") on an amber wash, a
 draft state on teal, and a handled, archived or reported conversation in soft
 ink with no wash. The reason for inclusion is read in the conversation, not the
-row (ADR-0234). The account label appears only when more than one account is
+row (ADR-0234). On iPhone a short amber line marks mail that needs a reply,
+approval or a delivery check. Handling or archiving a thread keeps draft
+warnings visible. If delivery is uncertain, reopen the thread to inspect
+the read-only draft. Routine state chips stay out of the list.
+The account label appears only when more than one account is
 connected. On the Mac the selected row takes the `selected`
 tint with no border; on touch the rows run full width above hairlines. The
 Important / Other mail control is a segmented control on the Mac and filter
@@ -1018,9 +1025,14 @@ Thread detail opens with the subject in the display face and "sender · date"
 under it, with the Archive in Gmail capsule and the thread menu on the line
 above. On a compact iPhone, where the thread is pushed, Archive (as an icon)
 and the thread menu join the back button in a paper navigation bar instead,
-so nothing scrolls beneath the back button. Veetbot's gist sits behind a two-point teal rule with the state line and
-its reason; a single message follows as prose under its sender's line, with
-View in People and Message details kept beside the sender. A forwarded copy below
+so nothing scrolls beneath the back button. Veetbot's gist sits behind a
+two-point teal rule. On iPhone the single sender line opens account, date
+and priority details. For a single message it also reveals the full sender,
+recipients and View in People. A request for a reply keeps its reason beside
+the gist. The message follows directly, with Show original below the text
+when a cleaned version exists. On larger screens the state and reason stay
+beside the gist and the message retains its own sender line.
+A forwarded copy below
 that sender's note folds behind **Show earlier replies**, including the reader's
 `Forwarded from` attribution and dashed `Forwarded message` headers. Its nested
 replies and disclaimers remain available in that expansion. A forward
@@ -1076,7 +1088,10 @@ Refine draft button shows a spinner and "Refining…", with the current
 preparation step beneath it, until the new draft arrives.
 The reading view keeps the reply choices, Reply and Draft with Veetbot
 (Continue reply and Use Veetbot draft once a draft exists), at the bottom edge,
-and Discuss in Chat below the conversation while no reply is open. If Email
+and Discuss in Chat below the conversation while no reply is open on larger
+screens. On iPhone, Discuss in Chat lives in the thread menu. Choose a reply
+to open the editor, even when a draft is ready. Send progress, Undo and
+decisions that need attention remain visible while reading. If Email
 refreshes the same conversation while Draft with Veetbot looks for a saved
 reply, the original press continues. If new mail or a changed draft arrives
 during the lookup, the reader asks you to review the change before drafting.

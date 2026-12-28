@@ -426,19 +426,27 @@ def _active_turn_facts(checkpoint: RunCheckpoint) -> AuthorizationTurn:
         for part in item.content
         if isinstance(part, TextPart)
     )
-    conversation_untrusted = any(
-        (isinstance(item, UserMessage) and item.trust is not TrustLevel.USER)
-        or (
-            isinstance(item, ToolResultItem)
-            and item.trust in {TrustLevel.EXTERNAL_UNTRUSTED, TrustLevel.KNOWLEDGE}
-        )
-        for item in checkpoint.conversation
+    first_untrusted = next(
+        (
+            index
+            for index, item in enumerate(checkpoint.conversation)
+            if (isinstance(item, UserMessage) and item.trust is not TrustLevel.USER)
+            or (
+                isinstance(item, ToolResultItem)
+                and item.trust in {TrustLevel.EXTERNAL_UNTRUSTED, TrustLevel.KNOWLEDGE}
+            )
+        ),
+        None,
     )
     return AuthorizationTurn(
         newest_user_trust=newest_user_trust,
         tool_names=frozenset(names),
         owner_texts=owner_texts,
-        conversation_untrusted=conversation_untrusted,
+        conversation_untrusted=first_untrusted is not None,
+        earlier_turn_untrusted=first_untrusted is not None
+        and any(
+            isinstance(item, UserMessage) for item in checkpoint.conversation[first_untrusted + 1 :]
+        ),
         conversation_has_user_attachments=any(
             isinstance(item, UserMessage)
             and any(
@@ -2049,8 +2057,17 @@ class ToolPipeline:
             required_mcp_catalog_hash=(
                 tool.spec.version
                 if standing_authorization is not None
-                and standing_authorization.reason_code == "owner.request.highlight_reel"
+                and (
+                    standing_authorization.reason_code == "owner.request.highlight_reel"
+                    or standing_authorization.required_mcp_signed_in_at is not None
+                )
                 else None
+            ),
+            required_mcp_signed_in_at=(
+                standing_authorization.required_mcp_signed_in_at if standing_authorization else None
+            ),
+            required_mcp_request=(
+                standing_authorization.required_mcp_request if standing_authorization else None
             ),
             request_approval_id=_job_request_approval_id(standing_authorization),
             owner_call_seed_sequence=owner_call_seed,

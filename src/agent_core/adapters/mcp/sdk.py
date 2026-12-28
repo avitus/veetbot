@@ -10,8 +10,9 @@ import hmac
 import json
 import shlex
 import threading
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Coroutine
 from contextlib import AsyncExitStack, asynccontextmanager
+from copy import deepcopy
 from types import TracebackType
 from typing import Any, NamedTuple, Self
 from urllib.parse import urlsplit
@@ -529,10 +530,21 @@ class SDKMCPClient:
                 raise
             raise self._request_failure(exc, shutdown) from exc
 
-    async def call_tool(self, name: str, arguments: dict[str, Any]) -> MCPCallResult:
-        shutdown = self._shutdown
+    def call_tool(self, name: str, arguments: dict[str, Any]) -> Coroutine[Any, Any, MCPCallResult]:
+        """Accept the exact connection and payload now. Defer all I/O until awaited."""
+        return self._send_tool(self._connected(), self._shutdown, name, deepcopy(arguments))
+
+    async def _send_tool(
+        self,
+        client: Client,
+        shutdown: asyncio.Future[_ExitArguments] | None,
+        name: str,
+        arguments: dict[str, Any],
+    ) -> MCPCallResult:
+        if client is not self._client or shutdown is not self._shutdown:
+            raise MCPTransportError
         try:
-            result = await self._connected().call_tool(name, arguments)
+            result = await client.call_tool(name, arguments)
             structured = getattr(result, "structured_content", None)
             return MCPCallResult(
                 content=_text_content(result),

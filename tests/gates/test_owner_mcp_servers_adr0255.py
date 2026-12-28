@@ -465,6 +465,63 @@ async def test_access_changes_reclassify_and_removal_is_idempotent() -> None:
 # Signing in
 
 
+class _RotatingRegistration(FakeGateway):
+    async def register(
+        self, metadata: MCPAuthorizationMetadata, redirect_uri: str
+    ) -> MCPClientRegistration:
+        registration = await super().register(metadata, redirect_uri)
+        if self.calls.count(("register", redirect_uri)) == 1:
+            return registration
+        return MCPClientRegistration(client_id="replacement", auth_method="none")
+
+
+@pytest.mark.parametrize("minutes", [0, 11])
+async def test_retry_after_no_callback_replaces_a_stale_client(minutes: int) -> None:
+    """MagicPath refused the saved client in the browser, before any callback."""
+    clock = FixedClock(NOW)
+    gateway = _RotatingRegistration(refresh_error=MCPGrantRejectedError())
+    async with (
+        _composition(gateway=gateway, clock=clock) as composition,
+        _client(composition) as client,
+    ):
+        service = composition.services.mcp_servers
+        assert service is not None
+        await client.post("/v1/mcp-servers", json=_add("magicpath"))
+        await _signed_in(client, "magicpath")
+        with pytest.raises(PermissionError):
+            await service.access_token(TENANT, "magicpath", force_refresh=True)
+        first = await service.begin_sign_in(composition.principal, "magicpath")
+        stale = parse_qs(urlsplit(first.authorization_url).query)
+        assert stale["client_id"] == ["client-1"]
+        clock.advance(timedelta(minutes=minutes))
+        retry = await service.begin_sign_in(composition.principal, "magicpath")
+        fresh = parse_qs(urlsplit(retry.authorization_url).query)
+        assert fresh["client_id"] == ["replacement"]
+        assert fresh["code_challenge"] != stale["code_challenge"]
+        assert await service.complete_sign_in(stale["state"][0], "old", None) == (None, "expired")
+        assert await service.complete_sign_in(fresh["state"][0], "new", None) == (
+            "magicpath",
+            "signed_in",
+        )
+        assert gateway.calls[-1][1][3] == MCPClientRegistration(
+            client_id="replacement", auth_method="none"
+        )
+        assert (await service.access_token(TENANT, "magicpath")).reveal() == "access-1"
+
+
+async def test_retry_keeps_the_registration_while_signed_in() -> None:
+    gateway = _RotatingRegistration()
+    async with _composition(gateway=gateway) as composition, _client(composition) as client:
+        await client.post("/v1/mcp-servers", json=_add())
+        await _signed_in(client)
+        for _ in range(2):
+            started = await client.post("/v1/mcp-servers/docs/sign-in")
+            assert parse_qs(urlsplit(started.json()["authorization_url"]).query)["client_id"] == [
+                "client-1"
+            ]
+        assert gateway.calls.count(("register", CALLBACK)) == 1
+
+
 async def test_sign_in_registers_once_and_the_callback_stores_sealed_tokens() -> None:
     gateway = FakeGateway()
     async with _composition(gateway=gateway) as composition, _client(composition) as client:
@@ -619,10 +676,13 @@ def _remote(name: str, description: str = "Read a design.") -> MCPRemoteTool:
     )
 
 
-@pytest.mark.parametrize("withdraw", [False, True])
+@pytest.mark.parametrize("withdraw", [None, "access", "login", "message", "expiry"])
 async def test_a_refused_call_forces_one_refresh_and_rechecks_access(
-    withdraw: bool, monkeypatch: pytest.MonkeyPatch
+    withdraw: str | None, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    from agent_core.domain.events import NewEvent
+    from agent_core.domain.policies import MCPRequestConstraint
+
     script = ScriptedMCPServer(
         name="docs",
         discovery=MCPDiscovery(tools=(_remote("get_design"),)),
@@ -633,8 +693,9 @@ async def test_a_refused_call_forces_one_refresh_and_rechecks_access(
     )
     factory = ScriptedMCPClientFactory({"docs": script})
     gateway = FakeGateway()
+    clock = FixedClock(NOW)
     async with (
-        _composition(gateway=gateway, mcp_client_factory=factory) as composition,
+        _composition(gateway=gateway, mcp_client_factory=factory, clock=clock) as composition,
         _client(composition) as client,
     ):
         await client.post("/v1/mcp-servers", json=_add(access="read_only"))
@@ -645,14 +706,42 @@ async def test_a_refused_call_forces_one_refresh_and_rechecks_access(
         assert stored is not None
         spec = map_discovered_tools(stored, script.discovery.tools).accepted[0].spec
         context = replace(tool_context(), session_id=session_id, tenant_id=TENANT)
+        if withdraw in {"message", "expiry"}:
+            message = NewEvent(
+                session_id=session_id,
+                run_id=None,
+                actor_type="principal",
+                actor_id=composition.principal.principal_id,
+                event_type="user.message.created",
+                payload={"content": "Inspect the design."},
+            )
+            async with composition.uow_factory() as uow:
+                seed = await uow.events.append(message)
+            context = replace(
+                context,
+                principal=composition.principal,
+                required_mcp_request=MCPRequestConstraint(
+                    event_id=seed.id, expires_at=clock.now() + timedelta(hours=2)
+                ),
+            )
         transport = factory.created[0]
         reauthenticate = transport.reauthenticate
 
         async def refresh(credential: Any, environment: dict[str, str]) -> bool:
             changed = await reauthenticate(credential, environment)
-            if withdraw:
+            if withdraw == "access":
                 response = await client.patch("/v1/mcp-servers/docs", json={"access": "changes"})
                 assert response.is_success
+            elif withdraw == "login":
+                clock.advance(timedelta(seconds=1))
+                await _signed_in(client)
+            elif withdraw == "message":
+                async with composition.uow_factory() as uow:
+                    await uow.events.append(
+                        message.model_copy(update={"payload": {"content": "Stop."}})
+                    )
+            elif withdraw == "expiry":
+                clock.advance(timedelta(hours=2))
             return changed
 
         monkeypatch.setattr(transport, "reauthenticate", refresh)
@@ -944,6 +1033,31 @@ class _HeldRegistration(FakeGateway):
         return await super().register(metadata, redirect_uri)
 
 
+async def test_registration_retry_cannot_replace_a_sign_in_that_just_completed() -> None:
+    gateway = _HeldRegistration()
+    gateway.release.set()
+    async with _composition(gateway=gateway) as composition, _client(composition) as client:
+        await client.post("/v1/mcp-servers", json=_add())
+        service = composition.services.mcp_servers
+        assert service is not None
+        first = await service.begin_sign_in(composition.principal, "docs")
+        state = parse_qs(urlsplit(first.authorization_url).query)["state"][0]
+        gateway.registering.clear()
+        gateway.release.clear()
+        retry = asyncio.create_task(service.begin_sign_in(composition.principal, "docs"))
+        try:
+            await asyncio.wait_for(gateway.registering.wait(), timeout=5)
+            assert await service.complete_sign_in(state, "code", None) == ("docs", "signed_in")
+        finally:
+            gateway.release.set()
+        with pytest.raises(MCPServerUnavailableError):
+            await retry
+        assert (await service.access_token(TENANT, "docs")).reveal() == "access-1"
+        async with composition.uow_factory() as uow:
+            saved = await uow.mcp_servers.get_authorization(TENANT, "docs")
+        assert saved is not None and saved.pending_state_hash is None
+
+
 async def test_starting_a_sign_in_keeps_a_token_rotated_while_it_registered() -> None:
     """PR 201 review: begin_sign_in must not write back a refresh token already spent."""
     gateway = FakeGateway()
@@ -1174,3 +1288,34 @@ async def test_signing_out_during_a_callback_exchange_stores_no_tokens(
             await service.access_token(TENANT, "docs")
     assert outcome == ("docs", "failed")
     assert listed.json()["servers"][0]["status"] == "sign_in_required"
+
+
+@pytest.mark.parametrize("reconnect", [False, True])
+async def test_replacing_magicpath_login_blocks_cross_account_dispatch(reconnect: bool) -> None:
+    clock = FixedClock(NOW)
+    script = _magicpath(ScriptedMCPResponse(name="get_selection"))
+    factory = ScriptedMCPClientFactory({"magicpath": script})
+    async with _composition(
+        gateway=_magicpath_gateway(), mcp_client_factory=factory, clock=clock
+    ) as app:
+        await _add_and_sign_in(app, MCPServerAccess.CHANGES)
+        session = await app.sessions.create()
+        await app.mcp.prepare(session, app.principal)
+        stored = await _stored(app, "magicpath")
+        assert stored is not None
+        report = map_discovered_tools(stored, script.discovery.tools)
+        spec = next(t.spec for t in report.accepted if t.remote_name == "get_selection")
+        if reconnect:
+            await app.mcp.release_session_transports(session)
+        clock.advance(timedelta(seconds=1))
+        await _add_and_sign_in(app, MCPServerAccess.CHANGES)
+        # A retained client predates admission. A lazy reconnect can postdate it.
+        context = replace(
+            tool_context(),
+            session_id=session,
+            tenant_id=TENANT,
+            required_mcp_signed_in_at=NOW if reconnect else clock.now(),
+        )
+        result = await app.mcp.call_tool(context, spec, "get_selection", {"id": "a"})
+        assert sum(client.call_count for client in factory.created) == 0
+        assert result.failure and result.failure.reason_code == "tool.withdrawn"

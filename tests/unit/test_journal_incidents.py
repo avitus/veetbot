@@ -62,6 +62,64 @@ async def test_no_matching_journal_entries_is_a_successful_observation(
     assert await read_journal("local", 24) == ([], False)
 
 
+@pytest.mark.parametrize("burst", ["count", "bytes", "failure", "bytes_status", "bytes_stderr"])
+async def test_service_burst_cannot_displace_fingerprinted_incidents(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, burst: str
+) -> None:
+    import os
+    import sys
+
+    from agent_core.observability import journal
+
+    run_id = UUID(int=42)
+    common = {"release_id": "20261201-063647-140c296", "tenant_id": "local", "level": "error"}
+    incident = {**common, "run_id": str(run_id), "error_fingerprint": "b" * 64}
+    diagnostic = {**common, "run_id": str(run_id)}
+    service = {
+        **common,
+        "event": "service error",
+        "message": "x" * (1000 if burst.startswith("bytes") else 4),
+    }
+    rows = [
+        service,
+        {**service, "error_fingerprint": "c" * 64},
+        service,
+        diagnostic,
+        incident,
+        incident,
+    ]
+    binary = tmp_path / "journalctl"
+    binary.write_text(
+        f"#!{sys.executable}\n"
+        "import json, re, sys\n"
+        "pattern = sys.argv[sys.argv.index('--grep') + 1]\n"
+        "limit = int(sys.argv[sys.argv.index('--lines') + 1])\n"
+        f"lines = [json.dumps(row) for row in {rows!r}]\n"
+        "selected = [line for line in lines if re.search(pattern, line)][:limit]\n"
+        f"if {burst!r} == 'failure' and 'service error' in selected[0]: sys.exit(2)\n"
+        "for line in selected: print(line)\n"
+        "if 'service error' in selected[0]:\n"
+        f"    if {burst!r} == 'bytes_status': sys.exit(2)\n"
+        f"    if {burst!r} == 'bytes_stderr': print('unavailable', file=sys.stderr)\n"
+    )
+    binary.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{tmp_path}:{os.environ['PATH']}")
+    monkeypatch.setattr(journal, "MAX_RECORDS", 4)
+    if burst.startswith("bytes"):
+        monkeypatch.setattr(journal, "_MAX_BYTES", 900)
+    if burst in {"failure", "bytes_status", "bytes_stderr"}:
+        with pytest.raises(journal.JournalUnavailableError) as error:
+            await journal.read_journal("local", 24)
+        records = error.value.protected
+    else:
+        records, truncated = await journal.read_journal("local", 24)
+        assert truncated and len(records) <= 4
+        if burst == "count":
+            assert journal.service_counts(records) == {"unscoped_error": 2}
+    (finding,) = investigate(records, {run_id: RunStatus.FAILED})
+    assert finding.occurrences == 2 and finding.fingerprint == "b" * 64
+
+
 def test_first_observation_can_request_repair_without_a_recurring_alarm() -> None:
     from agent_core.observability.journal import JournalFailure
 
@@ -125,3 +183,83 @@ def test_replay_identifies_only_the_reviewed_failure_path(
     for change in ({"logger": "other"}, {"event": "other"}, {"error_class": "OtherError"}):
         other = journal_failure(json.dumps({**row, **change}).encode(), "local")
         assert other and other.event == "service_error"
+
+
+@pytest.mark.parametrize(
+    ("logger", "event", "category"),
+    [
+        (
+            "sqlalchemy.pool.impl.AsyncAdaptedQueuePool",
+            "The garbage collector is trying to clean up non-checked-in connection PRIVATE",
+            "pool_checkout_leak",
+        ),
+        ("uvicorn.error", "Cancel 1 running task(s), timeout exceeded", "shutdown_cancellation"),
+        ("agent_core.runtime.worker", "Cockpit branch import sweep failed", "widget_import_failed"),
+        ("agent_core.runtime.worker", "durable_worker_iteration_failed", "worker_iteration_failed"),
+    ],
+)
+def test_unscoped_service_diagnostics_are_separate_and_content_free(
+    logger: str, event: str, category: str
+) -> None:
+    row = {
+        "logger": logger,
+        "event": event,
+        "level": "error",
+        "release_id": "20261224-060618-0eb59ed",
+    }
+    item = journal_failure(json.dumps(row).encode(), "local")
+    assert item and item.run_id is None and item.event == category
+    assert "PRIVATE" not in repr(item)
+    assert not investigate([item, item], {}, minimum_occurrences=1)
+    for change in ({"tenant_id": "foreign"}, {"run_id": "invalid"}, {"level": "warning"}):
+        assert journal_failure(json.dumps({**row, **change}).encode(), "local") is None
+
+
+@pytest.mark.parametrize(
+    ("path", "function", "kind", "causes", "expected"),
+    [
+        ("adapters/execution/service", "_raise_remote", "ExecutionRejected", [], "rejected"),
+        ("adapters/cockpit/builder", "_verdict", "WidgetBuildFailedError", [], "builder"),
+        (
+            "adapters/persistence/projections",
+            "apply",
+            "DBAPIError",
+            ["DBAPIError", "Error", "DeadlockDetectedError"],
+            "deadlock",
+        ),
+        ("adapters/persistence/repositories", "write", "ConflictError", [], "checkpoint"),
+    ],
+)
+def test_first_observation_diagnoses_adapter_failures(
+    path: str, function: str, kind: str, causes: list[str], expected: str
+) -> None:
+    run = UUID(int=43)
+    row = {
+        "tenant_id": "local",
+        "run_id": str(run),
+        "error_class": kind,
+        "error_causes": causes,
+        "release_id": "20261224-060618-0eb59ed",
+        "level": "error",
+        "error_fingerprint": "a" * 64,
+        "event": "tool_execution_failed",
+        "error_frames": [{"file": f"agent_core/{path}.py", "function": function, "line": 120}],
+    }
+    item = journal_failure(json.dumps(row).encode(), "local")
+    assert item
+    (result,) = investigate([item], {run: RunStatus.COMPLETED}, minimum_occurrences=1)
+    assert expected in result.finding.lower()
+
+
+async def test_truncation_does_not_hide_failed_journal_status(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from agent_core.observability import journal
+
+    binary = tmp_path / "journalctl"
+    binary.write_text("#!/bin/sh\nprintf 'one\\ntwo\\n'\nexit 2\n")
+    binary.chmod(0o755)
+    monkeypatch.setenv("PATH", str(tmp_path))
+    monkeypatch.setattr(journal, "MAX_RECORDS", 1)
+    with pytest.raises(journal.JournalUnavailableError):
+        await journal.read_journal("local", 24)

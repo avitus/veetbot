@@ -1,4 +1,4 @@
-"""A reviewed key must distinguish every row in one complete extraction."""
+"""Reviewed field constraints apply to every row in one complete extraction."""
 
 from copy import deepcopy
 from typing import Any
@@ -27,6 +27,77 @@ FIELDS = [
     {"name": "id", "column": 0, "type": "number"},
     {"name": "note", "column": 2, "type": "string", "required": False},
 ]
+ACCOUNT = {**FIELDS[0], "value": "A"}
+
+
+def test_all_rows_match_binds_only_reviewed_values() -> None:
+    document = deepcopy(CATALOG["recipes"][0])
+    step: dict[str, Any] = {**EXTRACT, "fields": FIELDS}
+    document["steps"].insert(1, step)
+
+    def digest() -> str:
+        return _definition(BrowserWorkflowRecipe.model_validate(document))
+
+    legacy = digest()
+    step["all_rows_match"] = None
+    assert digest() == legacy
+    step["all_rows_match"] = [ACCOUNT]
+    account_a = digest()
+    step["all_rows_match"] = [{**ACCOUNT, "value": "B"}]
+    assert len({legacy, account_a, digest()}) == 3
+
+
+@pytest.mark.parametrize(
+    "constraint",
+    [
+        [],
+        (ACCOUNT,),
+        ACCOUNT,
+        [ACCOUNT, ACCOUNT],
+        [ACCOUNT] * 9,
+        [{**ACCOUNT, "name": "unknown"}],
+        [{**ACCOUNT, "column": 0}],
+        [{**ACCOUNT, "type": "integer", "value": 1}],
+        [{**ACCOUNT, "value": 1}],
+        [{**ACCOUNT, "value": ""}],
+        [{**ACCOUNT, "value": "x" * 257}],
+        [{**ACCOUNT, "selector": "td"}],
+        [{**FIELDS[2], "required": True, "value": "note"}],
+        [{**FIELDS[1], "value": True}],
+    ],
+)
+def test_all_rows_match_requires_a_typed_subset_of_required_fields(constraint: Any) -> None:
+    with pytest.raises(ValidationError):
+        BrowserWorkflowStep.model_validate(
+            {**EXTRACT, "fields": FIELDS, "all_rows_match": constraint}
+        )
+
+
+@pytest.mark.parametrize("mode", ["empty", "duplicate", "expected", "failure", "readiness"])
+def test_all_rows_match_rejects_incompatible_requirements(mode: str) -> None:
+    fields = FIELDS[:2]
+    step: dict[str, Any] = {**EXTRACT, "fields": fields}
+    other = [{**ACCOUNT, "value": "B"}, {**FIELDS[1], "value": 1}]
+    if mode == "empty":
+        step["maximum_rows"] = 0
+    elif mode == "duplicate":
+        step["fields"] = [*fields, FIELDS[0]]
+    elif mode == "readiness":
+        step["wait_before_extract"] = {
+            "evidence": {"kind": "row", "collection_kind": "table", "fields": other}
+        }
+        step["recheck_readiness"] = True
+    elif mode == "expected":
+        step["expected_row"] = other
+    else:
+        step.update(
+            expected_row=[ACCOUNT, other[1]],
+            failure_row=other,
+            branches={"satisfied": 2, "failed": 3},
+        )
+    BrowserWorkflowStep.model_validate(step)
+    with pytest.raises(ValidationError):
+        BrowserWorkflowStep.model_validate({**step, "all_rows_match": [ACCOUNT]})
 
 
 def test_distinct_fields_bind_the_recipe_only_when_configured() -> None:
@@ -87,6 +158,8 @@ def test_a_key_cannot_refer_to_an_ambiguous_field_name() -> None:
 def test_distinct_keys_are_extraction_only(step: dict[str, Any]) -> None:
     with pytest.raises(ValidationError, match="workflow step mixes modes"):
         BrowserWorkflowStep.model_validate({**step, "distinct_by": ["id"]})
+    with pytest.raises(ValidationError, match="workflow step mixes modes"):
+        BrowserWorkflowStep.model_validate({**step, "all_rows_match": [ACCOUNT]})
 
 
 @pytest.mark.parametrize(
@@ -110,9 +183,45 @@ def test_distinct_keys_are_extraction_only(step: dict[str, Any]) -> None:
 async def test_only_complete_distinct_values_allow_later_approval(
     monkeypatch: pytest.MonkeyPatch, mode: str, key: list[str] | None, expected: str
 ) -> None:
+    await _check_approval(monkeypatch, mode, expected, {"distinct_by": key})
+
+
+@pytest.mark.parametrize(
+    "mode,expected",
+    [
+        ("same_account", "verified"),
+        ("same_pair", "verified"),
+        ("mixed", "insufficient_evidence"),
+        ("empty", "insufficient_evidence"),
+        ("omitted", "insufficient_evidence"),
+        ("source_limit", "insufficient_evidence"),
+        ("row_limit", "insufficient_evidence"),
+        ("byte_limit", "insufficient_evidence"),
+        ("missing", "unverified"),
+        ("invalid", "unverified"),
+        ("numeric", "verified"),
+        ("second_field", "insufficient_evidence"),
+        ("distinct", "insufficient_evidence"),
+    ],
+)
+async def test_all_rows_match_before_approval(
+    monkeypatch: pytest.MonkeyPatch, mode: str, expected: str
+) -> None:
+    constraints = [ACCOUNT]
+    if mode in {"numeric", "second_field"}:
+        constraints = [{**FIELDS[1], "value": 1}, ACCOUNT]
+    requirements: dict[str, Any] = {"all_rows_match": constraints}
+    if mode == "distinct":
+        requirements["distinct_by"] = ["id"]
+    await _check_approval(monkeypatch, mode, expected, requirements)
+
+
+async def _check_approval(
+    monkeypatch: pytest.MonkeyPatch, mode: str, expected: str, requirements: dict[str, Any]
+) -> None:
     catalog = deepcopy(CATALOG)
     catalog["recipes"][0]["steps"].insert(
-        1, {**EXTRACT, "fields": FIELDS, "distinct_by": key, "require_complete": False}
+        1, {**EXTRACT, "fields": FIELDS, **requirements, "require_complete": False}
     )
     monkeypatch.setattr(
         bootstrap,
@@ -128,9 +237,13 @@ async def test_only_complete_distinct_values_allow_later_approval(
         async def extract(self, request: BrowserExtractionRequest) -> BrowserObservation:
             self.requests.append(request)
             account = "A" if mode in {"same_pair", "same_account"} else "B"
+            if "all_rows_match" in requirements:
+                account = "B" if mode == "mixed" else "A"
             identifier = {
                 "duplicate": "1.0",
                 "same_pair": "1e0",
+                "numeric": "1.0",
+                "distinct": "1e0",
                 "invalid": "bad",
                 "missing": "",
             }.get(mode, "2")

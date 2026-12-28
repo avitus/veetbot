@@ -4,6 +4,7 @@ title: Architecture Decisions
 
 # Architecture decision records
 
+- [ADR-0400. Diagnose service failures and verify repairs at their callers (Proposed)](0400-service-errors-and-repair-coverage.md)
 - [ADR-0332: Email refresh reuses unchanged projections (Accepted)](0332-email-refresh-reuses-unchanged-projections.md)
 - [ADR-0333: Readiness checks before reviewed browser actions (Accepted)](0333-browser-workflow-action-readiness.md)
 - [ADR-0334: Explicit evidence requirements for workflow extraction (Accepted)](0334-browser-workflow-extraction-requirements.md)
@@ -67,6 +68,12 @@ title: Architecture Decisions
 - [ADR-0392. A requested Kindle import covers each new batch (Proposed)](0392-private-kindle-imports.md)
 - [ADR-0393. Remember Kindle sign-in on this device (Proposed)](0393-remember-kindle-sign-in.md)
 - [ADR-0394. Finish approved widget installations after publication (Proposed)](0394-finish-approved-widget-installations.md)
+- [ADR-0395: Recheck the focused region before browser actions (Accepted)](0395-recheck-browser-workflow-regions.md)
+- [ADR-0396. Recover a stale MCP client registration on sign-in retry (Proposed)](0396-retry-mcp-registration.md)
+- [ADR-0397. An explicit MagicPath request covers discovery and private drafts (Proposed)](0397-magicpath-owner-request.md)
+- [ADR-0398. Recheck selected browser branches during extraction (Accepted)](0398-recheck-browser-branches-during-extraction.md)
+- [ADR-0399. Recheck browser destinations during extraction (Accepted)](0399-recheck-browser-destinations-during-extraction.md)
+- [ADR-0401. Require values in every extracted browser row (Accepted)](0401-require-values-in-every-browser-row.md)
 
 ADRs record deliberate architectural decisions. They are canonical Markdown. A
 material architectural change requires a new ADR; requirements in the

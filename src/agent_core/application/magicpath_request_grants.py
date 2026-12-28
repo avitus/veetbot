@@ -183,4 +183,5 @@ class MagicPathRequestGrants:
             reason_code="magicpath.request_grant.authorized",
             authorization_kind="magicpath_request_grant",
             authorization_ref=str(card.id),
+            required_mcp_signed_in_at=None if script else offer.signed_in_at,
         )

@@ -152,7 +152,7 @@ async def read_journal_incidents(
         {
             "tenant": principal.tenant_id,
             "principal": principal.principal_id,
-            "run_ids": list({row.run_id for row in journal}),
+            "run_ids": list({row.run_id for row in journal if row.run_id is not None}),
         },
     )
     return investigate(

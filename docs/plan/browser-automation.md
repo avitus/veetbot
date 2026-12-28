@@ -2547,6 +2547,18 @@ Generation changes restart the unfinished read through
 the existing workflow binding checks. Both calls spend the existing workflow and
 run budgets, and final reporting retains the extraction's bounded coverage.
 
+[ADR-0399](../adr/0399-recheck-browser-destinations-during-extraction.md)
+extends `recheck_destination` to extractions. True requires a reachable
+extraction whose only incoming step is the immediately preceding navigation
+with a postcondition evaluable under ADR-0350. Reject paths that bypass
+that navigation and typed-row destinations. Require the destination in
+the preliminary read before requesting rows and in the returned capture
+before accepting them, including on stale recovery. A declared failure
+stops as `observed_failure`. Missing, clipped, ambiguous or conflicting
+evidence stops as `unverified`. These checks use the existing observations
+and leave readiness and row checks independent. The strict boolean defaults
+to false. Only true changes the definition digest.
+
 [ADR-0382](../adr/0382-browser-workflow-extraction-readiness.md) lets an
 extraction declare `wait_before_extract`. Its existing preliminary read uses
 the reviewed `wait_for` condition, including on a stale retry or restart after
@@ -2621,6 +2633,18 @@ predicates, branches or later actions, including after stale-read recovery.
 No rows are removed. Empty results still follow the minimum count requirement.
 The list binds the reviewed recipe. Omission or null preserves its identity.
 
+[ADR-0401](../adr/0401-require-values-in-every-browser-row.md) lets an
+extraction declare `all_rows_match`. Supply one to eight distinct required
+fields with typed values using the same field format as `expected_row`.
+These may be a subset of the extraction fields, in any order. Each definition
+must match its named field exactly. Reject a zero maximum and conflicting
+expected, failure or rechecked readiness rows. Require a nonempty, complete
+visible collection even when `require_complete` is false. Every row must
+match every specified value. Empty, partial or mismatched results stop as
+`insufficient_evidence` before branching or proposing another action,
+including on stale recovery. Invalid rows remain `unverified`. Omission
+or null preserves recipe identity. Configured values bind the definition.
+
 [ADR-0354](../adr/0354-verify-expected-browser-extraction-rows.md) adds an optional
 extraction-only `expected_row`: one to eight required typed fields with values,
 whose definitions exactly match the extraction fields in order. Collection kind,
@@ -2671,7 +2695,7 @@ changes do. The existing catalog is unchanged and no new site recipe is activate
 This is bounded execution construction, not broader live workflow acceptance.
 
 [ADR-0391](../adr/0391-recheck-browser-branches-before-actions.md) adds the
-action-only strict boolean `recheck_branch`. True requires a reachable action
+strict boolean `recheck_branch` for actions. True requires a reachable action
 whose incoming paths all branch directly from observe steps with predicates
 that can be evaluated in the target window. Typed rows are excluded. Verify
 the checkpointed source, outcome and destination against the recipe. Before
@@ -2682,6 +2706,16 @@ evidence or inconsistent branch record stops as `unverified` without rerouting,
 approval or dispatch. Action preconditions still apply. This adds no calls
 or retries. True binds the definition. Omission and false preserve existing
 behavior and recipe identity.
+
+[ADR-0398](../adr/0398-recheck-browser-branches-during-extraction.md) extends
+`recheck_branch` to extraction steps under the same reachability, evidence
+and definition rules. Recheck the selected outcome in the preliminary read
+before requesting rows and in the capture that returns them before using
+the rows. Repeat both checks on a stale retry. A mismatch stops as
+`unverified` and preserves the incoming branch, even when both alternatives
+lead to this extraction. Readiness and row requirements remain independent.
+Only an accepted extraction can select an outgoing row branch. No additional
+reads or retries are permitted by the flag.
 
 Under [ADR-0315](../adr/0315-bounded-workflow-target-discovery.md), an action
 step with no enabled exact role/name match follows only its current result's
@@ -2716,6 +2750,16 @@ persisted across resumption and generation changes. Once a target is found,
 ordinary approval, fresh revision checks and read-only reconciliation apply.
 The optional field is limited to action steps, changes definition identity when
 present, and preserves legacy digests when omitted. No deployed recipe changes.
+
+[ADR-0395](../adr/0395-recheck-browser-workflow-regions.md) lets an action
+with `target_region` require `recheck_region: true`. Before using any focused
+control window, require exactly one complete region matching the reviewed
+kind and normalized text. Its reference must equal the current
+`focus.region_ref`. The browser binds these by node identity when the root
+is retained. An omitted root, a matching descendant alone or any failed
+recheck stops as `unverified` before continuation or approval. The strict
+boolean defaults to false. Only true changes the recipe digest. The check
+adds no reads and covers discovery through the action proposal.
 
 The shipped catalog includes the reviewed X home-feed briefing below; private
 account definitions remain deployment-owned. Engineering-owned definitions

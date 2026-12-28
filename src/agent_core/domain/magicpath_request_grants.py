@@ -12,6 +12,21 @@ MagicPathToolName = Literal[
     "mcp.magicpath.create_canvas_shapes",
 ]
 MAGICPATH_TOOLS: Final = frozenset(get_args(MagicPathToolName))
+# Exact methods checked against the pinned catalog. This is deliberately
+# separate from the four methods on the earlier request approval card.
+MAGICPATH_OWNER_TOOLS: Final = MAGICPATH_TOOLS | {
+    "mcp.magicpath.search_components",
+    "mcp.magicpath.list_components",
+    "mcp.magicpath.get_project",
+    "mcp.magicpath.list_project_images",
+    "mcp.magicpath.get_component_code_context",
+    "mcp.magicpath.view_component",
+    "mcp.magicpath.view_canvas_image",
+    "mcp.magicpath.get_selection",
+    "mcp.magicpath.start_component_code_session",
+    "mcp.magicpath.submit_component_code",
+    "mcp.magicpath.get_component_build_status",
+}
 PROJECT_LOOKUPS: Final = frozenset(
     {"mcp.magicpath.get_active_projects", "mcp.magicpath.list_projects"}
 )

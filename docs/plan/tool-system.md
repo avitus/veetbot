@@ -1596,17 +1596,25 @@ four things the owner, not the operator, now decides.
   must offer the code flow with `S256` and a registration endpoint, or the
   add fails with `mcp_sign_in_unsupported`; the validated metadata is stored and
   the row's scheme is `oauth2_authorization`.
-- **Sign-in.** Starting a sign-in registers a public client through RFC 7591
-  when none is stored for the current callback, preferring no secret, and
-  stores a single-use state hash and a sealed PKCE verifier for ten minutes.
-  The callback consumes the state before anything else can fail, records it
-  as the attempt being exchanged, exchanges the code with the verifier and
-  the RFC 8707 `resource`, and stores the tokens only if that attempt is
-  still current: a sign-out or removal during the exchange withdraws it. At connect the runtime asks the sealed store for a token; one within
-  sixty seconds of expiry is refreshed under the row's lock, a rotated refresh
-  token replaces the old in the same transaction, and a rejected refresh signs
-  the server out. Step 2 of the ladder above is a forced refresh. A server that
-  is not signed in disconnects with `tool.auth_failed`, and the rest load.
+- **Sign-in.** Register a public client through RFC 7591, preferring no secret,
+  if the callback lacks a registration or a signed-out owner retries after no
+  callback ([ADR-0396](../adr/0396-retry-mcp-registration.md)). Store a single-use
+  state hash and a sealed PKCE verifier for ten minutes. The callback consumes
+  the state first, marks the exchange and trades the code with the verifier
+  and RFC 8707 `resource`. Store tokens only for the current attempt. Removal
+  or sign-out during exchange withdraws it. At connect, the sealed store
+  refreshes a token within sixty seconds of expiry under the row lock and
+  replaces a rotated refresh token in the same transaction. A rejected refresh
+  signs the server out. Step 2 of the ladder forces a refresh. A signed-out
+  server disconnects with `tool.auth_failed`, and the rest load.
+  Read the sign-in timestamp with the token under the same lock. A replacement
+  sign-in withdraws an owner-added server's old client. A refresh must still
+  belong to the client's sign-in. MagicPath calls covered by the owner's
+  request also require the admitting sign-in and catalog at dispatch.
+  For the additional reads and private drafts in ADR-0397, carry the
+  admitting message ID and expiry through execution. Recheck the latest
+  session input, follow-ups and expiry under session admission. Lock the sign-in
+  through synchronous client acceptance. Await transport I/O after commit.
 
 Settings changes reach chats already open. Before every call to an
 owner-added server, in whichever process runs it, the runtime checks the

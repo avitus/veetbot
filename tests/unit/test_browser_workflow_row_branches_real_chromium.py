@@ -52,6 +52,26 @@ from tests.unit.test_config import base_environment
         ("RecheckFailed", True, False, "observed_failure"),
         ("RecheckConflict", True, False, "unverified"),
         ("RecheckShadow", True, False, "unverified"),
+        ("BranchHeld", True, False, "verified"),
+        ("BranchHeld", True, True, "verified"),
+        ("BranchBefore", True, False, "unverified"),
+        ("BranchResult", True, False, "unverified"),
+        ("BranchRetryBefore", True, False, "unverified"),
+        ("BranchRetryResult", True, False, "unverified"),
+        ("BranchRetryHeld", True, False, "verified"),
+        ("DestinationHeld", True, False, "verified"),
+        ("DestinationHeld", True, True, "verified"),
+        ("DestinationBefore", True, False, "observed_failure"),
+        ("DestinationResult", True, False, "observed_failure"),
+        ("DestinationRetryBefore", True, False, "observed_failure"),
+        ("DestinationRetryResult", True, False, "observed_failure"),
+        ("DestinationRetryHeld", True, False, "verified"),
+        ("RowsHeld", True, False, "verified"),
+        ("RowsHeld", True, True, "verified"),
+        ("RowsMixed", True, False, "insufficient_evidence"),
+        ("RowsPartial", True, False, "insufficient_evidence"),
+        ("RowsRetryMixed", True, False, "insufficient_evidence"),
+        ("RowsRetryHeld", True, False, "verified"),
     ],
 )
 async def test_typed_row_branch_skips_or_approves_exactly_one_effect(
@@ -63,11 +83,16 @@ async def test_typed_row_branch_skips_or_approves_exactly_one_effect(
 ) -> None:
     effects: list[bool] = []
     keyed = initial in {"Distinct", "Repeated", "ShadowRepeated", "Partial"}
-    shadow = initial in {"Shadow", "ShadowRepeated", "RecheckShadow"}
+    check_rows = initial.startswith("Rows")
+    branch = initial.startswith("Branch")
+    destination_check = initial.startswith("Destination")
+    guarded = branch or destination_check
+    retry = "Retry" in initial
+    shadow = initial in {"Shadow", "ShadowRepeated", "RecheckShadow"} or retry
     recheck = initial.startswith("Recheck")
-    if recheck:
+    if recheck or guarded:
         items = ["Closed"]
-    elif keyed:
+    elif keyed or check_rows:
         items = ["Closed", "Other"]
         if initial.endswith("Repeated"):
             items.append("Other")
@@ -82,14 +107,19 @@ async def test_typed_row_branch_skips_or_approves_exactly_one_effect(
 
     async def home(request: Request) -> Response:
         del request
+        rows = "".join(f"<tr><td>{item}</td></tr>" for item in items)
+        if check_rows:
+            second = "B" if initial == "RowsMixed" else "A"
+            rows = f"<tr><td>Closed</td><td>A</td></tr><tr><td>Other</td><td>{second}</td></tr>"
         return html(
             '<div id="host"></div><p id="state">Pending</p>'
+            '<p id="account">Account A</p>'
             '<p id="loaded">Loaded</p>'
             '<button id="open">Open activity</button>',
             script="const host = document.querySelector('#host'); const root = "
             + ("host.attachShadow({mode:'open'});" if shadow else "host;")
             + "root.innerHTML = '<table><caption>Report data</caption>"
-            + "".join(f"<tr><td>{item}</td></tr>" for item in items)
+            + rows
             + "</table>';"
             + ("root.querySelector('tr').hidden = true;" if initial == "Hidden" else "")
             + (
@@ -129,9 +159,43 @@ async def test_typed_row_branch_skips_or_approves_exactly_one_effect(
             recipe["steps"][1]["distinct_by"] = ["item"]
             if initial == "Partial":
                 recipe["steps"][1]["row_limit"] = 1
+        if check_rows:
+            extraction = recipe["steps"][1]
+            field = {"name": "account", "column": 1, "type": "string"}
+            required = {**field, "value": "A"}
+            extraction.update(
+                fields=[*extraction["fields"], field],
+                expected_row=[*extraction["expected_row"], required],
+                failure_row=[*extraction["failure_row"], required],
+                all_rows_match=[required],
+                row_limit=1 if initial == "RowsPartial" else 2,
+                retry_stale=retry,
+            )
         recipe["origin"] = site.origin
         recipe["steps"][0]["url"] = site.url("/account")
         recipe["steps"][2]["role"] = "button"
+        account = {
+            "evidence": {"kind": "text", "text": "Account A"},
+            "failure_evidence": {"kind": "text", "text": "Account B"},
+            "timeout_ms": 0,
+        }
+        if destination_check:
+            recipe["steps"][0]["postcondition"] = account
+            recipe["steps"][1].update(recheck_destination=True, retry_stale=retry)
+        if branch:
+            recipe["steps"][1].update(
+                recheck_branch=True,
+                retry_stale=retry,
+                branches={"satisfied": 4, "failed": 3},
+            )
+            recipe["steps"].insert(
+                1,
+                {
+                    "kind": "observe",
+                    "postcondition": account,
+                    "branches": {"satisfied": 2, "failed": 4},
+                },
+            )
         if initial == "Skip":
             from copy import deepcopy
 
@@ -151,6 +215,13 @@ async def test_typed_row_branch_skips_or_approves_exactly_one_effect(
         class Provider(FakeBrowserProvider):
             requests: list[BrowserExtractionRequest]
 
+            async def switch_account(self) -> None:
+                await (
+                    runtime._current_page()
+                    .locator("#account")
+                    .evaluate("node => node.textContent = 'Account B'")
+                )
+
             async def navigate(self, url: str) -> BrowserObservation:
                 self.navigations.append(url)
                 return await runtime.navigate(url)
@@ -158,6 +229,13 @@ async def test_typed_row_branch_skips_or_approves_exactly_one_effect(
             async def observe(self) -> BrowserObservation:
                 self.observation_count += 1
                 result = await runtime.observe()
+                if (
+                    guarded
+                    and initial.endswith("Before")
+                    and not retry
+                    and self.observation_count == 1
+                ):
+                    await self.switch_account()
                 if initial == "Changed":
                     await (
                         runtime._current_page()
@@ -168,6 +246,19 @@ async def test_typed_row_branch_skips_or_approves_exactly_one_effect(
 
             async def extract(self, request: BrowserExtractionRequest) -> BrowserObservation:
                 self.requests.append(request)
+                if retry and len(self.requests) == 1:
+                    if initial.endswith("Before"):
+                        await self.switch_account()
+                    if initial == "RowsRetryMixed":
+                        await (
+                            runtime._current_page()
+                            .locator("tr:last-child td:last-child")
+                            .evaluate("node => node.textContent = 'B'")
+                        )
+                    # Retire the revision to force a real stale extraction.
+                    await runtime.observe()
+                elif guarded and initial.endswith("Result"):
+                    await self.switch_account()
                 if recheck and initial != "RecheckReady":
                     marker = {
                         "RecheckFailed": "Unavailable",
@@ -229,7 +320,18 @@ async def test_typed_row_branch_skips_or_approves_exactly_one_effect(
             )
             run_id = await app.runs.submit("Read my saved report.", session.id)
             approvals = await app.approvals.list_pending(run_id=run_id)
-            needs_action = initial in {"Closed", "Skip", "Distinct", "RecheckReady"}
+            needs_action = initial in {
+                "Closed",
+                "Skip",
+                "Distinct",
+                "RecheckReady",
+                "BranchHeld",
+                "BranchRetryHeld",
+                "DestinationHeld",
+                "DestinationRetryHeld",
+                "RowsHeld",
+                "RowsRetryHeld",
+            }
             assert len(approvals) == int(needs_action)
             assert not effects and not provider.actions
             if needs_action:
@@ -237,13 +339,14 @@ async def test_typed_row_branch_skips_or_approves_exactly_one_effect(
                     paused = await uow.checkpoints.latest(run_id)
                 assert paused is not None
                 state = paused.working_state["browser_workflow"]
-                destination = 3 if initial == "Skip" else 2
+                destination = 3 if initial == "Skip" or branch else 2
                 assert state["last_branch"] == {
-                    "step": 1,
+                    "step": 2 if branch else 1,
                     "status": "satisfied" if initial == "Skip" else "failed",
                     "next_step": destination,
                 }
-                assert state["completed_steps"] == 2 and state["next_step"] == destination
+                assert state["completed_steps"] == 2 + int(branch)
+                assert state["next_step"] == destination
                 await app.approvals.resolve(approvals[0].id, ApprovalResolutionType.APPROVE_ONCE)
             result = await app.runs.wait_terminal(run_id)
             assert result.status is RunStatus.COMPLETED
@@ -252,7 +355,13 @@ async def test_typed_row_branch_skips_or_approves_exactly_one_effect(
             assert checkpoint is not None
             state = checkpoint.working_state["browser_workflow"]
             assert state["status"] == expected
-            if (keyed or recheck) and not needs_action:
+            if destination_check and not needs_action:
+                assert state["completed_steps"] == 1
+                assert "last_branch" not in state
+            if branch and not needs_action:
+                assert state["completed_steps"] == state["next_step"] == 2
+                assert state["last_branch"] == {"step": 1, "status": "satisfied", "next_step": 2}
+            if (keyed or recheck or check_rows) and not needs_action:
                 assert "last_branch" not in state and state["completed_steps"] == 1
             if initial == "Skip":
                 assert state["completed_steps"] == 3 and state["next_step"] == 4
@@ -261,4 +370,6 @@ async def test_typed_row_branch_skips_or_approves_exactly_one_effect(
             assert not any(event.event_type == "run.waiting_for_user" for event in events)
         assert effects == [True] * int(needs_action)
         assert len(provider.actions) == int(needs_action)
-        assert len(provider.requests) == 1
+        assert len(provider.requests) == 1 + int(retry) - int(initial.endswith("Before"))
+        for request in provider.requests:
+            assert request.model_dump().get("verify_evidence", False) is guarded

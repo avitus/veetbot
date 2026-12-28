@@ -238,6 +238,26 @@ _ALERT_CASES = [
         "ops_alert",
         {
             "signal": "incident_repair",
+            "severity": "info",
+            "reason_code": "ops.repair.already_present",
+        },
+        "Fix already on GitHub",
+        "The tested source and regression already match dev-veetbot. No new commit was needed.",
+    ),
+    (
+        "ops_alert",
+        {
+            "signal": "service_error",
+            "severity": "warn",
+            "reason_code": "ops.service.pool_checkout_leak",
+        },
+        "Service error detected",
+        "A database connection was not returned to the pool.",
+    ),
+    (
+        "ops_alert",
+        {
+            "signal": "incident_repair",
             "severity": "warn",
             "reason_code": "ops.repair.branch_blocked",
         },

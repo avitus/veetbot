@@ -17,6 +17,7 @@ from agent_core.domain.browser import (
     browser_origin,
 )
 from agent_core.domain.browser_evidence import (
+    BrowserRegionEvidence,
     BrowserRowEvidence,
     browser_condition_status,
     evidence_status,
@@ -58,12 +59,14 @@ def _definition(recipe: BrowserWorkflowRecipe) -> str:
     defaults = {
         "branches": None,
         "target_region": None,
+        "recheck_region": False,
         "precondition": None,
         "recheck_precondition": False,
         "recheck_branch": False,
         "minimum_rows": 0,
         "maximum_rows": None,
         "distinct_by": None,
+        "all_rows_match": None,
         "require_complete": False,
         "retry_stale": False,
         "wait_before_extract": None,
@@ -85,9 +88,12 @@ def _sufficient_rows(step: BrowserWorkflowStep, extracted: BrowserExtractionResu
     count = len(extracted.rows)
     if count < step.minimum_rows or (step.maximum_rows is not None and count > step.maximum_rows):
         return False
-    # A prefix can prove a minimum, but cannot rule out extra rows or duplicate keys.
+    # A prefix can prove a minimum, but cannot prove a property of every row.
     needs_all = (
-        step.require_complete or step.maximum_rows is not None or step.distinct_by is not None
+        step.require_complete
+        or step.maximum_rows is not None
+        or step.distinct_by is not None
+        or step.all_rows_match is not None
     )
     if needs_all and (
         extracted.omitted_rows
@@ -96,6 +102,17 @@ def _sufficient_rows(step: BrowserWorkflowStep, extracted: BrowserExtractionResu
         or extracted.byte_limit_reached
     ):
         return False
+    if step.all_rows_match is not None:
+        if not count or extracted.fields != step.fields:
+            return False
+        expected = {field.name: field.value for field in step.all_rows_match}
+        if any(
+            cell.value != expected[cell.field]
+            for row in extracted.rows
+            for cell in row.cells
+            if cell.field in expected
+        ):
+            return False
     if step.distinct_by is None:
         return True
     # Cells follow the validated request field order, independent of DOM column order.
@@ -121,7 +138,7 @@ def _readiness_failure(
     *,
     row_scope: BrowserExtractionScope = "main_document",
 ) -> Literal["observed_failure", "unverified"] | None:
-    """Recheck the preliminary wait using only the returned window's evidence."""
+    """Recheck a reviewed condition using only the returned window's evidence."""
     status = browser_condition_status(observed, condition, row_scope=row_scope, projected=True)
     if status == "satisfied":
         return None
@@ -254,6 +271,17 @@ def workflow_observation(result: ToolResultItem | None) -> BrowserObservation | 
             except ValueError:
                 pass
     return None
+
+
+def _matching_region_refs(observed: BrowserObservation, target: BrowserRegionEvidence) -> list[str]:
+    text = " ".join(target.text.split())
+    return [
+        region.ref
+        for region in observed.regions
+        if region.kind == target.region_kind
+        and not region.text_truncated
+        and " ".join(region.text.split()) == text
+    ]
 
 
 def _branch_still_matches(
@@ -647,6 +675,27 @@ class BrowserWorkflowRunner:
                         {"wait_for": _condition(step.postcondition)},
                     )
                     continue
+                target_window = state["phase"] in {"before_region", "before_action"}
+                # Both the revision read and the rows must still belong to the
+                # selected branch, including after a stale extraction retry.
+                if (
+                    step.recheck_branch
+                    and (target_window or step.kind == "extract")
+                    and not _branch_still_matches(
+                        recipe, step_index, state.get("last_branch"), observed
+                    )
+                ):
+                    await self._stop(context, state, "unverified")
+                    return None
+                if step.kind == "extract" and step.recheck_destination:
+                    # Every incoming path passed through this navigation. Its
+                    # condition is independent of the extraction's readiness wait.
+                    condition = recipe.steps[step_index - 1].postcondition
+                    assert condition is not None
+                    failure = _readiness_failure(observed, condition)
+                    if failure is not None:
+                        await self._stop(context, state, failure)
+                        return None
                 if state["phase"] in {"before_ready", "before_extract"}:
                     readiness = (
                         step.precondition
@@ -696,16 +745,6 @@ class BrowserWorkflowRunner:
                         },
                     )
                     continue
-                target_window = state["phase"] in {"before_region", "before_action"}
-                if (
-                    target_window
-                    and step.recheck_branch
-                    and not _branch_still_matches(
-                        recipe, step_index, state.get("last_branch"), observed
-                    )
-                ):
-                    await self._stop(context, state, "unverified")
-                    return None
                 if target_window and destination is not None:
                     asked = next(
                         (
@@ -748,14 +787,7 @@ class BrowserWorkflowRunner:
                         return None
                 if state["phase"] == "before_region":
                     assert step.target_region is not None
-                    regions = [
-                        region
-                        for region in observed.regions
-                        if region.kind == step.target_region.region_kind
-                        and not region.text_truncated
-                        and " ".join(region.text.split())
-                        == " ".join(step.target_region.text.split())
-                    ]
+                    regions = _matching_region_refs(observed, step.target_region)
                     if len(regions) != 1:
                         await self._stop(
                             context, state, "ambiguous_region" if regions else "region_not_observed"
@@ -769,12 +801,19 @@ class BrowserWorkflowRunner:
                     if not await self._read_target_window(
                         context,
                         state,
-                        {"region_ref": regions[0].ref, "expected_revision": observed.revision},
+                        {"region_ref": regions[0], "expected_revision": observed.revision},
                     ):
                         return None
                     continue
                 if state["phase"] == "before_action":
-                    if step.target_region is not None and observed.focus is None:
+                    if step.target_region is not None and (
+                        observed.focus is None
+                        or (
+                            step.recheck_region
+                            and _matching_region_refs(observed, step.target_region)
+                            != [observed.focus.region_ref]
+                        )
+                    ):
                         await self._stop(context, state, "unverified")
                         return None
                     targets = [
@@ -1063,6 +1102,16 @@ class BrowserWorkflowRunner:
             "browser.act",
         }:
             raise ConflictError("browser workflow has unexpected pending work")
+        # Derive this again on resume, including a pending stale retry. Bind the
+        # private provider constraint to this call only, outside tool arguments.
+        state.pop("verify_extraction_call", None)
+        if calls[0].name == "browser.observe" and "extract" in calls[0].arguments:
+            recipe = next(entry for entry in self._catalog.recipes if entry.id == state["id"])
+            current = recipe.steps[state.get("next_step", state["completed_steps"])]
+            if current.kind == "extract" and (
+                current.recheck_branch or current.recheck_destination
+            ):
+                state["verify_extraction_call"] = calls[0].call_id
         context.checkpoint.pending_approval_ids = []
         step = Step(
             run_id=context.run.id,

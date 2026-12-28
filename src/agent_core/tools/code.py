@@ -644,6 +644,8 @@ class CodeProposeTool:
         if proposal and proposal.branch == REPAIR_BRANCH:
             if proposal.commit_sha:
                 message = f"Review commit {proposal.commit_sha} on {REPAIR_BRANCH}."
+                if proposal.last_error == "already_present":
+                    message += " The source and regression already matched. No new commit was made."
                 if proposal.last_error == "branch_changed":
                     message += " The tested files changed after publication."
                 return _read_result(message, body)

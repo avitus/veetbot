@@ -153,11 +153,12 @@ async def run_repair_tick(
             "location": incident.deepest_location or incident.location,
             "controls_passed": result.controls_passed,
             "status": result.status,
+            "diagnosis": result.diagnosis or incident.finding,
             "test_sha256": result.test_sha256,
             "controls": result.controls,
         }
         if result.files is not None:
-            if isinstance(inspected, RepairInputs) and inspected.replay:
+            if isinstance(inspected, RepairInputs) and (inspected.replay or inspected.boundary):
                 receipt["repair_path"] = inspected.path
             draft = CodeDraft(
                 id=ids.new_id(),
@@ -279,6 +280,8 @@ async def review_repair_case(
             f"{case_id}  {receipt['status']}  {receipt['release_id']}",
             f"{receipt.get('error_class', 'Error')} at {location}",
         ]
+        if receipt.get("diagnosis"):
+            report.append(receipt["diagnosis"])
         if close_at is not None and "slug" not in receipt:
             raise ConflictError("This case has no pending publication.")
         if "slug" in receipt:
@@ -375,7 +378,9 @@ async def review_repair_case(
                     raise ConflictError("This repair already has a publication outcome.")
                 if sha := settled.payload.get("commit_sha"):
                     report.append(f"GitHub {REPAIR_BRANCH} commit {sha}")
-                if settled.payload["reason"] == "branch_changed":
+                if settled.payload["reason"] == "already_present":
+                    report.append("Source and regression already matched. No new commit was made.")
+                elif settled.payload["reason"] == "branch_changed":
                     report.append("The tested files changed after publication.")
                 elif not sha:
                     report.append(f"GitHub publication: {settled.payload['reason']}")

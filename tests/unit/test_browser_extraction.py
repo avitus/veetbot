@@ -55,6 +55,7 @@ async def test_legacy_provider_refuses_extraction_instead_of_silently_observing(
         "profile",
         "mixed",
         "bool_index",
+        "verify_evidence",
         "large_rows",
         "duplicate",
         "empty",
@@ -70,6 +71,8 @@ async def test_invalid_extraction_is_refused_before_binding(change: str) -> None
         arguments["after"] = "old-ref"
     elif change == "bool_index":
         arguments["extract"]["index"] = True
+    elif change == "verify_evidence":
+        arguments["extract"]["verify_evidence"] = True
     elif change == "large_rows":
         arguments["extract"]["row_limit"] = 51
     elif change == "duplicate":

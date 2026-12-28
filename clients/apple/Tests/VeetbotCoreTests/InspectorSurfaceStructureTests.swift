@@ -145,15 +145,19 @@ import Testing
         // Without a panel (iPhone, iPad) the thread still describes itself.
         #expect(mode.contains("private var describesInline: Bool { inspectorReveal == nil }"))
         #expect(mode.contains("if describesInline {\n                                EmailGistBlock("))
-        #expect(mode.contains("if describesInline {\n                    Label(model.accountDescription(for: thread.accountID)"))
-        #expect(mode.contains("EmailArchiveStatus(model: model, thread: thread, showsAvailability: describesInline)"))
+        #expect(mode.contains("if describesInline {\n                        Label(model.accountDescription(for: thread.accountID)"))
+        #expect(mode.contains("showsAvailability: describesInline && (!actionsInNavigationBar || showingDetails)"))
+        #expect(mode.contains("if showingDetails {\n                Text(model.accountDescription(for: thread.accountID))"))
         #expect(mode.contains("if describesInline {\n                // Bulk mail only"))
         #expect(mode.contains("if describesInline {\n                EmailSpamControls(model: model, thread: thread)"))
-        #expect(mode.contains("if describesInline {\n                        Button {\n                            peopleLookup ="))
+        #expect(mode.contains("if describesInline {\n                            peopleButton(message)"))
+        #expect(mode.contains("recipients(message)\n                    peopleButton(message)"))
+        #expect(mode.contains("peopleLookup = .correspondent(message.sender, at: message.sentAt)"))
         // On the Mac the sender's name, one attachment line and the panel's
         // Show original stand in for them.
         #expect(mode.contains("inspectorReveal.attachments()"))
-        #expect(mode.contains("EmailReadingView(message: message, showsOriginal: inspectorReveal?.showsOriginal)"))
+        #expect(mode.contains("EmailReadingView(message: message, showsOriginal: inspectorReveal?.showsOriginal,"))
+        #expect(mode.contains("compact: actionsInNavigationBar)"))
         #expect(!mode.contains("inspectorReveal.sender("))
     }
 
@@ -173,7 +177,7 @@ import Testing
         #expect(root.contains("inspector.mailboxSidebarShown()"))
         #expect(root.contains("sidebarVisibility = previous"))
         #expect(!root.contains("MailboxSidebarFold"))
-        #expect(mode.contains("ViewThatFits(in: .horizontal) {\n                        HStack(alignment: .firstTextBaseline, spacing: 8) {"))
+        #expect(mode.contains("ViewThatFits(in: .horizontal) {\n                            HStack(alignment: .firstTextBaseline, spacing: 8) {"))
     }
 
     @Test

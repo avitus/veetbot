@@ -174,6 +174,19 @@ def configure_logging(
 
     def classify_pool_termination(record: logging.LogRecord) -> logging.LogRecord:
         if (
+            record.name == "sqlalchemy.pool.impl.AsyncAdaptedQueuePool"
+            and record.levelno == logging.ERROR
+            and isinstance(record.msg, str)
+            and record.msg.startswith(
+                "The garbage collector is trying to clean up non-checked-in connection"
+            )
+        ):
+            replacement = logging.makeLogRecord(vars(record))
+            vars(replacement).pop("message", None)
+            replacement.msg = "database_connection_not_returned"
+            replacement.args = ()
+            return replacement
+        if (
             record.name != "sqlalchemy.pool.impl.AsyncAdaptedQueuePool"
             or record.levelno != logging.ERROR
             or record.msg != "Exception terminating connection %r"
@@ -183,6 +196,7 @@ def configure_logging(
         import asyncio
 
         replacement = logging.makeLogRecord(vars(record))
+        vars(replacement).pop("message", None)
         replacement.msg = "Exception terminating connection"
         replacement.args = ()
         vars(replacement).pop("termination_adapter", None)

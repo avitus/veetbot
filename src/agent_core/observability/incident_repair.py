@@ -14,6 +14,12 @@ from uuid import UUID
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from agent_core.domain.code import CodeCheck, CodeCheckKind, CodeCheckResult
+from agent_core.observability.boundary_repair import (
+    BOUNDARIES,
+    Boundary,
+    checkpoint_patch,
+    insert_handler,
+)
 from agent_core.observability.journal import JournalIncident
 from agent_core.ports.code import (
     CodeChecker,
@@ -67,6 +73,7 @@ class RepairResult:
     test_sha256: str | None = None
     controls: str | None = None
     controls_passed: int = 0
+    diagnosis: str = ""
 
 
 def _regression(source: str, module: str) -> bool:
@@ -340,6 +347,41 @@ class RepairInputs:
     controls: str
     examples: str
     replay: ReviewedReplay | None = None
+    boundary: Boundary | None = None
+
+
+async def _diagnose(incident: JournalIncident, tree: SourceTree) -> RepairResult:
+    """Locate the failing operation without sending unsupported code to a model."""
+    path, _, number = (incident.deepest_location or incident.location or "").rpartition(":")
+    diagnosis = incident.finding
+    if re.fullmatch(
+        r"agent_core/(?:[a-zA-Z_][a-zA-Z0-9_]*/)*[a-zA-Z_][a-zA-Z0-9_]*\.py", path
+    ) and re.fullmatch(r"[1-9][0-9]{0,6}", number):
+        try:
+            source = await tree.read_text("src/" + path)
+            if len(source) <= 256000:
+                statements = [
+                    node
+                    for node in ast.walk(ast.parse(source))
+                    if isinstance(node, ast.stmt)
+                    and node.lineno <= int(number) <= (node.end_lineno or node.lineno)
+                ]
+                functions = [
+                    n for n in statements if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))
+                ]
+                if functions:
+                    function = max(functions, key=lambda node: node.lineno)
+                    statement = max(statements, key=lambda node: node.lineno)
+                    operation = (
+                        "raised explicitly" if isinstance(statement, ast.Raise) else "observed"
+                    )
+                    diagnosis += f" {incident.error_class} was {operation} in {function.name}."
+        except (ValueError, OSError, SyntaxError, RecursionError):
+            pass
+    if len(incident.causes) > 1:
+        diagnosis += " Cause chain " + " → ".join(incident.causes) + "."
+    diagnosis += " No matching offline repair was established for this release."
+    return RepairResult("needs_investigation", diagnosis=diagnosis.strip())
 
 
 async def inspect_repair_inputs(
@@ -349,6 +391,19 @@ async def inspect_repair_inputs(
     path, _, line = location.rpartition(":")
     if tree.release_id != incident.release_id:
         return RepairResult("needs_investigation")
+    if boundary := BOUNDARIES.get(incident.event):
+        if path != boundary.origin:
+            return RepairResult("needs_investigation")
+        try:
+            origin = await tree.read_text("src/" + path)
+            source = await tree.read_text("src/" + boundary.target)
+            await tree.read_text(boundary.suite)
+            anchor = boundary.locate(incident, origin, source)
+        except (OSError, ValueError, SyntaxError):
+            return RepairResult("insufficient_evidence")
+        if anchor is None:
+            return await _diagnose(incident, tree)
+        return RepairInputs(boundary.target, anchor, source, boundary.suite, "", boundary=boundary)
     replay = _REPLAYS.get(incident.event)
     if replay:
         if incident.causes != replay.causes or incident.error_class != replay.causes[0]:
@@ -375,10 +430,10 @@ async def inspect_repair_inputs(
         anchor = source.count("\n", 0, source.index(patch.old)) + 1
         return RepairInputs(replay.target, anchor, source, replay.controls, "", replay)
     if not line.isdecimal() or incident.error_class not in ERRORS:
-        return RepairResult("needs_investigation")
+        return await _diagnose(incident, tree)
     component = await _component(tree, path)
     if component is None:
-        return RepairResult("needs_investigation")
+        return await _diagnose(incident, tree)
     source, controls, examples = component
     if len(source) > 64000 or int(line) not in range(1, len(source.splitlines()) + 1):
         return RepairResult("insufficient_evidence")
@@ -422,6 +477,8 @@ async def prepare_incident_repair(
             check=CodeCheck(kind=CodeCheckKind.PYTEST, targets=(selected,)),
         )
 
+    if inspected.boundary:
+        return await _repair_boundary(incident, inspected, generate, check, test_path)
     if inspected.replay:
         test, patch = inspected.replay.load()
         files: dict[str, str | None] = {test_path: test}
@@ -498,3 +555,102 @@ async def prepare_incident_repair(
     if not count:
         return reproduced
     return RepairResult("ready_for_review", files, digest, controls, count)
+
+
+async def _repair_boundary(
+    incident: JournalIncident,
+    inputs: RepairInputs,
+    generate: Generate,
+    check: Callable[[dict[str, str | None], str], Awaitable[CodeCheckResult]],
+    test_path: str,
+) -> RepairResult:
+    boundary = inputs.boundary
+    assert boundary
+    checkpoint = boundary.probe == "checkpoint"
+    context = _function_context(inputs.source, inputs.line)
+    if not context:
+        return RepairResult("insufficient_evidence")
+    excerpt = "\n".join(inputs.source.splitlines()[context[1] - 1 : context[2]])
+    evidence = {
+        "failure": incident.error_class,
+        "origin": incident.deepest_location,
+        "handler": excerpt[:16000],
+        "diagnosis": incident.finding,
+        "reason_code": boundary.reason,
+        "retryable": boundary.retryable,
+        "probe": boundary.harness(),
+    }
+    test: str | None
+    if checkpoint:
+        test = boundary.harness()
+    else:
+        response = await generate(
+            'Diagnose the failure and write only the new async pytest as JSON {"test":"..."}. '
+            "Use async def test_incident_regression() -> None: with result = await probe(literal). "
+            "Choose a valid short synthetic argument to exercise the incident. For a "
+            "builder use an integer exit code above 1. "
+            "Use exactly four assertions in order: result.ok is False, result.failure is not None, "
+            "result.failure.reason_code == the specified string, "
+            "result.failure.retryable is the specified boolean. "
+            "No imports, decorators or extra code. If unsupported return {}.",
+            json.dumps(evidence),
+        )
+        try:
+            test = boundary.test(Regression.model_validate_json(response).test)
+        except (ValueError, SyntaxError):
+            return RepairResult("insufficient_evidence")
+        if not test:
+            return RepairResult("insufficient_evidence")
+    files: dict[str, str | None] = {test_path: test}
+    red = await check(files, test_path)
+    location = re.escape("src/" + str(incident.deepest_location))
+    expected = (
+        r"^E +Failed: attempted finalization without loading the durable checkpoint$"
+        if checkpoint
+        else rf"^{location}: {incident.error_class}$"
+    )
+    if (
+        red.passed
+        or red.timed_out
+        or red.exit_code != 1
+        or not re.search(expected, red.output, re.M)
+        or not re.search(
+            rf"^FAILED {re.escape(test_path)}::test_incident_regression(?: - .*|)$",
+            red.output,
+            re.M,
+        )
+        or not re.search(r"(?m)^1 failed(?:, \d+ warnings?)? in [^\n]+\Z", red.output.rstrip())
+    ):
+        return RepairResult("not_reproduced")
+    digest = hashlib.sha256(test.encode()).hexdigest()
+    reproduced = RepairResult("fix_unverified", dict(files), digest)
+    if checkpoint:
+        updated = checkpoint_patch(inputs.source)
+    else:
+        response = await generate(
+            "The regression reproduced the reported exception. Write the typed failure return "
+            'for a new except clause, as JSON {"statement":"return ToolResult(...)"}. '
+            "Use exactly ToolResult(ok=False, content=[], "
+            "failure=ToolFailure(kind=ToolFailureKind.UPSTREAM_ERROR, "
+            "reason_code=the specified literal, detail=a short actionable plain English "
+            "string using only letters, spaces and punctuation comma period or hyphen, "
+            "retryable=the specified boolean)). Do not suggest redispatching a rejected operation. "
+            "No exception text, credentials, or other code.",
+            json.dumps({**evidence, "regression": test}),
+        )
+        try:
+            statement = boundary.handler(json.loads(response)["statement"])
+            if not statement:
+                return reproduced
+            updated = insert_handler(inputs.source, inputs.line, boundary, statement)
+        except (KeyError, TypeError, ValueError, SyntaxError):
+            return reproduced
+    if not updated or updated == inputs.source:
+        return reproduced
+    files["src/" + inputs.path] = updated
+    if _passed(await check(files, test_path)) != 1:
+        return reproduced
+    count = _passed(await check(files, inputs.controls))
+    if not count:
+        return reproduced
+    return RepairResult("ready_for_review", files, digest, inputs.controls, count)

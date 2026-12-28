@@ -206,6 +206,7 @@ async def test_unavailable_journal_preserves_queue_alarms_and_reports_incomplete
     ("verified", "edited", "interrupted"),
     [
         (True, False, None),
+        (True, False, "equivalent"),
         (True, False, "withdraw"),
         (True, False, "withdraw-upload"),
         (True, True, None),
@@ -422,6 +423,39 @@ async def test_first_error_claim_and_review_are_owned_atomic_and_idempotent(
                 repair=publication,
                 publication_guard=ProposalSweepGuard(engine).hold,
             )
+            if interrupted == "equivalent":
+                ref = "refs/heads/dev-veetbot"
+                remote.refs[ref] = base
+                existing = remote.commit_as_person(
+                    {path: body for path, body in draft.files.items() if body is not None},
+                    message="Reviewed independently",
+                    branch="dev-veetbot",
+                )
+                assert await publisher.run_once() == 1
+                assert await publisher.run_once() == 0
+                assert remote.refs[ref] == existing
+                async with engine.begin() as connection:
+                    evidence = (
+                        await connection.execute(
+                            text(
+                                "select payload from process_events "
+                                "where event_type='ops.repair.publication.settled' "
+                            )
+                        )
+                    ).scalar_one()
+                    assert (
+                        evidence["reason"] == "already_present"
+                        and evidence["commit_sha"] == existing
+                    )
+                    assert (
+                        await connection.scalar(
+                            text(
+                                "select count(*) from notification_outbox "
+                                "where payload->>'reason_code'='ops.repair.already_present' "
+                            )
+                        )
+                    ) == 1
+                return
             # GitHub accepted a write, but the outbox settlement was lost. A new
             # private name must block any new write without hiding the landed commit.
             if not edited:
@@ -816,5 +850,52 @@ async def test_expired_repair_claim_retries_but_persistent_outage_settles(
                 )
                 == 1
             )
+    finally:
+        await engine.dispose()
+
+
+async def test_service_cleanup_is_visible_without_granting_owner_repair_authority(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from agent_core import bootstrap
+    from agent_core.observability.journal import JournalFailure
+    from agent_core.observability.reliability import ReliabilityThresholds
+
+    settings = database_settings()
+    release = "20261224-060618-0eb59ed"
+    monkeypatch.setenv("AGENT_INCIDENT_REPAIR_ENABLED", "1")
+    monkeypatch.setenv("AGENT_NOTIFICATION_DISPATCH_ENABLED", "1")
+    monkeypatch.setenv("DEPLOYMENT_MODE", "development")
+    monkeypatch.setenv("VEETBOT_RELEASE_ID", release)
+    record = JournalFailure(
+        None, release, "b" * 64, "pool_checkout_leak", "ServiceError", None, None, ()
+    )
+
+    async def observe(tenant: str, hours: int) -> tuple[list[JournalFailure], bool]:
+        return [record, record], False
+
+    monkeypatch.setattr(bootstrap, "read_journal", observe)
+    for _ in range(2):
+        report = await bootstrap.operator_reliability(
+            1, True, ReliabilityThresholds(), journal_hours=24
+        )
+        assert report.model_dump().get("service_errors") == {"pool_checkout_leak": 2}
+        assert report.incidents == []
+    engine = create_engine(settings.database_url)
+    try:
+        async with engine.begin() as connection:
+            assert (
+                await connection.execute(
+                    text("select event_type from process_events where event_type like 'ops.%'")
+                )
+            ).scalars().all() == ["ops.service.observed"]
+            assert (
+                await connection.scalar(
+                    text(
+                        "select count(*) from notification_outbox "
+                        "where payload->>'reason_code'='ops.service.pool_checkout_leak'"
+                    )
+                )
+            ) == 1
     finally:
         await engine.dispose()

@@ -32,7 +32,11 @@ from agent_core.domain.code import (
 )
 from agent_core.domain.errors import ConflictError
 from agent_core.ports.cockpit import WidgetRepositoryUnavailableError
-from agent_core.ports.code import PublishedRepairChangedError, RepairRefRejectedError
+from agent_core.ports.code import (
+    EquivalentRepairError,
+    PublishedRepairChangedError,
+    RepairRefRejectedError,
+)
 
 DRAFT_TRAILER = "Veetbot-Code-Draft"
 _REPOSITORY = re.compile(r"^[A-Za-z0-9-]{1,39}/[A-Za-z0-9._-]{1,100}$")
@@ -48,6 +52,10 @@ class CodeProposalRefusedError(ConflictError):
 
     def __init__(self, message: str) -> None:
         super().__init__(message, reason="code_proposal_refused")
+
+
+class _CaseHistoryError(CodeProposalRefusedError):
+    """The case path has history without a matching publication receipt."""
 
 
 def _branch_allowed(branch: str) -> bool:
@@ -215,10 +223,16 @@ class GitHubCodeProposals:
             raise CodeProposalRefusedError("Invalid incident repair.")
         ref = await self._request("GET", f"/git/ref/heads/{REPAIR_BRANCH}", accept=(200, 404))
         exists = ref.status_code == 200
+        prior_case = False
         if exists:
-            landed = await self._landed_repair(draft, proof, ref.json()["object"]["sha"])
-            if landed:
-                return landed
+            try:
+                landed = await self._landed_repair(draft, proof, ref.json()["object"]["sha"])
+            except _CaseHistoryError:
+                # Allow read-only recognition at exactly this path. Never write it again.
+                prior_case = True
+            else:
+                if landed:
+                    return landed
         base = (await self._request("GET", f"/commits/{draft.base_revision}")).json()
         if not base["sha"].startswith(draft.base_revision):
             raise CodeProposalRefusedError("GitHub resolved another release.")
@@ -234,6 +248,30 @@ class GitHubCodeProposals:
         source = next(iter(sources))
         if test in original or original.get(source, {}).get("mode") not in (_REGULAR, _EXECUTABLE):
             raise CodeProposalRefusedError("The regression or source differs from its release.")
+        # Compare both Git blobs. A prior incident can have a different case ID.
+        # Never let an equivalent source excuse a collision at this case's path.
+        present = current.get(source, {})
+        regression = _blob_id(draft.files[test] or "")
+        if (
+            present.get("type") == "blob"
+            and present.get("mode") == original[source]["mode"]
+            and present.get("sha") == _blob_id(draft.files[source] or "")
+            and present["sha"] != original[source]["sha"]
+            and any(
+                (
+                    path == test
+                    if prior_case or test in current
+                    else re.fullmatch(r"tests/unit/test_incident_[0-9a-f]{32}\.py", path)
+                )
+                and item.get("mode") == _REGULAR
+                and item.get("type") == "blob"
+                and item.get("sha") == regression
+                for path, item in current.items()
+            )
+        ):
+            raise EquivalentRepairError(parent)
+        if prior_case:
+            raise CodeProposalRefusedError("The review branch already has history for this case.")
         for path in draft.files:
             if current.get(path) != original.get(path):
                 raise CodeProposalRefusedError("A tested path changed on the review branch.")
@@ -291,6 +329,14 @@ class GitHubCodeProposals:
                 accept=(201,),
                 before_send=reserve if authorize is not None else None,
             )
+        # The ref response alone does not establish what a reviewer can see.
+        # Once reserved, a failed read-back may only trigger reconciliation.
+        try:
+            confirmed = await self.reconcile_repair(draft, proof)
+        except _CaseHistoryError as exc:
+            raise WidgetRepositoryUnavailableError("Could not confirm the repair commit.") from exc
+        if confirmed != sha:
+            raise WidgetRepositoryUnavailableError("Could not confirm the repair commit.")
         return sha
 
     async def reconcile_repair(self, draft: CodeDraft, proof: RepairProof) -> str | None:
@@ -328,9 +374,7 @@ class GitHubCodeProposals:
             if page == 1 and not history:
                 return None
             if len(history) < 100:
-                raise CodeProposalRefusedError(
-                    "The review branch already has history for this case."
-                )
+                raise _CaseHistoryError("The review branch already has history for this case.")
             page += 1
 
     async def _listing(self, tree_sha: str) -> dict[str, dict[str, Any]]:

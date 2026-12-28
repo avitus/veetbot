@@ -41,6 +41,7 @@ class BrowserWorkflowStep(BaseModel):
     recheck_precondition: bool = Field(default=False, strict=True)
     recheck_branch: bool = Field(default=False, strict=True)
     target_region: BrowserRegionEvidence | None = None
+    recheck_region: bool = Field(default=False, strict=True)
     recheck_destination: bool = Field(default=False, strict=True)
     collection_kind: Literal["table", "list", "form"] | None = None
     index: int = Field(default=0, ge=0, le=15)
@@ -49,6 +50,9 @@ class BrowserWorkflowStep(BaseModel):
     minimum_rows: int = Field(default=0, ge=0, le=50, strict=True)
     maximum_rows: int | None = Field(default=None, ge=0, le=50, strict=True)
     distinct_by: list[StrictStr] | None = Field(
+        default=None, min_length=1, max_length=8, strict=True
+    )
+    all_rows_match: list[BrowserRowField] | None = Field(
         default=None, min_length=1, max_length=8, strict=True
     )
     require_complete: bool = Field(default=False, strict=True)
@@ -77,6 +81,7 @@ class BrowserWorkflowStep(BaseModel):
                 "recheck_precondition",
                 "recheck_branch",
                 "target_region",
+                "recheck_region",
                 "recheck_destination",
             },
             "extract": {
@@ -88,10 +93,13 @@ class BrowserWorkflowStep(BaseModel):
                 "minimum_rows",
                 "maximum_rows",
                 "distinct_by",
+                "all_rows_match",
                 "require_complete",
                 "retry_stale",
                 "wait_before_extract",
                 "recheck_readiness",
+                "recheck_branch",
+                "recheck_destination",
                 "expected_row",
                 "failure_row",
                 "branches",
@@ -118,6 +126,8 @@ class BrowserWorkflowStep(BaseModel):
         elif self.kind == "act":
             if not self.role or not self.name or self.postcondition is None:
                 raise ValueError("actions require a unique semantic target and postcondition")
+            if self.recheck_region and self.target_region is None:
+                raise ValueError("rechecking a region requires a target region")
             if self.recheck_precondition:
                 if self.precondition is None:
                     raise ValueError("rechecking action readiness requires a precondition")
@@ -174,6 +184,23 @@ class BrowserWorkflowStep(BaseModel):
                 != [field.model_dump() for field in self.fields]
             ):
                 raise ValueError("expected row must match the extraction fields exactly")
+        if self.all_rows_match is not None:
+            fields = {field.name: field.model_dump() for field in self.fields}
+            constraints = self.all_rows_match
+            if (
+                len(fields) != len(self.fields)
+                or len({field.name for field in constraints}) != len(constraints)
+                or any(
+                    fields.get(field.name) != field.model_dump(exclude={"value"})
+                    for field in constraints
+                )
+            ):
+                raise ValueError("all_rows_match requires distinct required extraction fields")
+            if self.maximum_rows == 0:
+                raise ValueError("all_rows_match requires a nonempty extraction")
+            for row in (self.expected_row, self.failure_row, readiness_row):
+                if row is not None and any(field not in row for field in constraints):
+                    raise ValueError("row evidence conflicts with all_rows_match")
         return self
 
     def action_values(self) -> dict[str, str | int]:
@@ -237,7 +264,7 @@ class BrowserWorkflowRecipe(BaseModel):
             if step.recheck_branch:
                 sources = self.branch_sources(index)
                 if not sources:
-                    raise ValueError("branch rechecks require a reachable action")
+                    raise ValueError("branch rechecks require a reachable step")
                 for source in sources:
                     read = self.steps[source]
                     if read.kind != "observe" or read.branches is None:
@@ -261,6 +288,8 @@ class BrowserWorkflowRecipe(BaseModel):
                     and previous.postcondition.evidence.kind == "row"
                 ):
                     raise ValueError("destination rechecks require capture-local evidence")
+                if step.kind == "extract" and self.branch_sources(index) != {index - 1}:
+                    raise ValueError("every path to extraction must verify the destination")
             if step.branches is not None and any(
                 not index < target <= len(self.steps)
                 for target in (step.branches.satisfied, step.branches.failed)

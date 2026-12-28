@@ -33,6 +33,18 @@ enum EmailType {
 private extension EmailThreadView {
     /// The people line of a row or heading; a conversation with no sender still reads.
     var correspondentsOrUnknown: String { correspondents.isEmpty ? "Unknown sender" : correspondents }
+    var needsOwnerReply: Bool { needsReply && !isHandled && !isArchived && !isInSpam }
+
+    /// Surface delivery and approval problems even when the row omits routine draft states.
+    var compactAttention: String? {
+        switch draft?.status {
+        case "failed": return "Draft needs attention"
+        case "uncertain": return "Check send status"
+        case "awaiting_approval": return "Awaiting approval"
+        default:
+            return needsOwnerReply ? "Needs you" : nil
+        }
+    }
 }
 
 #if os(macOS)
@@ -265,6 +277,9 @@ public struct EmailModeView: View {
     @State private var showingSubscriptions = false
     @State private var showingBudgetDetails = false
     @State private var showingOtherMailViews = false
+    @State private var showingMailboxes = false
+    @State private var showingSearch = false
+    @FocusState private var searchFocused: Bool
     @State private var navigationPath: [UUID] = []
     #if os(macOS)
     /// The sidebar's live width while its edge is dragged; nil reads the store.
@@ -462,52 +477,43 @@ public struct EmailModeView: View {
             HairlineDivider()
             inboxList
                 .frame(minHeight: 0, maxHeight: .infinity)
-            if !visibleAccounts.isEmpty {
+            if !visibleAccounts.isEmpty && (directSelection || mailboxNeedsAttention || model.isRefreshing) {
                 HairlineDivider()
-                DisclosureGroup {
-                    VStack(alignment: .leading, spacing: 12) {
-                        Text("Check a conversation to archive it in Gmail.")
-                            .veetType(.meta).foregroundColor(AppTheme.inkSoft)
-                        if visibleAccounts.contains(where: { $0.archiveSupported != true }) {
-                            Text("Gmail archiving is unavailable for accounts without archive support. Email browsing remains available.")
-                                .veetType(.meta).foregroundColor(AppTheme.inkSoft)
-                        }
-                        ForEach(visibleAccounts) { account in
-                            VStack(alignment: .leading, spacing: 4) {
-                                Text(account.label).veetType(.ui, weight: .semibold)
-                                if let update = account.updateMessage {
-                                    Text(update).foregroundColor(account.hasRefreshFailure ? AppTheme.amberText : AppTheme.inkSoft)
-                                } else if let date = account.lastSyncedAt {
-                                    HStack(spacing: 4) {
-                                        Text("Last updated")
-                                        Text(date, style: .relative)
-                                    }
-                                    .foregroundColor(AppTheme.inkSoft)
-                                } else {
-                                    Text("Not yet synchronized.").foregroundColor(AppTheme.inkSoft)
-                                }
-                                if let coverage = account.coverageMessage() {
-                                    Text(coverage).foregroundColor(AppTheme.inkSoft)
-                                }
-                            }.veetType(.meta)
-                        }
-                    }.padding(.top, 10).frame(maxWidth: .infinity, alignment: .leading)
-                } label: {
-                    Label(
-                        mailboxStatus,
-                        systemImage: mailboxNeedsAttention ? "exclamationmark.circle" : "arrow.triangle.2.circlepath"
-                    )
-                    .veetType(.meta).foregroundColor(mailboxNeedsAttention ? AppTheme.amberText : AppTheme.inkSoft)
-                }
-                .padding(.horizontal, 12).padding(.vertical, 10)
-                .accessibilityIdentifier("email.mailbox-status")
+                mailboxDetails
             }
         }
         .background(AppTheme.paper)
-        .navigationTitle("Email")
+        .navigationTitle(directSelection ? "Email" : "")
         #if os(iOS)
         .navigationBarTitleDisplayMode(.inline)
+        .sheet(isPresented: $showingMailboxes) {
+            NavigationStack {
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 16) {
+                        accountsPicker
+                        mailViewControl
+                        moreMailRows
+                        if !visibleAccounts.isEmpty { mailboxDetails }
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(20)
+                }
+                .background(AppTheme.paper)
+                .navigationTitle("Mailboxes")
+                .navigationBarTitleDisplayMode(.inline)
+                .toolbar {
+                    Button("Done") { showingMailboxes = false }
+                }
+            }
+            .presentationDetents([.medium, .large])
+        }
         .toolbar {
+            if !directSelection && activeMode == .email {
+                ToolbarItem(placement: .topBarLeading) {
+                    Button("Mailboxes", systemImage: "sidebar.left") { showingMailboxes = true }
+                        .accessibilityIdentifier("email.other-mail-views")
+                }
+            }
             // Remove inactive items themselves so the other mode inherits no empty toolbar slots.
             ToolbarItemGroup {
                 if activeMode == .email {
@@ -538,6 +544,46 @@ public struct EmailModeView: View {
         .accessibilityIdentifier("email.inbox")
     }
 
+    private var mailboxDetails: some View {
+        DisclosureGroup {
+            VStack(alignment: .leading, spacing: 12) {
+                Text("Check a conversation to archive it in Gmail.")
+                    .veetType(.meta).foregroundColor(AppTheme.inkSoft)
+                if visibleAccounts.contains(where: { $0.archiveSupported != true }) {
+                    Text("Gmail archiving is unavailable for accounts without archive support. Email browsing remains available.")
+                        .veetType(.meta).foregroundColor(AppTheme.inkSoft)
+                }
+                ForEach(visibleAccounts) { account in
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text(account.label).veetType(.ui, weight: .semibold)
+                        if let update = account.updateMessage {
+                            Text(update).foregroundColor(account.hasRefreshFailure ? AppTheme.amberText : AppTheme.inkSoft)
+                        } else if let date = account.lastSyncedAt {
+                            HStack(spacing: 4) {
+                                Text("Last updated")
+                                Text(date, style: .relative)
+                            }
+                            .foregroundColor(AppTheme.inkSoft)
+                        } else {
+                            Text("Not yet synchronized.").foregroundColor(AppTheme.inkSoft)
+                        }
+                        if let coverage = account.coverageMessage() {
+                            Text(coverage).foregroundColor(AppTheme.inkSoft)
+                        }
+                    }.veetType(.meta)
+                }
+            }.padding(.top, 10).frame(maxWidth: .infinity, alignment: .leading)
+        } label: {
+            Label(
+                mailboxStatus,
+                systemImage: mailboxNeedsAttention ? "exclamationmark.circle" : "arrow.triangle.2.circlepath"
+            )
+            .veetType(.meta).foregroundColor(mailboxNeedsAttention ? AppTheme.amberText : AppTheme.inkSoft)
+        }
+        .padding(.horizontal, 12).padding(.vertical, 10)
+        .accessibilityIdentifier("email.mailbox-status")
+    }
+
     @ViewBuilder private var inboxList: some View {
         #if os(macOS)
         scrollingList
@@ -553,7 +599,7 @@ public struct EmailModeView: View {
             inboxNotices
             ForEach(model.items) { thread in
                 inboxRow(thread)
-                    .modifier(EmailRowChrome(selected: thread.id == model.selectedThreadID))
+                    .modifier(EmailRowChrome(selected: thread.id == model.selectedThreadID, compact: !directSelection))
             }
             if model.hasMore && model.pagingFailed {
                 Button(model.listView == "priority" ? "More important" : "More mail") {
@@ -650,7 +696,7 @@ public struct EmailModeView: View {
 
     /// Build the shared selectable row used by the Important and other mailbox lists.
     private func inboxRow(_ thread: EmailThreadView) -> some View {
-        HStack(alignment: .top, spacing: 10) {
+        HStack(alignment: .top, spacing: directSelection ? 10 : 0) {
             EmailHandledCircle(model: model, thread: thread, accessibilityID: "email.handled.\(thread.id.uuidString)")
             VStack(alignment: .leading, spacing: EmailType.rowSpacing) {
                 threadRow(thread)
@@ -680,9 +726,21 @@ public struct EmailModeView: View {
                 ClientUtilitiesMenu(identifier: "email.more", mode: .email)
             }
             #endif
+            if !directSelection {
+                Button {
+                    showingSearch.toggle()
+                    if !showingSearch && !model.searchText.isEmpty { model.setSearchText("") }
+                    searchFocused = showingSearch
+                } label: {
+                    Image(systemName: showingSearch ? "xmark" : "magnifyingglass")
+                }
+                .accessibilityLabel(showingSearch ? "Close mail search" : "Search mail")
+                .accessibilityIdentifier("email.search.toggle")
+                .buttonStyle(QuietCapsuleButtonStyle())
+            }
             EmailAppearanceButton().buttonStyle(QuietCapsuleButtonStyle())
         }
-        .padding(.horizontal, 24).padding(.vertical, 16)
+        .padding(.horizontal, directSelection ? 24 : 20).padding(.vertical, 16)
         .background(AppTheme.paper)
     }
 
@@ -832,7 +890,10 @@ public struct EmailModeView: View {
     /// Render one collection as a sidebar row or compact pill with the same selection action.
     @ViewBuilder private func mailNavigationButton(_ title: String, symbol: String, count: Int?,
                                       view: String, identifier: String) -> some View {
-        let button = Button { model.setListView(view) } label: {
+        let button = Button {
+            model.setListView(view)
+            showingMailboxes = false
+        } label: {
             if showsMailboxSidebar {
                 SidebarRow {
                     if view == "needs_you" {
@@ -923,22 +984,24 @@ public struct EmailModeView: View {
     /// Present account and inbox controls above the priority rows.
     private var inboxHeader: some View {
         VStack(alignment: .leading, spacing: 8) {
-            HStack {
-                accountsPicker
-                Spacer(minLength: 8)
-
+            if directSelection { accountsPicker }
+            if directSelection || showingSearch || !model.searchText.isEmpty {
+                searchField
             }
-            searchField
-            if !showsMailboxSidebar {
-                ScrollView(.horizontal) {
-                    HStack(spacing: 8) {
-                        mailCollectionRows
-                    }
+            ScrollView(.horizontal) {
+                HStack(spacing: 8) {
+                    mailCollectionRows
                 }
             }
-            if !showsMailboxSidebar { moreMailRows }
-            otherMailDisclosure
-        }.padding(12)
+            .scrollIndicators(.hidden)
+            if directSelection {
+                moreMailRows
+                otherMailDisclosure
+            }
+        }
+        .padding(.horizontal, directSelection ? 12 : 20)
+        .padding(.top, directSelection ? 12 : 0)
+        .padding(.bottom, 12)
     }
 
     private var accountsPicker: some View {
@@ -960,7 +1023,7 @@ public struct EmailModeView: View {
         return HStack(spacing: 8) {
             Image(systemName: "magnifyingglass").foregroundColor(AppTheme.inkSoft)
             TextField(prompt, text: Binding(get: { model.searchText }, set: { model.setSearchText($0) }), prompt: .a2Prompt(prompt))
-                .textFieldStyle(.plain).accessibilityLabel("Find mail")
+                .textFieldStyle(.plain).focused($searchFocused).accessibilityLabel("Find mail")
                 .accessibilityIdentifier("email.search")
             if !model.searchText.isEmpty {
                 Button {
@@ -1012,7 +1075,10 @@ public struct EmailModeView: View {
         #else
         HStack(spacing: 8) {
             ForEach([("priority", "Important"), ("other", "Other mail")], id: \.0) { key, title in
-                Button(title) { model.setListView(key) }
+                Button(title) {
+                    model.setListView(key)
+                    showingMailboxes = false
+                }
                     .buttonStyle(FilterPillButtonStyle(selected: model.listView == key))
                     .accessibilityAddTraits(model.listView == key ? .isSelected : [])
             }
@@ -1025,11 +1091,18 @@ public struct EmailModeView: View {
 
     /// Prefer the server's count across pages; older servers describe only the loaded rows.
     private var threadCount: String {
-        let counts = EmailCollection(rawValue: model.listView) == nil ? nil : model.collectionCounts
-        let count = counts?.count(for: model.collection) ?? model.items.count
+        // The compact heading describes the inbox overall. Each filter carries its own count.
+        let counts = !directSelection || EmailCollection(rawValue: model.listView) != nil ? model.collectionCounts : nil
+        let count = counts?.count(for: directSelection ? model.collection : .inbox) ?? model.items.count
+        let needing = counts?.needsYou ?? model.items.filter(\.needsOwnerReply).count
         var line = "\(count) \(count == 1 ? "thread" : "threads")"
-        let needing = counts?.count(for: .needsYou)
-            ?? model.items.filter { $0.needsReply && !$0.isHandled && !$0.isArchived }.count
+        if !directSelection {
+            let account = model.accounts.first { $0.id == model.selectedAccountID }
+            let prefix = account.map { "\($0.label) · " } ?? ""
+            if model.listView == "other" { return prefix + "Other mail" }
+            if model.listView == "suspected_spam" { return prefix + "Suspected spam" }
+            return prefix + line + " · \(needing) \(needing == 1 ? "needs" : "need") you"
+        }
         if needing > 0 { line += " · \(needing) \(needing == 1 ? "needs" : "need") a reply" }
         return line
     }
@@ -1074,7 +1147,9 @@ public struct EmailModeView: View {
                 EmailThreadRow(model: model, thread: thread)
             }
         } else {
-            NavigationLink(value: thread.id) { EmailThreadRow(model: model, thread: thread) }
+            Button { navigationPath.append(thread.id) } label: {
+                EmailThreadRow(model: model, thread: thread, compact: true)
+            }
         }
     }
 }
@@ -1083,6 +1158,7 @@ public struct EmailModeView: View {
 /// selected tint and no separator; on touch a full-width row above a hairline.
 private struct EmailRowChrome: ViewModifier {
     let selected: Bool
+    let compact: Bool
 
     func body(content: Content) -> some View {
         #if os(macOS)
@@ -1094,8 +1170,10 @@ private struct EmailRowChrome: ViewModifier {
                     .fill(selected ? AppTheme.selected : Color.clear)
                     .padding(.horizontal, 6).padding(.vertical, 1))
         #else
+        // Place the visible circle on the 20-point margin while keeping its full tap target.
+        let inset = 20 - (EmailType.handledHit - EmailType.handledDiameter) / 2
         content
-            .listRowInsets(EdgeInsets(top: 12, leading: 16, bottom: 12, trailing: 16))
+            .listRowInsets(EdgeInsets(top: 12, leading: compact ? inset : 16, bottom: 12, trailing: compact ? 20 : 16))
             .listRowSeparatorTint(AppTheme.hairline)
             .listRowBackground(selected ? AppTheme.selected : Color.clear)
         #endif
@@ -1104,10 +1182,13 @@ private struct EmailRowChrome: ViewModifier {
 
 /// One thread as the reference draws it: who (by name) and when (by recency),
 /// the subject, Veetbot's gist, and what the conversation needs from the owner
-/// as one short chip. A handled or archived conversation reads in soft ink.
+/// as a chip or compact attention line. Handled and archived mail reads in soft ink.
 private struct EmailThreadRow: View {
     @ObservedObject var model: EmailViewModel
     let thread: EmailThreadView
+
+    var compact = false
+    @Environment(\.dynamicTypeSize) private var typeSize
 
     private var settled: Bool { thread.isHandled || thread.isArchived || thread.isInSpam }
 
@@ -1127,11 +1208,17 @@ private struct EmailThreadRow: View {
             }
             Text(thread.subject.isEmpty ? "No subject" : thread.subject)
                 .veetType(EmailType.subject).foregroundColor(settled ? AppTheme.inkSoft : AppTheme.ink).lineLimit(1)
-            // The gist is the line that says what the mail needs; give it two lines.
-            Text(thread.summary).veetType(EmailType.gist).foregroundColor(AppTheme.inkSoft).lineLimit(2)
+            Text(thread.summary).veetType(EmailType.gist).foregroundColor(AppTheme.inkSoft)
+                .lineLimit(compact && !typeSize.isAccessibilitySize ? 1 : 2)
                 .fixedSize(horizontal: false, vertical: true)
             HStack(alignment: .center, spacing: 6) {
-                EmailThreadStatus(thread: thread)
+                if compact {
+                    if let attention = thread.compactAttention {
+                        Text(attention).veetType(EmailType.note, weight: .medium).foregroundColor(AppTheme.amberText)
+                    }
+                } else {
+                    EmailThreadStatus(thread: thread)
+                }
                 if model.accounts.count > 1 {
                     Spacer(minLength: 4)
                     Text(model.accounts.first { $0.id == thread.accountID }?.label ?? thread.accountID)
@@ -1265,6 +1352,7 @@ private struct EmailThreadScreen: View {
     @State private var showingExclusion = false
     @State private var showingRevisions = false
     @State private var showingEnvelope = false
+    @State private var showingDetails = false
     @State private var composerClosed = false
     @State private var composing = false
     /// Reply or Draft with Veetbot has just opened the composer; see the keyboard observer.
@@ -1300,10 +1388,10 @@ private struct EmailThreadScreen: View {
             } else if let thread = model.thread {
                 ScrollViewReader { proxy in
                     ScrollView {
-                        VStack(alignment: .leading, spacing: 22) {
+                        VStack(alignment: .leading, spacing: actionsInNavigationBar ? 16 : 22) {
                             threadHeader(thread)
                             if describesInline {
-                                EmailGistBlock(thread: thread, draft: model.draft)
+                                EmailGistBlock(thread: thread, draft: model.draft, compact: actionsInNavigationBar)
                             }
                             if let error = model.threadReadMessage {
                                 Label(error, systemImage: "exclamationmark.circle").foregroundColor(AppTheme.red)
@@ -1315,13 +1403,9 @@ private struct EmailThreadScreen: View {
                                     try await model.loadImage(threadID: thread.id, messageID: messageID, index: index)
                                 })
                             if !composing {
-                                Button { Task { await discussInChat() } } label: {
-                                    Label("Discuss in Chat", systemImage: "bubble.left.and.bubble.right")
-                                }
-                                .buttonStyle(QuietCapsuleButtonStyle())
-                                .accessibilityIdentifier("email.discuss")
+                                if !actionsInNavigationBar { discussButton.buttonStyle(QuietCapsuleButtonStyle()) }
                                 if describesInline {
-                                    EmailTeachCard(model: model, explanationFocused: $feedbackFocused)
+                                    EmailTeachCard(model: model, explanationFocused: $feedbackFocused, compact: actionsInNavigationBar)
                                 }
                             }
                             draftEditor.id("reply")
@@ -1330,7 +1414,7 @@ private struct EmailThreadScreen: View {
                         .padding(.horizontal, VeetSpace.s6).padding(.top, VeetSpace.s4).padding(.bottom, VeetSpace.s7)
                         .frame(maxWidth: .infinity, alignment: .leading)
                         #else
-                        .padding(.horizontal, 24).padding(.top, 20).padding(.bottom, 28)
+                        .padding(.horizontal, actionsInNavigationBar ? 20 : 24).padding(.top, 20).padding(.bottom, 28)
                         .frame(maxWidth: 680, alignment: .leading).frame(maxWidth: .infinity)
                         #endif
                     }
@@ -1351,9 +1435,10 @@ private struct EmailThreadScreen: View {
                                 } label: {
                                     Label(model.draft?.isManual == true ? "Continue reply" : "Reply",
                                           systemImage: "arrowshape.turn.up.left")
+                                        .frame(minWidth: actionsInNavigationBar ? 88 : nil)
                                 }
                                 .lineLimit(2).minimumScaleFactor(0.85)
-                                .buttonStyle(PrimaryCapsuleButtonStyle(expands: true))
+                                .buttonStyle(PrimaryCapsuleButtonStyle(expands: !actionsInNavigationBar || model.draft?.isManual == true))
                                 .disabled(!model.canSelectReply)
                                 .accessibilityIdentifier("email.jump-to-reply")
                                 Button {
@@ -1479,12 +1564,12 @@ private struct EmailThreadScreen: View {
     /// handling controls sit on the line above them.
     private func threadHeader(_ thread: EmailThreadView) -> some View {
         VStack(alignment: .leading, spacing: 10) {
-            HStack(alignment: .center, spacing: 8) {
-                if describesInline {
-                    Label(model.accountDescription(for: thread.accountID), systemImage: "envelope")
-                        .veetType(.meta).foregroundColor(AppTheme.inkFaint).lineLimit(1)
-                }
-                if !actionsInNavigationBar {
+            if !actionsInNavigationBar {
+                HStack(alignment: .center, spacing: 8) {
+                    if describesInline {
+                        Label(model.accountDescription(for: thread.accountID), systemImage: "envelope")
+                            .veetType(.meta).foregroundColor(AppTheme.inkFaint).lineLimit(1)
+                    }
                     Spacer(minLength: 8)
                     // The capsule keeps its full name; the account label is what gives way.
                     EmailArchiveButton(model: model, thread: thread, accessibilityID: "email.handled.detail")
@@ -1495,13 +1580,17 @@ private struct EmailThreadScreen: View {
             // What Gmail said about an archive the owner just asked for stays
             // beside the button; why archiving is unavailable is a fact about
             // the account, which the Mac shows in the panel.
-            EmailArchiveStatus(model: model, thread: thread, showsAvailability: describesInline)
+            EmailArchiveStatus(model: model, thread: thread, showsAvailability: describesInline && (!actionsInNavigationBar || showingDetails))
             VStack(alignment: .leading, spacing: 4) {
                 Text(thread.subject.isEmpty ? "No subject" : thread.subject)
                     .veetType(.display)
                     .textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
-                Text("\(thread.correspondentsOrUnknown) · \(thread.updatedAt, format: .dateTime.month(.abbreviated).day())")
-                    .veetType(EmailType.gist).foregroundColor(AppTheme.inkSoft)
+                if actionsInNavigationBar {
+                    compactSender(thread)
+                } else {
+                    Text("\(thread.correspondentsOrUnknown) · \(thread.updatedAt, format: .dateTime.month(.abbreviated).day())")
+                        .veetType(EmailType.gist).foregroundColor(AppTheme.inkSoft)
+                }
             }
             if describesInline {
                 // Bulk mail only, on an account that advertises the action, with
@@ -1524,9 +1613,54 @@ private struct EmailThreadScreen: View {
         }
     }
 
+    /// The sender line doubles as the disclosure for envelope and account details.
+    private func compactSender(_ thread: EmailThreadView) -> some View {
+        let messages = thread.messages ?? []
+        let message = messages.count == 1 ? messages.first : nil
+        let date = message?.sentAt ?? thread.updatedAt
+        let summary = EmailThreadSummary.make(thread: thread, draft: model.draft)
+        return VStack(alignment: .leading, spacing: 6) {
+            Button {
+                showingDetails.toggle()
+            } label: {
+                HStack(spacing: 6) {
+                    Text("\(thread.correspondentsOrUnknown) · \(EmailRowDate.label(for: date, relativeTo: .now))")
+                    Image(systemName: showingDetails ? "chevron.up" : "chevron.down")
+                }
+                .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityHint("Shows or hides message details")
+            .accessibilityValue(showingDetails ? "Expanded" : "Collapsed")
+            .accessibilityIdentifier("email.reader.details")
+            if showingDetails {
+                Text(model.accountDescription(for: thread.accountID))
+                if let message {
+                    Text("From: \(message.sender)")
+                    recipients(message)
+                    peopleButton(message)
+                }
+                Text(date, format: .dateTime.month().day().year().hour().minute())
+                if let reason = summary.reason, !thread.needsOwnerReply {
+                    Text(reason)
+                }
+            }
+        }
+        .veetType(.meta).foregroundColor(AppTheme.inkSoft)
+    }
+
+    private var discussButton: some View {
+        Button { Task { await discussInChat() } } label: {
+            Label("Discuss in Chat", systemImage: "bubble.left.and.bubble.right")
+        }
+        .accessibilityIdentifier("email.discuss")
+    }
+
     /// Report spam and exclusion from learning, behind one ellipsis.
     private func threadActionsMenu(_ thread: EmailThreadView) -> some View {
         Menu {
+            if actionsInNavigationBar { discussButton }
             Button(thread.isHandled ? "Mark not handled" : "Mark handled") {
                 Task { await model.setThreadHandled(thread, handled: !thread.isHandled) }
             }
@@ -1580,45 +1714,38 @@ private struct EmailThreadScreen: View {
         }
     }
 
-    /// Each message as prose under its sender's line; a hairline parts them.
+    /// The compact header already names the sender of a single message.
     private func proseConversation(_ thread: EmailThreadView) -> some View {
         let messages = thread.messages ?? []
         return VStack(alignment: .leading, spacing: 18) {
             ForEach(messages) { message in
                 VStack(alignment: .leading, spacing: 10) {
-                    // A sender too long to share the line puts the date below
-                    // it rather than wrapping letter by letter.
-                    ViewThatFits(in: .horizontal) {
-                        HStack(alignment: .firstTextBaseline, spacing: 8) {
-                            senderName(message)
-                            Spacer(minLength: 4)
-                            sentDate(message)
+                    if !actionsInNavigationBar {
+                        // A sender too long to share the line puts the date below
+                        // it rather than wrapping letter by letter.
+                        ViewThatFits(in: .horizontal) {
+                            HStack(alignment: .firstTextBaseline, spacing: 8) {
+                                senderName(message)
+                                Spacer(minLength: 4)
+                                sentDate(message)
+                            }
+                            VStack(alignment: .leading, spacing: 2) {
+                                senderName(message)
+                                sentDate(message)
+                            }
                         }
-                        VStack(alignment: .leading, spacing: 2) {
-                            senderName(message)
-                            sentDate(message)
+                        if describesInline {
+                            peopleButton(message)
+                            DisclosureGroup {
+                                recipients(message)
+                            } label: {
+                                Text("Message details")
+                            }
+                            .veetType(.meta).foregroundColor(AppTheme.inkSoft)
                         }
                     }
-                    if describesInline {
-                        Button {
-                            peopleLookup = .correspondent(message.sender, at: message.sentAt)
-                        } label: {
-                            Label("View in People", systemImage: "person.crop.circle")
-                        }
-                        .buttonStyle(.plain).veetType(.meta, weight: .medium).foregroundColor(AppTheme.tealText)
-                        .accessibilityLabel("View people matching \(message.sender)")
-                        .accessibilityIdentifier("email.sender.people")
-                        DisclosureGroup {
-                            VStack(alignment: .leading, spacing: 5) {
-                                Text("To: \(message.to.joined(separator: ", "))")
-                                if !message.cc.isEmpty { Text("Cc: \(message.cc.joined(separator: ", "))") }
-                            }.textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading).padding(.top, 6)
-                        } label: {
-                            Text("Message details")
-                        }
-                        .veetType(.meta).foregroundColor(AppTheme.inkSoft)
-                    }
-                    EmailReadingView(message: message, showsOriginal: inspectorReveal?.showsOriginal)
+                    EmailReadingView(message: message, showsOriginal: inspectorReveal?.showsOriginal,
+                                     compact: actionsInNavigationBar)
                     if !message.complete {
                         Label(
                             "This message is incomplete. Refresh before relying on its full contents.",
@@ -1631,6 +1758,24 @@ private struct EmailThreadScreen: View {
                 if message.id != messages.last?.id { HairlineDivider() }
             }
         }
+    }
+
+    private func peopleButton(_ message: EmailMessageView) -> some View {
+        Button {
+            peopleLookup = .correspondent(message.sender, at: message.sentAt)
+        } label: {
+            Label("View in People", systemImage: "person.crop.circle")
+        }
+        .buttonStyle(.plain).veetType(.meta, weight: .medium).foregroundColor(AppTheme.tealText)
+        .accessibilityLabel("View people matching \(message.sender)")
+        .accessibilityIdentifier("email.sender.people")
+    }
+
+    private func recipients(_ message: EmailMessageView) -> some View {
+        VStack(alignment: .leading, spacing: 5) {
+            Text("To: \(message.to.joined(separator: ", "))")
+            if !message.cc.isEmpty { Text("Cc: \(message.cc.joined(separator: ", "))") }
+        }.textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading).padding(.top, 6)
     }
 
     /// Who wrote, in semibold. On the Mac the name opens their card and this
@@ -1690,12 +1835,20 @@ private struct EmailThreadScreen: View {
         }
     }
 
-    /// The editable reply follows the conversation on the same paper surface.
+    /// Compact readers open drafts on request. Keep recovery actions and send undo reachable.
+    private func showsEditor(_ draft: EmailDraftView) -> Bool {
+        if draft.status == "sending" { return true }
+        if composerClosed { return false }
+        if !actionsInNavigationBar || composing || model.conflict != nil { return true }
+        return draft.status == "failed" || draft.status == "uncertain"
+            || draft.status == "awaiting_approval" || draft.stale
+    }
+
     @ViewBuilder private var draftEditor: some View {
         if let draft = model.draft, let edit = model.currentEdit {
             draftNotices(draft, edit: edit)
         }
-        if let draft = model.draft, let edit = model.currentEdit, (!composerClosed || draft.status == "sending") {
+        if let draft = model.draft, let edit = model.currentEdit, showsEditor(draft) {
             VStack(alignment: .leading, spacing: 14) {
                 HairlineDivider()
                 HStack {
@@ -1793,9 +1946,11 @@ private struct EmailThreadScreen: View {
             .onChange(of: draft.canEdit) { _, canEdit in if !canEdit { focusedField = nil } }
         } else {
             VStack(alignment: .leading, spacing: 10) {
-                Text("Your reply").veetType(.title)
-                Text("Write your own reply, or ask Veetbot for a draft.").veetType(.ui)
-                    .foregroundColor(AppTheme.inkSoft)
+                if !actionsInNavigationBar {
+                    Text("Your reply").veetType(.title)
+                    Text("Write your own reply, or ask Veetbot for a draft.").veetType(.ui)
+                        .foregroundColor(AppTheme.inkSoft)
+                }
                 if model.isSelectingReply { ProgressView("Opening reply…") }
                 if let error = model.draftActionMessage {
                     Label(error, systemImage: "exclamationmark.circle").foregroundColor(AppTheme.red)
@@ -2079,6 +2234,7 @@ struct EmailTeachCard: View {
     var explanationFocused: FocusState<Bool>.Binding
     /// On the panel's paperDeep the card is a surface card behind a hairline.
     var inPanel = false
+    var compact = false
     /// The thread's unapplied input. The model keeps it, so hiding this card loses nothing.
     private var draft: EmailFeedbackDraft { model.feedbackDraft }
 
@@ -2098,7 +2254,7 @@ struct EmailTeachCard: View {
             .accessibilityIdentifier("email.feedback")
             if draft.isExpanded {
                 feedback
-            } else {
+            } else if !compact {
                 Text("Say whether mail like this deserves your attention: this thread, a person, or a kind of content.")
                     .veetType(.meta).foregroundColor(AppTheme.inkFaint)
                     .fixedSize(horizontal: false, vertical: true)
@@ -2207,12 +2363,20 @@ struct EmailTeachCard: View {
 private struct EmailGistBlock: View {
     let thread: EmailThreadView
     var draft: EmailDraftView? = nil
+    var compact = false
 
     var body: some View {
+        let summary = EmailThreadSummary.make(thread: thread, draft: draft)
         VStack(alignment: .leading, spacing: 4) {
             Text("Veetbot").veetType(.meta, weight: .semibold).foregroundColor(AppTheme.tealText)
             Text(thread.summary).veetType(.ui).fixedSize(horizontal: false, vertical: true)
-            EmailThreadStatus(thread: thread, draft: draft, showsReason: true)
+            if !compact {
+                EmailThreadStatus(thread: thread, draft: draft, showsReason: true)
+            } else if thread.needsOwnerReply {
+                Text(summary.reason.map { "Needs you · \($0)" } ?? "Needs you")
+                    .veetType(EmailType.note, weight: .medium).foregroundColor(AppTheme.amberText)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
         }
         .padding(.leading, 12)
         .overlay(alignment: .leading) {
@@ -2314,23 +2478,28 @@ struct EmailReadingView: View {
     /// The whole thread's choice from the Mac panel; nil gives this message
     /// its own Reading view and Show original switch.
     var showsOriginal: Bool? = nil
+    var compact = false
     @State private var showingOriginal = false
     @State private var showingEarlier = false
     @State private var prepared: (source: String, sections: EmailReaderSections)?
 
+    private var originalToggle: some View {
+        Button(showingOriginal ? "Reading view" : "Show original") {
+            showingOriginal.toggle()
+        }
+        .buttonStyle(.plain).veetType(.meta, weight: .medium).foregroundColor(AppTheme.tealText)
+        .accessibilityIdentifier("email.reader.original")
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
             if let reader = message.displayReaderBody, !reader.isEmpty {
-                if showsOriginal == nil {
+                if showsOriginal == nil && !compact {
                     HStack {
                         Text(showingOriginal ? "Original message" : "Reading view")
                             .veetType(.meta).foregroundColor(AppTheme.inkFaint)
                         Spacer()
-                        Button(showingOriginal ? "Reading view" : "Show original") {
-                            showingOriginal.toggle()
-                        }
-                        .buttonStyle(.plain).veetType(.meta, weight: .medium).foregroundColor(AppTheme.tealText)
-                        .accessibilityIdentifier("email.reader.original")
+                        originalToggle
                     }
                 }
                 if showsOriginal ?? showingOriginal {
@@ -2349,6 +2518,7 @@ struct EmailReadingView: View {
                             return .systemAction
                         })
                 }
+                if compact && showsOriginal == nil { originalToggle }
             } else {
                 original
             }

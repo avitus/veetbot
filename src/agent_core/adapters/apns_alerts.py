@@ -95,10 +95,30 @@ def apns_alert(payload: NotificationPayload) -> dict[str, str]:
                     "Veetbot investigated a recurring service error. "
                     + _INCIDENT_IMPACT[payload.reason_code]
                 )
+            elif payload.signal == "service_error":
+                title = "Service error detected"
+                body = {
+                    "ops.service.pool_checkout_leak": (
+                        "A database connection was not returned to the pool."
+                    ),
+                    "ops.service.shutdown_cancellation": (
+                        "Service shutdown interrupted running tasks."
+                    ),
+                    "ops.service.widget_import_failed": "The Cockpit branch import failed.",
+                    "ops.service.worker_iteration_failed": (
+                        "The background worker reported an error."
+                    ),
+                }.get(payload.reason_code or "", "A service error could not be linked to a run.")
             elif payload.signal == "incident_repair":
                 if payload.reason_code == "ops.repair.branch_pushed":
                     title = "Repair ready on GitHub"
                     body = "Review the tested commit on the dev-veetbot branch."
+                elif payload.reason_code == "ops.repair.already_present":
+                    title = "Fix already on GitHub"
+                    body = (
+                        "The tested source and regression already match dev-veetbot. No new commit "
+                        "was needed."
+                    )
                 elif payload.reason_code == "ops.repair.branch_changed":
                     title = "Published repair changed"
                     body = "Review the original commit and later edits on dev-veetbot."

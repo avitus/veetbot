@@ -151,5 +151,7 @@ REGION_SCRIPT = (
 
 # The node array stays inside the trusted runtime, never in a serialized result.
 REGION_CAPTURE_SCRIPT = REGION_SCRIPT.replace(
-    "regions: regions.map", "nodes: regions.map(region => region.node), regions: regions.map"
+    "regions: regions.map",
+    "rootIndex: regions.findIndex(region => region.node === root), "
+    "nodes: regions.map(region => region.node), regions: regions.map",
 )

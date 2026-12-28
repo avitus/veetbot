@@ -326,6 +326,28 @@ lets a reviewed action check that the branch that selected it still applies.
 If a report becomes ready while the browser looks for the button to open it,
 the workflow can stop before asking for approval.
 
+The W4/W6 continuation in [ADR-0395](adr/0395-recheck-browser-workflow-regions.md)
+lets reviewed actions verify the selected form again in every focused read.
+If the page switches accounts but keeps the same button, the workflow can
+stop before asking for approval. A nested form with the old label cannot
+stand in for the selected form.
+
+The W4/W6 continuation in [ADR-0398](adr/0398-recheck-browser-branches-during-extraction.md)
+lets an extraction confirm that the condition that selected it still holds
+before requesting rows and when the rows arrive. If the account changes
+during either read, including on a stale retry, the workflow stops before
+the new account's rows can trigger an approval request.
+
+The W4/W6 continuation in [ADR-0399](adr/0399-recheck-browser-destinations-during-extraction.md)
+lets a report extraction directly after navigation confirm that the browser
+is still showing the expected destination. A recipe can check the account
+and report readiness independently, even when a stale read needs a retry.
+
+The W6 continuation in [ADR-0401](adr/0401-require-values-in-every-browser-row.md)
+lets a reviewed recipe require the expected account in every visible row.
+If a report mixes accounts or returns only part of the table, the workflow
+stops before using a matching row to request approval.
+
 The W4/W6 progress repair for the reviewed X briefing distinguishes an empty
 feed from a repeated window. An unchanged unlinked post no longer spends
 six empty-page retries. A changing timestamp on a known post no longer

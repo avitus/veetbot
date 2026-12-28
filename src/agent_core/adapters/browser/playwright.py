@@ -464,7 +464,7 @@ async def _capture_regions(
     handles: list[ElementHandle] = []
     try:
         structure = await capture.evaluate(
-            "value => ({regions: value.regions, coverage: value.coverage})"
+            "({regions, coverage, rootIndex}) => ({regions, coverage, rootIndex})"
         )
         nodes = await capture.get_property("nodes")
         for _, handle in sorted(
@@ -1532,6 +1532,7 @@ class PythonPlaywrightRuntime:
         found: list[ElementHandle] = []
         captures: list[asyncio.Task[tuple[BrowserElement, BrowserElementFacts] | None]] = []
         region_handles: list[ElementHandle] = []
+        control_watch: JSHandle | None = None
         try:
             if root is not None and not await root.evaluate("""node => {
                 if (!node.isConnected || node.ownerDocument !== document) return false;
@@ -1551,6 +1552,8 @@ class PythonPlaywrightRuntime:
                 raise BrowserProviderError("tool.browser.page_changed", retryable=False)
             document = self._main_frame_navigations
             readable = await page.evaluate(READABLE_TEXT_SCRIPT, root)
+            guarded = extraction is not None and extraction.verify_evidence
+            page_text = readable.copy() if guarded else None
             known = await self._confirmed_draft(root)
             if known and len((known + readable["text"]).encode("utf-8")) <= 262_144:
                 readable["text"] = known + readable["text"]
@@ -1609,15 +1612,23 @@ class PythonPlaywrightRuntime:
                         handle, f"{revision}:{index}", page_url=page_url, inspection=inspection
                     )
 
+            if guarded and snapshot:
+                control_watch = await page.evaluate_handle(_WATCH_CONTROL_STATE, snapshot)
             captures = [
                 asyncio.create_task(capture(index, handle)) for index, handle in enumerate(snapshot)
             ]
             captured = await asyncio.gather(*captures)
             structure, region_handles = await _capture_regions(page, root)
-            extracted = None
-            if extraction is not None:
-                raw = await page.evaluate(EXTRACTION_SCRIPT, extraction.model_dump(mode="json"))
-                extracted = extracted_observation(raw, extraction, revision)
+            regions = {f"{revision}:region:{i}": h for i, h in enumerate(region_handles)}
+            focus_ref = f"{revision}:focus"
+            if root is not None:
+                # The root can sort after its descendants or be omitted entirely.
+                # Only actual node identity can bind focus to a retained summary.
+                if structure["rootIndex"] >= 0:
+                    focus_ref = f"{revision}:region:{structure['rootIndex']}"
+                    root = regions[focus_ref]
+                else:
+                    regions[focus_ref] = root
             elements: list[BrowserElement] = []
             handles: dict[str, ElementHandle] = {}
             facts: dict[str, BrowserElementFacts] = {}
@@ -1627,15 +1638,43 @@ class PythonPlaywrightRuntime:
                     elements.append(element)
                     handles[element.ref] = handle
                     facts[element.ref] = element_facts
+            extracted = None
+            if extraction is not None and not guarded:
+                raw = await page.evaluate(EXTRACTION_SCRIPT, extraction.model_dump(mode="json"))
+                extracted = extracted_observation(raw, extraction, revision)
+            elif extraction is not None:
+                draft = self._known_draft if known else None
+                result = await page.evaluate(
+                    _EXTRACTION_SNAPSHOT,
+                    [
+                        extraction.model_dump(mode="json"),
+                        list(handles.values()),
+                        region_handles,
+                        [draft[0], draft[1]] if draft else None,
+                        control_watch,
+                    ],
+                )
+                if (
+                    result is None
+                    or result["url"] != page_url
+                    or result["readable"] != page_text
+                    or result["structure"] != structure
+                    or not _same_controls(result["controls"], elements)
+                ):
+                    raise BrowserProviderError("tool.browser.page_changed", retryable=False)
+                if control_watch is not None:
+                    await control_watch.dispose()
+                    control_watch = None
+                extracted = extracted_observation(result["raw"], extraction, revision)
             observation = BrowserObservation(
-                url=page.url,
+                url=page_url if guarded else page.url,
                 title=await page.title(),
                 revision=revision,
                 text=readable["text"],
                 text_coverage=readable["coverage"],
                 focus=(
                     BrowserObservationFocus(
-                        region_ref=f"{revision}:focus",
+                        region_ref=focus_ref,
                         text_offset=text_offset,
                         text_total_bytes=len(encoded),
                         text_cursor=secrets.token_hex(16),
@@ -1662,9 +1701,6 @@ class PythonPlaywrightRuntime:
             observation_facts = BrowserObservationFacts(
                 revision=revision, read_navigation=True, elements=facts
             )
-            regions = {f"{revision}:region:{i}": h for i, h in enumerate(region_handles)}
-            if root is not None:
-                regions[f"{revision}:focus"] = root
             await _dispose(
                 [*self._elements.values(), *self._regions.values(), *found],
                 keep=[*handles.values(), *regions.values()],
@@ -1677,6 +1713,8 @@ class PythonPlaywrightRuntime:
             for task in captures:
                 task.cancel()
             await asyncio.gather(*captures, return_exceptions=True)
+            if control_watch is not None:
+                await _release_guards([control_watch])
             released = [*self._elements.values(), *self._regions.values(), *found, *region_handles]
             self._revision = None
             self._elements = {}
@@ -2892,6 +2930,80 @@ _READ_ELEMENT_SCRIPT = """(node, inspected) => {
     return {metadata, read};
 }"""
 _ELEMENT_SCRIPT = "(node, inspected) => (" + _READ_ELEMENT_SCRIPT + ")(node, inspected).metadata"
+
+# Playwright resolves disabled state through native, ARIA, presentation,
+# label and retargeting rules. Keep that result only while its DOM inputs
+# are stable. Watch each control's tree and its enclosing shadow hosts.
+_WATCH_CONTROL_STATE = """handles => {
+    let changed = false;
+    const invalidate = () => {
+        changed = true;
+        observer.disconnect();
+        clearTimeout(limit);
+    };
+    const observer = new MutationObserver(invalidate);
+    // Also release if the caller loses the handle during cancellation.
+    const limit = setTimeout(invalidate, 30000);
+    const roots = new Set();
+    for (const handle of handles) {
+        let root = handle.getRootNode();
+        while (!roots.has(root)) {
+            if (roots.size >= 256) { invalidate(); break; }
+            roots.add(root);
+            observer.observe(root, {subtree: true, attributes: true, childList: true});
+            if (!root.host) break;
+            root = root.host.getRootNode();
+        }
+        if (changed) break;
+    }
+    return () => {
+        changed ||= observer.takeRecords().length > 0;
+        observer.disconnect();
+        clearTimeout(limit);
+        return changed;
+    };
+}"""
+
+
+# An observation revision fences navigation, but an account can change without
+# navigating. Recheck every projected predicate in the very same synchronous
+# renderer turn as the rows. Keep handles and private element facts local.
+_EXTRACTION_SNAPSHOT = (
+    """([request, handles, regions, draft, changed]) => {
+    if (changed && changed()) return null;
+    const same = (nodes, prior) => nodes.length === prior.length
+        && nodes.every((node, index) => node === prior[index]);
+    """
+    + f"const selector = {_CONTROL_SELECTOR};"
+    + f"const candidates = selector.queryAll(document, '0').slice(0, {MAXIMUM_SCANNED_ELEMENTS});"
+    + f"const flags = ({_VISIBLE_SCRIPT})(candidates);"
+    + f"const visible = candidates.filter((_, i) => flags[i]).slice(0, {MAXIMUM_ELEMENTS});"
+    + f"const {{nodes, ...structure}} = ({REGION_CAPTURE_SCRIPT})(null);"
+    + "if (!same(visible, handles) || !same(nodes, regions)) return null;"
+    + f"if (draft && !({CONFIRM_DRAFT_SCRIPT})(draft[0], [draft[1], null])) return null;"
+    + "const controls = visible.map(node => {"
+    + f"const {{tag, inputType, name, role}} = ({_ELEMENT_SCRIPT})(node);"
+    + """
+        const checked = tag === 'input' && ['checkbox','radio'].includes(inputType)
+            ? node.checked : null;
+        return {tag, inputType, name, role, checked};
+    });
+    return {controls, structure, url: location.href,
+    """
+    + f"readable: ({READABLE_TEXT_SCRIPT})(null), raw: ({EXTRACTION_SCRIPT})(request)"
+    + "}; }"
+)
+
+
+def _same_controls(controls: list[dict[str, Any]], elements: list[BrowserElement]) -> bool:
+    return len(controls) == len(elements) and all(
+        (control["role"] or _default_role(control["tag"], control["inputType"])) == element.role
+        and control["name"] == element.name
+        and control["checked"] == element.checked
+        for control, element in zip(controls, elements, strict=True)
+    )
+
+
 # The live read of a grant-constrained act, which also arms a click guard in
 # the same turn of the page's event loop: until released, a trusted click aimed
 # at any element the read did not cover is stopped with its default action.

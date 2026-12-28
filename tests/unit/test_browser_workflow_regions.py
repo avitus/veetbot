@@ -50,6 +50,31 @@ def test_region_condition_changes_definition_identity() -> None:
     assert _definition(BrowserWorkflowCatalog.model_validate(catalog).recipes[0]) != first
 
 
+def test_region_recheck_is_bound_only_when_enabled() -> None:
+    from agent_core.runtime.browser_workflows import _definition
+
+    catalog = region_catalog()
+    step = catalog["recipes"][0]["steps"][1]
+    original = _definition(BrowserWorkflowCatalog.model_validate(catalog).recipes[0])
+    step["recheck_region"] = False
+    assert _definition(BrowserWorkflowCatalog.model_validate(catalog).recipes[0]) == original
+    step["recheck_region"] = True
+    assert _definition(BrowserWorkflowCatalog.model_validate(catalog).recipes[0]) != original
+
+
+@pytest.mark.parametrize("value", [None, "true", 1, 0])
+def test_region_recheck_requires_a_strict_boolean(value: object) -> None:
+    step = region_catalog()["recipes"][0]["steps"][1]
+    with pytest.raises(ValidationError):
+        BrowserWorkflowStep.model_validate({**step, "recheck_region": value})
+
+
+def test_region_recheck_requires_a_region_target() -> None:
+    step = CATALOG["recipes"][0]["steps"][1]
+    with pytest.raises(ValidationError, match="requires a target region"):
+        BrowserWorkflowStep.model_validate({**step, "recheck_region": True})
+
+
 @pytest.mark.parametrize(
     "region",
     [
@@ -82,6 +107,8 @@ def test_only_actions_admit_region_targets(step: dict[str, Any]) -> None:
     BrowserWorkflowStep.model_validate(step)
     with pytest.raises(ValidationError, match="workflow step mixes modes"):
         BrowserWorkflowStep.model_validate({**step, "target_region": REGION})
+    with pytest.raises(ValidationError, match="workflow step mixes modes"):
+        BrowserWorkflowStep.model_validate({**step, "recheck_region": False})
 
 
 @pytest.mark.parametrize(
@@ -98,12 +125,24 @@ def test_only_actions_admit_region_targets(step: dict[str, Any]) -> None:
         ("lost_focus", "unverified"),
         ("stale", "unverified"),
         ("foreign", "unverified"),
+        ("recheck_normal", "verified"),
+        ("recheck_missing", "unverified"),
+        ("recheck_descendant", "unverified"),
+        ("recheck_duplicate", "unverified"),
+        ("recheck_truncated", "unverified"),
+        ("recheck_changed", "unverified"),
+        ("recheck_kind", "unverified"),
+        ("recheck_paged", "verified"),
+        ("recheck_paged_changed", "unverified"),
     ],
 )
 async def test_region_target_requires_unique_complete_evidence_and_focused_result(
     monkeypatch: pytest.MonkeyPatch, mode: str, expected: str
 ) -> None:
     catalog = region_catalog()
+    recheck = mode.startswith("recheck_")
+    if recheck:
+        catalog["recipes"][0]["steps"][1]["recheck_region"] = True
     monkeypatch.setattr(
         bootstrap,
         "load_config_document",
@@ -122,13 +161,34 @@ async def test_region_target_requires_unique_complete_evidence_and_focused_resul
         def _observation(self, url: str) -> BrowserObservation:
             observed = super()._observation(url)
             focused = bool(self.expansions)
-            paged = mode in {"paged", "exhausted", "lost_focus"}
+            paged = mode in {"paged", "exhausted", "lost_focus"} or mode.startswith("recheck_paged")
             region = BrowserSemanticRegion(
                 ref="current-region",
                 kind="form",
                 text=" Account\nactivity " if mode == "whitespace" else "Account activity",
                 text_truncated=mode == "truncated",
             )
+            focus_ref = f"rotated-focus-{len(self.expansions)}"
+            regions: tuple[BrowserSemanticRegion, ...] = (region,)
+            if mode == "missing":
+                regions = ()
+            elif mode == "duplicate":
+                regions = (region, region.model_copy(update={"ref": "duplicate"}))
+            elif focused and recheck:
+                changed = mode == "recheck_changed" or (
+                    mode == "recheck_paged_changed" and len(self.expansions) == 2
+                )
+                root = BrowserSemanticRegion(
+                    ref=focus_ref,
+                    kind="section" if mode == "recheck_kind" else "form",
+                    text="Other account" if changed else " Account\nactivity ",
+                    text_truncated=mode == "recheck_truncated",
+                )
+                regions = {
+                    "recheck_missing": (),
+                    "recheck_descendant": (region,),
+                    "recheck_duplicate": (root, region),
+                }.get(mode, (root,))
             return observed.model_copy(
                 update={
                     "url": "https://other.example/account"
@@ -151,13 +211,9 @@ async def test_region_target_requires_unique_complete_evidence_and_focused_resul
                         *observed.elements,
                         observed.elements[0].model_copy(update={"ref": "other"}),
                     ),
-                    "regions": ()
-                    if mode == "missing"
-                    else (region, region.model_copy(update={"ref": "duplicate"}))
-                    if mode == "duplicate"
-                    else (region,),
+                    "regions": regions,
                     "focus": BrowserObservationFocus(
-                        region_ref="rotated-focus",
+                        region_ref=focus_ref,
                         text_offset=0,
                         text_total_bytes=len(
                             "Report ready" if self.actions else "Account overview"
@@ -213,6 +269,8 @@ async def test_region_target_requires_unique_complete_evidence_and_focused_resul
         state = saved.working_state["browser_workflow"]
         assert state["status"] == expected
         assert state["target_search"]["windows"] == 1 + len(provider.expansions)
+        if mode == "recheck_paged_changed":
+            assert len(provider.expansions) == 2
     assert len(provider.actions) == int(expected == "verified")
     if provider.actions:
         assert provider.actions[0].ref == "focused-target"

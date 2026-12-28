@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Coroutine
 from datetime import datetime
 from types import TracebackType
 from typing import Any, Protocol, Self
@@ -39,7 +40,9 @@ class MCPClient(Protocol):
 
     async def discover(self) -> MCPDiscovery: ...
 
-    async def call_tool(self, name: str, arguments: dict[str, Any]) -> MCPCallResult: ...
+    def call_tool(self, name: str, arguments: dict[str, Any]) -> Coroutine[Any, Any, MCPCallResult]:
+        """Synchronously accept the call for this connection. Start I/O only when awaited."""
+        ...
 
     async def read_resource(self, uri: str | None) -> MCPCallResult: ...
 
@@ -195,4 +198,15 @@ class MCPAccessTokens(Protocol):
         self, tenant_id: str, server_id: str, *, force_refresh: bool = False
     ) -> SecretValue:
         """Return a token, refreshing near expiry; PermissionError when signed out."""
+        ...
+
+    async def access_token_with_sign_in(
+        self,
+        tenant_id: str,
+        server_id: str,
+        *,
+        force_refresh: bool = False,
+        expected_sign_in: datetime | None = None,
+    ) -> tuple[SecretValue, datetime | None]:
+        """Read the token and its sign-in together. Never refresh a replacement grant."""
         ...
