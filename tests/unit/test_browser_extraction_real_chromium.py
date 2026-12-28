@@ -267,6 +267,9 @@ async def test_extraction_never_pairs_prior_account_evidence_with_switched_rows(
         "<div role='unknown switch' aria-disabled=true>Toggle</div>",
         "<div role='img button' aria-disabled=true>Icon</div>",
         "<button role='presentation' aria-disabled=true>Save</button>",
+        "<fieldset role='presentation' aria-disabled=true>Group</fieldset>",
+        "<fieldset role='none' aria-disabled=true>Group</fieldset>",
+        "<fieldset role='presentation' aria-label='Label' aria-disabled=true>Group</fieldset>",
         "<button role='unknown' aria-disabled=true>Save</button>",
     ],
 )
@@ -287,9 +290,10 @@ async def test_guarded_extraction_retains_stable_disabled_state(markup: str) -> 
         assert [el.disabled for el in result.elements] == [el.disabled for el in first.elements]
 
 
+@pytest.mark.parametrize("guarded", [False, True])
 @pytest.mark.parametrize("failure", ["error", "cancel", "navigation"])
 async def test_extraction_capture_failure_invalidates_all_action_references(
-    failure: str, monkeypatch: pytest.MonkeyPatch
+    failure: str, guarded: bool, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     import asyncio
 
@@ -323,7 +327,9 @@ async def test_extraction_capture_failure_invalidates_all_action_references(
         request = BrowserExtractionRequest.model_validate(
             extraction_arguments(first.revision)["extract"]
         )
-        task = asyncio.create_task(runtime.extract(request))
+        task = asyncio.create_task(
+            runtime.extract(request.model_copy(update={"verify_evidence": guarded}))
+        )
         await asyncio.wait_for(started.wait(), 2)
         if failure == "cancel":
             task.cancel()

@@ -931,6 +931,12 @@ async def test_generic_prepositional_canvas_lookup(tmp_path: Path) -> None:
         "Who has recently updated my project?",
         "Who updated my project yesterday?",
         "Who updated my project this weekend?",
+        "When was my project last updated?",
+        "When was my canvas created?",
+        "Has my project been edited recently?",
+        "Was my project modified yesterday?",
+        "Show me when my project was last changed.",
+        "How often has this canvas been viewed?",
         "Who updated my canvas over the past few weeks?",
         "What changed in my project since Friday evening?",
         "Show changes in my project since last weekend.",
@@ -1003,6 +1009,50 @@ async def test_time_phrase_must_agree_with_other_destinations(tmp_path: Path, na
                 },
             ),
             ("get_canvas_context", {"projectId": "123"}, {}),
+        ],
+    )
+
+
+@pytest.mark.parametrize("total", [2, 4])
+@pytest.mark.parametrize("project", ["123", "456"])
+async def test_time_phrase_conflicts_after_generic_project_word(
+    tmp_path: Path, total: int, project: str
+) -> None:
+    await _exercise(
+        tmp_path,
+        "Use MagicPath to show changes in my project This Weekend.",
+        [
+            (
+                "list_projects",
+                {},
+                {
+                    "total": total,
+                    "result": [
+                        {**PROJECT, "name": "This Weekend"},
+                        {**PROJECT, "id": "456", "name": "Project This Weekend"},
+                    ],
+                },
+            ),
+            ("get_canvas_context", {"projectId": project}, {}),
+        ],
+    )
+
+
+@pytest.mark.parametrize("name", ["This Weekend", "Last Updated", "Was Last Updated"])
+async def test_time_phrase_after_project_word_preserves_a_unique_name(
+    tmp_path: Path, name: str
+) -> None:
+    await _exercise(
+        tmp_path,
+        (
+            f"Use MagicPath to show my project {name}."
+            if name == "Was Last Updated"
+            else f"Use MagicPath to show changes in my project {name}."
+        ),
+        [
+            ("list_projects", {}, {"total": 1, "result": [{**PROJECT, "name": name}]}),
+            ("get_canvas_context", {"projectId": "123"}, {}),
+            ("get_canvas_context", {"projectId": "456"}, {}),
         ],
     )
 

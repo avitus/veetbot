@@ -1532,6 +1532,7 @@ class PythonPlaywrightRuntime:
         found: list[ElementHandle] = []
         captures: list[asyncio.Task[tuple[BrowserElement, BrowserElementFacts] | None]] = []
         region_handles: list[ElementHandle] = []
+        control_watch: JSHandle | None = None
         try:
             if root is not None and not await root.evaluate("""node => {
                 if (!node.isConnected || node.ownerDocument !== document) return false;
@@ -1611,6 +1612,8 @@ class PythonPlaywrightRuntime:
                         handle, f"{revision}:{index}", page_url=page_url, inspection=inspection
                     )
 
+            if guarded and snapshot:
+                control_watch = await page.evaluate_handle(_WATCH_CONTROL_STATE, snapshot)
             captures = [
                 asyncio.create_task(capture(index, handle)) for index, handle in enumerate(snapshot)
             ]
@@ -1648,6 +1651,7 @@ class PythonPlaywrightRuntime:
                         list(handles.values()),
                         region_handles,
                         [draft[0], draft[1]] if draft else None,
+                        control_watch,
                     ],
                 )
                 if (
@@ -1658,6 +1662,9 @@ class PythonPlaywrightRuntime:
                     or not _same_controls(result["controls"], elements)
                 ):
                     raise BrowserProviderError("tool.browser.page_changed", retryable=False)
+                if control_watch is not None:
+                    await control_watch.dispose()
+                    control_watch = None
                 extracted = extracted_observation(result["raw"], extraction, revision)
             observation = BrowserObservation(
                 url=page_url if guarded else page.url,
@@ -1706,6 +1713,8 @@ class PythonPlaywrightRuntime:
             for task in captures:
                 task.cancel()
             await asyncio.gather(*captures, return_exceptions=True)
+            if control_watch is not None:
+                await _release_guards([control_watch])
             released = [*self._elements.values(), *self._regions.values(), *found, *region_handles]
             self._revision = None
             self._elements = {}
@@ -2922,51 +2931,48 @@ _READ_ELEMENT_SCRIPT = """(node, inspected) => {
 }"""
 _ELEMENT_SCRIPT = "(node, inspected) => (" + _READ_ELEMENT_SCRIPT + ")(node, inspected).metadata"
 
+# Playwright resolves disabled state through native, ARIA, presentation,
+# label and retargeting rules. Keep that result only while its DOM inputs
+# are stable. Watch each control's tree and its enclosing shadow hosts.
+_WATCH_CONTROL_STATE = """handles => {
+    let changed = false;
+    const invalidate = () => {
+        changed = true;
+        observer.disconnect();
+        clearTimeout(limit);
+    };
+    const observer = new MutationObserver(invalidate);
+    // Also release if the caller loses the handle during cancellation.
+    const limit = setTimeout(invalidate, 30000);
+    const roots = new Set();
+    for (const handle of handles) {
+        let root = handle.getRootNode();
+        while (!roots.has(root)) {
+            if (roots.size >= 256) { invalidate(); break; }
+            roots.add(root);
+            observer.observe(root, {subtree: true, attributes: true, childList: true});
+            if (!root.host) break;
+            root = root.host.getRootNode();
+        }
+        if (changed) break;
+    }
+    return () => {
+        changed ||= observer.takeRecords().length > 0;
+        observer.disconnect();
+        clearTimeout(limit);
+        return changed;
+    };
+}"""
+
+
 # An observation revision fences navigation, but an account can change without
 # navigating. Recheck every projected predicate in the very same synchronous
 # renderer turn as the rows. Keep handles and private element facts local.
 _EXTRACTION_SNAPSHOT = (
-    """([request, handles, regions, draft]) => {
+    """([request, handles, regions, draft, changed]) => {
+    if (changed && changed()) return null;
     const same = (nodes, prior) => nodes.length === prior.length
         && nodes.every((node, index) => node === prior[index]);
-    // Match Playwright's disabled-state target, including decorative
-    // descendants of a button and controls linked by a wrapping label.
-    const ariaRoles = new Set(('application button gridcell group link menuitem '
-        + 'scrollbar separator tab checkbox columnheader combobox grid listbox menu menubar '
-        + 'menuitemcheckbox menuitemradio option radio radiogroup row rowheader searchbox '
-        + 'slider spinbutton switch tablist textbox toolbar tree treegrid treeitem')
-        .split(' '));
-    // An unsupported role is skipped. A valid role that does not support
-    // aria-disabled (e.g. img) still wins over any following fallback.
-    const otherRoles = new Set(('alert alertdialog article banner blockquote caption cell code '
-        + 'complementary contentinfo definition deletion dialog directory document emphasis feed '
-        + 'figure form generic heading img insertion list listitem log main mark marquee math '
-        + 'meter navigation none note paragraph presentation progressbar region rowgroup search '
-        + 'status strong subscript superscript table tabpanel term time timer tooltip').split(' '));
-    const effectiveRole = node => (node.getAttribute('role') || '').split(' ')
-        .map(role => role.trim()).find(role => ariaRoles.has(role) || otherRoles.has(role));
-    const disabled = node => {
-        if (!node.matches('input,textarea,select') && !node.isContentEditable) {
-            node = node.closest('button,[role=button],[role=checkbox],[role=radio]') || node;
-            if (!node.matches('a,button,[role=link],[role=button],[role=checkbox],[role=radio]'))
-                node = node.closest('label')?.control || node;
-        }
-        if (node.matches('button,input,select,textarea,option,optgroup')
-            && node.matches(':disabled')) return true;
-        const role = effectiveRole(node);
-        if (role && role !== 'none' && role !== 'presentation') {
-            if (!ariaRoles.has(role)) return false;
-        } else if (!node.matches('a[href],area[href],button,input:not([type=hidden]),select,'
-                + 'textarea,option,optgroup,fieldset,datalist,details,hr,tr,th')
-                && !(node.matches('td') && node.closest('table')
-                    && ['grid','treegrid'].includes(effectiveRole(node.closest('table')))))
-            return false;
-        for (let p = node; p; p = p.parentElement || p.getRootNode()?.host) {
-            const state = p.getAttribute('aria-disabled')?.toLowerCase();
-            if (state === 'true' || state === 'false') return state === 'true';
-        }
-        return false;
-    };
     """
     + f"const selector = {_CONTROL_SELECTOR};"
     + f"const candidates = selector.queryAll(document, '0').slice(0, {MAXIMUM_SCANNED_ELEMENTS});"
@@ -2980,7 +2986,7 @@ _EXTRACTION_SNAPSHOT = (
     + """
         const checked = tag === 'input' && ['checkbox','radio'].includes(inputType)
             ? node.checked : null;
-        return {tag, inputType, name, role, checked, disabled: disabled(node)};
+        return {tag, inputType, name, role, checked};
     });
     return {controls, structure, url: location.href,
     """
@@ -2994,7 +3000,6 @@ def _same_controls(controls: list[dict[str, Any]], elements: list[BrowserElement
         (control["role"] or _default_role(control["tag"], control["inputType"])) == element.role
         and control["name"] == element.name
         and control["checked"] == element.checked
-        and control["disabled"] == element.disabled
         for control, element in zip(controls, elements, strict=True)
     )
 

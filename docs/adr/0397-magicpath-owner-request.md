@@ -59,7 +59,9 @@ cannot authorize a call through the previous account's client.
   or who made changes to an unnamed project, including a time limit on
   the activity. Check possible literal names against catalog evidence
   before treating a phrase such as "in Yesterday" as a time limit.
-  Conflicting readings require approval.
+  This includes passive questions such as "When was my project last
+  updated?" Resolve the original destination independently when a time
+  qualifier could itself be the project name. Conflicting readings require approval.
   A possessive such as "my project's" separates the unnamed project
   from its details. A role qualifier such as "permissions for collaborators"
   describes the audience. An additional project reference still needs resolution.
