@@ -1032,7 +1032,7 @@ def record_writes(sessions: HostedProfileSessionService) -> list[bytes]:
     return writes
 
 
-async def verification_started(scenario: HandoffScenario, task: asyncio.Task[None]) -> None:
+async def verification_started(scenario: HandoffScenario, task: asyncio.Task[Any]) -> None:
     """Wait until a handoff's verification loads begin, or its task ends first."""
 
     started = asyncio.ensure_future(scenario.started.wait())
@@ -4706,7 +4706,7 @@ async def test_a_caller_that_left_is_not_signed_in_by_a_write_about_to_start(
         found = await find(profile_id)
         reads += 1
         if reads == 2:
-            sessions._device_verifications[ceremony_id].ended.set()
+            sessions._verifications[ceremony_id].ended.set()
         return found
 
     sessions._store.find_by_profile = left_during_the_last_read  # type: ignore[method-assign]
@@ -4749,8 +4749,152 @@ async def test_a_ready_sign_in_whose_check_is_still_stopping_refuses_a_lease_ret
     assert refused.value.reason_code == "tool.browser.provider_unavailable"
     assert refused.value.retryable
 
-    check = sessions._device_verifications[ceremony_id].task
+    check = sessions._verifications[ceremony_id].task
     assert check is not None
     stopped.set()
     await asyncio.wait_for(check, timeout=2)
     assert (await _acquire_named(sessions, NAME_B)).lease_ref
+
+
+def _slow_to_stop(sessions: HostedProfileSessionService) -> asyncio.Event:
+    """Browsers started from now on stop only once the returned event is set."""
+    original_factory = sessions._runtime_factory
+    stopped = asyncio.Event()
+
+    def factory(tenant_id: str) -> Any:
+        runtime = original_factory(tenant_id)
+        original_close = runtime.close
+
+        async def slow_close() -> None:
+            await stopped.wait()
+            await original_close()
+
+        runtime.close = slow_close  # type: ignore[method-assign]
+        return runtime
+
+    sessions._runtime_factory = factory
+    return stopped
+
+
+@pytest.mark.parametrize("checked_by", ["refresh", "sweep"])
+@pytest.mark.parametrize("ending", ["revoke", "cancel"])
+async def test_ending_a_remote_check_answers_only_once_both_browsers_stop(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, ending: str, checked_by: str
+) -> None:
+    """The check's own pair is signed in too, beside the page the owner used."""
+    monkeypatch.setattr(sessions_module, "CLOSE_ANSWER_SECONDS", 0.05)
+    scenario = HandoffScenario(gate=asyncio.Event())
+    lifecycle, sessions, runtimes, times = services(tmp_path, scenario=scenario)
+    await provision(lifecycle)
+    writes = record_writes(sessions)
+    ceremony_id = await begin_remote(sessions)
+    stopped = _slow_to_stop(sessions)
+
+    async def end() -> None:
+        if ending == "revoke":
+            await sessions.invalidate_profile(PROFILE_ID)
+        else:
+            await sessions.cancel_authentication(ceremony_id, principal())
+
+    checking: asyncio.Task[Any]
+    if checked_by == "sweep":
+        times[0] = NOW + timedelta(minutes=4, seconds=50)
+        checking = asyncio.create_task(sessions.sweep())
+    else:
+        checking = asyncio.create_task(sessions.refresh_authentication(ceremony_id, principal()))
+    try:
+        await verification_started(scenario, checking)
+        for _attempt in range(2):
+            with pytest.raises(BrowserProviderError) as unfinished:
+                await asyncio.wait_for(end(), timeout=2)
+            assert unfinished.value.reason_code == "tool.browser.provider_unavailable"
+            assert unfinished.value.retryable
+            assert sessions._live_browsers_locked() >= 2
+            with pytest.raises(ConflictError):
+                await begin_device(sessions)
+        # The check ends at once: its caller need not wait for the page to settle.
+        [answer] = await asyncio.wait_for(
+            asyncio.gather(checking, return_exceptions=True), timeout=2
+        )
+        if checked_by == "sweep":
+            assert answer is None
+        else:
+            assert not isinstance(answer, BaseException)
+            assert answer.status is BrowserAuthenticationStatus.CANCELLED
+    finally:
+        stopped.set()
+        assert scenario.gate is not None
+        scenario.gate.set()
+        await asyncio.gather(checking, return_exceptions=True)
+    await asyncio.wait_for(end(), timeout=2)
+    assert [runtime.closed for runtime in runtimes] == [True, True, True]
+    assert sessions._live_browsers_locked() == 0
+    assert writes == []
+    assert await ceremony_status(sessions, ceremony_id) is BrowserAuthenticationStatus.CANCELLED
+    assert (await begin_device(sessions))[0] != ceremony_id
+
+
+async def test_the_sweep_waits_out_a_check_its_caller_left(tmp_path: Path) -> None:
+    """The sweep tries once: refused, it would let a finished sign-in expire unsaved."""
+    scenario = HandoffScenario(gate=asyncio.Event())
+    lifecycle, sessions, runtimes, times = services(tmp_path, scenario=scenario)
+    await provision(lifecycle)
+    writes = record_writes(sessions)
+    ceremony_id = await begin_remote(sessions)
+    stopped = _slow_to_stop(sessions)
+    checking = asyncio.create_task(sessions.refresh_authentication(ceremony_id, principal()))
+    await verification_started(scenario, checking)
+    checking.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        # The caller waits for the browsers too, until it is cancelled again.
+        await asyncio.sleep(0)
+        checking.cancel()
+        await asyncio.wait_for(checking, timeout=2)
+
+    assert scenario.gate is not None
+    scenario.gate.set()
+    times[0] = NOW + timedelta(minutes=4, seconds=50)
+    sweeping = asyncio.create_task(sessions.sweep())
+    await asyncio.wait({sweeping}, timeout=0.2)
+    assert len(runtimes) == 3
+    stopped.set()
+    await asyncio.wait_for(sweeping, timeout=5)
+    assert len(writes) == 1
+    assert [runtime.closed for runtime in runtimes] == [True] * 5
+    assert await ceremony_status(sessions, ceremony_id) is BrowserAuthenticationStatus.READY
+
+
+async def test_a_caller_leaving_a_remote_check_never_cuts_its_shutdown_short(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The sign-in stays open, but no second check starts beside the first one's browsers."""
+    monkeypatch.setattr(sessions_module, "CLOSE_ANSWER_SECONDS", 0.05)
+    scenario = HandoffScenario(gate=asyncio.Event())
+    lifecycle, sessions, runtimes, _times = services(tmp_path, scenario=scenario)
+    await provision(lifecycle)
+    writes = record_writes(sessions)
+    ceremony_id = await begin_remote(sessions)
+    stopped = _slow_to_stop(sessions)
+    checking = asyncio.create_task(sessions.refresh_authentication(ceremony_id, principal()))
+    await verification_started(scenario, checking)
+    checking.cancel()
+    await asyncio.sleep(0)
+    checking.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(checking, timeout=2)
+
+    assert sessions._live_browsers_locked() == 3
+    with pytest.raises(BrowserProviderError) as busy:
+        await asyncio.wait_for(sessions.refresh_authentication(ceremony_id, principal()), timeout=2)
+    assert busy.value.retryable
+    assert len(runtimes) == 3
+    stopped.set()
+    async with asyncio.timeout(2):
+        while sessions._live_browsers_locked() > 1:
+            await asyncio.sleep(0.001)
+    assert [runtime.closed for runtime in runtimes] == [False, True, True]
+    assert writes == []
+    assert scenario.gate is not None
+    scenario.gate.set()
+    ready = await sessions.refresh_authentication(ceremony_id, principal())
+    assert ready.status is BrowserAuthenticationStatus.READY
