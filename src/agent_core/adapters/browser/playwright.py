@@ -1551,7 +1551,8 @@ class PythonPlaywrightRuntime:
                 raise BrowserProviderError("tool.browser.page_changed", retryable=False)
             document = self._main_frame_navigations
             readable = await page.evaluate(READABLE_TEXT_SCRIPT, root)
-            page_text = readable.copy() if extraction is not None else None
+            guarded = extraction is not None and extraction.verify_evidence
+            page_text = readable.copy() if guarded else None
             known = await self._confirmed_draft(root)
             if known and len((known + readable["text"]).encode("utf-8")) <= 262_144:
                 readable["text"] = known + readable["text"]
@@ -1635,7 +1636,10 @@ class PythonPlaywrightRuntime:
                     handles[element.ref] = handle
                     facts[element.ref] = element_facts
             extracted = None
-            if extraction is not None:
+            if extraction is not None and not guarded:
+                raw = await page.evaluate(EXTRACTION_SCRIPT, extraction.model_dump(mode="json"))
+                extracted = extracted_observation(raw, extraction, revision)
+            elif extraction is not None:
                 draft = self._known_draft if known else None
                 result = await page.evaluate(
                     _EXTRACTION_SNAPSHOT,
@@ -1656,7 +1660,7 @@ class PythonPlaywrightRuntime:
                     raise BrowserProviderError("tool.browser.page_changed", retryable=False)
                 extracted = extracted_observation(result["raw"], extraction, revision)
             observation = BrowserObservation(
-                url=page.url if extraction is None else page_url,
+                url=page_url if guarded else page.url,
                 title=await page.title(),
                 revision=revision,
                 text=readable["text"],
@@ -2925,8 +2929,24 @@ _EXTRACTION_SNAPSHOT = (
     """([request, handles, regions, draft]) => {
     const same = (nodes, prior) => nodes.length === prior.length
         && nodes.every((node, index) => node === prior[index]);
+    // Match Playwright's disabled-state target, including decorative
+    // descendants of a button and controls linked by a wrapping label.
+    const ariaRoles = new Set(('application button composite gridcell group input link menuitem '
+        + 'scrollbar separator tab checkbox columnheader combobox grid listbox menu menubar '
+        + 'menuitemcheckbox menuitemradio option radio radiogroup row rowheader searchbox '
+        + 'select slider spinbutton switch tablist textbox toolbar tree treegrid treeitem')
+        .split(' '));
     const disabled = node => {
-        if (node.matches(':disabled')) return true;
+        if (!node.matches('input,textarea,select') && !node.isContentEditable) {
+            node = node.closest('button,[role=button],[role=checkbox],[role=radio]') || node;
+            if (!node.matches('a,button,[role=link],[role=button],[role=checkbox],[role=radio]'))
+                node = node.closest('label')?.control || node;
+        }
+        if (node.matches('button,input,select,textarea,option,optgroup')
+            && node.matches(':disabled')) return true;
+        const role = node.getAttribute('role');
+        if (role ? !ariaRoles.has(role) : !node.matches('a[href],button,input,select,textarea,'
+                + 'option,optgroup,fieldset,summary,details,hr,menu')) return false;
         for (let p = node; p; p = p.parentElement || p.getRootNode()?.host) {
             const state = p.getAttribute('aria-disabled')?.toLowerCase();
             if (state === 'true' || state === 'false') return state === 'true';

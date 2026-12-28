@@ -33,6 +33,7 @@ from agent_core.tools.browser_results import (
 
 _EXTRACTION_SCHEMA = BrowserExtractionRequest.model_json_schema()
 _EXTRACTION_SCHEMA["properties"].pop("scope")
+_EXTRACTION_SCHEMA["properties"].pop("verify_evidence")
 _EXTRACTION_DEFINITIONS = {"f": _EXTRACTION_SCHEMA.pop("$defs")["BrowserExtractionField"]}
 _EXTRACTION_SCHEMA["properties"]["fields"]["items"] = {"$ref": "#/$defs/f"}
 _EXTRACTION_SCHEMA.pop("title", None)
@@ -182,9 +183,17 @@ class BrowserObserveTool:
             if "extract" in arguments:
                 if set(arguments) != {"extract"}:
                     raise ValueError("extraction cannot be combined with another mode")
-                if isinstance(arguments["extract"], dict) and "scope" in arguments["extract"]:
-                    raise ValueError("extraction scope belongs to the pinned tool version")
+                if isinstance(arguments["extract"], dict) and (
+                    {"scope", "verify_evidence"} & arguments["extract"].keys()
+                ):
+                    raise ValueError("extraction constraints belong to the runtime")
                 extraction = BrowserExtractionRequest.model_validate(arguments["extract"])
+                workflow = context.working_state.get("browser_workflow")
+                if (
+                    isinstance(workflow, dict)
+                    and workflow.get("verify_extraction_call") == context.call_id
+                ):
+                    extraction = extraction.model_copy(update={"verify_evidence": True})
                 if extraction.kind == "articles" and self.spec.version == "1.7.0":
                     raise ValueError("article extraction requires browser.observe 1.8.0")
                 if self._open_shadow_extraction and extraction.kind != "articles":

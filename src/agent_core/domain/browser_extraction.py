@@ -28,6 +28,8 @@ class BrowserExtractionRequest(BaseModel):
     fields: list[BrowserExtractionField] = Field(min_length=1, max_length=8)
     row_limit: int = Field(default=20, ge=1, le=50)
     scope: BrowserExtractionScope = "main_document"
+    # Internal workflow constraint. Omit it on the wire for ordinary reads.
+    verify_evidence: bool = Field(default=False, exclude_if=lambda value: not value)
 
     @model_validator(mode="after")
     def unique_fields(self) -> BrowserExtractionRequest:

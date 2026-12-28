@@ -371,3 +371,5 @@ async def test_typed_row_branch_skips_or_approves_exactly_one_effect(
         assert effects == [True] * int(needs_action)
         assert len(provider.actions) == int(needs_action)
         assert len(provider.requests) == 1 + int(retry) - int(initial.endswith("Before"))
+        for request in provider.requests:
+            assert request.model_dump().get("verify_evidence", False) is guarded

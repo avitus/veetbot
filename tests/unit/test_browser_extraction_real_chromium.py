@@ -194,7 +194,9 @@ async def test_extraction_reports_bounds_and_unsupported_structure(fixture: str)
             assert "CANARY" not in str(data)
 
 
-@pytest.mark.parametrize("marker", ["text", "region", "control", "checked", "disabled"])
+@pytest.mark.parametrize(
+    "marker", ["text", "region", "control", "checked", "disabled", "unrelated"]
+)
 async def test_extraction_never_pairs_prior_account_evidence_with_switched_rows(
     marker: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -210,6 +212,7 @@ async def test_extraction_never_pairs_prior_account_evidence_with_switched_rows(
             "control": "<button aria-label='Account A'></button>",
             "checked": "<input type=checkbox checked>",
             "disabled": "<button disabled></button>",
+            "unrelated": "<button disabled>Sync</button>",
         }[marker]
         return html(evidence + "<table><tr><td>First</td></tr></table>")
 
@@ -241,9 +244,41 @@ async def test_extraction_never_pairs_prior_account_evidence_with_switched_rows(
         request = BrowserExtractionRequest.model_validate(
             extraction_arguments(first.revision)["extract"]
         )
+        if marker == "unrelated":
+            result = await runtime.extract(request)
+            assert switched and result.extraction is not None
+            assert result.extraction.rows[0].cells[0].text == "First"
+            assert result.elements[0].ref in runtime._elements
+            return
         with pytest.raises(BrowserProviderError, match="page_changed"):
-            await runtime.extract(request)
+            await runtime.extract(request.model_copy(update={"verify_evidence": True}))
         assert switched and runtime._revision is None
+
+
+@pytest.mark.parametrize(
+    "markup",
+    [
+        "<button disabled><span role=img>Icon</span></button>",
+        "<label><span role=img>Icon</span><input disabled></label>",
+        "<div role=button aria-disabled=true><span role=img>Icon</span></div>",
+        "<div aria-disabled=true><span role=img>Icon</span></div>",
+    ],
+)
+async def test_guarded_extraction_retains_stable_disabled_state(markup: str) -> None:
+    from agent_core.domain.browser_extraction import BrowserExtractionRequest
+
+    async def home(request: Request) -> Response:
+        del request
+        return html(markup + "<table><tr><td>First</td></tr></table>")
+
+    async with browsing([Route("/", home)]) as (site, runtime):
+        first = await runtime.navigate(site.url("/"))
+        request = BrowserExtractionRequest.model_validate(
+            extraction_arguments(first.revision)["extract"]
+        ).model_copy(update={"verify_evidence": True})
+        result = await runtime.extract(request)
+        assert result.extraction is not None
+        assert [el.disabled for el in result.elements] == [el.disabled for el in first.elements]
 
 
 @pytest.mark.parametrize("failure", ["error", "cancel", "navigation"])

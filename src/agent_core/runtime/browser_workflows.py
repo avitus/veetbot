@@ -1102,6 +1102,16 @@ class BrowserWorkflowRunner:
             "browser.act",
         }:
             raise ConflictError("browser workflow has unexpected pending work")
+        # Derive this again on resume, including a pending stale retry. Bind the
+        # private provider constraint to this call only, outside tool arguments.
+        state.pop("verify_extraction_call", None)
+        if calls[0].name == "browser.observe" and "extract" in calls[0].arguments:
+            recipe = next(entry for entry in self._catalog.recipes if entry.id == state["id"])
+            current = recipe.steps[state.get("next_step", state["completed_steps"])]
+            if current.kind == "extract" and (
+                current.recheck_branch or current.recheck_destination
+            ):
+                state["verify_extraction_call"] = calls[0].call_id
         context.checkpoint.pending_approval_ids = []
         step = Step(
             run_id=context.run.id,

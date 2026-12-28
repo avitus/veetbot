@@ -929,6 +929,11 @@ async def test_generic_prepositional_canvas_lookup(tmp_path: Path) -> None:
         "Which project members still have access to my canvas?",
         "Show who last viewed my canvas.",
         "Who has recently updated my project?",
+        "Who updated my project yesterday?",
+        "Who edited my canvas last week?",
+        "Show changes to my project in the last 30 days.",
+        "Show my project's activity since Monday.",
+        "Show me recent changes in my project today in MagicPath.",
         "What changed in the layout of my project?",
         "Show the history of changes to my canvas.",
         "Show the latest updates within my project.",
@@ -1334,6 +1339,8 @@ async def test_unresolved_possessive_project_cannot_waive_canvas_approval(
     [
         ("Show changes to project Apollo.", "get_canvas_context", {"projectId": "456"}),
         ("Show changes to my project Apollo.", "get_canvas_context", {"projectId": "456"}),
+        ("Who updated my project Apollo yesterday?", "get_canvas_context", {"projectId": "456"}),
+        ("Show my project Yesterday.", "get_canvas_context", {"projectId": "456"}),
         (
             "Show my project\u2019s links to project Apollo.",
             "get_canvas_context",

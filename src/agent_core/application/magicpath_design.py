@@ -327,6 +327,16 @@ def _split_endings(subject: str) -> tuple[str, tuple[str, ...]]:
     return subject, tuple(endings)
 
 
+_PERIOD = re.compile(
+    r" (?:since |on |during |over |in |within )?(?:the )?"
+    r"(?:today|yesterday|recently|lately|so far|just now|earlier|"
+    r"(?:this|last|past|previous|current)(?: \d+)? "
+    r"(?:minutes?|hours?|days?|weeks?|months?|quarters?|years?|morning|afternoon|evening|night)|"
+    r"(?:last )?(?:monday|tuesday|wednesday|thursday|friday|saturday|sunday)|"
+    r"\d+ (?:minutes?|hours?|days?|weeks?|months?|years?) ago)$"
+)
+
+
 def _destinations(
     subject: str, calls: list[ToolInvocation], context: str, *, basic_canvas: bool
 ) -> set[str] | None:
@@ -338,6 +348,19 @@ def _destinations(
     stem = subject.rstrip(".!?")
     punctuation = subject[len(stem) :]
     subject, endings = _split_endings(stem)
+    if basic_canvas and (period := _PERIOD.search(subject)):
+        # Time qualifies activity. Without a detail or question, "my
+        # project Yesterday" can still be a name. Retain both readings
+        # when comparing with actual catalog evidence.
+        earlier = subject[: period.start()]
+        if not _generic_reference(earlier) and re.search(
+            r"\b(?:who|when|what|which|how|activity|history|timeline|changes?|updates?|"
+            r"edits?|revisions?|versions?|comments?|access|edited|viewed|updated|"
+            r"modified|changed|opened|shared|accessed)\b",
+            earlier,
+        ):
+            subject = earlier
+            endings += tuple(period[0] + tail for tail in ("", *endings))
     location = re.fullmatch(r"(.+?) (in|from|of|for|about|on) (.+)", subject)
     detail = None
     if basic_canvas:

@@ -1575,9 +1575,11 @@ async def test_expansion_crosses_authenticated_http_with_lease_and_validation(
         assert calls == [request]
 
 
+@pytest.mark.parametrize("guarded", [False, True])
 async def test_extraction_crosses_authenticated_http_with_lease_and_validation(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    guarded: bool,
 ) -> None:
     from agent_core.domain.browser_extraction import BrowserExtractionRequest
     from tests.unit.test_browser_extraction import extracted_page, extraction_arguments
@@ -1614,11 +1616,15 @@ async def test_extraction_crosses_authenticated_http_with_lease_and_validation(
 
         # This runtime starts with no extraction capability, like an older service adapter.
         request = BrowserExtractionRequest.model_validate(extraction_arguments()["extract"])
+        assert "verify_evidence" not in request.model_dump()
+        if guarded:
+            request = request.model_copy(update={"verify_evidence": True})
         with pytest.raises(BrowserProviderError, match="action_not_allowed"):
             await sessions.extract(lease.lease_ref, request)
         monkeypatch.setattr(runtimes[0], "extract", extract, raising=False)
         page = await sessions.extract(lease.lease_ref, request)
         assert page.revision == "new-revision" and calls == [request]
+        assert calls[0].model_dump().get("verify_evidence", False) is guarded
         response = await http.post(
             "/v1/browser-sessions:observe",
             json={
