@@ -121,16 +121,15 @@ _PROJECT_ID = r"project(?:\s*id)?[\s:#=/]+([0-9]+)"
 _OBJECT_ID = r"(?:component|image|revision) [0-9]+"
 
 
-def _matches(phrase: str, rows: list[dict[str, Any]], suffix: str = "") -> set[str]:
+def _matches(phrase: str, rows: list[dict[str, Any]], endings: tuple[str, ...] = ()) -> set[str]:
     """Keep literal names alongside grammatical readings."""
-    names = {phrase, phrase.removesuffix(" please")}
+    names = {phrase}
     for words in _MODIFIERS:
         names |= {re.sub(rf"^(?:{words}) ", "", name) for name in names}
     targets = {match[1] for name in names if (match := re.fullmatch(_PROJECT_ID, name))}
     names |= {name.removeprefix("project ") for name in names if not name.endswith(" project")}
     names |= {name.removesuffix(" project") for name in names}
-    if suffix:
-        names |= {name + suffix for name in names}
+    names |= {name + ending for name in names for ending in endings}
     return targets | {row["id"] for row in rows if row["name"].strip().casefold() in names}
 
 
@@ -177,47 +176,70 @@ def _complete_projects(calls: list[ToolInvocation]) -> list[dict[str, Any]] | No
     return rows
 
 
-def _generic_subject(subject: str, location: re.Match[str] | None) -> bool:
+def _generic_subject(
+    subject: str, location: re.Match[str] | None, context: str, *, basic_canvas: bool
+) -> bool:
     if location:
-        return _generic_reference(location[2]) and (
-            _generic_reference(location[1])
-            or re.fullmatch(
-                _INTRO
-                + r"(?:details|contents|information|overview|summary|status|components|images)",
-                location[1],
+        left, relation, right = location.groups()
+        if _generic_reference(right):
+            # The older ID-only canvas permission covers questions about an
+            # unnamed project regardless of the requested details.
+            if (
+                basic_canvas
+                and relation in {"of", "about"}
+                and not re.search(r"\b(?:project|canvas)\b", left)
+            ):
+                return True
+            return (
+                _generic_reference(left)
+                or re.fullmatch(
+                    _INTRO
+                    + r"(?:details|contents|information|overview|summary|status|components|images)",
+                    left,
+                )
+                is not None
             )
+        # The owner can restate the PR panel's subject in full. Initials
+        # alone would also accept unrelated names like "Product Roadmap".
+        return (
+            relation == "for"
+            and right == "pull requests"
+            and re.fullmatch(r"(?:it|this|that) with an? [\w -]+ layout", left) is not None
+            and re.search(r"\b(?:pr|pull request) (?:panel|screen|page|widget)\b", context)
             is not None
         )
     return (
         _generic_reference(subject)
-        or subject in {"design", "the design", "projects", "my projects"}
-        or (
-            re.fullmatch(r"(?:it|this|that)(?: with .+)?", subject) is not None
-            and not re.search(r"\bprojects?\b", subject)
-        )
+        or subject in {"design", "the design", "projects", "my projects", "it", "this", "that"}
         or re.fullmatch(_OBJECT_ID, subject) is not None
     )
 
 
 def _destinations(
-    subject: str, calls: list[ToolInvocation], *, service_named: bool
+    subject: str, calls: list[ToolInvocation], context: str, *, basic_canvas: bool
 ) -> set[str] | None:
     """None permits discovery. An empty set means the target could not be established."""
-    # The service name may also be the end of a literal project name.
-    integration = re.search(r" (?:in|with|using|on) magicpath$", subject)
-    suffix = integration[0] if integration else ""
-    subject = subject.removesuffix(suffix)
-    location = re.fullmatch(r"(.+?) (?:in|from|of) (.+)", subject)
-    generic = _generic_subject(subject, location)
+    # Accumulate all readings before matching. Politeness may precede or
+    # follow the service phrase, and either can belong to the literal name.
+    endings: set[str] = set()
+    service = r" (?:in|with|using|on) magicpath$"
+    polite = r",? please$"
+    for pattern in (polite, service, polite):
+        if ending := re.search(pattern, subject):
+            endings |= {ending[0], *(ending[0] + tail for tail in endings)}
+            subject = subject[: ending.start()]
+    suffix = any("magicpath" in ending for ending in endings)
+    location = re.fullmatch(r"(.+?) (in|from|of|for|about|on) (.+)", subject)
+    generic = _generic_subject(subject, location, context, basic_canvas=basic_canvas)
     rows = _complete_projects(calls)
     if rows is None:
-        if generic and not (suffix and service_named):
+        if generic and not (suffix and "magicpath" in context):
             return None
         # Only ID-only instructions can rule out a competing name without a listing.
         direct = re.fullmatch(rf"(?:{_OBJECT_ID}(?: and {_OBJECT_ID})* in )?{_PROJECT_ID}", subject)
         return {direct[1]} if direct and not suffix else set()
 
-    targets = _matches(subject, rows, suffix)
+    targets = _matches(subject, rows, tuple(endings))
     if location:
         # A name preceding the preposition can veto a conflicting destination,
         # but cannot substitute for a missing one.
@@ -229,7 +251,7 @@ def _destinations(
             and not _generic_reference(location[1])
         ):
             return set()
-        targets.update(_matches(location[2], rows, suffix))
+        targets.update(_matches(location[3], rows, tuple(endings)))
         if prefix and prefix != targets:
             return set()
     if generic and not targets:
@@ -238,14 +260,15 @@ def _destinations(
 
 
 def _project_scope(
-    text: str, calls: list[ToolInvocation], bound: EventEnvelope | None
+    text: str, calls: list[ToolInvocation], bound: EventEnvelope | None, *, basic_canvas: bool
 ) -> set[str] | None:
     phrase = text.rstrip(".!?").casefold()
     verb = re.search(rf"\b(?:{_DESIGN}|{_LOOKUP}|open)\s+(.+)$", phrase)
     targets = _destinations(
         verb[1] if verb else phrase,
         calls,
-        service_named=verb is not None and "magicpath" in phrase[: verb.start(1)],
+        phrase[: verb.start(1)] if verb else "",
+        basic_canvas=basic_canvas,
     )
     if bound is None:
         return targets
@@ -412,7 +435,7 @@ async def requested_design_step(
     ]
     binding = f"magicpath-draft:{action.run_id}:{source.sequence}"
     bound = await uow.events.get_by_derivation(binding, principal)
-    scope = _project_scope(text, calls, bound)
+    scope = _project_scope(text, calls, bound, basic_canvas=canvas_read)
     if _read(method, args, text):
         # An explicit search phrase authorizes discovery alone. It cannot supply
         # a project argument or override a draft binding.

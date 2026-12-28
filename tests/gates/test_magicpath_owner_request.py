@@ -630,6 +630,9 @@ async def test_complete_listing_resolves_a_design_destination(
         "Use MagicPath to redesign Missing.",
         "Use MagicPath to redesign it with a layout for project 123.",
         "Use MagicPath to redesign it with a layout for the Apollo project.",
+        "Use MagicPath to redesign it with a layout for Apollo.",
+        "Use MagicPath to redesign it with a layout for Missing.",
+        "Use MagicPath to redesign it with a layout for Missing Name.",
     ],
 )
 @pytest.mark.parametrize(
@@ -901,6 +904,9 @@ async def test_generic_prepositional_canvas_lookup(tmp_path: Path) -> None:
         "Show me my MagicPath canvas.",
         "Show me the details of my project.",
         "Inspect the details of my project in MagicPath.",
+        "Show me the details about my project.",
+        "Tell me more about my project.",
+        "What is the status of my project?",
     ],
 )
 async def test_indirect_object_does_not_name_a_canvas_destination(
@@ -992,6 +998,58 @@ async def test_generic_and_object_readings_cannot_override_a_literal(
                     ],
                 },
             ),
+            ("create_canvas_shapes", {"projectId": "123", "shapes": [SHAPE]}, {}),
+        ],
+    )
+
+
+@pytest.mark.parametrize("preposition", ["in", "with", "on", "using"])
+@pytest.mark.parametrize("ending", [" please", ", please"])
+async def test_service_and_politeness_are_independent_name_ambiguities(
+    tmp_path: Path, preposition: str, ending: str
+) -> None:
+    name = f"Apollo {preposition} MagicPath"
+    await _exercise(
+        tmp_path,
+        f"Use MagicPath to redesign {name}{ending}.",
+        [
+            (
+                "list_projects",
+                {},
+                {
+                    "total": 2,
+                    "result": [
+                        {**PROJECT, "name": "Apollo"},
+                        {**PROJECT, "id": "456", "name": name},
+                    ],
+                },
+            ),
+            ("create_canvas_shapes", {"projectId": "456", "shapes": [SHAPE]}, {}),
+        ],
+    )
+
+
+async def test_layout_for_a_named_project_binds_that_project(tmp_path: Path) -> None:
+    await _exercise(
+        tmp_path,
+        "Use MagicPath to redesign it with a layout for Apollo.",
+        [
+            ("list_projects", {}, {"total": 1, "result": [{**PROJECT, "name": "Apollo"}]}),
+            ("create_canvas_shapes", {"projectId": "123", "shapes": [SHAPE]}, {}),
+            ("get_project", {"projectId": "456"}, {}),
+        ],
+    )
+
+
+@pytest.mark.parametrize("name", ["Product Roadmap", "Personal Records"])
+async def test_panel_initials_do_not_authorize_an_unresolved_project(
+    tmp_path: Path, name: str
+) -> None:
+    await _exercise(
+        tmp_path,
+        f"The PR panel needs work. Use MagicPath to redesign it with a cleaner layout for {name}.",
+        [
+            ("list_projects", {}, {"total": 1, "result": [{**PROJECT, "name": "Other"}]}),
             ("create_canvas_shapes", {"projectId": "123", "shapes": [SHAPE]}, {}),
         ],
     )

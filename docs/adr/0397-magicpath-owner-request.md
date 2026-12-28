@@ -31,9 +31,13 @@ cannot authorize a call through the previous account's client.
   both readings of a name ending in a phrase such as "in MagicPath".
   Check literal matches before treating a phrase as generic or as an
   object reference. Include both "Me Apollo" and "Apollo" for "Show me
-  Apollo". An explicit project ID alone or with numeric object IDs needs
-  no name lookup. For
-  an ID embedded in prose, require a complete listing to rule out a
+  Apollo". Preserve both readings even when "please" precedes or follows
+  the service name. A qualifier such as "a layout for Apollo" specifies
+  a destination. When the owner already identified the PR panel, a
+  layout "for pull requests" can describe its contents. Check catalog
+  matches first. Do not generalize this to arbitrary matching initials.
+  An explicit project ID alone or with numeric object IDs needs no name
+  lookup. For an ID embedded in prose, require a complete listing to rule out a
   competing literal name. An unresolved or conflicting project reference
   requires approval. A direct search can precede discovery
   but cannot bypass a discovered project scope.
