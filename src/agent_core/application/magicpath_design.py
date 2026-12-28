@@ -103,31 +103,35 @@ def _requested_ids(text: str, kind: str) -> set[str]:
     return set(re.findall(rf"\b{kind}(?:\s*id)?[\s:#=/]+([0-9]+)\b", text, re.I))
 
 
-def _destination(phrase: str) -> str | None:
-    """Keep the whole destination. None denotes a generic request or discovery."""
-    if re.search(r"\b(?:my|our|a|the|this|that|current|selected|active) project$", phrase):
+def _destinations(phrase: str) -> set[str] | None:
+    """Keep literal names alongside grammatical readings. None denotes discovery."""
+    verb = re.search(rf"\b(?:{_DESIGN}|{_LOOKUP}|open)\s+(.+)$", phrase)
+    subject = verb[1] if verb else phrase
+    if re.fullmatch(
+        r"(?:(?:my|our|a|the|this|that) )?(?:(?:current|selected|active|open) )?"
+        r"(?:project(?:(?:['\u2019]s)? canvas)?|canvas|selection)",
+        subject,
+    ):
         return None
     named = re.search(r"\bproject\s+(.+)$", phrase)
     if named:
-        return named[1]
+        return {subject, named[0], named[1]}
     # Resolve an explicit destination before considering the object of the verb.
-    location = re.search(r"\b(?:in|from|of)\s+(.+)$", phrase)
-    subject = location or re.search(rf"\b(?:{_DESIGN}|{_LOOKUP}|open)\s+(.+)$", phrase)
-    if not subject:
-        return "" if re.search(r"\bproject\b", phrase) else None
-    target = subject[1].removeprefix("the ")
-    if target.endswith(" project"):
-        return target.removesuffix(" project")
+    location = re.search(r"\b(?:in|from|of)\s+(.+)$", subject)
+    if not verb and not location:
+        return set() if re.search(r"\bproject\b", phrase) else None
+    target = location[1] if location else subject
     if not location and (
-        target in {"design", "selection", "my selection", "canvas", "projects", "my projects"}
+        target in {"design", "the design", "projects", "my projects"}
         or re.fullmatch(r"(?:it|this|that)(?: with .+)?", target)
         or re.fullmatch(r"(?:component|image|revision) \d+", target)
     ):
         return None
-    return target
+    names = {subject, target, target.removeprefix("the ")}
+    return names | {name.removesuffix(" project") for name in names}
 
 
-def _named_project(target: str, calls: list[ToolInvocation]) -> set[str]:
+def _named_project(names: set[str], calls: list[ToolInvocation]) -> set[str]:
     """Match the complete name against a single unfiltered project listing."""
     projects = [call for call in calls if call.tool_name == _PREFIX + "list_projects"]
     if not projects:
@@ -146,7 +150,7 @@ def _named_project(target: str, calls: list[ToolInvocation]) -> set[str]:
     )
     if (
         listing.truncated
-        or not _read("list_projects", args, target)
+        or not _read("list_projects", args, "")
         or args.get("offset", 0) != 0
         or "personal" in args
         or (limit is not None and (len(rows) > limit or (len(rows) == limit and not complete)))
@@ -163,7 +167,7 @@ def _named_project(target: str, calls: list[ToolInvocation]) -> set[str]:
         row["id"]
         for row in rows
         if isinstance(row.get("name"), str)
-        and row["name"].strip().casefold() == target
+        and row["name"].strip().casefold() in names
         and _numeric(row.get("id"))
     }
 
@@ -178,8 +182,8 @@ def _project_scope(
     mentions = re.findall(r"\bproject\b", phrase)
     if len(mentions) > 1:
         return set()
-    if not targets and (target := _destination(phrase)) is not None:
-        targets = _named_project(target, calls)
+    if not targets and (names := _destinations(phrase)) is not None:
+        targets = _named_project(names, calls)
         if len(targets) != 1:
             return set()
     if bound is not None:

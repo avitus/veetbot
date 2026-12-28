@@ -25,7 +25,9 @@ cannot authorize a call through the previous account's client.
   in an instruction such as "Redesign Apollo in MagicPath." A partial page,
   multiple matches or an unresolved name requires approval. At the page
   limit, require explicit evidence that the listing is complete.
-  A generic reference such as "my project" specifies no target. Without
+  Consider the literal name as well as the name without an article or
+  trailing "project". If those identify different projects, ask for approval.
+  A generic reference such as "my project" or "my canvas" specifies no target. Without
   a specified project, new project reads need a project discovered in this
   run. Preserve the earlier basic canvas read when no target was specified.
   An unscoped search or selection cannot establish a scoped result.

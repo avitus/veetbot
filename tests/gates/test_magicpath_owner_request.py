@@ -677,3 +677,58 @@ async def test_request_for_discovery_is_not_a_project_name(
             ("delete_canvas_shapes", {"projectId": "123", "shapeIds": ["one"]}, {}),
         ],
     )
+
+
+@pytest.mark.parametrize(
+    "reference",
+    [
+        "my canvas",
+        "our canvas",
+        "the current canvas",
+        "my project canvas",
+        "the active project canvas",
+        "this canvas",
+        "my project's canvas",
+    ],
+)
+async def test_basic_canvas_reference_needs_no_catalog_match(
+    tmp_path: Path, reference: str
+) -> None:
+    await _exercise(
+        tmp_path,
+        f"Inspect {reference} in MagicPath.",
+        [
+            ("get_canvas_context", {"projectId": "123"}, {}),
+            ("delete_canvas_shapes", {"projectId": "123", "shapeIds": ["one"]}, {}),
+        ],
+    )
+
+
+@pytest.mark.parametrize("other", ["Apollo Project", "The Apollo", "The Apollo Project"])
+@pytest.mark.parametrize(
+    "method,args",
+    [
+        ("list_project_images", {"projectId": "123"}),
+        ("create_canvas_shapes", {"projectId": "123", "shapes": [SHAPE]}),
+    ],
+)
+async def test_ambiguous_full_project_phrases_require_approval(
+    tmp_path: Path, other: str, method: str, args: dict[str, Any]
+) -> None:
+    await _exercise(
+        tmp_path,
+        "Use MagicPath to redesign the Apollo Project.",
+        [
+            (
+                "list_projects",
+                {},
+                {
+                    "result": [
+                        {**PROJECT, "name": "Apollo"},
+                        {**PROJECT, "id": "456", "name": other},
+                    ]
+                },
+            ),
+            (method, args, {}),
+        ],
+    )
