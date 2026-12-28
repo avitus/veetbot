@@ -245,12 +245,16 @@ waits for the same close, so each request ends in bounded time and none
 confirms a stop that has not happened. Waiting for the service lock counts
 against the same bound, and so does the expiry a cancelled sign-in runs first. A sign-in's browser stops the same way, as the
 service's own task outside the lock, counted against capacity with its profile
-reserved until it has stopped. A device handoff's check is the service's own
+reserved until it has stopped. A sign-in's check, of a device handoff or of a
+remote sign-in's page by a status request or the sweep, is the service's own
 task too: a cancel, a revocation or its caller leaving ends the check at once,
 its two browsers count and its profile stays reserved until both have stopped,
 and a cancel or revocation answers only then, or as retryable at the same
 bound. Until they stop, a decided sign-in's profile refuses a lease as
-retryable. An acquisition whose start failed answers within that bound as well,
+retryable. A remote sign-in whose status request left stays open, and another
+status request is refused as retryable until the first one's browsers stop. The
+sweep, which checks a sign-in only once, waits for them within its own budget
+instead. An acquisition whose start failed answers within that bound as well,
 while the service goes on stopping its browser. A lease that expires while a
 repeat waits for other browsers to stop is closed rather than joined, and the
 repeat starts its own once that browser has stopped. Every teardown, expiry included, waits for an
