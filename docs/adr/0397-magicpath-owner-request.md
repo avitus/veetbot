@@ -52,7 +52,8 @@ cannot authorize a call through the previous account's client.
   A generic reference such as "my project" or "my canvas" specifies no target. Without
   a specified project, new project reads need a project discovered in this
   run. Preserve the earlier basic canvas read when no target was specified,
-  including questions about the owner's project activity log or timeline.
+  including questions about the owner's project activity log, timeline
+  or changes to an unnamed project.
   Recognize detail nouns and their modifiers. An unknown phrase after
   "my project" can name a project even in lowercase and requires resolution.
   An unscoped search or selection cannot establish a scoped result.

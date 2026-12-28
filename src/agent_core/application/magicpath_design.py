@@ -266,6 +266,12 @@ def _destinations(
     punctuation = subject[len(stem) :]
     subject, endings = _split_endings(stem)
     location = re.fullmatch(r"(.+?) (in|from|of|for|about|on) (.+)", subject)
+    if basic_canvas and not location:
+        # "Changes to my project" describes an unnamed destination. Do not
+        # shorten a literal name such as "Road to Avalon" to its final word.
+        detail = re.fullmatch(r"(.+?) (to|within|inside|across|regarding|concerning) (.+)", subject)
+        if detail and _generic_reference(detail[3]):
+            location = detail
     generic = _generic_subject(subject, location, context, basic_canvas=basic_canvas)
     rows = _complete_projects(calls)
     if rows is None:

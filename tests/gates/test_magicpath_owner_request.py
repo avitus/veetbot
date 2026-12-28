@@ -921,6 +921,9 @@ async def test_generic_prepositional_canvas_lookup(tmp_path: Path) -> None:
         "Tell me more about my project.",
         "What is the status of my project?",
         "Show recent changes in my project.",
+        "Show changes to my project.",
+        "Show the latest updates within my project.",
+        "Show revisions made to my canvas.",
         "Show recent project changes in my project.",
         "Show my project activity log.",
         "Show my project timeline.",
@@ -1306,5 +1309,35 @@ async def test_unresolved_possessive_project_cannot_waive_canvas_approval(
         f"Show my project {name}.",
         [
             ("get_canvas_context", {"projectId": "456"}, {}),
+        ],
+    )
+
+
+@pytest.mark.parametrize(
+    "instruction,method,args",
+    [
+        ("Show changes to project Apollo.", "get_canvas_context", {"projectId": "456"}),
+        ("Show changes to my project Apollo.", "get_canvas_context", {"projectId": "456"}),
+        (
+            "Use MagicPath to show changes to my project.",
+            "list_project_images",
+            {"projectId": "456"},
+        ),
+        (
+            "Use MagicPath to redesign changes to my project.",
+            "create_canvas_shapes",
+            {"projectId": "456", "shapes": [SHAPE]},
+        ),
+    ],
+)
+async def test_basic_detail_question_cannot_extend_other_permissions(
+    tmp_path: Path, instruction: str, method: str, args: dict[str, Any]
+) -> None:
+    await _exercise(
+        tmp_path,
+        instruction,
+        [
+            ("list_projects", {}, {"result": [{**PROJECT, "id": "456"}]}),
+            (method, args, {}),
         ],
     )
