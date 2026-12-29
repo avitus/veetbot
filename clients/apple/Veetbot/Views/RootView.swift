@@ -639,7 +639,7 @@ public struct RootView: View {
         #else
         switch coordinator.mode {
         case .cockpit, .chat: !usesDirectSidebarActivation
-        case .email: !usesDirectSidebarActivation || !mailboxSidebarVisible
+        case .email: false // The compact Email heading owns the mode menu.
         }
         #endif
     }

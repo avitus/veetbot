@@ -1472,8 +1472,15 @@ final class ConversationNavigationUITests: XCTestCase {
         activate(inbox)
         XCTAssertTrue(row.waitForExistence(timeout: 5))
         XCTAssertFalse(app.buttons["sidebar.settings"].isHittable, "The hidden Chat toolbar must not leak into Email")
+        let compact = app.buttons["email.mode-menu"].exists
+        if compact { activate(app.buttons["email.more"]) }
         XCTAssertTrue(app.buttons["email.learning"].isHittable)
         XCTAssertTrue(app.buttons["email.refresh"].isHittable)
+        if compact {
+            activate(app.buttons["email.learning"])
+            XCTAssertTrue(app.staticTexts["Email learning"].waitForExistence(timeout: 5))
+            activate(app.buttons["Done"])
+        }
         #if os(macOS)
         activate(app.buttons["email.learning"])
         XCTAssertTrue(app.staticTexts["Email learning"].waitForExistence(timeout: 5))
@@ -1549,7 +1556,10 @@ final class ConversationNavigationUITests: XCTestCase {
         XCTAssertTrue(app.textFields["email.draft-bcc"].exists)
         XCTAssertTrue(app.textFields["email.draft-subject"].exists)
         beforeLeavingEmail?()
-        activate(app.buttons["mode.chat"])
+        #if os(iOS)
+        if compact { activate(app.navigationBars.buttons.firstMatch) }
+        #endif
+        switchFromEmailToChat()
         XCTAssertFalse(app.textFields["email.search"].isHittable, "Mail search belongs to Email mode")
         #if os(macOS)
         XCTAssertTrue(app.buttons["sidebar.settings"].isHittable,
@@ -2059,8 +2069,11 @@ final class ConversationNavigationUITests: XCTestCase {
         #endif
     }
 
-    /// The census, where the server advertises it, opened from the Email toolbar.
+    /// Compact screens keep the subscriptions census in Mailboxes.
     private func openSubscriptions() {
+        if app.buttons["email.mode-menu"].exists {
+            activate(app.buttons["email.other-mail-views"])
+        }
         let entry = app.buttons["email.subscriptions.open"]
         XCTAssertTrue(entry.waitForExistence(timeout: 10), "An advertising account must offer Subscriptions")
         activate(entry)
@@ -2289,6 +2302,12 @@ final class ConversationNavigationUITests: XCTestCase {
         app.launch()
         openEmailMode()
         activate(app.buttons["email.collection.inbox"])
+        if app.buttons["email.mode-menu"].exists {
+            activate(app.buttons["email.other-mail-views"])
+            XCTAssertTrue(app.staticTexts["Mailboxes"].waitForExistence(timeout: 5))
+            XCTAssertFalse(app.buttons["email.subscriptions.open"].exists)
+            activate(app.buttons["Done"])
+        }
         XCTAssertFalse(app.buttons["email.subscriptions.open"].exists)
         let bulk = app.buttons["email.thread.\(Self.bulkThreadID)"]
         XCTAssertTrue(bulk.waitForExistence(timeout: 10))
@@ -2378,6 +2397,18 @@ final class ConversationNavigationUITests: XCTestCase {
         selectLegacyMailView("Important")
         XCTAssertTrue(reported.waitForNonExistence(timeout: 10),
                       "A confirmed report keeps the conversation out of the inbox")
+    }
+
+    private func switchFromEmailToChat() {
+        #if os(iOS)
+        let modes = app.buttons["email.mode-menu"]
+        if !app.buttons["mode.chat"].exists && modes.waitForExistence(timeout: 5) {
+            modes.tap()
+            XCTAssertTrue(app.buttons["mode.cockpit"].waitForExistence(timeout: 3))
+            XCTAssertTrue(app.buttons["mode.email"].exists)
+        }
+        #endif
+        activate(app.buttons["mode.chat"])
     }
 
     private func activate(_ element: XCUIElement) {
@@ -3379,6 +3410,13 @@ final class ConversationNavigationUITests: XCTestCase {
         let row = app.buttons["email.thread.00000000-0000-0000-0000-000000000801"]
         XCTAssertTrue(row.waitForExistence(timeout: 10))
         attachEmailScreenshot("Compact email inbox")
+        let switcher = app.buttons["email.mode-menu"]
+        XCTAssertTrue(switcher.isHittable, "The Email heading switches modes")
+        XCTAssertFalse(app.buttons["mode.chat"].exists, "The mode strip must not take a second row")
+        let handled = app.buttons["email.collection.handled"]
+        XCTAssertTrue(handled.isHittable)
+        XCTAssertLessThanOrEqual(handled.frame.maxX, app.frame.maxX, "All four filters fit at default size")
+        XCTAssertLessThan(row.frame.minY, 200, "The first thread follows one toolbar and one filter row")
         let totals = app.staticTexts.matching(NSPredicate(format: "label MATCHES %@", "[0-9]+ threads? · [0-9]+ needs? you"))
         XCTAssertFalse(totals.firstMatch.exists, "The compact heading leaves counts to the mailbox filters")
         XCTAssertTrue(app.buttons["email.collection.important"].isHittable)
@@ -3414,6 +3452,7 @@ final class ConversationNavigationUITests: XCTestCase {
         let emailMode = app.buttons["mode.email"]
         XCTAssertTrue(emailMode.waitForExistence(timeout: 10))
         emailMode.tap()
+        if app.buttons["email.mode-menu"].exists { app.buttons["email.more"].tap() }
         let learning = app.buttons["email.learning"]
         XCTAssertTrue(learning.waitForExistence(timeout: 5))
         learning.tap()
@@ -3568,7 +3607,7 @@ final class ConversationNavigationUITests: XCTestCase {
         XCTAssertTrue(emailMode.waitForExistence(timeout: 5))
         emailMode.tap()
         XCTAssertTrue(app.descendants(matching: .any)["email.inbox"].waitForExistence(timeout: 5))
-        app.buttons["mode.chat"].tap()
+        switchFromEmailToChat()
 
         XCTAssertTrue(composer.waitForExistence(timeout: 5))
         XCTAssertEqual(composer.value as? String, "Keep my unfinished message")
@@ -3643,7 +3682,7 @@ final class ConversationNavigationUITests: XCTestCase {
         XCTAssertTrue(emailMode.waitForExistence(timeout: 5))
         emailMode.tap()
         XCTAssertTrue(app.descendants(matching: .any)["email.inbox"].waitForExistence(timeout: 5))
-        app.buttons["mode.chat"].tap()
+        switchFromEmailToChat()
 
         let report = app.descendants(matching: .any)[
             "sidebar.session.00000000-0000-0000-0000-0000000005A1"
