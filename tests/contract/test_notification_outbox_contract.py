@@ -315,6 +315,50 @@ async def assert_notification_delivery_attempt_is_unique(
     )
     await outbox.record_delivery(delivery)
     assert await outbox.list_deliveries(notification.id) == [delivery]
+
+    from agent_core.domain.runs import RunStatus
+    from tests.contract.support import RUN_ID, SESSION_ID
+
+    failed_id = UUID(int=NOTIFICATION_ID.int + 2)
+    failed = await outbox.enqueue(
+        NewNotification(
+            id=failed_id,
+            tenant_id=TENANT,
+            principal_id=PRINCIPAL_ID,
+            kind=NotificationKind.RUN_FAILED,
+            dedupe_key=f"run.failed:{RUN_ID}",
+            session_id=SESSION_ID,
+            run_id=RUN_ID,
+            payload=NotificationPayload(
+                kind=NotificationKind.RUN_FAILED,
+                title="Run failed",
+                status=RunStatus.FAILED,
+                session_id=SESSION_ID,
+                run_id=RUN_ID,
+                notification_id=failed_id,
+            ),
+            priority=5,
+            next_attempt_at=NOW,
+            created_at=NOW,
+        )
+    )
+    assert failed is not None
+    for attempt, outcome in enumerate((DeliveryOutcome.RETRY, DeliveryOutcome.DELIVERED), 1):
+        await outbox.record_delivery(
+            delivery.model_copy(
+                update={
+                    "id": UUID(int=delivery.id.int + 10 + attempt),
+                    "attempt": attempt,
+                    "notification_id": failed_id,
+                    "outcome": outcome,
+                }
+            )
+        )
+        assert await outbox.delivered_failure_devices(principal(), RUN_ID) == (
+            set() if attempt == 1 else {DEVICE_ID}
+        )
+    assert not await outbox.delivered_failure_devices(stranger, RUN_ID)
+    assert not await outbox.delivered_failure_devices(principal(), UUID(int=9999))
     second = await outbox.enqueue(
         new_notification(
             notification_id=UUID(int=NOTIFICATION_ID.int + 1),

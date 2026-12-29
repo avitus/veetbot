@@ -441,7 +441,11 @@ For each claimed row it:
 4. Resolves push targets: the principal's active devices with a token whose
    `muted_kinds` excludes the row's kind.
 5. Calls `PushTransport.deliver` once per target and writes one
-   `NotificationDelivery` row per attempt.
+   `NotificationDelivery` row per attempt. For a failed scheduled run,
+   [ADR-0402](../adr/0402-scheduled-run-deadlines-and-failure-alerts.md)
+   counts a successful delivery of either failure notice to the same device
+   and owner. The dispatcher records the duplicate as skipped. A muted device
+   remains eligible for the other kind if its settings allow it.
 6. Settles the row only when no provider has an undelivered target. After
    delivering its own provider's targets it records each attempt in the
    ledger; if another provider still has an undelivered target it releases the

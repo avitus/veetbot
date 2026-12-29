@@ -9,6 +9,7 @@ from contextvars import ContextVar, Token
 from dataclasses import dataclass
 from types import TracebackType
 
+import anyio
 from sqlalchemy import select
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
@@ -327,7 +328,8 @@ class PostgresUnitOfWork:
             repositories = self._repository_factory(session, self._rollback_callbacks.append)
         except BaseException as exc:
             # A failed __aenter__ never reaches __aexit__.
-            await session.close()
+            with anyio.CancelScope(shield=True):
+                await session.close()
             driver_error = exc.orig if isinstance(exc, DBAPIError) else exc
             if getattr(driver_error, "sqlstate", None) == "53300":
                 raise DatabaseCapacityError("PostgreSQL connection capacity exhausted") from exc
@@ -410,22 +412,28 @@ class PostgresUnitOfWork:
                 try:
                     await self._session.commit()
                 except BaseException:
-                    await self._run_rollback_callbacks()
-                    await self._session.rollback()
+                    await self._rollback(self._session)
                     raise
                 else:
                     self._rollback_callbacks.clear()
             else:
-                await self._run_rollback_callbacks()
-                await self._session.rollback()
+                await self._rollback(self._session)
         finally:
             try:
-                await self._session.close()
+                with anyio.CancelScope(shield=True):
+                    await self._session.close()
             finally:
                 self._session = None
                 if self._depth_token is not None:
                     _exit_unit_of_work(self._depth_token)
                     self._depth_token = None
+
+    async def _rollback(self, session: AsyncSession) -> None:
+        # A disconnected stream cancels every subsequent AnyIO checkpoint.
+        # Shield cleanup only. Never continue a cancelled request's commit.
+        with anyio.CancelScope(shield=True):
+            await self._run_rollback_callbacks()
+            await session.rollback()
 
     async def _run_rollback_callbacks(self) -> None:
         callbacks = list(self._rollback_callbacks)

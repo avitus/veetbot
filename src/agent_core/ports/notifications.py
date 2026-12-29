@@ -50,6 +50,10 @@ class NotificationOutbox(Protocol):
 
     async def run_seen(self, principal: Principal, run_id: UUID) -> bool: ...
 
+    async def delivered_failure_devices(self, principal: Principal, run_id: UUID) -> set[UUID]:
+        """Devices already alerted to this exact failed run, under either failure kind."""
+        ...
+
     async def enqueue(self, notification: NewNotification) -> Notification | None: ...
 
     async def claim_due(

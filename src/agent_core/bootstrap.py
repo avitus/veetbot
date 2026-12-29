@@ -6555,6 +6555,7 @@ async def _compose(
             principal=principal,
             runs=public_run_service,
             profiles=browser_profile_service,
+            expire_scheduled_input=executor.expire_scheduled_input,
         )
 
         async def create_surface_session(

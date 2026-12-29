@@ -722,6 +722,36 @@ import Testing
         #expect(lock.withLock { proxyAnswersLeft } == 0)
     }
 
+    @Test
+    func testBackgroundRefreshSurvivesProxyRestart() async throws {
+        defer { StubURLProtocol.handler = nil }
+        let lock = NSLock()
+        var counts: [String: Int] = [:]
+        StubURLProtocol.handler = { request in
+            let path = request.url!.path
+            let attempt = lock.withLock {
+                counts[path, default: 0] += 1
+                return counts[path]!
+            }
+            if attempt <= 4 { return try Self.proxyBadGateway(for: request) }
+            let response = try #require(HTTPURLResponse(
+                url: request.url!, statusCode: 200, httpVersion: "HTTP/1.1",
+                headerFields: ["Content-Type": "application/json"]
+            ))
+            let body = path == "/v1/notifications/sync"
+                ? #"{"obsolete_notification_ids":[]}"# : #"{"items":[]}"#
+            return (response, Data(body.utf8))
+        }
+        let client = try makeClient(token: "valid", sleep: RecordingSleeper().sleep)
+        _ = try await client.listSessions()
+        _ = try await client.listPendingApprovals()
+        _ = try await client.listBrowserTaskGrants()
+        _ = try await client.syncNotifications(
+            NotificationSyncRequest(deliveredNotificationIDs: [], seenRunIDs: [])
+        )
+        #expect(lock.withLock { counts.count } == 4)
+    }
+
     private static func proxyBadGateway(for request: URLRequest) throws -> (HTTPURLResponse, Data) {
         let response = try #require(
             HTTPURLResponse(

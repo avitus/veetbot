@@ -139,16 +139,20 @@ _CANCELLED_AWAITING_USER = "The run was cancelled while waiting for user input."
 _CANCELLED_AWAITING_CHILDREN = "The run was cancelled while waiting for delegated children."
 
 
-async def _fail_cancelled_invocation(
-    uow: RepositoryUnitOfWork, invocation: ToolInvocation, message: str, now: datetime
+async def _fail_suspended_invocation(
+    uow: RepositoryUnitOfWork,
+    invocation: ToolInvocation,
+    message: str,
+    now: datetime,
+    *,
+    reason_code: str = "tool.run_cancelled",
 ) -> None:
-    """Close a suspended invocation whose run was cancelled: it fails with a
-    platform result that says what the run was waiting for."""
+    """Close a parked invocation with a platform-authored terminal result."""
 
     outcome = ToolOutcome(
         status=ToolOutcomeStatus.FAILED,
         action=invocation.tool_name,
-        reason_code="tool.run_cancelled",
+        reason_code=reason_code,
         message=message,
         retryable=False,
         remediation="none",
@@ -201,7 +205,7 @@ class SurfaceRunStateWriter:
                     or invocation.suspended_kind != "user_input"
                 ):
                     continue
-                await _fail_cancelled_invocation(
+                await _fail_suspended_invocation(
                     uow, invocation, _CANCELLED_AWAITING_USER, self._clock.now()
                 )
         cancelled = await uow.runs.transition(run.id, run.status, RunStatus.CANCELLED)
@@ -277,7 +281,7 @@ class SurfaceRunStateWriter:
             )
         now = self._clock.now()
         for invocation in suspended:
-            await _fail_cancelled_invocation(uow, invocation, _CANCELLED_AWAITING_CHILDREN, now)
+            await _fail_suspended_invocation(uow, invocation, _CANCELLED_AWAITING_CHILDREN, now)
 
     async def requeue_after_approval(
         self,
@@ -504,6 +508,66 @@ class RunExecutor:
         await drop_unread_follow_ups(uow, run, self._principal, "run_failed")
         return failed
 
+    async def expire_scheduled_input(self, run_id: UUID) -> None:
+        """Fail only the original scheduled run still waiting past its deadline."""
+        async with self._uow_factory() as uow:
+            run = await uow.runs.get(run_id, self._principal)
+            now = self._clock.now()
+            if (
+                run.status is not RunStatus.WAITING_FOR_USER
+                or run.deadline_at is None
+                or run.deadline_at > now
+                or await uow.schedule_occurrences.get_by_run(run_id) is None
+            ):
+                return
+            failure = RunFailure(
+                reason=FailureReason.INPUT_DEADLINE_EXCEEDED,
+                error_class="RunDeadlineExceeded",
+                message="The scheduled run ran out of time while waiting for your input.",
+                occurred_at=now,
+            )
+            # Win the guarded transition before touching the pending question.
+            failed = await uow.runs.transition(
+                run.id, RunStatus.WAITING_FOR_USER, RunStatus.FAILED, failure=failure
+            )
+            for invocation in await uow.invocations.list_for_run(run.id, self._principal):
+                if (
+                    invocation.status is ToolInvocationStatus.RUNNING
+                    and invocation.suspended_kind == "user_input"
+                ):
+                    await _fail_suspended_invocation(
+                        uow, invocation, failure.message, now, reason_code="tool.timeout"
+                    )
+            event = await uow.events.append(
+                NewEvent(
+                    session_id=run.session_id,
+                    run_id=run.id,
+                    event_type="run.failed",
+                    actor_type="runtime",
+                    payload={"failure": failure.model_dump(mode="json")},
+                )
+            )
+            checkpoint = await uow.checkpoints.latest(run.id)
+            if checkpoint is not None:
+                checkpoint.version += 1
+                checkpoint.status = RunStatus.FAILED
+                checkpoint.created_at = now
+                checkpoint.provider_continuation = None
+                checkpoint.last_event_sequence = event.sequence
+                for key in (
+                    "browser_auth_wait",
+                    "outstanding_question_id",
+                    "outstanding_question_text",
+                ):
+                    checkpoint.working_state.pop(key, None)
+                await uow.checkpoints.write(run.id, checkpoint, full=True)
+            await drop_unread_follow_ups(uow, run, self._principal, "run_failed")
+            if self._notification_producer is not None:
+                await self._notification_producer.for_run_transition(
+                    uow, run=failed, principal_id=self._principal.principal_id, status=failed.status
+                )
+        await self._complete_run(run.id, run.lease_epoch)
+
     async def cancel_parked_run(
         self,
         uow: RepositoryUnitOfWork,
@@ -527,7 +591,7 @@ class RunExecutor:
                     or invocation.suspended_kind != "user_input"
                 ):
                     continue
-                await _fail_cancelled_invocation(
+                await _fail_suspended_invocation(
                     uow, invocation, _CANCELLED_AWAITING_USER, self._clock.now()
                 )
         cancelled = await uow.runs.transition(run.id, run.status, RunStatus.CANCELLED)
@@ -607,7 +671,7 @@ class RunExecutor:
             )
         now = self._clock.now()
         for invocation in suspended:
-            await _fail_cancelled_invocation(uow, invocation, _CANCELLED_AWAITING_CHILDREN, now)
+            await _fail_suspended_invocation(uow, invocation, _CANCELLED_AWAITING_CHILDREN, now)
 
     async def execute(self, run_id: UUID) -> None:
         """Execute each inline generation after the previous one releases its resources."""

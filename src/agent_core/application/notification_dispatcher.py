@@ -10,6 +10,7 @@ from typing import Protocol
 from uuid import UUID
 
 from agent_core.application.notification_relevance import notification_obsolete
+from agent_core.domain.agents import Principal
 from agent_core.domain.devices import PushProvider, PushTarget, push_token_fingerprint
 from agent_core.domain.events import ProcessEvent
 from agent_core.domain.notifications import (
@@ -17,10 +18,12 @@ from agent_core.domain.notifications import (
     DeliveryOutcome,
     Notification,
     NotificationDelivery,
+    NotificationKind,
     NotificationStatus,
     PushMessage,
     PushOutcome,
 )
+from agent_core.domain.runs import RunStatus
 from agent_core.ports.determinism import Clock, IdFactory
 from agent_core.ports.devices import DeviceRegistry
 from agent_core.ports.events import ProcessEventRepository
@@ -167,6 +170,21 @@ class NotificationDispatcher:
                 target_device_id = notification.target_device_id()
                 targets = [target for target in targets if target.device_id == target_device_id]
             deliveries = await uow.notification_outbox.list_deliveries(notification.id)
+            # Run failure and schedule accounting have independent outbox rows.
+            # Only a confirmed delivery to the same device covers both.
+            alerted: set[UUID] = set()
+            if (
+                notification.run_id is not None
+                and notification.kind
+                in {NotificationKind.RUN_FAILED, NotificationKind.SCHEDULE_RUN_FINISHED}
+                and notification.payload.status == RunStatus.FAILED
+            ):
+                alerted = await uow.notification_outbox.delivered_failure_devices(
+                    Principal(
+                        tenant_id=notification.tenant_id, principal_id=notification.principal_id
+                    ),
+                    notification.run_id,
+                )
 
         terminal_devices = {
             delivery.device_id
@@ -203,6 +221,16 @@ class NotificationDispatcher:
             expires_at=notification.expires_at,
         )
         for target in pending_targets:
+            if target.device_id in alerted:
+                outcomes.append(
+                    (
+                        target,
+                        PushOutcome(
+                            outcome=DeliveryOutcome.SKIPPED, provider_reason="AlreadyDelivered"
+                        ),
+                    )
+                )
+                continue
             # Resolve/acknowledge may race the preceding device's network send.
             async with self._uow_factory() as uow:
                 if await notification_obsolete(uow, notification, self._clock.now()):

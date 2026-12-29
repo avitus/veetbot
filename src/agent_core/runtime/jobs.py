@@ -30,6 +30,8 @@ async def execute_job(
             clock=context.clock,
             ids=context.ids,
         )
+        # The queue and context preparation can consume the entire deadline.
+        context.token.raise_if_cancelled()
         result = await execution(
             principal=context.principal,
             slug=task.slug,

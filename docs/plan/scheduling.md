@@ -344,6 +344,12 @@ are coalesced by the same bounded rule, and the next future instant is stored.
 The existing run continues unchanged. An overlap is not a cancellation and not
 a run failure.
 
+Under [ADR-0402](../adr/0402-scheduled-run-deadlines-and-failure-alerts.md),
+maintenance fails a scheduled run still waiting for user input at its run
+deadline. The terminal failure releases the overlap guard. Expiry of a shorter
+sign-in window alone leaves the run waiting. A saved job checks its deadline
+before execution and each broker request, including a feed publication.
+
 Different schedules may run concurrently, subject to tenant admission and the
 async worker pool. A later milestone may add a queue-one overlap policy only if
 it also defines queue bounds and cost behavior; Milestone 11 does not.

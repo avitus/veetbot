@@ -371,9 +371,10 @@ external states visible in App Store Connect and TestFlight.
 One submitted message creates one run, unless it is a follow-up to a run that
 is already working (below). A stable idempotency key is reused across
 connection retries. While a deploy restarts the API, the proxy in front of it
-answers with its own 502, 503 or 504 page; a follow-up's session read and the
-submission keep retrying through those answers for up to three minutes of
-backoff, the release's readiness bound, before a failure is shown. The API's
+answers with its own 502, 503 or 504 page. The session list, pending approvals,
+browser task grants and notification sync use the same restart window as a
+follow-up's session read and keyed submission. They retry those proxy responses
+for up to three minutes of backoff, the release's readiness bound. The API's
 own error responses keep the ordinary retry bound. If the server reports
 `active_run_exists` for a new message, the UI attaches to the named run and
 does not queue a second message. A waiting user's answer is routed to run input with the

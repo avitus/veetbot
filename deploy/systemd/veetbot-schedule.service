@@ -1,6 +1,6 @@
 [Unit]
 Description=Veetbot schedule materializer
-After=network-online.target
+After=network-online.target veetbot-async-worker.service
 Wants=network-online.target
 
 [Service]

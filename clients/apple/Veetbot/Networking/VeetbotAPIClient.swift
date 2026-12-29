@@ -109,7 +109,10 @@ public struct VeetbotAPIClient: Sendable {
         if let cursor { query.append(URLQueryItem(name: "cursor", value: cursor)) }
         do {
             return try await transport.send(
-                TransportRequest(method: .get, path: "/v1/sessions", queryItems: query)
+                TransportRequest(
+                    method: .get, path: "/v1/sessions", queryItems: query,
+                    restartWindow: TransportRequest.serverRestartWindow
+                )
             )
         } catch {
             throw historyCompatibilityError(from: error) ?? error
@@ -249,7 +252,10 @@ public struct VeetbotAPIClient: Sendable {
         }
         if let cursor { query.append(URLQueryItem(name: "cursor", value: cursor)) }
         return try await transport.send(
-            TransportRequest(method: .get, path: "/v1/approvals", queryItems: query)
+            TransportRequest(
+                method: .get, path: "/v1/approvals", queryItems: query,
+                restartWindow: TransportRequest.serverRestartWindow
+            )
         )
     }
 
@@ -300,7 +306,10 @@ public struct VeetbotAPIClient: Sendable {
         if let cursor { query.append(URLQueryItem(name: "cursor", value: cursor)) }
         do {
             return try await transport.send(
-                TransportRequest(method: .get, path: "/v1/browser-task-grants", queryItems: query)
+                TransportRequest(
+                    method: .get, path: "/v1/browser-task-grants", queryItems: query,
+                    restartWindow: TransportRequest.serverRestartWindow
+                )
             )
         } catch {
             // Task grants are default-off (ADR-0129 D20): without the flag the routes
@@ -1465,7 +1474,8 @@ extension VeetbotAPIClient: NotificationSyncAPI {
     public func syncNotifications(_ request: NotificationSyncRequest) async throws -> NotificationSyncResult {
         try await transport.send(TransportRequest(
             method: .post, path: "/v1/notifications/sync",
-            body: try JSONEncoder.server.encode(request), retryAttempts: 2
+            body: try JSONEncoder.server.encode(request), retryAttempts: 2,
+            restartWindow: TransportRequest.serverRestartWindow
         ))
     }
 }
