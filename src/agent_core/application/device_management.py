@@ -304,7 +304,7 @@ class DeviceManagementService:
                 raise NotFoundError("device invocation not found")
             name = invocation.tool_name
             permission = folder_permission(name)
-            if permission is not None:
+            if permission is not None and invocation.status is DeviceInvocationStatus.PENDING:
                 if not self._folder_enabled or name not in device.capabilities:
                     raise ConflictError(
                         "Folder access has changed.", reason="device.folder_revoked"
@@ -315,8 +315,14 @@ class DeviceManagementService:
                 ):
                     raise ConflictError("Folder request expired.", reason="device.folder_expired")
             reading = permission == FOLDER_READ_NAME
-            if (output is not None) != (reading and status is DeviceInvocationStatus.SENT) or (
-                output is not None and ("\x00" in output or len(output.encode()) > 65536)
+            try:
+                encoded = output.encode() if output is not None else None
+            except UnicodeEncodeError:
+                raise DeviceValidationError(
+                    "device.invalid_output", "Invalid device result content."
+                ) from None
+            if (encoded is not None) != (reading and status is DeviceInvocationStatus.SENT) or (
+                encoded is not None and (b"\x00" in encoded or len(encoded) > 65536)
             ):
                 raise DeviceValidationError(
                     "device.invalid_output", "Invalid device result content."

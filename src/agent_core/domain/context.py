@@ -185,6 +185,7 @@ class ContextAssembly(BaseModel):
 
     request: ModelRequest
     pressure: ContextPressure
+    optional_compaction: bool = Field(default=False, exclude=True)
     # Active results retained without budget truncation, before envelope rendering.
     retained_tool_results: frozenset[tuple[str, int | None]] = Field(
         default_factory=frozenset, exclude=True

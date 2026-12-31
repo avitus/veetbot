@@ -9,6 +9,7 @@ import pytest
 from agent_core.adapters.cockpit.runtime import Draft202012SchemaCheck
 from agent_core.application.cockpit_feeds import CockpitFeeds
 from agent_core.application.job_execution import JobExecution
+from agent_core.domain.errors import BudgetExceededError
 from agent_core.domain.jobs import JobAccess, JobBrokerError, JobProgram, JobResult
 from tests.contract.support import RUN_ID, SESSION_ID, memory_uow_factory, principal, run
 from tests.contract.test_job_store_contract import record
@@ -95,7 +96,6 @@ async def test_each_broker_call_records_its_outcome_and_duration_without_its_arg
     expiry: str | None,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    from agent_core.domain.errors import BudgetExceededError
 
     clock, factory = await memory_uow_factory()
     owner = principal()
@@ -310,10 +310,19 @@ async def _feed_job(
     return service, feeds, owner, clock
 
 
-async def test_a_failed_run_marks_its_feeds_failed_and_keeps_their_last_values() -> None:
+@pytest.mark.parametrize("failure", [TimeoutError, BudgetExceededError])
+async def test_a_failed_run_marks_its_feeds_failed_and_keeps_their_last_values(
+    failure: type[Exception],
+) -> None:
     """ADR-0320: the tile, not a push, reports a refresh that did not finish."""
+
+    class DeadlineRunner:
+        async def run(self, *args: Any, **kwargs: Any) -> JobResult:
+            raise BudgetExceededError("deadline_exceeded", "The run deadline elapsed.")
+
     service, feeds, owner, clock = await _feed_job(
-        frozenset({"agent.garden", "agent.never-published"}), StalledRunner()
+        frozenset({"agent.garden", "agent.never-published"}),
+        StalledRunner() if failure is TimeoutError else DeadlineRunner(),
     )
     _, good = await feeds.publish(
         owner,
@@ -327,7 +336,7 @@ async def test_a_failed_run_marks_its_feeds_failed_and_keeps_their_last_values()
     async def unused(**kwargs: Any) -> dict[str, Any]:
         pytest.fail("No model call was expected.")
 
-    with pytest.raises(TimeoutError):
+    with pytest.raises(failure):
         await service.run(
             principal=owner,
             slug="count-items",

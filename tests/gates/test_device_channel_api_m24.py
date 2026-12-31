@@ -17,6 +17,7 @@ from uuid import UUID
 import httpx
 from fastapi.routing import APIRoute
 
+from agent_core.adapters.determinism import FixedClock
 from agent_core.api import create_app
 from agent_core.bootstrap import Composition, build
 from agent_core.config import Settings
@@ -508,11 +509,21 @@ async def test_mac_reads_have_bounded_private_results_and_require_a_live_grant()
                 )
         result = {"status": "sent", "output": "Private contents"}
         endpoint = f"{url}/{UUID(int=1)}/result"
+        invalid = await client.post(
+            endpoint,
+            content=b'{"status":"sent","output":"\\ud800"}',
+            headers={"content-type": "application/json"},
+        )
+        assert invalid.status_code == 422, invalid.text
+        assert invalid.json()["error"]["details"]["reason"] == "device.invalid_output"
         assert (await client.post(endpoint, json={"status": "sent"})).status_code == 422
         assert (
             await client.post(endpoint, json=result | {"output": "x" * 65537})
         ).status_code == 422
         assert (await client.post(f"{url}/{UUID(int=2)}/result", json=result)).status_code == 422
+        write = f"{url}/{UUID(int=2)}/result"
+        receipt = await client.post(write, json={"status": "sent"})
+        assert receipt.is_success
         success = await client.post(endpoint, json=result)
         assert success.is_success and "Private contents" not in success.text
         assert (await client.post(endpoint, json=result | {"output": "later"})).is_success
@@ -543,3 +554,16 @@ async def test_mac_reads_have_bounded_private_results_and_require_a_live_grant()
         assert (await tool.execute({"filename": "work/note"}, context)) == reply
         assert not (await tool.execute({"filename": "different"}, context)).ok
         assert clock.sleeps == 1
+        assert isinstance(composition.clock, FixedClock)
+        async with composition.uow_factory() as uow:
+            await uow.device_invocations.create(
+                _pending(
+                    UUID(int=4), tenant_id=composition.principal.tenant_id, device_id=device_id
+                ).model_copy(update={"tool_name": read})
+            )
+        composition.clock.advance(timedelta(seconds=SHIPPED_INVOCATION_TIMEOUT_SECONDS + 1))
+        late = await client.post(f"{url}/{UUID(int=4)}/result", json=result)
+        assert late.status_code == 409
+        assert late.json()["error"]["details"]["reason"] == "device.folder_expired"
+        assert (await client.post(endpoint, json=result)).json() == success.json()
+        assert (await client.post(write, json={"status": "sent"})).json() == receipt.json()

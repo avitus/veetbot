@@ -99,6 +99,20 @@ async def test_continuation_is_scoped_to_one_run_even_in_same_session(tmp_path: 
 @pytest.mark.parametrize(
     ("start", "finish"),
     [
+        (
+            ScriptedTurn(
+                tool_calls=[
+                    ScriptedToolCall(
+                        name="artifact.export",
+                        call_id="cut",
+                        arguments='{"media_type":"text/plain","content":"prefix',
+                    )
+                ],
+                stop_reason=StopReason.MAX_TOKENS,
+            ),
+            _finish("suffix"),
+        ),
+        (_cutoff("prefix", filename=""), _finish("suffix")),
         (_cutoff("prefix"), _finish("suffix", filename="other.md")),
         (_cutoff("prefix"), _finish("suffix", media_type="text/plain")),
         (_cutoff("prefix"), _finish("suffix", path="report")),
@@ -109,7 +123,16 @@ async def test_continuation_is_scoped_to_one_run_even_in_same_session(tmp_path: 
         (_cutoff("prefix"), _finish("suffix", source="missing")),
         (_cutoff("sk-"), _finish("abcdefghijklmno")),
     ],
-    ids=["filename", "media-type", "path", "ordinary-parse-error", "missing", "split-credential"],
+    ids=[
+        "no-filename",
+        "empty-filename",
+        "filename",
+        "media-type",
+        "path",
+        "ordinary-parse-error",
+        "missing",
+        "split-credential",
+    ],
 )
 async def test_invalid_continuations_never_publish_the_suffix(
     tmp_path: Path, start: ScriptedTurn, finish: ScriptedTurn
@@ -125,7 +148,9 @@ async def test_invalid_continuations_never_publish_the_suffix(
     assert not any(event.event_type == "tool.call.started" for event in events)
     failures = [event.payload for event in events if event.event_type == "tool.call.failed"]
     assert len(failures) == 2
-    if start.stop_reason is StopReason.TOOL_USE:
+    if start.stop_reason is StopReason.TOOL_USE or not json.loads(
+        str(start.tool_calls[0].arguments) + '"}'
+    ).get("filename"):
         assert "continue_from" not in json.dumps(failures[0]["result_item"])
 
 

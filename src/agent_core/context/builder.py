@@ -970,6 +970,7 @@ class BudgetedContextBuilder:
             refresh = fixed_body_over_capacity or (
                 self._estimator.estimate(removable, plan.model_id) > SUMMARY_ALLOWANCE
             )
+        optional_compaction = refresh and fits
         if refresh:
             fits = False
             compactable = True
@@ -1061,6 +1062,7 @@ class BudgetedContextBuilder:
         return ContextAssembly(
             request=request,
             pressure=pressure,
+            optional_compaction=optional_compaction,
             retained_tool_results=frozenset(
                 (item.call_id, item.source_event_sequence)
                 for index, item in enumerate(active, start=history_count)

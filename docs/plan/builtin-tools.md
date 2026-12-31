@@ -311,7 +311,8 @@ missing suffix as `content`. Version 2.0 remains registered for pinned calls.
 
 The pipeline reads at most eight earlier fragments from this run's recorded
 model responses and refusals, newest first. Each must end inside a decodable
-content string at the token limit. Missing or erased evidence, duplicate
+content string at the token limit with a nonempty filename already present.
+Missing or erased evidence, duplicate
 fields, ambiguous escapes, different file metadata and workspace paths cannot
 supply a prefix. The complete text must pass credential screening and the
 1 MiB UTF-8 limit. Normalization, hashing, policy and attachment apply to the

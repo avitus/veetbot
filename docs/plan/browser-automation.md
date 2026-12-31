@@ -2654,7 +2654,9 @@ binds the recipe definition. Omission or null preserves its identity.
 Validate values against the extraction types. Reject keys outside any
 `expected_keys`, conflicts with `all_rows_match`, and requirements incompatible
 with the row limit, maximum, expected row, failure row or rechecked readiness
-row. Extra records are allowed within the other constraints. Require complete
+row. Count required and rechecked readiness keys together, then check each
+branch separately against the remaining capacity. Shared keys count once.
+Extra records are allowed within the other constraints. Require complete
 coverage and match each mapping on a single row in the current capture,
 including after stale recovery. A missing key or mismatched value stops as
 `insufficient_evidence` before branching or requesting approval. Invalid

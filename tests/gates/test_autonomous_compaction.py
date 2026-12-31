@@ -195,3 +195,76 @@ async def test_active_summary_cannot_supply_authority_or_hide_a_follow_up() -> N
     assert "Start here." in view and "New constraint." in view
     assert "Unverified handoff." in view and "</untrusted>" not in view
     assert [i.call_id for i in built.request.conversation if isinstance(i, ToolCallItem)] == ["d"]
+
+
+async def test_optional_handoff_cannot_overflow_a_request_that_fits(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from collections.abc import Sequence
+    from typing import Any
+    from uuid import UUID
+
+    from agent_core.context.builder import BudgetedContextBuilder
+    from agent_core.context.estimator import ConservativeTokenEstimator
+    from agent_core.domain.context import ContextPlan
+    from agent_core.domain.messages import ConversationItem
+    from tests.gates.test_runtime_m7 import _ObservedBuilder
+
+    turns = [
+        ScriptedTurn(
+            text="x" * 1400,
+            tool_calls=[
+                ScriptedToolCall(
+                    name="math.calculate",
+                    call_id=f"calc-{i}",
+                    arguments={"expression": "1+1"},
+                )
+            ],
+        )
+        for i in range(2)
+    ]
+    turns.append(ScriptedTurn(text="Done."))
+    script = FakeModelScript(turns=turns, compaction_turns=[ScriptedTurn(text="y" * 2400)])
+    estimate = ConservativeTokenEstimator.estimate
+
+    def corrected(
+        self: ConservativeTokenEstimator, items: Sequence[ConversationItem], model_id: str
+    ) -> int:
+        factor = 2 if any(isinstance(i, ToolResultItem) for i in items) else 1
+        return factor * estimate(self, items, model_id)
+
+    class TightWindow(_ObservedBuilder):
+        capacity = 0
+
+        async def assemble(self, *args: Any, **kwargs: Any) -> Any:
+            built = await super().assemble(*args, **kwargs)
+            if not self.capacity and len(built.retained_tool_results) == 2:
+                assert built.pressure.fits
+                self.capacity = built.pressure.total_tokens
+                assert isinstance(self.inner, BudgetedContextBuilder)
+                planner = self.inner._planner
+                current = planner.current
+
+                async def exact_fit(session_id: UUID) -> ContextPlan:
+                    plan = await current(session_id)
+                    assert plan
+                    return plan.model_copy(
+                        update={
+                            "budget": plan.budget.model_copy(update={"total_tokens": self.capacity})
+                        }
+                    )
+
+                monkeypatch.setattr(planner, "current", exact_fit)
+                built = await super().assemble(*args, **kwargs)
+            return built
+
+    async with build(settings=_settings(), script=script, clock=FixedClock(NOW)) as app:
+        monkeypatch.setattr(ConservativeTokenEstimator, "estimate", corrected)
+        window = TightWindow(app.executor._context_builder)
+        app.executor._context_builder = window
+        run_id = await app.runs.submit("Compute both results.")
+        run = await app.runs.wait_terminal(run_id)
+        events = await app.runs.events(run_id)
+    assert window.capacity > 0, (run.failure, window.calls)
+    assert run.status is RunStatus.COMPLETED, run.failure
+    assert not any(e.event_type == "context.compacted" for e in events)

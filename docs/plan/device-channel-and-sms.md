@@ -271,7 +271,10 @@ The Mac registers random identifiers and keeps paths and bookmarks local.
 A listing returns the folder name and up to 100 entries. Reads return up to
 65,536 bytes of text or 49,152 bytes encoded as base64 per request. The
 server stores the first successful read response with the invocation and
-treats it as external, untrusted data. Writes accept up to 65,536 characters
+treats it as external, untrusted data. Reads reject malformed UTF-8. The
+deadline and current grant apply to first completion. An active device can
+retry an accepted result and receive the original receipt after expiry or
+a folder grant change. Writes accept up to 65,536 characters
 of UTF-8 text or base64. A receipt protects later edits if a reply is lost.
 A crash between the change and the success receipt leaves the outcome
 unconfirmed. Existing hardline checks and untrusted-origin approvals apply.

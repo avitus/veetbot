@@ -349,6 +349,9 @@ maintenance fails a scheduled run still waiting for user input at its run
 deadline. The terminal failure releases the overlap guard. Expiry of a shorter
 sign-in window alone leaves the run waiting. A saved job checks its deadline
 before execution and each broker request, including a feed publication.
+Expiry at the broker stops the sandbox even if the script ignores the
+refusal. The run retains its deadline failure. Outside trials, granted
+feeds keep their previous values and report the failed refresh.
 
 Different schedules may run concurrently, subject to tenant admission and the
 async worker pool. A later milestone may add a queue-one overlap policy only if

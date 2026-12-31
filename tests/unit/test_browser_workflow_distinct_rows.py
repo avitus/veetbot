@@ -127,6 +127,32 @@ def test_required_rows_must_allow_row_predicates(mode: str) -> None:
         BrowserWorkflowStep.model_validate({**step, "required_rows": [{"id": key, "account": "B"}]})
 
 
+@pytest.mark.parametrize("bound", ["row_limit", "maximum_rows"])
+@pytest.mark.parametrize("branch", ["expected_row", "failure_row"])
+def test_required_and_readiness_keys_must_fit_each_branch(bound: str, branch: str) -> None:
+    def row(key: int) -> list[dict[str, Any]]:
+        return [ACCOUNT, {**FIELDS[1], "value": key}]
+
+    evidence: dict[str, Any] = {"kind": "row", "collection_kind": "table", "fields": row(2)}
+    if bound == "row_limit":
+        evidence["row_limit"] = 2
+    step = {
+        **EXTRACT,
+        "fields": FIELDS[:2],
+        "distinct_by": ["id"],
+        bound: 2,
+        "required_rows": [{"id": 1}],
+        "wait_before_extract": {"evidence": evidence},
+        "recheck_readiness": True,
+        "expected_row": row(2),
+        "failure_row": row(1),
+        "branches": {"satisfied": 2, "failed": 3},
+    }
+    BrowserWorkflowStep.model_validate(step)
+    with pytest.raises(ValidationError, match="no room for row evidence"):
+        BrowserWorkflowStep.model_validate({**step, branch: row(3)})
+
+
 def test_expected_keys_bind_the_reviewed_recipe() -> None:
     document = deepcopy(CATALOG["recipes"][0])
     step: dict[str, Any] = {**EXTRACT, "fields": FIELDS, "distinct_by": ["id"]}

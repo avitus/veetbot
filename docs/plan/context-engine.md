@@ -1481,7 +1481,10 @@ For carried history the first cut reserves another 1,200 estimated tokens
 for summary framing and text. The final allowed pass covers all remaining
 history so growth in the current run cannot force a third merge. Both
 boundaries use the runtime's existing limit of two writes per step. A fresh
-measurement decides whether the result fits.
+measurement decides whether the result fits. When the original request
+already fits, measure the proposed progress summary with its trust envelope
+and the current model correction before saving it. Keep the original request
+if the replacement would overflow or save no tokens.
 
 The versioned `compaction` request has no tools or continuation. It admits
 bounded user text, internal tool excerpts and event receipts. It excludes

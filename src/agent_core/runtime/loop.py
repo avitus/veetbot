@@ -306,7 +306,9 @@ async def build_with_pressure(context: RunContext, step: Step) -> ModelRequest:
                     "yield_steps": list(pressure.yield_steps),
                 },
             )
-        if pressure.fits:
+        if pressure.fits or (
+            assembled.optional_compaction and step.compactions >= context.max_compactions_per_step
+        ):
             context.feed_report_workflow = (
                 report.workflow_for(assembled.retained_tool_results) if report else None
             )
@@ -338,6 +340,21 @@ async def build_with_pressure(context: RunContext, step: Step) -> ModelRequest:
             pressure.reason,
             summarize=summarize,
         )
+        if assembled.optional_compaction:
+            # Estimate the actual framed summary with the current model correction.
+            # A discretionary refresh must never evict a request that already fits.
+            candidate = model_input.model_copy(
+                update={"active_compaction": updated.active_compaction}
+            )
+            with recall_phase(context.recall_permit):
+                measured = await context.context_builder.measure(
+                    context.run, candidate, context.agent, context.principal
+                )
+            if not measured.fits or measured.total_tokens >= pressure.total_tokens:
+                context.feed_report_workflow = (
+                    report.workflow_for(assembled.retained_tool_results) if report else None
+                )
+                return assembled.request
         context.checkpoint = updated
         step.compactions += 1
         await _append_event(

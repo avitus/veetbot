@@ -267,17 +267,20 @@ class BrowserWorkflowStep(BaseModel):
             raise ValueError("each list must specify distinct keys")
         if keys and not required.keys() <= keys:
             raise ValueError("required_rows conflicts with expected_keys")
-        for row in (self.expected_row, self.failure_row, readiness_row):
+        # Readiness must coexist with either branch, but the two outcomes are alternatives.
+        shared_keys = set(required)
+        for row in (readiness_row, self.expected_row, self.failure_row):
             if row is not None:
                 values = {field.name: field.value for field in row}
                 key = key_for(values)
                 if keys and key not in keys:
                     raise ValueError("row evidence conflicts with expected_keys")
-                if key in required:
-                    if not required[key].items() <= values.items():
-                        raise ValueError("row evidence conflicts with required_rows")
-                elif len(required) == maximum:
+                if key in required and not required[key].items() <= values.items():
+                    raise ValueError("row evidence conflicts with required_rows")
+                if len(shared_keys | {key}) > maximum:
                     raise ValueError("no room for row evidence alongside required_rows")
+                if row is readiness_row:
+                    shared_keys.add(key)
 
     def action_values(self) -> dict[str, str | int]:
         return {

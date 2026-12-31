@@ -281,7 +281,7 @@ class JobExecution:
                     dispatch=dispatch,
                 )
             broker.check_result()
-        except (ValueError, TimeoutError):
+        except (BudgetExceededError, ValueError, TimeoutError):
             # ADR-0320: these end the run as failed, so its tiles say so.
             if not trial:
                 await self._mark_feeds_failed(principal, access, run_id)

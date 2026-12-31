@@ -61,7 +61,8 @@ def _fragment(response: EventEnvelope | None, call_id: str) -> dict[str, str] | 
             or fields.keys() - {"filename", "media_type", "content", "continue_from", "path"}
             or fields.get("path")
             or fields.get("media_type") not in CONTENT_MEDIA_TYPES
-            or not _bare_filename(fields.get("filename", ""))
+            or not fields.get("filename")
+            or not _bare_filename(fields["filename"])
             or len(fields["filename"]) > 1024
             or len(fields["content"].encode()) > MAX_CONTENT_BYTES
             or ("continue_from" in fields and not _valid_id(fields["continue_from"]))
