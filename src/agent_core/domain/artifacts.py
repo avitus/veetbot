@@ -26,6 +26,31 @@ class ArtifactOrigin(StrEnum):
     EMAIL_DRAFT_ATTACHMENT = "email_draft_attachment"
 
 
+GENERATED_ORIGINS = frozenset(
+    {ArtifactOrigin.MODEL_OUTPUT.value, ArtifactOrigin.SANDBOX_EXPORT.value}
+)
+ARTIFACT_ATTACH = "artifact.attach"
+ARTIFACT_REUSE_TOOLS = ("artifact.list", "artifact.read", "artifact.reuse", ARTIFACT_ATTACH)
+ARTIFACT_INSTRUCTIONS = (
+    " For files generated earlier in this chat, use tool.call: artifact.list {} newest first "
+    "(follow next_offset with offset), then artifact.read {artifact_id, offset?} for UTF-8, "
+    "artifact.reuse {artifact_id, path} to stage exact bytes in the disposable workspace, "
+    "or artifact.attach {artifact_id} once per original to resend. A successful attach counts as "
+    "delivery. Compare IDs, dates, sizes and "
+    "contents for repeated names. Never reconstruct from memory. If unavailable, say so."
+)
+
+
+def generated_in_chat(artifact: ArtifactRef, session_id: UUID) -> bool:
+    """Only durable generated replies. Never admit temporary or erased exports."""
+    return (
+        artifact.session_id == session_id
+        and artifact.run_id is not None
+        and artifact.origin in GENERATED_ORIGINS
+        and artifact.expires_at is None
+    )
+
+
 # ADR-0277: deletes files Chat generated in a chat; an unindexed deferral that
 # the default instructions name.
 ARTIFACT_DELETE_TOOL_NAME = "artifact.delete"

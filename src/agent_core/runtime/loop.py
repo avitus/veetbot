@@ -14,7 +14,12 @@ from typing import Any, Protocol, cast
 from uuid import UUID
 
 from agent_core.domain.agents import AgentSpec, Principal
-from agent_core.domain.artifacts import reply_attachments, reply_file_reference
+from agent_core.domain.artifacts import (
+    ARTIFACT_ATTACH,
+    generated_in_chat,
+    reply_attachments,
+    reply_file_reference,
+)
 from agent_core.domain.browser import (
     BROWSER_AUTH_INTERRUPTION_MARKER,
     BrowserAuthenticationWait,
@@ -74,7 +79,7 @@ from agent_core.domain.runs import (
 )
 from agent_core.domain.semantic_reader import reader_identity
 from agent_core.domain.sessions import SESSION_BROWSER_PROFILE_METADATA_KEY
-from agent_core.domain.tools import ToolOutcome, ToolOutcomeStatus
+from agent_core.domain.tools import ToolInvocationStatus, ToolOutcome, ToolOutcomeStatus
 from agent_core.model.streaming import ModelStreamError, validated_stream
 from agent_core.ports.context import Compactor, PressureAwareContextBuilder, TokenEstimator
 from agent_core.ports.determinism import Clock, IdFactory
@@ -181,12 +186,34 @@ async def complete_reply(context: RunContext, message: AssistantMessage) -> Assi
             await uow.artifacts.list_for_run(context.run.id, context.principal),
             now=context.clock.now(),
         )
+        retained = []
         if exported:
             retained = await uow.artifacts.retain_for_reply(
                 [artifact.id for artifact in exported],
                 context.principal,
                 run_id=context.run.id,
             )
+        # Use durable successes, including bridge calls and calls before compaction.
+        # Never retain or change the source run's expiry on a subsequent reply.
+        if ARTIFACT_ATTACH in context.agent.enabled_tools:
+            seen = {file.id for file in retained}
+            selections = await uow.invocations.list_for_run(
+                context.run.id, context.principal, tool_name=ARTIFACT_ATTACH
+            )
+            for call in selections:
+                if call.status is not ToolInvocationStatus.SUCCEEDED or not call.structured_result:
+                    continue
+                artifact_id = UUID(call.structured_result["artifact_id"])
+                if artifact_id in seen:
+                    continue
+                try:
+                    original = await uow.artifacts.get(artifact_id, context.principal)
+                except NotFoundError:
+                    continue
+                if generated_in_chat(original, context.run.session_id):
+                    retained.append(original)
+                    seen.add(artifact_id)
+        if retained:
             reply = message.model_copy(
                 update={
                     "content": [

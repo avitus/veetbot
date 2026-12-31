@@ -1276,6 +1276,11 @@ in the checkpoint and is the outcome's `final_message`, so `run.completed`
 repeats exactly what `assistant.message.completed` recorded. A fenced lease or a
 People erasure fence rolls the three writes back together.
 
+[ADR-0408](../adr/0408-generated-artifact-reuse.md) also includes originals
+selected by successful `artifact.attach` invocations in this run. Finalization
+checks the owner, chat, origin and retention again and includes each ID once.
+It leaves the source run and expiry unchanged. Failed calls add no file.
+
 The runtime removes echoed context trust-envelope markers from assistant text
 before live callbacks, response events and checkpoints. It buffers a possible
 marker across text deltas (at most 1,024 characters), retaining enclosed text

@@ -14,8 +14,9 @@ import time
 from collections.abc import AsyncIterator
 from dataclasses import replace
 from datetime import timedelta
+from pathlib import Path
 from typing import Any
-from uuid import UUID
+from uuid import UUID, uuid4
 
 import pytest
 
@@ -229,3 +230,26 @@ async def test_the_first_and_a_later_script_are_timed(sandbox: SandboxManager) -
         print(f"CODE_MODE_TIMING {label}: {wall:.2f} s wall, {inside} ms in the sandbox")
     # A later script reuses the run's container, so it cannot cost a new one.
     assert timings[1][1] < timings[0][1] + 5
+
+
+async def test_reuse_binary_in_confined_workspace(sandbox: SandboxManager, tmp_path: Path) -> None:
+    from agent_core.domain.artifacts import ArtifactOrigin
+    from agent_core.tools.artifact_reuse import GeneratedArtifactTool
+    from tests.contract.support import RUN_ID, principal
+    from tests.unit.test_artifact_read_capture import _Stack
+    from tests.unit.test_artifact_reuse import _context as artifact_context
+
+    raw = bytes(range(256)) * 513
+    stack = await _Stack(tmp_path).start()
+    original = await stack.capture(raw=raw, origin=ArtifactOrigin.SANDBOX_EXPORT, mark=None)
+    async with stack.factory() as uow:
+        await uow.artifacts.retain_for_reply([original], principal(), run_id=RUN_ID)
+    stage = GeneratedArtifactTool("artifact.reuse", stack.factory, stack.store)
+    ctx = replace(artifact_context(), run_id=uuid4())
+    workspace = sandbox.for_run(ctx.principal.tenant_id, ctx.run_id)
+    ctx = replace(ctx, workspace=workspace)
+    args = {"artifact_id": str(original)}
+    for path in ("../outside", "/outside"):
+        assert not (await stage.execute({**args, "path": path}, ctx)).ok
+    assert (await stage.execute({**args, "path": "saved.bin"}, ctx)).ok
+    assert await workspace.read("saved.bin") == raw

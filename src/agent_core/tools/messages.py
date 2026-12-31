@@ -234,6 +234,9 @@ TOOL_MESSAGES: dict[str, str] = {
         "No capture with that id can be read in this chat. Use an artifact id from a "
         "capture marker or truncation pointer in this conversation."
     ),
+    "artifact.unavailable": "Check artifact.list in this chat. Do not reconstruct missing files.",
+    "artifact.not_text": "This file is not UTF-8 text. Use artifact.reuse or artifact.attach.",
+    "artifact.too_large": "This file is too large. You can still use artifact.attach.",
     # ADR-0277: artifact.delete removes only files Chat generated in this chat.
     "artifact.not_deletable": (
         "Nothing was deleted. None of those ids is a file you generated in this chat; the "

@@ -2435,11 +2435,11 @@ class ToolPipeline:
     ) -> ToolResult:
         result = result.model_copy(update={"context_content": None})
         rendered = content_bytes(result.content)
-        # ADR-0261: a section is already a bounded read of a capture, so the reader
-        # is admitted at its own limit; capturing it again would capture a capture.
+        # Each reader returns a bounded page. Excerpting it again would lose
+        # the page boundary and write a redundant capture (ADRs 0261 and 0408).
         budget = (
             tool.spec.maximum_output_bytes
-            if tool.spec.name == CAPTURE_READER_TOOL_NAME
+            if tool.spec.name in {CAPTURE_READER_TOOL_NAME, "artifact.read", "artifact.list"}
             else min(tool.spec.maximum_output_bytes, self._inline_output_bytes)
         )
         if len(rendered) <= budget:

@@ -1,3 +1,5 @@
+# ADR-0408: On 2026-12-31 the owner requested reuse of generated files
+# across turns in the same chat. Live use is unverified. No gate moves.
 # ADR-0407: On 2026-12-31 the owner requested model-generated summaries
 # and compaction during long autonomous runs. Live use is unverified.
 # No milestone or gate moves.

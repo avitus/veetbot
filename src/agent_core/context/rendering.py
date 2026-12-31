@@ -11,7 +11,7 @@ from typing import Any
 
 from agent_core.context.estimator import canonical_json_bytes
 from agent_core.domain.agents import AgentSpec
-from agent_core.domain.artifacts import ARTIFACT_DELETE_TOOL_NAME
+from agent_core.domain.artifacts import ARTIFACT_DELETE_TOOL_NAME, ARTIFACT_REUSE_TOOLS
 from agent_core.domain.captures import CAPTURE_READER_TOOL_NAME
 from agent_core.domain.code import CODE_TOOL_NAMES, RUN_INSPECT_TOOL_NAME
 from agent_core.domain.context import ContextPlan, WorkingState
@@ -70,6 +70,7 @@ UNINDEXED_DEFERRED_TOOLS = frozenset(
     {
         CAPTURE_READER_TOOL_NAME,
         ARTIFACT_DELETE_TOOL_NAME,
+        *ARTIFACT_REUSE_TOOLS,
         RUN_INSPECT_TOOL_NAME,
         *CODE_TOOL_NAMES,
         "artifact.build",

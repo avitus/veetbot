@@ -150,6 +150,30 @@ async def test_postgres_reply_retention_matches_the_repository_contract(tmp_path
                 for artifact in await uow.artifacts.list_for_run(run_id, composition.principal)
             }
 
+        async with composition.uow_factory() as uow:
+            listed = await uow.artifacts.list_generated(
+                session.id, composition.principal, offset=0, limit=8
+            )
+            assert {a.id for a in listed} == {written, exported}
+            assert (
+                await uow.artifacts.list_generated(
+                    session.id, composition.principal, offset=1, limit=1
+                )
+                == listed[1:]
+            )
+            assert not await uow.artifacts.list_generated(
+                session.id,
+                composition.principal.model_copy(update={"principal_id": "foreign"}),
+                offset=0,
+                limit=8,
+            )
+            await uow.artifacts.expire(written, composition.principal, composition.clock.now())
+            assert [
+                a.id
+                for a in await uow.artifacts.list_generated(
+                    session.id, composition.principal, offset=0, limit=8
+                )
+            ] == [exported]
     assert [artifact.id for artifact in retained] == [written, exported]
     assert stored[exported].expires_at is None
     assert stored[written].expires_at is None
@@ -224,3 +248,90 @@ async def test_postgres_draft_retention_binds_target_and_never_revives_erased_fi
                     thread_id=target,
                     now=app.clock.now(),
                 )
+
+
+async def test_script_resends_six_originals_through_public_chat(tmp_path: Path) -> None:
+    """Select the newer same-name versions from storage without seeing a transcript."""
+    from agent_core.domain.messages import FakeModelScript, ScriptedTurn
+    from agent_core.evals.code_mode import ScriptExecutionEnvironment
+    from tests.integration.journey_support import api_client, run_worker_once
+    from tests.integration.test_code_mode_postgres_adr0342 import _script_turn
+    from tests.unit.test_artifact_reuse import _pre_upgrade
+    from tests.unit.test_reply_attachments import _export
+
+    done = ScriptedTurn(text="Done.")
+    turns: list[ScriptedTurn] = []
+    for version in ("v0.1", "v0.2"):
+        turns.extend(
+            _export(f"{version} original {i}", call_id=f"save-{version}-{i}", filename=f"{i}.md")
+            for i in range(6)
+        )
+        turns.append(done)
+    turns.extend(
+        [
+            _script_turn(
+                "resend",
+                """
+files=tools.call("artifact.list",{})["artifacts"]
+for f in files[:6]:
+    args={"artifact_id":f["artifact_id"]}
+    assert tools.call("artifact.read",args)["text"].startswith("v0.2")
+    tools.call("artifact.attach",args)
+tools.call("artifact.attach",args)
+print("Resent.")
+""",
+            ),
+            done,
+        ]
+    )
+    settings = replace(database_settings(), artifact_root=tmp_path, code_mode_enabled=True)
+    async with (
+        build(
+            settings=settings,
+            storage="postgres",
+            script=FakeModelScript(turns=turns),
+            fake_environment_factory=ScriptExecutionEnvironment,
+        ) as app,
+        api_client(app) as client,
+    ):
+        deployed = app.sessions._default_agent
+        legacy = _pre_upgrade(deployed)
+        async with app.uow_factory() as uow:
+            await uow.agents.put(legacy)
+        app.sessions._default_agent = legacy
+        session_id = await app.sessions.create()
+        replies = []
+        for i in range(3):
+            if i == 2:
+                # The old chat gets the new tools on its next owner turn.
+                app.sessions._default_agent = deployed
+            response = await client.post(
+                f"/v1/sessions/{session_id}/messages",
+                json={
+                    "content": [
+                        {
+                            "type": "text",
+                            "text": ("Write v0.1.", "Write v0.2.", "Resend all six v0.2 files.")[i],
+                        }
+                    ]
+                },
+            )
+            assert response.status_code == 202, response.text
+            assert await run_worker_once(app, f"artifacts-{i}")
+            run_id = UUID(response.json()["run_id"])
+            events = await app.runs.events(run_id)
+            [reply] = [
+                e.payload["message"]
+                for e in events
+                if e.event_type == "assistant.message.completed"
+            ]
+            replies.append([p["artifact_id"] for p in reply["content"] if p["kind"] == "file"])
+        assert len(replies[0]) == len(replies[1]) == 6
+        assert set(replies[0]).isdisjoint(replies[1])
+        assert sorted(replies[2]) == sorted(replies[1])
+        contents = set()
+        for artifact_id in replies[2]:
+            download = await client.get(f"/v1/artifacts/{artifact_id}/content")
+            assert download.status_code == 200
+            contents.add(download.content)
+        assert contents == {f"v0.2 original {i}".encode() for i in range(6)}

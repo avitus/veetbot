@@ -111,6 +111,8 @@ def test_the_production_plan_has_one_identity_under_every_hash_seed() -> None:
     assert all(
         result["scopes"]
         == [
+            ["artifact.read", "artifact.write"],
+            ["artifact.read", "workspace.write"],
             ["artifact.write", "sandbox.execute", "workspace.write"],
             ["email.read", "email.write"],
             ["email.read", "email.write"],

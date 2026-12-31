@@ -4,6 +4,7 @@ title: Architecture Decisions
 
 # Architecture decision records
 
+- [ADR-0408. Reuse generated files across turns (Proposed)](0408-generated-artifact-reuse.md)
 - [ADR-0407. Refresh progress summaries during long tool loops (Proposed)](0407-autonomous-context-compaction.md)
 - [ADR-0406. Choose access for each Mac folder (Proposed)](0406-mac-folder-permissions.md)
 - [ADR-0405. Recheck browser destinations at branch decisions (Accepted)](0405-recheck-browser-destinations-at-branch-decisions.md)

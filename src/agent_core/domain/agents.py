@@ -56,6 +56,10 @@ def content_addressed_agent_version(agent: AgentSpec) -> str:
     return f"1.0.0+h{digest}"
 
 
+def _model_id(base: UUID, model_policy: str) -> UUID:
+    return uuid5(base, f"chat-model:{model_policy}")
+
+
 def chat_model_variant(agent: AgentSpec, model_policy: str) -> AgentSpec:
     """The same agent on another chat model (ADR-0119).
 
@@ -68,7 +72,7 @@ def chat_model_variant(agent: AgentSpec, model_policy: str) -> AgentSpec:
         return agent
     variant = agent.model_copy(
         update={
-            "id": uuid5(agent.id, f"chat-model:{model_policy}"),
+            "id": _model_id(agent.id, model_policy),
             "model_policy": model_policy,
         },
         deep=True,
@@ -88,6 +92,21 @@ class Principal(BaseModel):
 CHAT_SKILL_OWNER = "chat_skill_owner"
 
 
+def _skill_id(base: UUID, owner: list[str]) -> UUID:
+    return uuid5(base, "chat-skills:" + json.dumps(owner))
+
+
+def is_general_chat_agent(pinned: AgentSpec, deployed: AgentSpec, principal: Principal) -> bool:
+    """Recognize older general chats even if the deployed default model has changed."""
+    roots = {deployed.id, _model_id(deployed.id, pinned.model_policy)}
+    if CHAT_SKILL_OWNER in pinned.metadata:
+        owner = [principal.tenant_id, principal.principal_id]
+        if pinned.metadata[CHAT_SKILL_OWNER] != owner:
+            return False
+        roots = {_skill_id(root, owner) for root in roots}
+    return pinned.id in roots
+
+
 def chat_skill_variant(agent: AgentSpec, principal: Principal, names: list[str]) -> AgentSpec:
     """Add the owner's floating references after the deployed agent's configured pins."""
     configured = {ref.partition("@")[0] for ref in agent.enabled_skills}
@@ -102,7 +121,7 @@ def chat_skill_variant(agent: AgentSpec, principal: Principal, names: list[str])
     owner = [principal.tenant_id, principal.principal_id]
     variant = agent.model_copy(
         update={
-            "id": uuid5(agent.id, "chat-skills:" + json.dumps(owner)),
+            "id": _skill_id(agent.id, owner),
             "enabled_skills": [*agent.enabled_skills, *additions],
             "metadata": {**agent.metadata, CHAT_SKILL_OWNER: owner},
         }

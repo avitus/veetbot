@@ -549,6 +549,7 @@ from agent_core.domain.agents import (
     content_addressed_agent_version,
 )
 from agent_core.domain.approvals import ApprovalResolutionType
+from agent_core.domain.artifacts import ARTIFACT_INSTRUCTIONS, ARTIFACT_REUSE_TOOLS
 from agent_core.domain.browser import BrowserProfile, BrowserRunState
 from agent_core.domain.browser_act_views import TaskGrantSessionContext
 from agent_core.domain.captures import CAPTURE_READER_TOOL_NAME
@@ -837,6 +838,7 @@ from agent_core.tools.artifact_delete import ArtifactDeleteTool
 from agent_core.tools.artifact_export import ArtifactExportTool
 from agent_core.tools.artifact_read_capture import ArtifactReadCaptureTool
 from agent_core.tools.artifact_read_guide import ArtifactReadGuideTool
+from agent_core.tools.artifact_reuse import GeneratedArtifactTool
 from agent_core.tools.ask_user import AskUserTool
 from agent_core.tools.browser_act import (
     BrowserActApprovalPresenter,
@@ -1488,7 +1490,7 @@ DEFAULT_AGENT_INSTRUCTIONS = (
     "For other generated images or videos, use "
     "image.generate or video.generate when available. These tools attach the file to "
     "your reply automatically. Never say a file is attached unless its export or "
-    "generation tool succeeded. To delete files you generated in this chat when the owner "
+    "generation tool or artifact.attach succeeded. To delete generated files when the owner "
     "asks, call artifact.delete through tool.call with their artifact ids; it never deletes "
     "the owner's uploads. To keep an email attachment as a file when the owner asks, call "
     "mcp.gmail_read.save_attachment through tool.call (each account's read server has one) "
@@ -5544,6 +5546,8 @@ async def _compose(
             )
         )
         registry.register(ArtifactDeleteTool(uow_factory, clock))
+        for name in ARTIFACT_REUSE_TOOLS:
+            registry.register(GeneratedArtifactTool(name, uow_factory, general_artifact_store))
 
         async def reconcile_artifact_orphans() -> int:
             async def metadata_exists(artifact_id: UUID) -> bool:
@@ -6545,6 +6549,7 @@ async def _compose(
             resolve_open_question=working_state.resolve_question,
             trajectory_export_enabled=trajectory_export_enabled,
             live_events=live_events,
+            chat_sessions=session_service,
             offers_websites=isinstance(browser_provider, SessionBoundHostedBrowserProvider),
             run_steering_enabled=settings.run_steering_enabled,
         )
@@ -7918,6 +7923,7 @@ async def build(
         "artifact.build",
         "artifact.read_guide",
         ArtifactDeleteTool.spec.name,
+        *ARTIFACT_REUSE_TOOLS,
         *(["image.generate", "video.generate"] if media_enabled else []),
         WORKING_STATE_TOOL_NAME,
         SKILL_LOAD_TOOL_NAME,
@@ -8042,6 +8048,7 @@ async def build(
             # ADR-0277: unindexed, like the capture reader; the default
             # instructions name it, so it takes no index entry.
             ArtifactDeleteTool.spec.name,
+            *ARTIFACT_REUSE_TOOLS,
         )
         if name in default_enabled_tools
     ]
@@ -8057,6 +8064,7 @@ async def build(
         ),
         name="Milestone 9 Agent",
         instructions=DEFAULT_AGENT_INSTRUCTIONS
+        + (ARTIFACT_INSTRUCTIONS if set(ARTIFACT_REUSE_TOOLS).issubset(agent_tools) else "")
         + (
             " Keep reusable keyed collections such as clip metadata in private PostgreSQL project "
             "tables. Choose a table when the project will need later lookups or corrections. "

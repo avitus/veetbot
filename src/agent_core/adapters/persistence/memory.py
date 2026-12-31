@@ -30,6 +30,7 @@ from agent_core.domain.artifacts import (
     auto_ingest_due,
     auto_ingest_metadata,
     claimed_upload,
+    generated_in_chat,
 )
 from agent_core.domain.errors import ConflictError, NotFoundError, RunCancelledError
 from agent_core.domain.evaluations import EvalCriterionScore, EvalScenarioRun, SavedEvalScenario
@@ -1150,13 +1151,16 @@ class InMemoryToolInvocationRepository:
             self._invocations[invocation_id] = updated
             return updated.model_copy(deep=True)
 
-    async def list_for_run(self, run_id: UUID, principal: Principal) -> list[ToolInvocation]:
+    async def list_for_run(
+        self, run_id: UUID, principal: Principal, *, tool_name: str | None = None
+    ) -> list[ToolInvocation]:
         await self._runs.get(run_id, principal)
         async with self._lock:
             rows = [
                 invocation.model_copy(deep=True)
                 for invocation in self._invocations.values()
                 if invocation.run_id == run_id
+                and (tool_name is None or invocation.tool_name == tool_name)
             ]
             return sorted(rows, key=lambda row: (row.step_number, row.created_at, row.id.int))
 
@@ -1749,6 +1753,20 @@ class InMemoryArtifactRepository:
             ]
         artifacts.sort(key=lambda artifact: (artifact.created_at, artifact.id))
         return [artifact.model_copy(deep=True) for artifact in artifacts]
+
+    async def list_generated(
+        self, session_id: UUID, principal: Principal, *, offset: int, limit: int
+    ) -> list[ArtifactRef]:
+        async with self._lock:
+            rows = [
+                row
+                for row in self._rows.values()
+                if row.tenant_id == principal.tenant_id
+                and row.principal_id == principal.principal_id
+                and generated_in_chat(row, session_id)
+            ]
+            rows.sort(key=lambda row: (row.created_at, row.id), reverse=True)
+            return [row.model_copy(deep=True) for row in rows[offset : offset + limit]]
 
     async def retain_for_knowledge(
         self,

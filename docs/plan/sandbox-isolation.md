@@ -1275,6 +1275,29 @@ object store — streaming both ways, opaque keys, no directory
 semantics — so that the S3-shaped adapter is an adapter and not a
 redesign.
 
+### Reusing generated files (ADR-0408)
+
+Only retained `model_output` and `sandbox_export` files from the current
+principal and session qualify. An expiry, even in the future, excludes
+temporary files from runs that never attached them. Every operation requires
+`artifact.read` and returns untrusted data. Chat should use the stored file
+and report any access problem instead of attempting reconstruction.
+
+- `artifact.list` returns seven revisions per page, newest first by creation
+  time and ID. It includes ID, filename, media type, byte size, SHA-256 and time.
+  Pass `next_offset` as `offset` until it is null.
+- `artifact.read` returns up to 8,192 characters of NUL-free UTF-8 text at the
+  zero-based character offset. Continue with `next_offset`. Reads and staging
+  accept files up to 32 MiB. Each page fits the tool's own output budget.
+- `artifact.reuse` copies the unchanged bytes to a disposable workspace
+  `path` under the usual workspace write policy and `workspace.write` scope.
+  Export edits before the workspace expires.
+- `artifact.attach` requires `artifact.write` and verifies the original
+  before selecting it for the reply. Repeat for each requested file.
+
+The three operations on a file take `artifact_id` and verify its size and
+digest. The filename never selects a revision or a filesystem destination.
+
 ### Retention
 
 Artifacts have a default retention of 30 days and a per-tenant byte
