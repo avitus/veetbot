@@ -539,4 +539,5 @@ class ScriptedTurn(BaseModel):
 
 class FakeModelScript(BaseModel):
     turns: list[ScriptedTurn]
+    compaction_turns: list[ScriptedTurn] = Field(default_factory=list, exclude_if=lambda v: not v)
     on_exhausted: Literal["error", "repeat_last"] = "error"

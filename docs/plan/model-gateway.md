@@ -1940,6 +1940,7 @@ class ScriptedToolCall(BaseModel):
 
 class FakeModelScript(BaseModel):
     turns: list[ScriptedTurn]
+    compaction_turns: list[ScriptedTurn] = []
     on_exhausted: Literal["error", "repeat_last"] = "error"
 ```
 
@@ -1947,6 +1948,11 @@ class FakeModelScript(BaseModel):
 `ScriptedTurn`, retained as functions so the plan's example code still reads
 correctly. `arguments` accepting a raw string is what lets the suite test the
 malformed-JSON path deterministically.
+
+Private summary requests use only the canonical script's `compaction_turns`
+(ADR-0407). Each list has its own position and applies `on_exhausted` within
+that list. With no scripted summary, the fake reports exhaustion so the
+compactor can use its bounded extract. Rewinding resets both positions.
 
 The recorded adapter replays captured provider streams from fixture files. A
 fixture is the raw provider event sequence, captured once against the live
