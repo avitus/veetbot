@@ -4,6 +4,7 @@ title: Architecture Decisions
 
 # Architecture decision records
 
+- [ADR-0406. Choose access for each Mac folder (Proposed)](0406-mac-folder-permissions.md)
 - [ADR-0405. Recheck browser destinations at branch decisions (Accepted)](0405-recheck-browser-destinations-at-branch-decisions.md)
 - [ADR-0404. Check values on specific browser rows (Accepted)](0404-check-values-on-specific-browser-rows.md)
 - [ADR-0403. Verify the expected set of browser extraction keys (Accepted)](0403-verify-expected-browser-keys.md)

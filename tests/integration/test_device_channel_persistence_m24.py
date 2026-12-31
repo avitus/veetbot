@@ -16,7 +16,12 @@ from agent_core.adapters.device_channel import PushWakeDeviceChannel
 from agent_core.adapters.persistence.sqlalchemy_models import DeviceIngestReceiptRow
 from agent_core.adapters.persistence.unit_of_work import PostgresUnitOfWork
 from agent_core.bootstrap import build
-from agent_core.domain.devices import Device, DeviceCapability, DeviceTriageMapping
+from agent_core.domain.devices import (
+    Device,
+    DeviceCapability,
+    DeviceInvocationStatus,
+    DeviceTriageMapping,
+)
 from agent_core.domain.errors import DeviceChannelUnavailable, NotFoundError
 from tests.contract import test_device_ingest_store_contract as ingest_contract
 from tests.contract import test_device_invocation_store_contract as invocation_contract
@@ -337,4 +342,36 @@ async def test_postgres_device_channel_rows_are_tenant_isolated_and_rls_forced()
                         )
                     )
                     await uow.session.execute(text("DROP ROLE veetbot_device_channel_rls_probe"))
+                raise _RollbackContractError
+
+
+async def test_postgres_round_trips_mac_grants_and_first_read_output() -> None:
+    read = "device.folder.read_" + "a" * 32
+    grants = {
+        read,
+        "device.folder.admin_" + "a" * 32,
+        "device.folder.save_" + "a" * 32,
+        "device.folder.read_" + "b" * 32,
+    }
+    mac = Device.model_validate(
+        device(token=None).model_dump()
+        | {"kind": "desktop", "platform": "macos", "capabilities": grants}
+    )
+    async with build(settings=database_settings(), storage="postgres") as composition:
+        with pytest.raises(_RollbackContractError):
+            async with composition.uow_factory() as uow:
+                await _seed(uow)
+                stored = await uow.devices.upsert(mac, principal())
+                assert (await uow.devices.get(stored.id, principal())).capabilities == grants
+                invocation = invocation_contract.invocation(tool_name=read, device_id=stored.id)
+                await uow.device_invocations.create(invocation)
+                for output in ("First", "Later"):
+                    await uow.device_invocations.record_result(
+                        invocation.id,
+                        device_id=stored.id,
+                        status=DeviceInvocationStatus.SENT,
+                        output=output,
+                        at=NOW,
+                    )
+                assert (await uow.device_invocations.get(invocation.id)).output == "First"
                 raise _RollbackContractError

@@ -564,7 +564,7 @@ from agent_core.domain.code import (
 from agent_core.domain.credentials import CredentialRef
 from agent_core.domain.delegations import DelegationCaps, DelegationDefaults
 from agent_core.domain.devices import (
-    FOLDER_WRITE_NAME,
+    FOLDER_PERMISSIONS,
     Device,
     DeviceKind,
     DeviceStatus,
@@ -7991,7 +7991,7 @@ async def build(
             if effective_settings.records_enabled
             else []
         ),
-        *([FOLDER_WRITE_NAME] if effective_settings.device_folder_enabled else []),
+        *(FOLDER_PERMISSIONS if effective_settings.device_folder_enabled else ()),
         *(
             [DEVICE_SMS_SEND_TOOL_NAME]
             if effective_settings.device_channel_enabled

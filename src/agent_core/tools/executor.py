@@ -57,7 +57,7 @@ from agent_core.domain.captures import (
     reader_call,
 )
 from agent_core.domain.delegations import Delegation, DelegationRequest
-from agent_core.domain.devices import FOLDER_WRITE_NAME, is_folder_capability
+from agent_core.domain.devices import FOLDER_WRITE_NAME, folder_permission
 from agent_core.domain.email_subscriptions import UNSUBSCRIBE_TARGET_KIND
 from agent_core.domain.errors import (
     ApprovalRequiredError,
@@ -358,10 +358,11 @@ def _writer_origin(tool: Tool, arguments: dict[str, Any]) -> ArtifactOrigin:
 
 
 def _enabled_names(spec: ToolSpec, agent: AgentSpec, checkpoint: RunCheckpoint) -> frozenset[str]:
+    permission = folder_permission(spec.name)
     folder_granted = (
         spec.source is ToolSource.DEVICE
-        and is_folder_capability(spec.name)
-        and FOLDER_WRITE_NAME in agent.enabled_tools
+        and permission is not None
+        and permission in agent.enabled_tools
     )
     if (spec.source is ToolSource.MCP or folder_granted) and checkpoint.pinned_tool_names:
         return frozenset(checkpoint.pinned_tool_names)
@@ -693,7 +694,7 @@ def _argument_trust(
     # owner turn. Content from another origin still takes the usual trust path.
     if (
         tool_name
-        and is_folder_capability(tool_name)
+        and folder_permission(tool_name) == FOLDER_WRITE_NAME
         and _active_turn_facts(checkpoint).newest_user_trust is TrustLevel.USER
         and _turn_origin_trust(checkpoint) is TrustLevel.USER
     ):

@@ -542,6 +542,7 @@ nav:
       - "ADR-0400 — Diagnose service failures and verify repairs at their callers": adr/0400-service-errors-and-repair-coverage.md
       - "ADR-0401 — Require values in every extracted browser row": adr/0401-require-values-in-every-browser-row.md
       - "ADR-0402 — Scheduled run deadlines and failure alerts": adr/0402-scheduled-run-deadlines-and-failure-alerts.md
+      - "ADR-0406 — Choose access for each Mac folder": adr/0406-mac-folder-permissions.md
       - "ADR-0405 — Recheck browser destinations at branch decisions": adr/0405-recheck-browser-destinations-at-branch-decisions.md
       - "ADR-0404 — Check values on specific browser rows": adr/0404-check-values-on-specific-browser-rows.md
       - "ADR-0403 — Verify the expected set of browser extraction keys": adr/0403-verify-expected-browser-keys.md

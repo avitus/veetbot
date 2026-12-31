@@ -229,43 +229,96 @@ class DeviceSmsSendTool:
         return _offline()
 
 
-class DeviceFolderWriteTool:
-    """Install one file on the particular Mac that advertised this folder grant."""
+_COMPONENT = r"[^./\\:\x00-\x1f\x7f][^/\\:\x00-\x1f\x7f]*"
+_RELATIVE_PATH = {
+    "type": "string",
+    "minLength": 1,
+    "maxLength": 1024,
+    "pattern": f"^{_COMPONENT}(/{_COMPONENT})*$",
+}
+_ENCODING = {"type": "string", "enum": ["utf8", "base64"]}
+
+
+def _folder_schema(kind: str) -> dict[str, Any]:
+    properties: dict[str, Any] = {"filename": _RELATIVE_PATH}
+    schema: dict[str, Any] = {
+        "type": "object",
+        "properties": properties,
+        "additionalProperties": False,
+    }
+    if kind == "read":
+        properties.update(
+            encoding=_ENCODING, offset={"type": "integer", "minimum": 0, "maximum": 2147483647}
+        )
+    elif kind == "admin":
+        schema["required"] = ["operation", "filename"]
+        properties.update(
+            operation={"type": "string", "enum": ["mkdir", "move", "delete"]},
+            destination=_RELATIVE_PATH,
+        )
+        schema["if"] = {"properties": {"operation": {"const": "move"}}}
+        schema["then"] = {"required": ["destination"]}
+        schema["else"] = {"not": {"required": ["destination"]}}
+    else:
+        if kind == "write":
+            properties["filename"] = {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 255,
+                "pattern": f"^{_COMPONENT}$",
+            }
+        schema["required"] = ["filename", "content"]
+        properties.update(content={"type": "string", "maxLength": 65536}, encoding=_ENCODING)
+    return schema
+
+
+class DeviceFolderTool:
+    """One independently registered permission on one owner-selected folder."""
 
     def __init__(
         self, channel: DeviceChannel, device: Device, capability: str, timeout_seconds: int
     ) -> None:
         self._channel = channel
         self._device_id = device.id
+        kind = capability.partition("_")[0].split(".")[-1]
+        self._reading = kind == "read"
+        self._admin = kind == "admin"
+        self._target = f"folder {capability[-8:]} on {device.name}"
+        if self._reading:
+            instructions = (
+                "Omit filename to list the root and identify the folder by name. Supply a relative "
+                "path to list a subfolder or read a UTF-8 file up to 65536 bytes. For binary or "
+                "large files use base64 in 49152-byte chunks. Offset counts bytes for files or "
+                "entries for listings (use nextOffset)."
+            )
+        elif self._admin:
+            instructions = (
+                "Create a folder (mkdir), rename or move an item to an unused destination (move), "
+                "or permanently delete one file or empty directory (delete). Use relative paths."
+            )
+        else:
+            path = "single filename" if kind == "write" else "relative filename"
+            instructions = (
+                f"Create or replace a file. Supply a {path} and UTF-8 content or base64 bytes."
+            )
         self.spec = ToolSpec(
             name=capability,
             version="1.0.0",
-            description=(
-                f"Create or replace a file in the selected folder on {device.name}. "
-                "Supply a filename and content. Encoding defaults to utf8; use base64 for bytes."
-            ),
-            input_schema={
-                "type": "object",
-                "required": ["filename", "content"],
-                "properties": {
-                    "filename": {
-                        "type": "string",
-                        "minLength": 1,
-                        "maxLength": 255,
-                        "pattern": r"^[^./\\:\x00-\x1f\x7f][^/\\:\x00-\x1f\x7f]*$",
-                    },
-                    "content": {"type": "string", "maxLength": 65536},
-                    "encoding": {"type": "string", "enum": ["utf8", "base64"]},
-                },
-                "additionalProperties": False,
-            },
+            description=f"Selected Mac {self._target}. {instructions} No hidden paths or links.",
+            input_schema=_folder_schema(kind),
             output_schema=None,
-            side_effect=SideEffectClass.EXTERNAL_WRITE,
-            risk=RiskLevel.HIGH,
-            idempotency=IdempotencyClass.CONDITIONALLY_IDEMPOTENT,
-            required_scopes={"device.write"},
+            side_effect=SideEffectClass.NONE
+            if self._reading
+            else (
+                SideEffectClass.EXTERNAL_DELETE if self._admin else SideEffectClass.EXTERNAL_WRITE
+            ),
+            risk=RiskLevel.MEDIUM if self._reading else RiskLevel.HIGH,
+            idempotency=IdempotencyClass.READ_ONLY
+            if self._reading
+            else IdempotencyClass.CONDITIONALLY_IDEMPOTENT,
+            required_scopes={"device.read" if self._reading else "device.write"},
             timeout_seconds=timeout_seconds + DEVICE_TOOL_TIMEOUT_MARGIN_SECONDS,
-            maximum_output_bytes=1024,
+            maximum_output_bytes=262144 if self._reading else 1024,
             allow_parallel=False,
             target_kind="device",
             output_trust=TrustLevel.EXTERNAL_UNTRUSTED,
@@ -276,9 +329,20 @@ class DeviceFolderWriteTool:
     async def approval_view(
         self, arguments: dict[str, Any], *, tenant_id: str
     ) -> tuple[str, dict[str, Any]]:
-        return "Create or replace a file in the selected Mac folder.", {
-            "filename": arguments["filename"],
+        action = "Read" if self._reading else "Create or replace a file"
+        if self._admin:
+            action = {
+                "mkdir": "Create a folder",
+                "move": "Move or rename an item",
+                "delete": "Permanently delete an item",
+            }[arguments["operation"]]
+        return f"{action} in {self._target}.", {
             "device_id": str(self._device_id),
+            **{
+                key: arguments[key]
+                for key in ("operation", "filename", "destination")
+                if key in arguments
+            },
         }
 
     async def execute(self, arguments: dict[str, Any], context: ToolExecutionContext) -> ToolResult:
@@ -294,11 +358,17 @@ class DeviceFolderWriteTool:
         except (DeviceChannelUnavailable, NotFoundError):
             return _offline()
         if invocation.status is DeviceInvocationStatus.SENT:
-            return ToolResult(
-                ok=True,
-                content=[TextPart(text="The Mac saved the file.")],
-                output_trust=TrustLevel.EXTERNAL_UNTRUSTED,
+            text: str | None = (
+                "The Mac updated the folder." if self._admin else "The Mac saved the file."
             )
+            if self._reading:
+                text = invocation.output
+            if text is not None:
+                return ToolResult(
+                    ok=True,
+                    content=[TextPart(text=text)],
+                    output_trust=TrustLevel.EXTERNAL_UNTRUSTED,
+                )
         if invocation.status is DeviceInvocationStatus.EXPIRED:
             return _offline()
         return ToolResult(
@@ -306,8 +376,12 @@ class DeviceFolderWriteTool:
             content=[],
             failure=ToolFailure(
                 kind=ToolFailureKind.UPSTREAM_ERROR,
-                reason_code="tool.device_write_failed",
-                detail="The Mac did not confirm saving the file in the selected folder.",
+                reason_code="tool.device_read_failed"
+                if self._reading
+                else "tool.device_write_failed",
+                detail="The Mac could not return the requested data."
+                if self._reading
+                else "The Mac did not confirm the folder change.",
                 retryable=False,
             ),
         )
@@ -465,9 +539,7 @@ class DeviceToolRuntime:
         registration = self._registrations.get(key)
         if registration is None:
             tool = (
-                DeviceFolderWriteTool(
-                    self._channel, device, key[2], self._invocation_timeout_seconds
-                )
+                DeviceFolderTool(self._channel, device, key[2], self._invocation_timeout_seconds)
                 if is_folder_capability(key[2])
                 else DeviceSmsSendTool(
                     self._channel,

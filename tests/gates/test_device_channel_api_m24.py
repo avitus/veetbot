@@ -27,8 +27,11 @@ from agent_core.domain.devices import (
     DeviceInvocationStatus,
     DeviceStatus,
 )
-from agent_core.domain.messages import FakeModelScript, ScriptedTurn
-from tests.contract.support import SHIPPED_INVOCATION_TIMEOUT_SECONDS
+from agent_core.domain.messages import FakeModelScript, ScriptedTurn, TextPart
+from agent_core.domain.policies import TrustLevel
+from agent_core.tools.device_tools import DeviceFolderTool
+from tests.contract.support import SHIPPED_INVOCATION_TIMEOUT_SECONDS, tool_context
+from tests.contract.test_device_channel_contract import SteppingClock, push_wake_channel
 from tests.contract.test_device_registry_contract import device
 from tests.integration.m2_support import memory_settings
 
@@ -463,3 +466,80 @@ async def test_folder_only_registration_and_sms_route_separation() -> None:
                 assert revoked.json()["invocations"] == []
                 sms = await client.post(f"/v1/devices/{device_id}/messages", json=_message())
                 assert sms.status_code == 404
+
+
+async def test_mac_reads_have_bounded_private_results_and_require_a_live_grant() -> None:
+    read = "device.folder.read_" + "a" * 32
+    save = "device.folder.save_" + "a" * 32
+    admin = "device.folder.admin_" + "a" * 32
+    other = "device.folder.read_" + "b" * 32
+    registration = {
+        "name": "Mac",
+        "kind": "desktop",
+        "platform": "macos",
+        "client_device_id": "mac",
+        "capabilities": [read, save, admin, other],
+    }
+    async with (
+        build(
+            settings=replace(
+                _settings(),
+                device_folder_enabled=True,
+                notification_api_enabled=True,
+                notification_dispatch_enabled=True,
+            ),
+            fixed_clock_at=NOW,
+            sequential_ids=True,
+        ) as composition,
+        _client(composition) as client,
+    ):
+        registered = await client.post("/v1/devices", json=registration)
+        assert registered.status_code == 201, registered.text
+        device_id = UUID(registered.json()["id"])
+        url = f"/v1/devices/{device_id}/invocations"
+        async with composition.uow_factory() as uow:
+            for index, name in enumerate([read, save, other], 1):
+                await uow.device_invocations.create(
+                    _pending(
+                        UUID(int=index),
+                        tenant_id=composition.principal.tenant_id,
+                        device_id=device_id,
+                    ).model_copy(update={"tool_name": name})
+                )
+        result = {"status": "sent", "output": "Private contents"}
+        endpoint = f"{url}/{UUID(int=1)}/result"
+        assert (await client.post(endpoint, json={"status": "sent"})).status_code == 422
+        assert (
+            await client.post(endpoint, json=result | {"output": "x" * 65537})
+        ).status_code == 422
+        assert (await client.post(f"{url}/{UUID(int=2)}/result", json=result)).status_code == 422
+        success = await client.post(endpoint, json=result)
+        assert success.is_success and "Private contents" not in success.text
+        assert (await client.post(endpoint, json=result | {"output": "later"})).is_success
+        async with composition.uow_factory() as uow:
+            assert (await uow.device_invocations.get(UUID(int=1))).output == "Private contents"
+        assert (
+            await client.post("/v1/devices", json=registration | {"capabilities": [read]})
+        ).is_success
+        assert (await client.post(f"{url}/{UUID(int=3)}/result", json=result)).status_code == 409
+
+        async def answer_read(_: int) -> None:
+            fetched = await client.get(url)
+            [call] = fetched.json()["invocations"]
+            assert call["tool_name"] == read
+            assert call["arguments"] == {"filename": "work/note"}
+            response = await client.post(f"{url}/{call['id']}/result", json=result)
+            assert response.is_success and "Private contents" not in response.text
+
+        clock = SteppingClock(NOW, step=timedelta(seconds=1), on_sleep=answer_read)
+        channel = push_wake_channel(composition.uow_factory, clock)
+        async with composition.uow_factory() as uow:
+            mac = await uow.devices.get(device_id, composition.principal)
+        tool = DeviceFolderTool(channel, mac, read, 300)
+        context = replace(tool_context(), principal=composition.principal)
+        reply = await tool.execute({"filename": "work/note"}, context)
+        assert reply.ok and reply.output_trust is TrustLevel.EXTERNAL_UNTRUSTED
+        assert reply.content == [TextPart(text="Private contents")]
+        assert (await tool.execute({"filename": "work/note"}, context)) == reply
+        assert not (await tool.execute({"filename": "different"}, context)).ok
+        assert clock.sleeps == 1

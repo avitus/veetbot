@@ -707,37 +707,50 @@ public struct ConnectionSettingsView: View {
         case .folderAccess:
             #if os(macOS)
             SettingsCard(title: "Folder access",
-                         summary: "Let Veetbot create and replace files in one folder on this Mac without asking each time.") {
-                SettingsGroup(title: "Shared folder", icon: "folder") {
-                    SettingsRow(icon: "folder", title: model.writableFolder?.path ?? "No folder selected",
-                                detail: model.writableFolder == nil ? "Choose where Veetbot can save files." : nil) {
-                        Button(model.writableFolder == nil ? "Choose folder…" : "Change folder…") {
+                         summary: "Read lets Veetbot list folders and send file contents to your chat. Write adds creating and replacing files. Admin adds folder creation, moves and permanent deletion of files or empty folders with approval.") {
+                SettingsGroup(title: "Shared folders", icon: "folder", count: model.sharedFolders.count) {
+                    ForEach(model.sharedFolders, id: \.capability) { grant in
+                        SettingsRow(icon: "folder", title: grant.path, detail: "Folder ID \(grant.capability.suffix(8))") {
+                            Menu(grant.access?.rawValue ?? "Write only") {
+                                ForEach(FolderAccess.allCases, id: \.self) { level in
+                                    Button(level.rawValue) {
+                                        model.updateFolders { _ in try grant.change(to: level) }
+                                    }
+                                    .disabled(grant.access == level)
+                                }
+                                Divider()
+                                Button("Remove access", role: .destructive) {
+                                    model.updateFolders { _ in try WritableFolder.remove(grant) }
+                                }
+                            }
+                            .fixedSize()
+                        }
+                        HairlineDivider()
+                    }
+                    SettingsRow(icon: "folder.badge.plus", title: "Share a folder",
+                                detail: "Each selection includes all subfolders. A parent folder can still grant access after you remove a subfolder. Limit of eight folders.") {
+                        Button("Choose folder…") {
                             let panel = NSOpenPanel()
                             panel.canChooseDirectories = true
                             panel.canChooseFiles = false
                             panel.allowsMultipleSelection = false
-                            panel.prompt = "Allow access"
+                            panel.prompt = "Allow read access"
+                            panel.message = "Veetbot can read files in this folder and its subfolders. You can change access in Settings."
                             guard let window = NSApp.keyWindow else { return }
                             let connection = model.connectionGeneration
                             panel.beginSheetModal(for: window) { response in
                                 guard response == .OK, let url = panel.url,
                                       model.connectionGeneration == connection else { return }
-                                model.chooseWritableFolder(url)
+                                model.updateFolders { account in
+                                    try WritableFolder.add(url, access: .read, account: account)
+                                }
                             }
                         }
                         .primaryCapsule()
-                        .disabled(!model.isConfigured)
-                    }
-                    .textSelection(.enabled)
-                    if model.writableFolder != nil {
-                        HairlineDivider()
-                        SettingsRow(icon: "lock", title: "Manage access", detail: "Saved files stay on this Mac.") {
-                            Button("Remove access", role: .destructive) { model.removeWritableFolder() }
-                                .buttonStyle(QuietCapsuleButtonStyle())
-                        }
+                        .disabled(!model.isConfigured || model.sharedFolders.count >= WritableFolder.limit)
                     }
                 }
-                if let grant = model.writableFolder, grant.capability != model.registeredFolderCapability {
+                if Set(model.folderCapabilities) != model.registeredFolderCapabilities {
                     SettingsGroup(title: "Needs attention", icon: "exclamationmark.triangle", tint: AppTheme.amberText) {
                         SettingsRow(icon: "clock", title: "Waiting for this Mac to register folder access with Veetbot.") {
                             Button("Retry device registration") { model.requestDeviceCapabilityRegistration() }
@@ -745,12 +758,12 @@ public struct ConnectionSettingsView: View {
                         }
                     }
                 }
-                SettingsGroup(title: "Receiving files", icon: "desktopcomputer") {
+                SettingsGroup(title: "Using shared folders", icon: "desktopcomputer") {
                     SettingsRow(icon: "laptopcomputer", title: "Keep Veetbot open",
-                                detail: model.isConfigured ? "Keep this Mac connected to receive files." : "Connect this Mac to Veetbot to choose a folder.") {}
+                                detail: model.isConfigured ? "Keep this Mac connected to work with shared folders." : "Connect this Mac to Veetbot to choose a folder.") {}
                     HairlineDivider()
                     SettingsRow(icon: "bell", title: "Allow notifications",
-                                detail: "Veetbot uses notifications to receive files on this Mac.") {}
+                                detail: "Notifications alert this Mac to folder requests.") {}
                 }
             }
             #else

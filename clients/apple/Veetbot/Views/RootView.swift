@@ -174,10 +174,10 @@ public struct RootView: View {
             }
         }
         #if os(macOS)
-        .task(id: model.writableFolder?.capability) {
-            guard model.writableFolder != nil else { return }
+        .task(id: model.folderCapabilities) {
+            guard !model.sharedFolders.isEmpty else { return }
             while !Task.isCancelled {
-                await model.receiveFolderWrites()
+                await model.receiveFolderRequests()
                 // A foreground push fetches immediately. Recover missed wakes
                 // while the Mac app is open, including when its window is inactive.
                 do { try await Task.sleep(for: .seconds(30)) } catch { return }

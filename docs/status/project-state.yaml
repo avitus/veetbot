@@ -1,3 +1,5 @@
+# ADR-0406: On 2026-12-31 the owner authorized per-folder Read, Write and
+# Admin access on the Mac. Live use is unverified. No gate moves.
 # ADR-0405: Reviewed observations and subsequent branch rechecks can require
 # fresh navigation evidence. No deployed recipe, authority or gate moves.
 # ADR-0404: Reviewed extractions can require typed values on specific records.

@@ -440,6 +440,15 @@ public struct VeetbotAPIClient: Sendable {
         invocationID: UUID,
         result: DeviceInvocationResult
     ) async throws -> DeviceInvocationResultView {
+        try await postInvocationResult(deviceID: deviceID, invocationID: invocationID, result: result, output: nil)
+    }
+
+    func postInvocationResult(
+        deviceID: UUID,
+        invocationID: UUID,
+        result: DeviceInvocationResult,
+        output: String?
+    ) async throws -> DeviceInvocationResultView {
         // No retries: a 409 here means the invocation row is already
         // terminally settled server-side, so a retry would only replay the
         // same conflict. The single attempt either lands or the caller
@@ -449,7 +458,7 @@ public struct VeetbotAPIClient: Sendable {
                 method: .post,
                 path:
                     "/v1/devices/\(deviceID.uuidString)/invocations/\(invocationID.uuidString)/result",
-                body: try JSONEncoder.server.encode(DeviceInvocationResultBody(status: result))
+                body: try JSONEncoder.server.encode(DeviceInvocationResultBody(output: output, status: result))
             )
         )
     }
@@ -1454,6 +1463,7 @@ private struct ResolveApprovalBody: Encodable {
 }
 
 private struct DeviceInvocationResultBody: Encodable {
+    let output: String?
     let status: DeviceInvocationResult
 }
 

@@ -92,6 +92,7 @@ class InMemoryDeviceInvocationStore:
         device_id: UUID,
         status: DeviceInvocationStatus,
         at: datetime,
+        output: str | None = None,
     ) -> DeviceInvocation:
         posted = _terminal(status)
         row = self._rows.get(invocation_id)
@@ -101,7 +102,7 @@ class InMemoryDeviceInvocationStore:
             raise _already_expired()
         if row.status is not DeviceInvocationStatus.PENDING:
             return row.model_copy(deep=True)
-        resolved = row.model_copy(update={"status": posted, "resolved_at": at})
+        resolved = row.model_copy(update={"status": posted, "resolved_at": at, "output": output})
         self._rows[invocation_id] = resolved
         return resolved.model_copy(deep=True)
 
@@ -227,6 +228,7 @@ class PostgresDeviceInvocationStore:
         device_id: UUID,
         status: DeviceInvocationStatus,
         at: datetime,
+        output: str | None = None,
     ) -> DeviceInvocation:
         posted = _terminal(status)
         row = (
@@ -246,9 +248,9 @@ class PostgresDeviceInvocationStore:
         await self._session.execute(
             update(DeviceInvocationRow)
             .where(DeviceInvocationRow.id == invocation_id)
-            .values(status=posted.value, resolved_at=at)
+            .values(status=posted.value, resolved_at=at, output=output)
         )
-        return recorded.model_copy(update={"status": posted, "resolved_at": at})
+        return recorded.model_copy(update={"status": posted, "resolved_at": at, "output": output})
 
     async def expire_overdue(self, *, now: datetime, timeout_seconds: int) -> int:
         cutoff = now - timedelta(seconds=timeout_seconds)

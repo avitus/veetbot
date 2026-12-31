@@ -20,6 +20,7 @@ from agent_core.adapters.persistence.unit_of_work import MemoryUnitOfWorkFactory
 from agent_core.bootstrap import Composition, build
 from agent_core.config import Settings
 from agent_core.domain.agents import Principal
+from agent_core.domain.approvals import ApprovalResolutionType
 from agent_core.domain.devices import (
     Device,
     DeviceCapability,
@@ -65,6 +66,7 @@ from agent_core.tools.device_tools import (
     device_sms_send_spec,
 )
 from agent_core.tools.registry import StaticToolRegistry, validate_registration
+from agent_core.tools.validation import validate_and_normalize
 from tests.contract.support import (
     NOW,
     RUN_ID,
@@ -780,3 +782,114 @@ async def test_owner_chat_writes_only_to_the_named_mac_grant_without_sms() -> No
         assert [(call.device_id, call.tool_name) for call in channel.invocations] == [
             (SECOND_DEVICE_ID, name)
         ]
+
+
+async def test_folder_tools_split_read_write_and_destructive_authority() -> None:
+    names = {kind: f"device.folder.{kind}_" + "a" * 32 for kind in ("read", "save", "admin")}
+    grants = frozenset(names.values())
+    owner = _device_principal().model_copy(update={"scopes": {"device.read", "device.write"}})
+    _, factory = await memory_uow_factory()
+    mac = Device.model_validate(
+        device(device_id=DEVICE_ID).model_dump()
+        | {
+            "kind": "desktop",
+            "platform": "macos",
+            "capabilities": grants,
+        }
+    )
+    async with factory() as uow:
+        await uow.devices.upsert(mac, owner)
+    registry = StaticToolRegistry()
+    channel = FakeDeviceChannel(
+        clock=_clock(), capabilities={DEVICE_ID: grants}, owners={DEVICE_ID: owner}
+    )
+    runtime = DeviceToolRuntime(
+        factory,
+        registry,
+        channel,
+        _clock(),
+        SequenceIdFactory(),
+        invocation_timeout_seconds=60,
+        folder_enabled=True,
+    )
+    await runtime.prepare(SESSION_ID, owner)
+    write_only = agent().model_copy(update={"enabled_tools": ["device.folder.write"]})
+    assert [
+        spec.name for spec in registry.specs_for_session(write_only, owner, "default", "runtime")
+    ] == [names["save"]]
+    enabled = agent().model_copy(
+        update={
+            "enabled_tools": ["device.folder.write", "device.folder.read", "device.folder.admin"]
+        }
+    )
+    specs = {
+        spec.name: spec for spec in registry.specs_for_session(enabled, owner, "default", "runtime")
+    }
+    assert specs[names["read"]].required_scopes == {"device.read"}
+    assert specs[names["read"]].idempotency is IdempotencyClass.READ_ONLY
+    assert specs[names["save"]].side_effect is SideEffectClass.EXTERNAL_WRITE
+    assert specs[names["admin"]].side_effect is SideEffectClass.EXTERNAL_DELETE
+    assert all(spec.output_trust is TrustLevel.EXTERNAL_UNTRUSTED for spec in specs.values())
+    for path in ["../escape", "/outside", "sub/.hidden", "link/../other", "dir//file"]:
+        with pytest.raises(ToolValidationError):
+            validate_and_normalize({"filename": path}, specs[names["read"]].input_schema)
+    admin_schema = specs[names["admin"]].input_schema
+    move = {"operation": "move", "filename": "sub/note"}
+    for invalid in [move, move | {"destination": "../outside"}, move | {"operation": "execute"}]:
+        with pytest.raises(ToolValidationError):
+            validate_and_normalize(invalid, admin_schema)
+    validate_and_normalize(move | {"destination": "archive/note"}, admin_schema)
+    read = registry.get(names["read"], tenant_id=owner.tenant_id, principal_id=owner.principal_id)
+    context = tool_context()
+    assert not (await read.execute({"filename": "a"}, context)).ok
+
+
+@pytest.mark.parametrize("kind", ["read", "save", "admin"])
+async def test_owner_chat_routes_each_permission_through_policy(kind: str) -> None:
+    name = f"device.folder.{kind}_" + "c" * 32
+    grants = frozenset(
+        "device.folder." + level + "_" + "c" * 32 for level in ("read", "save", "admin")
+    )
+    channel = FakeDeviceChannel(
+        clock=_clock(), capabilities={DEVICE_ID: grants}, owners={DEVICE_ID: PRINCIPAL}
+    )
+    args = {"filename": "work/note"}
+    if kind == "save":
+        args["content"] = "Hello"
+    elif kind == "admin":
+        args["operation"] = "delete"
+    script = FakeModelScript(
+        turns=[
+            ScriptedTurn(
+                tool_calls=[ScriptedToolCall(name=name, arguments=args, call_id="folder")]
+            ),
+            ScriptedTurn(text="Done."),
+        ]
+    )
+    async with build(
+        settings=replace(_device_settings(), device_sms_enabled=False, device_folder_enabled=True),
+        script=script,
+        fixed_clock_at=NOW,
+        sequential_ids=True,
+        device_channel_override=channel,
+    ) as composition:
+        mac = Device.model_validate(
+            device(device_id=DEVICE_ID).model_dump()
+            | {
+                "tenant_id": composition.principal.tenant_id,
+                "principal_id": composition.principal.principal_id,
+                "kind": "desktop",
+                "platform": "macos",
+                "capabilities": grants,
+            }
+        )
+        async with composition.uow_factory() as uow:
+            await uow.devices.upsert(mac, composition.principal)
+        run_id = await composition.runs.submit(f"Please {kind} my note.")
+        if kind == "admin":
+            [approval] = await composition.approvals.list_pending(run_id=run_id)
+            assert approval.arguments["filename"] == "work/note"
+            assert approval.arguments["operation"] == "delete"
+            assert not channel.invocations
+            await composition.approvals.resolve(approval.id, ApprovalResolutionType.APPROVE_ONCE)
+        assert [call.tool_name for call in channel.invocations] == [name]

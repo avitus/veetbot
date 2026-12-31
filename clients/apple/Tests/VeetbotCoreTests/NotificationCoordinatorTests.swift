@@ -46,7 +46,7 @@ import Testing
         let restored = try await coordinator.register(
             deviceToken: Data([1]), descriptor: .current(capabilities: [grant]), using: api
         )
-        #expect(restored == .registered(deviceID, folderCapability: grant))
+        #expect(restored == .registered(deviceID, folderCapabilities: [grant]))
         let attempts = await api.registrations()
         #expect(attempts[0].idempotencyKey != attempts[2].idempotencyKey)
         #expect(attempts.map(\.body.capabilities) == [[grant], [], [grant]])

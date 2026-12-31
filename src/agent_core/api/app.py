@@ -85,7 +85,7 @@ from agent_core.domain.browser_request_grants import RequestGrantEcho
 from agent_core.domain.browser_task_grants import TaskGrantEcho
 from agent_core.domain.derived_memory import DerivedMemoryView
 from agent_core.domain.devices import (
-    DeviceCapability,
+    MAX_FOLDER_CAPABILITIES,
     DeviceInvocationStatus,
     DeviceKind,
     DeviceRegistration,
@@ -498,7 +498,14 @@ class DeviceRegistrationRequest(BaseModel):
     push_token: str | None = Field(default=None, min_length=1, max_length=8192)
     push_environment: str | None = Field(default=None, min_length=1, max_length=32)
     muted_kinds: tuple[str, ...] = Field(default=(), max_length=len(NotificationKind))
-    capabilities: tuple[str, ...] = Field(default=(), max_length=len(DeviceCapability))
+    capabilities: tuple[str, ...] = Field(default=(), max_length=MAX_FOLDER_CAPABILITIES)
+
+    @field_validator("capabilities")
+    @classmethod
+    def unique_capabilities(cls, values: tuple[str, ...]) -> tuple[str, ...]:
+        if len(set(values)) != len(values):
+            raise ValueError("Device capabilities must be unique.")
+        return values
 
     def registration(self) -> DeviceRegistration:
         kind = _required_device_enum(DeviceKind, self.kind, "device.kind_unknown")
@@ -560,6 +567,7 @@ class DeviceInvocationResultRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     status: Literal["sent", "cancelled", "failed", "expired"]
+    output: str | None = None
 
     def terminal_status(self) -> DeviceInvocationStatus:
         return DeviceInvocationStatus(self.status)
@@ -1847,6 +1855,7 @@ def create_app(
             device_id,
             invocation_id,
             body.terminal_status(),
+            output=body.output,
         )
 
     sms_router = APIRouter()

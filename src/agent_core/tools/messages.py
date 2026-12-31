@@ -278,6 +278,11 @@ TOOL_MESSAGES: dict[str, str] = {
     "tool.device_offline": (
         "The target device is offline or unreachable; the action was not performed."
     ),
+    "tool.device_read_failed": (
+        "The Mac could not read this item. Check the folder and relative path. "
+        "For large or binary files, request base64 chunks."
+    ),
+    "tool.device_write_failed": "The Mac did not confirm the folder change.",
     "tool.device_send_failed": "The device reported that the message was not sent.",
     "tool.unavailable": "The tool is unavailable in this deployment.",
     "tool.run_cancelled": "Not performed. The run was cancelled.",

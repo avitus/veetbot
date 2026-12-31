@@ -173,7 +173,7 @@ def apns_alert(payload: NotificationPayload) -> dict[str, str]:
                     "then choose whether to send."
                 )
             elif payload.tool_name and is_folder_capability(payload.tool_name):
-                body = "Veetbot has a file for the selected folder on this Mac."
+                body = "Veetbot has a request for a shared folder on this Mac."
             elif payload.tool_name:
                 body = f"Open Veetbot on the requested device to review {payload.tool_name}."
             else:

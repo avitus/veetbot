@@ -13,6 +13,7 @@ from agent_core.application.authorization import require_scope
 from agent_core.application.notification_relevance import notification_obsolete
 from agent_core.domain.agents import Principal
 from agent_core.domain.devices import (
+    FOLDER_READ_NAME,
     Device,
     DeviceCursor,
     DeviceInvocationStatus,
@@ -21,6 +22,7 @@ from agent_core.domain.devices import (
     DeviceStatus,
     PushEnvironment,
     PushProvider,
+    folder_permission,
     is_folder_capability,
     push_token_fingerprint,
 )
@@ -289,17 +291,41 @@ class DeviceManagementService:
         device_id: UUID,
         invocation_id: UUID,
         status: DeviceInvocationStatus,
+        output: str | None = None,
     ) -> DeviceInvocationResultView:
         """Record the one terminal result a device may post for an invocation."""
 
         require_scope(principal, "device.write")
         now = self._clock.now()
         async with self._uow_factory() as uow:
-            await self._present_device(uow, principal, device_id)
+            device = await self._present_device(uow, principal, device_id)
+            invocation = await uow.device_invocations.get(invocation_id)
+            if invocation.device_id != device_id:
+                raise NotFoundError("device invocation not found")
+            name = invocation.tool_name
+            permission = folder_permission(name)
+            if permission is not None:
+                if not self._folder_enabled or name not in device.capabilities:
+                    raise ConflictError(
+                        "Folder access has changed.", reason="device.folder_revoked"
+                    )
+                if (
+                    invocation.created_at + timedelta(seconds=self._invocation_timeout_seconds)
+                    <= now
+                ):
+                    raise ConflictError("Folder request expired.", reason="device.folder_expired")
+            reading = permission == FOLDER_READ_NAME
+            if (output is not None) != (reading and status is DeviceInvocationStatus.SENT) or (
+                output is not None and ("\x00" in output or len(output.encode()) > 65536)
+            ):
+                raise DeviceValidationError(
+                    "device.invalid_output", "Invalid device result content."
+                )
             recorded = await uow.device_invocations.record_result(
                 invocation_id,
                 device_id=device_id,
                 status=status,
+                output=output,
                 at=now,
             )
         return DeviceInvocationResultView(
