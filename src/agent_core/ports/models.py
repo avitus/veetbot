@@ -41,3 +41,9 @@ class ModelRouter(Protocol):
     async def resolve_pinned(self, pin: ProviderPin) -> ResolvedModel: ...
 
     def pin(self, run_id: UUID, resolved: ResolvedModel) -> ProviderPin: ...
+
+
+class RunModelRouter(ModelRouter, Protocol):
+    async def resolve_compaction(
+        self, pin: ProviderPin, *, input_tokens: int, output_tokens: int
+    ) -> ResolvedModel | None: ...

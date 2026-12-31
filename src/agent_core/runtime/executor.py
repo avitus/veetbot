@@ -79,7 +79,7 @@ from agent_core.ports.context import (
     TokenEstimator,
 )
 from agent_core.ports.determinism import Clock, IdFactory
-from agent_core.ports.models import ModelProvider, ModelRouter
+from agent_core.ports.models import ModelProvider, RunModelRouter
 from agent_core.ports.notifications import RunNotificationProducer
 from agent_core.ports.persistence import (
     CheckpointSeeder,
@@ -372,7 +372,7 @@ class RunExecutor:
         token_estimator: TokenEstimator,
         model_provider: ModelProvider,
         resolved_model: ResolvedModel,
-        model_router: ModelRouter | None = None,
+        model_router: RunModelRouter | None = None,
         model_providers: Mapping[str, ModelProvider] | None = None,
         budget_factory: BudgetFactory,
         clock: Clock,
@@ -977,6 +977,7 @@ class RunExecutor:
                 context_builder=self._context_builder,
                 context_plan=context_plan,
                 compactor=self._compactor,
+                model_router=self._model_router,
                 token_estimator=self._token_estimator,
                 model_provider=model_provider,
                 resolved_model=resolved_model,

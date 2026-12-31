@@ -79,10 +79,11 @@ from agent_core.model.streaming import ModelStreamError, validated_stream
 from agent_core.ports.context import Compactor, PressureAwareContextBuilder, TokenEstimator
 from agent_core.ports.determinism import Clock, IdFactory
 from agent_core.ports.dispatch import CancellationToken
-from agent_core.ports.models import ModelProvider
+from agent_core.ports.models import ModelProvider, RunModelRouter
 from agent_core.ports.notifications import RunNotificationProducer
 from agent_core.ports.persistence import PromoteFollowUps, UnitOfWorkFactory
 from agent_core.ports.repositories import BudgetLedger
+from agent_core.runtime.compaction import summarize_events
 from agent_core.runtime.response_text import response_text_stream
 from agent_core.runtime.skill_draft_text import DraftSizeFeedback, draft_preparer
 
@@ -117,6 +118,7 @@ class RunContext:
     token: CancellationToken
     dispatch_tools: ToolDispatch
     add_open_question: AddOpenQuestion
+    model_router: RunModelRouter | None = None
     prepare_skill_markdown: Callable[[str, str], str] | None = None
     notification_producer: RunNotificationProducer | None = None
     finalization_write_probe: Callable[[str], None] | None = None
@@ -293,12 +295,21 @@ async def build_with_pressure(context: RunContext, step: Step) -> ModelRequest:
                 },
             )
             raise ContextOverflow(pressure.reason)
+
+        async def summarize(evidence: str) -> str | None:
+            if _synthesis_reserve_dimension(
+                context.run, now=context.clock.now(), step_in_progress=True
+            ):
+                return None
+            return await summarize_events(context, step, evidence)
+
         updated, result = await context.compactor.compact(
             context.checkpoint,
             context.context_plan.budget.model_copy(
                 update={"history_tokens": pressure.history_budget_tokens}
             ),
             pressure.reason,
+            summarize=summarize,
         )
         context.checkpoint = updated
         step.compactions += 1
@@ -307,6 +318,7 @@ async def build_with_pressure(context: RunContext, step: Step) -> ModelRequest:
             "context.compacted",
             {
                 "step_number": step.step_number,
+                "reason": pressure.reason,
                 "depth": result.depth,
                 "source_event_ids": list(result.source_event_ids),
                 "replaced_through_sequence": result.replaced_through_sequence,

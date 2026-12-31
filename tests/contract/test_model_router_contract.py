@@ -62,3 +62,19 @@ async def test_a_pin_the_registry_no_longer_honours_is_unavailable_not_rerouted(
 
     with pytest.raises(ProviderPinUnavailableError):
         await router.resolve_pinned(stale)
+
+
+async def test_compaction_uses_the_least_expensive_fitting_model_on_the_pin() -> None:
+    router = _router()
+    for name in ("astra", "flagship", "local"):
+        resolved = await router.resolve(name, tenant_id="owner")
+        pin = router.pin(RUN_ID, resolved)
+        model = await router.resolve_compaction(pin, input_tokens=1000, output_tokens=512)
+        assert model is not None
+        assert model.policy_name == "compaction"
+        assert model.provider == resolved.provider
+        assert model.credential_ref == resolved.credential_ref
+        assert model.pricing.input_per_mtok * 1000 + model.pricing.output_per_mtok * 512 <= (
+            resolved.pricing.input_per_mtok * 1000 + resolved.pricing.output_per_mtok * 512
+        )
+        assert await router.resolve_compaction(pin, input_tokens=10**9, output_tokens=512) is None

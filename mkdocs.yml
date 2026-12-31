@@ -546,4 +546,5 @@ nav:
       - "ADR-0405 — Recheck browser destinations at branch decisions": adr/0405-recheck-browser-destinations-at-branch-decisions.md
       - "ADR-0404 — Check values on specific browser rows": adr/0404-check-values-on-specific-browser-rows.md
       - "ADR-0403 — Verify the expected set of browser extraction keys": adr/0403-verify-expected-browser-keys.md
+      - "ADR-0407 — Refresh progress summaries during long tool loops": adr/0407-autonomous-context-compaction.md
   - Changelog: changelog.md
