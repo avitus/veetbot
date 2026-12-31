@@ -30,6 +30,103 @@ FIELDS = [
 ACCOUNT = {**FIELDS[0], "value": "A"}
 
 
+def test_required_rows_bind_the_reviewed_recipe() -> None:
+    document = deepcopy(CATALOG["recipes"][0])
+    step: dict[str, Any] = {**EXTRACT, "fields": FIELDS, "distinct_by": ["id"]}
+    document["steps"].insert(1, step)
+
+    def digest() -> str:
+        return _definition(BrowserWorkflowRecipe.model_validate(document))
+
+    legacy = digest()
+    step["required_rows"] = None
+    assert digest() == legacy
+    step["required_rows"] = [{"id": 2, "account": "B"}]
+    first = digest()
+    step["required_rows"] = [{"id": 2, "account": "C"}]
+    assert len({legacy, first, digest()}) == 3
+
+
+@pytest.mark.parametrize(
+    "mode,rows,expected",
+    [
+        ("subset", [{"id": 2.0, "account": "B"}], "verified"),
+        ("reordered", [{"account": "B", "id": 2}, {"id": 1}], "verified"),
+        ("missing_id", [{"id": 3}], "insufficient_evidence"),
+        (
+            "swapped",
+            [{"id": 1, "account": "B"}, {"id": 2, "account": "A"}],
+            "insufficient_evidence",
+        ),
+        ("wrong_case", [{"id": 2, "account": "b"}], "insufficient_evidence"),
+        ("duplicate", [{"id": 1}], "insufficient_evidence"),
+        ("omitted", [{"id": 1}], "insufficient_evidence"),
+        ("empty", [{"id": 1}], "insufficient_evidence"),
+        ("invalid", [{"id": 1}], "unverified"),
+    ],
+)
+async def test_required_rows_match_on_the_same_record(
+    monkeypatch: pytest.MonkeyPatch, mode: str, rows: list[dict[str, Any]], expected: str
+) -> None:
+    await _check_approval(
+        monkeypatch, mode, expected, {"distinct_by": ["id"], "required_rows": rows}
+    )
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"distinct_by": None},
+        {"distinct_by": ["id", "account"], "required_rows": [{"id": 1}]},
+        {"required_rows": []},
+        {"required_rows": ({"id": 1},)},
+        {"required_rows": [{"id": True}]},
+        {"required_rows": [{"id": 1, "unknown": "B"}]},
+        {"required_rows": [{"id": 1, "account": 1}]},
+        {"required_rows": [{"id": 1, "note": "optional"}]},
+        {"required_rows": [{"id": 1}, {"id": 1.0, "account": "B"}]},
+        {"required_rows": [{"id": 1}, {"id": 2}], "row_limit": 1},
+        {"maximum_rows": 0},
+        {"all_rows_match": [ACCOUNT]},
+        {"expected_keys": [{"id": 2}]},
+    ],
+)
+def test_required_rows_reject_invalid_constraints(change: dict[str, Any]) -> None:
+    step = {
+        **EXTRACT,
+        "fields": FIELDS,
+        "distinct_by": ["id"],
+        "required_rows": [{"id": 1, "account": "B"}],
+    }
+    with pytest.raises(ValidationError):
+        BrowserWorkflowStep.model_validate({**step, **change})
+
+
+@pytest.mark.parametrize("mode", ["expected", "failure", "readiness", "capacity"])
+def test_required_rows_must_allow_row_predicates(mode: str) -> None:
+    step: dict[str, Any] = {**EXTRACT, "fields": FIELDS[:2], "distinct_by": ["id"]}
+    row = [ACCOUNT, {**FIELDS[1], "value": 1}]
+    if mode == "readiness":
+        step["wait_before_extract"] = {
+            "evidence": {"kind": "row", "collection_kind": "table", "fields": row}
+        }
+        step["recheck_readiness"] = True
+    elif mode == "failure":
+        step.update(
+            expected_row=[{**ACCOUNT, "value": "B"}, row[1]],
+            failure_row=row,
+            branches={"satisfied": 2, "failed": 3},
+        )
+    else:
+        step["expected_row"] = row
+    if mode == "capacity":
+        step["maximum_rows"] = 1
+    BrowserWorkflowStep.model_validate(step)
+    key = 2 if mode == "capacity" else 1
+    with pytest.raises(ValidationError):
+        BrowserWorkflowStep.model_validate({**step, "required_rows": [{"id": key, "account": "B"}]})
+
+
 def test_expected_keys_bind_the_reviewed_recipe() -> None:
     document = deepcopy(CATALOG["recipes"][0])
     step: dict[str, Any] = {**EXTRACT, "fields": FIELDS, "distinct_by": ["id"]}
@@ -216,6 +313,8 @@ def test_a_key_cannot_refer_to_an_ambiguous_field_name() -> None:
     ],
 )
 def test_distinct_keys_are_extraction_only(step: dict[str, Any]) -> None:
+    with pytest.raises(ValidationError, match="workflow step mixes modes"):
+        BrowserWorkflowStep.model_validate({**step, "required_rows": [{"id": 1}]})
     with pytest.raises(ValidationError, match="workflow step mixes modes"):
         BrowserWorkflowStep.model_validate({**step, "expected_keys": [{"id": 1}]})
     with pytest.raises(ValidationError, match="workflow step mixes modes"):

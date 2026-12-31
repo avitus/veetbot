@@ -25,7 +25,7 @@ from agent_core.domain.browser import (
 from agent_core.domain.browser_evidence import BrowserRegionEvidence, BrowserRowField
 from agent_core.domain.browser_extraction import BrowserExtractionField
 
-type BrowserWorkflowKey = Annotated[
+type BrowserWorkflowValues = Annotated[
     dict[StrictStr, StrictStr | StrictInt | StrictFloat | StrictBool],
     Field(strict=True, min_length=1, max_length=8),
 ]
@@ -67,7 +67,10 @@ class BrowserWorkflowStep(BaseModel):
     distinct_by: list[StrictStr] | None = Field(
         default=None, min_length=1, max_length=8, strict=True
     )
-    expected_keys: list[BrowserWorkflowKey] | None = Field(
+    expected_keys: list[BrowserWorkflowValues] | None = Field(
+        default=None, min_length=1, max_length=50, strict=True
+    )
+    required_rows: list[BrowserWorkflowValues] | None = Field(
         default=None, min_length=1, max_length=50, strict=True
     )
     all_rows_match: list[BrowserRowField] | None = Field(
@@ -112,6 +115,7 @@ class BrowserWorkflowStep(BaseModel):
                 "maximum_rows",
                 "distinct_by",
                 "expected_keys",
+                "required_rows",
                 "all_rows_match",
                 "require_complete",
                 "retry_stale",
@@ -220,35 +224,60 @@ class BrowserWorkflowStep(BaseModel):
             for row in (self.expected_row, self.failure_row, readiness_row):
                 if row is not None and any(field not in row for field in constraints):
                     raise ValueError("row evidence conflicts with all_rows_match")
-        if self.expected_keys is not None:
-            self._validate_expected_keys(readiness_row)
+        if self.expected_keys is not None or self.required_rows is not None:
+            self._validate_keyed_rows(readiness_row)
         return self
 
-    def _validate_expected_keys(self, readiness_row: list[BrowserRowField] | None) -> None:
-        assert self.expected_keys is not None
+    def _validate_keyed_rows(self, readiness_row: list[BrowserRowField] | None) -> None:
         if self.distinct_by is None:
-            raise ValueError("expected_keys requires distinct_by")
+            raise ValueError("keyed row requirements need distinct_by")
         maximum = self.maximum_rows if self.maximum_rows is not None else self.row_limit
-        if not self.minimum_rows <= len(self.expected_keys) <= maximum:
+        if (
+            self.expected_keys is not None
+            and not self.minimum_rows <= len(self.expected_keys) <= maximum
+        ):
             raise ValueError("expected_keys conflicts with the extraction row bounds")
+        if self.required_rows is not None and len(self.required_rows) > maximum:
+            raise ValueError("required_rows exceeds the extraction row bounds")
         fields = {field.name: field for field in self.fields}
-        names = set(self.distinct_by)
-        for key in self.expected_keys:
-            if key.keys() != names:
+        names = self.distinct_by
+        key_fields = set(names)
+        exact_rows = self.expected_keys or []
+        required_rows = self.required_rows or []
+        for values in exact_rows:
+            if values.keys() != key_fields:
                 raise ValueError("each expected key must specify exactly the distinct_by fields")
-            for name, value in key.items():
+        for values in exact_rows + required_rows:
+            if not key_fields <= values.keys() <= fields.keys():
+                raise ValueError(
+                    "required rows must include the key and use only extraction fields"
+                )
+            for name, value in values.items():
                 BrowserRowField.model_validate({**fields[name].model_dump(), "value": value})
             for field in self.all_rows_match or ():
-                if field.name in key and key[field.name] != field.value:
-                    raise ValueError("expected_keys conflicts with all_rows_match")
-        keys = {tuple(key[name] for name in self.distinct_by) for key in self.expected_keys}
-        if len(keys) != len(self.expected_keys):
-            raise ValueError("expected_keys must be distinct")
+                if field.name in values and values[field.name] != field.value:
+                    raise ValueError("keyed row conflicts with all_rows_match")
+
+        def key_for(record: BrowserWorkflowValues) -> tuple[object, ...]:
+            return tuple(record[name] for name in names)
+
+        keys = {key_for(record) for record in exact_rows}
+        required = {key_for(record): record for record in required_rows}
+        if len(keys) != len(exact_rows) or len(required) != len(required_rows):
+            raise ValueError("each list must specify distinct keys")
+        if keys and not required.keys() <= keys:
+            raise ValueError("required_rows conflicts with expected_keys")
         for row in (self.expected_row, self.failure_row, readiness_row):
             if row is not None:
                 values = {field.name: field.value for field in row}
-                if tuple(values[name] for name in self.distinct_by) not in keys:
+                key = key_for(values)
+                if keys and key not in keys:
                     raise ValueError("row evidence conflicts with expected_keys")
+                if key in required:
+                    if not required[key].items() <= values.items():
+                        raise ValueError("row evidence conflicts with required_rows")
+                elif len(required) == maximum:
+                    raise ValueError("no room for row evidence alongside required_rows")
 
     def action_values(self) -> dict[str, str | int]:
         return {

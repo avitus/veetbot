@@ -672,8 +672,11 @@ answered as not saved. A repeat of a named acquisition may carry, as
 `issued_under`, the token last heard before the name was first sent, and an
 instance that never saw the name refuses it unless the token is its own, while
 the worker keeps that name owed, since the lost first answer may have published
-a lease elsewhere; a repeated release keeps the name no longer than two hours
-from its first release. A repeat of an acquisition name still in flight is
+a lease elsewhere. A repeated release keeps the name no longer than two hours
+from its first release. If a failed save's close record expires first, the
+released name retains that failure until its own expiry. Retrying cannot turn
+the failure into success or extend either deadline.
+A repeat of an acquisition name still in flight is
 answered `503`. A refusal worth retrying, such as a browser that never started,
 is answered `503`. Expiry and revocation stop a browser, unsaved, through the
 same tracked close; an acquisition of that name still in flight publishes none,
@@ -2644,6 +2647,19 @@ Missing, extra, substituted or duplicate keys and incomplete coverage stop
 as `insufficient_evidence` before branching or proposing a later action,
 including on a stale retry. Invalid rows remain `unverified`. The list
 binds the recipe definition. Omission or null preserves its identity.
+
+[ADR-0404](../adr/0404-check-values-on-specific-browser-rows.md) adds optional
+`required_rows` to reviewed extractions with `distinct_by`. Each of one to
+50 mappings specifies a unique key and may specify further required fields.
+Validate values against the extraction types. Reject keys outside any
+`expected_keys`, conflicts with `all_rows_match`, and requirements incompatible
+with the row limit, maximum, expected row, failure row or rechecked readiness
+row. Extra records are allowed within the other constraints. Require complete
+coverage and match each mapping on a single row in the current capture,
+including after stale recovery. A missing key or mismatched value stops as
+`insufficient_evidence` before branching or requesting approval. Invalid
+rows remain `unverified`. Configured mappings bind the reviewed definition.
+Omission and null preserve its identity.
 
 [ADR-0401](../adr/0401-require-values-in-every-browser-row.md) lets an
 extraction declare `all_rows_match`. Supply one to eight distinct required

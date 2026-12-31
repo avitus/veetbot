@@ -67,6 +67,7 @@ def _definition(recipe: BrowserWorkflowRecipe) -> str:
         "maximum_rows": None,
         "distinct_by": None,
         "expected_keys": None,
+        "required_rows": None,
         "all_rows_match": None,
         "require_complete": False,
         "retry_stale": False,
@@ -116,18 +117,23 @@ def _sufficient_rows(step: BrowserWorkflowStep, extracted: BrowserExtractionResu
             return False
     if step.distinct_by is None:
         return True
-    # Cells follow the validated request field order, independent of DOM column order.
-    positions = [i for i, field in enumerate(extracted.fields) if field.name in step.distinct_by]
-    if len(positions) != len(step.distinct_by):
+    if extracted.fields != step.fields:
         return False
-    keys = {tuple(row.cells[i].value for i in positions) for row in extracted.rows}
-    if len(keys) != count:
+    # Index the complete capture once so values from different records cannot combine.
+    names = step.distinct_by
+    records = [{cell.field: cell.value for cell in row.cells} for row in extracted.rows]
+    indexed = {tuple(record[name] for name in names): record for record in records}
+    if len(indexed) != count:
         return False
-    if step.expected_keys is None:
-        return True
-    # Use the same field order for both sides, regardless of mapping or row order.
-    names = [extracted.fields[i].name for i in positions]
-    return keys == {tuple(key[name] for name in names) for key in step.expected_keys}
+    if step.expected_keys is not None and indexed.keys() != {
+        tuple(key[name] for name in names) for key in step.expected_keys
+    }:
+        return False
+    for required in step.required_rows or ():
+        record = indexed.get(tuple(required[name] for name in names))
+        if record is None or not required.items() <= record.items():
+            return False
+    return True
 
 
 def _condition(condition: BrowserCondition) -> dict[str, Any]:

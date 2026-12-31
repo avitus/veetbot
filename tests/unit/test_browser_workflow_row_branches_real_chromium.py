@@ -77,6 +77,11 @@ from tests.unit.test_config import base_environment
         ("KeysReplaced", True, False, "insufficient_evidence"),
         ("KeysRetryReplaced", True, False, "insufficient_evidence"),
         ("KeysRetryHeld", True, False, "verified"),
+        ("KeysRequiredHeld", True, False, "verified"),
+        ("KeysRequiredHeld", True, True, "verified"),
+        ("KeysRequiredChanged", True, False, "insufficient_evidence"),
+        ("KeysRequiredRetryChanged", True, False, "insufficient_evidence"),
+        ("KeysRequiredRetryHeld", True, False, "verified"),
     ],
 )
 async def test_typed_row_branch_skips_or_approves_exactly_one_effect(
@@ -118,7 +123,8 @@ async def test_typed_row_branch_skips_or_approves_exactly_one_effect(
             second = "B" if initial == "RowsMixed" else "A"
             if check_keys:
                 second = "C" if initial == "KeysReplaced" else "B"
-            rows = f"<tr><td>Closed</td><td>A</td></tr><tr><td>Other</td><td>{second}</td></tr>"
+            item = "Changed" if initial == "KeysRequiredChanged" else "Other"
+            rows = f"<tr><td>Closed</td><td>A</td></tr><tr><td>{item}</td><td>{second}</td></tr>"
         return html(
             '<div id="host"></div><p id="state">Pending</p>'
             '<p id="account">Account A</p>'
@@ -182,6 +188,8 @@ async def test_typed_row_branch_skips_or_approves_exactly_one_effect(
                 extraction.update(
                     distinct_by=["account"], expected_keys=[{"account": "B"}, {"account": "A"}]
                 )
+                if initial.startswith("KeysRequired"):
+                    extraction["required_rows"] = [{"account": "B", "item": "Other"}]
             else:
                 extraction["all_rows_match"] = [required]
         recipe["origin"] = site.origin
@@ -271,6 +279,12 @@ async def test_typed_row_branch_skips_or_approves_exactly_one_effect(
                                 "C" if check_keys else "B",
                             )
                         )
+                    if initial == "KeysRequiredRetryChanged":
+                        await (
+                            runtime._current_page()
+                            .locator("tr:last-child td:first-child")
+                            .evaluate("node => node.textContent = 'Changed'")
+                        )
                     # Retire the revision to force a real stale extraction.
                     await runtime.observe()
                 elif guarded and initial.endswith("Result"):
@@ -349,6 +363,8 @@ async def test_typed_row_branch_skips_or_approves_exactly_one_effect(
                 "RowsRetryHeld",
                 "KeysHeld",
                 "KeysRetryHeld",
+                "KeysRequiredHeld",
+                "KeysRequiredRetryHeld",
             }
             assert len(approvals) == int(needs_action)
             assert not effects and not provider.actions
