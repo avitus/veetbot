@@ -2667,6 +2667,9 @@ final class ConversationNavigationUITests: XCTestCase {
         XCTAssertTrue(settings.waitForExistence(timeout: 10))
         settings.click()
         openSettingsGroup("folderAccess")
+        // New grants are appended. An earlier interrupted test may have left another read grant.
+        let readMenus = app.menuButtons.matching(NSPredicate(format: "title == %@", "Read"))
+        let previousCount = readMenus.count
         let choose = app.buttons["Choose folder…"]
         XCTAssertTrue(choose.waitForExistence(timeout: 5))
         choose.click()
@@ -2685,9 +2688,15 @@ final class ConversationNavigationUITests: XCTestCase {
             directory.lastPathComponent, directory.lastPathComponent
         )).firstMatch
         XCTAssertTrue(selected.waitForExistence(timeout: 5))
-        app.buttons["Remove access"].click()
+        let access = readMenus.element(boundBy: previousCount)
+        XCTAssertTrue(access.waitForExistence(timeout: 5))
+        access.click()
+        let remove = app.menuItems["Remove access"]
+        XCTAssertTrue(remove.waitForExistence(timeout: 5))
+        remove.click()
+        XCTAssertTrue(selected.waitForNonExistence(timeout: 5))
+        XCTAssertEqual(readMenus.count, previousCount)
         XCTAssertTrue(choose.waitForExistence(timeout: 5))
-        XCTAssertFalse(selected.exists)
     }
     #endif
 

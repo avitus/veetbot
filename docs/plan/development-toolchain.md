@@ -682,8 +682,10 @@ unpassed gate, when the VM is missing. Tart is an optional local tool that no
 other target needs. `make test-apple-ui-macos` on the host remains the target CI runs. The
 macOS case resizes the
 real SwiftUI window, terminates the application, and asserts that its size is
-restored after relaunch; a second Mac case verifies Email mode and exact draft
-approval. The simulator cases use a debug-only in-process
+restored after relaunch. Other Mac cases verify Email mode and exact draft
+approval, and share a temporary folder through Settings, remove access from
+its **Read** menu and check that the selected path disappears.
+The simulator cases use a debug-only in-process
 fixture to exercise historical-transcript
 selection, switching, and new-conversation navigation without a live server or
 credential, together with Email mode, editing, learning and compact-trait
