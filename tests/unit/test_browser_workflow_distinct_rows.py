@@ -30,6 +30,66 @@ FIELDS = [
 ACCOUNT = {**FIELDS[0], "value": "A"}
 
 
+def test_expected_keys_bind_the_reviewed_recipe() -> None:
+    document = deepcopy(CATALOG["recipes"][0])
+    step: dict[str, Any] = {**EXTRACT, "fields": FIELDS, "distinct_by": ["id"]}
+    document["steps"].insert(1, step)
+
+    def digest() -> str:
+        return _definition(BrowserWorkflowRecipe.model_validate(document))
+
+    legacy = digest()
+    step["expected_keys"] = None
+    assert digest() == legacy
+    step["expected_keys"] = [{"id": 1}, {"id": 2}]
+    first = digest()
+    step["expected_keys"] = [{"id": 1}, {"id": 3}]
+    assert len({legacy, first, digest()}) == 3
+
+
+@pytest.mark.parametrize(
+    "keys",
+    [
+        [],
+        [{"id": 1}, {"id": 1.0}],
+        [{"other": 1}],
+        [{"id": 1, "account": "A"}],
+        [{"id": None}],
+        [{"id": True}],
+        [{"id": "1"}],
+        [{"id": float("inf")}],
+        {"id": 1},
+        ({"id": 1},),
+        [1],
+    ],
+)
+def test_expected_keys_are_distinct_and_typed(keys: Any) -> None:
+    with pytest.raises(ValidationError):
+        BrowserWorkflowStep.model_validate(
+            {**EXTRACT, "fields": FIELDS, "distinct_by": ["id"], "expected_keys": keys}
+        )
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"distinct_by": None},
+        {"row_limit": 1},
+        {"minimum_rows": 3},
+        {"maximum_rows": 1},
+        {"all_rows_match": [ACCOUNT]},
+        {"expected_row": [{**ACCOUNT, "value": "C"}, {**FIELDS[1], "value": 1}]},
+    ],
+)
+def test_expected_keys_reject_incompatible_requirements(change: dict[str, Any]) -> None:
+    step = {**EXTRACT, "fields": FIELDS[:2], "distinct_by": ["account"], **change}
+    BrowserWorkflowStep.model_validate(step)
+    with pytest.raises(ValidationError):
+        BrowserWorkflowStep.model_validate(
+            {**step, "expected_keys": [{"account": "A"}, {"account": "B"}]}
+        )
+
+
 def test_all_rows_match_binds_only_reviewed_values() -> None:
     document = deepcopy(CATALOG["recipes"][0])
     step: dict[str, Any] = {**EXTRACT, "fields": FIELDS}
@@ -157,6 +217,8 @@ def test_a_key_cannot_refer_to_an_ambiguous_field_name() -> None:
 )
 def test_distinct_keys_are_extraction_only(step: dict[str, Any]) -> None:
     with pytest.raises(ValidationError, match="workflow step mixes modes"):
+        BrowserWorkflowStep.model_validate({**step, "expected_keys": [{"id": 1}]})
+    with pytest.raises(ValidationError, match="workflow step mixes modes"):
         BrowserWorkflowStep.model_validate({**step, "distinct_by": ["id"]})
     with pytest.raises(ValidationError, match="workflow step mixes modes"):
         BrowserWorkflowStep.model_validate({**step, "all_rows_match": [ACCOUNT]})
@@ -214,6 +276,41 @@ async def test_all_rows_match_before_approval(
     if mode == "distinct":
         requirements["distinct_by"] = ["id"]
     await _check_approval(monkeypatch, mode, expected, requirements)
+
+
+@pytest.mark.parametrize(
+    "mode,expected",
+    [
+        ("reordered", "verified"),
+        ("replaced", "insufficient_evidence"),
+        ("swapped", "insufficient_evidence"),
+        ("extra", "insufficient_evidence"),
+        ("absent", "insufficient_evidence"),
+        ("empty", "insufficient_evidence"),
+        ("same_pair", "insufficient_evidence"),
+        ("omitted", "insufficient_evidence"),
+        ("source_limit", "insufficient_evidence"),
+        ("row_limit", "insufficient_evidence"),
+        ("byte_limit", "insufficient_evidence"),
+        ("missing", "unverified"),
+        ("invalid", "unverified"),
+    ],
+)
+async def test_expected_keys_require_exact_complete_membership(
+    monkeypatch: pytest.MonkeyPatch, mode: str, expected: str
+) -> None:
+    keys = [{"id": 2.0, "account": "B"}, {"account": "A", "id": 1}]
+    if mode == "replaced":
+        keys[0]["id"] = 3
+    elif mode == "swapped":
+        keys[0]["account"], keys[1]["account"] = "A", "B"
+    elif mode == "extra":
+        keys.pop(0)
+    elif mode == "absent":
+        keys.append({"id": 3, "account": "A"})
+    await _check_approval(
+        monkeypatch, mode, expected, {"distinct_by": ["id", "account"], "expected_keys": keys}
+    )
 
 
 async def _check_approval(

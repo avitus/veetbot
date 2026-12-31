@@ -2633,6 +2633,18 @@ predicates, branches or later actions, including after stale-read recovery.
 No rows are removed. Empty results still follow the minimum count requirement.
 The list binds the reviewed recipe. Omission or null preserves its identity.
 
+[ADR-0403](../adr/0403-verify-expected-browser-keys.md) adds optional
+`expected_keys` to extractions with `distinct_by`. Each mapping supplies
+exactly the named key fields using their required types. Require one to
+50 unique keys within the extraction's count and capture bounds. Every
+key must agree with any shared `all_rows_match` values. Expected, failure
+and rechecked readiness rows must refer to listed keys. Match the complete
+visible set in the current extraction regardless of row or field order.
+Missing, extra, substituted or duplicate keys and incomplete coverage stop
+as `insufficient_evidence` before branching or proposing a later action,
+including on a stale retry. Invalid rows remain `unverified`. The list
+binds the recipe definition. Omission or null preserves its identity.
+
 [ADR-0401](../adr/0401-require-values-in-every-browser-row.md) lets an
 extraction declare `all_rows_match`. Supply one to eight distinct required
 fields with typed values using the same field format as `expected_row`.

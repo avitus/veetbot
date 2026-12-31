@@ -4,6 +4,7 @@ title: Architecture Decisions
 
 # Architecture decision records
 
+- [ADR-0403. Verify the expected set of browser extraction keys (Accepted)](0403-verify-expected-browser-keys.md)
 - [ADR-0402. Enforce scheduled deadlines and deliver one failure alert per device (Proposed)](0402-scheduled-run-deadlines-and-failure-alerts.md)
 - [ADR-0400. Diagnose service failures and verify repairs at their callers (Proposed)](0400-service-errors-and-repair-coverage.md)
 - [ADR-0332: Email refresh reuses unchanged projections (Accepted)](0332-email-refresh-reuses-unchanged-projections.md)

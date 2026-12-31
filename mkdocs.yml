@@ -542,4 +542,5 @@ nav:
       - "ADR-0400 — Diagnose service failures and verify repairs at their callers": adr/0400-service-errors-and-repair-coverage.md
       - "ADR-0401 — Require values in every extracted browser row": adr/0401-require-values-in-every-browser-row.md
       - "ADR-0402 — Scheduled run deadlines and failure alerts": adr/0402-scheduled-run-deadlines-and-failure-alerts.md
+      - "ADR-0403 — Verify the expected set of browser extraction keys": adr/0403-verify-expected-browser-keys.md
   - Changelog: changelog.md

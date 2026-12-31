@@ -66,6 +66,7 @@ def _definition(recipe: BrowserWorkflowRecipe) -> str:
         "minimum_rows": 0,
         "maximum_rows": None,
         "distinct_by": None,
+        "expected_keys": None,
         "all_rows_match": None,
         "require_complete": False,
         "retry_stale": False,
@@ -120,7 +121,13 @@ def _sufficient_rows(step: BrowserWorkflowStep, extracted: BrowserExtractionResu
     if len(positions) != len(step.distinct_by):
         return False
     keys = {tuple(row.cells[i].value for i in positions) for row in extracted.rows}
-    return len(keys) == count
+    if len(keys) != count:
+        return False
+    if step.expected_keys is None:
+        return True
+    # Use the same field order for both sides, regardless of mapping or row order.
+    names = [extracted.fields[i].name for i in positions]
+    return keys == {tuple(key[name] for name in names) for key in step.expected_keys}
 
 
 def _condition(condition: BrowserCondition) -> dict[str, Any]:
