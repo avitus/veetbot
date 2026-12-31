@@ -159,7 +159,11 @@ class FakeModelProvider:
             yield tool_event
             sequence += 1
             item_index += 1
-        stop_reason = StopReason.TOOL_USE if turn.tool_calls else turn.stop_reason
+        stop_reason = (
+            StopReason.TOOL_USE
+            if turn.tool_calls and turn.stop_reason is not StopReason.MAX_TOKENS
+            else turn.stop_reason
+        )
         usage = turn.usage or self._usage(request, turn, resolved)
         model_turn = accumulator.turn(
             usage=usage,

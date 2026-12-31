@@ -150,6 +150,7 @@ from agent_core.ports.tools import Tool, ToolRegistry
 from agent_core.tools.browser_progress import publish_browser_progress
 from agent_core.tools.context_update import WORKING_STATE_TOOL_NAME
 from agent_core.tools.delegate_run import DELEGATE_RUN_TOOL_NAME
+from agent_core.tools.export_continuation import complete_export, continuation_hint
 from agent_core.tools.messages import message_for
 from agent_core.tools.skill_load import SKILL_LOAD_TOOL_NAME
 from agent_core.tools.skill_manage import SKILL_MANAGE_TOOL_NAME
@@ -1230,15 +1231,34 @@ class ToolPipeline:
                 message=f"Not performed. Missing required scope(s): {', '.join(sorted(missing))}.",
             )
         progress.append(3)
+        resumable_export = (
+            tool.spec.source is ToolSource.BUILTIN
+            and call.name == "artifact.export"
+            and "continue_from" in tool.spec.input_schema["properties"]
+        )
         if call.parse_error is not None:
+            hint = None
+            if resumable_export:
+                async with self._uow_factory() as uow:
+                    hint = await continuation_hint(
+                        uow.events, run, principal, checkpoint.last_event_sequence, call.call_id
+                    )
             return await self._refusal(
-                run, call, "tool.arguments_invalid", ToolOutcomeStatus.FAILED, lease
+                run, call, "tool.arguments_invalid", ToolOutcomeStatus.FAILED, lease, message=hint
             )
         progress.append(4)
         try:
             arguments, _rendered, arguments_hash = validate_and_normalize(
                 call.arguments, tool.spec.input_schema
             )
+            if resumable_export and "continue_from" in arguments:
+                async with self._uow_factory() as uow:
+                    combined = await complete_export(
+                        uow.events, run, principal, checkpoint.last_event_sequence, arguments
+                    )
+                arguments, _rendered, arguments_hash = validate_and_normalize(
+                    combined, tool.spec.input_schema
+                )
         except ToolValidationError:
             # A deferred tool's definition was never sent to the provider, and
             # its index entry shows one sentence, so the refusal carries the

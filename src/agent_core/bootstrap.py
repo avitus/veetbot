@@ -835,7 +835,7 @@ from agent_core.titles.profiles import TitleProfiles
 from agent_core.titles.titling import ConversationTitlePass, request_title_after_run
 from agent_core.tools.artifact_build import ArtifactBuildTool
 from agent_core.tools.artifact_delete import ArtifactDeleteTool
-from agent_core.tools.artifact_export import ArtifactExportTool
+from agent_core.tools.artifact_export import ArtifactExportTool, ResumableArtifactExportTool
 from agent_core.tools.artifact_read_capture import ArtifactReadCaptureTool
 from agent_core.tools.artifact_read_guide import ArtifactReadGuideTool
 from agent_core.tools.artifact_reuse import GeneratedArtifactTool
@@ -1479,8 +1479,8 @@ DEFAULT_AGENT_INSTRUCTIONS = (
     "system.current_time, or web.search when available. Do not use sandbox.run_command "
     "for those requests; use it only when arbitrary code execution is necessary. If no "
     "read-only tool can answer, explain the limitation or ask before proposing sandboxed "
-    "code execution. To give the user a text or workspace file, call artifact.export with "
-    "the text as content or a workspace path. For offline infographics, charts or diagrams, "
+    "code execution. Call artifact.export with a workspace path or inline text. Put "
+    "filename and media_type before content. For offline infographics, charts or diagrams, "
     "call artifact.read_guide through tool.call, then artifact.build with all inputs, argv and "
     "outputs. It renders and attaches in one operation; never split writes, rendering and "
     "export across approvals, which discard the workspace. Use observed data, label units "
@@ -1530,6 +1530,7 @@ CODE_MODE_AGENT_INSTRUCTIONS = (
     "Use sandbox.run_code when the answer needs computation, such as paging through records "
     "in a loop and joining two lists. Call tools.<name>(...) with keyword arguments and "
     "print only the needed results. Make sends, deletes and other changes as direct calls. "
+    "For large files with repeated data, generate them with compact code and export by path. "
     "Where sandbox.run_command is needed, use subprocess inside the script."
 )
 _BROWSER_TOOL_NAMES = frozenset(
@@ -4178,6 +4179,7 @@ async def _compose(
             SandboxRunCodeTool(sandbox_manager, hard_ceiling_multiplier=hard_ceiling_multiplier)
         )
     registry.register(ArtifactExportTool())
+    registry.register(ResumableArtifactExportTool())
     registry.register(ArtifactReadGuideTool())
     registry.register(
         ArtifactBuildTool(
