@@ -25,6 +25,143 @@ from tests.unit.test_browser_workflow_target_discovery import WindowProvider
 from tests.unit.test_browser_workflows import CATALOG
 from tests.unit.test_config import base_environment
 
+ACCOUNT = {
+    "evidence": {"kind": "text", "text": "Account A"},
+    "failure_evidence": {"kind": "text", "text": "Account B"},
+    "timeout_ms": 0,
+}
+
+
+def test_observe_destination_recheck_binds_only_when_enabled() -> None:
+    recipe = branch_catalog()["recipes"][0]
+    recipe["steps"][0]["postcondition"] = ACCOUNT
+    read = recipe["steps"][1]
+    legacy = _definition(BrowserWorkflowRecipe.model_validate(recipe))
+    read["recheck_destination"] = False
+    assert _definition(BrowserWorkflowRecipe.model_validate(recipe)) == legacy
+    read["recheck_destination"] = True
+    assert _definition(BrowserWorkflowRecipe.model_validate(recipe)) != legacy
+
+
+@pytest.mark.parametrize("value", [1, 0, None, "true", []])
+def test_observe_destination_recheck_is_strict(value: Any) -> None:
+    with pytest.raises(ValidationError):
+        BrowserWorkflowStep.model_validate({"kind": "observe", "recheck_destination": value})
+
+
+@pytest.mark.parametrize("mode", ["plain", "typed", "bypass", "unreachable", "intervening"])
+def test_observe_destination_needs_verified_navigation_on_every_path(mode: str) -> None:
+    recipe = branch_catalog()["recipes"][0]
+    steps = recipe["steps"]
+    navigation = deepcopy(steps[0])
+    navigation["postcondition"] = deepcopy(ACCOUNT)
+    steps[1]["branches"] = {"satisfied": 2, "failed": 4}
+    steps[2:] = [navigation, {"kind": "observe"}]
+    if mode == "plain":
+        del navigation["postcondition"]
+    elif mode == "typed":
+        navigation["postcondition"]["evidence"] = {
+            "kind": "row",
+            "collection_kind": "table",
+            "fields": [{"name": "item", "column": 0, "type": "string", "value": "Ready"}],
+        }
+    elif mode == "bypass":
+        steps[1]["branches"]["failed"] = 3
+    elif mode == "unreachable":
+        steps[1]["branches"]["satisfied"] = 4
+    else:
+        steps.insert(3, {"kind": "observe"})
+    BrowserWorkflowRecipe.model_validate(recipe)
+    steps[-1]["recheck_destination"] = True
+    with pytest.raises(ValidationError):
+        BrowserWorkflowRecipe.model_validate(recipe)
+
+
+@pytest.mark.parametrize(
+    "marker,status",
+    [
+        ("Account A", "verified"),
+        ("Account B", "observed_failure"),
+        ("Missing", "unverified"),
+        ("Account A\nAccount B", "unverified"),
+        ("Account A\nAccount A", "unverified"),
+        ("clipped", "unverified"),
+        ("clipped_footer", "verified"),
+        ("no_coverage", "unverified"),
+    ],
+)
+@pytest.mark.parametrize("mode", ["branch", "wait", "plain"])
+async def test_destination_checked_before_completing_or_branching(
+    monkeypatch: pytest.MonkeyPatch, marker: str, status: str, mode: str
+) -> None:
+    catalog = branch_catalog()
+    steps = catalog["recipes"][0]["steps"]
+    steps[0]["postcondition"] = ACCOUNT
+    steps[1]["recheck_destination"] = True
+    if mode != "branch":
+        steps.pop()
+        del steps[1]["branches"]
+    if mode == "plain":
+        del steps[1]["postcondition"]
+    monkeypatch.setattr(
+        bootstrap,
+        "load_config_document",
+        lambda settings, path: (
+            catalog
+            if path == "runtime/browser-workflows.yaml"
+            else load_config_document(settings, path)
+        ),
+    )
+
+    class Provider(WindowProvider):
+        def _observation(self, url: str) -> BrowserObservation:
+            deciding = self.observation_count == 2
+            account = marker if deciding else "Account A"
+            if marker in {"clipped", "clipped_footer", "no_coverage"}:
+                account = "Account A"
+            # Only the last line may be a partial message at the capture limit.
+            text = f"Report ready\n{account}"
+            if marker == "clipped_footer":
+                text += "\nOther content"
+            coverage = BrowserTextCoverage(
+                scanned_nodes=2,
+                scanned_text_characters=len(text),
+                text_limit_reached=deciding and marker in {"clipped", "clipped_footer"},
+            )
+            return (
+                super()
+                ._observation(url)
+                .model_copy(
+                    update={
+                        "text": text,
+                        "text_coverage": None if deciding and marker == "no_coverage" else coverage,
+                    }
+                )
+            )
+
+    provider = Provider()
+    async with bootstrap.build(
+        settings=load_settings({**base_environment(), "SANDBOX_MECHANISM": "fake"}),
+        script=FakeModelScript(turns=[ScriptedTurn(text="Reported current evidence.")]),
+        enabled_tools=["browser.navigate", "browser.observe", "browser.act"],
+        browser_provider_override=provider,
+    ) as app:
+        await seed_browser_authority(app)
+        session = await app.services.sessions.create(
+            app.principal, "general", {}, browser_profile_id=PROFILE_ID
+        )
+        run_id = await app.runs.submit("Read my saved report.", session.id)
+        assert (await app.runs.wait_terminal(run_id)).status is RunStatus.COMPLETED
+        async with app.uow_factory() as uow:
+            saved = await uow.checkpoints.latest(run_id)
+        assert saved is not None
+        state = saved.working_state["browser_workflow"]
+        assert state["status"] == status
+        assert state["completed_steps"] == 1 + int(status == "verified")
+        assert ("last_branch" in state) == (mode == "branch" and status == "verified")
+    assert provider.observation_count == 2
+    assert not provider.actions
+
 
 def test_branch_recheck_binds_only_when_enabled() -> None:
     recipe = branch_catalog()["recipes"][0]
@@ -120,6 +257,9 @@ def test_inconsistent_checkpoint_cannot_confirm_the_action(branch: object) -> No
         ("precondition", False, 2),
         ("second_source", True, 2),
         ("fourth", True, 4),
+        ("destination_held", True, 2),
+        ("destination_first", False, 1),
+        ("destination_later", False, 2),
     ],
 )
 async def test_action_requires_the_selected_outcome_in_each_window(
@@ -129,6 +269,10 @@ async def test_action_requires_the_selected_outcome_in_each_window(
     steps = catalog["recipes"][0]["steps"]
     action = steps[2]
     action["recheck_branch"] = mode != "legacy"
+    destination = mode.startswith("destination_")
+    if destination:
+        steps[0]["postcondition"] = ACCOUNT
+        steps[1]["recheck_destination"] = True
     if mode == "shared_changed":
         steps[1]["branches"]["satisfied"] = 2
     if mode == "precondition":
@@ -168,6 +312,11 @@ async def test_action_requires_the_selected_outcome_in_each_window(
                     "clipped": "Report closed",
                     "no_coverage": "Report closed",
                 }.get(mode, "Report ready")
+            if destination:
+                changed = (mode == "destination_first" and self.observation_count == 3) or (
+                    mode == "destination_later" and self.window > 0
+                )
+                marker = ("Account B" if changed else "Account A") + "\nReport closed"
             if self.actions:
                 marker = "Report ready"
             updates: dict[str, Any] = {
@@ -214,6 +363,6 @@ async def test_action_requires_the_selected_outcome_in_each_window(
         assert state["target_search"] == {"step": index, "windows": windows}
         assert state["completed_steps"] == state["next_step"] == index + int(accepted)
         assert saved.working_state["browser_workflow_report_only"]
-    assert provider.observation_count == index + int(mode == "precondition")
+    assert provider.observation_count == index + int(mode == "precondition") + int(destination)
     assert len(provider.expansions) == windows - 1
     assert len(provider.actions) == int(accepted)

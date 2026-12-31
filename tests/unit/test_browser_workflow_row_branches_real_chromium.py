@@ -59,6 +59,14 @@ from tests.unit.test_config import base_environment
         ("BranchRetryBefore", True, False, "unverified"),
         ("BranchRetryResult", True, False, "unverified"),
         ("BranchRetryHeld", True, False, "verified"),
+        ("BranchScopedDecision", True, False, "observed_failure"),
+        ("BranchScopedBefore", True, False, "unverified"),
+        ("BranchScopedResult", True, False, "unverified"),
+        ("BranchScopedRetryBefore", True, False, "unverified"),
+        ("BranchScopedRetryResult", True, False, "unverified"),
+        ("BranchScopedHeld", True, False, "verified"),
+        ("BranchScopedHeld", True, True, "verified"),
+        ("BranchScopedRetryHeld", True, False, "verified"),
         ("DestinationHeld", True, False, "verified"),
         ("DestinationHeld", True, True, "verified"),
         ("DestinationBefore", True, False, "observed_failure"),
@@ -96,6 +104,7 @@ async def test_typed_row_branch_skips_or_approves_exactly_one_effect(
     check_rows = initial.startswith("Rows")
     check_keys = initial.startswith("Keys")
     branch = initial.startswith("Branch")
+    scoped_branch = initial.startswith("BranchScoped")
     destination_check = initial.startswith("Destination")
     guarded = branch or destination_check
     retry = "Retry" in initial
@@ -217,6 +226,16 @@ async def test_typed_row_branch_skips_or_approves_exactly_one_effect(
                     "branches": {"satisfied": 2, "failed": 4},
                 },
             )
+            if scoped_branch:
+                recipe["steps"][0]["postcondition"] = account
+                recipe["steps"][1].update(
+                    recheck_destination=True,
+                    postcondition={
+                        "evidence": {"kind": "text", "text": "Loaded"},
+                        "failure_evidence": {"kind": "text", "text": "Unavailable"},
+                        "timeout_ms": 0,
+                    },
+                )
         if initial == "Skip":
             from copy import deepcopy
 
@@ -254,8 +273,8 @@ async def test_typed_row_branch_skips_or_approves_exactly_one_effect(
                     guarded
                     and initial.endswith("Before")
                     and not retry
-                    and self.observation_count == 1
-                ):
+                    and self.observation_count == 1 + int(scoped_branch)
+                ) or (initial == "BranchScopedDecision" and self.observation_count == 1):
                     await self.switch_account()
                 if initial == "Changed":
                     await (
@@ -357,6 +376,8 @@ async def test_typed_row_branch_skips_or_approves_exactly_one_effect(
                 "RecheckReady",
                 "BranchHeld",
                 "BranchRetryHeld",
+                "BranchScopedHeld",
+                "BranchScopedRetryHeld",
                 "DestinationHeld",
                 "DestinationRetryHeld",
                 "RowsHeld",
@@ -389,10 +410,10 @@ async def test_typed_row_branch_skips_or_approves_exactly_one_effect(
             assert checkpoint is not None
             state = checkpoint.working_state["browser_workflow"]
             assert state["status"] == expected
-            if destination_check and not needs_action:
+            if (destination_check and not needs_action) or initial == "BranchScopedDecision":
                 assert state["completed_steps"] == 1
                 assert "last_branch" not in state
-            if branch and not needs_action:
+            elif branch and not needs_action:
                 assert state["completed_steps"] == state["next_step"] == 2
                 assert state["last_branch"] == {"step": 1, "status": "satisfied", "next_step": 2}
             if (keyed or recheck or check_rows or check_keys) and not needs_action:
@@ -404,6 +425,7 @@ async def test_typed_row_branch_skips_or_approves_exactly_one_effect(
             assert not any(event.event_type == "run.waiting_for_user" for event in events)
         assert effects == [True] * int(needs_action)
         assert len(provider.actions) == int(needs_action)
-        assert len(provider.requests) == 1 + int(retry) - int(initial.endswith("Before"))
+        stopped_early = initial.endswith("Before") or initial == "BranchScopedDecision"
+        assert len(provider.requests) == 1 + int(retry) - int(stopped_early)
         for request in provider.requests:
             assert request.model_dump().get("verify_evidence", False) is guarded

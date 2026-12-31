@@ -4,6 +4,7 @@ title: Architecture Decisions
 
 # Architecture decision records
 
+- [ADR-0405. Recheck browser destinations at branch decisions (Accepted)](0405-recheck-browser-destinations-at-branch-decisions.md)
 - [ADR-0404. Check values on specific browser rows (Accepted)](0404-check-values-on-specific-browser-rows.md)
 - [ADR-0403. Verify the expected set of browser extraction keys (Accepted)](0403-verify-expected-browser-keys.md)
 - [ADR-0402. Enforce scheduled deadlines and deliver one failure alert per device (Proposed)](0402-scheduled-run-deadlines-and-failure-alerts.md)

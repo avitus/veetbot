@@ -297,6 +297,18 @@ def _matching_region_refs(observed: BrowserObservation, target: BrowserRegionEvi
     ]
 
 
+def _read_destination_failure(
+    recipe: BrowserWorkflowRecipe, index: int, observed: BrowserObservation
+) -> Literal["observed_failure", "unverified"] | None:
+    """Check the destination independently of the read's own condition."""
+    if not recipe.steps[index].recheck_destination:
+        return None
+    # Recipe validation requires every path to pass through this navigation.
+    condition = recipe.steps[index - 1].postcondition
+    assert condition is not None
+    return _readiness_failure(observed, condition)
+
+
 def _branch_still_matches(
     recipe: BrowserWorkflowRecipe,
     index: int,
@@ -323,6 +335,7 @@ def _branch_still_matches(
     target = read.branches.satisfied if status == "satisfied" else read.branches.failed
     return (
         target == index
+        and _read_destination_failure(recipe, source, observed) is None
         and browser_condition_status(observed, read.postcondition, projected=True) == status
     )
 
@@ -700,12 +713,8 @@ class BrowserWorkflowRunner:
                 ):
                     await self._stop(context, state, "unverified")
                     return None
-                if step.kind == "extract" and step.recheck_destination:
-                    # Every incoming path passed through this navigation. Its
-                    # condition is independent of the extraction's readiness wait.
-                    condition = recipe.steps[step_index - 1].postcondition
-                    assert condition is not None
-                    failure = _readiness_failure(observed, condition)
+                if step.kind in {"observe", "extract"}:
+                    failure = _read_destination_failure(recipe, step_index, observed)
                     if failure is not None:
                         await self._stop(context, state, failure)
                         return None

@@ -2745,6 +2745,20 @@ lead to this extraction. Readiness and row requirements remain independent.
 Only an accepted extraction can select an outgoing row branch. No additional
 reads or retries are permitted by the flag.
 
+[ADR-0405](../adr/0405-recheck-browser-destinations-at-branch-decisions.md)
+extends `recheck_destination` to reviewed observe steps. Every reachable
+path must enter the step directly from the preceding conditioned navigation.
+Reject unreachable steps and typed-row destinations. Require the destination
+evidence in the current observation under ADR-0350 before completing the
+read or choosing either branch, independently of the read's own wait.
+A declared destination failure stops as `observed_failure`. Missing, clipped,
+ambiguous or conflicting evidence stops as `unverified`. Neither chooses a
+branch. If a later action or extraction declares `recheck_branch`, each
+branch recheck must also confirm the source observation's opted-in destination
+in that same capture. A mismatch at that point stops as `unverified` and
+preserves the selected branch. No new calls or retries are added. True
+binds the reviewed definition. Omitted or false preserves recipe identity.
+
 Under [ADR-0315](../adr/0315-bounded-workflow-target-discovery.md), an action
 step with no enabled exact role/name match follows only its current result's
 advertised `next_observe`. A closed `after` request must name a returned control;

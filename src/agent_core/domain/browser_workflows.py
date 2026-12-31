@@ -88,7 +88,7 @@ class BrowserWorkflowStep(BaseModel):
     def closed_step(self) -> BrowserWorkflowStep:
         permitted = {
             "navigate": {"kind", "url", "postcondition"},
-            "observe": {"kind", "postcondition", "branches"},
+            "observe": {"kind", "postcondition", "branches", "recheck_destination"},
             "act": {
                 "kind",
                 "role",
@@ -364,8 +364,10 @@ class BrowserWorkflowRecipe(BaseModel):
                     and previous.postcondition.evidence.kind == "row"
                 ):
                     raise ValueError("destination rechecks require capture-local evidence")
-                if step.kind == "extract" and self.branch_sources(index) != {index - 1}:
-                    raise ValueError("every path to extraction must verify the destination")
+                if step.kind in {"observe", "extract"} and self.branch_sources(index) != {
+                    index - 1
+                }:
+                    raise ValueError("every path to the read must verify the destination")
             if step.branches is not None and any(
                 not index < target <= len(self.steps)
                 for target in (step.branches.satisfied, step.branches.failed)

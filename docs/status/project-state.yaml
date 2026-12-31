@@ -1,3 +1,5 @@
+# ADR-0405: Reviewed observations and subsequent branch rechecks can require
+# fresh navigation evidence. No deployed recipe, authority or gate moves.
 # ADR-0404: Reviewed extractions can require typed values on specific records.
 # No deployed recipe, authority or gate moves.
 # ADR-0403: Reviewed extractions can require an exact set of typed keys.
