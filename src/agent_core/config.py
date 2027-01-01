@@ -19,7 +19,6 @@ from types import MappingProxyType
 from typing import Any, Literal
 from urllib.parse import urlsplit
 from uuid import UUID
-from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 import yaml
 from dotenv import dotenv_values
@@ -30,6 +29,7 @@ from agent_core.domain.browser_task_grants import BrowserTaskGrantScope, parse_t
 from agent_core.domain.calls import CallConfiguration
 from agent_core.domain.email import EmailTriageMode
 from agent_core.domain.email_junk import EmailJunkMode
+from agent_core.domain.instants import known_zone
 from agent_core.domain.memory import (
     MemoryDistillationEvidence,
     ProviderExtractionEvaluationEvidence,
@@ -2178,11 +2178,8 @@ def _load_settings(
     if not 0 <= email_send_undo_seconds <= 60:
         raise ConfigurationError("AGENT_EMAIL_SEND_UNDO_SECONDS must be between 0 and 60")
     email_owner_timezone = values.get("AGENT_EMAIL_OWNER_TIMEZONE", "").strip() or None
-    if email_owner_timezone is not None:
-        try:
-            ZoneInfo(email_owner_timezone)
-        except (ValueError, ZoneInfoNotFoundError) as exc:
-            raise ConfigurationError("AGENT_EMAIL_OWNER_TIMEZONE must be an IANA timezone") from exc
+    if email_owner_timezone is not None and known_zone(email_owner_timezone) is None:
+        raise ConfigurationError("AGENT_EMAIL_OWNER_TIMEZONE must be an IANA timezone")
     attachment_uploads_enabled = _parse_flag(values, "AGENT_ATTACHMENT_UPLOADS_ENABLED")
     raw_email_semantic_evidence = values.get("AGENT_EMAIL_SEMANTIC_EVIDENCE", "").strip()
     email_semantic_evidence = (
