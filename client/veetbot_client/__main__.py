@@ -58,13 +58,16 @@ def main(argv: Sequence[str] | None = None) -> int:
         client = ApiClient(str(args.api_url), token=token)
         try:
             _check_readiness(client)
+            return _run(args, client)
         except ApiError as exc:
+            # Readiness is unauthenticated, so a token-mode API first refuses the
+            # session request: without a token nothing has been accepted yet.
             if exc.status != 401 or client.has_token or not sys.stdin.isatty():
                 raise
             supplied = getpass.getpass("API token: ")
             client.set_token(supplied)
             _check_readiness(client)
-        return _run(args, client)
+            return _run(args, client)
     except KeyboardInterrupt:
         print("Interrupted.", file=sys.stderr)
         return 130
