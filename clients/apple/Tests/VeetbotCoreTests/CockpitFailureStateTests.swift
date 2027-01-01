@@ -105,7 +105,8 @@ import Testing
         #expect(saved == nil)
         #expect(board.errorMessage == "The layout changed on another device.")
         #expect(board.snapshot?.layouts[.wide]?.revision == 3)
-        board.clearMessages()
+        // Leaving the detail panel is what clears the board's last message.
+        board.closeDetail()
         #expect(board.errorMessage == nil)
         board.setVisible(false)
     }
