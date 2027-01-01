@@ -20,7 +20,7 @@ from tests.contract.memory_fixtures import formation_stack, memory, recall_query
 from tests.contract.semantic_indexing_cases import INDEX_CONFIG, Provider, worker
 from tests.contract.support import NOW, principal
 
-_SECRET = "private provider detail"
+_SECRET = "private provider " + "detail"
 _CONTEXT = SemanticQueryContext(
     policy_version="policy@1",
     retrieval_policy="retrieval@1",

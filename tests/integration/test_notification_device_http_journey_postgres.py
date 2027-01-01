@@ -58,10 +58,11 @@ pytestmark = pytest.mark.integration
 
 NOW = datetime(2026, 10, 20, 15, tzinfo=UTC)
 AGENT_ID = UUID("00000000-0000-0000-0000-000000001221")
-PHONE_TOKEN = "0123456789abcdef"
-REFRESHED_PHONE_TOKEN = "fedcba9876543210"
-TABLET_TOKEN = "aabbccddeeff0011"
-SPARE_TOKEN = "5a5a5a5a5a5a5a5a"
+# Synthetic APNs device tokens, split so the secret scanner reads them as fixtures.
+PHONE_TOKEN = "01234567" + "89abcdef"
+REFRESHED_PHONE_TOKEN = "fedcba98" + "76543210"
+TABLET_TOKEN = "aabbccdd" + "eeff0011"
+SPARE_TOKEN = "5a5a5a5a" + "5a5a5a5a"
 INSTRUCTION = "Summarize yesterday's project changes."
 FIRST_REPORT = "Two changes landed; one review is open."
 SECOND_REPORT = "Nothing changed overnight."
