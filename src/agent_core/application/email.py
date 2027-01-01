@@ -4720,23 +4720,25 @@ class EmailExperienceService:
             if thread.revision != expected_revision:
                 raise ConflictError("the thread changed; review its new content")
             dismissed_revision = thread.revision if dismissed else None
+            # The answer is the conversation as every list shows it: the stored
+            # thread under the owner's surviving importance feedback.
+            feedback = await self._feedback(uow.email, principal)
             if thread.dismissed_revision == dismissed_revision:
-                return thread_summary(thread)
+                return thread_summary(apply_feedback(thread, feedback, now=self.clock.now()))
             thread = thread.model_copy(update={"dismissed_revision": dismissed_revision})
             if thread.arrival and thread.arrival.important_at is None and thread.source_session_ids:
                 thread = await self._mark_important(
                     uow,
                     thread,
-                    await self._feedback(uow.email, principal),
+                    feedback,
                     thread.source_session_ids[-1],
                     None,
                     None,
                     "owner_restore",
                 )
-            await save_value(
-                uow.email, principal, "thread", str(thread.id), thread, self.clock.now()
-            )
-            return thread_summary(thread)
+            now = self.clock.now()
+            await save_value(uow.email, principal, "thread", str(thread.id), thread, now)
+            return thread_summary(apply_feedback(thread, feedback, now=now))
 
     async def discard_draft(
         self, principal: Principal, draft_id: UUID, expected_revision: int
