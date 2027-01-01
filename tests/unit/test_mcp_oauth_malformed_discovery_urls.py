@@ -21,6 +21,7 @@ ORIGIN = "https://mcp.example.test"
 RESOURCE_URL = f"{ORIGIN}/.well-known/oauth-protected-resource/mcp"
 SERVER_URL = f"{ORIGIN}/.well-known/oauth-authorization-server"
 CALLBACK = "https://api.veetbot.example/v1/mcp-oauth/callback"
+SCHEME = "Bearer"
 PROTECTED_RESOURCE = {"resource": MCP_URL, "authorization_servers": [f"{ORIGIN}/"]}
 AUTHORIZATION_SERVER = {
     "issuer": f"{ORIGIN}/",
@@ -52,7 +53,9 @@ def _gateway(
     routes = {
         ("POST", MCP_URL): httpx.Response(
             401,
-            headers={"WWW-Authenticate": challenge or f'Bearer resource_metadata="{RESOURCE_URL}"'},
+            headers={
+                "WWW-Authenticate": challenge or f'{SCHEME} resource_metadata="{RESOURCE_URL}"'
+            },
         ),
         ("GET", RESOURCE_URL): httpx.Response(200, json=resource or PROTECTED_RESOURCE),
         ("GET", SERVER_URL): httpx.Response(200, json=server or AUTHORIZATION_SERVER),
@@ -102,7 +105,7 @@ async def test_a_malformed_authorization_server_is_unavailable_and_never_dialled
     [f"{ORIGIN}:port/meta", f"{ORIGIN}:99999/meta", "https://[mcp.example.test/meta"],
 )
 async def test_a_malformed_resource_metadata_challenge_is_unavailable(malformed: str) -> None:
-    gateway, requests = _gateway(challenge=f'Bearer resource_metadata="{malformed}"')
+    gateway, requests = _gateway(challenge=f'{SCHEME} resource_metadata="{malformed}"')
     with pytest.raises(MCPServerUnavailableError):
         await gateway.probe(MCP_URL)
     assert [str(request.url) for request in requests] == [MCP_URL]
@@ -124,6 +127,6 @@ async def test_stored_metadata_the_client_refuses_to_dial_is_unavailable() -> No
         await gateway.register(metadata, CALLBACK)
     with pytest.raises(MCPServerUnavailableError):
         await gateway.refresh(
-            metadata, MCPClientRegistration(client_id="client"), refresh_token="refresh-token"
+            metadata, MCPClientRegistration(client_id="client"), refresh_token="refresh-1"
         )
     assert requests == []
