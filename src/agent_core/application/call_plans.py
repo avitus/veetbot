@@ -70,8 +70,17 @@ class CallPlanSweep:
         waiting = await self._waiting_schedules()
         advanced = 0
         for schedule in waiting:
-            if await self._advance(schedule):
-                advanced += 1
+            try:
+                advanced += int(await self._advance(schedule))
+            except Exception as error:
+                # The waiting plans are read in the same order every pass, so one
+                # that cannot advance must not hold back the plans behind it. It
+                # stays waiting and the next pass tries it again. An exception can
+                # quote the plan's instruction, so the log names only its class.
+                logger.warning(
+                    "call_plan.advance_failed",
+                    extra={"schedule_id": str(schedule.id), "error_class": type(error).__name__},
+                )
         if advanced and self._wake_scheduler is not None:
             try:
                 await self._wake_scheduler()
