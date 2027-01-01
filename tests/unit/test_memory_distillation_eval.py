@@ -874,7 +874,7 @@ def test_claim_kind_coverage_counts_the_kind_the_provider_formed() -> None:
     )
 
 
-def test_holdout_requires_three_seeded_restatements_and_every_kind(tmp_path: Path) -> None:
+def test_holdout_requires_three_seeded_restatements_and_every_kind() -> None:
     from agent_core.evals.memory_distillation import MemoryDistillationHoldout
 
     root = Path(__file__).resolve().parents[2]

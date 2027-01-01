@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import pytest
+
 from agent_core.domain.knowledge import knowledge_question_without_document_names
 
 TITLES = ["BMW Owner Manual.pdf", "Thermostat guide"]
@@ -15,8 +17,16 @@ def test_a_quoted_file_name_drops_out() -> None:
     )
 
 
-def test_the_title_without_its_extension_drops_out_in_any_case_or_possessive() -> None:
-    asked = "bmw owner's manual parked vehicle noises"
+@pytest.mark.parametrize(
+    "asked",
+    [
+        pytest.param("bmw owner's manual parked vehicle noises", id="lower-case"),
+        pytest.param("BMW Owner\u2019s Manual parked vehicle noises", id="curly-apostrophe"),
+        pytest.param("BMW OWNER\u2019S MANUAL parked vehicle noises", id="upper-case"),
+    ],
+)
+def test_the_title_without_its_extension_drops_out_in_any_case_or_possessive(asked: str) -> None:
+    """A curly apostrophe and an upper-case possessive are the same title word."""
     assert knowledge_question_without_document_names(asked, TITLES) == "parked vehicle noises"
 
 
@@ -34,16 +44,6 @@ def test_a_question_that_is_only_a_document_name_stays_whole() -> None:
 def test_no_titles_leave_the_question_as_asked() -> None:
     asked = "What are the valve-like sounds after I park?"
     assert knowledge_question_without_document_names(asked, []) == asked
-
-
-def test_a_curly_apostrophe_possessive_is_the_same_word() -> None:
-    asked = "BMW Owner\u2019s Manual parked vehicle noises"
-    assert knowledge_question_without_document_names(asked, TITLES) == "parked vehicle noises"
-
-
-def test_an_uppercase_possessive_is_the_same_word() -> None:
-    asked = "BMW OWNER\u2019S MANUAL parked vehicle noises"
-    assert knowledge_question_without_document_names(asked, TITLES) == "parked vehicle noises"
 
 
 def test_an_apostrophe_inside_a_name_is_not_a_possessive() -> None:

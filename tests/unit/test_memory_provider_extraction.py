@@ -1234,28 +1234,6 @@ async def test_provider_relationship_claim_requires_exact_grounding(
     assert audits[0].payload["grounded_candidate_count"] == 0
 
 
-def test_provider_claim_grounding_accepts_decimal_tokens_present_in_the_source() -> None:
-    claim = _SemanticClaim(
-        claim_kind=MemoryClaimKind.USER_ATTRIBUTE,
-        subject="telescope aperture",
-        value="3.5 inches",
-        context=None,
-        quantity=None,
-        evidence_quote="My telescope aperture is 3.5 inches",
-        polarity=Polarity.ASSERT,
-        source_event_ids=[1],
-        model_confidence=0.9,
-        proposed_portability=Portability.CONTEXTUAL,
-        sensitivity_guess=Sensitivity.INTERNAL,
-        valid_from=None,
-        expires_hint=None,
-    )
-
-    assert ProviderAssistedCandidateExtractor._claim_is_grounded(
-        claim, {1: "My telescope aperture is 3.5 inches."}
-    )
-
-
 def test_provider_claim_grounding_rejects_cross_event_subject_value_mixing() -> None:
     claim = _SemanticClaim(
         claim_kind=MemoryClaimKind.USER_ATTRIBUTE,

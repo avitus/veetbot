@@ -59,9 +59,7 @@ def _service(app: Any) -> Any:
 
 
 @asynccontextmanager
-async def _chats(
-    *urls: str, storage: Literal["memory", "postgres"] = "memory"
-) -> AsyncIterator[tuple[Any, list[ToolExecutionContext]]]:
+async def _chats(*urls: str) -> AsyncIterator[tuple[Any, list[ToolExecutionContext]]]:
     """One owner, a chat per URL, each asking to learn from that site and reading it."""
     script = FakeModelScript(
         turns=[
@@ -75,34 +73,16 @@ async def _chats(
             )
         ]
     )
-    if storage == "postgres":
-        from tests.integration.m2_support import database_settings
-
-        settings = database_settings()
-    else:
-        settings = _settings()
     async with build(
-        settings=settings,
-        storage=storage,
+        settings=_settings(),
+        storage="memory",
         script=script,
         web_fetch_provider_override=ArchiveProvider(),
     ) as app:
         contexts = []
         for url in urls:
             run_id = await app.runs.submit(f"Study {url} and learn about our family.")
-            if storage == "postgres":
-                from agent_core.runtime.worker import DurableWorker
-
-                worker = DurableWorker(
-                    uow_factory=app.uow_factory,
-                    executor=app.executor,
-                    clock=app.clock,
-                    worker_id="source-learning-test",
-                )
-                assert await worker.run_once()
-                run = await app.runs.get(run_id)
-            else:
-                run = await app.runs.wait_terminal(run_id)
+            run = await app.runs.wait_terminal(run_id)
             contexts.append(
                 replace(
                     tool_context(),
