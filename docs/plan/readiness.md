@@ -20,7 +20,7 @@ reached `main` in October 2026. Milestones 16, 17, 19, 20, 22, 23, and 29 comple
 as separately authorized parallel workstreams; Milestones 18, 21, 24 through 28,
 and 30 through 35 are authorized parallel workstreams in progress, each with a
 complete design and registered gates (Milestone 32 since 2026-10-02, 33 since
-2026-10-11, 34 and 35 since 2026-10-22). Milestone 34 is delivered behind its flag.
+2026-10-11, 34 and 35 since 2026-10-22). Milestone 34's flag is on in production.
 
 Milestone 5 crossed that boundary after this review was written, and
 it crossed because of it. The finding was that the API had a plan
@@ -111,7 +111,7 @@ rather than smoothed.
 | 31 | Email unsubscribe assistance | Authorized | 23 | Nothing in the corpus; the real-mailbox smoke is an owner action outside it |
 | 32 | Memory reconsolidation (dreaming) | Implemented; verification incomplete | 24 | Nothing in the corpus; twenty-two runtime and release gates await executable bindings and supervised production evidence |
 | 33 | General memory search and recall | Authorized; implementation in progress | 12 | Nothing in the corpus; optional-channel activation and production delivery need evidence |
-| 34 | Owner records | Implemented behind its flag | 10 | Nothing in the corpus; activation of `AGENT_RECORDS_ENABLED` is an owner action outside it |
+| 34 | Owner records | Implemented; its flag is on in production | 10 | Nothing in the corpus; accepting the records approval rule and regenerating formation evidence are owner actions outside it |
 | 35 | Cockpit mode and agent-authored widgets | Authorized; implementation in progress | 23 | Nothing in the corpus; nine gate bindings await executable implementation evidence |
 
 The gate column is the count of registry entries whose `milestone`
@@ -2028,15 +2028,17 @@ unchanged; optional-channel activation and production delivery remain pending.
 ## Milestone 34: Owner records, implemented behind its flag
 
 The owner authorized roadmap item B14 on 2026-10-22 under ADR-0239.
-[Owner records](owner-records.md) defines ten gates over five `records.*`
+[Owner records](owner-records.md) defines ten gates over six `records.*`
 tools, approval by class for series creation and deletion with a service
 refusal of untrusted-turn appends (no policy profile change), two tables with
 forced row-level security, four events, the `recorded_elsewhere` formation
 rule and the body-region catalog item. The build sequence is implemented and
-every gate's check in `evals/gates/records.yaml` is its test; the five tools
+every gate's check in `evals/gates/records.yaml` is its test; the six tools
 and the catalog stay off until `AGENT_RECORDS_ENABLED` is set. Pull requests
-186, 193 and 202 delivered it to production behind the flag by 2026-10-26;
-setting the flag and accepting the records approval rule remain with the owner.
+186, 193 and 202 delivered it to production behind the flag by 2026-10-26. On
+2026-12-22 the API, both workers and maintenance had the flag set; accepting
+the records approval rule and regenerating formation evidence remain with the
+owner.
 
 ## Milestone 35: Cockpit mode and agent-authored widgets
 

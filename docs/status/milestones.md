@@ -21,6 +21,12 @@ criteria live in the [engineering plan](../plan/engineering-plan.md).
 
 On December 22, 2026, the API, public site and documentation all served
 `20261223-011135-4353278` from [PR 295](https://github.com/avitus/veetbot/pull/295).
+Eight pull requests have reached `main` since, the latest being
+[PR 303](https://github.com/avitus/veetbot/pull/303) on December 31. Each
+passed hosted CI on its final head with every review thread resolved, and the
+application, site and TestFlight delivery jobs succeeded on each merge. The
+January 1, 2027 review read GitHub and the repository; it did not read the
+served release identity, and it moved no milestone.
 Across milestones 0 through 35, **22 are complete and 14 are in progress**.
 The registry still has 91 placeholders across seven milestones. The table
 counts checks with an implementation, including those that require a separate
@@ -247,8 +253,14 @@ review: pull request 173 (owner-requested calls, 2026-10-18), pull request 179
 2026-10-20), and most recently pull request 252 (a pinned provider agent version
 and fifteen-minute calls, ADR-0319, 2026-11-13), pull request 254 (Chat reports
 a finished call, ADR-0325, 2026-11-14) and pull request 259 (bounded
-call-erasure memory, 2026-11-19). Publishing and pinning the provider agent and
-a live call under ADR-0319 and ADR-0325 are not recorded. The final-head review
+call-erasure memory, 2026-11-19). Four more followed, each with hosted CI
+passing on its final head and every review thread resolved: pull
+request 278 (the call report in the chat that requested it, ADR-0367,
+2026-12-02), pull request 282 (an explicit call request naming a confirmed
+recipient, ADR-0375, 2026-12-05), pull request 292 (security repairs,
+2026-12-25) and pull request 300 (call history checked before dialing,
+2026-12-26). Publishing and pinning the provider agent and a live call under
+ADR-0319, ADR-0325, ADR-0367 and ADR-0375 are not recorded. The final-head review
 waits for the two pending gates,
 `gate.call.admission_bounds` and `gate.call.live_release`, to be bound.
 
@@ -269,10 +281,13 @@ pending check. Production delivery still follows exact-head CI/review.
 On December 23, two isolated PostgreSQL 16.16 load runs measured **158.4 ms
 and 169.3 ms** of additional People recall latency at p95 against a 200 ms
 target. Both used 10,000 people, 100,000 linked beliefs and one million
-participant links. The earlier isolated run measured 1,133 ms. PostgreSQL
+participant links. The earlier runs measured 1,265 ms with browser tests
+sharing the VM and 1,193 ms alone. PostgreSQL
 now narrows the possible belief IDs before it checks each assignment. Both
 ranking paths still apply [the identity rule](../adr/0197-people-semantic-query-narrowing.md)
-before candidate limits. These results cover the synthetic workload only.
+before candidate limits. Pull request 298 delivered the change on December 23
+with hosted CI and every review thread resolved. These results cover the
+synthetic workload only.
 
 - [ ] Bind each of the thirty-six gate.people.* registry entries to an executable check; every one still points at the pending check
 - [ ] Review complete temporal/source-erasure gate coverage and worst-case initial-fence latency
@@ -408,7 +423,7 @@ with ADR-0348 (pull request 265).
 ### Milestone 34 — Owner records
 
 Authorized on 2026-10-22 by [ADR-0239](../adr/0239-owner-records-and-numeric-series.md),
-with ten gates in the [design](../plan/owner-records.md): five `records.*`
+with ten gates in the [design](../plan/owner-records.md): six `records.*`
 tools over named numeric series, approval-gated series creation and deletion,
 a refusal of appends in untrusted turns (the owner's chosen approval is pending
 because a profile edit would unbind the formation release evidence), a
@@ -437,7 +452,7 @@ allowlist and the build reaper lease are implemented. Each release builds the
 image and requires a runsc canary build before promotion. The publication path
 is implemented: the GitHub App adapter, the commit outbox with reconciliation,
 the branch importer, delete and restore, and the privacy screen's server
-context. The nine routes, the scopes, the tenant channel and the resumable
+context. The routes, the scopes, the tenant channel and the resumable
 stream are implemented behind the flag. The five deferred tools, the session
 filter, the delegated-child forbid, the diff approval view, the kit catalogue
 and the evaluation in which a chat request yields a committed widget are
@@ -448,7 +463,10 @@ the detail panel and sheet, the Arrange sheet, and the release's runtime
 export. Gates 2, 4 through 9, 14 through 18 and 21 are bound. The Apple mode shell
 runs over three modes (build step 9): the switch reads Cockpit · Chat · Email
 at the top of each Mac left pane. On December 22 the API, both workers,
-maintenance and scheduler had `AGENT_COCKPIT_ENABLED=1`. Publication and
+maintenance and scheduler had `AGENT_COCKPIT_ENABLED=1`. Pull requests 299 and
+300 (December 25 and 26) delivered the widget preparation recovery and the
+maintenance step that finishes an approved installation (ADR-0394); no
+production installation is recorded. Publication and
 device acceptance still need evidence. Nine gates remain unbound. Gate 3's production evidence exists: the release
 script builds a reference widget under runsc before it promotes, and that
 canary first passed in the release of pull request 188 (2026-10-24); the
