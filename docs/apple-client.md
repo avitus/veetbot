@@ -111,7 +111,7 @@ notifications or Open System Settings), then lists the devices the server
 notifies from `GET /v1/devices`, this one first, each with Send test (a
 content-free test notification) and, for other devices, Remove after a
 confirmation, which revokes it; both need `device.write`, and a server without
-the routes says so. Muting kinds per device has no update route and is not
+the routes says so; a surface of a provider this client does not know is still listed. Muting kinds per device has no update route and is not
 offered. Appearance adds a System, Light or Dark theme, applied to every window.
 Data & privacy adds Clear local cache, which asks first and then empties this
 device's cached chat list and artifacts and reloads them from the server; chats
