@@ -2,9 +2,10 @@
 
 from datetime import datetime
 from typing import Annotated
-from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from pydantic import AfterValidator, Field, ValidationInfo
+
+from agent_core.domain.instants import known_zone
 
 
 def preserve_source_timezone(value: str | None, info: ValidationInfo) -> str | None:
@@ -19,10 +20,8 @@ def preserve_source_timezone(value: str | None, info: ValidationInfo) -> str | N
             and int(value[6:]) < 60
         ):
             return value
-        try:
-            ZoneInfo(value)
-        except (ValueError, ZoneInfoNotFoundError) as exc:
-            raise ValueError("source timezone must be a known zone or a GMT offset") from exc
+        if known_zone(value) is None:
+            raise ValueError("source timezone must be a known zone or a GMT offset")
         return value
     for field in ("due_at", "occurred_at", "valid_from", "valid_to"):
         date = info.data.get(field)
