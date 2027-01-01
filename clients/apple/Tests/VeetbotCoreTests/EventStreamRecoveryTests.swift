@@ -54,11 +54,9 @@ import Testing
         return (stream, connections)
     }
 
-    private func collect(
-        _ stream: ReconnectingEventStream, startingAfter: Int? = nil
-    ) async throws -> [SSEFrame] {
+    private func collect(_ stream: ReconnectingEventStream) async throws -> [SSEFrame] {
         var frames: [SSEFrame] = []
-        for try await frame in stream.frames(runID: Self.runID, startingAfter: startingAfter) {
+        for try await frame in stream.frames(runID: Self.runID) {
             frames.append(frame)
         }
         return frames
@@ -72,10 +70,10 @@ import Testing
                 : (200, Self.frame(8, "run.completed"))
         }
 
-        let frames = try await collect(stream, startingAfter: 5)
+        let frames = try await collect(stream)
 
         #expect(frames.map(\.id) == [6, 7, 8])
-        #expect(connections.lastEventIDs == ["5", "7"])
+        #expect(connections.lastEventIDs == [nil, "7"])
     }
 
     /// The overflow frame is the server's instruction to reconnect, not an
@@ -126,10 +124,10 @@ import Testing
             return (200, Self.frame(4, "run.completed"))
         }
 
-        let frames = try await collect(stream, startingAfter: 3)
+        let frames = try await collect(stream)
 
         #expect(frames.map(\.id) == [4])
-        #expect(connections.lastEventIDs == ["3", "3"])
+        #expect(connections.lastEventIDs == [nil, nil])
     }
 
     /// Reconnecting cannot repair a refusal, so the stream ends on the first one

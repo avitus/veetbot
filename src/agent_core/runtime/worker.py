@@ -6,7 +6,7 @@ import asyncio
 import logging
 from collections.abc import Awaitable, Callable, Coroutine, Sequence
 from datetime import datetime, timedelta
-from time import monotonic, perf_counter
+from time import perf_counter
 from typing import Any
 from uuid import UUID
 
@@ -158,7 +158,7 @@ class DurableWorker:
 
     async def run_once(self) -> bool:
         # Read before the claim commits, so this view of the lease never outlasts the row's.
-        renewed_at = monotonic()
+        renewed_at = self._clock.now()
         missed_heartbeats = 0
         claimed = await self.claim()
         if claimed is None:
@@ -189,7 +189,7 @@ class DurableWorker:
                     sleeper.cancel()
                     await asyncio.gather(sleeper, return_exceptions=True)
                     break
-                attempted_at = monotonic()
+                attempted_at = self._clock.now()
                 try:
                     async with self._uow_factory() as uow:
                         if uow.queue is None:
@@ -205,7 +205,7 @@ class DurableWorker:
                     missed_heartbeats += 1
                     if (
                         missed_heartbeats > self._missed_heartbeats_allowed
-                        or monotonic() - renewed_at >= self._lease_seconds
+                        or (self._clock.now() - renewed_at).total_seconds() >= self._lease_seconds
                     ):
                         raise
                     logger.warning(
@@ -293,6 +293,7 @@ class MaintenanceWorker:
         poll_interval_seconds: float = 5,
         reclaim_limit: int = 100,
         sweep_approvals: Callable[[], Awaitable[int]] | None = None,
+        sweep_delegation_joins: Callable[[], Awaitable[int]] | None = None,
         sweep_exports: Callable[[], Awaitable[int]] | None = None,
         sweep_artifacts: Callable[[], Awaitable[int]] | None = None,
         sweep_email_cache: Callable[[], Awaitable[int]] | None = None,
@@ -340,6 +341,7 @@ class MaintenanceWorker:
         self._poll_interval = poll_interval_seconds
         self._reclaim_limit = reclaim_limit
         self._sweep_approvals = sweep_approvals
+        self._sweep_delegation_joins = sweep_delegation_joins
         self._sweep_exports = sweep_exports
         self._sweep_artifacts = sweep_artifacts
         self._sweep_email_cache = sweep_email_cache
@@ -456,6 +458,13 @@ class MaintenanceWorker:
                 0 if uow.queue is None else await uow.queue.reclaim_expired(self._reclaim_limit)
             )
             live_run_leases = await uow.maintenance.live_run_leases()
+        # A child the reaper has just failed has no worker left to join it, so
+        # its waiting parent is woken here, before the slower sweeps.
+        if self._sweep_delegation_joins is not None:
+            try:
+                await self._sweep_delegation_joins()
+            except Exception:
+                logger.exception("delegation join sweep failed")
         if self._sweep_sandboxes is not None:
 
             async def lease_is_live(run_id: UUID, lease_epoch: int) -> bool:

@@ -23,6 +23,7 @@ from tests.contract.test_delegation_repository_contract import (
     SIBLING_INVOCATION_ID,
     assert_create_is_unique_by_invocation_and_reads_are_owner_scoped,
     assert_live_children_are_counted_until_terminal,
+    assert_running_delegations_are_listed_oldest_first_for_their_owner,
     delegation,
 )
 from tests.integration.m2_support import database_settings
@@ -134,6 +135,7 @@ async def test_postgres_delegation_repository_satisfies_shared_contracts() -> No
         for contract in (
             assert_create_is_unique_by_invocation_and_reads_are_owner_scoped,
             assert_live_children_are_counted_until_terminal,
+            assert_running_delegations_are_listed_oldest_first_for_their_owner,
         ):
             with pytest.raises(_RollbackContractError):
                 async with composition.uow_factory() as uow:

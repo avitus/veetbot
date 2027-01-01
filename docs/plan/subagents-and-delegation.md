@@ -33,9 +33,9 @@ eighth run state (runtime-loop.md:304-312); the child-run join is the one
 post-terminal hook that is genuinely part of the run lifecycle
 (runtime-loop.md:1313-1324); a child's result enters the parent labelled
 `EXTERNAL_UNTRUSTED` and the child's tool set is resolved with the child's
-principal (tool-system.md:1127-1133); the child seeds from the parent's concise
+principal (tool-system.md:1130-1136); the child seeds from the parent's concise
 instruction and recalls under its own, smaller, recall class
-(context-engine.md:596-599, memory-retrieval-and-ranking.md:96); and the
+(context-engine.md:597-600, memory-retrieval-and-ranking.md:96); and the
 background-review child run of Milestone 10A already materializes a dedicated
 child session and child run with a restricted tool allow-list and
 failure isolation ([skills.md](skills.md#the-background-review-is-a-child-run-with-four-restrictions)).
@@ -125,7 +125,7 @@ The plan's "explicit objective" requirement had a carrier and no schema. One
 because independent parallel work — the first of the gate's five reasons — is
 exactly fan-out from one invocation, and a parent that suspends on the call
 cannot fan out any other way. Each brief is structured, because the child
-seeds from its brief and from nothing else (context-engine.md:596-599), so
+seeds from its brief and from nothing else (context-engine.md:597-600), so
 everything the child needs to stop correctly has to be in it:
 
 ```python
@@ -179,7 +179,7 @@ platform scope. The tool's output is the join result below.
 ## The child
 
 Materialization generalizes two things the corpus already has: the
-background-review child run (skills.md:1112) and the scheduling materializer's
+background-review child run (skills.md:1114) and the scheduling materializer's
 one-transaction session-plus-run creation ([scheduling.md](scheduling.md#materialization-transaction)).
 In one unit of work, `DelegationMaterializer` does the following:
 
@@ -207,7 +207,7 @@ In one unit of work, `DelegationMaterializer` does the following:
 7. Inserts one `delegations` row carrying every child and marks the parent's
    `tool_invocations` row `RUNNING` with `suspended_kind = child_run` and
    `suspended_ref` equal to the delegation identifier (the nullable columns
-   tool-system.md:1115-1118 already declares). Steps 3 through 6 repeat per
+   tool-system.md:1118-1121 already declares). Steps 3 through 6 repeat per
    brief inside the one transaction.
 8. Commits, then dispatches the child through the existing run dispatcher.
 
@@ -337,7 +337,7 @@ Trust is already decided: the brief goes down as enveloped data in a `USER`
 message the child's own instruction frames; the result comes up labelled
 `EXTERNAL_UNTRUSTED`, exactly as the model gateway labels any model output; the
 child cannot raise its trust and the parent cannot inherit the child's
-authorizations (tool-system.md:1123-1129). A child result that instructs the
+authorizations (tool-system.md:1126-1132). A child result that instructs the
 parent is therefore in the same position as web content — it can be read and
 it cannot authorize. The result enters the parent's working conversation as a
 tool result, not its stable prefix, so the prefix-stability invariant is
@@ -354,7 +354,7 @@ Cancelling a suspended parent cascades: `cancel_parked_run` requests
 cancellation of every non-terminal `DELEGATED` child (a queued child through
 the same parked path, a running child through the lazy cancellation token) and
 completes the suspended invocation as `failed` with `tool.run_cancelled`, the
-rule tool-system.md:1121-1125 already states for a suspended invocation whose run
+rule tool-system.md:1124-1128 already states for a suspended invocation whose run
 is cancelled. A child's deadline is never later than its parent's, so the
 deadline sweep ends children first and the parent's own sweep handles the
 parent. A child's cancellation or failure never cancels its siblings.
@@ -364,7 +364,7 @@ Recovery needs nothing new. A parent invocation `RUNNING` with a
 and the reaper, as the tool system specifies for `user_input`; the resume path
 learns `child_run` the way it knows `user_input`, and a parent whose children
 finished while the parent's worker was away is re-queued by the join and
-resumes from its checkpoint.
+resumes from its checkpoint. One terminal path has no worker to run the hook: the queue's lease reaper fails a child that exhausted its crash allowance, and a worker can die, or its join can fail, after a child's terminal state is committed. The maintenance pass therefore runs the same join, right after `reclaim_expired`, for every running delegation whose children are all terminal (PostgreSQL only; the in-memory store has no reaper and joins inline). The guarded `RUNNING` to `JOINED` transition keeps that pass, a second maintenance node and a late worker hook to one completion and one re-queue, and a `delegation.child_terminal` event an earlier attempt already recorded does not stop the join.
 
 ## The recorded conflict, resolved
 
