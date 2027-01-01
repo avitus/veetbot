@@ -10,7 +10,6 @@ from time import perf_counter
 from typing import Any
 from uuid import UUID
 
-from agent_core.domain.errors import ArtifactSweepError
 from agent_core.domain.events import NewEvent
 from agent_core.domain.failures import log_failure
 from agent_core.domain.persistence import ClaimedRun
@@ -532,7 +531,7 @@ class MaintenanceWorker:
         if self._sweep_exports is not None:
             try:
                 await self._sweep_exports()
-            except ArtifactSweepError:
+            except Exception:
                 logger.exception("trajectory artifact sweep failed")
         if self._sweep_artifacts is not None:
             try:
