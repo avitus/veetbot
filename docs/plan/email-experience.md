@@ -1375,7 +1375,7 @@ Repeated same-state requests are idempotent. A stale source revision conflicts
 without changing state. Clients derive Handled from the existing
 `dismissed_revision == revision` projection, so new source material reopens it
 and the same state is visible on every device. This command changes no Gmail
-labels, importance feedback, reply-need judgment, or draft content.
+labels, importance feedback, reply-need judgment, or draft content. Its response is the thread as the collections show it, under the owner's surviving importance feedback.
 
 `POST /v1/email/threads/{id}/archive` accepts an expected source revision, a
 strict `archived` boolean, and an idempotency key. The server fixes the action

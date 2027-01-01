@@ -17,7 +17,8 @@ on what that refresh stored, with a restart before the end.
   selection;
 - handling names the revision the owner saw: a stale one is a conflict that
   handles nothing; a handled conversation leaves the priority selection,
-  stays in the Inbox, and returns with its importance when reopened;
+  stays in the Inbox, and returns with its importance when reopened; the
+  command's own answer carries the owner's judgment, as every list does;
 - a learning pause, the judgment and the handled state survive a restart;
 - a caller without `email.write` cannot judge, handle or pause, and another
   principal finds no such conversation.
@@ -128,6 +129,10 @@ async def test_a_refreshed_conversation_is_judged_handled_and_reopened_across_a_
         assert handled.json()["dismissed_revision"] == revision
         again = await _handle(client, thread_id, revision)
         assert again.status_code == 200, again.text
+        # Handling changes no importance feedback, and its answer says so: the
+        # conversation it returns is the one every list shows.
+        for answer in (handled, again):
+            assert (answer.json()["priority"], answer.json()["reason"]) == (1, EXPLANATION)
         counts = (await _view(client, "handled"))["collection_counts"]
         assert (counts["handled"], counts["inbox"], counts["priority"]) == (1, 1, 0)
         assert await _ids(client, "handled") == [thread_id]
@@ -185,6 +190,7 @@ async def test_a_refreshed_conversation_is_judged_handled_and_reopened_across_a_
         reopened = await _handle(client, thread_id, revision, handled=False)
         assert reopened.status_code == 200, reopened.text
         assert reopened.json()["dismissed_revision"] is None
+        assert (reopened.json()["priority"], reopened.json()["reason"]) == (1, EXPLANATION)
         assert await _ids(client, "handled") == []
         [important] = (await _view(client, "priority"))["items"]
         assert (important["id"], important["priority"], important["reason"]) == (
