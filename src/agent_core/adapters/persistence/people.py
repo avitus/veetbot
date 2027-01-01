@@ -1428,6 +1428,27 @@ class PostgresPeopleStore:
         ).scalar_one_or_none()
         return None if row is None else PEOPLE_RECORD.validate_python(row.payload)
 
+    async def _current(
+        self, principal: Principal, record_ids: Collection[UUID]
+    ) -> dict[UUID, PeopleRecord]:
+        """Read the current records that `get` would return at the restricted ceiling.
+
+        One statement computes the hidden-dependency closure once for every
+        requested record; a `get` per record recomputes it each time.
+        """
+        wanted = sorted(set(record_ids))
+        if not wanted:
+            return {}
+        await self._prepare_read()
+        rows = (
+            await self._session.execute(
+                self._query(principal, Sensitivity.RESTRICTED, None).where(
+                    PeopleRevisionRow.entity_id.in_(wanted)
+                )
+            )
+        ).scalars()
+        return {row.entity_id: PEOPLE_RECORD.validate_python(row.payload) for row in rows}
+
     async def _legacy_dreaming_digest(self, principal: Principal) -> str:
         rows = (
             await self._session.execute(
@@ -1557,13 +1578,10 @@ class PostgresPeopleStore:
         ).all()
         if len(keys) > 64:
             return None
-        result: list[PeopleRecord] = []
-        for key in keys:
-            visible = await self.get(principal, key, ceiling=Sensitivity.RESTRICTED)
-            if visible is None:
-                return None
-            result.append(visible)
-        return tuple(result)
+        visible = await self._current(principal, keys)
+        if len(visible) != len(keys):
+            return None
+        return tuple(visible[key] for key in keys)
 
     async def source_suppressed(self, principal: Principal, source_id: UUID) -> bool:
         if await self.is_erased(principal, source_id):
@@ -2065,25 +2083,24 @@ class PostgresPeopleStore:
         async with self.lock(owner):
             current = await self.get(owner, record.id, ceiling=Sensitivity.RESTRICTED)
             record = _validate(record, current, expected_revision)
-            for ref in record.support_ids:
-                if not isinstance(
-                    await self.get(owner, ref, ceiling=Sensitivity.RESTRICTED), PeopleSource
-                ):
-                    raise ConflictError("people source is missing or excluded")
-            for ref in referenced_people(record):
-                if not isinstance(
-                    await self.get(owner, ref, ceiling=Sensitivity.RESTRICTED), Person
-                ):
-                    raise ConflictError("people reference is missing")
-            for ref in referenced_organizations(record):
-                if not isinstance(
-                    await self.get(owner, ref, ceiling=Sensitivity.RESTRICTED),
-                    OrganizationReference,
-                ):
-                    raise ConflictError("organization reference is missing")
-            for ref in referenced_assignments(record):
-                if await self.get(owner, ref, ceiling=Sensitivity.RESTRICTED) is None:
-                    raise ConflictError("people assignment reference is missing")
+            links = (
+                (tuple(record.support_ids), "source"),
+                (tuple(referenced_people(record)), "person"),
+                (tuple(referenced_organizations(record)), "organization"),
+                (tuple(referenced_assignments(record)), "assignment"),
+            )
+            referenced = await self._current(owner, [ref for refs, _ in links for ref in refs])
+            # The first failing group decides the refusal, as in the in-memory store.
+            if not all(isinstance(referenced.get(ref), PeopleSource) for ref in links[0][0]):
+                raise ConflictError("people source is missing or excluded")
+            if not all(isinstance(referenced.get(ref), Person) for ref in links[1][0]):
+                raise ConflictError("people reference is missing")
+            if not all(
+                isinstance(referenced.get(ref), OrganizationReference) for ref in links[2][0]
+            ):
+                raise ConflictError("organization reference is missing")
+            if not all(ref in referenced for ref in links[3][0]):
+                raise ConflictError("people assignment reference is missing")
             old_beliefs, old_events = (
                 await affected_attribution(self._session, owner, [record.id])
                 if current is not None
@@ -2145,23 +2162,20 @@ class PostgresPeopleStore:
                 )
             )
             await self._session.flush()
-            for refs, role in (
-                (record.support_ids, "source"),
-                (referenced_people(record), "person"),
-                (referenced_organizations(record), "organization"),
-                (referenced_assignments(record), "assignment"),
-            ):
-                for ref in refs:
-                    await self._session.execute(
-                        pg_insert(PeopleLinkRow).values(
-                            tenant_id=owner.tenant_id,
-                            principal_id=owner.principal_id,
-                            entity_id=record.id,
-                            revision=record.revision,
-                            target_id=ref,
-                            role=role,
-                        )
-                    )
+            link_rows = [
+                {
+                    "tenant_id": owner.tenant_id,
+                    "principal_id": owner.principal_id,
+                    "entity_id": record.id,
+                    "revision": record.revision,
+                    "target_id": ref,
+                    "role": role,
+                }
+                for refs, role in links
+                for ref in refs
+            ]
+            if link_rows:
+                await self._session.execute(pg_insert(PeopleLinkRow).values(link_rows))
             await self._session.flush()
             new_beliefs, new_events = await footprint_targets(self._session, owner, [footprint])
             await advance_attribution_revisions(
