@@ -7,6 +7,7 @@ import json
 from collections.abc import Iterable, Iterator, Mapping
 from contextlib import suppress
 from dataclasses import dataclass
+from http.client import HTTPException
 from pathlib import Path
 from typing import Any, Protocol, cast
 from urllib.error import HTTPError, URLError
@@ -19,6 +20,9 @@ from . import __version__
 MAX_JSON_RESPONSE_BYTES = 2 * 1024 * 1024
 MAX_SSE_FRAME_BYTES = 1024 * 1024
 DOWNLOAD_CHUNK_BYTES = 64 * 1024
+# What a dropped, stalled or garbled connection raises. `HTTPException` is not
+# an `OSError`: a chunked response cut short is an `IncompleteRead`.
+_TRANSPORT_ERRORS = (OSError, TimeoutError, URLError, HTTPException)
 
 
 class ClientError(RuntimeError):
@@ -290,7 +294,7 @@ class ApiClient:
                 details=details if isinstance(details, dict) else None,
                 request_id=request_id if isinstance(request_id, str) else None,
             )
-        except (ProtocolError, OSError, TimeoutError, URLError):
+        except (ProtocolError, *_TRANSPORT_ERRORS):
             return ApiError(
                 status=error.code,
                 code=f"http_{error.code}",
@@ -302,11 +306,16 @@ class ApiClient:
             return self._opener.open(request, None, self.timeout_seconds)
         except HTTPError as exc:
             raise self._api_error(exc) from exc
-        except (OSError, TimeoutError, URLError) as exc:
+        except _TRANSPORT_ERRORS as exc:
             raise ConnectionFailureError(
                 f"could not connect to API at {self.base_url}; "
                 "verify the server is running and the URL is correct"
             ) from exc
+
+    def _interrupted(self) -> ConnectionFailureError:
+        return ConnectionFailureError(
+            f"connection to API at {self.base_url} was interrupted; retry the request"
+        )
 
     def _request_json(
         self,
@@ -333,7 +342,11 @@ class ApiClient:
             method=method,
         )
         with self._open(request) as response:
-            return _json_object(_read_limited(response), context="API response")
+            try:
+                payload = _read_limited(response)
+            except _TRANSPORT_ERRORS as exc:
+                raise self._interrupted() from exc
+        return _json_object(payload, context="API response")
 
     def health_ready(self) -> dict[str, object]:
         return self._request_json("GET", "/health/ready")
@@ -422,11 +435,20 @@ class ApiClient:
         written = 0
         try:
             with file, self._open(request) as response:
-                while chunk := response.read(DOWNLOAD_CHUNK_BYTES):
+                while True:
+                    try:
+                        chunk = response.read(DOWNLOAD_CHUNK_BYTES)
+                    except _TRANSPORT_ERRORS as exc:
+                        raise self._interrupted() from exc
+                    if not chunk:
+                        break
                     written += len(chunk)
                     if written > size:
                         raise ProtocolError("artifact content was larger than its metadata")
-                    file.write(chunk)
+                    try:
+                        file.write(chunk)
+                    except OSError as exc:
+                        raise ClientError(f"cannot write {target}: {exc.strerror or exc}") from exc
             if written != size:
                 raise ProtocolError("artifact content was shorter than its metadata")
         except BaseException:
@@ -446,7 +468,7 @@ class ApiClient:
         try:
             with self._open(request) as response:
                 yield from parse_sse(response)
-        except (ApiError, ProtocolError):
+        except ClientError:
             raise
-        except (OSError, TimeoutError, URLError) as exc:
+        except _TRANSPORT_ERRORS as exc:
             raise ConnectionFailureError("event stream was interrupted") from exc
