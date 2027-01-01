@@ -402,6 +402,8 @@ parity, confirmatory configuration binding and reviewed release evidence remain 
 Authorized on 2026-10-11 by [ADR-0178](../adr/0178-general-memory-recall.md),
 with twelve gates in the [design](../plan/general-memory-recall.md).
 The staged implementation is in progress; optional channels remain evidence-gated.
+All twelve gate checks are reviewed-release cases that run only with a complete
+release bundle (`VEETBOT_M33_GATE_INPUTS`); no passing run is recorded.
 
 The bounded owner trials had expired by 2026-11-02. On 2026-11-03 the owner
 directed that semantic recall be activated and stay on (ADR-0290), a standing
@@ -433,7 +435,8 @@ behind `AGENT_RECORDS_ENABLED`, off by default, and every gate's check is its
 test. It reached `main` with hosted CI and every review thread resolved in pull
 requests 186 (2026-10-23), 193 (2026-10-25) and 202 (2026-10-26), and runs in
 production. On December 22 the API, both workers and maintenance all had
-`AGENT_RECORDS_ENABLED=1`. Policy approval remains open.
+`AGENT_RECORDS_ENABLED=1`. Policy approval remains open: the revisit that
+ADR-0239 set for around 2026-12-22 is due, and no decision is recorded.
 
 - [ ] Owner: review the records approval tool_rules entry and regenerate formation evidence on the accepted policy version
 

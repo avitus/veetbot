@@ -478,8 +478,11 @@
 # thread resolved, and deploy-app, deploy-nginx and apple-testflight succeeded
 # on each merge. Dev is three commits ahead with ADR-0409 and ADR-0410. The
 # served release identity was not read. The registry is unchanged: 551
-# concrete checks and 91 placeholders. No milestone changes group and the
-# verified ceiling stays at 14.
+# concrete checks and 91 placeholders. In the Linux container 463 bound
+# gate checks outside the PostgreSQL, sandbox and native lanes passed (578
+# cases); the twelve Milestone 33 release checks stopped at setup without
+# their reviewed release bundle, as designed. No milestone changes group and
+# the verified ceiling stays at 14.
 schema_version: 1
 
 project:
@@ -3556,6 +3559,7 @@ milestones:
       - evals/observations/general-memory-recall/20261013-native-postgres-load/
       - evals/observations/general-memory-recall/20261013-confirmation-v1/
     limitations:
+      - The twelve gate checks are the reviewed-release cases in tests/gates/general_memory_recall_m33.py, which run only when selected with VEETBOT_M33_GATE_INPUTS naming a complete reviewed release bundle; on 2027-01-01 without one each stopped at setup, as designed, and no passing run is recorded
       - Seeded retrieval is not formation, answer-use or held-out release evidence
       - PostgreSQL development comparisons retain 100 original observations and 120 task-context variants; reader-planned search answers 16 of 20 but predates the type-hint repair and cannot certify release
       - The owner approved the exact 400-scenario corpus on 2026-10-13; its independence receipt is retained under evals/observations/general-memory-recall/20261013-corpus-review/
@@ -3638,6 +3642,15 @@ milestones:
     open_items:
       - 'Owner: review the records approval tool_rules entry and regenerate formation evidence on the accepted policy version'
     evidence:
+      - check: the approval-path revisit ADR-0239 set for around 2026-12-22
+        outcome: due_no_decision_recorded
+        detail: >-
+          ADR-0239's amendment of 2026-10-22 and owner-records.md defer the
+          approval path for untrusted-turn appends, a profile edit that
+          unbinds the formation release evidence until it is regenerated, to
+          a revisit around 2026-12-22. As of 2027-01-01 no decision is
+          recorded in the ADR, the design or this file, and the shipped
+          profile carries no records tool_rules entry.
       - check: Production records configuration on 2026-12-22
         outcome: enabled
         detail: >-
