@@ -932,7 +932,7 @@ sleep waits in real time, the system clock included, times it as above.
 `heartbeat` returning `False` rather than raising is deliberate in the event
 log spec, and this is where that pays off: the supervisor's handling of
 being fenced is to set a token and return, which is a statement, not an
-unwind through error paths that might themselves try to write.
+unwind through error paths that might themselves try to write. A renewal that raises because the database could not be reached is a missed heartbeat, not a lost lease: the run keeps working while the lease can still hold (two consecutive misses at the default third), and the next miss, or exhausted connections at once, abandons the attempt to the lease reaper.
 
 ### What happens when the heartbeat fails mid-model-call
 
