@@ -21,6 +21,39 @@ def profile_handle(url: str) -> str | None:
     return None
 
 
+def friday_follow_approval(text: str, answer: str) -> str | None:
+    """Candidate only. Admission verifies the scheduler and uninterrupted reply."""
+    if text.strip().casefold().rstrip(".! ") not in {"approve", "approved"}:
+        return None
+    heading = re.match(
+        r"^#{1,3} Friday follow recommendation\b[^\n\[]*\s*(?:### |\*\*[^\n\[]+ — )?"
+        rf"\[([^\]\n]+)\]\(https://x.com/({_HANDLE})/?\)",
+        answer.strip(),
+        re.IGNORECASE,
+    )
+    if not heading or answer.casefold().count("approve or deny") != 1:
+        return None
+    label, handle = heading[1].casefold(), heading[2].lower()
+    if _unique_profile(answer) != handle:
+        return None
+    targets = {f"@{handle}"}
+    if label not in targets:
+        suffix = f" (@{handle})"
+        name = label.removesuffix(suffix).strip()
+        if not name or not label.endswith(suffix):
+            return None
+        targets.update((name, name.split()[0]))
+    question = re.search(
+        r"^\**Approve or deny following ([^?,\n]+)"
+        r"(?:, subject to confirming you're not already following (?:him|her|them))?\?",
+        answer,
+        re.I | re.M,
+    )
+    if not question or question[1].casefold() not in targets:
+        return None
+    return handle
+
+
 def follow_request(text: str, previous_answer: str) -> str | None:
     """Only a complete affirmative command; never a substring in prose or a quote."""
     normalized = " ".join(text.lower().split()).rstrip(".! ")
@@ -38,6 +71,10 @@ def follow_request(text: str, previous_answer: str) -> str | None:
         "please follow them",
     }:
         return None
+    return _unique_profile(previous_answer)
+
+
+def _unique_profile(previous_answer: str) -> str | None:
     # Only complete profile links. Post permalinks, arbitrary @ mentions, and
     # user information inside a URL are not candidate identities.
     handles = {

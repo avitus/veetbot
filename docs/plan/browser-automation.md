@@ -2944,7 +2944,12 @@ their context for changed bindings even when permission scopes are unchanged.
 A complete affirmative request to follow one X handle records a server-resolved
 target on its owner message. Pronouns resolve only to one unique X profile URL
 in the latest assistant answer; quotes, negations, ambiguous or compound requests
-do not grant this specific consent. One matching owned account may be reused;
+do not grant this specific consent. A direct “Approve” or “Approved” reply to a
+scheduled Friday follow recommendation also identifies the target when the
+linked name and handle match the single approve-or-deny Follow question and
+there is one unique X profile. The latest user event must still be the scheduler
+seed for that answer. The owner reply supplies consent for one click.
+One matching owned account may be reused;
 multiple matches require selection. Missing access creates a durable preflight
 question. Connecting a READY X profile resolves that question and resumes the
 same run with fresh capability pins, without inventing another user message.

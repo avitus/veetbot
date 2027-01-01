@@ -10,7 +10,7 @@ from agent_core.application.browser_follow_consent import BrowserFollowConsentAu
 from agent_core.domain.agents import Principal
 from agent_core.domain.browser import BrowserAction, BrowserElementFacts, BrowserFieldKind
 from agent_core.domain.browser_classification import dispatch_constraint_coverage
-from agent_core.domain.browser_follow import follow_request
+from agent_core.domain.browser_follow import follow_request, friday_follow_approval
 from agent_core.domain.events import NewEvent
 from agent_core.domain.runs import Run
 from tests.contract.support import NOW
@@ -24,6 +24,38 @@ from tests.unit.test_browser_task_grant_authorizer import (
     proposed,
     run,
 )
+
+
+def test_friday_approval_with_handle_and_following_precondition() -> None:
+    answer = (
+        "## Friday follow recommendation — December 18\n\n"
+        "**Armin Ronacher — [@mitsuhiko](https://x.com/mitsuhiko)**\n"
+        "**Approve or deny following @mitsuhiko, subject to confirming "
+        "you're not already following him?**"
+    )
+    assert friday_follow_approval("Approved", answer) == "mitsuhiko"
+    assert friday_follow_approval("Approve", answer.replace("him?", "him and posting?")) is None
+
+
+def test_friday_approval_requires_one_consistent_profile_and_question() -> None:
+    answer = (
+        "## Friday follow recommendation — December 25\n\n"
+        "### [Armin Ronacher (@mitsuhiko)](https://x.com/mitsuhiko)\n"
+        "[Example](https://x.com/mitsuhiko/status/123)\n"
+        "**Approve or deny following Armin?** A brief reason will help."
+    )
+    assert friday_follow_approval("Approve", answer) == "mitsuhiko"
+    for reply in ("Deny", "Do not approve", "Approve and message him", '"Approve"', "Yes"):
+        assert friday_follow_approval(reply, answer) is None
+    for changed in (
+        answer.replace("@mitsuhiko", "@other"),
+        answer.replace("following Armin", "following Someone"),
+        answer.replace("Friday follow recommendation", "Other request"),
+        answer.replace("Approve or deny following", "Message"),
+        answer + "\nhttps://x.com/other",
+        answer + "\nApprove or deny following Someone?",
+    ):
+        assert friday_follow_approval("Approve", changed) is None
 
 
 @pytest.mark.parametrize(

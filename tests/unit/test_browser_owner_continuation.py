@@ -77,7 +77,27 @@ async def test_message_can_connect_existing_chat_and_replay_binding() -> None:
             assert stored.metadata["browser_profile_id"] == str(PROFILE_ID)
 
 
-async def test_follow_reply_reuses_matching_owned_website() -> None:
+@pytest.mark.parametrize(
+    ("answer", "reply", "actor"),
+    [
+        ("[Armin](https://x.com/mitsuhiko). Approve or deny?", "This is perfect. Follow him", None),
+        (
+            "## Friday follow recommendation: [Armin Ronacher (@mitsuhiko)](https://x.com/mitsuhiko)\n"
+            "**Approve or deny following Armin Ronacher?** A short reason will help.",
+            "Approve",
+            "scheduler",
+        ),
+        (
+            "## Friday follow recommendation: [Armin Ronacher (@mitsuhiko)](https://x.com/mitsuhiko)\n"
+            "**Approve or deny following Armin Ronacher?** A short reason will help.",
+            "Approve",
+            "principal",
+        ),
+    ],
+)
+async def test_follow_reply_reuses_matching_owned_website(
+    answer: str, reply: str, actor: str | None
+) -> None:
     from agent_core.bootstrap import build
     from agent_core.domain.events import NewEvent
     from agent_core.domain.messages import FakeModelScript, ScriptedTurn
@@ -104,10 +124,21 @@ async def test_follow_reply_reuses_matching_owned_website() -> None:
                     }
                 )
             )
+            scheduled_run = run().id if actor else None
+            if actor:
+                await uow.events.append(
+                    NewEvent(
+                        session_id=chat.id,
+                        run_id=scheduled_run,
+                        event_type="user.message.created",
+                        actor_type=actor,
+                        payload={"content": "Every Friday, recommend ONE person to follow on X."},
+                    )
+                )
             await uow.events.append(
                 NewEvent(
                     session_id=chat.id,
-                    run_id=None,
+                    run_id=scheduled_run,
                     event_type="assistant.message.completed",
                     actor_type="runtime",
                     payload={
@@ -116,7 +147,7 @@ async def test_follow_reply_reuses_matching_owned_website() -> None:
                             "content": [
                                 {
                                     "kind": "text",
-                                    "text": "[Armin](https://x.com/mitsuhiko). Approve or deny?",
+                                    "text": answer,
                                 }
                             ],
                         }
@@ -126,12 +157,19 @@ async def test_follow_reply_reuses_matching_owned_website() -> None:
         await composition.services.runs.submit(
             composition.principal,
             chat.id,
-            [TextContentBlock(text="This is perfect. Follow him")],
+            [TextContentBlock(text=reply)],
             "follow",
             None,
         )
         stored = await composition.services.sessions.get(composition.principal, chat.id)
-        assert stored.metadata.get("browser_profile_id") == str(PROFILE)
+        expected = None if actor == "principal" else str(PROFILE)
+        assert stored.metadata.get("browser_profile_id") == expected
+        async with composition.uow_factory() as uow:
+            seed = await uow.events.latest_before(
+                chat.id, (1 << 63) - 1, "user.message.created", composition.principal
+            )
+            assert seed is not None
+            assert seed.payload.get("browser_follow_target") == ("mitsuhiko" if expected else None)
 
 
 async def test_missing_profile_waits_then_connection_resumes_same_run() -> None:
