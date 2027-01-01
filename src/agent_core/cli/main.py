@@ -1514,7 +1514,7 @@ def memory_review(
         )
     try:
         row = asyncio.run(_memory_review(belief_id, outcome.value, replacement))
-    except (ConfigurationError, NotFoundError) as exc:
+    except (ConfigurationError, ConflictError, NotFoundError) as exc:
         typer.echo(str(exc), err=True)
         raise typer.Exit(1) from exc
     typer.echo(row.model_dump_json())
