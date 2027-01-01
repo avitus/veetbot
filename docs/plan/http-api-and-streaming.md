@@ -1585,7 +1585,7 @@ principal's tenant is `not_found` with status 404, delivered as a
 normal JSON error response before any SSE framing begins. Once framing
 has begun the status is already `200` and cannot be revised, so every
 check that can fail — authentication, scope, tenancy, existence —
-happens before the first byte of the stream.
+happens before the first byte of the stream. A `Last-Event-ID` that is not a non-negative integer within the 64-bit range of an event sequence is `malformed_request` for the same reason.
 
 A client can also leave at any moment, and the stream gives back what it
 holds when it does. Each stream owns one dedicated PostgreSQL `LISTEN`

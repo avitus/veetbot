@@ -121,7 +121,7 @@ class RequestBoundaryMiddleware:
                 await _boundary_error(
                     send,
                     request_id,
-                    "authentication_failed",
+                    "authentication_error",
                     401,
                     "Authentication failed.",
                     headers=[(b"www-authenticate", b"Bearer")],
