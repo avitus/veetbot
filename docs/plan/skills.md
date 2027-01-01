@@ -171,7 +171,8 @@ agent skill install ~/my-skills/weekly-review --enable
 This requires `skill.write`. Without `--enable`, the command installs the
 package and preserves your current selection. With it, new general chats on
 every client connected to this deployment can select the skill, subject to the
-catalog limits below. Existing chats keep their pins.
+catalog limits below. Existing chats keep their pins. The selection is stored in a
+third table, `chat_skills (tenant_id, principal_id, name, position)`; it holds no package content.
 
 After pulling from Git, rerun the command to import your edits. It reports the
 name, manifest version, revision and owner enablement as JSON. Identical contents
@@ -314,6 +315,7 @@ class SkillSource(str, Enum):
     OPERATOR = "operator"    # installed by a tenant operator
     AGENT = "agent"          # written by skill_manage
     MCP = "mcp"              # a server prompt, seen at session open
+    MANAGED = "managed"      # a server-managed folder package (ADR-0361)
 
 
 class SkillStatus(str, Enum):
@@ -395,8 +397,8 @@ cover every file a run could have read.
 `trust` is derived from `source` at install and stored, rather than
 computed at load. The mapping is two lines and it is the whole of
 `tool-system.md`'s "untrusted unless it is ours" rule:
-`BUILTIN` and `OPERATOR` become `TRUSTED_CONFIGURATION`, `AGENT` and
-`MCP` become `EXTERNAL_UNTRUSTED`. It is stored because a trust label
+`BUILTIN` and `OPERATOR` become `TRUSTED_CONFIGURATION`; `AGENT`, `MCP` and
+`MANAGED` become `EXTERNAL_UNTRUSTED`. It is stored because a trust label
 that is recomputed is a trust label that can be recomputed
 differently after a code change, and every event that referenced the
 old value silently becomes wrong.
@@ -707,7 +709,7 @@ The budget table gains two rows:
 | A | Skill catalog | 20 skills / 1,500 tokens | No | Only at an epoch boundary |
 | B | Skill bodies | 2 loaded / 6,000 tokens | No | Never — the load fails instead |
 
-**The prefix ceiling moves from 13,500 to 15,000 tokens.** The
+**The prefix ceiling moves from 13,500 to 15,000 tokens (26,500 today).** The
 ceiling is the sum of the Region A classes, not an independent
 number, so adding a class raises it; nothing about the failure
 behaviour changes, and a plan that exceeds the new ceiling still

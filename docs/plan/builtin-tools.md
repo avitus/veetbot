@@ -127,7 +127,7 @@ Eight is the number of tools *this document* designs. It is not the
 number of tools the model can call, and the gap is wide enough to
 state here rather than leave a reader to assemble.
 
-Fifty more model-callable tools are declared at build time by other
+Fifty-six more model-callable tools are declared at build time by other
 specifications:
 
 ```text
@@ -140,6 +140,10 @@ skill.load                    control     skills
 tool.call                     control     tool-system
 artifact.read_capture         capability  tool-system
 artifact.delete               capability  sandbox-isolation
+artifact.list                 capability  sandbox-isolation
+artifact.read                 capability  sandbox-isolation
+artifact.reuse                capability  sandbox-isolation
+artifact.attach               capability  sandbox-isolation
 skill.manage                  capability  skills
 memory.remember               capability  memory-formation
 memory.learn                  capability  memory-formation
@@ -174,6 +178,8 @@ records.append                capability  owner-records
 records.query                 capability  owner-records
 records.delete                capability  owner-records
 records.import                capability  owner-records
+records.read_table            capability  owner-records
+records.write_table           capability  owner-records
 cockpit.read                  capability  cockpit
 cockpit.check                 capability  cockpit
 cockpit.widget.write          capability  cockpit
@@ -185,8 +191,8 @@ job.manage                    capability  cockpit
 job.run                       capability  cockpit
 ```
 
-Sixty-eight model-callable builtin tools in total: the original roster of
-eight, the fifty above, the two media-generation tools in ADR-0140, the
+Seventy-four model-callable builtin tools in total: the original roster of
+eight, the fifty-six above, the two media-generation tools in ADR-0140, the
 five from ADR-0281, [listed below](#platform-diagnostics-and-code-tools), the
 two [offline artifact tools](#offline-artifact-tools-adr-0330) of ADR-0330,
 and [`sandbox.run_code`](#code-mode-tool-adr-0342) (ADR-0342).
@@ -194,7 +200,11 @@ ADR-0261 added `artifact.read_capture`, which
 [tool-system.md](tool-system.md#reading-a-capture-in-sections-adr-0261)
 declares and classifies, and ADR-0277 added `artifact.delete`, which
 [sandbox-isolation.md](sandbox-isolation.md#owner-requested-deletion-adr-0277)
-declares and classifies.
+declares and classifies. ADR-0408 added the four stored-file tools
+`artifact.list`, `artifact.read`, `artifact.reuse` and `artifact.attach`
+([sandbox-isolation.md](sandbox-isolation.md#reusing-generated-files-adr-0408)),
+and ADR-0374 the two project-table tools `records.read_table` and
+`records.write_table` ([owner-records.md](owner-records.md#project-catalogs)).
 Tools a paired device contributes are not builtins: they
 register in the reserved `device` domain when the device attaches. The rule
 that keeps both numbers right is
@@ -209,7 +219,7 @@ subject document of their own.
 Two consequences follow, and both read wrong if they are not said.
 
 **The classification table below is complete for the eight and for
-nothing else.** Of the other fifty, `artifact.read_capture`, `artifact.delete`, `skill.manage`, `web.search`,
+nothing else.** Of the other fifty-six, `artifact.read_capture`, `artifact.delete`, the four stored-file tools, the two project-table tools, `skill.manage`, `web.search`,
 `web.fetch`, `web.fetch_json`, `web.inspect_image`, the four `browser.*` tools, the six `schedule.*` tools, the
 seven `cockpit.*` tools, and the two `job.*` tools are fully classified in their subject specifications, and the four `email.*`,
 three `people.*`, and six `records.*` tools in this document's Milestone 26,
@@ -229,26 +239,26 @@ with it, in the document that owns it.
 
 **The registration check below runs over the registry, not over this
 roster.** Its subject is every builtin the composition root registers, and
-that is a function of the deployment. Twenty-three identities are always
+that is a function of the deployment. Twenty-seven identities are always
 registered: `math.calculate`, `conversation.ask_user`, `system.current_time`,
 the three `workspace.*` tools, `demo.external_write`, `sandbox.run_command`,
-`artifact.export`, `artifact.build`, `artifact.read_guide`, `artifact.read_capture`, `artifact.delete`, `context.update_working_state`, the four `memory.*` tools,
-`skill.load`, `tool.call`, `run.inspect`, and the two `knowledge.*` tools. The other forty-five register only
+`artifact.export`, `artifact.build`, `artifact.read_guide`, `artifact.read_capture`, `artifact.delete`, the four stored-file tools, `context.update_working_state`, the four `memory.*` tools,
+`skill.load`, `tool.call`, `run.inspect`, and the two `knowledge.*` tools. The other forty-seven register only
 with their flag or provider: `sandbox.run_code` with `AGENT_CODE_MODE_ENABLED=1`, `skill.manage` with skill authoring, the four
 `web.*` and four `browser.*` tools with their providers, `delegate.run` with
 `AGENT_DELEGATION_ENABLED`, the six `schedule.*` tools with the schedule API
 and worker, the three `people.*` tools with People, `email.context` and
 `email.feedback` with Email mode, and `email.subscriptions` and
 `email.unsubscribe` with email unsubscribe, the six `records.*` tools with
-`AGENT_RECORDS_ENABLED=1`, the five other `cockpit.*` tools with
+`AGENT_RECORDS_ENABLED=1` (and the two project-table tools with them on PostgreSQL), the five other `cockpit.*` tools with
 `AGENT_COCKPIT_ENABLED=1`, `job.manage` and `job.run` with `AGENT_JOBS_ENABLED=1`,
 `cockpit.prepare` and `cockpit.install` with Cockpit, jobs and both scheduling roles,
 `code.read`, `code.draft` and `code.test` with
 `AGENT_CODE_TOOLS_ENABLED=1`, `code.propose` with `AGENT_CODE_PROPOSALS_ENABLED=1`, and
-`image.generate` and `video.generate` with the TensorScale credential. Historical versions of
-`memory.remember`, `skill.load`, `artifact.export`, `schedule.list`, `image.generate`,
-`video.generate`, `delegate.run`, and `people.history` (ADR-0126) register
-beside their current versions, and step 6 validates every registered version.
+`image.generate` and `video.generate` with the TensorScale credential. Earlier versions of
+some tools, `memory.remember`, `artifact.export` and `schedule.list` among them, register
+beside their current versions, and step 6 validates every registered version; ADR-0266 retired
+those of `skill.load`, `image.generate`, `video.generate`, `delegate.run` and `people.history`.
 [tool-system.md](tool-system.md) deferred `delegate.run` with the
 general-purpose-subagent extension, and Milestone 13 supplied it:
 [subagents-and-delegation.md](subagents-and-delegation.md) is its checked-in
@@ -322,7 +332,7 @@ consumes the usual model and tool budgets.
 ## The classification table
 
 Every field of the completed `ToolSpec`, for all eight of the roster —
-the ten tools above are their own documents' to classify. The table is
+the other tools above are their own documents' to classify. The table is
 split across four fences for width, not for meaning; together they are
 one row per tool.
 
@@ -443,7 +453,7 @@ otherwise have to guess whether they were considered.
 
 ### Versioning
 
-Every builtin registers at `version = "1.0.0"` and versions
+Every builtin first registers at `version = "1.0.0"` and versions
 independently. The version is serialized into the byte-stable prefix
 along with the rest of the tool definition, which means a version bump
 invalidates every provider-side prefix cache for every session that had
@@ -614,7 +624,7 @@ The rule has two branches:
     the decimal point itself if nothing follows it. `17 * 23` renders
     as `391`, not `3.91E+2`. `1/4` renders as `0.25`, not
     `0.250000...`.
-2.  **Otherwise**, render with `to_sci_string`, giving one digit before
+2.  **Otherwise**, render with `format(value, "E")`, giving one digit before
     the point and an explicit exponent.
 
 The band is where positional notation stays readable. Outside it,
@@ -1736,9 +1746,9 @@ These fail the build.
     diagnosis, the message carries the remedy and the supported set,
     and neither carries the input. The table keeps its invariant.
 8.  **The roster reads as the corpus's tool census and is not.** Eight
-    is the original roster; sixty-eight model-callable builtin tools
-    are declared at build time across the corpus, and fifty of them
-    belong to other specifications. Resolved by naming those fifty here,
+    is the original roster; seventy-four model-callable builtin tools
+    are declared at build time across the corpus, and fifty-six of them
+    belong to other specifications. Resolved by naming those here,
     together with the rule that keeps the roster's count correct —
     [knowledge-documents.md](knowledge-documents.md)'s, which had
     written it down in the one place a reader of the roster would not
@@ -1909,9 +1919,9 @@ These fail the build.
     it registered means a production registry contains a tool that
     does nothing, which is either honest or confusing depending on who
     is reading the catalog.
-9.  **Whether the ten non-roster tools should be classified here.**
+9.  **Whether the non-roster tools should be classified here.**
     This document says no: a classification belongs beside the design
-    that justifies it, and pulling ten rows in would make the word
+    that justifies it, and pulling their rows in would make the word
     roster mean two things. The argument for yes is that registration
     validates one set and a reviewer checking the 9.2 matrix against
     reality would have one table to read rather than six. Reversal
@@ -1955,8 +1965,8 @@ can remove one source without deleting another account's context.
 and exist only with `AGENT_PEOPLE_ENABLED=1`. Their closed JSON schemas expose
 all execution bounds. The exception is a `people.history@1.1.0` source read
 (ADR-0126). It also requires `email.read`, and it returns the retained original
-email at external-untrusted trust. Chats pinned to 1.0.0 keep the first
-contract. People context shares the ordinary recall budget and
+email at external-untrusted trust. Version 1.0.0 is retired (ADR-0266).
+People context shares the ordinary recall budget and
 cannot grant permission to send a message or change an email recipient.
 The governed `memory.remember` surface adds explicit person references only
 while People is enabled; old pinned catalogs retain their prior contract.

@@ -446,7 +446,7 @@ reason code.
 
 ## Retrieval and uncertainty
 
-Retrieval policy becomes `retrieval@3`. Ranking's age term uses
+Retrieval policy becomes `retrieval@3` (base `retrieval@4` and live `retrieval@8` today). Ranking's age term uses
 `last_evidence_at`; usage contributes only through utility. Rendering exposes
 derivation and uncertainty without adding raw scores:
 

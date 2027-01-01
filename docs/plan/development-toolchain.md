@@ -218,8 +218,8 @@ db-up       docker compose up -d postgres && wait-for-healthy
 migrate     uv run alembic upgrade head
 ```
 
-Twelve targets exist that Section 21 does not list, because CI needs them
-and rule 3 above says CI may not invent commands:
+Fourteen targets exist that Section 21 does not list: twelve because CI needs
+them and rule 3 above says CI may not invent commands, and two local ones:
 
 ```text
 target            runs
@@ -235,7 +235,7 @@ test-integration  pytest -m "integration and not sandbox
 test-live         three provider smokes and five synthetic recall decisions
 test-live-replay  five private local replays with the original captures
 test-people-load  controlled People benchmark on disposable PostgreSQL
-docs              mkdocs build --strict
+docs              mkdocs build --strict, then the Pandoc single file
 website-install   validated local reuse or npm ci; always npm ci in CI
 test-website      website-install, static export tests, and lint
 cockpit-install   the same installer for the cockpit/ workspace
@@ -243,7 +243,7 @@ test-cockpit      cockpit-install, Chromium and WebKit, kit, builder
                   and realm tests, then ESLint and tsc
 ```
 
-Twenty-two more serve checks, CI steps, or operators; the Apple lanes and
+Twenty-three more serve checks, CI steps, or operators; the Apple lanes and
 `env-pull` are described below. `docs-check` runs
 `scripts/check_docs.py` and `test-deploy` the release, rollback, and Nginx
 deployment script tests; both are inside `make check` and CI's static job,
@@ -823,7 +823,7 @@ selected capture directory read-only.
 Three workflow-level facts complete the definition:
 
 1.  **Triggers.** The `verify` workflow runs jobs 1 through 3 plus the additional
-    sandbox, Apple, public-site and browser-image jobs 5, 6, 9 and 10. It
+    sandbox, Apple, public-site, browser-image and browser jobs 5, 6 and 9 to 11. It
     starts by itself only
     on `main`: the condition reads the pipeline's branch, not what created the
     pipeline, so a push and a requested pipeline both run it there. On every
@@ -1074,13 +1074,13 @@ corpus, and a single self-contained HTML file listed in
 current milestone, the engineering plan, and the changelog, plus the
 deployment runbook, the client guide and the three delivery ADRs they
 cite — and that is deliberate rather than an oversight. The first four
-are the documents that are read start to finish. The forty-two
-specifications, the milestone map, the readiness review, and the two
-hundred and sixty-two ADRs are reference material reached by
+are the documents that are read start to finish. The forty-three
+specifications, the milestone map, the readiness review, and the more
+than four hundred ADRs are reference material reached by
 cross-reference, and the site is where cross-references work.
 
 Widening the manifest is not free, and the reason is worth recording
-because it will be proposed again. Concatenating fifty
+because it will be proposed again. Concatenating hundreds of
 documents into one file collapses their heading namespaces. The
 headings `Decisions`, `Context`, and `Open questions for review`
 appear in almost every one of them, and the anchor generator would
@@ -1097,8 +1097,8 @@ done badly.
     acceptance criterion is "CI executes `make check`."
     [evaluation-harness.md](evaluation-harness.md) specifies four jobs,
     one needing PostgreSQL and one needing credentials. Resolved by
-    partition: `make check` is jobs 1 and 2, CI runs `make check`'s
-    two halves as separate jobs and then the two that need resources.
+    partition: `make check` is jobs 1 and 2 (and now 9 and 11), CI runs
+    those as separate jobs and then the ones that need resources.
     Both statements are true afterward and neither was weakened.
 2.  **`make test` cannot be inside `make check`.** Section 21 requires
     both targets, and Section 24 requires `make check` to succeed as a

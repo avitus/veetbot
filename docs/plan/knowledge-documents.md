@@ -129,7 +129,7 @@ list and delete routes do not add an upload surface; ADR-0120 later adds a chat
 attachment upload, which reaches knowledge only through the owner-sent path below
 and never through a knowledge route. Not a thirteenth CLI
 noun either. Subject specifications declare their own tools — `memory.search`,
-`skill.load`, and `skill_manage` are all outside the builtin roster's eight — so this
+`skill.load`, and `skill.manage` are all outside the builtin roster's eight — so this
 costs `builtin-tools.md` nothing, and the roster's count is unchanged.
 
 Ingestion is seven ordered steps in one transaction. Each refuses rather than warns,
@@ -809,7 +809,7 @@ That is eight case gates, three property gates, and two corpus gates.
    lift. Built under ADR-0289 with gate 13 as the measurement; activated under
    ADR-0290 on the arm's own OpenAI provider after the local encoder measured no
    lift; off by default in a fresh deployment.
-7. **Later extractors.** PDF, HTML, and DOCX as `Extractor` adapters, each re-running
+7. **Later extractors.** PDF (shipped, ADR-0120), then HTML and DOCX as `Extractor` adapters, each re-running
    ingestion over already-stored sources rather than asking for re-upload.
 
 ## Decisions

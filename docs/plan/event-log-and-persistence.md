@@ -605,7 +605,7 @@ model response and every tool call, and each stores the full conversation, which
 is superlinear in run length. It also states the fix. This pins it.
 
 **A checkpoint is a delta against a base.** Full snapshots are written at run
-start, at every compaction boundary, and at terminal status. Every other
+start, every eighth version, every compaction or suspension, and at terminal status. Every other
 checkpoint stores the changes since the previous checkpoint. Reconstruction
 walks back to the nearest full snapshot and applies deltas forward; the walk is
 bounded because compaction forces a full snapshot.
@@ -830,9 +830,9 @@ runs
       ('COMPLETED','FAILED','CANCELLED')    -- 27.5 single active run
 
 idempotency_keys                            -- M2 "Idempotency records"
-  key             TEXT PRIMARY KEY          -- Section 16 Idempotency-Key
-  tenant_id       UUID NOT NULL
-  principal_id    UUID NOT NULL
+  key             TEXT NOT NULL             -- Section 16 Idempotency-Key
+  tenant_id       TEXT NOT NULL             -- PRIMARY KEY (tenant_id,
+  principal_id    TEXT NOT NULL             --   principal_id, key)
   request_hash    TEXT NOT NULL
   run_id          UUID NOT NULL
   created_at      TIMESTAMPTZ NOT NULL
@@ -852,16 +852,16 @@ derived_event_keys
   created_at      TIMESTAMPTZ NOT NULL
 
 export_consent                             -- Section 31.3, per principal
-  tenant_id       UUID NOT NULL
-  principal_id    UUID NOT NULL
+  tenant_id       TEXT NOT NULL
+  principal_id    TEXT NOT NULL
   granted_at      TIMESTAMPTZ NOT NULL
   withdrawn_at    TIMESTAMPTZ NULL
   PRIMARY KEY (tenant_id, principal_id)
 
 trajectory_exports                         -- one row per exported run
   export_id       UUID PRIMARY KEY
-  tenant_id       UUID NOT NULL
-  principal_id    UUID NOT NULL            -- denormalized from session
+  tenant_id       TEXT NOT NULL
+  principal_id    TEXT NOT NULL            -- denormalized from session
   run_id          UUID NOT NULL
   artifact_id     UUID NOT NULL
   builder_version TEXT NOT NULL
@@ -992,10 +992,10 @@ what gets committed. Every generated revision is read and edited before
 it is reviewed, because autogenerate does not see:
 
 1. Server defaults and the backfill an existing row needs.
-2. Partial and conditional indexes. This document requires three of
-   them — the queued-run index, the single-active-run unique index, and
-   the events commit-order index — and a generated migration will
-   produce the unfiltered form of at least the first two.
+2. Partial and conditional indexes. This document requires two of
+   them — the queued-run index and the single-active-run unique index;
+   the events table needs no commit-order index — and a generated
+   migration will produce the unfiltered form of both.
 3. Enum value additions, which PostgreSQL applies with `ALTER TYPE ...
    ADD VALUE` and which cannot run inside a transaction block.
 4. Anything about data.

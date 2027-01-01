@@ -200,7 +200,7 @@ In one unit of work, `DelegationMaterializer` does the following:
    ordinary queue.
 5. Appends the seed `user.message.created` carrying the brief as enveloped
    data — objective, success condition, and inline context wrapped exactly as
-   the review child wraps its transcript — and sets the session's seed event
+   the review child wraps its transcript — and sets the child run's seed event
    sequence.
 6. Appends `run.queued` with `parent_run_id`, `run_kind`, and `delegation_id`,
    and seeds the child's checkpoint through the injected checkpoint seeder.
@@ -226,13 +226,13 @@ recall class, never the parent's conversation.
 ## Suspension and join
 
 No new run status. The parent's step ends when the pipeline raises a
-`ChildRunRequired` outcome; the loop and the executor produce
+`ChildRunRequiredError`; the loop and the executor produce
 `RunOutcome(SUSPENDED)` with `Suspension(kind = CHILD_RUN, invocation_id,
 child_run_ids)`, the executor writes `WAITING_FOR_APPROVAL` and the
 `run.waiting_for_approval` event whose payload carries the suspension kind and
 child identifiers, and releases the lease exactly once, as
 runtime-loop.md:1134-1164 specifies for all three suspension kinds. The single
-terminal writer's finalize path, which today treats every non-user suspension
+terminal writer's finalize path, which once treated every non-user suspension
 as an approval, branches on the kind: a `CHILD_RUN` suspension appends no
 `approval.requested` and enqueues no Milestone 12 notification.
 
@@ -255,7 +255,7 @@ class ChildOutcome(BaseModel):
     status: RunStatus               # COMPLETED | FAILED | CANCELLED
     summary: str | None             # the child's final message, bounded
     artifact_refs: list[UUID]
-    usage: UsageSummary
+    usage: RunUsage
     failure_reason: str | None
 ```
 
@@ -410,9 +410,9 @@ class Delegation(BaseModel):
     parent_session_id: UUID
     invocation_id: UUID
     depth: int
-    brief: DelegationBrief
-    derived_limits: RunLimits
-    granted_scopes: frozenset[str]
+    request: DelegationRequest      # every brief of the call
+    derived_limits: list[RunLimits]       # one entry per brief
+    granted_scopes: list[frozenset[str]]  # one entry per brief
     status: DelegationStatus
     children: list[DelegationChild]
     result: DelegationResult | None
@@ -524,7 +524,7 @@ before the flag may be turned on for a tenant:
    real long-research trajectory that a single agent failed, diagnosed as one
    of the gate's five causes; its single-agent baseline is scored first, and
    the delegating re-run is scored as the milestone's exit evidence. The
-   scenario's milestone bound, currently ten, moves to thirteen.
+   scenario's milestone bound moved from ten to thirteen.
 2. **A deterministic two-arm case.** Case 32 uses the `arms` and `delta` form
    cases 27 and 31 established (evaluation-harness.md:512-562): the first arm
    runs without `delegate.run` and is scripted to fail, the second runs with

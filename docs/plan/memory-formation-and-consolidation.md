@@ -171,7 +171,7 @@ symptom are independently correctable beliefs with semantic subjects rather than
 one generic hobby or user bucket. Physical symptoms are sensitive and flagged for
 review. The deterministic extractor has a separate 256-proposal scan ceiling
 for resource safety. The governed service, not the extractor, applies the smaller
-twelve-candidate commit ceiling and records the number the extractor returned plus
+twelve-candidate commit ceiling (thirty-two under `formation@9` and `formation@11`) and records the number the extractor returned plus
 every proposal it rejected, including overflow. The `rejected` audit count also
 includes candidates that are idempotent same-source replays: they are safe no-op
 outcomes, but counting them makes every proposed candidate reconcile to a terminal
@@ -547,7 +547,7 @@ New relationships between beliefs: `conflicts_with`, `supersedes`.
 ## Ports and runtime placement
 
 - **`MemoryStore` port**: `get`, `query`, `upsert_belief`, `reinforce`,
-  `supersede`, `list`, `edit`, `delete`, `reject`,
+  `supersede`, `list_memories`, `edit`, `delete`, `reject`,
   `outstanding_rejections`, `record_consolidation`, and principal-scoped
   consolidation listing. Backends: Postgres (FTS + normalized belief tables)
   first; an external provider (e.g. Honcho) later, behind the same port
@@ -690,7 +690,10 @@ passes startup validation. The balanced OpenAI `gpt-5.6-sol` and default-policy
 tuple has reviewed passing `formation@10` evidence from the checked-in 25-case
 corpus, gathered on a populated store, so `auto` activates provider assistance
 for exactly that tuple, preferring `formation@9` where its comparative evidence
-also matches, and stays on deterministic `formation@7` for every other one. The
+also matches, and stays on deterministic `formation@7` for every other one.
+Since ADR-0101 that search runs only with People disabled or a legacy policy pinned:
+with People enabled and no pin, startup selects `formation@11` without an artifact
+([adaptive-memory-distillation.md](adaptive-memory-distillation.md)). The
 frozen `formation@8` artifact for that tuple was withdrawn under ADR-0086, as the
 superseded `formation@4` artifact was deleted before it, because a stale or
 duplicate artifact would leave the activated policy version wrong or ambiguous.
@@ -767,8 +770,8 @@ the same service gates. Provider-assisted consolidations and beliefs record
 `formation@8`, or `formation@10` under the repaired budget and related-belief
 view that adaptive-memory-distillation.md specifies and ADR-0086 records; the
 frozen `formation@8` budget above is the reason production formed almost
-nothing from populated stores, and its artifact is withdrawn. The default
-deterministic path records `formation@7`. The
+nothing from populated stores, and its artifact is withdrawn. The deterministic
+path records `formation@7`; the People default records `formation@11`. The
 activation decision is recorded in ADR-0057, and the retry, diagnosis, replay,
 and policy-version correction is recorded in ADR-0068. Admitting working-state
 established facts as `AFFIRMED` candidates advanced those versions from
