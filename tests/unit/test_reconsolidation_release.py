@@ -2,7 +2,7 @@
 
 from collections.abc import Callable
 from pathlib import Path
-from typing import Any, Literal, cast
+from typing import Any
 
 import pytest
 
@@ -44,7 +44,7 @@ def certificate() -> ReconsolidationEvidence:
         upstream_corpus_sha256="c" * 64,
         quality=tuple(
             ReconsolidationQuality(
-                split=cast(Literal["development", "holdout"], split),
+                split=split,
                 false_merges=0,
                 lost_facts=0,
                 boundary_failures=0,

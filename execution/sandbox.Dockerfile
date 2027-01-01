@@ -5,7 +5,7 @@ FROM python:3.12-slim-bookworm@sha256:935c3c5b12357a7e10caa9c1e6ca5692344d97cf22
 RUN apt-get update && apt-get install -y --no-install-recommends graphviz fonts-dejavu-core tini \
     && rm -rf /var/lib/apt/lists/*
 COPY execution/visualization-requirements.txt /opt/agent/visualization-requirements.txt
-RUN python -m pip install --no-cache-dir pip==26.3 \
+RUN python -m pip install --no-cache-dir pip==26.3.1 \
     && pip install --no-cache-dir --require-hashes --only-binary=:all: \
     -r /opt/agent/visualization-requirements.txt
 

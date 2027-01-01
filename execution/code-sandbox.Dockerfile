@@ -18,7 +18,7 @@ COPY --from=node_runtime /usr/local/lib/node_modules/npm /opt/code-sandbox/npm
 # Layer order bounds disk usage on the release host: these change only with the
 # lock files, so every release image shares them.
 COPY pyproject.toml uv.lock /opt/code-sandbox/project/
-RUN python -m pip install --no-cache-dir pip==26.3 uv==0.13.9 \
+RUN python -m pip install --no-cache-dir pip==26.3.1 uv==0.13.9 \
     && cd /opt/code-sandbox/project \
     && UV_PROJECT_ENVIRONMENT=/opt/code-sandbox/venv UV_PYTHON_DOWNLOADS=never \
         uv sync --frozen --no-install-project --no-default-groups \
