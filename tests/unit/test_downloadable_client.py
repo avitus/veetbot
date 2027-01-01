@@ -7,18 +7,20 @@ import io
 import json
 import subprocess
 import sys
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from email.message import Message
 from pathlib import Path
 from typing import Any, cast
 from urllib.error import HTTPError, URLError
 from urllib.request import Request
+from uuid import UUID
 
 import pytest
 
 from client.veetbot_client import __main__ as client_main
 from client.veetbot_client import __version__
 from client.veetbot_client.api import (
+    MAX_JSON_RESPONSE_BYTES,
     MAX_SSE_FRAME_BYTES,
     ApiClient,
     ApiError,
@@ -731,3 +733,976 @@ def test_interactive_download_command_saves_the_named_artifact(tmp_path: Path) -
     assert api.downloads == [("artifact-1", None), ("artifact-2", tmp_path)]
     assert f"Saved {tmp_path / 'report.txt'}" in stdout.getvalue()
     assert "/download <artifact-id> [path]" in stdout.getvalue()
+
+
+# --- Configuration and request building ---------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "base_url",
+    [
+        "agent.example",
+        "ftp://agent.example",
+        "file:///etc/hosts",
+        "https://",
+        "https://operator@agent.example",
+        "https://agent.example/?tenant=a",
+        "https://agent.example/#fragment",
+    ],
+)
+def test_api_client_refuses_a_malformed_or_ambiguous_api_url(base_url: str) -> None:
+    with pytest.raises(ConfigurationError, match="API URL must"):
+        ApiClient(base_url)
+
+
+@pytest.mark.parametrize("timeout_seconds", [0.0, 15.0])
+def test_api_client_refuses_a_timeout_the_stream_heartbeat_cannot_satisfy(
+    timeout_seconds: float,
+) -> None:
+    with pytest.raises(ConfigurationError, match="15-second heartbeat"):
+        ApiClient("https://agent.example", timeout_seconds=timeout_seconds)
+
+
+@pytest.mark.parametrize(
+    "base_url",
+    [
+        "http://localhost:8000",
+        "http://127.0.0.1:8000",
+        "http://127.8.8.8:8000",
+        "http://[::1]:8000",
+        "https://agent.example",
+    ],
+)
+def test_api_client_accepts_a_token_over_tls_or_loopback(base_url: str) -> None:
+    assert ApiClient(base_url, token=OPAQUE_AUTH_VALUE).has_token
+
+
+@pytest.mark.parametrize(
+    "base_url",
+    [
+        "http://agent.example",
+        "http://127.0.0.1.agent.example",
+        "http://localhost.agent.example",
+        "http://192.168.1.20:8000",
+        "http://[2001:db8::1]:8000",
+    ],
+)
+def test_api_client_refuses_a_token_over_plain_http_to_any_other_host(base_url: str) -> None:
+    client = ApiClient(base_url)
+    with pytest.raises(ConfigurationError, match="require HTTPS"):
+        client.set_token(OPAQUE_AUTH_VALUE)
+    assert not client.has_token
+
+
+def test_api_client_trims_a_supplied_token_and_sends_none_once_cleared() -> None:
+    opener = FakeOpener([FakeResponse(b"{}"), FakeResponse(b"{}"), FakeResponse(b"{}")])
+    client = ApiClient("https://agent.example", token=f"  {OPAQUE_AUTH_VALUE}\n", opener=opener)
+
+    client.health_ready()
+    client.set_token("   ")
+    assert not client.has_token
+    client.health_ready()
+    client.set_token(None)
+    client.health_ready()
+
+    trimmed, blank, cleared = opener.requests
+    assert trimmed.get_header("Authorization") == f"Bearer {OPAQUE_AUTH_VALUE}"
+    assert blank.get_header("Authorization") is None
+    assert cleared.get_header("Authorization") is None
+
+
+def test_api_client_builds_every_route_with_escaped_identifiers() -> None:
+    opener = FakeOpener([FakeResponse(b"{}") for _ in range(9)])
+    client = ApiClient("https://agent.example/base/", opener=opener)
+    hostile = "../runs/x?y#z"
+    escaped = "..%2Fruns%2Fx%3Fy%23z"
+
+    client.health_ready()
+    client.create_session("research")
+    client.get_session(hostile)
+    client.get_run(hostile)
+    client.cancel_run(hostile)
+    client.deliver_input(hostile, "Use the EU region.", "question-1")
+    client.deliver_input(hostile, "Continue.", None)
+    client.get_approval(hostile)
+    client.resolve_approval(hostile, "deny", "too risky")
+
+    observed = [
+        (request.get_method(), request.full_url, request.data, request.get_header("Content-type"))
+        for request in opener.requests
+    ]
+    root = "https://agent.example/base"
+    text = '{"content":[{"text":"%s","type":"text"}]'
+    assert observed == [
+        ("GET", f"{root}/health/ready", None, None),
+        (
+            "POST",
+            f"{root}/v1/sessions",
+            b'{"agent_id":"research","metadata":{}}',
+            "application/json",
+        ),
+        ("GET", f"{root}/v1/sessions/{escaped}", None, None),
+        ("GET", f"{root}/v1/runs/{escaped}", None, None),
+        ("POST", f"{root}/v1/runs/{escaped}/cancel", None, None),
+        (
+            "POST",
+            f"{root}/v1/runs/{escaped}/input",
+            (text % "Use the EU region." + ',"question_id":"question-1"}').encode(),
+            "application/json",
+        ),
+        (
+            "POST",
+            f"{root}/v1/runs/{escaped}/input",
+            (text % "Continue." + "}").encode(),
+            "application/json",
+        ),
+        ("GET", f"{root}/v1/approvals/{escaped}", None, None),
+        (
+            "POST",
+            f"{root}/v1/approvals/{escaped}/resolve",
+            b'{"decision":"deny","reason":"too risky"}',
+            "application/json",
+        ),
+    ]
+    assert all(request.get_header("Accept") == "application/json" for request in opener.requests)
+    assert all(request.get_header("Authorization") is None for request in opener.requests)
+
+
+def test_api_client_omits_an_empty_approval_reason_and_sends_text_as_utf8() -> None:
+    opener = FakeOpener([FakeResponse(b"{}"), FakeResponse(b"{}"), FakeResponse(b"{}")])
+    client = ApiClient("https://agent.example", opener=opener)
+
+    client.resolve_approval("approval-1", "approve_once")
+    client.resolve_approval("approval-1", "deny", "")
+    client.submit_message("session-1", "Grüße, 東京", idempotency_key="message-key")
+
+    approve, deny, message = opener.requests
+    assert approve.data == b'{"decision":"approve_once"}'
+    assert deny.data == b'{"decision":"deny"}'
+    assert message.data == '{"content":[{"text":"Grüße, 東京","type":"text"}]}'.encode()
+
+
+def test_api_client_generates_a_fresh_idempotency_key_for_each_unkeyed_message() -> None:
+    opener = FakeOpener([FakeResponse(b"{}"), FakeResponse(b"{}")])
+    client = ApiClient("https://agent.example", opener=opener)
+
+    client.submit_message("session-1", "first")
+    client.submit_message("session-1", "second")
+
+    keys = [request.get_header("Idempotency-key") for request in opener.requests]
+    assert len({UUID(cast(str, key)) for key in keys}) == 2
+
+
+def test_api_client_applies_its_timeout_to_every_request(tmp_path: Path) -> None:
+    timeouts: list[float] = []
+
+    class TimedOpener(FakeOpener):
+        def open(
+            self, fullurl: Request, data: bytes | None = None, timeout: float = 0
+        ) -> FakeResponse:
+            timeouts.append(timeout)
+            return super().open(fullurl, data, timeout)
+
+    opener = TimedOpener(
+        [
+            FakeResponse(b"{}"),
+            _artifact_metadata("report.txt", 2),
+            FakeResponse(b"ok"),
+            FakeResponse(b""),
+        ]
+    )
+    client = ApiClient("https://agent.example", timeout_seconds=30.0, opener=opener)
+
+    client.health_ready()
+    client.download_artifact("artifact-1", tmp_path)
+    assert list(client.stream_events("run-1")) == []
+
+    assert timeouts == [30.0, 30.0, 30.0, 30.0]
+
+
+# --- Response and error mapping -------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("body", "message"),
+    [
+        (b"<html>It works</html>", "not valid UTF-8 JSON"),
+        (b"\xff\xfe", "not valid UTF-8 JSON"),
+        (b"", "not valid UTF-8 JSON"),
+        (b'["ready"]', "not a JSON object"),
+        (b"null", "not a JSON object"),
+        (b" " * (MAX_JSON_RESPONSE_BYTES + 1), "safety limit"),
+    ],
+    ids=["html", "not-utf8", "empty", "list", "null", "oversized"],
+)
+def test_api_client_refuses_a_response_outside_the_json_contract(body: bytes, message: str) -> None:
+    client = ApiClient("https://agent.example", opener=FakeOpener([FakeResponse(body)]))
+
+    with pytest.raises(ProtocolError, match=message):
+        client.health_ready()
+
+
+def _http_error(status: int, body: bytes) -> HTTPError:
+    return HTTPError(
+        "https://agent.example/v1/sessions", status, "Error", Message(), io.BytesIO(body)
+    )
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        b"<html>Bad gateway</html>",
+        b"",
+        b'{"detail":"Not Found"}',
+        b'{"error":"unavailable"}',
+        b'{"error":{"code":502,"message":"bad gateway"}}',
+        b'{"error":{"code":"internal_error"}}',
+        b'{"error":{"code":"internal_error","message":'
+        + b'"'
+        + b"x" * MAX_JSON_RESPONSE_BYTES
+        + b'"}}',
+    ],
+    ids=["html", "empty", "no-error", "error-text", "numeric-code", "no-message", "oversized"],
+)
+def test_api_client_reduces_an_unstructured_error_to_its_status(body: bytes) -> None:
+    client = ApiClient("https://agent.example", opener=FakeOpener([_http_error(502, body)]))
+
+    with pytest.raises(ApiError) as raised:
+        client.create_session()
+
+    assert (raised.value.status, raised.value.code) == (502, "http_502")
+    assert str(raised.value) == "http_502: API returned HTTP 502"
+    assert raised.value.details == {}
+    assert raised.value.request_id is None
+
+
+def test_api_client_keeps_structured_error_details_and_ignores_malformed_ones() -> None:
+    conflict = (
+        b'{"error":{"code":"conflict","message":"a run is active",'
+        b'"details":{"reason":"active_run_exists","run_id":"run-9"},"request_id":"request-3"}}'
+    )
+    loose = (
+        b'{"error":{"code":"not_found","message":"no such run","details":"none","request_id":7}}'
+    )
+    client = ApiClient(
+        "https://agent.example",
+        opener=FakeOpener([_http_error(409, conflict), _http_error(404, loose)]),
+    )
+
+    with pytest.raises(ApiError) as first:
+        client.submit_message("session-1", "hello")
+    with pytest.raises(ApiError) as second:
+        client.get_run("run-1")
+
+    assert first.value.details == {"reason": "active_run_exists", "run_id": "run-9"}
+    assert str(first.value) == "conflict: a run is active (request request-3)"
+    assert (second.value.status, second.value.code) == (404, "not_found")
+    assert second.value.details == {}
+    assert str(second.value) == "not_found: no such run"
+
+
+@pytest.mark.parametrize(
+    "failure",
+    [URLError("name resolution failed"), TimeoutError("timed out"), ConnectionResetError("reset")],
+    ids=["url-error", "timeout", "reset"],
+)
+def test_api_client_reports_every_transport_failure_as_a_connection_failure(
+    failure: OSError,
+) -> None:
+    client = ApiClient("https://agent.example", opener=FakeOpener([failure]))
+
+    with pytest.raises(ConnectionFailureError, match="could not connect to API"):
+        client.get_run("run-1")
+
+
+# --- Event stream ---------------------------------------------------------------------------------
+
+
+def test_event_stream_asks_for_sse_and_sends_no_cursor_on_a_first_connection() -> None:
+    opener = FakeOpener([FakeResponse(b": heartbeat\n\n")])
+    client = ApiClient("https://agent.example", token=OPAQUE_AUTH_VALUE, opener=opener)
+
+    assert list(client.stream_events("run/1")) == []
+
+    (request,) = opener.requests
+    assert request.full_url == "https://agent.example/v1/runs/run%2F1/events"
+    assert request.get_header("Accept") == "text/event-stream"
+    assert request.get_header("Last-event-id") is None
+    assert request.get_header("Authorization") == f"Bearer {OPAQUE_AUTH_VALUE}"
+
+
+def test_event_stream_keeps_events_delivered_before_an_interruption() -> None:
+    class DroppingResponse(FakeResponse):
+        def __iter__(self) -> Iterator[bytes]:
+            yield b"id: 3\n"
+            yield b"event: tool.call.started\n"
+            yield b'data: {"name":"math.calculate"}\n'
+            yield b"\n"
+            raise ConnectionResetError("peer reset")
+
+    client = ApiClient("https://agent.example", opener=FakeOpener([DroppingResponse(b"")]))
+    stream = client.stream_events("run-1")
+
+    assert next(stream) == SSEEvent("tool.call.started", {"name": "math.calculate"}, 3)
+    with pytest.raises(ConnectionFailureError, match="event stream was interrupted"):
+        next(stream)
+
+
+def test_event_stream_surfaces_api_and_protocol_errors_without_masking_them() -> None:
+    missing = b'{"error":{"code":"not_found","message":"no such run"}}'
+    client = ApiClient(
+        "https://agent.example",
+        opener=FakeOpener([_http_error(404, missing), FakeResponse(b"data: not json\n\n")]),
+    )
+
+    with pytest.raises(ApiError) as raised:
+        list(client.stream_events("run-1"))
+    assert raised.value.code == "not_found"
+    with pytest.raises(ProtocolError, match="not valid JSON"):
+        list(client.stream_events("run-1"))
+
+
+def test_sse_parser_ignores_comments_unknown_fields_and_dataless_frames() -> None:
+    events = list(
+        parse_sse(
+            [
+                b"retry: 500\r\n",
+                b"event: ignored.without.data\r\n",
+                b"\r\n",
+                b": keep-alive\r\n",
+                b"id: 0\r\n",
+                b'data:{"tight":true}\r\n',
+                b"\r\n",
+            ]
+        )
+    )
+
+    assert events == [SSEEvent("message", {"tight": True}, 0)]
+
+
+# --- Chat behaviour -------------------------------------------------------------------------------
+
+
+class _RecordingChatApi(ScriptedChatApi):
+    """Scripted streams, keyed by connection number, with every call recorded."""
+
+    def __init__(self, streams: list[list[SSEEvent | Exception]]) -> None:
+        super().__init__()
+        self.streams = streams
+        self.cancelled: list[str] = []
+        self.keys: list[str | None] = []
+        self.watched: list[str] = []
+
+    def cancel_run(self, run_id: str) -> dict[str, object]:
+        self.cancelled.append(run_id)
+        return super().cancel_run(run_id)
+
+    def submit_message(
+        self, session_id: str, text: str, *, idempotency_key: str | None = None
+    ) -> dict[str, object]:
+        self.keys.append(idempotency_key)
+        return {"run_id": "run-1", "status": "QUEUED"}
+
+    def stream_events(self, run_id: str, last_event_id: int | None = None) -> Iterator[SSEEvent]:
+        self.watched.append(run_id)
+        self.stream_calls.append(last_event_id)
+        for item in self.streams.pop(0):
+            if isinstance(item, Exception):
+                raise item
+            yield item
+
+
+def _completed(text: str = "Done.", event_id: int = 99) -> SSEEvent:
+    message = {"kind": "assistant", "content": [{"kind": "text", "text": text}]}
+    return SSEEvent("run.completed", {"final_message": message}, event_id)
+
+
+def _application(
+    api: ScriptedChatApi, answers: list[str | BaseException] | None = None
+) -> tuple[ChatApplication, io.StringIO, io.StringIO, list[float], list[str]]:
+    stdout = io.StringIO()
+    stderr = io.StringIO()
+    delays: list[float] = []
+    labels: list[str] = []
+    pending = list(answers or [])
+
+    def read_line(label: str) -> str:
+        labels.append(label)
+        answer = pending.pop(0)
+        if isinstance(answer, BaseException):
+            raise answer
+        return answer
+
+    application = ChatApplication(
+        cast(ChatApi, api), Console(stdout, stderr, read_line=read_line), sleeper=delays.append
+    )
+    return application, stdout, stderr, delays, labels
+
+
+def test_send_reuses_one_idempotency_key_when_the_submission_connection_fails() -> None:
+    class FlakySubmitApi(_RecordingChatApi):
+        def submit_message(
+            self, session_id: str, text: str, *, idempotency_key: str | None = None
+        ) -> dict[str, object]:
+            self.keys.append(idempotency_key)
+            if len(self.keys) < 3:
+                raise ConnectionFailureError("connection reset during submission")
+            return {"run_id": "run-1", "status": "QUEUED"}
+
+    api = FlakySubmitApi([[_completed()]])
+    application, stdout, _stderr, delays, _labels = _application(api)
+
+    assert application.send("help") == "COMPLETED"
+
+    assert len(api.keys) == 3
+    assert len(set(api.keys)) == 1 and api.keys[0]
+    assert delays == [0.25, 0.5]
+    assert "assistant> Done." in stdout.getvalue()
+
+
+def test_send_gives_up_after_three_failed_submissions_without_watching_anything() -> None:
+    class DownApi(_RecordingChatApi):
+        def submit_message(
+            self, session_id: str, text: str, *, idempotency_key: str | None = None
+        ) -> dict[str, object]:
+            self.keys.append(idempotency_key)
+            raise ConnectionFailureError("still down")
+
+    api = DownApi([])
+    application, _stdout, _stderr, delays, _labels = _application(api)
+
+    with pytest.raises(ConnectionFailureError, match="still down"):
+        application.send("help")
+
+    assert len(api.keys) == 3 and len(set(api.keys)) == 1
+    assert delays == [0.25, 0.5]
+    assert api.watched == []
+
+
+def test_send_attaches_to_the_run_a_conflict_names_and_raises_any_other_api_error() -> None:
+    class ConflictApi(_RecordingChatApi):
+        def __init__(self, error: ApiError) -> None:
+            super().__init__([[_completed("Earlier answer.")]])
+            self.error = error
+
+        def submit_message(
+            self, session_id: str, text: str, *, idempotency_key: str | None = None
+        ) -> dict[str, object]:
+            raise self.error
+
+    active = ConflictApi(
+        ApiError(
+            status=409,
+            code="conflict",
+            message="a run is active",
+            details={"reason": "active_run_exists", "run_id": "run-9"},
+        )
+    )
+    application, stdout, _stderr, _delays, _labels = _application(active)
+    assert application.send("help") == "COMPLETED"
+    assert active.watched == ["run-9"]
+    assert "Attaching to active run run-9" in stdout.getvalue()
+
+    for error in (
+        ApiError(status=409, code="conflict", message="stale", details={"reason": "stale_write"}),
+        ApiError(status=409, code="conflict", message="x", details={"reason": "active_run_exists"}),
+        ApiError(status=403, code="authorization_error", message="forbidden"),
+    ):
+        refused = ConflictApi(error)
+        application, _stdout, _stderr, _delays, _labels = _application(refused)
+        with pytest.raises(ApiError) as raised:
+            application.send("help")
+        assert raised.value is error
+        assert refused.watched == []
+
+
+def test_send_refuses_a_submission_response_without_a_run() -> None:
+    class RunlessApi(_RecordingChatApi):
+        def submit_message(
+            self, session_id: str, text: str, *, idempotency_key: str | None = None
+        ) -> dict[str, object]:
+            return {"status": "QUEUED"}
+
+    application, _stdout, _stderr, _delays, _labels = _application(RunlessApi([]))
+
+    with pytest.raises(ProtocolError, match="omitted run_id"):
+        application.send("help")
+
+
+def test_opening_a_session_attaches_to_its_active_run_before_prompting() -> None:
+    class ActiveSessionApi(_RecordingChatApi):
+        def get_session(self, session_id: str) -> dict[str, object]:
+            return {"id": session_id, "active_run_id": "run-7"}
+
+    api = ActiveSessionApi([[_completed("Still here.")]])
+    stdout = io.StringIO()
+    application = ChatApplication(
+        cast(ChatApi, api), Console(stdout, io.StringIO()), session_id="session-4"
+    )
+
+    assert application.open_session() == "session-4"
+
+    assert api.watched == ["run-7"]
+    assert stdout.getvalue().splitlines() == [
+        "Resumed session session-4",
+        "Attaching to active run run-7",
+        "assistant> Still here.",
+    ]
+
+
+def test_opening_a_session_refuses_a_created_session_without_an_identifier() -> None:
+    class NamelessApi(_RecordingChatApi):
+        def create_session(self, agent_id: str = "general") -> dict[str, object]:
+            return {"active_run_id": None}
+
+    application, _stdout, _stderr, _delays, _labels = _application(NamelessApi([]))
+
+    with pytest.raises(ProtocolError, match="omitted id"):
+        application.open_session()
+    assert application.session_id is None
+
+
+def test_an_approval_can_be_denied_with_a_reason_after_an_unrecognized_answer() -> None:
+    api = _RecordingChatApi(
+        [[SSEEvent("approval.requested", {"approval_id": "approval-1"}, 1), _completed()]]
+    )
+    application, stdout, stderr, _delays, labels = _application(
+        api, ["maybe", " DENY ", " too risky "]
+    )
+
+    assert application.watch_run("run-1") == "COMPLETED"
+
+    assert api.resolutions == [("approval-1", "deny", "too risky")]
+    assert "[approval] Write the report (risk: MEDIUM)" in stdout.getvalue()
+    assert "Enter a to approve or d to deny." in stderr.getvalue()
+    assert labels == [
+        "Approve once or deny? [a/d] ",
+        "Approve once or deny? [a/d] ",
+        "Reason (optional): ",
+    ]
+
+
+def test_a_denial_without_a_reason_sends_none() -> None:
+    api = _RecordingChatApi(
+        [[SSEEvent("approval.requested", {"approval_id": "approval-1"}, 1), _completed()]]
+    )
+    application, _stdout, _stderr, _delays, _labels = _application(api, ["d", "   "])
+
+    assert application.watch_run("run-1") == "COMPLETED"
+    assert api.resolutions == [("approval-1", "deny", None)]
+
+
+@pytest.mark.parametrize(
+    "suspension",
+    [
+        SSEEvent("approval.requested", {"approval_id": "approval-1"}, 1),
+        SSEEvent("run.waiting_for_user", {"question_id": "question-1"}, 1),
+    ],
+    ids=["approval", "question"],
+)
+def test_closed_input_at_a_suspension_requests_cancellation_and_decides_nothing(
+    suspension: SSEEvent,
+) -> None:
+    api = _RecordingChatApi([[suspension, SSEEvent("run.cancelled", {}, 2)]])
+    application, _stdout, stderr, _delays, _labels = _application(api, [EOFError()])
+
+    assert application.watch_run("run-1") == "CANCELLED"
+
+    assert api.cancelled == ["run-1"]
+    assert api.resolutions == []
+    assert api.delivered == []
+    assert stderr.getvalue().splitlines() == [
+        "Input closed; cancellation requested.",
+        "Run cancelled.",
+    ]
+
+
+def test_a_question_shows_the_latest_open_question_and_a_blank_answer_defers() -> None:
+    api = _RecordingChatApi(
+        [
+            [
+                SSEEvent(
+                    "context.working_state.updated",
+                    {"working_state": {"open_questions": ["Old one?", "Which region?"]}},
+                    1,
+                ),
+                SSEEvent("run.waiting_for_user", {"question_id": 7}, 2),
+                SSEEvent("run.waiting_for_user", {}, 3),
+                _completed(),
+            ]
+        ]
+    )
+    application, _stdout, _stderr, _delays, labels = _application(api, ["  ", "EU"])
+
+    assert application.watch_run("run-1") == "COMPLETED"
+
+    assert labels == [
+        "agent asks> Which region?\nyou> ",
+        "agent asks> The agent needs more information.\nyou> ",
+    ]
+    assert api.delivered == [
+        ("run-1", "Please continue with your best judgment.", None),
+        ("run-1", "EU", None),
+    ]
+
+
+def test_a_stream_overflow_replays_from_the_sequence_the_server_names() -> None:
+    api = _RecordingChatApi(
+        [
+            [
+                SSEEvent("tool.call.started", {"name": "math.calculate"}, 5),
+                SSEEvent("stream.overflow", {"last_sequence": 40}),
+            ],
+            [SSEEvent("stream.overflow", {"last_sequence": 12})],
+            [SSEEvent("stream.overflow", {"last_sequence": "later"})],
+            [_completed()],
+        ]
+    )
+    application, _stdout, stderr, delays, _labels = _application(api)
+
+    assert application.watch_run("run-1") == "COMPLETED"
+
+    # The cursor never moves backwards, and a malformed sequence leaves it alone.
+    assert api.stream_calls == [None, 40, 40, 40]
+    assert stderr.getvalue().count("Event stream overflowed; replaying from durable history.") == 3
+    assert delays == [0.25, 0.25, 0.25]
+
+
+def test_reconnect_delays_double_to_a_cap_and_stop_at_the_consecutive_limit() -> None:
+    failures: list[list[SSEEvent | Exception]] = [
+        [ConnectionFailureError("event stream was interrupted")] for _ in range(8)
+    ]
+    api = _RecordingChatApi(failures)
+    stdout = io.StringIO()
+    delays: list[float] = []
+    application = ChatApplication(
+        cast(ChatApi, api),
+        Console(stdout, io.StringIO()),
+        sleeper=delays.append,
+        max_reconnect_attempts=6,
+    )
+
+    with pytest.raises(ConnectionFailureError, match="reconnect limit"):
+        application.watch_run("run-1")
+
+    assert delays == [0.25, 0.5, 1.0, 2.0, 4.0, 4.0]
+    assert api.stream_calls == [None] * 7
+
+
+def test_a_stream_that_ends_without_a_terminal_event_reconnects_from_its_cursor() -> None:
+    api = _RecordingChatApi(
+        [
+            [SSEEvent("tool.call.started", {"name": "math.calculate"}, 3)],
+            [SSEEvent("message.delta", {"text": "partial"})],
+            [_completed("Whole answer.")],
+        ]
+    )
+    application, stdout, stderr, _delays, _labels = _application(api)
+
+    assert application.watch_run("run-1") == "COMPLETED"
+
+    assert api.stream_calls == [None, 3, 3]
+    assert stderr.getvalue().count("reconnecting from 3") == 2
+    # The durable answer replaces the partial transient text instead of being lost behind it.
+    assert stdout.getvalue().endswith("assistant> partial\nassistant> Whole answer.\n")
+
+
+def test_the_final_transcript_comes_from_the_durable_message_and_lists_its_artifacts() -> None:
+    durable = {
+        "kind": "assistant",
+        "content": [
+            {"kind": "text", "text": "Here is the report."},
+            {"kind": "file", "artifact_id": "artifact-1", "filename": "report.pdf"},
+            {"kind": "image", "artifact_id": "artifact-2"},
+            {"kind": "file", "filename": "no-identifier.txt"},
+            {"kind": "tool_use", "artifact_id": "artifact-3"},
+        ],
+    }
+    api = _RecordingChatApi(
+        [
+            [
+                SSEEvent("message.delta", {"text": "Here is"}),
+                SSEEvent("message.delta", {"text": 7}),
+                SSEEvent("assistant.message.completed", {"message": durable}, 1),
+                SSEEvent("run.completed", {}, 2),
+            ]
+        ]
+    )
+    application, stdout, _stderr, _delays, _labels = _application(api)
+
+    assert application.watch_run("run-1") == "COMPLETED"
+
+    assert stdout.getvalue() == (
+        "assistant> Here is\n"
+        "assistant> Here is the report.\n"
+        "[artifact] report.pdf: artifact-1\n"
+        "[artifact] image: artifact-2\n"
+    )
+
+
+@pytest.mark.parametrize(
+    ("terminal", "expected"),
+    [
+        (SSEEvent("run.cancelled", {}, 1), "Run cancelled.\n"),
+        (
+            SSEEvent("run.failed", {"failure": {"reason": "step_limit_exceeded"}}, 1),
+            "Run failed: step_limit_exceeded\n",
+        ),
+        (SSEEvent("run.failed", {"failure": "opaque"}, 1), "Run failed: unknown error\n"),
+        (
+            SSEEvent(
+                "run.failed",
+                {
+                    "failure": {
+                        "message": "the model provider rejected the request",
+                        "details": {
+                            "http_status": 9000,
+                            "provider_code": "bad code\x1b[31m",
+                            "provider_parameter": "a" * 129,
+                        },
+                    }
+                },
+                1,
+            ),
+            "Run failed: the model provider rejected the request\n",
+        ),
+    ],
+    ids=["cancelled", "reason-only", "unstructured", "unsafe-diagnostics"],
+)
+def test_a_run_that_does_not_complete_exits_nonzero_with_one_plain_line(
+    terminal: SSEEvent, expected: str
+) -> None:
+    api = _RecordingChatApi([[SSEEvent("message.delta", {"text": "Working"}), terminal]])
+    application, stdout, stderr, _delays, _labels = _application(api)
+
+    assert application.run(once="help") == 1
+
+    assert stderr.getvalue() == expected
+    assert stdout.getvalue() == "Created session session-1\nassistant> Working\n"
+    assert api.watched == ["run-1"]
+
+
+def test_the_interactive_loop_skips_blank_lines_survives_an_interrupt_and_ends_at_eof() -> None:
+    class InterruptedApi(_RecordingChatApi):
+        def stream_events(
+            self, run_id: str, last_event_id: int | None = None
+        ) -> Iterator[SSEEvent]:
+            if not self.watched:
+                self.watched.append(run_id)
+                raise KeyboardInterrupt
+            return super().stream_events(run_id, last_event_id)
+
+    api = InterruptedApi([[_completed("Second try.")]])
+    application, stdout, stderr, _delays, labels = _application(
+        api, ["", "   ", "first", "second", EOFError()]
+    )
+
+    assert application.run() == 0
+
+    assert labels == ["you> "] * 5
+    assert stderr.getvalue() == "Interrupted.\n"
+    assert "assistant> Second try." in stdout.getvalue()
+    assert stdout.getvalue().endswith("\n\n")
+    assert len(api.keys) == 2 and api.keys[0] != api.keys[1]
+
+
+# --- Entry point ----------------------------------------------------------------------------------
+
+
+class _EntryClient:
+    def __init__(self, outcomes: list[dict[str, object] | BaseException], has_token: bool) -> None:
+        self.outcomes = outcomes
+        self.has_token = has_token
+        self.tokens: list[str | None] = []
+
+    def health_ready(self) -> dict[str, object]:
+        outcome = self.outcomes.pop(0)
+        if isinstance(outcome, BaseException):
+            raise outcome
+        return outcome
+
+    def set_token(self, token: str | None) -> None:
+        self.tokens.append(token)
+        self.has_token = bool(token)
+
+
+def _enter(
+    monkeypatch: pytest.MonkeyPatch,
+    client: _EntryClient,
+    *,
+    interactive: bool,
+    arguments: list[str] | None = None,
+    run: Callable[[object, _EntryClient], int] = lambda _args, _client: 0,
+) -> tuple[int, list[tuple[tuple[object, ...], dict[str, object]]], list[str]]:
+    constructed: list[tuple[tuple[object, ...], dict[str, object]]] = []
+    prompts: list[str] = []
+
+    def construct(*args: object, **kwargs: object) -> _EntryClient:
+        constructed.append((args, kwargs))
+        return client
+
+    def ask(prompt: str) -> str:
+        prompts.append(prompt)
+        return OPAQUE_AUTH_VALUE
+
+    monkeypatch.setattr(client_main, "ApiClient", construct)
+    monkeypatch.setattr(getpass, "getpass", ask)
+    monkeypatch.setattr(sys, "stdin", type("Input", (), {"isatty": lambda self: interactive})())
+    monkeypatch.setattr(client_main, "_run", run)
+    return client_main.main(arguments or []), constructed, prompts
+
+
+def _unauthenticated() -> ApiError:
+    return ApiError(status=401, code="authentication_error", message="authentication failed")
+
+
+def test_client_main_reads_the_url_and_token_from_the_environment_only(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("VEETBOT_API_URL", "https://agent.example")
+    monkeypatch.setenv("VEETBOT_API_TOKEN", OPAQUE_AUTH_VALUE)
+    client = _EntryClient([{"status": "ready"}], has_token=True)
+
+    status, constructed, prompts = _enter(monkeypatch, client, interactive=True)
+
+    assert status == 0
+    assert constructed == [(("https://agent.example",), {"token": OPAQUE_AUTH_VALUE})]
+    assert prompts == []
+    with pytest.raises(SystemExit):
+        client_main.main(["--token", OPAQUE_AUTH_VALUE])
+
+
+def test_client_main_defaults_to_the_local_development_api(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("VEETBOT_API_URL", raising=False)
+    monkeypatch.delenv("VEETBOT_API_TOKEN", raising=False)
+    client = _EntryClient([{"status": "ready"}], has_token=False)
+
+    status, constructed, _prompts = _enter(monkeypatch, client, interactive=False)
+
+    assert status == 0
+    assert constructed == [(("http://127.0.0.1:8000",), {"token": None})]
+
+
+@pytest.mark.parametrize(
+    ("interactive", "has_token"),
+    [(False, False), (True, True)],
+    ids=["no-terminal", "token-already-supplied"],
+)
+def test_client_main_never_prompts_without_a_terminal_or_over_a_refused_token(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    interactive: bool,
+    has_token: bool,
+) -> None:
+    monkeypatch.delenv("VEETBOT_API_TOKEN", raising=False)
+    client = _EntryClient([_unauthenticated()], has_token=has_token)
+
+    status, _constructed, prompts = _enter(monkeypatch, client, interactive=interactive)
+
+    assert status == 1
+    assert prompts == []
+    assert client.tokens == []
+    assert capsys.readouterr().err == "authentication_error: authentication failed\n"
+
+
+def test_client_main_stops_when_the_prompted_token_is_refused_too(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.delenv("VEETBOT_API_TOKEN", raising=False)
+    client = _EntryClient([_unauthenticated(), _unauthenticated()], has_token=False)
+
+    status, _constructed, prompts = _enter(monkeypatch, client, interactive=True)
+
+    assert status == 1
+    assert prompts == ["API token: "]
+    assert client.tokens == [OPAQUE_AUTH_VALUE]
+    captured = capsys.readouterr()
+    assert captured.err == "authentication_error: authentication failed\n"
+    assert OPAQUE_AUTH_VALUE not in captured.err + captured.out
+
+
+def test_client_main_prompts_when_the_first_authenticated_request_is_refused(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Readiness is unauthenticated, so a token-mode API refuses the session request instead."""
+    monkeypatch.delenv("VEETBOT_API_TOKEN", raising=False)
+    client = _EntryClient([{"status": "ready"}, {"status": "ready"}], has_token=False)
+    attempts: list[bool] = []
+
+    def run(_args: object, api: _EntryClient) -> int:
+        attempts.append(api.has_token)
+        if not api.has_token:
+            raise _unauthenticated()
+        return 0
+
+    status, _constructed, prompts = _enter(monkeypatch, client, interactive=True, run=run)
+
+    assert status == 0
+    assert prompts == ["API token: "]
+    assert client.tokens == [OPAQUE_AUTH_VALUE]
+    assert attempts == [False, True]
+
+
+@pytest.mark.parametrize(
+    ("interactive", "has_token", "attempts"),
+    [(True, False, 2), (False, False, 1), (True, True, 1)],
+    ids=["prompted-token-refused", "no-terminal", "token-already-supplied"],
+)
+def test_client_main_asks_for_a_token_at_most_once_and_only_when_none_was_tried(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    interactive: bool,
+    has_token: bool,
+    attempts: int,
+) -> None:
+    monkeypatch.delenv("VEETBOT_API_TOKEN", raising=False)
+    client = _EntryClient([{"status": "ready"}, {"status": "ready"}], has_token=has_token)
+    calls: list[object] = []
+
+    def run(args: object, _api: _EntryClient) -> int:
+        calls.append(args)
+        raise _unauthenticated()
+
+    status, _constructed, prompts = _enter(monkeypatch, client, interactive=interactive, run=run)
+
+    assert status == 1
+    assert len(calls) == attempts
+    assert len(prompts) == attempts - 1
+    captured = capsys.readouterr()
+    assert captured.err == "authentication_error: authentication failed\n"
+    assert OPAQUE_AUTH_VALUE not in captured.err + captured.out
+
+
+@pytest.mark.parametrize(
+    ("outcome", "status", "message"),
+    [
+        ({"status": "starting"}, 1, "API is not ready\n"),
+        ({}, 1, "API is not ready\n"),
+        (
+            ApiError(status=503, code="service_unavailable", message="database unavailable"),
+            1,
+            "service_unavailable: database unavailable\n",
+        ),
+        (ConnectionFailureError("could not connect to API"), 1, "could not connect to API\n"),
+        (ConfigurationError("bearer tokens require HTTPS"), 1, "bearer tokens require HTTPS\n"),
+        (KeyboardInterrupt(), 130, "Interrupted.\n"),
+    ],
+    ids=["starting", "no-status", "unavailable", "unreachable", "unsafe", "interrupted"],
+)
+def test_client_main_reports_a_failed_start_in_one_line_and_exits_by_kind(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    outcome: dict[str, object] | BaseException,
+    status: int,
+    message: str,
+) -> None:
+    monkeypatch.delenv("VEETBOT_API_TOKEN", raising=False)
+    client = _EntryClient([outcome], has_token=False)
+
+    observed, _constructed, prompts = _enter(monkeypatch, client, interactive=True)
+
+    assert observed == status
+    assert prompts == []
+    assert capsys.readouterr().err == message
