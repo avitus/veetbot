@@ -2558,12 +2558,6 @@ public final class EmailViewModel: ObservableObject {
         return until > now() && !isPerformingAction
     }
 
-    /// Seconds left in the undo window, for the countdown beside Undo.
-    public func undoSecondsRemaining(at date: Date? = nil) -> Int {
-        guard let until = draft?.sendUndoUntil else { return 0 }
-        return max(0, Int((until.timeIntervalSince(date ?? now())).rounded(.up)))
-    }
-
     /// One press sends the exact revision at the thread revision on screen: no proposal, no
     /// sheet. The server parks it for the undo window and this watches it through to Sent.
     public func sendNow() async {

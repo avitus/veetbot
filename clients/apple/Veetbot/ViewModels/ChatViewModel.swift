@@ -2060,7 +2060,7 @@ public final class ChatViewModel: ObservableObject {
             websiteOffer = nil
             websiteOfferGeneration += 1
             runState.acceptedAnswer(questionID: prompt.questionID, runID: result.runID, status: result.status)
-            try await touchSelectedHistory(lastRunID: result.runID)
+            try await updateSelectedHistory(lastRunID: result.runID)
             // The existing SSE connection remains open while the run is suspended.
             return true
         } catch {
@@ -3923,10 +3923,6 @@ public final class ChatViewModel: ObservableObject {
             folderID: session.folderID,
             scheduleID: session.scheduleID
         )
-    }
-
-    private func touchSelectedHistory(lastRunID: UUID) async throws {
-        try await updateSelectedHistory(lastRunID: lastRunID)
     }
 
     private func updateSelectedHistory(lastRunID: UUID) async throws {
