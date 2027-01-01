@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from datetime import UTC, datetime
+from typing import Any
 from uuid import UUID
 
 import pytest
@@ -98,9 +99,8 @@ def test_registration_request_refuses_a_repeated_capability() -> None:
     with pytest.raises(ValidationError):
         request(capabilities=(SMS_SEND, SMS_SEND))
 
-    duplicated = DeviceRegistrationRequest.model_construct(
-        **request().model_dump() | {"capabilities": (SMS_SEND, SMS_SEND)}
-    )
+    values: dict[str, Any] = request().model_dump() | {"capabilities": (SMS_SEND, SMS_SEND)}
+    duplicated = DeviceRegistrationRequest.model_construct(**values)
     with pytest.raises(DeviceValidationError) as refusal:
         duplicated.registration()
 

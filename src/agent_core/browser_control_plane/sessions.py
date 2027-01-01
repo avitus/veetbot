@@ -1896,7 +1896,7 @@ class HostedProfileSessionService:
                 view = _terminal_ceremony_view(terminal)
             # A retried cancel waits for the same browsers to stop.
             stopping = self._ceremony_stops.get(ceremony_id)
-            waits = () if stopping is None else (stopping[1],)
+            waits: tuple[asyncio.Task[None], ...] = () if stopping is None else (stopping[1],)
             verification = self._verifications.get(ceremony_id)
             if verification is not None:
                 verification.ended.set()

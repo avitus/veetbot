@@ -83,5 +83,5 @@ def docker_arguments(
         check=False,
     )
     assert result.returncode == 0, result.stderr
-    calls = [json.loads(line) for line in capture.read_text().splitlines()]
+    calls: list[list[str]] = [json.loads(line) for line in capture.read_text().splitlines()]
     return next(call for call in calls if call[0] == "run")

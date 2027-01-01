@@ -22,7 +22,7 @@ COPY pyproject.toml uv.lock /work/
 RUN apt-get update \
     && apt-get install -y --no-install-recommends make git pandoc docker-cli ffmpeg \
     && rm -rf /var/lib/apt/lists/*
-RUN python -m pip install --no-cache-dir pip==26.3 uv==0.13.9 \
+RUN python -m pip install --no-cache-dir pip==26.3.1 uv==0.13.9 \
     && uv sync --all-groups --no-install-project \
     && rm -rf /root/.cache
 # Hosted browsers are headed and draw to a private Xvfb display (ADR-0145).

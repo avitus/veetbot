@@ -66,7 +66,7 @@ async def browse_defaults_filters_and_keyset(factory: UnitOfWorkFactory) -> None
     while pages[-1].next_cursor is not None:
         pages.append(
             await api.list(
-                owner(), **(kwargs | {"cursor": pages[-1].next_cursor}), include_derived=True
+                owner(), **{**kwargs, "cursor": pages[-1].next_cursor}, include_derived=True
             )
         )
     ids = [row.id for page in pages for row in page.items]

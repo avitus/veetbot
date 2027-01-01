@@ -19,9 +19,9 @@ The December 22 review raised the pypdf minimum to 7.2.0 for
 [PDF character map handling](https://github.com/advisories/GHSA-vxwm-8m4v-3m2w).
 Both Python environments still include Pillow 13.0.0. The
 [ImageMath advisory](https://github.com/advisories/GHSA-rr9w-vmjp-9cg9)
-lists no patched release at this review. First-party code uses no ImageMath
-division or modulo. Keep those operations away from untrusted images and
-update both locks when an upstream fix ships.
+still listed no patched release at the January 1 review. First-party code uses
+no ImageMath division or modulo. Keep those operations away from untrusted
+images and update both locks when an upstream fix ships.
 
 ## Trust boundaries
 

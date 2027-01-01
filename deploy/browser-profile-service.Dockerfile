@@ -13,7 +13,7 @@ ENV PLAYWRIGHT_BROWSERS_PATH=/ms-playwright
 # so they stay above the application source and every release image shares
 # them instead of snapshotting them again.
 COPY pyproject.toml uv.lock /opt/veetbot/
-RUN python -m pip install --no-cache-dir pip==26.3 uv==0.13.9 \
+RUN python -m pip install --no-cache-dir pip==26.3.1 uv==0.13.9 \
     && uv sync --frozen --no-dev --no-editable --no-install-project \
     && rm -rf /root/.cache
 # The user's login ceremony runs headed Chromium on a private Xvfb display
