@@ -1974,8 +1974,21 @@ class PythonPlaywrightRuntime:
             # which never loaded; the page now shows the browser's error page.
             await self._forget_observation()
             raise BrowserProviderError("tool.browser.outcome_unknown", retryable=False)
-        observation = await self._observation(page)
+        observation = await self._observation_after_dispatch(page)
         return observation.model_copy(update={"readiness": readiness, "download": download})
+
+    async def _observation_after_dispatch(self, page: Page) -> BrowserObservation:
+        """Read the page an action was already sent to.
+
+        A read that fails here, as when the document changes under it, says
+        nothing about whether the action landed. It is reported as uncertain,
+        never with a code an unsent action gets, such as the stale reference's
+        ``page_changed``, which would invite sending the action again.
+        """
+        try:
+            return await self._observation(page)
+        except BrowserProviderError as error:
+            raise BrowserProviderError("tool.browser.outcome_unknown", retryable=False) from error
 
     async def upload(self, action: BrowserAction, image: BrowserImageFile) -> BrowserObservation:
         """Select approved bytes in one main-document file control (ADR-0148)."""
@@ -2018,7 +2031,7 @@ class PythonPlaywrightRuntime:
         except PlaywrightError as exc:
             raise BrowserProviderError("tool.browser.outcome_unknown", retryable=False) from exc
         await self._settle(page, after_document=self._main_frame_navigations != documents_before)
-        return await self._observation(page)
+        return await self._observation_after_dispatch(page)
 
     @browser_phase_call("dispatch")
     async def _dispatch(
