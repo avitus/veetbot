@@ -4,6 +4,82 @@ title: Changelog
 
 # Changelog
 
+## December 31, 2026 — Mac folder access levels, reusable files and long runs
+
+- Merged in PR 303. Nothing here has been checked in live use yet.
+- On the Mac, each shared folder has its own access: Read, Write or Admin.
+  You can share up to eight folders, and a new one starts with Read. Read
+  lists the folder and sends file contents to your chat. Write adds creating
+  and replacing files. Admin adds creating folders, moving items and deleting
+  files or empty folders, and each of those asks first. A folder you shared
+  before keeps its write-only access until you change it (ADR-0406).
+- Chat can find the files it generated earlier in the same conversation, read
+  them, and attach the originals to a new reply (ADR-0408).
+- In a long run, Veetbot summarizes its older steps and keeps working instead
+  of running out of room (ADR-0407).
+- A file export that the model's output limit cut off continues from where it
+  stopped.
+- The app retries a refresh that fails while the server restarts. A scheduled
+  run that is past its deadline ends instead of waiting, and a failed
+  scheduled run sends one alert to each device instead of two (ADR-0402).
+- Email on iPhone has a compact inbox and reader. The mode switch is in the
+  Email title, the four mailbox counts sit above the list, and Subscriptions
+  is under Mailboxes.
+
+## December 28, 2026 — MagicPath requests, iPhone Email and failure diagnosis
+
+- Merged in PRs 301 and 302.
+- When you ask for something in MagicPath by name in your own chat, Veetbot
+  can look up projects and components and prepare a private draft without a
+  card for each step. The permission ends with your next message or after two
+  hours. Existing approvals and denials still apply (ADR-0397).
+- On iPhone, tapping the sender line of a message shows its envelope, account
+  and People action, and the message body and reply choices stay in view.
+- The reliability check also reports service errors that belong to no run,
+  and a prepared repair is verified on its GitHub review branch (ADR-0400).
+- An MCP server whose sign-in never returned can register again (ADR-0396).
+- Removing a website login waits for a sign-in check that is still running.
+
+## December 26, 2026 — Cockpit installations finish; calls stop before dialing
+
+- Merged in PR 300.
+- A widget installation you approved now finishes after publication even if
+  the chat has ended, and a new widget is added to a board you had already
+  arranged (ADR-0394).
+- If Bland refuses access to call history, Veetbot stops an outbound call
+  before dialing and refuses new calls until a check succeeds. It never
+  repeats a call request whose outcome is unknown.
+
+## December 25, 2026 — Forget connection, Kindle sign-in and security repairs
+
+- Merged in PRs 292 and 299.
+- Forget saved connection stops chat at once. It tries to remove this device
+  from the server and to cancel an open website sign-in before it deletes the
+  saved token. The server address stays. If a login removal could not be
+  confirmed, Settings says so.
+- For Kindle you can choose Remember on this device before signing in. The
+  app then keeps that website's sign-in data in its own store, and Forget on
+  this device clears it (ADR-0393). A Kindle import you ask for reads your
+  books and saves the highlights without a card for each batch (ADR-0392).
+- A website session that the site renewed while a run waited for your
+  approval is kept when the run resumes.
+- In the footage folder picker, the checkbox that shares transcripts and
+  descriptions is honored.
+- PR 292 repaired security findings across the browser service, the runtime,
+  storage and the clients.
+
+## December 23, 2026 — Sign-in progress and scripts across restarts
+
+- Merged in PRs 297 and 298.
+- A website sign-in card shows its progress and clears when the task resumes.
+- A script that is waiting for your approval survives the expiry of its
+  sandbox and resumes under the same approval.
+- The X briefing counts only posts that are visible and linked in the current
+  feed, and stops collecting when posts repeat.
+- People recall is faster on large directories. Two load runs on synthetic
+  data measured 158 ms and 169 ms of added time at the 95th percentile, where
+  an earlier run measured 1,133 ms.
+
 ## December 22, 2026 — Website access, approvals and recovery
 
 - On configured sites that keep loading in the background, Veetbot can check
