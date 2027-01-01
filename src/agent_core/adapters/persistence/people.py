@@ -54,7 +54,6 @@ from agent_core.adapters.persistence.sqlalchemy_models import (
 )
 from agent_core.domain.agents import Principal
 from agent_core.domain.dreaming import ForwardDreamingBoundary
-from agent_core.domain.dreaming_recovery import LegacyAttributionManifest, LegacyRecoveryResult
 from agent_core.domain.email_signature import SIGNATURE_NAMESPACE, signature_end
 from agent_core.domain.errors import ConflictError, NotFoundError
 from agent_core.domain.memory import (
@@ -325,21 +324,6 @@ class InMemoryPeopleStore:
             boundary
             if boundary is None or include_recovered or boundary.recovered_at is None
             else None
-        )
-
-    async def recover_legacy_attribution(
-        self,
-        principal: Principal,
-        manifest: LegacyAttributionManifest,
-        deleted_sessions: dict[UUID, datetime],
-        now: datetime,
-        *,
-        confirm: bool,
-    ) -> LegacyRecoveryResult:
-        from agent_core.adapters.persistence.dreaming_recovery import recover_memory
-
-        return await recover_memory(
-            self, principal, manifest, deleted_sessions, now, confirm=confirm
         )
 
     async def enable_forward_dreaming(
@@ -1465,21 +1449,6 @@ class PostgresPeopleStore:
             boundary
             if boundary is None or include_recovered or boundary.recovered_at is None
             else None
-        )
-
-    async def recover_legacy_attribution(
-        self,
-        principal: Principal,
-        manifest: LegacyAttributionManifest,
-        deleted_sessions: dict[UUID, datetime],
-        now: datetime,
-        *,
-        confirm: bool,
-    ) -> LegacyRecoveryResult:
-        from agent_core.adapters.persistence.dreaming_recovery import recover_postgres
-
-        return await recover_postgres(
-            self, principal, manifest, deleted_sessions, now, confirm=confirm
         )
 
     async def enable_forward_dreaming(
