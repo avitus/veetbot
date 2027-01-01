@@ -209,8 +209,7 @@ public final class MemoryViewModel: ObservableObject {
             errorMessage = Self.refusedWordingMessage
             return nil
         } catch HTTPTransportError.api(let apiError) where apiError.statusCode == 409 {
-            errorMessage = "This memory changed on the server. The list has been refreshed."
-            await reload()
+            await reloadAfterConflict()
             return nil
         } catch {
             errorMessage = displayMessage(for: error)
@@ -281,13 +280,21 @@ public final class MemoryViewModel: ObservableObject {
             errorMessage = displayMessage(for: VeetbotAPIClientError.memoryChangesUnavailable)
             return nil
         } catch HTTPTransportError.api(let apiError) where apiError.statusCode == 409 {
-            // The belief changed under us; the reload shows what the server holds now.
-            errorMessage = "This memory changed on the server. The list has been refreshed."
-            await reload()
+            await reloadAfterConflict()
             return nil
         } catch {
             errorMessage = displayMessage(for: error)
             return nil
+        }
+    }
+
+    /// The belief changed under the owner; the reload shows what the server
+    /// holds now. A reload clears the message as it starts, so the explanation
+    /// is set once it has finished, unless the reload reported its own failure.
+    private func reloadAfterConflict() async {
+        await reload()
+        if errorMessage == nil {
+            errorMessage = "This memory changed on the server. The list has been refreshed."
         }
     }
 
