@@ -13,8 +13,8 @@ there; local tests do not establish production freshness or provider access.
 ## Enable the feature
 
 1. Apply the normal database migration and deploy the application, sandbox and
-   Cockpit builder images from the same revision. The schema revision is
-   `e8a270b10301`. Rollback to an older schema refuses to discard saved jobs or
+   Cockpit builder images from the same revision. Jobs need schema revision
+   `d8a268b10301` or later. Rollback to an older schema refuses to discard saved jobs or
    pending job publication.
 2. Give the existing Cockpit publishing App access to the `cockpit/jobs` branch
    under its repository rules. The maintenance role uses its existing

@@ -270,6 +270,18 @@ by the detailed-design document the routing table in `AGENTS.md` names.
   against a copy and `agent memory health` reads the per-trace recall summary
   (ADR-0338).
 
+- `src/final_cut` is the editing Mac's worker and the operator-connected
+  `final_cut` MCP server that reaches it over a private socket (ADR-0359), and
+  `src/task_library` holds the reviewed task packages a release installs,
+  identified by content digest (ADR-0368). `agent_core.tools.project_tables`
+  keeps the owner's named project catalogs in PostgreSQL (ADR-0374).
+  `agent_core.tools.device_tools` registers each folder the owner selects on a
+  paired Mac with the access chosen for it (ADR-0356, ADR-0406).
+  `agent_core.tools.artifact_reuse` lists, reads, stages and reattaches files a
+  chat generated earlier (ADR-0408), and `agent_core.runtime.compaction` makes
+  the private, metered summary request that compacts a long tool loop
+  (ADR-0407).
+
 ## Operational diagnostics
 
 The [reliability check](plan/operational-hardening.md#automatic-journal-investigations-adr-0366)
