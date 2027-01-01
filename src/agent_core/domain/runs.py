@@ -197,6 +197,16 @@ class RecallWorkBudget(BaseModel):
     phase_key: str | None = Field(default=None, min_length=1, max_length=80)
 
 
+class ActiveCompaction(BaseModel):
+    """A reversible model view. Keep the full exchanges for policy and recovery."""
+
+    model_config = ConfigDict(frozen=True)
+    through_result: PositiveInt
+    summary: str
+    source_event_ids: tuple[PositiveInt, ...]
+    version: str
+
+
 class RunCheckpoint(BaseModel):
     run_id: UUID
     version: int
@@ -210,6 +220,7 @@ class RunCheckpoint(BaseModel):
     pinned_tool_specs: dict[str, ToolSpec] = Field(default_factory=dict)
     working_state: dict[str, Any] = Field(default_factory=dict)
     loaded_skills: list[LoadedSkillBody] = Field(default_factory=list)
+    active_compaction: ActiveCompaction | None = Field(default=None, exclude_if=lambda v: v is None)
     compacted_summary: str | None = None
     summary_source_event_ids: list[PositiveInt] = Field(default_factory=list)
     summary_elided: list[ElidedSpan] = Field(default_factory=list)

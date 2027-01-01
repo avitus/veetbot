@@ -12,6 +12,12 @@ from dataclasses import dataclass
 from uuid import UUID
 from zoneinfo import ZoneInfo
 
+from agent_core.context.active_history import (
+    ACTIVE_PRESSURE,
+    SUMMARY_ALLOWANCE,
+    active_view,
+    completed_prefix,
+)
 from agent_core.context.estimator import canonical_json_bytes
 from agent_core.context.history import select_history, validate_tool_pairs
 from agent_core.context.knowledge_catalog import (
@@ -640,8 +646,11 @@ class BudgetedContextBuilder:
             if sequence is not None and sequence < run.seed_event_sequence:
                 history.append(context_view(item))
             else:
-                active.append(context_view(item))
-        active = _insert_provider_continuation(active, checkpoint)
+                active.append(item)
+        active = _insert_provider_continuation(
+            [context_view(item) for item in active_view(active, checkpoint.active_compaction)],
+            checkpoint,
+        )
         history_count = len(history)
         shared, recall_allowance, searches_omitted = await select_current_search_results(
             [*history, *active],
@@ -685,8 +694,17 @@ class BudgetedContextBuilder:
             summary_items.append(
                 UserMessage(
                     content=[TextPart(text=checkpoint.compacted_summary)],
-                    trust=TrustLevel.PLATFORM,
+                    trust=TrustLevel.EXTERNAL_UNTRUSTED,
+                    source="context.history",
                     principal_id=None,
+                )
+            )
+        if checkpoint.active_compaction:
+            summary_items.append(
+                UserMessage(
+                    content=[TextPart(text=checkpoint.active_compaction.summary)],
+                    trust=TrustLevel.EXTERNAL_UNTRUSTED,
+                    source="context.progress",
                 )
             )
         skill_bodies_over_cap = (
@@ -933,7 +951,31 @@ class BudgetedContextBuilder:
                 )
             )
         )
-        if fits:
+        # Proactively compact only when the visible exchanges can pay for
+        # the handoff. A large user message alone must not cause repeated writes.
+        refresh = False
+        if (
+            not working_state_over_cap
+            and not skill_bodies_over_cap
+            and fixed_total >= capacity * 0.9
+            and (completed := completed_prefix(checkpoint, run.seed_event_sequence))
+        ):
+            through = completed[-1].source_event_sequence
+            boundary = next(
+                i
+                for i, item in enumerate(active)
+                if isinstance(item, ToolResultItem) and item.source_event_sequence == through
+            )
+            removable = [x for x in active[: boundary + 1] if not isinstance(x, UserMessage)]
+            refresh = fixed_body_over_capacity or (
+                self._estimator.estimate(removable, plan.model_id) > SUMMARY_ALLOWANCE
+            )
+        optional_compaction = refresh and fits
+        if refresh:
+            fits = False
+            compactable = True
+            reason = ACTIVE_PRESSURE
+        elif fits:
             reason = "fits"
         elif skill_bodies_over_cap:
             reason = "skill_bodies_exceed_cap"
@@ -995,7 +1037,9 @@ class BudgetedContextBuilder:
                 "context_capacity_tokens": str(capacity),
                 "context_reserve_tokens": str(plan.budget.reserve_output_tokens),
                 "context_origin_trust": (
-                    TrustLevel.MEMORY.value
+                    TrustLevel.EXTERNAL_UNTRUSTED.value
+                    if summary_items
+                    else TrustLevel.MEMORY.value
                     if plan.memory_snapshot or recall_items or correction_items
                     else TrustLevel.USER.value
                 ),
@@ -1018,6 +1062,7 @@ class BudgetedContextBuilder:
         return ContextAssembly(
             request=request,
             pressure=pressure,
+            optional_compaction=optional_compaction,
             retained_tool_results=frozenset(
                 (item.call_id, item.source_event_sequence)
                 for index, item in enumerate(active, start=history_count)

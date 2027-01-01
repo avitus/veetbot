@@ -41,6 +41,7 @@ class FakeModelProvider:
         self._script = script
         self._clock = clock
         self._index = 0
+        self._compaction_index = 0
         self._closed = False
         self.attempts: list[ModelAttempt] = []
         self.requests: list[ModelRequest] = []
@@ -49,6 +50,7 @@ class FakeModelProvider:
         """Start the script over for the next run; recorded attempts and requests stay."""
 
         self._index = 0
+        self._compaction_index = 0
 
     async def stream(
         self,
@@ -159,7 +161,11 @@ class FakeModelProvider:
             yield tool_event
             sequence += 1
             item_index += 1
-        stop_reason = StopReason.TOOL_USE if turn.tool_calls else turn.stop_reason
+        stop_reason = (
+            StopReason.TOOL_USE
+            if turn.tool_calls and turn.stop_reason is not StopReason.MAX_TOKENS
+            else turn.stop_reason
+        )
         usage = turn.usage or self._usage(request, turn, resolved)
         model_turn = accumulator.turn(
             usage=usage,
@@ -191,13 +197,21 @@ class FakeModelProvider:
 
     def _next_turn(self, request: ModelRequest) -> ScriptedTurn:
         rendered_request = request.model_dump_json()
-        while self._index < len(self._script.turns):
-            turn = self._script.turns[self._index]
-            self._index += 1
+        # A private summary must never consume a chat action, even on repeat_last.
+        compacting = request.model_policy == "compaction"
+        turns = self._script.compaction_turns if compacting else self._script.turns
+        index = self._compaction_index if compacting else self._index
+        while index < len(turns):
+            turn = turns[index]
+            index += 1
+            if compacting:
+                self._compaction_index = index
+            else:
+                self._index = index
             if turn.context_contains is None or turn.context_contains in rendered_request:
                 return turn
         if self._script.on_exhausted == "repeat_last":
-            for turn in reversed(self._script.turns):
+            for turn in reversed(turns):
                 if turn.context_contains is None or turn.context_contains in rendered_request:
                     return turn
         raise ModelScriptExhaustedError("fake model script exhausted")

@@ -1689,9 +1689,10 @@ class DeviceRow(Base):
             "jsonb_typeof(capabilities) = 'array' AND ("
             "capabilities <@ '[\"device.sms.send\"]'::jsonb OR ("
             "kind IN ('desktop','laptop') AND platform = 'macos' "
-            "AND jsonb_array_length(capabilities) = 1 "
-            "AND jsonb_typeof(capabilities->0) = 'string' "
-            "AND (capabilities->>0) ~ '^device[.]folder[.]write_[a-f0-9]{32}$'))",
+            "AND jsonb_array_length(capabilities) BETWEEN 1 AND 24 "
+            "AND NOT jsonb_path_exists(capabilities, "
+            '\'$[*] ? (@.type() != "string" || !(@ like_regex '
+            '"^device[.]folder[.](read|save|admin|write)_[a-f0-9]{32}$"))\')))',
             name="device_capabilities_closed",
         ),
         CheckConstraint(
@@ -2272,6 +2273,7 @@ class DeviceInvocationRow(Base):
     )
     tool_name: Mapped[str] = mapped_column(Text)
     arguments: Mapped[dict[str, Any]] = mapped_column(JSONB)
+    output: Mapped[str | None] = mapped_column(Text)
     status: Mapped[str] = mapped_column(String(32))
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
     resolved_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))

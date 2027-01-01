@@ -66,6 +66,8 @@ def _definition(recipe: BrowserWorkflowRecipe) -> str:
         "minimum_rows": 0,
         "maximum_rows": None,
         "distinct_by": None,
+        "expected_keys": None,
+        "required_rows": None,
         "all_rows_match": None,
         "require_complete": False,
         "retry_stale": False,
@@ -115,12 +117,23 @@ def _sufficient_rows(step: BrowserWorkflowStep, extracted: BrowserExtractionResu
             return False
     if step.distinct_by is None:
         return True
-    # Cells follow the validated request field order, independent of DOM column order.
-    positions = [i for i, field in enumerate(extracted.fields) if field.name in step.distinct_by]
-    if len(positions) != len(step.distinct_by):
+    if extracted.fields != step.fields:
         return False
-    keys = {tuple(row.cells[i].value for i in positions) for row in extracted.rows}
-    return len(keys) == count
+    # Index the complete capture once so values from different records cannot combine.
+    names = step.distinct_by
+    records = [{cell.field: cell.value for cell in row.cells} for row in extracted.rows]
+    indexed = {tuple(record[name] for name in names): record for record in records}
+    if len(indexed) != count:
+        return False
+    if step.expected_keys is not None and indexed.keys() != {
+        tuple(key[name] for name in names) for key in step.expected_keys
+    }:
+        return False
+    for required in step.required_rows or ():
+        record = indexed.get(tuple(required[name] for name in names))
+        if record is None or not required.items() <= record.items():
+            return False
+    return True
 
 
 def _condition(condition: BrowserCondition) -> dict[str, Any]:
@@ -284,6 +297,18 @@ def _matching_region_refs(observed: BrowserObservation, target: BrowserRegionEvi
     ]
 
 
+def _read_destination_failure(
+    recipe: BrowserWorkflowRecipe, index: int, observed: BrowserObservation
+) -> Literal["observed_failure", "unverified"] | None:
+    """Check the destination independently of the read's own condition."""
+    if not recipe.steps[index].recheck_destination:
+        return None
+    # Recipe validation requires every path to pass through this navigation.
+    condition = recipe.steps[index - 1].postcondition
+    assert condition is not None
+    return _readiness_failure(observed, condition)
+
+
 def _branch_still_matches(
     recipe: BrowserWorkflowRecipe,
     index: int,
@@ -310,6 +335,7 @@ def _branch_still_matches(
     target = read.branches.satisfied if status == "satisfied" else read.branches.failed
     return (
         target == index
+        and _read_destination_failure(recipe, source, observed) is None
         and browser_condition_status(observed, read.postcondition, projected=True) == status
     )
 
@@ -687,12 +713,8 @@ class BrowserWorkflowRunner:
                 ):
                     await self._stop(context, state, "unverified")
                     return None
-                if step.kind == "extract" and step.recheck_destination:
-                    # Every incoming path passed through this navigation. Its
-                    # condition is independent of the extraction's readiness wait.
-                    condition = recipe.steps[step_index - 1].postcondition
-                    assert condition is not None
-                    failure = _readiness_failure(observed, condition)
+                if step.kind in {"observe", "extract"}:
+                    failure = _read_destination_failure(recipe, step_index, observed)
                     if failure is not None:
                         await self._stop(context, state, failure)
                         return None

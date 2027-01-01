@@ -57,7 +57,7 @@ from agent_core.domain.captures import (
     reader_call,
 )
 from agent_core.domain.delegations import Delegation, DelegationRequest
-from agent_core.domain.devices import FOLDER_WRITE_NAME, is_folder_capability
+from agent_core.domain.devices import FOLDER_WRITE_NAME, folder_permission
 from agent_core.domain.email_subscriptions import UNSUBSCRIBE_TARGET_KIND
 from agent_core.domain.errors import (
     ApprovalRequiredError,
@@ -150,6 +150,7 @@ from agent_core.ports.tools import Tool, ToolRegistry
 from agent_core.tools.browser_progress import publish_browser_progress
 from agent_core.tools.context_update import WORKING_STATE_TOOL_NAME
 from agent_core.tools.delegate_run import DELEGATE_RUN_TOOL_NAME
+from agent_core.tools.export_continuation import complete_export, continuation_hint
 from agent_core.tools.messages import message_for
 from agent_core.tools.skill_load import SKILL_LOAD_TOOL_NAME
 from agent_core.tools.skill_manage import SKILL_MANAGE_TOOL_NAME
@@ -358,10 +359,11 @@ def _writer_origin(tool: Tool, arguments: dict[str, Any]) -> ArtifactOrigin:
 
 
 def _enabled_names(spec: ToolSpec, agent: AgentSpec, checkpoint: RunCheckpoint) -> frozenset[str]:
+    permission = folder_permission(spec.name)
     folder_granted = (
         spec.source is ToolSource.DEVICE
-        and is_folder_capability(spec.name)
-        and FOLDER_WRITE_NAME in agent.enabled_tools
+        and permission is not None
+        and permission in agent.enabled_tools
     )
     if (spec.source is ToolSource.MCP or folder_granted) and checkpoint.pinned_tool_names:
         return frozenset(checkpoint.pinned_tool_names)
@@ -693,7 +695,7 @@ def _argument_trust(
     # owner turn. Content from another origin still takes the usual trust path.
     if (
         tool_name
-        and is_folder_capability(tool_name)
+        and folder_permission(tool_name) == FOLDER_WRITE_NAME
         and _active_turn_facts(checkpoint).newest_user_trust is TrustLevel.USER
         and _turn_origin_trust(checkpoint) is TrustLevel.USER
     ):
@@ -1229,15 +1231,34 @@ class ToolPipeline:
                 message=f"Not performed. Missing required scope(s): {', '.join(sorted(missing))}.",
             )
         progress.append(3)
+        resumable_export = (
+            tool.spec.source is ToolSource.BUILTIN
+            and call.name == "artifact.export"
+            and "continue_from" in tool.spec.input_schema["properties"]
+        )
         if call.parse_error is not None:
+            hint = None
+            if resumable_export:
+                async with self._uow_factory() as uow:
+                    hint = await continuation_hint(
+                        uow.events, run, principal, checkpoint.last_event_sequence, call.call_id
+                    )
             return await self._refusal(
-                run, call, "tool.arguments_invalid", ToolOutcomeStatus.FAILED, lease
+                run, call, "tool.arguments_invalid", ToolOutcomeStatus.FAILED, lease, message=hint
             )
         progress.append(4)
         try:
             arguments, _rendered, arguments_hash = validate_and_normalize(
                 call.arguments, tool.spec.input_schema
             )
+            if resumable_export and "continue_from" in arguments:
+                async with self._uow_factory() as uow:
+                    combined = await complete_export(
+                        uow.events, run, principal, checkpoint.last_event_sequence, arguments
+                    )
+                arguments, _rendered, arguments_hash = validate_and_normalize(
+                    combined, tool.spec.input_schema
+                )
         except ToolValidationError:
             # A deferred tool's definition was never sent to the provider, and
             # its index entry shows one sentence, so the refusal carries the
@@ -2434,11 +2455,11 @@ class ToolPipeline:
     ) -> ToolResult:
         result = result.model_copy(update={"context_content": None})
         rendered = content_bytes(result.content)
-        # ADR-0261: a section is already a bounded read of a capture, so the reader
-        # is admitted at its own limit; capturing it again would capture a capture.
+        # Each reader returns a bounded page. Excerpting it again would lose
+        # the page boundary and write a redundant capture (ADRs 0261 and 0408).
         budget = (
             tool.spec.maximum_output_bytes
-            if tool.spec.name == CAPTURE_READER_TOOL_NAME
+            if tool.spec.name in {CAPTURE_READER_TOOL_NAME, "artifact.read", "artifact.list"}
             else min(tool.spec.maximum_output_bytes, self._inline_output_bytes)
         )
         if len(rendered) <= budget:

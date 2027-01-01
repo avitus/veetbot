@@ -127,6 +127,8 @@ class ArtifactExportTool:
         self._max_artifact_bytes = max_artifact_bytes
 
     async def execute(self, arguments: dict[str, Any], context: ToolExecutionContext) -> ToolResult:
+        if "continue_from" in arguments:
+            return _invalid("unresolved export continuation")
         path = str(arguments.get("path") or "")
         content = arguments.get("content")
         if bool(path) == (content is not None):
@@ -214,4 +216,31 @@ def _attached(artifact_id: object, sha256: str, size_bytes: int, media_type: str
         content=[TextPart(text=json.dumps(reported, sort_keys=True, separators=(",", ":")))],
         structured=structured,
         artifacts=[structured],
+    )
+
+
+class ResumableArtifactExportTool(ArtifactExportTool):
+    """Keep the original tool available to sessions pinned to version 2.0."""
+
+    spec = ArtifactExportTool.spec.model_copy(
+        update={
+            "version": "2.1.0",
+            "description": (
+                "Attach a file to the reply. Export a workspace path before a pause or finish. "
+                "For inline text (text/plain, text/markdown, text/csv, application/json), put "
+                "filename and media_type before content. After a cutoff set continue_from to "
+                "the failed call ID and supply only the missing suffix. Check success before "
+                "claiming attachment."
+            ),
+            "input_schema": {
+                **INPUT_SCHEMA,
+                "properties": {
+                    "filename": INPUT_SCHEMA["properties"]["filename"],
+                    "media_type": INPUT_SCHEMA["properties"]["media_type"],
+                    "path": INPUT_SCHEMA["properties"]["path"],
+                    "continue_from": {"type": "string", "minLength": 1, "maxLength": 128},
+                    "content": INPUT_SCHEMA["properties"]["content"],
+                },
+            },
+        }
     )

@@ -264,7 +264,10 @@ async def test_explicit_model_call_inside_job_is_charged_without_losing_parent_u
         assert finished.usage.cost == Decimal("0.006")
 
 
-async def test_scheduled_job_materializes_pins_and_runs_without_model_planning() -> None:
+@pytest.mark.parametrize("expired", [False, True])
+async def test_scheduled_job_materializes_pins_and_runs_without_model_planning(
+    expired: bool,
+) -> None:
     from datetime import timedelta
     from typing import cast
     from uuid import UUID
@@ -276,6 +279,7 @@ async def test_scheduled_job_materializes_pins_and_runs_without_model_planning()
     from tests.contract.test_job_store_contract import record
     from tests.unit.test_job_execution import Runner
 
+    runner = Runner()
     async with build(
         settings=replace(
             memory_settings(),
@@ -284,7 +288,7 @@ async def test_scheduled_job_materializes_pins_and_runs_without_model_planning()
             schedule_worker_enabled=True,
         ),
         script=FakeModelScript(turns=[]),
-        job_runner_override=Runner(),
+        job_runner_override=runner,
         fixed_clock_at=NOW,
     ) as composition:
         owner = composition.principal
@@ -318,9 +322,17 @@ async def test_scheduled_job_materializes_pins_and_runs_without_model_planning()
             assert occurrence.run_id is not None
             run = await uow.runs.get(occurrence.run_id, owner)
         assert run.kind is RunKind.JOB
+        if expired:
+            assert run.deadline_at is not None
+            cast(FixedClock, composition.clock).advance(run.deadline_at - composition.clock.now())
         await composition.executor.execute(run.id)
         async with composition.uow_factory() as uow:
             finished = await uow.runs.get(run.id, owner)
+        if expired:
+            assert runner.program is None
+            assert finished.status is RunStatus.FAILED
+            assert finished.failure and finished.failure.reason.value == "deadline_exceeded"
+            return
         assert finished.status is RunStatus.COMPLETED, finished.failure
         assert finished.usage.model_calls == 0 and finished.usage.cost == 0
 

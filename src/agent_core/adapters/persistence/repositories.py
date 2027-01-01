@@ -91,6 +91,7 @@ from agent_core.domain.approvals import (
 from agent_core.domain.artifacts import (
     AUTO_INGEST_NOT_BEFORE_KEY,
     AUTO_INGEST_ORIGINS,
+    GENERATED_ORIGINS,
     REPLY_ATTACHMENT_ORIGINS,
     auto_ingest_metadata,
     claimed_upload,
@@ -1663,19 +1664,20 @@ class PostgresToolInvocationRepository:
             raise ConflictError("tool invocation transition lost a concurrency race")
         return invocation_to_domain(updated)
 
-    async def list_for_run(self, run_id: UUID, principal: Principal) -> list[ToolInvocation]:
+    async def list_for_run(
+        self, run_id: UUID, principal: Principal, *, tool_name: str | None = None
+    ) -> list[ToolInvocation]:
         await self._runs.get(run_id, principal)
-        rows = (
-            await self._session.scalars(
-                select(ToolInvocationRow)
-                .where(ToolInvocationRow.run_id == run_id)
-                .order_by(
-                    ToolInvocationRow.step_number,
-                    ToolInvocationRow.created_at,
-                    ToolInvocationRow.id,
-                )
+        statement = select(ToolInvocationRow).where(ToolInvocationRow.run_id == run_id)
+        if tool_name is not None:
+            statement = statement.where(ToolInvocationRow.tool_name == tool_name)
+        rows = await self._session.scalars(
+            statement.order_by(
+                ToolInvocationRow.step_number,
+                ToolInvocationRow.created_at,
+                ToolInvocationRow.id,
             )
-        ).all()
+        )
         return [invocation_to_domain(row) for row in rows]
 
 
@@ -3330,6 +3332,25 @@ class PostgresArtifactRepository:
         if row is None:
             raise NotFoundError("artifact not found")
         return artifact_to_domain(row)
+
+    async def list_generated(
+        self, session_id: UUID, principal: Principal, *, offset: int, limit: int
+    ) -> list[ArtifactRef]:
+        rows = await self._session.scalars(
+            select(ArtifactRow)
+            .where(
+                ArtifactRow.session_id == session_id,
+                ArtifactRow.tenant_id == principal.tenant_id,
+                ArtifactRow.principal_id == principal.principal_id,
+                ArtifactRow.run_id.is_not(None),
+                ArtifactRow.origin.in_(sorted(GENERATED_ORIGINS)),
+                ArtifactRow.expires_at.is_(None),
+            )
+            .order_by(ArtifactRow.created_at.desc(), ArtifactRow.id.desc())
+            .offset(offset)
+            .limit(limit)
+        )
+        return [artifact_to_domain(row) for row in rows]
 
     async def retain_for_knowledge(
         self,

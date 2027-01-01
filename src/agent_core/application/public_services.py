@@ -48,7 +48,7 @@ from agent_core.application.job_request_grants import (
 from agent_core.application.magicpath_request_grants import magicpath_login
 from agent_core.application.memory_evidence import memory_evidence
 from agent_core.application.script_request_grants import ScriptRequestGrantResolution
-from agent_core.application.session_service import bootstrap_session
+from agent_core.application.session_service import SessionService, bootstrap_session
 from agent_core.application.surfaces import PreparedSurfaceSubmission
 from agent_core.domain.agents import (
     CHAT_SKILL_OWNER,
@@ -883,6 +883,7 @@ class PublicRunService:
         resolve_open_question: Callable[[WorkingState, str | None], WorkingState],
         trajectory_export_enabled: bool,
         live_events: LiveEventBroadcaster,
+        chat_sessions: SessionService | None = None,
         offers_websites: bool = False,
         run_steering_enabled: bool = False,
     ) -> None:
@@ -892,6 +893,7 @@ class PublicRunService:
         self._run_steering_enabled = run_steering_enabled
         # ADR-0251: only a composition that resolves profiles per chat offers
         # to connect one.
+        self._chat_sessions = chat_sessions
         self._offers_websites = offers_websites
         self._clock = clock
         self._ids = ids
@@ -1449,7 +1451,11 @@ class PublicRunService:
                 title = conversation_title(named)
             if title is not None:
                 session = await uow.sessions.set_title_if_missing(session.id, principal, title)
-        agent = await uow.agents.get_version(session.agent_id, session.agent_version)
+        agent = (
+            await self._chat_sessions.agent_for_chat_run(uow, session, principal)
+            if self._chat_sessions is not None and actor_type == "principal"
+            else await uow.agents.get_version(session.agent_id, session.agent_version)
+        )
         # ADR-0130: a chat bound to a website profile runs under its pinned
         # version's browser-task limits.
         limits = run_limits_for_session(agent, session)
@@ -1462,8 +1468,8 @@ class PublicRunService:
             session_id=session.id,
             tenant_id=session.tenant_id,
             principal_scopes=set(principal.scopes),
-            agent_id=session.agent_id,
-            agent_version=session.agent_version,
+            agent_id=agent.id,
+            agent_version=agent.version,
             status=RunStatus.QUEUED,
             limits=limits,
             priority=0,

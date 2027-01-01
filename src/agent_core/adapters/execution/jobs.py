@@ -1,5 +1,6 @@
 """Run saved job source through the existing sandbox execution boundary."""
 
+import asyncio
 import hashlib
 import json
 import secrets
@@ -8,6 +9,7 @@ from pathlib import PurePosixPath
 from typing import Any
 from uuid import UUID
 
+from agent_core.domain.errors import BudgetExceededError
 from agent_core.domain.execution import ExecutionCommand
 from agent_core.domain.jobs import (
     JOB_INPUT_BYTES,
@@ -56,6 +58,10 @@ class SandboxJobRunner:
         if len(request) > 256 * 1024:
             raise JobExecutionError("Encoded job request exceeds 256 KiB.")
 
+        # Relay exceptions become generic replies. Keep the first budget failure
+        # on the host even if the program ignores a refusal and returns success.
+        exhausted: asyncio.Future[BudgetExceededError] = asyncio.get_running_loop().create_future()
+
         async def declared_dispatch(
             call: str, arguments: dict[str, Any], call_id: str
         ) -> dict[str, Any]:
@@ -66,7 +72,17 @@ class SandboxJobRunner:
                     "reason_code": "job.undeclared_call",
                     "retryable": False,
                 }
-            return await dispatch(call, arguments, call_id)
+            if not exhausted.done():
+                try:
+                    return await dispatch(call, arguments, call_id)
+                except BudgetExceededError as exc:
+                    if not exhausted.done():
+                        exhausted.set_result(exc)
+            return {
+                "status": "denied",
+                "reason_code": exhausted.result().reason,
+                "retryable": False,
+            }
 
         bridge = ProgrammaticBridgeSession(
             script_hash=hashlib.sha256(program.source.encode()).hexdigest(),
@@ -82,12 +98,20 @@ class SandboxJobRunner:
             stdin=request,
             maximum_output_bytes=_OUTPUT_BYTES,
         )
+        execution = asyncio.create_task(
+            self._manager.execute_for(tenant_id, run_id, lease_epoch, command, bridge=bridge)
+        )
         try:
-            result = await self._manager.execute_for(
-                tenant_id, run_id, lease_epoch, command, bridge=bridge
-            )
+            await asyncio.wait((execution, exhausted), return_when=asyncio.FIRST_COMPLETED)
+            if exhausted.done():
+                raise exhausted.result()
+            result = execution.result()
         finally:
-            await self._manager.release_run(run_id, lease_epoch)
+            try:
+                execution.cancel()
+                await asyncio.gather(execution, return_exceptions=True)
+            finally:
+                await self._manager.release_run(run_id, lease_epoch)
         if bridge.limit_exceeded:
             raise JobExecutionError("Job exceeded its broker call limit.")
         if (

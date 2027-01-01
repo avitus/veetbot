@@ -61,11 +61,25 @@ KNOWN_DEVICE_CAPABILITIES: frozenset[str] = frozenset(
 
 
 FOLDER_WRITE_NAME = "device.folder.write"
-_FOLDER_CAPABILITY = re.compile(r"device\.folder\.write_[a-f0-9]{32}")
+FOLDER_READ_NAME = "device.folder.read"
+FOLDER_ADMIN_NAME = "device.folder.admin"
+FOLDER_PERMISSIONS = (FOLDER_READ_NAME, FOLDER_WRITE_NAME, FOLDER_ADMIN_NAME)
+MAX_FOLDER_CAPABILITIES = 24
+_FOLDER_CAPABILITY = re.compile(r"device\.folder\.(write|read|save|admin)_[a-f0-9]{32}")
+
+
+def folder_permission(name: str) -> str | None:
+    """Map only exact device grants to the corresponding agent permission."""
+    match = _FOLDER_CAPABILITY.fullmatch(name)
+    if match is None:
+        return None
+    if match[1] in {"write", "save"}:
+        return FOLDER_WRITE_NAME
+    return FOLDER_READ_NAME if match[1] == "read" else FOLDER_ADMIN_NAME
 
 
 def is_folder_capability(name: str) -> bool:
-    return _FOLDER_CAPABILITY.fullmatch(name) is not None
+    return folder_permission(name) is not None
 
 
 class DeviceInvocationStatus(StrEnum):
@@ -148,7 +162,11 @@ def device_capability_issue(
 ) -> DeviceRoutingIssue | None:
     """Validate declared capabilities consistently for API input and durable rows."""
 
-    if len(capabilities) == 1 and is_folder_capability(next(iter(capabilities))):
+    if 0 < len(capabilities) <= MAX_FOLDER_CAPABILITIES and all(
+        map(is_folder_capability, capabilities)
+    ):
+        if len({name[-32:] for name in capabilities}) > 8:
+            return DeviceRoutingIssue("device.folder_limit", "Choose up to eight folders per Mac.")
         if kind in {DeviceKind.DESKTOP, DeviceKind.LAPTOP} and platform == "macos":
             return None
         return DeviceRoutingIssue("device.folder_requires_mac", "folder access requires a Mac")
@@ -366,6 +384,7 @@ class DeviceInvocation(BaseModel):
     tool_name: str = Field(min_length=1, max_length=255)
     arguments: dict[str, Any]
     status: DeviceInvocationStatus
+    output: str | None = Field(default=None, max_length=65536, repr=False)
     created_at: datetime
     resolved_at: datetime | None = None
 

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+from collections.abc import Awaitable, Callable
 from typing import Protocol
 from uuid import UUID
 
@@ -45,6 +46,7 @@ class BrowserContinuationService:
         runs: VerifiedBrowserRunResumer,
         profiles: AuthenticationReader,
         principal: Principal,
+        expire_scheduled_input: Callable[[UUID], Awaitable[None]] | None = None,
     ) -> None:
         self._uow_factory = uow_factory
         self._clock = clock
@@ -52,6 +54,7 @@ class BrowserContinuationService:
         self._profiles = profiles
         self._principal = principal
         self._cursor: UUID | None = None
+        self._expire_scheduled_input = expire_scheduled_input
 
     async def resume_profile(self, principal: Principal, profile_id: UUID) -> int:
         """Fast path after a recorded service outcome; the sweep covers later pages."""
@@ -76,6 +79,16 @@ class BrowserContinuationService:
                     if paginate:
                         self._cursor = run.id
                     try:
+                        # Only the maintenance scan expires scheduled questions. A
+                        # short browser sign-in window is not the run deadline.
+                        if (
+                            paginate
+                            and self._expire_scheduled_input is not None
+                            and run.deadline_at is not None
+                            and run.deadline_at <= self._clock.now()
+                        ):
+                            await self._expire_scheduled_input(run.id)
+                            continue
                         async with self._uow_factory() as uow:
                             checkpoint = await uow.checkpoints.latest(run.id)
                             raw = (

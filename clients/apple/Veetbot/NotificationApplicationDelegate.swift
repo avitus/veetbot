@@ -140,8 +140,8 @@ class NotificationApplicationDelegateBase: NSObject, @preconcurrency UNUserNotif
     /// capabilities the owner has switched on.
     func registrationDescriptor() -> AppleDeviceDescriptor {
         #if os(macOS)
-        if let grant = model?.writableFolder {
-            return AppleDeviceDescriptor.current(capabilities: [grant.capability])
+        if let model, !model.sharedFolders.isEmpty {
+            return AppleDeviceDescriptor.current(capabilities: model.folderCapabilities)
         }
         #endif
         return AppleDeviceDescriptor.current(capabilities: smsPreferences?.declaredCapabilities ?? [])
@@ -195,9 +195,9 @@ class NotificationApplicationDelegateBase: NSObject, @preconcurrency UNUserNotif
         let payload = NotificationPushPayload(userInfo: notification.request.content.userInfo)
         #if os(macOS)
         if let model, let payload, payload.kind == .deviceInvocation,
-           payload.deviceID == model.registeredDeviceID, model.writableFolder != nil {
+           payload.deviceID == model.registeredDeviceID, !model.sharedFolders.isEmpty {
             completionHandler([])
-            Task { await model.receiveFolderWrites() }
+            Task { await model.receiveFolderRequests() }
             return
         }
         #endif

@@ -42,6 +42,7 @@ class DeviceInvocationStore(Protocol):
         device_id: UUID,
         status: DeviceInvocationStatus,
         at: datetime,
+        output: str | None = None,
     ) -> DeviceInvocation:
         """Resolve a pending invocation with the device's terminal result.
 

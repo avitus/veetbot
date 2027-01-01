@@ -96,3 +96,18 @@ def test_repair_timers_skip_releases_without_their_commands() -> None:
         unit = Path("deploy/systemd") / name
         condition = f"ConditionPathExists=/opt/veetbot/current/{unit}"
         assert condition in (ROOT / unit).read_text().splitlines()
+
+
+def test_worker_shutdown_drains_stdio_before_killing_children() -> None:
+    for role in ("worker", "async-worker"):
+        unit = (ROOT / f"deploy/systemd/veetbot-{role}.service").read_text()
+        assert "KillMode=mixed" in unit
+        assert "TimeoutStopSec=60s" in unit
+
+
+def test_scheduler_starts_after_async_worker_on_release() -> None:
+    unit = (ROOT / "deploy/systemd/veetbot-schedule.service").read_text()
+    assert any(
+        line.startswith("After=") and "veetbot-async-worker.service" in line[6:].split()
+        for line in unit.splitlines()
+    )

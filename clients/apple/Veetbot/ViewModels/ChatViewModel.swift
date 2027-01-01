@@ -425,39 +425,37 @@ public final class ChatViewModel: ObservableObject {
     private var smsInvocations = SmsInvocationQueue()
     private var smsInvocationDeviceID: UUID?
     #if os(macOS)
-    @Published private(set) var writableFolder: WritableFolder?
-    @Published private(set) var registeredFolderCapability: String?
+    @Published private(set) var sharedFolders: [WritableFolder] = []
+    @Published private(set) var registeredFolderCapabilities: Set<String> = []
+    var folderCapabilities: [String] { sharedFolders.flatMap(\.capabilities).sorted() }
     private var folderAccount: String?
     private var folderRegistrationTask: Task<Void, Never>?
     private var folderRegistrationRequest: UUID?
 
-    func chooseWritableFolder(_ url: URL) {
-        guard let folderAccount, isConfigured else { return }
+    func updateFolders(_ change: (String) throws -> Void) {
+        guard let folderAccount, isConfigured, !isReconfiguring else { return }
         do {
-            writableFolder = try WritableFolder.select(url, account: folderAccount)
+            try change(folderAccount)
+            sharedFolders = WritableFolder.all(for: folderAccount)
             requestDeviceCapabilityRegistration()
         } catch { present(error) }
     }
 
-    func removeWritableFolder() {
-        WritableFolder.remove()
-        writableFolder = nil
-        requestDeviceCapabilityRegistration()
-    }
-
-    func receiveFolderWrites() async {
-        guard isConfigured, !isReconfiguring, let grant = writableFolder,
+    func receiveFolderRequests() async {
+        guard isConfigured, !isReconfiguring, !sharedFolders.isEmpty,
               let api, let deviceID = registeredDeviceID else { return }
         let generation = connectionGeneration
         guard let pending = try? await api.pendingInvocations(deviceID: deviceID) else { return }
         let receipts = URL.applicationSupportDirectory
             .appending(path: "Veetbot/FolderWrites/receipts.json")
-        for call in pending.invocations where call.toolName == grant.capability {
+        for call in pending.invocations {
             guard !Task.isCancelled, generation == connectionGeneration, isConfigured,
-                  !isReconfiguring, writableFolder?.capability == grant.capability,
-                  registeredDeviceID == deviceID else { return }
-            let result = (try? grant.apply(call, receipts: receipts)) ?? .failed
-            _ = try? await api.postInvocationResult(deviceID: deviceID, invocationID: call.id, result: result)
+                  !isReconfiguring, registeredDeviceID == deviceID else { return }
+            guard let grant = sharedFolders.first(where: { $0.capabilities.contains(call.toolName) }),
+                  grant.account == folderAccount else { continue }
+            let reply = (try? grant.perform(call, receipts: receipts)) ?? FolderResponse(status: .failed)
+            _ = try? await api.postInvocationResult(deviceID: deviceID, invocationID: call.id,
+                                                   result: reply.status, output: reply.output)
         }
     }
     #endif
@@ -522,7 +520,7 @@ public final class ChatViewModel: ObservableObject {
             if credentialsChanged || previousConfiguration?.baseURL != configuration.baseURL {
                 #if os(macOS)
                 WritableFolder.remove()
-                writableFolder = nil
+                sharedFolders = []
                 folderAccount = nil
                 #endif
                 await abandonWebsiteAuthenticationCeremony(using: api)
@@ -600,7 +598,7 @@ public final class ChatViewModel: ObservableObject {
         let erasure = kindleLogins.beginDisconnect()
         #if os(macOS)
         WritableFolder.remove()
-        writableFolder = nil
+        sharedFolders = []
         folderAccount = nil
         #endif
         dismissCallResult()
@@ -694,10 +692,10 @@ public final class ChatViewModel: ObservableObject {
             )
             guard generation == connectionGeneration else { return }
             notificationFeatureAvailable = outcome != .unsupported
-            if case .registered(let deviceID, let folderCapability) = outcome {
+            if case .registered(let deviceID, let folderCapabilities) = outcome {
                 registeredDeviceID = deviceID
                 #if os(macOS)
-                registeredFolderCapability = folderCapability
+                registeredFolderCapabilities = folderCapabilities
                 #endif
             }
         } catch {
@@ -871,8 +869,8 @@ public final class ChatViewModel: ObservableObject {
             return
         }
         #if os(macOS)
-        if deviceID == registeredDeviceID, writableFolder != nil {
-            await receiveFolderWrites()
+        if deviceID == registeredDeviceID, !sharedFolders.isEmpty {
+            await receiveFolderRequests()
             return
         }
         #endif
@@ -941,7 +939,7 @@ public final class ChatViewModel: ObservableObject {
         smsServiceBaseURL = nil
         registeredDeviceID = nil
         #if os(macOS)
-        registeredFolderCapability = nil
+        registeredFolderCapabilities = []
         #endif
         pendingSmsInvocation = nil
     }
@@ -3696,7 +3694,7 @@ public final class ChatViewModel: ObservableObject {
         guard installedGeneration == connectionGeneration else { throw CancellationError() }
         #if os(macOS)
         folderAccount = WritableFolder.accountKey(server: configuration.baseURL, token: bearerToken)
-        writableFolder = folderAccount.flatMap { WritableFolder.load(for: $0) }
+        sharedFolders = folderAccount.map { WritableFolder.all(for: $0) } ?? []
         #endif
         api = VeetbotAPIClient(transport: transport)
         eventStream = ReconnectingEventStream(reader: SSEReader(transport: transport))

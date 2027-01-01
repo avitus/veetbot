@@ -619,21 +619,29 @@ extension EnvironmentValues {
     }
 }
 
+/// Shared by the regular-width menu and the compact Email menu.
+struct ClientUtilityButtons: View {
+    @Environment(\.clientUtilities) private var actions
+
+    var body: some View {
+        Button("Memory", systemImage: "brain.head.profile", action: actions.memory)
+        Button("People", systemImage: "person.2", action: actions.people)
+        Button("Schedules", systemImage: "calendar", action: actions.schedules)
+        Button("Persona", systemImage: "sparkles", action: actions.persona)
+        Button("Settings", systemImage: "gearshape", action: actions.settings)
+    }
+}
+
 /// The same top-right utilities in every regular-width iPad mode.
 struct ClientUtilitiesMenu: View {
     let identifier: String
     let mode: ClientMode
     @Environment(\.activeClientMode) private var activeMode
-    @Environment(\.clientUtilities) private var actions
 
     var body: some View {
         if activeMode == mode {
             Menu {
-                Button("Memory", systemImage: "brain.head.profile", action: actions.memory)
-                Button("People", systemImage: "person.2", action: actions.people)
-                Button("Schedules", systemImage: "calendar", action: actions.schedules)
-                Button("Persona", systemImage: "sparkles", action: actions.persona)
-                Button("Settings", systemImage: "gearshape", action: actions.settings)
+                ClientUtilityButtons()
             } label: {
                 Image(systemName: "ellipsis.circle")
                     .foregroundColor(AppTheme.inkSoft)

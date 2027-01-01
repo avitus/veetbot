@@ -62,7 +62,7 @@ public struct AppleDeviceDescriptor: Equatable, Sendable {
         let platform = "macos"
         // A fresh negotiation after a push-only fallback must reach the server even if
         // this same grant succeeded earlier. Retries of this descriptor keep its key.
-        let revision = capabilities.contains(where: { $0.hasPrefix("device.folder.write_") })
+        let revision = capabilities.contains(where: { $0.hasPrefix("device.folder.") })
             ? UUID().uuidString : WritableFolder.registrationRevision(defaults: defaults)
         #endif
         #if DEBUG
@@ -83,7 +83,7 @@ public struct AppleDeviceDescriptor: Equatable, Sendable {
 }
 
 public enum DeviceRegistrationOutcome: Equatable, Sendable {
-    case registered(UUID, folderCapability: String? = nil)
+    case registered(UUID, folderCapabilities: Set<String> = [])
     case unsupported
 }
 
@@ -130,14 +130,14 @@ public actor DeviceRegistrationCoordinator {
             do {
                 device = try await upload(capabilities: descriptor.capabilities)
             } catch HTTPTransportError.api(let error) where descriptor.platform == "macos"
-                && descriptor.capabilities.count == 1
-                && descriptor.capabilities[0].hasPrefix("device.folder.write_")
+                && !descriptor.capabilities.isEmpty
+                && descriptor.capabilities.allSatisfy({ $0.hasPrefix("device.folder.") })
                 && error.statusCode == 422 && error.code.rawValue == "device_validation_error"
                 && (error.details.reason == "device.folder_disabled" || error.details.reason == "device.capability_unknown") {
                 device = try await upload(capabilities: [])
             }
             registeredDeviceIDs[api.notificationServerID] = device.id
-            return .registered(device.id, folderCapability: device.capabilities.first { $0.hasPrefix("device.folder.write_") })
+            return .registered(device.id, folderCapabilities: Set(device.capabilities.filter { $0.hasPrefix("device.folder.") }))
         } catch {
             if Self.isUnsupported(error) { return .unsupported }
             throw error

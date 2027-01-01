@@ -463,6 +463,7 @@ class DeviceService(Protocol):
         device_id: UUID,
         invocation_id: UUID,
         status: DeviceInvocationStatus,
+        output: str | None = None,
     ) -> DeviceInvocationResultView: ...
 
 

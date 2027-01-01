@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Awaitable, Callable, Sequence
 from typing import Protocol
 from uuid import UUID
 
@@ -60,12 +60,17 @@ class TokenEstimator(Protocol):
     def reconcile(self, model_id: str, estimated: int, actual: int) -> None: ...
 
 
+type Summarize = Callable[[str], Awaitable[str | None]]
+
+
 class Compactor(Protocol):
     async def compact(
         self,
         checkpoint: RunCheckpoint,
         budget: ContextBudget,
         reason: str,
+        *,
+        summarize: Summarize | None = None,
     ) -> tuple[RunCheckpoint, CompactionResult]: ...
 
 

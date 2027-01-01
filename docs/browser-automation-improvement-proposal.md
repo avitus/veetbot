@@ -348,6 +348,22 @@ lets a reviewed recipe require the expected account in every visible row.
 If a report mixes accounts or returns only part of the table, the workflow
 stops before using a matching row to request approval.
 
+The W6 continuation in [ADR-0403](adr/0403-verify-expected-browser-keys.md)
+lets a reviewed workflow check exactly which records a report contains.
+Reordering the records is safe. Replacing one order with another stops
+the workflow even when the count and account still match.
+
+The W6 continuation in [ADR-0404](adr/0404-check-values-on-specific-browser-rows.md)
+checks values on specific records. A recipe can require one order to be
+ready and another to be closed. If those statuses swap, the workflow stops
+before approval even though both order IDs and both statuses are present.
+
+The W4/W6 continuation in [ADR-0405](adr/0405-recheck-browser-destinations-at-branch-decisions.md)
+lets a reviewed observation confirm the account before it chooses a branch.
+When a subsequent action or extraction rechecks that branch, it checks the
+account again. A report that still says ready after an account switch can
+no longer satisfy that guard.
+
 The W4/W6 progress repair for the reviewed X briefing distinguishes an empty
 feed from a repeated window. An unchanged unlinked post no longer spends
 six empty-page retries. A changing timestamp on a known post no longer

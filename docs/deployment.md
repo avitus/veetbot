@@ -113,11 +113,11 @@ Each release is named `YYYYMMDD-HHMMSS-<7-character-commit>`. The server:
 7. stops the run workers, rechecks provider pins and records the cutover checkpoint.
    It then reconciles the browser-profile service with the candidate image, switches
    `/opt/veetbot/current`, publishes the board's runtime manifest, tags the sandbox,
-   builder and code sandbox images as `production`, and restarts the enabled units;
+   builder and code sandbox images as `production`, and restarts the enabled units.
 8. requires the local readiness probe to return
    `X-Veetbot-Release: <release-id>` within 180 one-second attempts
-   (`VEETBOT_HEALTH_TIMEOUT_SECS`; every unit restarts at once, and the API has
-   needed more than a minute to bind), makes an authenticated request to the
+   (`VEETBOT_HEALTH_TIMEOUT_SECS`, since the API has needed more than a
+   minute to bind), makes an authenticated request to the
    authoritative session index and model settings (up to five attempts two seconds apart
    when a request times out, cannot connect or returns a 5xx; any other answer is final),
    and requires every process to run from the promoted directory;
@@ -3201,6 +3201,11 @@ admission by itself; prepare and install the files again once the owner
 decides.
 
 ### Application reliability diagnostics and optional alerts (ADR-0205)
+
+Systemd signals the run workers' main processes first so they can finish
+active work with their stdio servers. The stop timeout still bounds cleanup.
+In the joint restart the scheduler starts after the async worker starts.
+This orders process startup without guaranteeing a free worker slot.
 
 After deploying the reliability changes, use the existing protected owner
 operator environment to run `agent run reliability --hours 24 --json`.

@@ -94,9 +94,10 @@ class _RacingInvocationStore:
         device_id: UUID,
         status: DeviceInvocationStatus,
         at: datetime,
+        output: str | None = None,
     ) -> DeviceInvocation:
         return await self._inner.record_result(
-            invocation_id, device_id=device_id, status=status, at=at
+            invocation_id, device_id=device_id, status=status, at=at, output=output
         )
 
     async def expire_overdue(self, *, now: datetime, timeout_seconds: int) -> int:

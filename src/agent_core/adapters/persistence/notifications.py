@@ -283,6 +283,23 @@ class InMemoryNotificationOutbox:
     async def run_seen(self, principal: Principal, run_id: UUID) -> bool:
         return (principal.tenant_id, principal.principal_id, run_id) in self._seen_runs
 
+    async def delivered_failure_devices(self, principal: Principal, run_id: UUID) -> set[UUID]:
+        async with self._lock:
+            ids = {
+                row.id
+                for row in self._notifications.values()
+                if row.run_id == run_id
+                and _owned_by(row, principal)
+                and row.kind
+                in {NotificationKind.RUN_FAILED, NotificationKind.SCHEDULE_RUN_FINISHED}
+                and row.payload.status == "FAILED"
+            }
+            return {
+                delivery.device_id
+                for delivery in self._deliveries.values()
+                if delivery.notification_id in ids and delivery.outcome is DeliveryOutcome.DELIVERED
+            }
+
     async def enqueue(self, notification: NewNotification) -> Notification | None:
         async with self._lock:
             if notification.dedupe_key in self._dedupe_keys:
@@ -790,6 +807,29 @@ class PostgresNotificationOutbox:
     def __init__(self, session: AsyncSession, clock: Clock) -> None:
         self._session = session
         self._clock = clock
+
+    async def delivered_failure_devices(self, principal: Principal, run_id: UUID) -> set[UUID]:
+        row = NotificationOutboxRow
+        delivery = NotificationDeliveryRow
+        return set(
+            await self._session.scalars(
+                select(delivery.device_id)
+                .join(row, row.id == delivery.notification_id)
+                .where(
+                    row.tenant_id == principal.tenant_id,
+                    row.principal_id == principal.principal_id,
+                    row.run_id == run_id,
+                    row.kind.in_(
+                        [
+                            NotificationKind.RUN_FAILED.value,
+                            NotificationKind.SCHEDULE_RUN_FINISHED.value,
+                        ]
+                    ),
+                    row.payload["status"].as_string() == "FAILED",
+                    delivery.outcome == DeliveryOutcome.DELIVERED.value,
+                )
+            )
+        )
 
     async def enqueue(self, notification: NewNotification) -> Notification | None:
         statement = (

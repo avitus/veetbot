@@ -14,6 +14,7 @@ from sqlalchemy import text
 
 from agent_core.adapters.persistence.database import create_engine
 from agent_core.adapters.persistence.project_tables import PostgresProjectTables
+from agent_core.adapters.persistence.revision import EXPECTED_REVISION
 from agent_core.bootstrap import build
 from agent_core.domain.messages import FakeModelScript, ScriptedToolCall, ScriptedTurn, TextPart
 from agent_core.domain.tools import ToolExecutionContext, ToolResult
@@ -515,7 +516,7 @@ async def test_migration_preserves_preexisting_catalogs_and_refuses_loss() -> No
                 )
                 assert (
                     await conn.scalar(text("SELECT version_num FROM alembic_version"))
-                    == "f51e92b047c3"
+                    == EXPECTED_REVISION
                 )
                 await conn.execute(text("DROP TRIGGER refuse_revision ON alembic_version"))
             downgraded = migrate(*preserve)

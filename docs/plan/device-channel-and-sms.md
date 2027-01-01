@@ -150,6 +150,7 @@ device_invocations
   run_id UUID NOT NULL REFERENCES runs(id) ON DELETE CASCADE
   tool_name TEXT NOT NULL
   arguments JSONB NOT NULL
+  output TEXT NULL               -- successful Mac reads only
   status TEXT NOT NULL           -- pending | sent | cancelled | failed | expired
   created_at TIMESTAMPTZ NOT NULL
   resolved_at TIMESTAMPTZ NULL
@@ -178,7 +179,7 @@ device_triage_sessions
 All three flags default off. Enable `AGENT_DEVICE_CHANNEL_ENABLED` together
 with at least one capability. `AGENT_DEVICE_SMS_ENABLED` enables SMS send and
 message ingest. `AGENT_DEVICE_FOLDER_ENABLED` enables Mac folder registration
-and writes. A folder-only deployment mounts the pending and result routes.
+and operations. A folder-only deployment mounts the pending and result routes.
 Notification API and dispatch supply registration and invocation wakes.
 
 The limits are `invocation_timeout_seconds` (300),
@@ -250,26 +251,34 @@ the roadmap or in this document's open questions.
 
 ## Mac folder access
 
-In Settings, choose **Folder access** on each Mac and select a directory.
-The picker authorizes Veetbot to create and replace individual files directly
-in that directory. Keep the Mac app open and connected, with notifications
-enabled. Change folder rotates the grant. Remove access takes effect locally
-even when the server is unreachable.
+On the Mac, open **Settings → Folder access → Choose folder**. Select a
+directory, then use the menu beside its path to change access or choose
+**Remove access**. Keep the Mac app open and connected with notifications
+enabled. Each Mac can share up to eight folders.
 
-The Mac stores an app-scoped bookmark for the configured account and registers
-a random grant identifier. The server uses a separate device tool for each
-grant. Its description names the Mac. The tool accepts a single visible
-filename and up to 65,536 characters of UTF-8 text or base64 content. The
-device verifies the grant and deadline, persists an invocation receipt and
-atomically replaces the destination entry. A lost acknowledgement can be
-retried without replacing a subsequent owner edit. A crash between the write
-and the success receipt leaves the outcome unconfirmed.
+| Access | What Veetbot can do inside the folder and its subfolders |
+| --- | --- |
+| Read (default) | List visible entries and read files into the chat. |
+| Write | Read, create and replace files. |
+| Admin | Read and write, plus create folders, move or rename items, and permanently delete individual files or empty folders with approval. |
 
-The rule for trusted owner writes enters the policy profile only when folder
-support is enabled. Existing hardline checks and untrusted-origin approvals
-apply. The signed-in app validates the current local grant again before writing.
-See [ADR-0356](../adr/0356-mac-folder-access.md).
+A previous **Write only** selection still permits only direct file creation
+and replacement. Changing a level replaces that folder's grant. Removing
+access takes effect locally even if registration is offline. An enclosing
+folder grant covers its subfolders independently.
 
+The Mac registers random identifiers and keeps paths and bookmarks local.
+A listing returns the folder name and up to 100 entries. Reads return up to
+65,536 bytes of text or 49,152 bytes encoded as base64 per request. The
+server stores the first successful read response with the invocation and
+treats it as external, untrusted data. Reads reject malformed UTF-8. The
+deadline and current grant apply to first completion. An active device can
+retry an accepted result and receive the original receipt after expiry or
+a folder grant change. Writes accept up to 65,536 characters
+of UTF-8 text or base64. A receipt protects later edits if a reply is lost.
+A crash between the change and the success receipt leaves the outcome
+unconfirmed. Existing hardline checks and untrusted-origin approvals apply.
+See [ADR-0406](../adr/0406-mac-folder-permissions.md).
 
 Under [ADR-0363](../adr/0363-owner-approval-boundaries.md), an explicit owner
 instruction for one ordinary text can cover the chat approval after a web

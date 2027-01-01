@@ -121,3 +121,75 @@ async def test_postgres_terminal_accounting_is_exactly_once_under_concurrency() 
         assert sorted(results) == [False, True]
         current = await composition.schedules.get(composition.principal, record.schedule.id)
         assert current.schedule.consecutive_failures == 1
+
+
+async def test_overdue_scheduled_question_fails_once_and_releases_overlap() -> None:
+    from datetime import timedelta
+
+    from agent_core.domain.policies import RiskLevel, SideEffectClass
+    from agent_core.domain.runs import FailureReason
+    from agent_core.domain.tools import ToolInvocation, ToolInvocationStatus
+    from agent_core.runtime.worker import MaintenanceWorker
+    from tests.integration.test_schedule_materializer_m11 import _materializer
+
+    async with build(settings=database_settings(), storage="postgres", fixed_clock_at=NOW) as app:
+        async with app.uow_factory() as uow:
+            await uow.agents.put(agent())
+        record = await app.schedules.create(app.principal, _definition("Ask"), "expired-question")
+        clock = app.clock
+        assert isinstance(clock, FixedClock)
+        assert record.schedule.next_fire_at is not None
+        clock.advance(record.schedule.next_fire_at - clock.now())
+        materializer = _materializer(app, allow_all_admission=True)
+        first = await materializer.materialize(record.schedule.id)
+        assert first is not None and first.run_id is not None
+        async with app.uow_factory() as uow:
+            await uow.runs.transition(first.run_id, RunStatus.QUEUED, RunStatus.RUNNING)
+            await uow.runs.transition(first.run_id, RunStatus.RUNNING, RunStatus.WAITING_FOR_USER)
+            assert first.session_id is not None
+            await uow.invocations.create(
+                ToolInvocation(
+                    id=app.ids.new_id(),
+                    session_id=first.session_id,
+                    run_id=first.run_id,
+                    step_number=1,
+                    call_id="ask",
+                    tool_name="conversation.ask_user",
+                    tool_version="1.0.0",
+                    side_effect=SideEffectClass.NONE,
+                    risk=RiskLevel.LOW,
+                    status=ToolInvocationStatus.RUNNING,
+                    raw_arguments="{}",
+                    idempotency_key="ask",
+                    suspended_kind="user_input",
+                    suspended_ref=str(app.ids.new_id()),
+                    created_at=clock.now(),
+                    updated_at=clock.now(),
+                )
+            )
+        maintenance = app.maintenance_factory()
+        assert isinstance(maintenance, MaintenanceWorker)
+        await maintenance.run_once()
+        assert (await app.runs.get(first.run_id)).status is RunStatus.WAITING_FOR_USER
+        clock.advance(timedelta(seconds=60))
+        await maintenance.run_once()
+        clock.advance(timedelta(seconds=15))
+        await maintenance.run_once()
+        expired = await app.runs.get(first.run_id)
+        assert expired.status is RunStatus.FAILED
+        assert expired.failure and expired.failure.reason is FailureReason.INPUT_DEADLINE_EXCEEDED
+        async with app.uow_factory() as uow:
+            [invocation] = await uow.invocations.list_for_run(first.run_id, app.principal)
+            assert invocation.status is ToolInvocationStatus.FAILED
+            assert invocation.outcome and invocation.outcome.reason_code == "tool.timeout"
+            assert invocation.suspended_kind is None
+            checkpoint = await uow.checkpoints.latest(first.run_id)
+            assert checkpoint and checkpoint.status is RunStatus.FAILED
+        events = await app.runs.events(first.run_id)
+        assert sum(e.event_type == "run.failed" for e in events) == 1
+        current = await app.schedules.get(app.principal, record.schedule.id)
+        assert current.schedule.consecutive_failures == 1
+        assert current.schedule.next_fire_at is not None
+        clock.advance(current.schedule.next_fire_at - clock.now())
+        second = await materializer.materialize(record.schedule.id)
+        assert second is not None and second.run_id and second.run_id != first.run_id

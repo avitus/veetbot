@@ -1183,11 +1183,11 @@ request_timeout_seconds   default  30   per call, capped by the tool
 idle_timeout_seconds      default 900   close an unused connection
 ```
 
-The per-call timeout is `min(request_timeout, spec.timeout_seconds,
-remaining run budget)`, and it is the effective value that lands in
-`ToolExecutionContext.timeout_seconds`. A server cannot extend it by
-responding slowly, and a tool cannot extend it by declaring a large
-`timeout_seconds`, because the run deadline is always in the minimum.
+The effective `ToolExecutionContext.timeout_seconds` is the minimum of the
+request timeout, the tool's declared timeout and the remaining run budget.
+HTTP reads, including discovery, use the server's configured response timeout
+within the handshake or tool deadline. Connection, write and pool waits each
+retain their five-second bounds.
 
 Each API and worker process checks its own connections at most every thirty
 seconds (or the configured idle timeout, if shorter). An unused connection

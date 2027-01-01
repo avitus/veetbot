@@ -1322,6 +1322,10 @@ Parallel tool invocations get one unit of work each rather than sharing
 the turn's, which is Section 2.2's sentence about `AsyncSession` and
 concurrent tasks arriving at the implementer.
 
+PostgreSQL cleanup shields rollback and session close from a cancelled
+request scope, including a disconnect during tenant setup. The shield does
+not cover the request or its commit.
+
 ### What crosses the boundary
 
 Rule 7 states the prohibition. Its positive form, which is what someone

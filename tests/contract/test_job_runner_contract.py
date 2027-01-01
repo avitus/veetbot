@@ -2,9 +2,13 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
+from contextlib import suppress
 from datetime import UTC, datetime
 from uuid import UUID
+
+import pytest
 
 from agent_core.adapters.determinism import FixedClock, SequenceIdFactory
 from agent_core.adapters.execution.fake import FakeExecutionEnvironment, fake_image_digest
@@ -125,9 +129,67 @@ async def test_declared_calls_reach_the_supplied_broker_without_an_implicit_mode
     assert environment.live_environment_ids() == frozenset()
 
 
-async def test_a_job_failure_is_repair_feedback_and_releases_its_sandbox() -> None:
-    import pytest
+@pytest.mark.parametrize("hang", [False, True])
+async def test_a_sandbox_cannot_turn_an_expired_broker_request_into_success(hang: bool) -> None:
+    from agent_core.domain.errors import BudgetExceededError
+    from agent_core.domain.execution import BridgeEndpoint, EnvironmentHandle, ExecutionCommand
+    from agent_core.tools.bridge import ProgrammaticBridgeSession
 
+    class IgnoringEnvironment(FakeExecutionEnvironment):
+        async def execute_with_bridge(
+            self,
+            environment: EnvironmentHandle,
+            command: ExecutionCommand,
+            endpoint: BridgeEndpoint,
+            handler: object,
+        ) -> ExecutionResult:
+            assert isinstance(handler, ProgrammaticBridgeSession)
+            for ordinal in range(2):
+                request = {
+                    "token": endpoint.token,
+                    "call": "http.request",
+                    "arguments": {},
+                    "ordinal": ordinal,
+                }
+                # The relay converts uncaught dispatch errors to generic failure replies.
+                with suppress(BudgetExceededError):
+                    await handler.handle(json.dumps(request).encode())
+            if hang:
+                await asyncio.sleep(30)
+            return await self.execute(environment, command)
+
+    environment = IgnoringEnvironment(
+        FixedClock(datetime(2026, 10, 29, tzinfo=UTC)), SequenceIdFactory()
+    )
+    environment.queue_result(
+        ExecutionResult(0, b'{"ok":true,"value":"done"}', b"", False, False, False, None, (), 1)
+    )
+    runner = SandboxJobRunner(
+        SandboxManager(environment, image_digest=fake_image_digest(), limits=LIMITS)
+    )
+    deadline = BudgetExceededError("deadline_exceeded", "The run deadline elapsed.")
+    calls = []
+
+    async def broker(call: str, arguments: dict[str, object], call_id: str) -> dict[str, object]:
+        calls.append(call)
+        raise deadline
+
+    async with asyncio.timeout(2):
+        with pytest.raises(BudgetExceededError) as failure:
+            await runner.run(
+                JobProgram("def main(inputs, job): return 'done'", frozenset({"http.request"})),
+                {},
+                tenant_id="owner",
+                run_id=RUN,
+                lease_epoch=1,
+                dispatch=broker,
+            )
+    assert failure.value is deadline
+    assert calls == ["http.request"]
+    assert environment.live_environment_ids() == frozenset()
+
+
+async def test_a_job_failure_is_repair_feedback_and_releases_its_sandbox() -> None:
     from agent_core.domain.jobs import JobExecutionError
 
     environment = FakeExecutionEnvironment(
@@ -168,8 +230,6 @@ async def test_a_job_failure_is_repair_feedback_and_releases_its_sandbox() -> No
 async def test_cancelling_execution_releases_the_job_sandbox() -> None:
     import asyncio
 
-    import pytest
-
     from agent_core.domain.execution import EnvironmentHandle, ExecutionCommand
 
     class CancelledEnvironment(FakeExecutionEnvironment):
@@ -202,8 +262,6 @@ async def test_cancelling_execution_releases_the_job_sandbox() -> None:
 
 async def test_catching_the_bridge_call_limit_cannot_turn_a_failed_job_into_success() -> None:
     from typing import Any
-
-    import pytest
 
     from agent_core.domain.jobs import JobExecutionError
     from agent_core.tools.bridge import ProgrammaticBridgeSession

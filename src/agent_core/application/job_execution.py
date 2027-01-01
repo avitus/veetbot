@@ -5,12 +5,14 @@ from __future__ import annotations
 import asyncio
 import logging
 from collections.abc import Awaitable, Callable
+from datetime import datetime
 from typing import Any, Protocol
 from uuid import UUID
 
 from agent_core.application.cockpit_feeds import CockpitFeedRefusedError, CockpitFeeds
 from agent_core.application.job_broker import JobBroker
 from agent_core.domain.agents import Principal
+from agent_core.domain.errors import BudgetExceededError
 from agent_core.domain.events import NewEvent
 from agent_core.domain.jobs import JobAccess, JobBrokerError, JobManifest, JobProgram, JobResult
 from agent_core.ports.cockpit import JsonSchemaCheck
@@ -175,7 +177,8 @@ class JobExecution:
             raise JobBrokerError("job.feed_undeclared")
         logs: list[str] = []
 
-        async def event(kind: str, payload: dict[str, Any]) -> None:
+        async def event(kind: str, payload: dict[str, Any]) -> datetime | None:
+            """Record the event and return the run deadline for dispatch."""
             async with self.uow_factory() as uow:
                 run = await uow.runs.get(run_id, principal)
                 await uow.events.append(
@@ -188,6 +191,7 @@ class JobExecution:
                         payload=payload,
                     )
                 )
+                return run.deadline_at
 
         async def log(*, message: str, call_id: str) -> None:
             logs.append(message)
@@ -232,10 +236,13 @@ class JobExecution:
             """Run one broker call, recording its outcome and time but never its arguments."""
             logs.append(f"Broker request: {call}")
             # Deliberately omit arguments: URLs, bodies and prompts stay out of the log.
-            await event(
+            deadline = await event(
                 "job.broker.requested", {"operation": call, "call_id": call_id, "trial": trial}
             )
+            # Writing the request can consume the remaining budget.
             started = self.clock.now()
+            if deadline is not None and started >= deadline:
+                raise BudgetExceededError("deadline_exceeded", "The run deadline elapsed.")
             result = await broker.dispatch(call, arguments, call_id)
             # Outcome and time only, so a slow or failed run shows where it stopped. The call has
             # already happened, so losing this record must not lose the program's result; the
@@ -274,7 +281,7 @@ class JobExecution:
                     dispatch=dispatch,
                 )
             broker.check_result()
-        except (ValueError, TimeoutError):
+        except (BudgetExceededError, ValueError, TimeoutError):
             # ADR-0320: these end the run as failed, so its tiles say so.
             if not trial:
                 await self._mark_feeds_failed(principal, access, run_id)

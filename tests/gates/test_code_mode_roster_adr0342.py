@@ -23,6 +23,7 @@ from agent_core.bootstrap import (
     build,
 )
 from agent_core.context.estimator import ConservativeTokenEstimator
+from agent_core.domain.artifacts import ARTIFACT_INSTRUCTIONS
 from agent_core.domain.context import ContextPlan
 from agent_core.domain.execution import SANDBOX_RUN_CODE_TOOL_NAME
 from agent_core.domain.messages import FakeModelScript, ScriptedTurn, StopReason
@@ -128,9 +129,9 @@ async def test_chat_is_told_when_to_write_a_script_only_while_it_has_the_tool(
     )
     off = await _instructions(tmp_path / "off", code_mode=False)
 
-    assert on == DEFAULT_AGENT_INSTRUCTIONS + CODE_MODE_AGENT_INSTRUCTIONS
+    assert on == DEFAULT_AGENT_INSTRUCTIONS + ARTIFACT_INSTRUCTIONS + CODE_MODE_AGENT_INSTRUCTIONS
     assert without_the_tool == DEFAULT_AGENT_INSTRUCTIONS
-    assert off == DEFAULT_AGENT_INSTRUCTIONS
+    assert off == DEFAULT_AGENT_INSTRUCTIONS + ARTIFACT_INSTRUCTIONS
 
 
 def test_the_paragraph_names_the_tool_its_uses_and_what_stays_a_direct_call() -> None:

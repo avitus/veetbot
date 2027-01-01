@@ -7,7 +7,7 @@ from pydantic import ValidationError
 from agent_core.domain.agents import Principal
 from agent_core.domain.artifacts import ARTIFACT_DELETE_TOOL_NAME
 from agent_core.domain.browser import BrowserAction, BrowserActionKind, BrowserCondition
-from agent_core.domain.devices import FOLDER_WRITE_NAME, is_folder_capability
+from agent_core.domain.devices import FOLDER_WRITE_NAME, folder_permission
 from agent_core.domain.email_subscriptions import UNSUBSCRIBE_TOOL_NAME
 from agent_core.domain.policies import (
     POLICY_DECISION_RANK,
@@ -174,7 +174,7 @@ def evaluate_deterministic(
     # overlay below still applies to whatever the entry decided.
     rule_name = None if action.name == FOLDER_WRITE_NAME else action.name
     if (
-        is_folder_capability(action.name)
+        folder_permission(action.name) == FOLDER_WRITE_NAME
         and action.target.kind == "device"
         and action.target.device_id
         and action.side_effect is SideEffectClass.EXTERNAL_WRITE

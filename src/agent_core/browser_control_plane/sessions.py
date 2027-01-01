@@ -214,6 +214,12 @@ class _Start:
     published: bool = False
 
 
+@dataclass(slots=True)
+class _ReleasedName:
+    until: datetime
+    unsaved: bool = False
+
+
 class _AcquisitionNames:
     """Every acquisition name one instance answers to, and its bounds (ADR-0387).
 
@@ -240,7 +246,7 @@ class _AcquisitionNames:
         self.fenced: set[bytes] = set()
         self.remembered: OrderedDict[bytes, datetime] = OrderedDict()
         self.seen: OrderedDict[bytes, datetime] = OrderedDict()
-        self.released_seen: OrderedDict[bytes, datetime] = OrderedDict()
+        self.released_seen: OrderedDict[bytes, _ReleasedName] = OrderedDict()
         # The starts named acquisitions are making: a release ends its own.
         self.starts: dict[bytes, tuple[asyncio.Event, asyncio.Event]] = {}
         self._instance = secrets.token_urlsafe(16)
@@ -260,8 +266,8 @@ class _AcquisitionNames:
             # Forgotten by time as by room: what it held is unknown (ADR-0387).
             self._epoch += 1
         while self.released_seen:
-            _name, until = next(iter(self.released_seen.items()))
-            if until > now:
+            _name, release = next(iter(self.released_seen.items()))
+            if release.until > now:
                 break
             self.released_seen.popitem(last=False)
 
@@ -370,7 +376,9 @@ class _AcquisitionNames:
             # Never forgotten while it runs, whatever its hour.
             self.fenced.add(named)
         if admitted and named not in self.released_seen:
-            self.released_seen[named] = self._now() + timedelta(seconds=OUTCOME_KEPT_SECONDS)
+            self.released_seen[named] = _ReleasedName(
+                self._now() + timedelta(seconds=OUTCOME_KEPT_SECONDS)
+            )
         if self._can_remember(named) and named not in self.remembered:
             # Kept for its hour: a retry keeps the hour of the first release.
             self.remembered[named] = self._now() + timedelta(seconds=MAXIMUM_LEASE_LIFETIME_SECONDS)
@@ -1082,9 +1090,14 @@ class HostedProfileSessionService:
             self._saved.popitem(last=False)
         self._names.forget_expired(now)
         while self._unsaved:
-            _key, (until, _names) = next(iter(self._unsaved.items()))
+            _key, (until, names) = next(iter(self._unsaved.items()))
             if until > now:
                 return
+            # A late release can outlive the close. Keep its failed outcome on
+            # the existing fence without renewing either retention window.
+            for name in names:
+                if (release := self._names.released_seen.get(name)) is not None:
+                    release.unsaved = True
             self._unsaved.popitem(last=False)
 
     def _close_locked(
@@ -1302,6 +1315,9 @@ class HostedProfileSessionService:
 
     def _reported_unsaved_locked(self, named: bytes) -> bool:
         """A lease this name was answered with closed without its save."""
+        release = self._names.released_seen.get(named)
+        if release is not None and release.unsaved:
+            return True
         return any(named in names for _until, names in self._unsaved.values())
 
     async def _answer_once_set(self, event: asyncio.Event, answer_by: float) -> None:

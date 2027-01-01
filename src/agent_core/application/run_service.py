@@ -98,7 +98,7 @@ class RunService:
                         session = await uow.sessions.set_title_if_missing(
                             session.id, self._principal, title
                         )
-                agent = await uow.agents.get_version(session.agent_id, session.agent_version)
+                agent = await self._sessions.agent_for_chat_run(uow, session, self._principal)
                 limits = run_limits_for_session(agent, session)
                 consent = await uow.export_consent.get(
                     self._principal.tenant_id,
@@ -109,8 +109,8 @@ class RunService:
                     session_id=session.id,
                     tenant_id=session.tenant_id,
                     principal_scopes=set(self._principal.scopes),
-                    agent_id=session.agent_id,
-                    agent_version=session.agent_version,
+                    agent_id=agent.id,
+                    agent_version=agent.version,
                     status=RunStatus.QUEUED,
                     limits=limits,
                     priority=0,

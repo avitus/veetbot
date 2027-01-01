@@ -299,6 +299,26 @@ file a run exports is attached to its final reply.
 This is a judgment call on a question the plan leaves open, and it is
 recorded as such.
 
+### Continuing a long text export
+
+For large files that a short program can generate, use code mode when available
+and export the workspace path. For inline text, put the filename and media type
+before the content. If the output limit interrupts that final string, the
+invalid call still fails and produces no attachment. The refusal can offer its
+call ID for an explicit `artifact.export@2.1.0` continuation. Supply the same
+filename and media type, set `continue_from` to that ID and send only the
+missing suffix as `content`. Version 2.0 remains registered for pinned calls.
+
+The pipeline reads at most eight earlier fragments from this run's recorded
+model responses and refusals, newest first. Each must end inside a decodable
+content string at the token limit with a nonempty filename already present.
+Missing or erased evidence, duplicate
+fields, ambiguous escapes, different file metadata and workspace paths cannot
+supply a prefix. The complete text must pass credential screening and the
+1 MiB UTF-8 limit. Normalization, hashing, policy and attachment apply to the
+complete file. No partial file is stored as an artifact. A continuation still
+consumes the usual model and tool budgets.
+
 ## The classification table
 
 Every field of the completed `ToolSpec`, for all eight of the roster —

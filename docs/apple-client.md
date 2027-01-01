@@ -371,9 +371,10 @@ external states visible in App Store Connect and TestFlight.
 One submitted message creates one run, unless it is a follow-up to a run that
 is already working (below). A stable idempotency key is reused across
 connection retries. While a deploy restarts the API, the proxy in front of it
-answers with its own 502, 503 or 504 page; a follow-up's session read and the
-submission keep retrying through those answers for up to three minutes of
-backoff, the release's readiness bound, before a failure is shown. The API's
+answers with its own 502, 503 or 504 page. The session list, pending approvals,
+browser task grants and notification sync use the same restart window as a
+follow-up's session read and keyed submission. They retry those proxy responses
+for up to three minutes of backoff, the release's readiness bound. The API's
 own error responses keep the ordinary retry bound. If the server reports
 `active_run_exists` for a new message, the UI attaches to the named run and
 does not queue a second message. A waiting user's answer is routed to run input with the
@@ -972,19 +973,24 @@ Sender and attachment reveals are consumed once the Email panel mounts, includin
 when it was closed; changing threads clears an unhandled reveal. Thread changes
 and panel dismissal also cancel transient highlights. Sender cards
 refresh People context for the selected message’s date, even for the same sender.
-On touch the main page has an Email heading, count and appearance toggle; on
-the Mac the window toolbar carries the title instead ("Inbox · 2 need you":
-the collection in semibold, then how many need the owner in faint ink) and the
-appearance toggle, above a hairline. Compact screens put the mailbox collections in horizontal
-filter pills with Important first. Important uses the existing relevance threshold,
-including while searching; Suspected spam lists only uncleared flagged Inbox mail.
-On iPhone, tap the sidebar button to open Mailboxes for the account picker,
-Other mail, Suspected spam and mailbox status. Update problems also appear
-on the inbox. The magnifier opens search above the four filters. Larger layouts
-keep Find other mail. Navigation counts cover the
+On iPhone and in compact iPad windows, tap the Email title to switch between
+Cockpit, Chat and Email. Search replaces the title row until Cancel clears the
+query. The sliders open Mailboxes for accounts, Other mail, Suspected spam,
+Subscriptions when available and mailbox status. Update problems also appear
+on the inbox. More offers Refresh mail, Email learning and appearance alongside
+Memory, People, Schedules, Persona and Settings.
+Important, Inbox, Needs you and Handled show their counts in one row. A teal
+underline marks the selection. The row scrolls if larger text or counts need
+more room. Only a selected account or secondary mailbox adds a subtitle.
+On regular-width iPad the heading retains its count and appearance toggle.
+On the Mac the toolbar shows the collection in semibold, the attention count
+in faint ink ("Inbox · 2 need you") and the appearance toggle above a hairline.
+Important uses the existing relevance threshold, including while searching.
+Suspected spam lists only uncleared flagged Inbox mail.
+Larger layouts keep Find other mail. Navigation counts cover the
 account and search before paging and are omitted when an older server supplies none.
 The canvas references for this navigation are Mac revision `470590720605032448`,
-iPad revision `470590874544406528` and iPhone revision `471323187783827456`, in
+iPad revision `470590874544406528` and iPhone revision `488446456387219456`, in
 MagicPath project `462051782995116032`.
 On the Mac all four Email columns take the width the owner gives them, each
 kept on this Mac and restored at the next launch (MagicPath cozy-evening-6871):
@@ -1009,8 +1015,9 @@ subject, Veetbot's one-line gist, and a short state chip: an attention state
 ("Needs reply", "For your attention", "Check send status") on an amber wash, a
 draft state on teal, and a handled, archived or reported conversation in soft
 ink with no wash. The reason for inclusion is read in the conversation, not the
-row (ADR-0234). On iPhone a short amber line marks mail that needs a reply,
-approval or a delivery check. Handling or archiving a thread keeps draft
+row (ADR-0234). On iPhone an amber “Needs you” label sits beside the sender.
+Larger text and warnings about approval or delivery get a separate line.
+Handling or archiving a thread keeps draft
 warnings visible. If delivery is uncertain, reopen the thread to inspect
 the read-only draft. Routine state chips stay out of the list.
 The account label appears only when more than one account is
@@ -1240,8 +1247,8 @@ there is no duplicate approval step (ADR-0081).
 
 Unsubscribe assistance (Milestone 31, `plan/email-unsubscribe.md`) adds a
 Subscriptions surface to Email mode, in its own `EmailSubscriptionsViewModel`.
-The entry appears in the Email toolbar — the shared Mac window toolbar, and the
-iPhone and iPad navigation bar — only while an account's projection reports
+The entry appears in Mailboxes on compact screens, in the navigation bar on
+regular-width iPad and in the shared Mac window toolbar only while an account reports
 `unsubscribe_supported`. The open Mac window updates that entry when accounts
 finish loading or the connection is cleared. A server or account that advertises nothing shows no
 entry and no thread action, and the client never substitutes another command

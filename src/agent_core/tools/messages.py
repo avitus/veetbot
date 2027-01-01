@@ -234,6 +234,9 @@ TOOL_MESSAGES: dict[str, str] = {
         "No capture with that id can be read in this chat. Use an artifact id from a "
         "capture marker or truncation pointer in this conversation."
     ),
+    "artifact.unavailable": "Check artifact.list in this chat. Do not reconstruct missing files.",
+    "artifact.not_text": "This file is not UTF-8 text. Use artifact.reuse or artifact.attach.",
+    "artifact.too_large": "This file is too large. You can still use artifact.attach.",
     # ADR-0277: artifact.delete removes only files Chat generated in this chat.
     "artifact.not_deletable": (
         "Nothing was deleted. None of those ids is a file you generated in this chat; the "
@@ -278,6 +281,11 @@ TOOL_MESSAGES: dict[str, str] = {
     "tool.device_offline": (
         "The target device is offline or unreachable; the action was not performed."
     ),
+    "tool.device_read_failed": (
+        "The Mac could not read this item. Check the folder and relative path. "
+        "For large or binary files, request base64 chunks."
+    ),
+    "tool.device_write_failed": "The Mac did not confirm the folder change.",
     "tool.device_send_failed": "The device reported that the message was not sent.",
     "tool.unavailable": "The tool is unavailable in this deployment.",
     "tool.run_cancelled": "Not performed. The run was cancelled.",

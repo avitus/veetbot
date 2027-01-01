@@ -308,3 +308,51 @@ async def test_a_failed_refresh_on_entry_is_never_pushed_but_a_timer_failure_is(
         [sent] = await uow.notification_outbox.get_many(owner, (loud.id,))
     assert settled.status is NotificationStatus.SUPERSEDED
     assert sent.status is not NotificationStatus.SUPERSEDED
+
+
+async def test_one_alert_per_device_for_the_same_scheduled_failure() -> None:
+    from datetime import timedelta
+
+    from agent_core.adapters.determinism import SequenceIdFactory
+    from agent_core.adapters.push import FakePushTransport
+    from agent_core.application.notification_producer import NotificationProducer
+    from agent_core.domain.notifications import NotificationKind
+    from agent_core.domain.runs import RunStatus
+    from tests.contract.support import memory_uow_factory, run
+    from tests.contract.test_device_registry_contract import device
+    from tests.unit.test_notification_dispatcher_m12 import _dispatcher
+    from tests.unit.test_notification_producer_m12 import _occurrence, _revision, _schedule
+
+    clock, factory = await memory_uow_factory()
+    ids = SequenceIdFactory()
+    owner = principal()
+    failed = run(status=RunStatus.FAILED)
+    producer = NotificationProducer(clock=clock, ids=ids)
+    transport = FakePushTransport()
+    dispatcher = _dispatcher(factory, clock, ids, transport)
+    async with factory() as uow:
+        await uow.devices.upsert(device(), owner)
+        second = device(
+            device_id=UUID(int=942),
+            client_device_id="schedule-only",
+            token=ids.new_id().hex,
+            muted_kinds=frozenset({NotificationKind.RUN_FAILED}),
+        )
+        await uow.devices.upsert(second, owner)
+        await uow.runs.create(failed)
+        assert await producer.for_run_transition(
+            uow, run=failed, principal_id=owner.principal_id, status=RunStatus.FAILED
+        )
+    assert await dispatcher.run_once() == 1
+    assert len(transport.calls) == 1
+    async with factory() as uow:
+        assert await producer.for_schedule_run_accounted(
+            uow,
+            schedule=_schedule(),
+            revision=_revision(),
+            run=failed,
+            occurrence=_occurrence(OccurrenceDisposition.MATERIALIZED, with_run=True),
+        )
+    clock.advance(timedelta(seconds=91))
+    assert await dispatcher.run_once() == 1
+    assert [target.device_id for target, _ in transport.calls] == [device().id, second.id]

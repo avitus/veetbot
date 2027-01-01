@@ -549,6 +549,7 @@ from agent_core.domain.agents import (
     content_addressed_agent_version,
 )
 from agent_core.domain.approvals import ApprovalResolutionType
+from agent_core.domain.artifacts import ARTIFACT_INSTRUCTIONS, ARTIFACT_REUSE_TOOLS
 from agent_core.domain.browser import BrowserProfile, BrowserRunState
 from agent_core.domain.browser_act_views import TaskGrantSessionContext
 from agent_core.domain.captures import CAPTURE_READER_TOOL_NAME
@@ -564,7 +565,7 @@ from agent_core.domain.code import (
 from agent_core.domain.credentials import CredentialRef
 from agent_core.domain.delegations import DelegationCaps, DelegationDefaults
 from agent_core.domain.devices import (
-    FOLDER_WRITE_NAME,
+    FOLDER_PERMISSIONS,
     Device,
     DeviceKind,
     DeviceStatus,
@@ -834,9 +835,10 @@ from agent_core.titles.profiles import TitleProfiles
 from agent_core.titles.titling import ConversationTitlePass, request_title_after_run
 from agent_core.tools.artifact_build import ArtifactBuildTool
 from agent_core.tools.artifact_delete import ArtifactDeleteTool
-from agent_core.tools.artifact_export import ArtifactExportTool
+from agent_core.tools.artifact_export import ArtifactExportTool, ResumableArtifactExportTool
 from agent_core.tools.artifact_read_capture import ArtifactReadCaptureTool
 from agent_core.tools.artifact_read_guide import ArtifactReadGuideTool
+from agent_core.tools.artifact_reuse import GeneratedArtifactTool
 from agent_core.tools.ask_user import AskUserTool
 from agent_core.tools.browser_act import (
     BrowserActApprovalPresenter,
@@ -1477,8 +1479,8 @@ DEFAULT_AGENT_INSTRUCTIONS = (
     "system.current_time, or web.search when available. Do not use sandbox.run_command "
     "for those requests; use it only when arbitrary code execution is necessary. If no "
     "read-only tool can answer, explain the limitation or ask before proposing sandboxed "
-    "code execution. To give the user a text or workspace file, call artifact.export with "
-    "the text as content or a workspace path. For offline infographics, charts or diagrams, "
+    "code execution. Call artifact.export with a workspace path or inline text. Put "
+    "filename and media_type before content. For offline infographics, charts or diagrams, "
     "call artifact.read_guide through tool.call, then artifact.build with all inputs, argv and "
     "outputs. It renders and attaches in one operation; never split writes, rendering and "
     "export across approvals, which discard the workspace. Use observed data, label units "
@@ -1488,7 +1490,7 @@ DEFAULT_AGENT_INSTRUCTIONS = (
     "For other generated images or videos, use "
     "image.generate or video.generate when available. These tools attach the file to "
     "your reply automatically. Never say a file is attached unless its export or "
-    "generation tool succeeded. To delete files you generated in this chat when the owner "
+    "generation tool or artifact.attach succeeded. To delete generated files when the owner "
     "asks, call artifact.delete through tool.call with their artifact ids; it never deletes "
     "the owner's uploads. To keep an email attachment as a file when the owner asks, call "
     "mcp.gmail_read.save_attachment through tool.call (each account's read server has one) "
@@ -1528,6 +1530,7 @@ CODE_MODE_AGENT_INSTRUCTIONS = (
     "Use sandbox.run_code when the answer needs computation, such as paging through records "
     "in a loop and joining two lists. Call tools.<name>(...) with keyword arguments and "
     "print only the needed results. Make sends, deletes and other changes as direct calls. "
+    "For large files with repeated data, generate them with compact code and export by path. "
     "Where sandbox.run_command is needed, use subprocess inside the script."
 )
 _BROWSER_TOOL_NAMES = frozenset(
@@ -4176,6 +4179,7 @@ async def _compose(
             SandboxRunCodeTool(sandbox_manager, hard_ceiling_multiplier=hard_ceiling_multiplier)
         )
     registry.register(ArtifactExportTool())
+    registry.register(ResumableArtifactExportTool())
     registry.register(ArtifactReadGuideTool())
     registry.register(
         ArtifactBuildTool(
@@ -5544,6 +5548,8 @@ async def _compose(
             )
         )
         registry.register(ArtifactDeleteTool(uow_factory, clock))
+        for name in ARTIFACT_REUSE_TOOLS:
+            registry.register(GeneratedArtifactTool(name, uow_factory, general_artifact_store))
 
         async def reconcile_artifact_orphans() -> int:
             async def metadata_exists(artifact_id: UUID) -> bool:
@@ -6545,6 +6551,7 @@ async def _compose(
             resolve_open_question=working_state.resolve_question,
             trajectory_export_enabled=trajectory_export_enabled,
             live_events=live_events,
+            chat_sessions=session_service,
             offers_websites=isinstance(browser_provider, SessionBoundHostedBrowserProvider),
             run_steering_enabled=settings.run_steering_enabled,
         )
@@ -6555,6 +6562,7 @@ async def _compose(
             principal=principal,
             runs=public_run_service,
             profiles=browser_profile_service,
+            expire_scheduled_input=executor.expire_scheduled_input,
         )
 
         async def create_surface_session(
@@ -7917,6 +7925,7 @@ async def build(
         "artifact.build",
         "artifact.read_guide",
         ArtifactDeleteTool.spec.name,
+        *ARTIFACT_REUSE_TOOLS,
         *(["image.generate", "video.generate"] if media_enabled else []),
         WORKING_STATE_TOOL_NAME,
         SKILL_LOAD_TOOL_NAME,
@@ -7990,7 +7999,7 @@ async def build(
             if effective_settings.records_enabled
             else []
         ),
-        *([FOLDER_WRITE_NAME] if effective_settings.device_folder_enabled else []),
+        *(FOLDER_PERMISSIONS if effective_settings.device_folder_enabled else ()),
         *(
             [DEVICE_SMS_SEND_TOOL_NAME]
             if effective_settings.device_channel_enabled
@@ -8041,6 +8050,7 @@ async def build(
             # ADR-0277: unindexed, like the capture reader; the default
             # instructions name it, so it takes no index entry.
             ArtifactDeleteTool.spec.name,
+            *ARTIFACT_REUSE_TOOLS,
         )
         if name in default_enabled_tools
     ]
@@ -8056,6 +8066,7 @@ async def build(
         ),
         name="Milestone 9 Agent",
         instructions=DEFAULT_AGENT_INSTRUCTIONS
+        + (ARTIFACT_INSTRUCTIONS if set(ARTIFACT_REUSE_TOOLS).issubset(agent_tools) else "")
         + (
             " Keep reusable keyed collections such as clip metadata in private PostgreSQL project "
             "tables. Choose a table when the project will need later lookups or corrections. "

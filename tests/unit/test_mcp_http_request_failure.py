@@ -84,3 +84,47 @@ async def test_http_request_raises_before_release(
             assert isinstance(close_failure.value.__cause__, asyncio.CancelledError)
         else:
             await client.__aexit__(None, None, None)
+
+
+async def test_http_discovery_allows_the_configured_response_window(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    windows: list[float] = []
+
+    async def exchange(request: http.Request) -> http.Response:
+        if request.method != "POST":
+            return http.Response(405)
+        message = json.loads(request.content)
+        method = message["method"]
+        if method == "notifications/initialized":
+            return http.Response(202)
+        reply = {"jsonrpc": "2.0", "id": message["id"]}
+        if method == "server/discover":
+            reply["error"] = {"code": -32601, "message": "Method not found"}
+        elif method == "initialize":
+            reply["result"] = {
+                "protocolVersion": message["params"]["protocolVersion"],
+                "capabilities": {"tools": {}},
+                "serverInfo": {"name": "fixture", "version": "1"},
+            }
+        else:
+            assert method == "tools/list"
+            windows.append(request.extensions["timeout"]["read"])
+            reply["result"] = {"tools": []}
+        return http.Response(200, json=reply)
+
+    monkeypatch.setattr(
+        http,
+        "AsyncClient",
+        partial(http.AsyncClient, transport=http.MockTransport(exchange), trust_env=False),
+    )
+    config = MCPServerConfig(
+        tenant_id="local",
+        server_id="fixture",
+        transport=MCPTransport.HTTP,
+        endpoint="https://fixture.invalid/mcp",
+        timeout_seconds=30,
+    )
+    async with SDKMCPClient(config, None, {}) as client:
+        await client.discover()
+    assert windows == [30]

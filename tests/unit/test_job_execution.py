@@ -9,6 +9,7 @@ import pytest
 from agent_core.adapters.cockpit.runtime import Draft202012SchemaCheck
 from agent_core.application.cockpit_feeds import CockpitFeeds
 from agent_core.application.job_execution import JobExecution
+from agent_core.domain.errors import BudgetExceededError
 from agent_core.domain.jobs import JobAccess, JobBrokerError, JobProgram, JobResult
 from tests.contract.support import RUN_ID, SESSION_ID, memory_uow_factory, principal, run
 from tests.contract.test_job_store_contract import record
@@ -90,7 +91,12 @@ class BrokerCallingRunner:
         return JobResult({"outcomes": [first["status"], second["status"]]}, "", 2)
 
 
-async def test_each_broker_call_records_its_outcome_and_duration_without_its_arguments() -> None:
+@pytest.mark.parametrize("expiry", [None, "after_first", "during_request_write"])
+async def test_each_broker_call_records_its_outcome_and_duration_without_its_arguments(
+    expiry: str | None,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+
     clock, factory = await memory_uow_factory()
     owner = principal()
     saved = record(owner)
@@ -106,7 +112,21 @@ async def test_each_broker_call_records_its_outcome_and_duration_without_its_arg
     )
     async with factory() as uow:
         await uow.jobs.put(saved, expected_version=None)
-        await uow.runs.create(run())
+        current = run()
+        if expiry:
+            current.deadline_at = clock.now() + timedelta(seconds=3)
+            current.limits.deadline_at = current.deadline_at
+        await uow.runs.create(current)
+        events_type = type(uow.events)
+    if expiry == "during_request_write":
+        append = events_type.append
+
+        async def delayed_append(self: Any, event: Any, *args: Any, **kwargs: Any) -> Any:
+            if event.event_type == "job.broker.requested":
+                clock.advance(timedelta(seconds=3))
+            return await append(self, event, *args, **kwargs)
+
+        monkeypatch.setattr(events_type, "append", delayed_append)
     calls = 0
 
     async def http(**kwargs: Any) -> dict[str, Any]:
@@ -130,7 +150,10 @@ async def test_each_broker_call_records_its_outcome_and_duration_without_its_arg
             uow_factory=factory, clock=clock, schema_check=Draft202012SchemaCheck(), history_max=10
         ),
     )
-    with pytest.raises(ValueError, match=r"job\.response_limit"):
+    with pytest.raises(
+        BudgetExceededError if expiry else ValueError,
+        match="deadline" if expiry else r"job\.response_limit",
+    ):
         await service.run(
             principal=owner,
             slug=saved.slug,
@@ -140,6 +163,9 @@ async def test_each_broker_call_records_its_outcome_and_duration_without_its_arg
             lease_epoch=1,
             model=unused,
         )
+    if expiry:
+        assert calls == (1 if expiry == "after_first" else 0)
+        return
     async with factory() as uow:
         events = await uow.events.list_after(SESSION_ID, 0, owner, limit=50)
     completed = [event.payload for event in events if event.event_type == "job.broker.completed"]
@@ -284,10 +310,19 @@ async def _feed_job(
     return service, feeds, owner, clock
 
 
-async def test_a_failed_run_marks_its_feeds_failed_and_keeps_their_last_values() -> None:
+@pytest.mark.parametrize("failure", [TimeoutError, BudgetExceededError])
+async def test_a_failed_run_marks_its_feeds_failed_and_keeps_their_last_values(
+    failure: type[Exception],
+) -> None:
     """ADR-0320: the tile, not a push, reports a refresh that did not finish."""
+
+    class DeadlineRunner:
+        async def run(self, *args: Any, **kwargs: Any) -> JobResult:
+            raise BudgetExceededError("deadline_exceeded", "The run deadline elapsed.")
+
     service, feeds, owner, clock = await _feed_job(
-        frozenset({"agent.garden", "agent.never-published"}), StalledRunner()
+        frozenset({"agent.garden", "agent.never-published"}),
+        StalledRunner() if failure is TimeoutError else DeadlineRunner(),
     )
     _, good = await feeds.publish(
         owner,
@@ -301,7 +336,7 @@ async def test_a_failed_run_marks_its_feeds_failed_and_keeps_their_last_values()
     async def unused(**kwargs: Any) -> dict[str, Any]:
         pytest.fail("No model call was expected.")
 
-    with pytest.raises(TimeoutError):
+    with pytest.raises(failure):
         await service.run(
             principal=owner,
             slug="count-items",

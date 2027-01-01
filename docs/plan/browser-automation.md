@@ -672,8 +672,11 @@ answered as not saved. A repeat of a named acquisition may carry, as
 `issued_under`, the token last heard before the name was first sent, and an
 instance that never saw the name refuses it unless the token is its own, while
 the worker keeps that name owed, since the lost first answer may have published
-a lease elsewhere; a repeated release keeps the name no longer than two hours
-from its first release. A repeat of an acquisition name still in flight is
+a lease elsewhere. A repeated release keeps the name no longer than two hours
+from its first release. If a failed save's close record expires first, the
+released name retains that failure until its own expiry. Retrying cannot turn
+the failure into success or extend either deadline.
+A repeat of an acquisition name still in flight is
 answered `503`. A refusal worth retrying, such as a browser that never started,
 is answered `503`. Expiry and revocation stop a browser, unsaved, through the
 same tracked close; an acquisition of that name still in flight publishes none,
@@ -2633,6 +2636,33 @@ predicates, branches or later actions, including after stale-read recovery.
 No rows are removed. Empty results still follow the minimum count requirement.
 The list binds the reviewed recipe. Omission or null preserves its identity.
 
+[ADR-0403](../adr/0403-verify-expected-browser-keys.md) adds optional
+`expected_keys` to extractions with `distinct_by`. Each mapping supplies
+exactly the named key fields using their required types. Require one to
+50 unique keys within the extraction's count and capture bounds. Every
+key must agree with any shared `all_rows_match` values. Expected, failure
+and rechecked readiness rows must refer to listed keys. Match the complete
+visible set in the current extraction regardless of row or field order.
+Missing, extra, substituted or duplicate keys and incomplete coverage stop
+as `insufficient_evidence` before branching or proposing a later action,
+including on a stale retry. Invalid rows remain `unverified`. The list
+binds the recipe definition. Omission or null preserves its identity.
+
+[ADR-0404](../adr/0404-check-values-on-specific-browser-rows.md) adds optional
+`required_rows` to reviewed extractions with `distinct_by`. Each of one to
+50 mappings specifies a unique key and may specify further required fields.
+Validate values against the extraction types. Reject keys outside any
+`expected_keys`, conflicts with `all_rows_match`, and requirements incompatible
+with the row limit, maximum, expected row, failure row or rechecked readiness
+row. Count required and rechecked readiness keys together, then check each
+branch separately against the remaining capacity. Shared keys count once.
+Extra records are allowed within the other constraints. Require complete
+coverage and match each mapping on a single row in the current capture,
+including after stale recovery. A missing key or mismatched value stops as
+`insufficient_evidence` before branching or requesting approval. Invalid
+rows remain `unverified`. Configured mappings bind the reviewed definition.
+Omission and null preserve its identity.
+
 [ADR-0401](../adr/0401-require-values-in-every-browser-row.md) lets an
 extraction declare `all_rows_match`. Supply one to eight distinct required
 fields with typed values using the same field format as `expected_row`.
@@ -2716,6 +2746,20 @@ the rows. Repeat both checks on a stale retry. A mismatch stops as
 lead to this extraction. Readiness and row requirements remain independent.
 Only an accepted extraction can select an outgoing row branch. No additional
 reads or retries are permitted by the flag.
+
+[ADR-0405](../adr/0405-recheck-browser-destinations-at-branch-decisions.md)
+extends `recheck_destination` to reviewed observe steps. Every reachable
+path must enter the step directly from the preceding conditioned navigation.
+Reject unreachable steps and typed-row destinations. Require the destination
+evidence in the current observation under ADR-0350 before completing the
+read or choosing either branch, independently of the read's own wait.
+A declared destination failure stops as `observed_failure`. Missing, clipped,
+ambiguous or conflicting evidence stops as `unverified`. Neither chooses a
+branch. If a later action or extraction declares `recheck_branch`, each
+branch recheck must also confirm the source observation's opted-in destination
+in that same capture. A mismatch at that point stops as `unverified` and
+preserves the selected branch. No new calls or retries are added. True
+binds the reviewed definition. Omitted or false preserves recipe identity.
 
 Under [ADR-0315](../adr/0315-bounded-workflow-target-discovery.md), an action
 step with no enabled exact role/name match follows only its current result's

@@ -359,6 +359,9 @@ class SDKMCPClient:
                 http_client = await stack.enter_async_context(
                     httpx2.AsyncClient(
                         headers=await self._headers(),
+                        # The HTTP default otherwise cuts discovery off after five
+                        # seconds, before the bounded MCP response window.
+                        timeout=httpx2.Timeout(5.0, read=float(self._config.timeout_seconds)),
                         proxy=self._http_proxy_url,
                         follow_redirects=False,
                     )

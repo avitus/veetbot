@@ -1205,8 +1205,8 @@ class Compactor(Protocol):
         self,
         checkpoint: RunCheckpoint,
         budget: ContextBudget,
-        reason: str,
-    ) -> CompactionResult: ...
+        reason: str, *, summarize: Summarize | None = None,
+    ) -> tuple[RunCheckpoint, CompactionResult]: ...
 ```
 
 Events (extending Section 6.8):
@@ -1465,3 +1465,32 @@ stability script holds one prefix under its existing 1,640 bytes of padding.
 Context builder `context-builder@17` rotates a stored plan once so that
 sessions with a full shared index can reach the paired Final Cut tools
 through the editing skill ([ADR-0359](../adr/0359-mac-final-cut-editing.md)).
+
+## Long-running tool loops
+
+[ADR-0407](../adr/0407-autonomous-context-compaction.md) adds a second
+compaction boundary for completed work in the current run. When the fixed
+request, including the output reserve, reaches 90% of capacity, the builder
+can request a progress summary. The latest tool exchange, opaque continuation,
+user messages including steering, correction lines and working state remain
+in context. Only whole earlier batches with recorded results are eligible.
+The builder applies the checkpoint's boundary on a copy. A refresh uses
+the original receipts and never takes the previous progress summary as input.
+
+For carried history the first cut reserves another 1,200 estimated tokens
+for summary framing and text. The final allowed pass covers all remaining
+history so growth in the current run cannot force a third merge. Both
+boundaries use the runtime's existing limit of two writes per step. A fresh
+measurement decides whether the result fits. When the original request
+already fits, measure the proposed progress summary with its trust envelope
+and the current model correction before saving it. Keep the original request
+if the replacement would overflow or save no tokens.
+
+The versioned `compaction` request has no tools or continuation. It admits
+bounded user text, internal tool excerpts and event receipts. It excludes
+assistant prose, tool arguments, raw external content, memory, knowledge and
+private reasoning. The router stays on the pinned profile. Each attempt
+counts against the run. A short extract covers unavailable budget, provider
+failure and incomplete or oversized output. Both forms enter the request
+as untrusted data. The checkpoint retains source event numbers and the
+compactor version. No generated text enters the compaction event.

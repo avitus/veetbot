@@ -196,7 +196,9 @@ class ToolInvocationRepository(Protocol):
         lease: WorkerLease | None = None,
     ) -> ToolInvocation: ...
 
-    async def list_for_run(self, run_id: UUID, principal: Principal) -> list[ToolInvocation]: ...
+    async def list_for_run(
+        self, run_id: UUID, principal: Principal, *, tool_name: str | None = None
+    ) -> list[ToolInvocation]: ...
 
 
 class ApprovalRepository(Protocol):
@@ -405,6 +407,10 @@ class ArtifactRepository(Protocol):
     async def get(self, artifact_id: UUID, principal: Principal) -> ArtifactRef: ...
 
     async def list_for_run(self, run_id: UUID, principal: Principal) -> list[ArtifactRef]: ...
+
+    async def list_generated(
+        self, session_id: UUID, principal: Principal, *, offset: int, limit: int
+    ) -> list[ArtifactRef]: ...
 
     async def retain_for_knowledge(
         self,

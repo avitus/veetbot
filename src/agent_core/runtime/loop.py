@@ -14,7 +14,12 @@ from typing import Any, Protocol, cast
 from uuid import UUID
 
 from agent_core.domain.agents import AgentSpec, Principal
-from agent_core.domain.artifacts import reply_attachments, reply_file_reference
+from agent_core.domain.artifacts import (
+    ARTIFACT_ATTACH,
+    generated_in_chat,
+    reply_attachments,
+    reply_file_reference,
+)
 from agent_core.domain.browser import (
     BROWSER_AUTH_INTERRUPTION_MARKER,
     BrowserAuthenticationWait,
@@ -74,15 +79,16 @@ from agent_core.domain.runs import (
 )
 from agent_core.domain.semantic_reader import reader_identity
 from agent_core.domain.sessions import SESSION_BROWSER_PROFILE_METADATA_KEY
-from agent_core.domain.tools import ToolOutcome, ToolOutcomeStatus
+from agent_core.domain.tools import ToolInvocationStatus, ToolOutcome, ToolOutcomeStatus
 from agent_core.model.streaming import ModelStreamError, validated_stream
 from agent_core.ports.context import Compactor, PressureAwareContextBuilder, TokenEstimator
 from agent_core.ports.determinism import Clock, IdFactory
 from agent_core.ports.dispatch import CancellationToken
-from agent_core.ports.models import ModelProvider
+from agent_core.ports.models import ModelProvider, RunModelRouter
 from agent_core.ports.notifications import RunNotificationProducer
 from agent_core.ports.persistence import PromoteFollowUps, UnitOfWorkFactory
 from agent_core.ports.repositories import BudgetLedger
+from agent_core.runtime.compaction import summarize_events
 from agent_core.runtime.response_text import response_text_stream
 from agent_core.runtime.skill_draft_text import DraftSizeFeedback, draft_preparer
 
@@ -117,6 +123,7 @@ class RunContext:
     token: CancellationToken
     dispatch_tools: ToolDispatch
     add_open_question: AddOpenQuestion
+    model_router: RunModelRouter | None = None
     prepare_skill_markdown: Callable[[str, str], str] | None = None
     notification_producer: RunNotificationProducer | None = None
     finalization_write_probe: Callable[[str], None] | None = None
@@ -179,12 +186,34 @@ async def complete_reply(context: RunContext, message: AssistantMessage) -> Assi
             await uow.artifacts.list_for_run(context.run.id, context.principal),
             now=context.clock.now(),
         )
+        retained = []
         if exported:
             retained = await uow.artifacts.retain_for_reply(
                 [artifact.id for artifact in exported],
                 context.principal,
                 run_id=context.run.id,
             )
+        # Use durable successes, including bridge calls and calls before compaction.
+        # Never retain or change the source run's expiry on a subsequent reply.
+        if ARTIFACT_ATTACH in context.agent.enabled_tools:
+            seen = {file.id for file in retained}
+            selections = await uow.invocations.list_for_run(
+                context.run.id, context.principal, tool_name=ARTIFACT_ATTACH
+            )
+            for call in selections:
+                if call.status is not ToolInvocationStatus.SUCCEEDED or not call.structured_result:
+                    continue
+                artifact_id = UUID(call.structured_result["artifact_id"])
+                if artifact_id in seen:
+                    continue
+                try:
+                    original = await uow.artifacts.get(artifact_id, context.principal)
+                except NotFoundError:
+                    continue
+                if generated_in_chat(original, context.run.session_id):
+                    retained.append(original)
+                    seen.add(artifact_id)
+        if retained:
             reply = message.model_copy(
                 update={
                     "content": [
@@ -277,7 +306,9 @@ async def build_with_pressure(context: RunContext, step: Step) -> ModelRequest:
                     "yield_steps": list(pressure.yield_steps),
                 },
             )
-        if pressure.fits:
+        if pressure.fits or (
+            assembled.optional_compaction and step.compactions >= context.max_compactions_per_step
+        ):
             context.feed_report_workflow = (
                 report.workflow_for(assembled.retained_tool_results) if report else None
             )
@@ -293,13 +324,37 @@ async def build_with_pressure(context: RunContext, step: Step) -> ModelRequest:
                 },
             )
             raise ContextOverflow(pressure.reason)
+
+        async def summarize(evidence: str) -> str | None:
+            if _synthesis_reserve_dimension(
+                context.run, now=context.clock.now(), step_in_progress=True
+            ):
+                return None
+            return await summarize_events(context, step, evidence)
+
         updated, result = await context.compactor.compact(
             context.checkpoint,
             context.context_plan.budget.model_copy(
                 update={"history_tokens": pressure.history_budget_tokens}
             ),
             pressure.reason,
+            summarize=summarize,
         )
+        if assembled.optional_compaction:
+            # Estimate the actual framed summary with the current model correction.
+            # A discretionary refresh must never evict a request that already fits.
+            candidate = model_input.model_copy(
+                update={"active_compaction": updated.active_compaction}
+            )
+            with recall_phase(context.recall_permit):
+                measured = await context.context_builder.measure(
+                    context.run, candidate, context.agent, context.principal
+                )
+            if not measured.fits or measured.total_tokens >= pressure.total_tokens:
+                context.feed_report_workflow = (
+                    report.workflow_for(assembled.retained_tool_results) if report else None
+                )
+                return assembled.request
         context.checkpoint = updated
         step.compactions += 1
         await _append_event(
@@ -307,6 +362,7 @@ async def build_with_pressure(context: RunContext, step: Step) -> ModelRequest:
             "context.compacted",
             {
                 "step_number": step.step_number,
+                "reason": pressure.reason,
                 "depth": result.depth,
                 "source_event_ids": list(result.source_event_ids),
                 "replaced_through_sequence": result.replaced_through_sequence,

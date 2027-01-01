@@ -17,6 +17,8 @@ Environment=BROWSER_PROFILE_CONTROL_PLANE_CREDENTIAL_FILE=%d/browser-control-pla
 ExecStart=/opt/veetbot/current/.venv/bin/agent worker --role async
 Restart=on-failure
 RestartSec=5s
+# Let the worker drain its active run before its stdio children exit.
+KillMode=mixed
 TimeoutStopSec=60s
 NoNewPrivileges=true
 PrivateTmp=true

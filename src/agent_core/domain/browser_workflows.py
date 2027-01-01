@@ -2,9 +2,19 @@
 
 from __future__ import annotations
 
-from typing import Literal
+from typing import Annotated, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, StrictStr, field_validator, model_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    StrictBool,
+    StrictFloat,
+    StrictInt,
+    StrictStr,
+    field_validator,
+    model_validator,
+)
 
 from agent_core.domain.browser import (
     BrowserAction,
@@ -14,6 +24,11 @@ from agent_core.domain.browser import (
 )
 from agent_core.domain.browser_evidence import BrowserRegionEvidence, BrowserRowField
 from agent_core.domain.browser_extraction import BrowserExtractionField
+
+type BrowserWorkflowValues = Annotated[
+    dict[StrictStr, StrictStr | StrictInt | StrictFloat | StrictBool],
+    Field(strict=True, min_length=1, max_length=8),
+]
 
 
 class BrowserWorkflowBranches(BaseModel):
@@ -52,6 +67,12 @@ class BrowserWorkflowStep(BaseModel):
     distinct_by: list[StrictStr] | None = Field(
         default=None, min_length=1, max_length=8, strict=True
     )
+    expected_keys: list[BrowserWorkflowValues] | None = Field(
+        default=None, min_length=1, max_length=50, strict=True
+    )
+    required_rows: list[BrowserWorkflowValues] | None = Field(
+        default=None, min_length=1, max_length=50, strict=True
+    )
     all_rows_match: list[BrowserRowField] | None = Field(
         default=None, min_length=1, max_length=8, strict=True
     )
@@ -67,7 +88,7 @@ class BrowserWorkflowStep(BaseModel):
     def closed_step(self) -> BrowserWorkflowStep:
         permitted = {
             "navigate": {"kind", "url", "postcondition"},
-            "observe": {"kind", "postcondition", "branches"},
+            "observe": {"kind", "postcondition", "branches", "recheck_destination"},
             "act": {
                 "kind",
                 "role",
@@ -93,6 +114,8 @@ class BrowserWorkflowStep(BaseModel):
                 "minimum_rows",
                 "maximum_rows",
                 "distinct_by",
+                "expected_keys",
+                "required_rows",
                 "all_rows_match",
                 "require_complete",
                 "retry_stale",
@@ -201,7 +224,63 @@ class BrowserWorkflowStep(BaseModel):
             for row in (self.expected_row, self.failure_row, readiness_row):
                 if row is not None and any(field not in row for field in constraints):
                     raise ValueError("row evidence conflicts with all_rows_match")
+        if self.expected_keys is not None or self.required_rows is not None:
+            self._validate_keyed_rows(readiness_row)
         return self
+
+    def _validate_keyed_rows(self, readiness_row: list[BrowserRowField] | None) -> None:
+        if self.distinct_by is None:
+            raise ValueError("keyed row requirements need distinct_by")
+        maximum = self.maximum_rows if self.maximum_rows is not None else self.row_limit
+        if (
+            self.expected_keys is not None
+            and not self.minimum_rows <= len(self.expected_keys) <= maximum
+        ):
+            raise ValueError("expected_keys conflicts with the extraction row bounds")
+        if self.required_rows is not None and len(self.required_rows) > maximum:
+            raise ValueError("required_rows exceeds the extraction row bounds")
+        fields = {field.name: field for field in self.fields}
+        names = self.distinct_by
+        key_fields = set(names)
+        exact_rows = self.expected_keys or []
+        required_rows = self.required_rows or []
+        for values in exact_rows:
+            if values.keys() != key_fields:
+                raise ValueError("each expected key must specify exactly the distinct_by fields")
+        for values in exact_rows + required_rows:
+            if not key_fields <= values.keys() <= fields.keys():
+                raise ValueError(
+                    "required rows must include the key and use only extraction fields"
+                )
+            for name, value in values.items():
+                BrowserRowField.model_validate({**fields[name].model_dump(), "value": value})
+            for field in self.all_rows_match or ():
+                if field.name in values and values[field.name] != field.value:
+                    raise ValueError("keyed row conflicts with all_rows_match")
+
+        def key_for(record: BrowserWorkflowValues) -> tuple[object, ...]:
+            return tuple(record[name] for name in names)
+
+        keys = {key_for(record) for record in exact_rows}
+        required = {key_for(record): record for record in required_rows}
+        if len(keys) != len(exact_rows) or len(required) != len(required_rows):
+            raise ValueError("each list must specify distinct keys")
+        if keys and not required.keys() <= keys:
+            raise ValueError("required_rows conflicts with expected_keys")
+        # Readiness must coexist with either branch, but the two outcomes are alternatives.
+        shared_keys = set(required)
+        for row in (readiness_row, self.expected_row, self.failure_row):
+            if row is not None:
+                values = {field.name: field.value for field in row}
+                key = key_for(values)
+                if keys and key not in keys:
+                    raise ValueError("row evidence conflicts with expected_keys")
+                if key in required and not required[key].items() <= values.items():
+                    raise ValueError("row evidence conflicts with required_rows")
+                if len(shared_keys | {key}) > maximum:
+                    raise ValueError("no room for row evidence alongside required_rows")
+                if row is readiness_row:
+                    shared_keys.add(key)
 
     def action_values(self) -> dict[str, str | int]:
         return {
@@ -288,8 +367,10 @@ class BrowserWorkflowRecipe(BaseModel):
                     and previous.postcondition.evidence.kind == "row"
                 ):
                     raise ValueError("destination rechecks require capture-local evidence")
-                if step.kind == "extract" and self.branch_sources(index) != {index - 1}:
-                    raise ValueError("every path to extraction must verify the destination")
+                if step.kind in {"observe", "extract"} and self.branch_sources(index) != {
+                    index - 1
+                }:
+                    raise ValueError("every path to the read must verify the destination")
             if step.branches is not None and any(
                 not index < target <= len(self.steps)
                 for target in (step.branches.satisfied, step.branches.failed)

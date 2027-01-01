@@ -3,11 +3,26 @@
 from __future__ import annotations
 
 from collections.abc import Awaitable, Callable
-from uuid import UUID
+from uuid import UUID, uuid5
 
-from agent_core.domain.agents import AgentSpec, Principal
+from agent_core.domain.agents import (
+    DEFERRED_TOOLS_METADATA_KEY,
+    AgentSpec,
+    Principal,
+    content_addressed_agent_version,
+    is_general_chat_agent,
+)
+from agent_core.domain.artifacts import ARTIFACT_INSTRUCTIONS, ARTIFACT_REUSE_TOOLS
 from agent_core.domain.events import NewEvent
-from agent_core.domain.sessions import Session, SessionStatus
+from agent_core.domain.sessions import (
+    SESSION_DEVICE_TRIAGE_METADATA_KEY,
+    SESSION_EMAIL_OPERATIONAL_METADATA_KEY,
+    SESSION_PURPOSE_METADATA_KEY,
+    SESSION_RUN_KIND_METADATA_KEY,
+    SESSION_SCHEDULE_ID_METADATA_KEY,
+    Session,
+    SessionStatus,
+)
 from agent_core.domain.skills import SessionSkillCatalog
 from agent_core.ports.determinism import Clock, IdFactory
 from agent_core.ports.persistence import RepositoryUnitOfWork, UnitOfWorkFactory
@@ -63,6 +78,40 @@ class SessionService:
         self._catalogs = catalogs
         self._activate_session = activate_session
         self._close_session = close_session
+
+    async def agent_for_chat_run(
+        self, uow: RepositoryUnitOfWork, session: Session, principal: Principal
+    ) -> AgentSpec:
+        """Add only the generated-file tools to older default chats at new-run admission."""
+        pinned = await uow.agents.get_version(session.agent_id, session.agent_version)
+        deployed = self._default_agent
+        if (
+            not set(ARTIFACT_REUSE_TOOLS).issubset(deployed.enabled_tools)
+            or set(ARTIFACT_REUSE_TOOLS).intersection(pinned.enabled_tools)
+            or not {"artifact.export", "tool.call", "workspace.write_text"}.issubset(
+                pinned.enabled_tools
+            )
+            or DEFERRED_TOOLS_METADATA_KEY not in pinned.metadata
+            or "artifact.read" not in principal.scopes
+            or {
+                SESSION_SCHEDULE_ID_METADATA_KEY,
+                SESSION_RUN_KIND_METADATA_KEY,
+                SESSION_EMAIL_OPERATIONAL_METADATA_KEY,
+                SESSION_PURPOSE_METADATA_KEY,
+                SESSION_DEVICE_TRIAGE_METADATA_KEY,
+            }.intersection(session.metadata)
+        ):
+            return pinned
+        if not is_general_chat_agent(pinned, deployed, principal):
+            return pinned
+        variant = pinned.model_copy(deep=True)
+        variant.id = uuid5(pinned.id, "chat-artifacts:" + pinned.version)
+        variant.instructions += ARTIFACT_INSTRUCTIONS
+        variant.enabled_tools.extend(ARTIFACT_REUSE_TOOLS)
+        variant.metadata[DEFERRED_TOOLS_METADATA_KEY].extend(ARTIFACT_REUSE_TOOLS)
+        variant.version = content_addressed_agent_version(variant)
+        await uow.agents.put(variant)
+        return variant
 
     async def create(self) -> UUID:
         async with self._uow_factory() as uow:

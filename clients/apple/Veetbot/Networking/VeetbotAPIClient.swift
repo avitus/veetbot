@@ -109,7 +109,10 @@ public struct VeetbotAPIClient: Sendable {
         if let cursor { query.append(URLQueryItem(name: "cursor", value: cursor)) }
         do {
             return try await transport.send(
-                TransportRequest(method: .get, path: "/v1/sessions", queryItems: query)
+                TransportRequest(
+                    method: .get, path: "/v1/sessions", queryItems: query,
+                    restartWindow: TransportRequest.serverRestartWindow
+                )
             )
         } catch {
             throw historyCompatibilityError(from: error) ?? error
@@ -249,7 +252,10 @@ public struct VeetbotAPIClient: Sendable {
         }
         if let cursor { query.append(URLQueryItem(name: "cursor", value: cursor)) }
         return try await transport.send(
-            TransportRequest(method: .get, path: "/v1/approvals", queryItems: query)
+            TransportRequest(
+                method: .get, path: "/v1/approvals", queryItems: query,
+                restartWindow: TransportRequest.serverRestartWindow
+            )
         )
     }
 
@@ -300,7 +306,10 @@ public struct VeetbotAPIClient: Sendable {
         if let cursor { query.append(URLQueryItem(name: "cursor", value: cursor)) }
         do {
             return try await transport.send(
-                TransportRequest(method: .get, path: "/v1/browser-task-grants", queryItems: query)
+                TransportRequest(
+                    method: .get, path: "/v1/browser-task-grants", queryItems: query,
+                    restartWindow: TransportRequest.serverRestartWindow
+                )
             )
         } catch {
             // Task grants are default-off (ADR-0129 D20): without the flag the routes
@@ -431,6 +440,15 @@ public struct VeetbotAPIClient: Sendable {
         invocationID: UUID,
         result: DeviceInvocationResult
     ) async throws -> DeviceInvocationResultView {
+        try await postInvocationResult(deviceID: deviceID, invocationID: invocationID, result: result, output: nil)
+    }
+
+    func postInvocationResult(
+        deviceID: UUID,
+        invocationID: UUID,
+        result: DeviceInvocationResult,
+        output: String?
+    ) async throws -> DeviceInvocationResultView {
         // No retries: a 409 here means the invocation row is already
         // terminally settled server-side, so a retry would only replay the
         // same conflict. The single attempt either lands or the caller
@@ -440,7 +458,7 @@ public struct VeetbotAPIClient: Sendable {
                 method: .post,
                 path:
                     "/v1/devices/\(deviceID.uuidString)/invocations/\(invocationID.uuidString)/result",
-                body: try JSONEncoder.server.encode(DeviceInvocationResultBody(status: result))
+                body: try JSONEncoder.server.encode(DeviceInvocationResultBody(output: output, status: result))
             )
         )
     }
@@ -1445,6 +1463,7 @@ private struct ResolveApprovalBody: Encodable {
 }
 
 private struct DeviceInvocationResultBody: Encodable {
+    let output: String?
     let status: DeviceInvocationResult
 }
 
@@ -1465,7 +1484,8 @@ extension VeetbotAPIClient: NotificationSyncAPI {
     public func syncNotifications(_ request: NotificationSyncRequest) async throws -> NotificationSyncResult {
         try await transport.send(TransportRequest(
             method: .post, path: "/v1/notifications/sync",
-            body: try JSONEncoder.server.encode(request), retryAttempts: 2
+            body: try JSONEncoder.server.encode(request), retryAttempts: 2,
+            restartWindow: TransportRequest.serverRestartWindow
         ))
     }
 }

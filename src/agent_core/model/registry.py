@@ -595,6 +595,40 @@ class StaticModelRouter:
             reasoning_efforts=model.reasoning_efforts,
         )
 
+    async def resolve_compaction(
+        self, pin: ProviderPin, *, input_tokens: int, output_tokens: int
+    ) -> ResolvedModel | None:
+        """Price the bounded auxiliary request within the pinned profile only."""
+        base = await self.resolve_pinned(pin)
+        candidates = [
+            model
+            for profile in self.registry.profiles.values()
+            if profile.document.adapter == pin.provider
+            and profile.registry_version == pin.registry_version
+            for model in profile.models
+            if model.limits.context_window_tokens >= input_tokens + output_tokens
+            and model.limits.max_output_tokens >= output_tokens
+        ]
+        if not candidates:
+            return None
+        chosen = min(
+            candidates,
+            key=lambda m: (
+                m.pricing.input_per_mtok * input_tokens + m.pricing.output_per_mtok * output_tokens,
+                m.model_id,
+            ),
+        )
+        return base.model_copy(
+            update={
+                "model": chosen.model_id,
+                "policy_name": "compaction",
+                "limits": chosen.limits,
+                "pricing": chosen.pricing,
+                "display_name": chosen.display_name,
+                "reasoning_efforts": chosen.reasoning_efforts,
+            }
+        )
+
     @staticmethod
     def _find_model(profile: LoadedProfile, model_or_alias: str) -> RegistryModel:
         for model in profile.models:

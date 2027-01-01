@@ -101,6 +101,12 @@ class PushWakeDeviceChannel:
                     device_id=device_id,
                     principal=principal,
                 )
+                if (
+                    stored.tool_name != tool_name
+                    or stored.run_id != run_id
+                    or stored.arguments != arguments
+                ):
+                    raise _unavailable("device.invocation_mismatch", "The invocation has changed.")
             else:
                 enqueued = await self._producer.for_device_invocation(
                     uow,

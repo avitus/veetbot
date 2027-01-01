@@ -35,6 +35,8 @@ private extension EmailThreadView {
     var correspondentsOrUnknown: String { correspondents.isEmpty ? "Unknown sender" : correspondents }
     var needsOwnerReply: Bool { needsReply && !isHandled && !isArchived && !isInSpam }
 
+    static let replyAttention = "Needs you"
+
     /// Surface delivery and approval problems even when the row omits routine draft states.
     var compactAttention: String? {
         switch draft?.status {
@@ -42,7 +44,7 @@ private extension EmailThreadView {
         case "uncertain": return "Check send status"
         case "awaiting_approval": return "Awaiting approval"
         default:
-            return needsOwnerReply ? "Needs you" : nil
+            return needsOwnerReply ? Self.replyAttention : nil
         }
     }
 }
@@ -256,7 +258,7 @@ public struct EmailModeView: View {
     #endif
     let discussInChat: () async -> Void
     var openChat: () -> Void = {}
-    /// The mailbox sidebar's mode switch: Cockpit, Chat or Email.
+    /// Switch modes from the mailbox sidebar or compact Email title.
     var openMode: (ClientMode) -> Void = { _ in }
     var newChat: () -> Void = {}
     var openMemory: () -> Void = {}
@@ -278,6 +280,7 @@ public struct EmailModeView: View {
     @State private var showingBudgetDetails = false
     @State private var showingOtherMailViews = false
     @State private var showingMailboxes = false
+    @State private var openingSubscriptions = false
     @State private var showingSearch = false
     @FocusState private var searchFocused: Bool
     @State private var navigationPath: [UUID] = []
@@ -472,7 +475,9 @@ public struct EmailModeView: View {
     /// Groups triage controls above independently actionable rows and per-account freshness below them.
     private var inbox: some View {
         VStack(spacing: 0) {
-            if !directSelection { emailHeading }
+            #if os(iOS)
+            if !directSelection { compactEmailBar }
+            #endif
             if !showsMailboxSidebar { inboxHeader.fixedSize(horizontal: false, vertical: true) }
             HairlineDivider()
             inboxList
@@ -483,10 +488,17 @@ public struct EmailModeView: View {
             }
         }
         .background(AppTheme.paper)
-        .navigationTitle(directSelection ? "Email" : "")
+        .navigationTitle("Email")
         #if os(iOS)
         .navigationBarTitleDisplayMode(.inline)
-        .sheet(isPresented: $showingMailboxes) {
+        .toolbar(directSelection ? .automatic : .hidden, for: .navigationBar)
+        .sheet(isPresented: $showingMailboxes, onDismiss: {
+            // Present the census only after Mailboxes has finished dismissing.
+            if openingSubscriptions {
+                openingSubscriptions = false
+                showingSubscriptions = model.unsubscribeAvailable
+            }
+        }) {
             NavigationStack {
                 ScrollView {
                     VStack(alignment: .leading, spacing: 16) {
@@ -494,6 +506,13 @@ public struct EmailModeView: View {
                         mailViewControl
                         moreMailRows
                         if !visibleAccounts.isEmpty { mailboxDetails }
+                        if model.unsubscribeAvailable {
+                            Button("Subscriptions", systemImage: "tray.full") {
+                                openingSubscriptions = true
+                                showingMailboxes = false
+                            }
+                            .accessibilityIdentifier("email.subscriptions.open")
+                        }
                     }
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .padding(20)
@@ -508,15 +527,9 @@ public struct EmailModeView: View {
             .presentationDetents([.medium, .large])
         }
         .toolbar {
-            if !directSelection && activeMode == .email {
-                ToolbarItem(placement: .topBarLeading) {
-                    Button("Mailboxes", systemImage: "sidebar.left") { showingMailboxes = true }
-                        .accessibilityIdentifier("email.other-mail-views")
-                }
-            }
             // Remove inactive items themselves so the other mode inherits no empty toolbar slots.
             ToolbarItemGroup {
-                if activeMode == .email {
+                if directSelection && activeMode == .email {
                     // An account that advertises no unsubscribe support offers no
                     // entry, and nothing else is offered in its place.
                     if model.unsubscribeAvailable {
@@ -713,36 +726,112 @@ public struct EmailModeView: View {
             insertion: .move(edge: .top).combined(with: .opacity), removal: .opacity))
     }
 
+    #if os(iOS)
+    /// Search replaces the compact toolbar so filtering never pushes the list down.
+    private var compactEmailBar: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            HStack(spacing: 2) {
+                if showingSearch || !model.searchText.isEmpty {
+                    searchField
+                        .onAppear { if showingSearch { searchFocused = true } }
+                    Button("Cancel") {
+                        searchFocused = false
+                        showingSearch = false
+                        if !model.searchText.isEmpty { model.setSearchText("") }
+                    }
+                    .veetType(.dense).foregroundColor(AppTheme.tealText)
+                    .frame(minHeight: 44).padding(.horizontal, 8)
+                    .accessibilityIdentifier("email.search.toggle")
+                } else {
+                    Menu {
+                        ForEach(ClientMode.allCases) { mode in
+                            Button(mode.title, systemImage: mode == .email ? "checkmark" : mode.symbol) {
+                                openMode(mode)
+                            }
+                            .accessibilityIdentifier("mode.\(mode.rawValue)")
+                        }
+                    } label: {
+                        HStack(spacing: 6) {
+                            Text("Email").veetType(.display).lineLimit(1).minimumScaleFactor(0.75)
+                            Image(systemName: "chevron.down").veetIcon(.small, weight: .medium)
+                        }
+                        .frame(minHeight: 44).contentShape(Rectangle())
+                    }
+                    .menuOrder(.fixed).menuIndicator(.hidden)
+                    .accessibilityLabel("Email, switch mode")
+                    .accessibilityIdentifier("email.mode-menu")
+                    Spacer(minLength: 0)
+                    Button { showingSearch = true } label: {
+                        Image(systemName: "magnifyingglass").veetIcon(.regular)
+                            .frame(width: 44, height: 44).contentShape(Rectangle())
+                    }
+                    .accessibilityLabel("Search mail")
+                    .accessibilityIdentifier("email.search.toggle")
+                    Button { showingMailboxes = true } label: {
+                        Image(systemName: "slider.horizontal.3").veetIcon(.regular)
+                            .frame(width: 44, height: 44).contentShape(Rectangle())
+                    }
+                    .accessibilityLabel("Mailboxes and filters")
+                    .accessibilityIdentifier("email.other-mail-views")
+                    compactMoreMenu
+                }
+            }
+            .buttonStyle(.plain).foregroundColor(AppTheme.ink)
+            .padding(.leading, 18).padding(.trailing, 8).padding(.vertical, 5)
+            if let subtitle = compactMailboxLabel {
+                Button { showingMailboxes = true } label: {
+                    HStack(spacing: 6) {
+                        Text(subtitle).veetType(.meta)
+                        Image(systemName: "chevron.down").veetIcon(.small)
+                    }
+                    .frame(minHeight: 32)
+                }
+                .padding(.horizontal, 18)
+            }
+        }
+    }
+
+    private var compactMoreMenu: some View {
+        Menu {
+            Button("Refresh mail", systemImage: "arrow.clockwise") { Task { await model.refresh() } }
+                .disabled(model.isRefreshing || model.unavailable)
+                .accessibilityIdentifier("email.refresh")
+            Button("Email learning", systemImage: "slider.horizontal.3") { showingLearning = true }
+                .accessibilityIdentifier("email.learning")
+            Button(colorScheme == .dark ? "Light appearance" : "Dark appearance",
+                   systemImage: colorScheme == .dark ? "sun.max" : "moon") {
+                appearance.theme = colorScheme == .dark ? .light : .dark
+            }
+            .accessibilityIdentifier("email.appearance")
+            Divider()
+            ClientUtilityButtons()
+        } label: {
+            Group {
+                if model.isRefreshing { ProgressView().controlSize(.small) }
+                else { Image(systemName: "ellipsis").veetIcon(.regular, weight: .medium) }
+            }
+            .frame(width: 44, height: 44).contentShape(Rectangle())
+        }
+        .menuOrder(.fixed).menuIndicator(.hidden)
+        .accessibilityLabel("More")
+        .accessibilityIdentifier("email.more")
+    }
+
     private var emailHeading: some View {
         HStack(alignment: .top) {
             VStack(alignment: .leading, spacing: 4) {
                 Text("Email").veetType(.display)
-                Text(threadCount).veetType(.meta).foregroundColor(AppTheme.inkSoft)
+                Text(emailSubtitle).veetType(.meta).foregroundColor(AppTheme.inkSoft)
             }
             Spacer()
-            #if os(iOS)
-            if directSelection {
-                EmailRefreshButton(model: model)
-                ClientUtilitiesMenu(identifier: "email.more", mode: .email)
-            }
-            #endif
-            if !directSelection {
-                Button {
-                    showingSearch.toggle()
-                    if !showingSearch && !model.searchText.isEmpty { model.setSearchText("") }
-                    searchFocused = showingSearch
-                } label: {
-                    Image(systemName: showingSearch ? "xmark" : "magnifyingglass")
-                }
-                .accessibilityLabel(showingSearch ? "Close mail search" : "Search mail")
-                .accessibilityIdentifier("email.search.toggle")
-                .buttonStyle(QuietCapsuleButtonStyle())
-            }
+            EmailRefreshButton(model: model)
+            ClientUtilitiesMenu(identifier: "email.more", mode: .email)
             EmailAppearanceButton().buttonStyle(QuietCapsuleButtonStyle())
         }
-        .padding(.horizontal, directSelection ? 24 : 20).padding(.vertical, 16)
+        .padding(.horizontal, 24).padding(.vertical, 16)
         .background(AppTheme.paper)
     }
+    #endif
 
     #if os(macOS)
     /// The Mac sidebar in the design's order (MagicPath cozy-evening-6871):
@@ -867,12 +956,13 @@ public struct EmailModeView: View {
 
     #endif
 
-    /// The same order on every device; compact widths present these as scrolling pills.
+    /// Keep the four primary mailboxes in the same order on every device.
     private var mailCollectionRows: some View {
         Group {
             mailNavigationButton("Important", symbol: "star", count: model.collectionCounts?.priority,
                                  view: "priority", identifier: "email.collection.important")
             ForEach(EmailCollection.allCases, id: \.self) { collection in
+                if !directSelection { Spacer(minLength: 6) }
                 mailNavigationButton(collectionTitle(collection), symbol: collectionSymbol(collection),
                                      count: model.collectionCounts?.count(for: collection),
                                      view: collection.rawValue,
@@ -887,9 +977,11 @@ public struct EmailModeView: View {
                              identifier: "email.collection.suspectedSpam")
     }
 
-    /// Render one collection as a sidebar row or compact pill with the same selection action.
+    /// Share selection across sidebar rows, compact tabs and secondary mailbox buttons.
     @ViewBuilder private func mailNavigationButton(_ title: String, symbol: String, count: Int?,
                                       view: String, identifier: String) -> some View {
+        let tab = !directSelection && view != "suspected_spam"
+        let selected = model.listView == view
         let button = Button {
             model.setListView(view)
             showingMailboxes = false
@@ -909,6 +1001,20 @@ public struct EmailModeView: View {
                 .padding(.horizontal, VeetSpace.s2)
                 .background(RoundedRectangle(cornerRadius: A2Metrics.rowRadius, style: .continuous)
                     .fill(model.listView == view ? AppTheme.selected : .clear))
+            } else if tab {
+                HStack(spacing: 5) {
+                    Text(title).veetType(.dense, weight: selected ? .semibold : .medium)
+                        .foregroundColor(selected ? AppTheme.tealText : AppTheme.inkSoft)
+                    if let count {
+                        Text(count, format: .number).veetType(.meta).monospacedDigit()
+                            .foregroundColor(selected ? AppTheme.tealText : AppTheme.inkFaint)
+                    }
+                }
+                .fixedSize().padding(.horizontal, 2).frame(minHeight: 44)
+                .contentShape(Rectangle())
+                .overlay(alignment: .bottom) {
+                    if selected { Capsule().fill(AppTheme.tealFill).frame(height: 2.5) }
+                }
             } else {
                 HStack(spacing: 6) {
                     Text(title)
@@ -918,7 +1024,7 @@ public struct EmailModeView: View {
         }
         .accessibilityAddTraits(model.listView == view ? .isSelected : [])
         .accessibilityIdentifier(identifier)
-        if showsMailboxSidebar {
+        if showsMailboxSidebar || tab {
             button.buttonStyle(.plain)
         } else {
             button.buttonStyle(FilterPillButtonStyle(selected: model.listView == view))
@@ -981,27 +1087,30 @@ public struct EmailModeView: View {
         .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(AppTheme.paperDeep))
     }
 
-    /// Present account and inbox controls above the priority rows.
-    private var inboxHeader: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            if directSelection { accountsPicker }
-            if directSelection || showingSearch || !model.searchText.isEmpty {
+    @ViewBuilder private var inboxHeader: some View {
+        if directSelection {
+            VStack(alignment: .leading, spacing: 8) {
+                accountsPicker
                 searchField
-            }
-            ScrollView(.horizontal) {
-                HStack(spacing: 8) {
-                    mailCollectionRows
+                ScrollView(.horizontal) {
+                    HStack(spacing: 8) { mailCollectionRows }
                 }
-            }
-            .scrollIndicators(.hidden)
-            if directSelection {
+                .scrollIndicators(.hidden)
                 moreMailRows
                 otherMailDisclosure
             }
+            .padding(12)
+        } else {
+            // Keep all counts in view when possible. Larger text and totals can scroll.
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: 0) { mailCollectionRows }
+                ScrollView(.horizontal) {
+                    HStack(spacing: 0) { mailCollectionRows }
+                }
+                .scrollIndicators(.hidden)
+            }
+            .padding(.horizontal, 16)
         }
-        .padding(.horizontal, directSelection ? 12 : 20)
-        .padding(.top, directSelection ? 12 : 0)
-        .padding(.bottom, 12)
     }
 
     private var accountsPicker: some View {
@@ -1089,20 +1198,20 @@ public struct EmailModeView: View {
         #endif
     }
 
-    /// Prefer the server's count across pages; older servers describe only the loaded rows.
-    private var threadCount: String {
-        // The compact heading describes the inbox overall. Each filter carries its own count.
-        let counts = !directSelection || EmailCollection(rawValue: model.listView) != nil ? model.collectionCounts : nil
-        let count = counts?.count(for: directSelection ? model.collection : .inbox) ?? model.items.count
+    /// Compact filters already carry counts. Only identify a selection outside the filter row.
+    private var compactMailboxLabel: String? {
+        let account = model.accounts.first { $0.id == model.selectedAccountID }?.label
+        let prefix = account.map { "\($0) · " } ?? ""
+        if model.listView == "other" { return prefix + "Other mail" }
+        if model.listView == "suspected_spam" { return prefix + "Suspected spam" }
+        return account
+    }
+
+    private var emailSubtitle: String {
+        let counts = EmailCollection(rawValue: model.listView) != nil ? model.collectionCounts : nil
+        let count = counts?.count(for: model.collection) ?? model.items.count
         let needing = counts?.needsYou ?? model.items.filter(\.needsOwnerReply).count
         var line = "\(count) \(count == 1 ? "thread" : "threads")"
-        if !directSelection {
-            let account = model.accounts.first { $0.id == model.selectedAccountID }
-            let prefix = account.map { "\($0.label) · " } ?? ""
-            if model.listView == "other" { return prefix + "Other mail" }
-            if model.listView == "suspected_spam" { return prefix + "Suspected spam" }
-            return prefix + line + " · \(needing) \(needing == 1 ? "needs" : "need") you"
-        }
         if needing > 0 { line += " · \(needing) \(needing == 1 ? "needs" : "need") a reply" }
         return line
     }
@@ -1170,10 +1279,11 @@ private struct EmailRowChrome: ViewModifier {
                     .fill(selected ? AppTheme.selected : Color.clear)
                     .padding(.horizontal, 6).padding(.vertical, 1))
         #else
-        // Place the visible circle on the 20-point margin while keeping its full tap target.
-        let inset = 20 - (EmailType.handledHit - EmailType.handledDiameter) / 2
+        // The 44-point archive target sits flush with the text column.
+        let vertical: CGFloat = compact ? 11 : 12
         content
-            .listRowInsets(EdgeInsets(top: 12, leading: compact ? inset : 16, bottom: 12, trailing: compact ? 20 : 16))
+            .listRowInsets(EdgeInsets(top: vertical, leading: compact ? 2 : 16,
+                                     bottom: vertical, trailing: compact ? 17 : 16))
             .listRowSeparatorTint(AppTheme.hairline)
             .listRowBackground(selected ? AppTheme.selected : Color.clear)
         #endif
@@ -1193,13 +1303,23 @@ private struct EmailThreadRow: View {
     private var settled: Bool { thread.isHandled || thread.isArchived || thread.isInSpam }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: EmailType.rowSpacing) {
+        // Give delivery warnings and enlarged text a separate line.
+        let attention = compact ? thread.compactAttention : nil
+        let inline = typeSize <= .xLarge && attention == EmailThreadView.replyAttention
+        let warning = inline ? nil : attention
+        VStack(alignment: .leading, spacing: compact ? 2 : EmailType.rowSpacing) {
             HStack(alignment: .firstTextBaseline, spacing: 8) {
                 Text(thread.correspondentsOrUnknown)
                     .veetType(EmailType.sender, weight: settled ? .regular : .semibold)
                     .foregroundColor(settled ? AppTheme.inkSoft : AppTheme.ink)
                     .lineLimit(1)
-                Spacer(minLength: 4)
+                if inline, let attention {
+                    Text(attention).veetType(EmailType.note, weight: .medium)
+                        .foregroundColor(AppTheme.amberText)
+                        .fixedSize().padding(.vertical, 1).padding(.horizontal, 6)
+                        .background(AppTheme.amberWash, in: RoundedRectangle(cornerRadius: 5))
+                }
+                Spacer(minLength: compact ? 0 : 4)
                 // The time today, Yesterday, the weekday within the week, then the date.
                 TimelineView(.everyMinute) { context in
                     Text(EmailRowDate.label(for: thread.updatedAt, relativeTo: context.date))
@@ -1207,25 +1327,26 @@ private struct EmailThreadRow: View {
                 }
             }
             Text(thread.subject.isEmpty ? "No subject" : thread.subject)
-                .veetType(EmailType.subject).foregroundColor(settled ? AppTheme.inkSoft : AppTheme.ink).lineLimit(1)
+                .veetType(compact ? .dense : EmailType.subject)
+                .foregroundColor(settled ? AppTheme.inkSoft : AppTheme.ink).lineLimit(1)
             Text(thread.summary).veetType(EmailType.gist).foregroundColor(AppTheme.inkSoft)
                 .lineLimit(compact && !typeSize.isAccessibilitySize ? 1 : 2)
                 .fixedSize(horizontal: false, vertical: true)
-            HStack(alignment: .center, spacing: 6) {
-                if compact {
-                    if let attention = thread.compactAttention {
-                        Text(attention).veetType(EmailType.note, weight: .medium).foregroundColor(AppTheme.amberText)
+            if !compact || warning != nil || model.accounts.count > 1 {
+                HStack(alignment: .center, spacing: 6) {
+                    if let warning {
+                        Text(warning).veetType(EmailType.note, weight: .medium).foregroundColor(AppTheme.amberText)
+                    } else if !compact {
+                        EmailThreadStatus(thread: thread)
                     }
-                } else {
-                    EmailThreadStatus(thread: thread)
+                    if model.accounts.count > 1 {
+                        Spacer(minLength: 4)
+                        Text(model.accounts.first { $0.id == thread.accountID }?.label ?? thread.accountID)
+                            .veetType(.label, weight: .medium).foregroundColor(AppTheme.inkFaint).lineLimit(1)
+                    }
                 }
-                if model.accounts.count > 1 {
-                    Spacer(minLength: 4)
-                    Text(model.accounts.first { $0.id == thread.accountID }?.label ?? thread.accountID)
-                        .veetType(.label, weight: .medium).foregroundColor(AppTheme.inkFaint).lineLimit(1)
-                }
+                .padding(.top, 1)
             }
-            .padding(.top, 1)
             if !thread.complete {
                 Label("Partial thread", systemImage: "exclamationmark.circle")
                     .veetType(EmailType.meta).foregroundColor(AppTheme.amberText)
@@ -1388,7 +1509,7 @@ private struct EmailThreadScreen: View {
             } else if let thread = model.thread {
                 ScrollViewReader { proxy in
                     ScrollView {
-                        VStack(alignment: .leading, spacing: actionsInNavigationBar ? 16 : 22) {
+                        VStack(alignment: .leading, spacing: actionsInNavigationBar ? 14 : 22) {
                             threadHeader(thread)
                             if describesInline {
                                 EmailGistBlock(thread: thread, draft: model.draft, compact: actionsInNavigationBar)
@@ -1414,7 +1535,9 @@ private struct EmailThreadScreen: View {
                         .padding(.horizontal, VeetSpace.s6).padding(.top, VeetSpace.s4).padding(.bottom, VeetSpace.s7)
                         .frame(maxWidth: .infinity, alignment: .leading)
                         #else
-                        .padding(.horizontal, actionsInNavigationBar ? 20 : 24).padding(.top, 20).padding(.bottom, 28)
+                        .padding(.horizontal, actionsInNavigationBar ? 18 : 24)
+                        .padding(.top, actionsInNavigationBar ? 10 : 20)
+                        .padding(.bottom, actionsInNavigationBar ? 24 : 28)
                         .frame(maxWidth: 680, alignment: .leading).frame(maxWidth: .infinity)
                         #endif
                     }
@@ -1435,7 +1558,7 @@ private struct EmailThreadScreen: View {
                                 } label: {
                                     Label(model.draft?.isManual == true ? "Continue reply" : "Reply",
                                           systemImage: "arrowshape.turn.up.left")
-                                        .frame(minWidth: actionsInNavigationBar ? 88 : nil)
+                                        .frame(minWidth: actionsInNavigationBar ? 76 : nil)
                                 }
                                 .lineLimit(2).minimumScaleFactor(0.85)
                                 .buttonStyle(PrimaryCapsuleButtonStyle(expands: !actionsInNavigationBar || model.draft?.isManual == true))
@@ -1463,7 +1586,8 @@ private struct EmailThreadScreen: View {
                                 .disabled(model.isPerformingAction || !model.canSelectReply)
                                 .accessibilityIdentifier("email.draft-with-veetbot")
                             }
-                            .padding(.horizontal, VeetSpace.s5).padding(.vertical, 10)
+                            .padding(.horizontal, actionsInNavigationBar ? 18 : VeetSpace.s5)
+                            .padding(.vertical, actionsInNavigationBar ? 9 : 10)
                         #if os(iOS)
                             // Leave room for the floating keyboard Done control above the keyboard.
                             .padding(.bottom, focusedField == nil && !feedbackFocused ? 0 : 44)
