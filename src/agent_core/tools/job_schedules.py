@@ -277,7 +277,9 @@ class JobScheduleUpdateTool(CockpitScheduleUpdateTool):
                     "run_timeout_seconds": self.limits.max_run_timeout_seconds,
                 }
             )
-            updates = {key: arguments[key] for key in ("title", "instruction") if key in arguments}
+            updates: dict[str, Any] = {
+                key: arguments[key] for key in ("title", "instruction") if key in arguments
+            }
             if "at" in arguments or "cadence" in arguments:
                 updates["cadence"] = parse_cadence(arguments, interval=True)
             definition = await pin_job(

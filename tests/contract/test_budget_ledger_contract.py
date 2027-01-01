@@ -31,7 +31,7 @@ def _limited(**limits: Any) -> Run:
     """A run at a chosen point against explicit limits (runtime-loop.md, Budget)."""
 
     deadline = limits.pop("deadline_at", None)
-    counters = {
+    counters: dict[str, Any] = {
         key: limits.pop(key)
         for key in ("step_count", "model_call_count", "tool_call_count")
         if key in limits

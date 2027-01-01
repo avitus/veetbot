@@ -193,7 +193,9 @@ def browser_context_projection(
     # leave the model unable to advance through the omitted prefix.
     preferred_control = None
     if observation.coverage is not None:
-        location = {field: payload.pop(field) for field in ("title", "url") if field in payload}
+        location: dict[str, Any] = {
+            field: payload.pop(field) for field in ("title", "url") if field in payload
+        }
         omitted_fields = list(payload["coverage"]["omitted_fields"])
         payload["coverage"]["omitted_fields"].extend(location)
         for element in elements:

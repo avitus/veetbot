@@ -28,7 +28,8 @@ from agent_core.domain.jobs import JobAccess
 )
 def test_invalid_access_is_not_a_grant(values: dict[str, Any]) -> None:
     with pytest.raises(ValueError):
-        JobAccess(**({"inputs": {}, "hosts": {}} | values))
+        merged: dict[str, Any] = {"inputs": {}, "hosts": {}} | values
+        JobAccess(**merged)
 
 
 def test_operator_can_restrict_jobs_to_an_exact_host_superset() -> None:

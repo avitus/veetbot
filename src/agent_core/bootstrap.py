@@ -1709,16 +1709,15 @@ def _browser_task_limits(
         if value < getattr(defaults, name):
             raise ConfigurationError(f"browser_task.{name} must not be below run_defaults.{name}")
     try:
-        return RunLimits(
-            **(
-                defaults.model_dump()
-                | {name: int(browser_task[name]) for name in _BROWSER_TASK_COUNT_LIMITS}
-                | {
-                    "max_cost": Decimal(str(browser_task["max_cost"])),
-                    "synthesis_reserve_cost": Decimal(str(browser_task["synthesis_reserve_cost"])),
-                }
-            )
+        values: dict[str, Any] = (
+            defaults.model_dump()
+            | {name: int(browser_task[name]) for name in _BROWSER_TASK_COUNT_LIMITS}
+            | {
+                "max_cost": Decimal(str(browser_task["max_cost"])),
+                "synthesis_reserve_cost": Decimal(str(browser_task["synthesis_reserve_cost"])),
+            }
         )
+        return RunLimits(**values)
     except ValueError as exc:
         raise ConfigurationError(f"browser_task limits are invalid: {exc}") from None
 

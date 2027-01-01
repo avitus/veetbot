@@ -677,7 +677,9 @@ class CockpitCheckTool(PreviousCockpitCheckTool):
         """Render a preview through the builder; every other operation is the parent's."""
         if arguments["operation"] != "preview":
             return await super()._run(arguments, context)
-        selection = {k: str(arguments[k]) for k in ("fixture", "size") if k in arguments}
+        selection: dict[str, str] = {
+            k: str(arguments[k]) for k in ("fixture", "size") if k in arguments
+        }
         if "_live" in arguments:
             selection["live"] = str(arguments["_live"])
         build = await self._toolset.publication.check(

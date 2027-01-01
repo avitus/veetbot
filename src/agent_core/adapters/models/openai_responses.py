@@ -625,7 +625,7 @@ class OpenAIResponsesProvider:
             elif isinstance(item, ProviderReasoningItem):
                 if item.provider != "openai":
                     raise ModelStreamError("reasoning continuation belongs to another provider")
-                provider_payload = {
+                provider_payload: dict[str, Any] = {
                     key: item.provider_payload[key]
                     for key in ("id", "type", "encrypted_content", "summary")
                     if key in item.provider_payload
