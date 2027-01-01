@@ -319,6 +319,11 @@ def expired_body(record: EmailRecord, cutoff: datetime) -> EmailThread | EmailDr
     )
 
 
+def _retention_deferred(code: str, kind: str, error: Exception) -> None:
+    """Name a record a retention pass put off; its error can quote mail, so only the class."""
+    logger.warning(code, extra={"record_kind": kind, "error_class": type(error).__name__})
+
+
 class EmailExperienceService:
     """Coordinate owner-scoped mail projections, governed tasks, and feedback."""
 
@@ -2232,26 +2237,29 @@ class EmailExperienceService:
         now = self.clock.now()
         cutoff = now - timedelta(days=EMAIL_EMPTY_CHECK_RETENTION_DAYS)
         async with self.uow_factory() as uow:
-            expired = [
-                EmailTask.model_validate(row.payload)
-                for row in await uow.email.list_empty_checks(
-                    principal, created_before=cutoff, limit=limit
-                )
-            ]
+            expired = await uow.email.list_empty_checks(
+                principal, created_before=cutoff, limit=limit
+            )
         removed = 0
-        for task in expired:
+        for row in expired:
             try:
-                async with self.uow_factory() as uow:
-                    await uow.session_deletions.delete(task.session_id, principal, now)
-            except NotFoundError:
-                pass
-            async with self.uow_factory() as uow, uow.email.lock(principal):
-                current = await uow.email.get(principal, "task", str(task.run_id))
-                if current is not None:
-                    await uow.email.delete(
-                        principal, "task", str(task.run_id), expected_revision=current.revision
-                    )
-                    removed += 1
+                task = EmailTask.model_validate(row.payload)
+                try:
+                    async with self.uow_factory() as uow:
+                        await uow.session_deletions.delete(task.session_id, principal, now)
+                except NotFoundError:
+                    pass
+                async with self.uow_factory() as uow, uow.email.lock(principal):
+                    current = await uow.email.get(principal, "task", str(task.run_id))
+                    if current is not None:
+                        await uow.email.delete(
+                            principal, "task", str(task.run_id), expected_revision=current.revision
+                        )
+                        removed += 1
+            except Exception as error:
+                # Checks are read in key order every pass, so one that cannot be
+                # removed must not hold back the checks behind it.
+                _retention_deferred("email_empty_check_removal_deferred", "task", error)
         return removed
 
     async def _replayed_in(
@@ -4993,35 +5001,47 @@ class EmailExperienceService:
         cutoff = body_cutoff(self.clock.now())
         removed = 0
         expired: set[str] = set()
+        # Each scan reads its records in key order on every pass. A record that
+        # cannot be read or erased is put off alone, so it never ends the pass
+        # for the records behind it.
         for kind in ("thread", "draft"):
             async for row in self._cache_records(principal, kind):
-                if kind == "draft" and draft_expired(
-                    EmailDraft.model_validate(row.payload), cutoff
-                ):
-                    expired.add(row.key)
-                if expired_body(row, cutoff) is None:
+                try:
+                    if kind == "draft" and draft_expired(
+                        EmailDraft.model_validate(row.payload), cutoff
+                    ):
+                        expired.add(row.key)
+                    if expired_body(row, cutoff) is None:
+                        continue
+                    async with self.uow_factory() as uow, uow.email.lock(principal):
+                        current = await uow.email.get(principal, kind, row.key)
+                        replacement = None if current is None else expired_body(current, cutoff)
+                        if replacement is not None:
+                            await save_value(
+                                uow.email, principal, kind, row.key, replacement, self.clock.now()
+                            )
+                            removed += 1
+                except Exception as error:
+                    _retention_deferred("email_cache_retention_deferred", kind, error)
+        async for row in self._cache_records(principal, "draft_revision"):
+            try:
+                if str(row.payload["id"]) not in expired:
                     continue
                 async with self.uow_factory() as uow, uow.email.lock(principal):
-                    current = await uow.email.get(principal, kind, row.key)
-                    replacement = None if current is None else expired_body(current, cutoff)
-                    if replacement is not None:
-                        await save_value(
-                            uow.email, principal, kind, row.key, replacement, self.clock.now()
+                    draft = await read_value(
+                        uow.email, principal, "draft", str(row.payload["id"]), EmailDraft
+                    )
+                    current = await uow.email.get(principal, "draft_revision", row.key)
+                    if draft is not None and draft_expired(draft, cutoff) and current is not None:
+                        await uow.email.delete(
+                            principal,
+                            "draft_revision",
+                            row.key,
+                            expected_revision=current.revision,
                         )
                         removed += 1
-        async for row in self._cache_records(principal, "draft_revision"):
-            if str(row.payload["id"]) not in expired:
-                continue
-            async with self.uow_factory() as uow, uow.email.lock(principal):
-                draft = await read_value(
-                    uow.email, principal, "draft", str(row.payload["id"]), EmailDraft
-                )
-                current = await uow.email.get(principal, "draft_revision", row.key)
-                if draft is not None and draft_expired(draft, cutoff) and current is not None:
-                    await uow.email.delete(
-                        principal, "draft_revision", row.key, expected_revision=current.revision
-                    )
-                    removed += 1
+            except Exception as error:
+                _retention_deferred("email_cache_retention_deferred", "draft_revision", error)
         return removed
 
     async def endorse_style(
