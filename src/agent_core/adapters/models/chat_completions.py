@@ -452,7 +452,19 @@ class ChatCompletionsProvider:
                     for tool_call in tool_calls:
                         if not isinstance(tool_call, dict):
                             continue
-                        provider_index = int(tool_call.get("index", 0))
+                        try:
+                            provider_index = int(tool_call.get("index", 0))
+                        except (TypeError, ValueError):
+                            # No SDK validates a compatible endpoint's wire shape.
+                            yield failed_event(
+                                attempt=attempt,
+                                provider=self.name,
+                                model=resolved.model,
+                                sequence=sequence,
+                                category="protocol",
+                                detail="chat-completions tool call index was not a number",
+                            )
+                            return
                         function = tool_call.get("function")
                         if not isinstance(function, dict):
                             function = {}
