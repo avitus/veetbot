@@ -213,10 +213,20 @@ class GitHubAppTokens:
             raise WidgetRepositoryUnavailableError(
                 f"GitHub refused an installation token ({response.status_code})"
             )
-        body = response.json()
-        self._token = str(body["token"])
-        self._expires_at = datetime.fromisoformat(str(body["expires_at"]).replace("Z", "+00:00"))
-        return self._token
+        try:
+            body = response.json()
+            token = body["token"]
+            expires_at = datetime.fromisoformat(str(body["expires_at"]).replace("Z", "+00:00"))
+            if not isinstance(token, str) or not token or expires_at.utcoffset() is None:
+                raise ValueError
+        except (KeyError, TypeError, ValueError):
+            # The body may hold a token, so no parser error that quotes it is chained.
+            # Nothing is cached: a half-read answer would be sent, or compared, forever.
+            raise WidgetRepositoryUnavailableError(
+                "GitHub issued an unreadable installation token"
+            ) from None
+        self._token, self._expires_at = token, expires_at
+        return token
 
 
 class GitHubWidgetRepository:
@@ -356,12 +366,13 @@ class GitHubWidgetRepository:
             raise BranchMovedError(head)
 
     async def _commit_change(
-        self, parent_sha: str, entries: list[dict[str, Any]], message: str
+        self, parent_sha: str, base_tree: str, entries: list[dict[str, Any]], message: str
     ) -> str:
+        """Commit `entries` over the parent's tree, which the caller has already read."""
         tree = await self._request(
             "POST",
             "/git/trees",
-            json_body={"base_tree": await self._commit_tree(parent_sha), "tree": entries},
+            json_body={"base_tree": base_tree, "tree": entries},
             accept=(201,),
         )
         commit = await self._request(
@@ -393,7 +404,8 @@ class GitHubWidgetRepository:
             raise WidgetPathRefusedError(f"a write must stay inside {self._directory}/<slug>/")
         await self._expect(parent_sha)
         prefix = f"{self._directory}/{slug}/"
-        existing = await self._tree_paths(await self._commit_tree(parent_sha))
+        base_tree = await self._commit_tree(parent_sha)
+        existing = await self._tree_paths(base_tree)
         written = {f"{prefix}{name}": text for name, text in files.items()}
         entries: list[dict[str, Any]] = [
             {"path": path, "mode": "100644", "type": "blob", "sha": None}
@@ -404,7 +416,7 @@ class GitHubWidgetRepository:
             {"path": path, "mode": "100644", "type": "blob", "content": text}
             for path, text in sorted(written.items())
         )
-        return await self._commit_change(parent_sha, entries, message)
+        return await self._commit_change(parent_sha, base_tree, entries, message)
 
     async def remove_widget(self, slug: str, *, parent_sha: str, message: str) -> str:
         """Commit removal of one package against the caller's expected branch head."""
@@ -412,14 +424,15 @@ class GitHubWidgetRepository:
             raise WidgetPathRefusedError(f"a removal must name one {self._directory}/<slug>/")
         await self._expect(parent_sha)
         prefix = f"{self._directory}/{slug}/"
-        existing = await self._tree_paths(await self._commit_tree(parent_sha))
+        base_tree = await self._commit_tree(parent_sha)
+        existing = await self._tree_paths(base_tree)
         removed = sorted(path for path in existing if path.startswith(prefix))
         if not removed:
             raise WidgetPathRefusedError(f"{prefix} is not on the branch")
         entries: list[dict[str, Any]] = [
             {"path": path, "mode": "100644", "type": "blob", "sha": None} for path in removed
         ]
-        return await self._commit_change(parent_sha, entries, message)
+        return await self._commit_change(parent_sha, base_tree, entries, message)
 
     async def read_widget(self, slug: str, *, at: str) -> dict[str, str] | None:
         """Retrieve allowed files for one package at the selected commit."""

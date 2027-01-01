@@ -8,6 +8,7 @@ from collections.abc import AsyncGenerator, AsyncIterator
 from contextlib import aclosing
 from typing import Any, cast
 
+import httpx
 from anthropic import (
     APIConnectionError,
     APIError,
@@ -174,7 +175,9 @@ class AnthropicMessagesProvider:
                 if retry_stream:
                     continue
                 return
-            except (APIConnectionError, APITimeoutError):
+            # The SDK wraps transport errors only while sending; a body cut or stalled
+            # after the headers arrive surfaces from the stream as a bare HTTPX error.
+            except (APIConnectionError, APITimeoutError, httpx.TransportError):
                 if emitted_count == 0 and internal_attempt < attempt_limit:
                     continue
                 yield failed_event(
