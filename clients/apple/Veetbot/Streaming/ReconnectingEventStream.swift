@@ -17,34 +17,49 @@ public struct ReconnectingEventStream: Sendable {
     private let reader: SSEReader
     private let maximumConsecutiveReconnects: Int
     private let maximumTotalReconnects: Int
+    private let restartWindow: TimeInterval
+    private let sleep: @Sendable (UInt64) async throws -> Void
 
     public init(
         reader: SSEReader,
         maximumConsecutiveReconnects: Int = 8,
-        maximumTotalReconnects: Int = 32
+        maximumTotalReconnects: Int = 32,
+        restartWindow: TimeInterval = TransportRequest.serverRestartWindow,
+        sleep: @escaping @Sendable (UInt64) async throws -> Void = {
+            try await Task.sleep(nanoseconds: $0)
+        }
     ) {
         self.reader = reader
         self.maximumConsecutiveReconnects = maximumConsecutiveReconnects
         self.maximumTotalReconnects = maximumTotalReconnects
+        self.restartWindow = max(0, restartWindow)
+        self.sleep = sleep
     }
 
     /// A run's frames across connections, resuming after the last durable id until a
     /// terminal frame, an authorization failure or the reconnect limit ends it.
-    public func frames(
-        runID: UUID,
-        startingAfter initialID: Int? = nil
-    ) -> AsyncThrowingStream<SSEFrame, Error> {
+    ///
+    /// While a deploy restarts the API, the proxy answers a reconnect with its
+    /// own 502, 503 or 504 page. That is an interruption, not the API refusing
+    /// the run: those answers are waited out for up to `restartWindow` seconds
+    /// of backoff, separately from the reconnect limits.
+    public func frames(runID: UUID) -> AsyncThrowingStream<SSEFrame, Error> {
         let reader = reader
         let maximumConsecutiveReconnects = maximumConsecutiveReconnects
         let maximumTotalReconnects = maximumTotalReconnects
+        let restartWindow = UInt64(restartWindow * 1_000_000_000)
+        let sleep = sleep
         return BoundedFrameStream.make { channel in
-            var lastPersistedID = initialID
+            var lastPersistedID: Int?
             var reconnects = ReconnectAttemptCounter()
             var lastReconnectError: String?
+            var restartAttempts = 0
+            var restartWait: UInt64 = 0
             streamLoop: while !Task.isCancelled {
                 let reconnectStartID = lastPersistedID
                 var overflowReconnect = false
                 var shouldReconnect = false
+                var serverRestarting = false
                 do {
                     let stream = reader.frames(
                         path: "/v1/runs/\(runID.uuidString)/events",
@@ -60,6 +75,9 @@ public struct ReconnectingEventStream: Sendable {
                             break
                         }
                         guard await channel.send(frame) else { return }
+                        // The API answered, so a later restart is a new one.
+                        restartAttempts = 0
+                        restartWait = 0
                         if let id = frame.id {
                             // IDs are per session. Non-contiguous values are not gaps.
                             lastPersistedID = id
@@ -77,6 +95,10 @@ public struct ReconnectingEventStream: Sendable {
                     throw CancellationError()
                 } catch let error as HTTPTransportError {
                     switch error {
+                    case .api(let apiError) where apiError.isServerRestartPage:
+                        lastReconnectError = "The server is restarting or cannot be reached."
+                        serverRestarting = true
+                        shouldReconnect = true
                     case .reauthenticationRequired, .authorizationDenied, .api,
                         .missingToken:
                         throw error
@@ -90,6 +112,18 @@ public struct ReconnectingEventStream: Sendable {
                 }
 
                 guard shouldReconnect else { continue streamLoop }
+                if serverRestarting {
+                    let delay = UInt64(min(0.25 * pow(2, Double(restartAttempts)), 4) * 1_000_000_000)
+                    guard restartWait + delay <= restartWindow else {
+                        throw ReconnectingEventStreamError.reconnectLimitExceeded(
+                            lastError: lastReconnectError
+                        )
+                    }
+                    restartAttempts += 1
+                    restartWait += delay
+                    try await sleep(delay)
+                    continue streamLoop
+                }
                 let durableProgress =
                     switch (reconnectStartID, lastPersistedID) {
                     case (.some(let before), .some(let after)): after > before
@@ -110,9 +144,7 @@ public struct ReconnectingEventStream: Sendable {
                 }
                 let exponent = max(0, reconnects.consecutive - 1)
                 let delaySeconds = min(0.25 * pow(2, Double(exponent)), 4)
-                try await Task.sleep(
-                    nanoseconds: UInt64(delaySeconds * 1_000_000_000)
-                )
+                try await sleep(UInt64(delaySeconds * 1_000_000_000))
             }
         }
     }

@@ -135,7 +135,7 @@ notifications or Open System Settings), then lists the devices the server
 notifies from `GET /v1/devices`, this one first, each with Send test (a
 content-free test notification) and, for other devices, Remove after a
 confirmation, which revokes it; both need `device.write`, and a server without
-the routes says so. Muting kinds per device has no update route and is not
+the routes says so; a surface of a provider this client does not know is still listed. Muting kinds per device has no update route and is not
 offered. Appearance adds a System, Light or Dark theme, applied to every window.
 Data & privacy adds Clear local cache, which asks first and then empties this
 device's cached chat list and artifacts and reloads them from the server; chats
@@ -458,7 +458,7 @@ platforms. Only persisted session sequences advance the replay cursor;
 transient deltas are best effort. It does not infer a gap from non-contiguous
 sequence values. Disconnects and overflow reconnect with `Last-Event-ID`,
 suspension keeps the logical stream alive, and only completed, failed, or
-cancelled run events close it. Raw reasoning text is discarded at the reducer
+cancelled run events close it; a reconnect that meets the proxy's restart page waits it out for the same three minutes. Raw reasoning text is discarded at the reducer
 boundary and represented by a compact activity indicator. A reasoning summary
 contributes only the heading of its latest part, which the indicator shows as
 "Thinking: <heading>" until the answer starts (ADR-0144). A failed run renders

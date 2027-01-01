@@ -154,12 +154,6 @@ enum AppTheme {
     static let toastText = AppPalette.toastText.color
     static let toastAction = AppPalette.toastAction.color
     static let toastSoft = AppPalette.toastSoft.color
-
-    static let brandGradient = LinearGradient(
-        colors: [tealWash, amberWash],
-        startPoint: .topLeading,
-        endPoint: .bottomTrailing
-    )
 }
 
 enum AppTextSize: String, CaseIterable, Identifiable {

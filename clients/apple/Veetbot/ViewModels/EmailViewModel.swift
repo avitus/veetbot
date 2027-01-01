@@ -2042,7 +2042,9 @@ public final class EmailViewModel: ObservableObject {
         do {
             let result = try await api.emailDiscussion(thread.id, idempotencyKey: UUID().uuidString)
             guard generation == connection else { return nil }
-            if selectedThreadID == thread.id { self.thread = result }
+            // The command returns a summary without messages or the draft.
+            // Keep the open conversation and record only its new session.
+            if self.thread?.id == result.id { self.thread?.sessionID = result.sessionID }
             return result.sessionID
         } catch { if generation == connection { report(error, draft: true) }; return nil }
     }
@@ -2554,12 +2556,6 @@ public final class EmailViewModel: ObservableObject {
     public var canUndoSend: Bool {
         guard let draft, draft.status == "sending", let until = draft.sendUndoUntil else { return false }
         return until > now() && !isPerformingAction
-    }
-
-    /// Seconds left in the undo window, for the countdown beside Undo.
-    public func undoSecondsRemaining(at date: Date? = nil) -> Int {
-        guard let until = draft?.sendUndoUntil else { return 0 }
-        return max(0, Int((until.timeIntervalSince(date ?? now())).rounded(.up)))
     }
 
     /// One press sends the exact revision at the thread revision on screen: no proposal, no

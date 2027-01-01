@@ -12,6 +12,7 @@ public enum DeviceKind: String, Codable, Sendable {
 public enum PushProvider: String, Codable, Sendable {
     case apns
     case telegram
+    case whatsapp
 }
 
 public enum PushEnvironment: String, Codable, Sendable {
@@ -152,7 +153,11 @@ public struct DeviceView: Codable, Equatable, Identifiable, Sendable {
         kind = try container.decode(DeviceKind.self, forKey: .kind)
         platform = try container.decode(String.self, forKey: .platform)
         appBundleID = try container.decodeIfPresent(String.self, forKey: .appBundleID)
-        pushProvider = try container.decodeIfPresent(PushProvider.self, forKey: .pushProvider)
+        // The device list also holds surfaces this client does not push to. A
+        // provider or a muted kind added by a newer server must not fail the
+        // whole page, so an unrecognized one reads as absent.
+        pushProvider = try container.decodeIfPresent(String.self, forKey: .pushProvider)
+            .flatMap(PushProvider.init(rawValue:))
         pushEnvironment = try container.decodeIfPresent(
             PushEnvironment.self,
             forKey: .pushEnvironment
@@ -166,7 +171,10 @@ public struct DeviceView: Codable, Equatable, Identifiable, Sendable {
             Date.self,
             forKey: .pushTokenInvalidatedAt
         )
-        mutedKinds = try container.decode(Set<NotificationKind>.self, forKey: .mutedKinds)
+        mutedKinds = Set(
+            try container.decode([String].self, forKey: .mutedKinds)
+                .compactMap(NotificationKind.init(rawValue:))
+        )
         capabilities = try container.decodeIfPresent([String].self, forKey: .capabilities) ?? []
         status = try container.decode(DeviceStatus.self, forKey: .status)
         revokedAt = try container.decodeIfPresent(Date.self, forKey: .revokedAt)

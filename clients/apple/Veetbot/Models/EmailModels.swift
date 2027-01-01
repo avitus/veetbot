@@ -163,7 +163,7 @@ public struct EmailThreadView: Codable, Identifiable, Equatable, Sendable {
     public let reason: String
     public let needsReply: Bool
     public let draftID: UUID?
-    public let sessionID: UUID?
+    public var sessionID: UUID?
     public let priority: Double
     public let complete: Bool
     public let messages: [EmailMessageView]?
