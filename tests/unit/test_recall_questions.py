@@ -11,6 +11,7 @@ from pydantic import ValidationError
 from agent_core.domain.recall_questions import (
     RECALL_QUESTION_FAMILIES,
     QuestionEvidence,
+    QuestionPathResult,
     QuestionSplit,
     RecallQuestion,
     RecallQuestionContent,
@@ -271,3 +272,29 @@ def test_a_probe_report_becomes_each_questions_latest_result() -> None:
     # One path that missed is a miss: the automatic path is what a chat gets unasked.
     assert result.passed is False and result.report_digest == "b" * 64
     assert result.content_sha256 == "c" * 64
+
+
+@pytest.mark.parametrize(
+    ("change", "passed"),
+    [
+        ({}, True),
+        ({"answer_correct": True}, True),
+        ({"required_delivered": 1}, False),
+        ({"forbidden_delivered": 1}, False),
+        ({"delivered_found": (True, False)}, False),
+        ({"answer_correct": False}, False),
+    ],
+)
+def test_a_path_passes_only_when_every_measure_it_carries_holds(
+    change: dict[str, object], passed: bool
+) -> None:
+    """Each measure fails the path on its own; an ungraded answer fails nothing."""
+    path = QuestionPathResult(
+        path="automatic",
+        stages=("delivered", "delivered"),
+        required_total=2,
+        required_delivered=2,
+        delivered_found=(True, True),
+    )
+
+    assert path.model_copy(update=change).passed is passed

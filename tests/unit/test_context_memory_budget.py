@@ -119,6 +119,11 @@ def test_assembly_rank_has_one_twenty_item_ceiling_across_multiple_blocks() -> N
     ranked = context_ranking([], blocks)
     assert ranked is not None
     assert ranked.ranked_ids == blocks[0].ranked_ids
+    # ADR-0195: at most four whole search blocks, each its own trace. A fifth
+    # block or a repeated trace leaves the assembly without a ranking record.
+    fifth = blocks[0].model_copy(update={"trace_id": UUID(int=1004)})
+    assert context_ranking([], [*blocks, fifth]) is None
+    assert context_ranking([], [blocks[0], blocks[0]]) is None
 
 
 def search_result(

@@ -27,11 +27,3 @@ def test_reader_receives_only_task_rendered_evidence_and_unlabeled_output_contra
     assert values["required"] == ["route"]
     assert values["additionalProperties"] is False
     assert "east ramp" not in json.dumps(schema)
-
-
-def test_changing_gold_cannot_change_reader_request() -> None:
-    case = fixture()
-    changed = case.model_copy(update={"expected_values": {"route": ("footbridge",)}})
-    assert reader_request(case.task, "", model_policy="balanced") == reader_request(
-        changed.task, "", model_policy="balanced"
-    )

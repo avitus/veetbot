@@ -1,5 +1,6 @@
 """Activation follows exact source/model/policy bytes and revokes on file changes."""
 
+import json
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any, Literal, cast
@@ -108,6 +109,7 @@ def test_stale_dependency_tuple_is_not_admitted(
         "implementation_sha256",
         "corpus_sha256",
         "scorer_sha256",
+        "recall_corpus_sha256",
         "model_configuration_sha256",
         "privacy_sha256",
     ],
@@ -127,3 +129,68 @@ def test_activation_requires_current_recall_floor_evidence() -> None:
         payload.pop(field, None)
     with pytest.raises(ValidationError):
         ReconsolidationEvidence.model_validate(payload)
+
+
+@pytest.mark.parametrize(
+    "field,value",
+    [
+        ("provider", "another-provider"),
+        ("model", "another-model"),
+        ("retrieval_policy", "retrieval@0"),
+    ],
+)
+def test_another_model_or_retrieval_policy_is_not_admitted(
+    tmp_path: Path, field: str, value: str
+) -> None:
+    path = tmp_path / "evidence.json"
+    path.write_text(certificate().model_copy(update={field: value}).model_dump_json())
+    with pytest.raises(ValueError, match="tuple"):
+        bind(path)
+
+
+@pytest.mark.parametrize(
+    "field,value",
+    [
+        ("repeats", 2),
+        ("false_merges", 1),
+        ("lost_facts", 1),
+        ("boundary_failures", 1),
+        ("failures", 1),
+        ("merge_answer_regressions", 1),
+        ("duplicate_coverage", 0.79),
+        ("hypothesis_precision", 0.79),
+        ("hypothesis_recall", 0.59),
+        ("answer_coverage_lift", 0.09),
+    ],
+)
+def test_a_certificate_below_a_comparative_floor_cannot_be_read(
+    tmp_path: Path, field: str, value: float
+) -> None:
+    """Gate 21's floors are part of the certificate's shape, on either split."""
+    from pydantic import ValidationError
+
+    payload = certificate().model_dump(mode="json")
+    payload["quality"][1][field] = value
+    path = tmp_path / "evidence.json"
+    path.write_text(json.dumps(payload))
+    with pytest.raises(ValidationError, match=field):
+        bind(path)
+
+
+@pytest.mark.parametrize("change", ["withdrawn", "one-split", "repeated-split", "recall-revision"])
+def test_a_withdrawn_or_incomplete_certificate_cannot_be_read(tmp_path: Path, change: str) -> None:
+    from pydantic import ValidationError
+
+    payload = certificate().model_dump(mode="json")
+    if change == "withdrawn":
+        payload["withdrawn"] = True
+    elif change == "one-split":
+        payload["quality"].pop()
+    elif change == "repeated-split":
+        payload["quality"][1]["split"] = "development"
+    else:
+        payload["recall_build_ref"] = "d" * 40
+    path = tmp_path / "evidence.json"
+    path.write_text(json.dumps(payload))
+    with pytest.raises(ValidationError):
+        bind(path)

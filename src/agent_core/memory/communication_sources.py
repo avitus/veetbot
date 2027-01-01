@@ -439,5 +439,6 @@ class AttributedCommunicationCandidateExtractor:
                 combined,
                 provider_failure=delegated.provider_failure,
                 people_interactions=delegated.people_interactions,
+                context_event_ids=delegated.context_event_ids,
             )
         return combined
