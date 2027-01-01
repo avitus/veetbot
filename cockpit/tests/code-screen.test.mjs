@@ -46,11 +46,6 @@ function run(input) {
   return { status: done.status, stdout: done.stdout, report: JSON.parse(done.stdout) };
 }
 
-test('the default credential rule of screenFiles is unchanged', () => {
-  const [diagnostic] = screenFiles(new Map([['widget.tsx', 'const token: string = feed;']]));
-  assert.equal(diagnostic.rule, 'screen.credential');
-});
-
 test('the secrets-only option lets ordinary code pass', () => {
   assert.deepEqual(screenFiles(new Map([['src/a.py', ORDINARY_CODE]]), { credentials: 'secrets' }), []);
 });

@@ -1,10 +1,13 @@
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 import test from 'node:test';
 
 import { createElement as h } from 'react';
 import { renderToString } from 'react-dom/server';
 
+import { KIT_API as BUILDER_KIT_API } from '../builder/lib/build.mjs';
 import * as kit from '../dist/kit/index.mjs';
+import { kitCatalogue } from '../scripts/kit-catalogue.mjs';
 
 const NOW = Date.parse('2026-10-22T18:00:00Z');
 
@@ -106,8 +109,14 @@ test('the realm supplies size, selection and opening to a widget tile', () => {
   assert.match(html, /data-interactive="true"/);
 });
 
-test('the kit declares its API version', () => {
-  assert.equal(kit.KIT_API, 1);
+test('the kit, the builder, the runtime manifest and the catalogue declare one kit API version', () => {
+  // Each states the version on its own; a bump that misses one would label builds for the wrong kit.
+  const runtime = JSON.parse(readFileSync(new URL('../dist/runtime/manifest.json', import.meta.url), 'utf8'));
+  assert.ok(Number.isInteger(kit.KIT_API) && kit.KIT_API >= 1);
+  assert.deepEqual(
+    { builder: BUILDER_KIT_API, runtime: runtime.kit_api, catalogue: kitCatalogue().kit_api },
+    { builder: kit.KIT_API, runtime: kit.KIT_API, catalogue: kit.KIT_API },
+  );
 });
 
 test('layout helpers from the approved boards are kit primitives', () => {
