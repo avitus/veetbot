@@ -6,12 +6,13 @@ import asyncio
 import logging
 from collections.abc import Awaitable, Callable, Coroutine, Sequence
 from datetime import datetime, timedelta
-from time import perf_counter
+from time import monotonic, perf_counter
 from typing import Any
 from uuid import UUID
 
+from agent_core.domain.errors import ArtifactSweepError, DatabaseCapacityError
 from agent_core.domain.events import NewEvent
-from agent_core.domain.failures import log_failure
+from agent_core.domain.failures import failure_fields, log_failure
 from agent_core.domain.persistence import ClaimedRun
 from agent_core.domain.runs import CancelReason
 from agent_core.ports.determinism import Clock
@@ -68,6 +69,9 @@ class DurableWorker:
             else "other"
         )
         self._heartbeat_interval = lease_seconds / heartbeat_divisor
+        self._lease_seconds = lease_seconds
+        # Renewal at 1/divisor of the lease leaves divisor - 1 attempts inside it.
+        self._missed_heartbeats_allowed = heartbeat_divisor - 1
         self._heartbeat_wait = heartbeat_wait or clock.sleep
         self._poll_interval = poll_interval_seconds
         self._record_claim_metric = record_claim_metric
@@ -153,6 +157,9 @@ class DurableWorker:
         return claimed
 
     async def run_once(self) -> bool:
+        # Read before the claim commits, so this view of the lease never outlasts the row's.
+        renewed_at = monotonic()
+        missed_heartbeats = 0
         claimed = await self.claim()
         if claimed is None:
             return False
@@ -182,10 +189,37 @@ class DurableWorker:
                     sleeper.cancel()
                     await asyncio.gather(sleeper, return_exceptions=True)
                     break
-                async with self._uow_factory() as uow:
-                    if uow.queue is None:
-                        raise RuntimeError("durable worker requires a queue repository")
-                    owned, cancellation_requested = await uow.queue.heartbeat(claimed.lease)
+                attempted_at = monotonic()
+                try:
+                    async with self._uow_factory() as uow:
+                        if uow.queue is None:
+                            raise RuntimeError("durable worker requires a queue repository")
+                        owned, cancellation_requested = await uow.queue.heartbeat(claimed.lease)
+                except DatabaseCapacityError:
+                    # Exhausted connections: abandon the attempt and stop renewing.
+                    raise
+                except Exception as exc:
+                    # A renewal that could not reach the database is a missed heartbeat.
+                    # The lease still holds, so the run keeps its work until the lease
+                    # can have lapsed; from then on the lease reaper owns recovery.
+                    missed_heartbeats += 1
+                    if (
+                        missed_heartbeats > self._missed_heartbeats_allowed
+                        or monotonic() - renewed_at >= self._lease_seconds
+                    ):
+                        raise
+                    logger.warning(
+                        "durable_worker_heartbeat_missed",
+                        extra={
+                            **failure_fields(exc, phase="heartbeat"),
+                            "worker_id": self._worker_id,
+                            "run_id": str(claimed.run.id),
+                            "consecutive_misses": missed_heartbeats,
+                        },
+                    )
+                    continue
+                missed_heartbeats = 0
+                renewed_at = attempted_at
                 if not owned:
                     if token is not None:
                         token.cancel(CancelReason.FENCED)
@@ -435,13 +469,28 @@ class MaintenanceWorker:
         async with self._uow_factory() as uow:
             sessions = await uow.maintenance.projection_sessions(self._reclaim_limit)
         for session_id in sessions:
-            async with self._uow_factory() as uow:
-                await uow.history.catch_up(session_id)
+            # One session's projection must not hold every later sweep of the pass.
+            try:
+                async with self._uow_factory() as uow:
+                    await uow.history.catch_up(session_id)
+            except Exception as exc:
+                logger.error(
+                    "session projection catch-up failed for session %s (%s)",
+                    session_id,
+                    type(exc).__name__,
+                )
         async with self._uow_factory() as uow:
             trajectories = await uow.maintenance.trajectory_runs(self._reclaim_limit)
         for run_id in trajectories:
-            async with self._uow_factory() as uow:
-                await uow.trajectory.catch_up(run_id)
+            try:
+                async with self._uow_factory() as uow:
+                    await uow.trajectory.catch_up(run_id)
+            except Exception as exc:
+                logger.error(
+                    "trajectory projection catch-up failed for run %s (%s)",
+                    run_id,
+                    type(exc).__name__,
+                )
         async with self._uow_factory() as uow:
             checkpoints = await uow.maintenance.checkpoint_runs(self._reclaim_limit)
         for run_id, terminal in checkpoints:
@@ -531,8 +580,12 @@ class MaintenanceWorker:
         if self._sweep_exports is not None:
             try:
                 await self._sweep_exports()
-            except Exception:
+            except ArtifactSweepError:
                 logger.exception("trajectory artifact sweep failed")
+            except Exception as exc:
+                # Anything else, such as an unreachable store, is as recoverable
+                # next pass and must not hold the sweeps that follow.
+                logger.error("trajectory artifact sweep failed (%s)", type(exc).__name__)
         if self._sweep_artifacts is not None:
             try:
                 await self._sweep_artifacts()

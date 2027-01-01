@@ -159,7 +159,11 @@ from agent_core.tools.tool_call import (
     TOOL_CALL_TOOL_NAME,
     resolve_deferred_target,
 )
-from agent_core.tools.validation import validate_and_normalize, validate_output
+from agent_core.tools.validation import (
+    argument_failure_fields,
+    validate_and_normalize,
+    validate_output,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -1259,7 +1263,18 @@ class ToolPipeline:
                 arguments, _rendered, arguments_hash = validate_and_normalize(
                     combined, tool.spec.input_schema
                 )
-        except ToolValidationError:
+        except ToolValidationError as invalid:
+            # The model reads a fixed message; the operator reads which declared
+            # argument failed, taken from the schema and never from the call.
+            logger.info(
+                "tool_arguments_invalid",
+                extra={
+                    "tool_name": tool.spec.name,
+                    "run_id": str(run.id),
+                    "session_id": str(run.session_id),
+                    **argument_failure_fields(invalid),
+                },
+            )
             # A deferred tool's definition was never sent to the provider, and
             # its index entry shows one sentence, so the refusal carries the
             # whole definition; the model retries with valid arguments (ADR-0258).

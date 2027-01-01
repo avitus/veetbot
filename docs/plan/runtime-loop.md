@@ -932,7 +932,7 @@ sleep waits in real time, the system clock included, times it as above.
 `heartbeat` returning `False` rather than raising is deliberate in the event
 log spec, and this is where that pays off: the supervisor's handling of
 being fenced is to set a token and return, which is a statement, not an
-unwind through error paths that might themselves try to write.
+unwind through error paths that might themselves try to write. A renewal that raises because the database could not be reached is a missed heartbeat, not a lost lease: the run keeps working while the lease can still hold (two consecutive misses at the default third), and the next miss, or exhausted connections at once, abandons the attempt to the lease reaper.
 
 ### What happens when the heartbeat fails mid-model-call
 
@@ -1609,7 +1609,7 @@ without checkpoint content or exception text, and maintenance continues with
 the other runs and later sweeps, including memory consolidation. A terminal
 run missing its final full snapshot retains its checkpoint chain for diagnosis,
 is not selected again, and cannot block memory formation. Cancellation still
-stops the pass.
+stops the pass. Projection catch-up is isolated the same way, one session or run at a time, and the trajectory export sweep logs any failure and yields to the sweeps after it.
 
 The lease sweep must exclude suspended invocations by predicate, per the
 tool system: a `tool_invocations` row that is `RUNNING` with
@@ -2057,7 +2057,7 @@ email-source recovery failure from a platform defect. Unexpected failures retain
 a diagnostic UUID, code fingerprint, phase and release in `RunFailure.details`;
 raw exception text stays absent. Public run views expose only the optional UUID.
 
-An unexpected exception in recall preparation emits `recall_preparation_failed`
+An unexpected exception in recall planning or preparation emits `recall_preparation_failed`
 with the run, step and content-free failure fingerprint. Sparse recall continues
 within its existing reservation. Timeouts retain their separate warning.
 
