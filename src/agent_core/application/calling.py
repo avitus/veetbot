@@ -51,6 +51,9 @@ _HEX = frozenset("0123456789abcdef")
 logger = logging.getLogger(__name__)
 
 CALL_FOLLOW_UP_WANTED = "wanted"
+# Dispatch statuses while a call may still be ringing, connected or unreconciled.
+CALL_IN_FLIGHT = frozenset({"uncertain", "accepted", "active"})
+_LEDGER_PAGE = 100
 
 
 def _rejected(reason: str) -> bool:
@@ -63,6 +66,31 @@ def pending_content(payload: dict[str, Any]) -> bool:
         not payload.get(field) and payload.get(field + "_complete") is False
         for field in ("summary", "transcript")
     )
+
+
+def call_ended_at(dispatch: CallRecord, call: CallRecord | None) -> datetime:
+    """When the call ended: its start plus its length, else when its status settled."""
+    if call is not None:
+        started = call.payload.get("created_at")
+        minutes = call.payload.get("duration_minutes")
+        if isinstance(started, str) and isinstance(minutes, int | float):
+            try:
+                return datetime.fromisoformat(started) + timedelta(minutes=float(minutes))
+            except ValueError:
+                pass
+    return dispatch.updated_at
+
+
+async def call_dispatches(store: CallStore, owner: Principal) -> list[CallRecord]:
+    """Every dispatch in the owner's call ledger, read a page at a time."""
+    rows: list[CallRecord] = []
+    after: str | None = None
+    while True:
+        page = await store.list(owner, "dispatch", after=after, limit=_LEDGER_PAGE)
+        rows.extend(page)
+        if len(page) < _LEDGER_PAGE:
+            return rows
+        after = page[-1].key
 
 
 def result(value: dict[str, Any]) -> MCPCallResult:

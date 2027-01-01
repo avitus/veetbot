@@ -1,4 +1,4 @@
-"""ADR-0221: one call plan that cannot be read must not stop the other plans.
+"""ADR-0221: the maintenance sweep advances each call plan from its call's closed result.
 
 The sweep lists the waiting plans in the same order on every maintenance pass,
 so a plan whose advance fails would otherwise hold back every plan behind it:
@@ -34,7 +34,7 @@ UNREADABLE = UUID(int=0xA1)
 WAITING = UUID(int=0xB2)
 
 
-async def _waiting_plan(uow: Any, schedule_id: UUID) -> None:
+async def _waiting_plan(uow: Any, schedule_id: UUID, plan: CallPlan = PLAN) -> None:
     owner = principal()
     await uow.schedules.create(
         Schedule(
@@ -66,9 +66,80 @@ async def _waiting_plan(uow: Any, schedule_id: UUID) -> None:
             max_consecutive_failures=3,
             created_by_principal_id=owner.principal_id,
             created_at=NOW,
-            call_plan=PLAN,
+            call_plan=plan,
         ),
     )
+
+
+def _record(kind: str, key: str, payload: dict[str, object], *, settled: Any = NOW) -> CallRecord:
+    owner = principal()
+    return CallRecord(
+        tenant_id=owner.tenant_id,
+        principal_id=owner.principal_id,
+        kind=kind,
+        key=key,
+        revision=1,
+        payload=payload,
+        created_at=NOW,
+        updated_at=settled,
+    )
+
+
+async def _first_call(uow: Any, schedule_id: UUID, dispatch: CallRecord) -> None:
+    """The plan's first occurrence: a finished run and the dispatch it placed."""
+    first_call = run()
+    await uow.runs.create(first_call)
+    await uow.runs.transition(first_call.id, RunStatus.QUEUED, RunStatus.CANCELLED)
+    await uow.schedule_occurrences.insert(
+        ScheduleOccurrence(
+            id=UUID(int=0xC3),
+            schedule_id=schedule_id,
+            schedule_revision=1,
+            nominal_fire_at=NOW,
+            disposition=OccurrenceDisposition.MATERIALIZED,
+            session_id=session().id,
+            run_id=first_call.id,
+            authority_version="1",
+            materialized_at=NOW,
+            created_at=NOW,
+        )
+    )
+    await uow.calls.put(dispatch, expected_revision=0)
+
+
+@pytest.mark.parametrize("recorded", [True, False])
+async def test_the_follow_up_counts_from_when_the_answered_call_ended(recorded: bool) -> None:
+    """Its start plus its length when the call was recorded, else when its status settled."""
+    clock, factory = await memory_uow_factory()
+    owner = principal()
+    settled = NOW + timedelta(minutes=1)
+    call_id = str(UUID(int=0xD5))
+    async with factory() as uow:
+        await uow.agents.put(agent())
+        await _waiting_plan(uow, WAITING, CallPlan(follow_up_after_answer_minutes=5))
+        await _first_call(
+            uow,
+            WAITING,
+            _record(
+                "dispatch",
+                str(UUID(int=0xD4)),
+                {"run_id": str(run().id), "status": "completed", "provider_call_id": call_id},
+                settled=settled,
+            ),
+        )
+        if recorded:
+            await uow.calls.put(
+                _record("call", call_id, {"created_at": NOW.isoformat(), "duration_minutes": 1.5}),
+                expected_revision=0,
+            )
+    sweep = CallPlanSweep(uow_factory=factory, clock=clock, ids=ids(), principal=owner)
+
+    assert await sweep.run_once() == 1
+
+    async with factory() as uow:
+        following_up = await uow.schedules.get(WAITING, owner)
+    ended = NOW + timedelta(minutes=1.5) if recorded else settled
+    assert following_up.next_fire_at == ended + timedelta(minutes=5)
 
 
 async def test_a_plan_that_cannot_advance_does_not_hold_back_the_next(
@@ -76,39 +147,16 @@ async def test_a_plan_that_cannot_advance_does_not_hold_back_the_next(
 ) -> None:
     clock, factory = await memory_uow_factory()
     owner = principal()
-    first_call = run()
     async with factory() as uow:
         await uow.agents.put(agent())
         await _waiting_plan(uow, UNREADABLE)
         await _waiting_plan(uow, WAITING)
-        await uow.runs.create(first_call)
-        await uow.runs.transition(first_call.id, RunStatus.QUEUED, RunStatus.CANCELLED)
-        await uow.schedule_occurrences.insert(
-            ScheduleOccurrence(
-                id=UUID(int=0xC3),
-                schedule_id=WAITING,
-                schedule_revision=1,
-                nominal_fire_at=NOW,
-                disposition=OccurrenceDisposition.MATERIALIZED,
-                session_id=session().id,
-                run_id=first_call.id,
-                authority_version="1",
-                materialized_at=NOW,
-                created_at=NOW,
-            )
-        )
-        await uow.calls.put(
-            CallRecord(
-                tenant_id=owner.tenant_id,
-                principal_id=owner.principal_id,
-                kind="dispatch",
-                key=str(UUID(int=0xD4)),
-                revision=1,
-                payload={"run_id": str(first_call.id), "status": "no_answer"},
-                created_at=NOW,
-                updated_at=NOW,
+        await _first_call(
+            uow,
+            WAITING,
+            _record(
+                "dispatch", str(UUID(int=0xD4)), {"run_id": str(run().id), "status": "no_answer"}
             ),
-            expected_revision=0,
         )
     original = InMemoryScheduleRepository.get_revision
 
