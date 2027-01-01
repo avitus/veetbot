@@ -170,7 +170,9 @@ activity, prior experience with a related activity, and a recurring physical
 symptom are independently correctable beliefs with semantic subjects rather than
 one generic hobby or user bucket. Physical symptoms are sensitive and flagged for
 review. The deterministic extractor has a separate 256-proposal scan ceiling
-for resource safety. The governed service, not the extractor, applies the smaller
+for resource safety. A clause whose rendering exceeds the candidate bounds is
+dropped on its own with a content-free warning, so its sibling clauses still
+form. The governed service, not the extractor, applies the smaller
 twelve-candidate commit ceiling and records the number the extractor returned plus
 every proposal it rejected, including overflow. The `rejected` audit count also
 includes candidates that are idempotent same-source replays: they are safe no-op
