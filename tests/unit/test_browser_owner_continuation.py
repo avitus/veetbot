@@ -406,10 +406,6 @@ async def test_complete_connection_journey_follows_once_without_second_approval(
 
 
 async def test_active_run_cannot_switch_accounts_and_foreign_profiles_are_hidden() -> None:
-    from uuid import UUID
-
-    import pytest
-
     from agent_core.bootstrap import build
     from agent_core.domain.errors import ConflictError, NotFoundError
     from agent_core.domain.messages import FakeModelScript, ScriptedToolCall, ScriptedTurn
@@ -539,8 +535,6 @@ async def test_disabled_browser_never_creates_an_unresolvable_connection_wait() 
 
 
 async def test_owner_reply_can_use_a_task_permission_in_a_schedule_chat(tmp_path: Path) -> None:
-    from uuid import UUID
-
     from agent_core.domain.runs import RunStatus
     from tests.integration.test_browser_task_grant_pipeline import (
         CONTINUE,

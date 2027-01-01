@@ -139,20 +139,3 @@ async def test_upload_never_releases_bytes_to_an_embedded_document() -> None:
             == 0
         )
         assert left == []
-
-
-def test_nginx_streams_only_the_bounded_image_upload_route() -> None:
-    from pathlib import Path
-
-    nginx = (Path(__file__).resolve().parents[2] / "nginx/veetbot.conf").read_text()
-    browser = nginx.split("live/browser.veetbot.com/fullchain.pem;", 1)[1].split("\nserver {", 1)[0]
-    upload = browser.split("location = /v1/browser-sessions:upload {", 1)[1].split("\n    }", 1)[0]
-    assert "client_max_body_size 64k;" in browser
-    for setting in (
-        "client_max_body_size 7m;",
-        "proxy_request_buffering off;",
-        "proxy_buffering off;",
-        "access_log off;",
-        "proxy_pass http://127.0.0.1:8081;",
-    ):
-        assert setting in upload

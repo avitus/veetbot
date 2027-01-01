@@ -1,7 +1,6 @@
 """Recovery is a separately audited read; sign-in suspends without replay."""
 
 import asyncio
-from pathlib import Path
 from typing import Any, Literal, cast
 from uuid import UUID
 
@@ -381,9 +380,7 @@ async def test_only_stale_failures_get_one_audited_read(reason: str, reads: int)
     )
 
 
-async def test_authentication_interrupts_and_resumes_without_replaying_the_failed_call(
-    tmp_path: Path,
-) -> None:
+async def test_authentication_interrupts_and_resumes_without_replaying_the_failed_call() -> None:
     provider = InterruptedBrowser()
     provider.reason = "tool.browser.needs_user"
     async with (
