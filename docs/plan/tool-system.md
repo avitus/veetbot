@@ -129,6 +129,7 @@ class ToolFailureKind(str, Enum):
     OUTPUT_INVALID = "output_invalid"
     UPSTREAM_ERROR = "upstream_error"
     TRANSPORT = "transport"
+    OUTCOME_UNKNOWN = "outcome_unknown"
     INTERNAL = "internal"
 ```
 
@@ -197,7 +198,7 @@ below.
 
 ### `ToolSpec`, completed
 
-Section 8.1 defines twelve fields. Six more are required by requirements that
+Section 8.1 defines twelve fields. Nine more are required by requirements that
 already exist elsewhere and have nowhere to live.
 
 ```python
@@ -223,6 +224,8 @@ class ToolSpec(BaseModel):
     server_id: str | None = None      # set when source is MCP
     device_id: str | None = None      # set when source is DEVICE
     deprecated: bool = False
+    prevent_replay_after_dispatch: bool = False  # ADR-0368, below
+    model_visible: bool = True        # application-only MCP tools set False
 ```
 
 `kind` exists because `conversation.ask_user` (Section 27.3),
@@ -438,7 +441,7 @@ class ToolRegistry(Protocol):
     ) -> RegistrationReport: ...
 ```
 
-`get` raises `ToolNotFoundError`, which the pipeline converts into a `denied`
+`get` raises `NotFoundError`, which the pipeline converts into a `denied`
 outcome with `reason_code = policy.matrix.unknown_tool`. This is Section 9.2's
 sixteenth row, and it is worth being precise about where it is enforced: an
 unknown tool is denied *before* policy evaluation, because there is no
@@ -499,7 +502,7 @@ not reorder them; it makes each one executable and inserts the four persistence
 points Section 12.2's transaction discipline requires.
 
 ```text
- 1  resolve registered tool          -> ToolNotFoundError -> denied
+ 1  resolve registered tool          -> NotFoundError -> denied
  2  check tool enabled for agent     -> denied
  3  check principal scopes           -> AuthorizationError -> denied
  4  validate JSON arguments          -> ToolValidationError -> failed
@@ -1216,7 +1219,7 @@ eventually presents a client secret as a bearer token to a server that logs
 its `Authorization` headers.
 
 So **the scheme is configuration, not inference.** `mcp_servers` gains an
-`auth_scheme` column beside `credential_ref`, from a closed set of five,
+`auth_scheme` column beside `credential_ref`, from a closed set of six,
 plus `auth_name`, `token_endpoint`, and `token_scopes` for the schemes that
 need them. All four are in the table under *Schema additions* below.
 
@@ -1526,7 +1529,7 @@ tool:
 ```yaml
 mcp.{server_id}.read_resource
   input:  { "uri": str }
-  side_effect: EXTERNAL_READ
+  side_effect: NETWORK_READ
   output_trust: EXTERNAL_UNTRUSTED
 ```
 
@@ -1840,7 +1843,7 @@ handshake, offline queueing, and whether a device tool may be advertised in a
 session opened while the device was absent. Those belong with the cross-device
 work, and [multi-device-and-surfaces.md](multi-device-and-surfaces.md) is where
 they are audited: the last of the four resolves against the pinned prefix on
-the same precedent as an MCP catalog change, and the other three stay open.
+the same precedent as an MCP catalog change; [device-channel-and-sms.md](device-channel-and-sms.md) designs the rest.
 Reserving the domain and the target kind costs nothing now and prevents the
 device path from arriving as a parallel pipeline later, which is the failure
 mode this document is most concerned with.
@@ -1893,7 +1896,7 @@ alone. Without it, "which calls did the model issue together" is only
 answerable by joining against the model response, and the recovery path should
 not have to parse a provider payload to answer a structural question.
 
-Two new tables, both tenant-scoped with row-level security like every other
+Three new tables, all tenant-scoped with row-level security like every other
 tenant-owned table:
 
 ```text
@@ -2225,7 +2228,7 @@ These fail the build.
     the import-graph walk rather than by grep, because the import this
     catches is transitive through a shared helper. **M8.**
 14. Configuration validation rejects every invalid authentication row: a
-    scheme outside the closed five, a scheme on the wrong transport, `none`
+    scheme outside the closed six, a scheme on the wrong transport, `none`
     with a credential reference, `header` or `env` without a name, `header`
     naming `Authorization`, `env` naming a tier-0 variable, and
     `oauth2_client` whose token endpoint the egress allowlist does not
@@ -2290,9 +2293,9 @@ evidence that the surface is the same one.
 2. `ToolExecutionContext` carries no database session, no repository, no
    policy engine, and no registry. A tool cannot reach the pipeline that
    invoked it.
-3. `ToolSpec` gains `kind`, `target_kind`, `output_trust`, `source`,
-   `server_id`, and `deprecated`. `output_trust` is required and is forced to
-   `EXTERNAL_UNTRUSTED` for MCP, device, and sandbox sources at registration.
+3. `ToolSpec` gains `kind`, `target_kind`, `output_trust`, `source`, `server_id`,
+   `device_id`, `deprecated`, `prevent_replay_after_dispatch` and `model_visible`. `output_trust` is
+   required and is forced to `EXTERNAL_UNTRUSTED` for MCP, device, and sandbox sources at registration.
 4. Registry names match a fixed grammar with partitioned domains. `mcp` and
    `device` are reserved, and a builtin registered in either is a startup
    error.
@@ -2342,7 +2345,7 @@ evidence that the surface is the same one.
 20. No `tool_registry_snapshots` table. The context plan's pin plus the
     catalog history already answer the question.
 21. Authentication is a declared scheme rather than an inferred one.
-    `auth_scheme` is a column from a closed set of five, with `auth_name`,
+    `auth_scheme` is a column from a closed set of six, with `auth_name`,
     `token_endpoint`, and `token_scopes` beside it, and all of it is
     validated when configuration is written rather than when a server is
     dialled.
@@ -2350,13 +2353,13 @@ evidence that the surface is the same one.
     re-authentication and at most one retry, routed through the recovery
     rules so a non-idempotent call whose watermark is set becomes
     `UNCERTAIN` rather than a duplicate. Expiry is checked at use, not on a
-    timer, and refresh tokens are not used.
+    timer; only the owner's sign-in (ADR-0255) uses refresh tokens.
 23. A stdio server's child environment is built rather than inherited, and
     its credential enters as one declared variable rather than on `argv`.
-24. The user-delegated OAuth flows are declined at connect with
+24. A configured row's user-delegated OAuth flow is declined at connect with
     `tool.auth_unsupported`, for the reason sampling and roots are declined
-    at negotiation: there is no consent surface, and a half-working one is
-    worse than a refusal.
+    at negotiation: a run has no consent surface. Owner-added servers sign
+    in from Settings instead (ADR-0255).
 25. The control-tool set is five, and it is `conversation.ask_user`,
     `delegate.run`, `context.update_working_state`, `skill.load`, and
     `tool.call`; ADR-0123 added the fifth.
@@ -2391,10 +2394,10 @@ evidence that the surface is the same one.
    classification for both, which is safe and coarse. Per-tool overrides in
    `mcp_servers` are an obvious extension; they are deferred because the
    configuration surface is a place to be slow.
-5. **Device tools are a reserved seam, not a design.** The transport, attach
-   handshake, and offline behaviour belong with the cross-device work, and
-   nothing here should be read as having settled them.
-6. **Five authentication schemes, and no mutual TLS.** A server that
+5. **Device tools are a reserved seam here.** The transport, attach
+   handshake, and offline behaviour belong with the cross-device work;
+   [device-channel-and-sms.md](device-channel-and-sms.md) now designs them.
+6. **Six authentication schemes, and no mutual TLS.** A server that
    authenticates its client with a certificate is a real deployment, and the
    reason it is absent is that a client certificate is a property of the
    connection rather than of the request, which puts it in the egress
@@ -2972,8 +2975,8 @@ checked-in table:
 
 Schema failures return the ordinary `tool.arguments_invalid`.
 
-**Roster.** The tool is an *unindexed deferral*, the first of two;
-`artifact.delete` (ADR-0277) is the other. The default agent
+**Roster.** The tool is an *unindexed deferral*, the first of several
+(`UNINDEXED_DEFERRED_TOOLS` in `context/rendering.py`). The default agent
 enables and defers it. The planner pins it with the deferred tools, and
 `tool.call` resolves it like any of them, but the index renders no entry for
 it, and it counts against neither index cap

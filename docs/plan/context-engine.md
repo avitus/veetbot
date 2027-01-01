@@ -389,6 +389,7 @@ ceiling.
 | A | Tool definitions | 30 tools / 9,000 tokens | No | Only at an epoch boundary |
 | A | Deferred tool index | 50 entries / 3,000 tokens | No | Only at an epoch boundary |
 | A | Owner tool index | 40 entries / 2,000 tokens | No | Only at an epoch boundary |
+| A | Owner tool names | 300 names / 1,500 tokens | No | Only at an epoch boundary |
 | A | Skill catalog | 20 skills / 1,500 tokens | No | Only at an epoch boundary |
 | A | Memory snapshot | 40 items / 1,500 tokens | No | Only at an epoch boundary |
 | B | Skill bodies | 2 loaded / 6,000 tokens | No | Never — the load fails instead |
@@ -652,7 +653,7 @@ total:
    is applied by the allocator before the predicate runs, so the predicate reads
    one number and never re-derives it.
 2. The cut never falls earlier than `replaced_through_sequence`. Items the
-   summary already covers are represented at position 7; admitting them again
+   summary already covers are represented at position 9; admitting them again
    states the same turns twice in two voices, and the paraphrase and the original
    will disagree about emphasis.
 3. If the cut splits a tool pair, it moves **later**, past the orphaned result, so
@@ -843,7 +844,7 @@ has just rewritten the prefix, and the resulting cache miss will be attributed t
 whatever change shipped that week rather than to the compactor.
 
 Compaction replaces the **oldest end of the body** with a summary item that sits at
-position 7 in the assembly order. Section 10.1 places a rolling cache breakpoint
+position 9 in the assembly order. Section 10.1 places a rolling cache breakpoint
 over the last few non-system messages; compaction invalidates that rolling window
 and nothing above it. The cost of a compaction is therefore bounded and known in
 advance: re-cache the history window, keep the prefix.
@@ -1425,7 +1426,7 @@ the ordinary logged epoch rotation.
 
 ## Memory citation framing
 
-Context builder identity advances to `context-builder@14` when row 0's
+Context builder identity advances to `context-builder@14` when row 2's
 platform framing gains the recollection sentences the retrieval design
 specifies for the cached prefix
 ([memory-retrieval-and-ranking.md](memory-retrieval-and-ranking.md)): memory
@@ -1439,7 +1440,7 @@ verbatim beside the fact, citing only identifiers it was shown and only
 recollections it used. The placeholder is not hexadecimal, so a verbatim copy
 can never match the citation form the usage hook extracts. The sentences are
 platform text in every session, so every earlier plan re-plans once. The
-fifty-turn stability script runs 1,700 bytes of prompt padding per turn
+fifty-turn stability script then ran 1,700 bytes of prompt padding per turn
 (`tests/eval_cases/28_fifty_turn_prefix.yaml`): at 1,800 the final turn sat
 129 tokens under the window and the longer framing tipped it into an
 overflow that no history compaction could relieve.
