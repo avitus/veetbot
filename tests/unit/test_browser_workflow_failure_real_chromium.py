@@ -29,22 +29,28 @@ from tests.unit.test_config import base_environment
 
 @pytest.mark.parametrize("lost_response", [False, True])
 @pytest.mark.parametrize(
-    "markup,expected",
+    "markup,expected,guarded",
     [
-        ("<p>Report rejected</p>", "observed_failure"),
-        ("<p>Report ready</p><p>Report rejected</p>", "unverified"),
-        ("<p>Pending</p><p hidden>Report rejected</p>", "unverified"),
+        ("<p>Report rejected</p>", "observed_failure", False),
+        ("<p>Report ready</p><p>Report rejected</p>", "unverified", False),
+        ("<p>Pending</p><p hidden>Report rejected</p>", "unverified", False),
+        ("<p>Account B</p><p>Report ready</p>", "unverified", True),
+        ("<p>Account B</p><p>Report rejected</p>", "unverified", True),
+        ("<p>Report ready</p>", "unverified", True),
+        ("<p>Account A</p><p>Report rejected</p>", "observed_failure", True),
+        ("<p>Account A</p><p>Report ready</p>", "verified", True),
     ],
 )
 async def test_rendered_failure_does_not_advance_or_repeat_the_action(
-    monkeypatch: pytest.MonkeyPatch, lost_response: bool, markup: str, expected: str
+    monkeypatch: pytest.MonkeyPatch, lost_response: bool, markup: str, expected: str, guarded: bool
 ) -> None:
     effects: list[bool] = []
 
     async def home(request: Request) -> Response:
         del request
         return html(
-            '<button id="open">Open activity</button><section id="status">Pending</section>',
+            '<button id="open">Open activity</button>'
+            '<section id="status"><p>Account A</p>Pending</section>',
             script="document.querySelector('#open').onclick = async () => {"
             "await fetch('/effect', {method:'POST'});"
             f"document.querySelector('#status').innerHTML = '{markup}';"
@@ -67,7 +73,17 @@ async def test_rendered_failure_does_not_advance_or_repeat_the_action(
         action = recipe["steps"][1]
         action["role"] = "button"
         action["postcondition"]["failure_evidence"] = {"kind": "text", "text": "Report rejected"}
-        recipe["steps"].append(deepcopy(action))
+        if expected != "verified":
+            # An unguarded next step would request approval if the runner advanced.
+            recipe["steps"].append(deepcopy(action))
+        if guarded:
+            action["precondition"] = {
+                "evidence": {"kind": "text", "text": "Account A"},
+                "failure_evidence": {"kind": "text", "text": "Account B"},
+                "timeout_ms": 0,
+            }
+            action["recheck_precondition"] = True
+            action["recheck_precondition_on_completion"] = True
         monkeypatch.setattr(
             bootstrap,
             "load_config_document",
@@ -135,15 +151,18 @@ async def test_rendered_failure_does_not_advance_or_repeat_the_action(
             assert len(approvals) == 1
             assert not effects and not provider.actions
             await app.approvals.resolve(approvals[0].id, ApprovalResolutionType.APPROVE_ONCE)
+            assert not await app.approvals.list_pending(run_id=run_id)
             assert (await app.runs.wait_terminal(run_id)).status is RunStatus.COMPLETED
             assert not await app.approvals.list_pending(run_id=run_id)
             async with app.uow_factory() as uow:
                 saved = await uow.checkpoints.latest(run_id)
             assert saved is not None
             assert saved.working_state["browser_workflow"]["status"] == expected
-            assert saved.working_state["browser_workflow"]["completed_steps"] == 1
+            assert saved.working_state["browser_workflow"]["completed_steps"] == 1 + int(
+                expected == "verified"
+            )
             assert saved.working_state["browser_workflow_report_only"]
         assert effects == [True]
         assert len(provider.actions) == 1
         if expected == "observed_failure" and not lost_response:
-            assert provider.observation_count == 1
+            assert provider.observation_count == 1 + int(guarded)

@@ -54,6 +54,7 @@ class BrowserWorkflowStep(BaseModel):
     postcondition: BrowserCondition | None = None
     precondition: BrowserCondition | None = None
     recheck_precondition: bool = Field(default=False, strict=True)
+    recheck_precondition_on_completion: bool = Field(default=False, strict=True)
     recheck_branch: bool = Field(default=False, strict=True)
     target_region: BrowserRegionEvidence | None = None
     recheck_region: bool = Field(default=False, strict=True)
@@ -100,6 +101,7 @@ class BrowserWorkflowStep(BaseModel):
                 "postcondition",
                 "precondition",
                 "recheck_precondition",
+                "recheck_precondition_on_completion",
                 "recheck_branch",
                 "target_region",
                 "recheck_region",
@@ -151,6 +153,8 @@ class BrowserWorkflowStep(BaseModel):
                 raise ValueError("actions require a unique semantic target and postcondition")
             if self.recheck_region and self.target_region is None:
                 raise ValueError("rechecking a region requires a target region")
+            if self.recheck_precondition_on_completion and not self.recheck_precondition:
+                raise ValueError("completion rechecks require recheck_precondition")
             if self.recheck_precondition:
                 if self.precondition is None:
                     raise ValueError("rechecking action readiness requires a precondition")

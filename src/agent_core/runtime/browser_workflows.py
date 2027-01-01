@@ -62,6 +62,7 @@ def _definition(recipe: BrowserWorkflowRecipe) -> str:
         "recheck_region": False,
         "precondition": None,
         "recheck_precondition": False,
+        "recheck_precondition_on_completion": False,
         "recheck_branch": False,
         "minimum_rows": 0,
         "maximum_rows": None,
@@ -800,12 +801,16 @@ class BrowserWorkflowRunner:
                             else "unverified",
                         )
                         return None
-                if target_window and step.recheck_precondition:
-                    # A destination wait on this window proves only its own predicate.
+                completion = state["phase"] in {"action", "verify"}
+                if (target_window and step.recheck_precondition) or (
+                    completion and step.recheck_precondition_on_completion
+                ):
+                    # A destination or outcome wait proves only its own predicate.
                     assert step.precondition is not None
                     failure = _readiness_failure(observed, step.precondition)
                     if failure is not None:
-                        await self._stop(context, state, failure)
+                        # Losing readiness after dispatch cannot prove the write failed.
+                        await self._stop(context, state, "unverified" if completion else failure)
                         return None
                 if state["phase"] == "before_region":
                     assert step.target_region is not None

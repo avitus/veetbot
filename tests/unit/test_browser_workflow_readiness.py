@@ -35,6 +35,36 @@ def test_reviewed_action_accepts_a_bounded_readiness_condition() -> None:
     assert recipe.steps[1].precondition.timeout_ms == 0
 
 
+def test_completion_recheck_requires_target_rechecks_and_binds_the_recipe() -> None:
+    from agent_core.runtime.browser_workflows import _definition
+
+    recipe = readiness_catalog()["recipes"][0]
+    navigation, action = recipe["steps"]
+    legacy = _definition(BrowserWorkflowRecipe.model_validate(recipe))
+    action["recheck_precondition_on_completion"] = False
+    assert _definition(BrowserWorkflowRecipe.model_validate(recipe)) == legacy
+    with pytest.raises(ValidationError):
+        BrowserWorkflowStep.model_validate(
+            {**navigation, "recheck_precondition_on_completion": False}
+        )
+    action["recheck_precondition_on_completion"] = True
+    with pytest.raises(ValidationError):
+        BrowserWorkflowRecipe.model_validate(recipe)
+    action["recheck_precondition"] = True
+    guarded = _definition(BrowserWorkflowRecipe.model_validate(recipe))
+    del action["recheck_precondition_on_completion"]
+    assert _definition(BrowserWorkflowRecipe.model_validate(recipe)) != guarded
+
+
+@pytest.mark.parametrize("value", [None, 0, 1, "true", []])
+def test_completion_recheck_is_strict(value: object) -> None:
+    action = readiness_catalog()["recipes"][0]["steps"][1]
+    with pytest.raises(ValidationError):
+        BrowserWorkflowStep.model_validate(
+            {**action, "recheck_precondition": True, "recheck_precondition_on_completion": value}
+        )
+
+
 def test_precondition_recheck_binds_only_enabled_actions() -> None:
     from agent_core.runtime.browser_workflows import _definition
 

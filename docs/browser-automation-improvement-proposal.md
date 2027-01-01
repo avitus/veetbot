@@ -364,6 +364,12 @@ When a subsequent action or extraction rechecks that branch, it checks the
 account again. A report that still says ready after an account switch can
 no longer satisfy that guard.
 
+The W4/W6 continuation in [ADR-0409](adr/0409-recheck-browser-preconditions-on-completion.md)
+lets a reviewed action require its account marker alongside the receipt.
+If the marker changes or disappears, the workflow stops as `unverified`
+even when the page reports success or rejection. The same check applies
+when recovering a lost response without sending the action again.
+
 The W4/W6 progress repair for the reviewed X briefing distinguishes an empty
 feed from a repeated window. An unchanged unlinked post no longer spends
 six empty-page retries. A changing timestamp on a known post no longer

@@ -2514,6 +2514,18 @@ Declared failure alone stops as `observed_failure`. Missing, conflicting or
 ambiguous evidence stops as `unverified`. This adds no reads, retries or
 authority and leaves post-dispatch reconciliation unchanged.
 
+[ADR-0409](../adr/0409-recheck-browser-preconditions-on-completion.md)
+adds the action-only strict boolean `recheck_precondition_on_completion`.
+True requires `recheck_precondition: true` and binds the recipe definition.
+Omission or false preserves existing behavior and identity. Use this for
+evidence expected to persist through the action, such as an account name.
+Require the same projected precondition to be satisfied in the capture
+that supplies the action outcome, whether returned directly or read during
+ordinary reconciliation. Even positive precondition failure at this point
+leaves the sent action `unverified`. The runner cannot attribute either
+success or rejection to the intended account. This check adds no reads
+or retries and grants no authority to repeat the action.
+
 A successful, uninterrupted same-origin result with a declared positive failure
 condition ends an unbranched observe/action step as `observed_failure`, including
 read-only reconciliation after response loss. An action response already carrying
