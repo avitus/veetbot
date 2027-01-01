@@ -436,13 +436,28 @@ class MaintenanceWorker:
         async with self._uow_factory() as uow:
             sessions = await uow.maintenance.projection_sessions(self._reclaim_limit)
         for session_id in sessions:
-            async with self._uow_factory() as uow:
-                await uow.history.catch_up(session_id)
+            # One session's projection must not hold every later sweep of the pass.
+            try:
+                async with self._uow_factory() as uow:
+                    await uow.history.catch_up(session_id)
+            except Exception as exc:
+                logger.error(
+                    "session projection catch-up failed for session %s (%s)",
+                    session_id,
+                    type(exc).__name__,
+                )
         async with self._uow_factory() as uow:
             trajectories = await uow.maintenance.trajectory_runs(self._reclaim_limit)
         for run_id in trajectories:
-            async with self._uow_factory() as uow:
-                await uow.trajectory.catch_up(run_id)
+            try:
+                async with self._uow_factory() as uow:
+                    await uow.trajectory.catch_up(run_id)
+            except Exception as exc:
+                logger.error(
+                    "trajectory projection catch-up failed for run %s (%s)",
+                    run_id,
+                    type(exc).__name__,
+                )
         async with self._uow_factory() as uow:
             checkpoints = await uow.maintenance.checkpoint_runs(self._reclaim_limit)
         for run_id, terminal in checkpoints:
@@ -534,6 +549,10 @@ class MaintenanceWorker:
                 await self._sweep_exports()
             except ArtifactSweepError:
                 logger.exception("trajectory artifact sweep failed")
+            except Exception as exc:
+                # Anything else, such as an unreachable store, is as recoverable
+                # next pass and must not hold the sweeps that follow.
+                logger.error("trajectory artifact sweep failed (%s)", type(exc).__name__)
         if self._sweep_artifacts is not None:
             try:
                 await self._sweep_artifacts()

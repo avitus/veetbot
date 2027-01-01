@@ -1609,7 +1609,7 @@ without checkpoint content or exception text, and maintenance continues with
 the other runs and later sweeps, including memory consolidation. A terminal
 run missing its final full snapshot retains its checkpoint chain for diagnosis,
 is not selected again, and cannot block memory formation. Cancellation still
-stops the pass.
+stops the pass. Projection catch-up is isolated the same way, one session or run at a time, and the trajectory export sweep logs any failure and yields to the sweeps after it.
 
 The lease sweep must exclude suspended invocations by predicate, per the
 tool system: a `tool_invocations` row that is `RUNNING` with
