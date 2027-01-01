@@ -310,7 +310,7 @@ The two modes fill it differently.
 1. **`AUTH_MODE=dev`** binds a fixed principal without consulting a
    credential: a development tenant, a development principal, and the
    full scope set. It is bound to loopback — a request arriving on a
-   non-loopback interface is rejected with `unauthorized` even in dev
+   non-loopback interface is rejected with `authentication_error` even in dev
    mode, so that a developer who exposes the port does not
    accidentally expose an unauthenticated agent. This is the same
    posture ADR-0008 takes when it refuses the development sandbox
@@ -322,7 +322,7 @@ The two modes fill it differently.
    populated, which is exactly the state ADR-0011 describes for the
    shared core.
 
-A missing, malformed, or non-matching credential is `unauthorized` with
+A missing, malformed, or non-matching credential is `authentication_error` with
 status 401 and the `WWW-Authenticate: Bearer` header. The response body
 is the standard error envelope, and the message never distinguishes
 "no token" from "wrong token".
