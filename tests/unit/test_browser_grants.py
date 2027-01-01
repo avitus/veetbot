@@ -114,9 +114,10 @@ async def test_expired_revoked_mismatched_or_excluded_grant_fails_closed() -> No
     expired_service, _expired_grants = await authorizer(now_offset=timedelta(days=8))
     excluded = await authorize(service, consequence=BrowserActionConsequence.PURCHASE)
     expired = await authorize(expired_service)
+    # Before the revocation, so the policy pin alone is what refuses it.
+    wrong_policy = await authorize(service, policy_version="other-policy")
     await grants.revoke(grant().id, principal(), revoked_at=NOW + timedelta(minutes=30))
     revoked = await authorize(service)
-    wrong_policy = await authorize(service, policy_version="other-policy")
 
     assert excluded.allowed is False
     assert excluded.reason_code == "browser.grant.hard_exclusion"

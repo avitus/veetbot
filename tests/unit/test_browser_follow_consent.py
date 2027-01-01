@@ -1,18 +1,33 @@
 """Specific owner consent never becomes general browser permission."""
 
 from dataclasses import replace
-from datetime import timedelta
+from datetime import datetime, timedelta
 from typing import Any
+from uuid import UUID
 
 import pytest
 
 from agent_core.application.browser_follow_consent import BrowserFollowConsentAuthorizer
 from agent_core.domain.agents import Principal
-from agent_core.domain.browser import BrowserAction, BrowserElementFacts, BrowserFieldKind
+from agent_core.domain.browser import (
+    BrowserAction,
+    BrowserActionKind,
+    BrowserElementFacts,
+    BrowserFieldKind,
+    BrowserKey,
+    BrowserProfileStatus,
+    BrowserTargetFacts,
+)
 from agent_core.domain.browser_classification import dispatch_constraint_coverage
-from agent_core.domain.browser_follow import follow_request, friday_follow_approval
+from agent_core.domain.browser_follow import (
+    exact_follow_control,
+    follow_request,
+    friday_follow_approval,
+    profile_handle,
+)
 from agent_core.domain.events import NewEvent
-from agent_core.domain.runs import Run
+from agent_core.domain.policies import PolicyDecisionType
+from agent_core.domain.runs import Run, RunKind
 from tests.contract.support import NOW
 from tests.unit.test_browser_act_approval_view import snapshot
 from tests.unit.test_browser_task_grant_authorizer import (
@@ -78,11 +93,15 @@ def test_closed_follow_consent(text: str, answer: str, expected: str | None) -> 
 
 
 async def consent_harness(
-    *, actor: str = "principal", target: str = "mitsuhiko"
+    *,
+    actor: str = "principal",
+    target: str = "mitsuhiko",
+    profile_update: dict[str, Any] | None = None,
+    now: datetime = NOW + timedelta(seconds=1),
 ) -> tuple[Harness, Principal, Run, BrowserFollowConsentAuthorizer]:
     h = await harness(
         with_grant=False,
-        profile_update={"allowed_origins": ("https://x.com",)},
+        profile_update={"allowed_origins": ("https://x.com",)} | (profile_update or {}),
         page=snapshot(url="https://x.com/mitsuhiko", name="Follow @mitsuhiko"),
     )
     principal = owner().model_copy(update={"scopes": {"run.write", "browser.profile.read"}})
@@ -99,7 +118,7 @@ async def consent_harness(
         )
     current = run(principal_scopes=set(principal.scopes), seed_event_sequence=event.sequence)
     authorizer = BrowserFollowConsentAuthorizer(
-        provider=h.provider, uow_factory=h.uow_factory, now=lambda: NOW + timedelta(seconds=1)
+        provider=h.provider, uow_factory=h.uow_factory, now=lambda: now
     )
     return h, principal, current, authorizer
 
@@ -235,3 +254,148 @@ async def test_follow_requires_positive_evidence_and_never_retries(evidence: str
         assert result.failure.reason_code == "tool.browser.outcome_unknown"
         assert not result.failure.retryable
     assert len(provider.actions) == 1
+
+
+@pytest.mark.parametrize(
+    ("url", "handle"),
+    [
+        ("https://x.com/Mitsuhiko", "mitsuhiko"),
+        ("https://x.com/sh_reya/", "sh_reya"),
+        ("https://x.com/settings", None),
+        ("https://x.com/i", None),
+        ("https://x.com/Home", None),
+        ("http://x.com/mitsuhiko", None),
+        ("https://x.com/mitsuhiko?ref=evil", None),
+        ("https://x.com/mitsuhiko#follow", None),
+        ("https://www.x.com/mitsuhiko", None),
+        ("https://x.com:8443/mitsuhiko", None),
+        ("https://x.com/mitsuhiko/status/1", None),
+        ("https://x.com/a_name_longer_than_15", None),
+        ("https://x.com/", None),
+    ],
+)
+def test_only_a_bare_profile_address_names_a_handle(url: str, handle: str | None) -> None:
+    assert profile_handle(url) == handle
+
+
+def test_a_reserved_page_is_never_a_follow_target() -> None:
+    assert follow_request("Follow @settings", "") is None
+    assert follow_request("Follow him", "https://x.com/settings") is None
+
+
+def test_only_the_plain_follow_button_of_that_profile_is_the_control() -> None:
+    plain = BrowserElementFacts(field_kind=BrowserFieldKind.NONE)
+    target = BrowserTargetFacts(same_origin=True, first_segment="mitsuhiko")
+    exact: dict[str, Any] = {
+        "action": BrowserAction(
+            kind=BrowserActionKind.CLICK, expected_revision="revision-7", ref="revision-7:0"
+        ),
+        "page_url": "https://x.com/mitsuhiko",
+        "role": "button",
+        "labels": ["Follow @mitsuhiko", "Follow"],
+        "facts": plain,
+        "disabled": False,
+    }
+    press = BrowserAction(
+        kind=BrowserActionKind.PRESS,
+        expected_revision="revision-7",
+        ref="revision-7:0",
+        key=BrowserKey.ENTER,
+    )
+
+    assert exact_follow_control("mitsuhiko", **exact)
+    for changed in (
+        {"action": press},
+        {"labels": ["Follow"]},
+        {"labels": ["", "  "]},
+        {"facts": plain.model_copy(update={"context_name": "Subscribe"})},
+        {"facts": plain.model_copy(update={"labels_truncated": True})},
+        {"facts": plain.model_copy(update={"download": True})},
+        {"facts": plain.model_copy(update={"form_target": target})},
+        {"facts": plain.model_copy(update={"link_target": target})},
+    ):
+        assert not exact_follow_control("mitsuhiko", **(exact | changed)), changed
+    assert not exact_follow_control("someone_else", **exact)
+
+
+@pytest.mark.parametrize(
+    "missing",
+    [
+        "expired",
+        "job_run",
+        "child_run",
+        "run_without_write",
+        "no_profile_read",
+        "profile_needs_sign_in",
+        "profile_without_x",
+        "stale_page",
+        "another_tool",
+        "policy_already_allows",
+    ],
+)
+async def test_each_missing_authority_refuses_and_leaves_the_consent_unused(
+    missing: str,
+) -> None:
+    """ADR-0172: the consent is the owner's own fresh request in an interactive
+    run on a signed-in X profile; anything less asks on the card instead."""
+
+    profile_update: dict[str, Any] = {}
+    if missing == "profile_needs_sign_in":
+        profile_update["status"] = BrowserProfileStatus.AUTHENTICATION_REQUIRED
+    if missing == "profile_without_x":
+        profile_update["allowed_origins"] = ("https://example.org",)
+    h, principal, current, authorizer = await consent_harness(
+        profile_update=profile_update,
+        now=NOW + timedelta(minutes=30 if missing == "expired" else 1),
+    )
+    if missing == "job_run":
+        current = current.model_copy(update={"kind": RunKind.JOB})
+    if missing == "child_run":
+        current = current.model_copy(update={"parent_run_id": UUID(int=1)})
+    if missing == "run_without_write":
+        current = current.model_copy(update={"principal_scopes": {"browser.profile.read"}})
+    if missing == "no_profile_read":
+        principal = principal.model_copy(update={"scopes": {"run.write"}})
+    action = proposed()
+    if missing == "stale_page":
+        action = proposed({"kind": "click", "expected_revision": "old", "ref": "revision-7:0"})
+    if missing == "another_tool":
+        action = proposed(name="browser.navigate")
+    verdict = decision()
+    if missing == "policy_already_allows":
+        verdict = verdict.model_copy(update={"decision": PolicyDecisionType.ALLOW})
+
+    result = await authorizer.authorize(
+        action=action,
+        decision=verdict,
+        principal=principal,
+        run=current,
+        agent_version=current.agent_version,
+        action_deadline=NOW + timedelta(hours=1),
+    )
+
+    async with h.uow_factory() as uow:
+        events = await uow.events.list_after(SESSION, 0, owner())
+    assert (result.allowed, result.reason_code) == (False, "browser.follow.no_consent")
+    assert result.dispatch_constraint is None
+    assert "browser.follow.consumed" not in {event.event_type for event in events}
+
+
+async def test_consent_lasts_thirty_minutes_and_the_constraint_ends_with_it() -> None:
+    _h, principal, current, authorizer = await consent_harness(
+        now=NOW + timedelta(minutes=29, seconds=59)
+    )
+
+    result = await authorizer.authorize(
+        action=proposed(),
+        decision=decision(),
+        principal=principal,
+        run=current,
+        agent_version=current.agent_version,
+        action_deadline=NOW + timedelta(hours=1),
+    )
+
+    assert result.allowed, result.reason_code
+    assert result.dispatch_constraint is not None
+    assert result.dispatch_constraint.not_after == NOW + timedelta(minutes=30)
+    assert result.dispatch_constraint.follow_handle == "mitsuhiko"
