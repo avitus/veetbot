@@ -6,6 +6,7 @@ from calendar import monthrange
 from datetime import UTC, date, datetime, time, timedelta
 from zoneinfo import ZoneInfo
 
+from agent_core.domain.instants import aware_utc
 from agent_core.domain.schedules import (
     Cadence,
     DailyCadence,
@@ -112,9 +113,7 @@ def _interval_at(cadence: IntervalCadence, index: int) -> datetime:
 
 
 def _as_utc(value: datetime) -> datetime:
-    if value.tzinfo is None or value.utcoffset() is None:
-        raise ValueError("recurrence reference must be aware")
-    return value.astimezone(UTC)
+    return aware_utc(value, "recurrence reference")
 
 
 def _matches(cadence: DailyCadence | WeeklyCadence, candidate_date: date) -> bool:

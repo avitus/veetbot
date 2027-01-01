@@ -19,7 +19,7 @@ from pydantic import (
 )
 
 from agent_core.domain.agents import Principal
-from agent_core.domain.instants import known_zone
+from agent_core.domain.instants import aware_utc, known_zone
 from agent_core.domain.runs import RunLimits
 
 
@@ -752,9 +752,7 @@ def _validate_timezone(value: str) -> str:
 
 
 def _aware_utc(value: datetime) -> datetime:
-    if value.tzinfo is None or value.utcoffset() is None:
-        raise ValueError("schedule instants must be aware")
-    return value.astimezone(UTC)
+    return aware_utc(value, "schedule instants")
 
 
 def _optional_aware_utc(value: datetime | None) -> datetime | None:
