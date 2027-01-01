@@ -790,34 +790,35 @@ class HybridMemoryRetriever:
         durable_ids: set[UUID] = set()
         owner_matched: set[UUID] = set()
         excluded = set(effective_query.exclude_ids)
+        # The query's terms do not depend on the candidate: derive them once,
+        # and match each record once for both its score and the owner floor.
+        query_terms = _query_terms(effective_query)
+        semantic_only = semantic_key is not None and self._profile.semantic_channel == "dense"
         for record in records:
             # A hard predicate, not a score: the persona row already carries
             # these beliefs at higher trust (persona-surface.md).
             if record.id in excluded:
                 continue
+            arm_match = _arm_match(
+                record,
+                effective_query,
+                profile=self._profile,
+                semantic_rank=semantic_ranks.get(record.id),
+                semantic_only=semantic_only,
+                terms=query_terms,
+            )
             candidate = _score(
                 record,
                 effective_query,
                 now=now,
                 profile=self._profile,
                 semantic_rank=semantic_ranks.get(record.id),
-                semantic_only=semantic_key is not None
-                and self._profile.semantic_channel == "dense",
+                semantic_only=semantic_only,
+                arm_match=arm_match,
             )
             if candidate is None:
                 continue
-            if (
-                record.authority is MemoryAuthority.USER
-                and _arm_match(
-                    record,
-                    effective_query,
-                    profile=self._profile,
-                    semantic_rank=semantic_ranks.get(record.id),
-                    semantic_only=semantic_key is not None
-                    and self._profile.semantic_channel == "dense",
-                )[0]
-                >= 0.5
-            ):
+            if record.authority is MemoryAuthority.USER and arm_match[0] >= 0.5:
                 owner_matched.add(record.id)
             if _is_durable(record, owner_facts=effective_query.candidate_selection == "relevance"):
                 durable_ids.add(record.id)
@@ -1016,6 +1017,17 @@ class HybridMemoryRetriever:
             fact_limit += effective_query.extra_fact_slots
         for index, item in enumerate(collapsed):
             durable = item.belief_id in durable_ids
+            # A slot is held for a durable belief further down the ranking only
+            # while one is actually still pending, so the reservation never
+            # shrinks a snapshot that has no durable belief left to seat.
+            held = 0 if durable else min(max(reserve - durable_selected, 0), durable_ahead[index])
+            if len(selected) + len(selected_people) + held >= fact_limit:
+                # No slot is left for this candidate whatever it measures, and
+                # every refusal below drops it the same way, so it is dropped
+                # before anything is rendered: a measurement is the caller's
+                # token estimator over the whole prompt prefix.
+                dropped.append(item.belief_id)
+                continue
             # Measure what recall would return: markers only beside shown partners.
             # A candidate adds its marker to a seated partner's line, so every
             # line it would change is checked against the owner-core cap.
@@ -1032,10 +1044,6 @@ class HybridMemoryRetriever:
             if attention and attention_selected >= attention_cap:
                 dropped.append(item.belief_id)
                 continue
-            # A slot is held for a durable belief further down the ranking only
-            # while one is actually still pending, so the reservation never
-            # shrinks a snapshot that has no durable belief left to seat.
-            held = 0 if durable else min(max(reserve - durable_selected, 0), durable_ahead[index])
             candidate_tokens = measure_tokens(
                 render(
                     prospective,
@@ -1046,10 +1054,7 @@ class HybridMemoryRetriever:
                 )
                 + people_rendered
             )
-            if (
-                len(selected) + len(selected_people) + held >= fact_limit
-                or candidate_tokens > effective_query.budget_tokens
-            ):
+            if candidate_tokens > effective_query.budget_tokens:
                 dropped.append(item.belief_id)
                 continue
             selected.append(item)
@@ -1093,8 +1098,8 @@ class HybridMemoryRetriever:
                     now=now,
                     profile=self._profile,
                     semantic_rank=semantic_ranks.get(record.id),
-                    semantic_only=semantic_key is not None
-                    and self._profile.semantic_channel == "dense",
+                    semantic_only=semantic_only,
+                    terms=query_terms,
                 ),
                 owner_approved_only=self._owner_approved_only,
             )
@@ -1834,6 +1839,16 @@ def _elapsed_ms(started: float) -> int:
     return round((perf_counter() - started) * 1000)
 
 
+def _query_terms(query: RecallQuery) -> list[tuple[frozenset[str], ...]]:
+    """The query's recall terms, each with the lexeme sets that match it.
+
+    They depend on the query alone, so a recall derives them once and hands
+    them to every candidate it matches.
+    """
+
+    return recall_term_lexemes(query.text, fold=query.candidate_selection == "relevance")
+
+
 def _arm_match(
     record: MemoryRecord,
     query: RecallQuery,
@@ -1841,10 +1856,15 @@ def _arm_match(
     profile: RetrievalProfile,
     semantic_rank: int | None,
     semantic_only: bool,
+    terms: list[tuple[frozenset[str], ...]] | None = None,
 ) -> tuple[float, list[str]]:
-    """The candidate's arm match before fusion, 0..1, and the arms that found it."""
+    """The candidate's arm match before fusion, 0..1, and the arms that found it.
 
-    terms = recall_term_lexemes(query.text, fold=query.candidate_selection == "relevance")
+    `terms` is `_query_terms(query)` when the caller already has it.
+    """
+
+    if terms is None:
+        terms = _query_terms(query)
     subject_terms = {subject.casefold() for subject in query.subjects}
     record_tokens = lexical_tokens(f"{record.subject} {record.statement}")
     lexical = (
@@ -1902,8 +1922,14 @@ def _score(
     profile: RetrievalProfile = DEFAULT_RETRIEVAL_PROFILE,
     semantic_rank: int | None = None,
     semantic_only: bool = False,
+    terms: list[tuple[frozenset[str], ...]] | None = None,
+    arm_match: tuple[float, list[str]] | None = None,
 ) -> RecalledBelief | None:
     """Score one candidate against one query, as of `now`.
+
+    A caller scoring many candidates against one query passes the query's
+    `terms`, or the `arm_match` it already computed for this record; both are
+    what this function would derive itself.
 
     The lexical arm counts whole lexemes over the tokenizer both belief stores
     filter with, so a term the store would not match cannot score here either.
@@ -1920,9 +1946,16 @@ def _score(
 
     if not query.include_provisional and record.status is MemoryStatus.PROVISIONAL:
         return None
-    match, arms = _arm_match(
-        record, query, profile=profile, semantic_rank=semantic_rank, semantic_only=semantic_only
-    )
+    if arm_match is None:
+        arm_match = _arm_match(
+            record,
+            query,
+            profile=profile,
+            semantic_rank=semantic_rank,
+            semantic_only=semantic_only,
+            terms=terms,
+        )
+    match, arms = arm_match
     if match == 0:
         return None
     weights = profile.lifecycle_weights
