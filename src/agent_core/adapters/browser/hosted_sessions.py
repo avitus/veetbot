@@ -199,6 +199,13 @@ class HostedBrowserSessionControlPlane:
                 "tool.browser.provider_unavailable",
                 retryable=True,
             ) from exc
+        except httpx.DecodingError as exc:
+            # The answer arrived but its content encoding is corrupt: like one
+            # past its byte bound, it says nothing the worker can act on.
+            raise BrowserProviderError(
+                "tool.browser.output_invalid",
+                retryable=False,
+            ) from exc
         try:
             result = response_model.model_validate_json(body)
             _admit_diagnostics(body)
