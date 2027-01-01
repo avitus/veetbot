@@ -9,7 +9,7 @@ reaches the caller as `EmbeddingError` with no provider payload attached.
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 
 from agent_core.domain.embeddings import EmbeddingRequest
 from agent_core.domain.knowledge import (
@@ -26,6 +26,26 @@ from agent_core.ports.embeddings import EmbeddingProvider
 
 # `EmbeddingRequest` admits at most this many texts per call.
 EMBEDDING_BATCH = 32
+# ... and at most this many bytes, counting one on top of each text's UTF-8
+# length (`EmbeddingRequest.maximum_tokens`). A window may be 4,096 bytes, so
+# long windows reach this bound well before the count.
+EMBEDDING_BATCH_BYTES = 65536
+
+
+def _request_batches(texts: list[str]) -> Iterator[tuple[str, ...]]:
+    """Consecutive runs of texts that each fit one `EmbeddingRequest`, in order."""
+
+    batch: list[str] = []
+    size = 0
+    for text in texts:
+        cost = len(text.encode("utf-8")) + 1
+        if batch and (len(batch) == EMBEDDING_BATCH or size + cost > EMBEDDING_BATCH_BYTES):
+            yield tuple(batch)
+            batch, size = [], 0
+        batch.append(text)
+        size += cost
+    if batch:
+        yield tuple(batch)
 
 
 class KnowledgeAdmissionWithdrawnError(Exception):
@@ -118,13 +138,12 @@ class KnowledgeEmbedder:
         """Embed texts in request-sized batches, preserving order."""
 
         vectors: list[tuple[float, ...]] = []
-        for start in range(0, len(texts), EMBEDDING_BATCH):
+        for batch in _request_batches(texts):
             # Admission is read before every request, not once a call: a
             # withdrawal between batches stops the next one, and the vectors
             # already made are not returned.
             if not self.admitted():
                 raise KnowledgeAdmissionWithdrawnError
-            batch = tuple(texts[start : start + EMBEDDING_BATCH])
             request = EmbeddingRequest(space=self._space, texts=batch)
             response = await self._provider.embed(request)
             vectors.extend(response.validate_for(request))
