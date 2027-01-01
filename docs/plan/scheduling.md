@@ -172,6 +172,10 @@ class ScheduleRevision(BaseModel):
     notify: every_report | attention_only = every_report   # ADR-0225 D
     created_by_principal_id: str
     created_at: datetime
+    task: agent_run | job = agent_run      # ADR-0268: a job names its slug, revision and grant
+    call_plan: CallPlan | None = None      # ADR-0221
+    mcp_servers: frozenset[str] = frozenset()   # ADR-0291
+    scripts_approved: bool = False         # ADR-0342 decision 13
 ```
 
 `instruction` is user-authored input and enters the occurrence session as a

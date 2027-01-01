@@ -176,20 +176,20 @@ rate_limited                429  reserved; see "Limits" below
 shape now is free; discovering after release that clients cannot
 distinguish it from `conflict` is not. Later bounded owner actions do return
 it, with `details.reason` naming the allowance that ran out: schedule drafts
-and Run now ([scheduling.md](scheduling.md)) and persona previews
-([persona-surface.md](persona-surface.md)).
+and Run now ([scheduling.md](scheduling.md)), persona previews
+([persona-surface.md](persona-surface.md)), and Cockpit reverts and restores ([cockpit.md](cockpit.md#rate-limits)).
 
-Three later codes each carry `{"reason": ...}` and nothing else:
+Four later codes each carry `{"reason": ...}` and nothing else:
 `schedule_validation_error` with HTTP `422`, for a schedule definition that
 fails a boundary rule ([scheduling.md](scheduling.md));
 `device_validation_error` with HTTP `422`, for a device registration that
-fails one; and `device_channel_unavailable` with HTTP `503`, for a
-device-scoped call that cannot reach the device it names.
+fails one; `device_channel_unavailable` with HTTP `503`, for a device-scoped
+call that cannot reach its device; and `device_ingest_error` (Milestone 24 below).
 
 ADR-0255 adds `mcp_server_unavailable` with HTTP `502`, for an owner-added MCP
 server or its authorization server that could not be used, and
 `mcp_sign_in_unsupported` with HTTP `422`, for a server whose sign-in the
-platform cannot perform. Both carry empty `details` and no upstream text.
+platform cannot perform. Both carry empty `details` and no upstream text, as do ADR-0275's `integration_key_unavailable` (`503`) and ADR-0304's `email_image_unavailable` (`502`), specified with their routes below.
 
 Milestone 32 adds `validation_error` with HTTP `400` and empty `details` for
 invalid requests to `/v1/memory-reconsolidations` and its detail/undo routes
@@ -310,7 +310,7 @@ The two modes fill it differently.
 1. **`AUTH_MODE=dev`** binds a fixed principal without consulting a
    credential: a development tenant, a development principal, and the
    full scope set. It is bound to loopback — a request arriving on a
-   non-loopback interface is rejected with `unauthorized` even in dev
+   non-loopback interface is rejected with `authentication_error` even in dev
    mode, so that a developer who exposes the port does not
    accidentally expose an unauthenticated agent. This is the same
    posture ADR-0008 takes when it refuses the development sandbox
@@ -322,7 +322,7 @@ The two modes fill it differently.
    populated, which is exactly the state ADR-0011 describes for the
    shared core.
 
-A missing, malformed, or non-matching credential is `unauthorized` with
+A missing, malformed, or non-matching credential is `authentication_error` with
 status 401 and the `WWW-Authenticate: Bearer` header. The response body
 is the standard error envelope, and the message never distinguishes
 "no token" from "wrong token".
@@ -353,7 +353,7 @@ Authorization asks two questions in a fixed order, and both are answered
 before a handler touches a repository.
 
 **First, does the principal hold the scope this route requires?** If
-not, the response is `forbidden` with status 403.
+not, the response is `authorization_error` with status 403.
 
 **Second, does the resource belong to the principal's tenant?** If not,
 the response is `not_found` with status 404 —
@@ -399,9 +399,9 @@ settings.read     settings.write
 ```
 
 `records.read` and `records.write` gate no route; they are the
-`required_scopes` of the six `records.*` tools in
-[owner-records.md](owner-records.md), enumerated here because the vocabulary
-is one closed list. `run.delegate`, the `workspace`, `sandbox`, `demo`,
+`required_scopes` of the `records.*` tools in
+[owner-records.md](owner-records.md), six for series and since ADR-0374 two for
+project tables, enumerated here because the vocabulary is one closed list. `run.delegate`, the `workspace`, `sandbox`, `demo`,
 `knowledge`, `jobs` and `code` scopes likewise gate no route and are required
 only by tools. `approval.resolve` is the one the corpus already names; the rest follow
 its form. Membership is exact string equality against the principal's
@@ -611,8 +611,8 @@ The persona design owns the request and view schemas, the `expected_version`
 precondition on every write — a stale version is this document's existing
 `conflict` code, with no partial write — the content-refusal rules, and
 fourteen gates. The routes use this document's error envelope and closed code
-vocabulary unchanged; the scope vocabulary block gains the pair when the
-implementation lands, as the Milestone 14 scopes did.
+vocabulary unchanged; the scope vocabulary block above carries the pair,
+as it does the Milestone 14 scopes.
 
 ### The Milestone 24 device-channel extension
 
@@ -1193,7 +1193,7 @@ a header nobody sends.
    retry after a server error creates the run rather than returning a
    conflict about a run that does not exist.
 
-A key longer than 255 characters is `validation_error`. There is no
+A key longer than 255 characters is `malformed_request`. There is no
 format requirement beyond that; a UUID is the obvious choice and the
 server does not care.
 
@@ -1698,6 +1698,11 @@ An approval reads as:
   "decision": null
 }
 ```
+
+The view also carries `argument_digests`, an object holding the SHA-256 of each
+top-level argument truncated for length and empty otherwise
+([policy-and-approvals.md](policy-and-approvals.md)), and the grant-offer
+fields described below, each null where it does not apply.
 
 `policy_reason` is a human-readable statement of why approval was
 required: one sentence from a closed table, never a reason code or model
@@ -2379,6 +2384,50 @@ direct-send route or arbitrary write extension to the memory API. Every command 
 authorization, failure, conflict and retry coverage under the existing error
 vocabulary; ordinary run SSE remains the progress transport.
 
+The families resolve to twenty-six routes, mounted only when
+`AGENT_EMAIL_MODE_ENABLED` is set. Each declares one scope; the service
+checks the further authority named above:
+
+```text
+GET    /v1/email/accounts                               email.read
+GET    /v1/email/threads                                email.read
+GET    /v1/email/threads/{thread_id}                    email.read
+POST   /v1/email/threads/{thread_id}/images             email.read
+POST   /v1/email/threads/{thread_id}/reply              email.write
+POST   /v1/email/threads/{thread_id}/drafts             email.write
+POST   /v1/email/threads/{thread_id}/archive            email.write
+POST   /v1/email/threads/{thread_id}/attachments/save   email.write
+POST   /v1/email/threads/{thread_id}/discussion         email.write
+POST   /v1/email/threads/{thread_id}/dismiss            email.write
+POST   /v1/email/threads/{thread_id}/exclude            email.write
+GET    /v1/email/drafts/{draft_id}                      email.read
+PUT    /v1/email/drafts/{draft_id}                      email.write
+DELETE /v1/email/drafts/{draft_id}                      email.write
+GET    /v1/email/drafts/{draft_id}/revisions            email.read
+POST   /v1/email/drafts/{draft_id}/send-proposal        email.write
+POST   /v1/email/drafts/{draft_id}/send                 email.write
+POST   /v1/email/drafts/{draft_id}/send-undo            email.write
+POST   /v1/email/drafts/{draft_id}/style-example        email.write
+POST   /v1/email/feedback                               email.write
+DELETE /v1/email/feedback/{feedback_id}                 email.write
+POST   /v1/email/refresh                                email.write
+GET    /v1/email/operations/{operation_id}              email.read
+GET    /v1/email/learning                               email.read
+PUT    /v1/email/learning                               email.write
+POST   /v1/email/learning/reset                         email.write
+```
+
+The thread list takes `view`, `account_id`, `text`, `cursor` and `limit` (1 to
+100, default 5). The thread read returns a weak `ETag` and answers a matching
+`If-None-Match` with `304`. `DELETE /v1/email/drafts/{draft_id}` takes
+`expected_revision` as a required query parameter. Archive, Send and Save carry
+`idempotency_key` in the body; on Archive and Send an `Idempotency-Key` header
+that differs from it is `400`. Feedback, draft edit, refresh, reply selection,
+draft creation and send-proposal read the optional header, at most 200
+characters. `PUT /v1/email/learning` takes `{paused}` and
+`POST /v1/email/learning/reset` takes `{scope}`, one of `preferences`, `style`
+or `all`. Request bodies are closed: an unknown member is `malformed_request`.
+
 ADR-0317 adds `attachments` to draft reads, defaulting to an empty list for
 retained older drafts. Each entry carries `artifact_id`, `account_id`,
 `source_thread_id`, `message_id`, `attachment_index`, `filename`, `media_type`,
@@ -2430,8 +2479,8 @@ provider call ID before private reconciliation. See [bland-calling.md](bland-cal
 
 [people-and-relationships.md](people-and-relationships.md#http-routes) owns the
 twenty People routes and their closed request/response contracts. ADR-0125
-added the two merge-suggestion routes. They are
-absent unless `AGENT_PEOPLE_ENABLED=1`. Reads require `people.read`; writes
+added the two merge-suggestion routes. `AGENT_PEOPLE_ENABLED` defaults on; they
+are absent only when it is set to `0`. Reads require `people.read`; writes
 require `people.write`, a bounded `Idempotency-Key`, and the documented exact
 revision or preview. Source reads additionally require `session.read` or
 `email.read`. All responses carry `Cache-Control: private, no-store`.
@@ -2639,6 +2688,15 @@ or stale decisions return 409. Foreign IDs return 404. Responses use
 undo routes provide inspection, pagination and reversal. Disabling the review
 flag removes the new routes and reviewed recall; the existing inspection and
 undo API remains independently configurable.
+
+`GET /v1/dreaming/{operation_id}/sources/{belief_id}/conversation?ceiling=...`
+declares `session.read` and also requires `memory.read`. For a supporting memory
+the operation currently shows, it returns `{session, source_event_ids, messages}`:
+the owned session's view, the cited event sequences, and the ordinary message
+page under `limit` (1 to 100, default 50) and `cursor`. An omitted, hidden or
+erased source, or one with no session, is `404`; a bad cursor is
+`malformed_request`. The mechanism is in
+[memory-reconsolidation.md](memory-reconsolidation.md).
 
 ### Dreaming review cookie extension (ADR-0186)
 
