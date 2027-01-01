@@ -136,17 +136,32 @@ def test_connection_obeys_earliest_validity_and_does_not_refresh_evidence() -> N
     assert prepare((first, second), now=NOW + timedelta(days=1)) is None
 
 
-def test_conflict_requires_complete_ordered_original_lineage() -> None:
-    from uuid import UUID
-
-    import pytest
+@pytest.mark.parametrize("change", ["single", "reversed", "foreign-member", "reordered-lineage"])
+def test_conflict_requires_complete_ordered_original_lineage(change: str) -> None:
     from pydantic import ValidationError
 
     from agent_core.domain.reconsolidation_operations import ConflictPlan
 
-    with pytest.raises(ValidationError):
+    prepared = prepare()
+    assert prepared is not None
+    members, lineage = prepared.plan.member_ids, prepared.plan.dependencies
+    assert members == (UUID(int=501), UUID(int=502))
+    whole = ConflictPlan(
+        tenant_id="owner", principal_id="owner", member_ids=members, dependencies=lineage
+    )
+    assert whole.member_ids == tuple(item.source.belief_id for item in whole.dependencies)
+    if change == "single":
+        members, lineage = members[:1], ()
+    elif change == "reversed":
+        members = members[::-1]
+    elif change == "foreign-member":
+        members = (members[0], UUID(int=503))
+    else:
+        lineage = lineage[::-1]
+    message = "at least 2" if change == "single" else "complete ordered original dependencies"
+    with pytest.raises(ValidationError, match=message):
         ConflictPlan(
-            tenant_id="owner", principal_id="owner", member_ids=(UUID(int=1),), dependencies=()
+            tenant_id="owner", principal_id="owner", member_ids=members, dependencies=lineage
         )
 
 

@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import json
 from dataclasses import replace
+from typing import Any
 
 import pytest
 from jsonschema import Draft202012Validator
@@ -231,13 +232,6 @@ async def test_planned_search_defaults_to_the_owned_session_scope(scope: str) ->
     assert trace.query.current_scope == project_scope(session.metadata) == scope
 
 
-async def test_omitted_planned_scope_does_not_guess_without_session_binding() -> None:
-    _, _, _, retriever = await formation_stack()
-    tool = MemorySearchTool(retriever, model_planning=True)
-    with pytest.raises(ValueError, match="session scope"):
-        await tool.execute({"text": "remembered project constraints"}, tool_context())
-
-
 @pytest.mark.parametrize("kind", list(BeliefType))
 async def test_wrong_planning_type_hint_cannot_hide_a_relevant_original(kind: BeliefType) -> None:
     _, factory, _, retriever = await formation_stack()
@@ -349,6 +343,35 @@ async def test_default_scope_requires_an_accessible_session_and_never_guesses() 
     tool = MemorySearchTool(retriever, model_planning=True, factory=factory)
     with pytest.raises(NotFoundError):
         await tool.execute(arguments, replace(tool_context(), principal=foreign))
+
+
+async def test_relationship_lookup_without_people_context_is_a_validation_error() -> None:
+    from agent_core.domain.errors import ToolValidationError
+
+    _, _, _, retriever = await formation_stack()
+    tool = MemorySearchTool(retriever, model_planning=True, overview_enabled=True)
+    arguments = {"text": "family", "scope": "project-a", "relationship_group": "family"}
+    with pytest.raises(ToolValidationError, match="People relationship lookup is unavailable"):
+        await tool.execute(arguments, tool_context())
+
+
+@pytest.mark.parametrize(
+    ("options", "message"),
+    [
+        ({"retain_automatic": True}, "Automatic retention requires"),
+        ({"retain_automatic": True, "model_planning": True}, "Automatic retention requires"),
+        (
+            {"retain_search_history": True, "model_planning": True, "overview_enabled": True},
+            "Search history retention requires automatic retention",
+        ),
+    ],
+)
+async def test_a_newer_search_version_cannot_be_composed_without_the_one_it_extends(
+    options: dict[str, Any], message: str
+) -> None:
+    _, _, _, retriever = await formation_stack()
+    with pytest.raises(ValueError, match=message):
+        MemorySearchTool(retriever, **options)
 
 
 async def test_recall_episodes_tool_returns_trusted_sorted_events() -> None:

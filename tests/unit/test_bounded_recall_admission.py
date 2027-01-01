@@ -292,6 +292,16 @@ def test_bounded_admission_refuses_missing_review_and_unassessed_inputs(
         bind_bounded_recall(**kwargs)
 
 
+def test_bounded_admission_cannot_activate_before_its_human_review(tmp_path: Path) -> None:
+    """A lifetime that is otherwise valid still cannot start ahead of the review."""
+    kwargs, admission, evidence = files(tmp_path)
+    admission["activated_at"] = (NOW - timedelta(hours=1)).isoformat()
+    admission["expires_at"] = (NOW + timedelta(days=6)).isoformat()
+    write(kwargs, admission, evidence)
+    with pytest.raises(ValueError, match="activation predates review"):
+        bind_bounded_recall(**kwargs)
+
+
 @pytest.mark.parametrize("changed", ["manifest", "evidence", "source"])
 def test_each_bound_artifact_mutation_latches_withdrawal(tmp_path: Path, changed: str) -> None:
     kwargs, _, _ = files(tmp_path)

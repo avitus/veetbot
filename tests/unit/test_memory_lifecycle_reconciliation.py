@@ -273,20 +273,23 @@ async def test_confirm_refuses_tombstones_corrections_and_replacement_text() -> 
     deleted = await _form(factory, service, "The office is in Palo Alto.", subject="office")
     twin = await _form(factory, service, "The office is in Palo Alto.", subject="office two")
     await service.delete(deleted.id)
-    with pytest.raises(ConflictError):
+    with pytest.raises(ConflictError) as blocked:
         await service.review(twin.id, MemoryReviewOutcome.CONFIRM)
+    assert blocked.value.reason == "memory.blocked_by_rejection"
 
     untrue = await _form(factory, service, "The office has a gym.", subject="gym")
     await service.reject(untrue.id, RejectionKind.UNTRUE)
-    with pytest.raises(ConflictError):
+    with pytest.raises(ConflictError) as rejected:
         await service.review(untrue.id, MemoryReviewOutcome.CONFIRM)
+    assert rejected.value.reason == "memory.blocked_by_rejection"
 
     changed = await _form(factory, service, "Standup is at nine.", subject="standup")
     await service.reject(
         changed.id, RejectionKind.CHANGED, replacement_statement="Standup is at ten."
     )
-    with pytest.raises(ConflictError):
+    with pytest.raises(ConflictError) as corrected:
         await service.review(changed.id, MemoryReviewOutcome.CONFIRM)
+    assert corrected.value.reason == "memory.already_superseded"
 
     live = await _form(factory, service, "Lunch is at noon.", subject="lunch")
     with pytest.raises(ToolValidationError):
@@ -304,7 +307,8 @@ async def test_confirm_is_a_no_op_on_replay_within_one_turn_of_events() -> None:
     _clock, factory, service, _retriever = await formation_stack()
     before = await _form(factory, service, "Backups run nightly.", subject="backups")
     after = await service.review(before.id, MemoryReviewOutcome.CONFIRM)
-    with pytest.raises(ConflictError):
+    with pytest.raises(ConflictError) as replayed:
         await service.review(before.id, MemoryReviewOutcome.CONFIRM)
+    assert replayed.value.reason == "memory.already_superseded"
     assert (await _get(factory, after.id)).status is MemoryStatus.ACTIVE
     assert (await _get(factory, before.id)).superseded_by == after.id

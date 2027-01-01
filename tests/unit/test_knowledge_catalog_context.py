@@ -11,8 +11,11 @@ after the records catalog and before in-turn recall trims.
 from __future__ import annotations
 
 import hashlib
+import logging
 from datetime import UTC, datetime
 from uuid import UUID
+
+import pytest
 
 from agent_core.adapters.determinism import FixedClock
 from agent_core.context.builder import BudgetedContextBuilder
@@ -298,6 +301,38 @@ async def test_catalog_yields_whole_under_pressure() -> None:
     )
     assert capped.pressure.yield_steps == ("knowledge_catalog",)
     assert _body_bytes(capped.request) == _body_bytes(bare.request)
+
+
+@pytest.mark.parametrize(
+    ("catalog", "event"),
+    [
+        ("knowledge", "context_knowledge_catalog_failed"),
+        ("records", "context_records_catalog_failed"),
+    ],
+)
+async def test_a_failed_catalog_read_is_logged_without_its_text_and_assembly_continues(
+    caplog: pytest.LogCaptureFixture, catalog: str, event: str
+) -> None:
+    """A store that cannot be read costs the turn its catalog, never the turn."""
+
+    class _Unreadable:
+        async def catalog(self, principal: Principal, **_: object) -> None:
+            del principal
+            raise RuntimeError("BMW Owner Manual.pdf could not be listed")
+
+    active = run(status=RunStatus.RUNNING)
+    baseline = await _builder(None).build(active, _checkpoint(), agent(), OWNER)
+    builder = (
+        _builder(_Unreadable()) if catalog == "knowledge" else _builder(None, records=_Unreadable())
+    )
+
+    with caplog.at_level(logging.WARNING, logger="agent_core.context.builder"):
+        request = await builder.build(active, _checkpoint(), agent(), OWNER)
+
+    assert _body_bytes(request) == _body_bytes(baseline)
+    (record,) = [item for item in caplog.records if item.getMessage() == event]
+    assert (record.run_id, record.error_class) == (str(active.id), "RuntimeError")  # type: ignore[attr-defined]
+    assert "BMW Owner Manual" not in caplog.text
 
 
 async def test_reader_lists_the_store_and_is_silent_when_it_is_empty() -> None:
