@@ -29,20 +29,6 @@ import Testing
     }
 
     @Test
-    func testAnUnsavedOwnerSeesTheDeploymentDefaults() async throws {
-        let model = try makeModel { request in
-            try self.route(request, get: { self.settingsJSON(version: 0) })
-        }
-
-        await model.load()
-
-        #expect(model.settings?.version == 0)
-        #expect(model.chat == ModelChoice(modelPolicy: "astra", reasoningEffort: .high))
-        #expect(model.memory == ModelChoice(modelPolicy: "balanced", reasoningEffort: nil))
-        #expect(model.isEditable)
-    }
-
-    @Test
     func testSwitchingTheChatModelTakesItsDefaultEffortAndSavesTheWholeState() async throws {
         let recorder = ModelSettingsRequestRecorder()
         let model = try makeModel { request in

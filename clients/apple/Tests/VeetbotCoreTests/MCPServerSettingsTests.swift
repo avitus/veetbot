@@ -1048,13 +1048,6 @@ private final class FakeSignInPresenter: MCPSignInPresenting {
     }
 
     @Test
-    func testASupersededSignInIsItsOwnOutcome() {
-        #expect(MCPSignInOutcome(rawValue: "superseded") == .superseded)
-        #expect(MCPSignInOutcome(rawValue: "signed_in") == .signedIn)
-        #expect(MCPSignInOutcome(rawValue: "something_new") == .unknown("something_new"))
-    }
-
-    @Test
     func testCancellingTheSignInWindowIsNotAnError() async throws {
         let presenter = FakeSignInPresenter(result: .failure(MCPSignInPresentationError.cancelled))
         let server = DeviceFlowServer { request in

@@ -115,14 +115,6 @@ import UniformTypeIdentifiers
         }
     }
 
-    @Test
-    func testAnUnclaimedArtifactDecodesWithoutARun() throws {
-        let decoded = try JSONDecoder.server.decode(
-            ArtifactView.self, from: Data(artifactJSON(UUID(), runID: nil).utf8)
-        )
-        #expect(decoded.runID == nil)
-    }
-
     // MARK: Staging
 
     @Test

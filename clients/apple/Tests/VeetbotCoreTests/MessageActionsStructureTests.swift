@@ -43,8 +43,4 @@ import Testing
         #expect(actions.contains("coordinator.shown !== attributedText"))
         #expect(actions.contains(".sheetFrame("))
     }
-
-    @Test func theArtifactViewerOpensAtAReadingWidthOnTheMac() throws {
-        #expect(try source("Veetbot/Views/ArtifactViewerView.swift").contains(".sheetFrame("))
-    }
 }

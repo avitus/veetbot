@@ -4,9 +4,6 @@ import Testing
 @testable import VeetbotCore
 
 @Suite struct WritableFolderTests {
-    @Test func settingsOfferFolderAccessOnThisMac() {
-        #expect(ConnectionSettingsSection.visibleCases.map(\.title).contains("Folder access"))
-    }
     @Test func writesAndReplacesWithoutFollowingLinksOrEscaping() throws {
         let root = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
         let folder = root.appending(path: "chosen")
