@@ -298,6 +298,15 @@ class EmailTaskRunner:
             )
 
 
+def _sent_at(message: dict[str, Any]) -> datetime:
+    """The provider's time for a message; ``ValueError`` when it names no instant."""
+    try:
+        return datetime.fromtimestamp(int(message["internal_date"]) / 1000, tz=UTC)
+    except (TypeError, OverflowError, OSError) as exc:
+        # A count no calendar holds is reported three ways, and each is invalid evidence.
+        raise ValueError("provider message date is not an instant") from exc
+
+
 class _TaskIO:
     def __init__(
         self,
@@ -594,7 +603,7 @@ class _TaskIO:
                     tool_name=tool_name,
                     sender=message["from"],
                     body=message["body"],
-                    sent_at=datetime.fromtimestamp(int(message["internal_date"]) / 1000, tz=UTC),
+                    sent_at=_sent_at(message),
                 )
                 await self.semantics.register_source(
                     source, run=self.context.run, lease=self.context.lease
@@ -624,7 +633,7 @@ class _TaskIO:
                 body_offset=body["offset"],
                 sender=header["from"],
                 body=body["body"],
-                sent_at=datetime.fromtimestamp(int(header["internal_date"]) / 1000, tz=UTC),
+                sent_at=_sent_at(header),
             )
             await self.semantics.register_source(
                 source, run=self.context.run, lease=self.context.lease
@@ -703,8 +712,8 @@ class _TaskIO:
     def _recent(self, message: dict[str, Any]) -> bool:
         """Check provider message time against the current automatic-email history boundary."""
         try:
-            sent_at = datetime.fromtimestamp(int(message["internal_date"]) / 1000, tz=UTC)
-        except (KeyError, ValueError, TypeError, OverflowError):
+            sent_at = _sent_at(message)
+        except (KeyError, ValueError):
             return False
         return sent_at >= self.context.clock.now() - timedelta(days=EMAIL_HISTORY_DAYS)
 
