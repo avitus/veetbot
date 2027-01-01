@@ -1,6 +1,7 @@
 """Bounded background semantic indexing; never composed on the recall fast path."""
 
 import asyncio
+import logging
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime
@@ -19,6 +20,8 @@ from agent_core.memory.reconsolidation_provider import unsafe_provider_text
 from agent_core.ports.determinism import Clock
 from agent_core.ports.embeddings import EmbeddingProvider
 from agent_core.ports.persistence import UnitOfWorkFactory
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True)
@@ -307,7 +310,17 @@ class SemanticIndexingPass:
             if prepared is not None:
                 await self._unknown(prepared)
             raise
-        except Exception:
+        except Exception as exc:
             if prepared is not None:
                 await self._unknown(prepared)
-            return IndexSlice("provider_failed" if prepared is not None else "admission_failed")
+            reason = "provider_failed" if prepared is not None else "admission_failed"
+            if not isinstance(exc, ConflictError):
+                # A withdrawn admission or a lost lease is ordinary control
+                # flow. Anything else is an outage or a defect the caller's
+                # count of indexed sources cannot show; a provider message can
+                # carry source text, so only the class is recorded.
+                logger.warning(
+                    "semantic_index_slice_failed",
+                    extra={"reason": reason, "error": type(exc).__name__},
+                )
+            return IndexSlice(reason)

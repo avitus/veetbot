@@ -439,6 +439,9 @@ class AttributedCommunicationCandidateExtractor:
                 combined,
                 provider_failure=delegated.provider_failure,
                 people_interactions=delegated.people_interactions,
+                # The earlier owner context the delegate cited: consolidation
+                # rereads exactly these events before admitting a candidate
+                # that depends on them.
                 context_event_ids=delegated.context_event_ids,
             )
         return combined

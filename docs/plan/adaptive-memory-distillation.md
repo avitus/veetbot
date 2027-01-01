@@ -514,7 +514,9 @@ candidates, and per-stage input, cached-input, cache-write, output, and
 reasoning tokens, cost, latency, and outcome. The sum of terminal
 categories equals proposals plus provider-invalid claims. Events and metrics carry counts, versions, and
 normalized failure classes only—never source text, episode narrative, evidence
-spans, or memory statements.
+spans, or memory statements. The stored run has no field for the failure
+classes, so a consolidation whose extractor fell back writes them to the
+operator log as `memory_extraction_fallback`.
 
 ## Evaluation and activation evidence
 

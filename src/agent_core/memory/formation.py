@@ -569,9 +569,8 @@ class DeterministicCandidateExtractor:
             confidence: float = 0.72,
             polarity: Polarity = Polarity.ASSERT,
         ) -> None:
-            proposed_subjects.add(subject.casefold())
-            proposed.append(
-                MemoryCandidate(
+            try:
+                candidate = MemoryCandidate(
                     belief_type=belief_type,
                     subject=subject,
                     statement=statement,
@@ -583,7 +582,18 @@ class DeterministicCandidateExtractor:
                     sensitivity_guess=sensitivity,
                     evidence_spans=[EvidenceSpan(source_event_id=sequence, text=statement)],
                 )
-            )
+            except ValueError:
+                # A clause whose rendering exceeds the candidate bounds (an
+                # object or value running to thousands of characters) is one
+                # invalid candidate. It is dropped on its own: raising here
+                # would cost the turn, and every later pass over the session,
+                # all of its valid siblings.
+                logger.warning(
+                    "memory_candidate_out_of_bounds", extra={"source_event_id": sequence}
+                )
+                return
+            proposed_subjects.add(subject.casefold())
+            proposed.append(candidate)
 
         stripped = text.strip()
         if stripped.casefold().startswith("remember that "):
@@ -3916,6 +3926,19 @@ class GovernedMemoryService:
                             )
                         )
                 extractor_audit = getattr(self._extractor, "last_audit", None)
+                failure_kinds = getattr(extractor_audit, "failure_kinds", None)
+                if failure_kinds:
+                    # Normalized classes only (stage name to failure class). The
+                    # stored run has no column for them, so the fallback a
+                    # consolidation took is otherwise invisible to an operator.
+                    logger.warning(
+                        "memory_extraction_fallback",
+                        extra={
+                            "session_id": str(session_id),
+                            "consolidation_id": str(consolidation_id),
+                            "failure_kinds": dict(failure_kinds),
+                        },
+                    )
                 audit = ConsolidationRun(
                     id=consolidation_id,
                     tenant_id=self._principal.tenant_id,

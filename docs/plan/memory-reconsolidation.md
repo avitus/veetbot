@@ -466,7 +466,8 @@ or provider-selected authority is accepted. The second batch verifies entailment
 and reports `supported|unsupported|uncertain` per clause plus finite reason codes.
 Unknown keys/kinds, duplicate operation IDs, malformed envelopes or missing
 verification refuse the affected batch. A candidate-local failure after valid
-structure rejects only that candidate. Timeouts and unavailable providers leave
+structure rejects only that candidate; that includes a candidate the local planner
+cannot represent within its own bounds, which is logged without content. Timeouts and unavailable providers leave
 original memories intact, with no synthetic fallback claims. Content-free audit
 records calls, usage, reasons and stage outcomes; it stores no chain of thought.
 
