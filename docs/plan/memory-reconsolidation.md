@@ -186,11 +186,11 @@ single-session provenance shape of `MemoryRecord`:
 | --- | --- |
 | `ReconsolidationJob` | id, owner, policy version, due day, state, lease owner/token/expiry, attempt count, full-scan generation and cursor, changed-scan cursor, revision; unique owner/due day/policy |
 | `ReconsolidationGroup` | id, job id, sorted source IDs and content revisions, input digest, fence generation, state, retry count, reason; unique owner/policy/input digest; no source text in queued work |
-| `ReconsolidationOperation` | id, owner, kind, state, revision, group id, input digest, policy/model/evidence identities, created/committed/invalidated/undone instants, reason; immutable kind and original input identities |
-| `ReconsolidationDependency` | operation id, source belief id, content revision, source session/event identity and evidence instant; owner-bound composite foreign keys; complete support, never a provider-chosen source |
-| `ReconsolidationMember` | merge operation id, canonical belief id, member belief id; member belongs to at most one active equivalence set; original beliefs survive |
-| `ReconsolidatedMemory` | id, operation id, kind `summary` or `hypothesis`, ordered grounded clauses, subject/type, sensitivity, scope constraints, confidence, evidence and validity instants, status, store position; no fabricated single source session |
-| `ReconsolidationBlock` | owner, stable claim/source signature, reason `owner_undo` or `owner_rejection`, created time; independent of model/policy version, contains no deleted prose |
+| `ReconsolidationOperation` (built as `StoredMerge`, `StoredSummary`, `StoredConflict`; table `reconsolidation_operations`) | id, owner, kind, state, revision, group id, input digest, policy/model/evidence identities, created/committed/invalidated/undone instants, reason; immutable kind and original input identities |
+| `ReconsolidationDependency` (built as `MergeDependency`; table `reconsolidation_dependencies`) | operation id, source belief id, content revision, source session/event identity and evidence instant; owner-bound composite foreign keys; complete support, never a provider-chosen source |
+| `ReconsolidationMember` (table `reconsolidation_members`) | merge operation id, canonical belief id, member belief id; member belongs to at most one active equivalence set; original beliefs survive |
+| `ReconsolidatedMemory` (built as `SummaryMemory`; table `reconsolidation_summaries`) | id, operation id, kind `summary` or `hypothesis`, ordered grounded clauses, subject/type, sensitivity, scope constraints, confidence, evidence and validity instants, status, store position; no fabricated single source session |
+| `ReconsolidationBlock` (table `reconsolidation_blocks`) | owner, stable claim/source signature, reason `owner_undo` or `owner_rejection`, created time; independent of model/policy version, contains no deleted prose |
 | `ReconsolidationSpend` | owner, UTC day, reservation id, request digest, maximum reserved and settled amount, state; one reservation per attempt; totals are shared across jobs/workers |
 
 Operations have `proposed -> committed|rejected|stale` and
@@ -231,6 +231,7 @@ list_operations(principal, ceiling, cursor, limit) -> OperationPage
 undo(principal, operation_id, expected_revision, idempotency_key) -> OperationView
 ```
 
+As built (`ports/reconsolidation.py`), `commit` is `commit_merge`, `commit_summary` and `commit_conflict`; `undo` is `undo_merge`; `list_operations` is `operation_page`; and `checkpoint`, `release` and `plan_merge` stand in for `queue_group` and `invalidate`.
 Read results are domain values; adapters translate ORM rows by hand. Exhausted
 leases, revision mismatches and lost fences fail as conflicts without mutation.
 `commit` checks visibility, source validity, all outstanding rejections, budgets,
@@ -1020,7 +1021,7 @@ while running. The maintenance worker has a separately awaited, cancellable
 120-second background slot that yields admission while runs hold live leases.
 Production composition now supplies the bounded processing callback only when
 explicitly enabled with matching release evidence. The default remains disabled.
-Eighteen shared maintenance scenarios run against both adapters; further checks
+Nineteen shared maintenance scenarios run against both adapters; further checks
 exercise 100000-record coverage, PostgreSQL concurrent admission, rollback and
 late commits, migration preservation, and independent maintenance sweeps.
 
@@ -1148,7 +1149,7 @@ PostgreSQL checks inspect mutation state before any operation read, enforce the
 foreign-owner and active-member constraints and exercise every new table under a
 non-bypass RLS role. Subsequent components below add recall, provider-derived
 operations and public surfaces. No complete runtime gate is bound by these
-foundational checks and production remains inactive pending release evidence.
+foundational checks and unattended production remains inactive pending release evidence.
 
 
 The next Phase 3 foundation connects deterministic membership to opt-in **live**
@@ -1314,7 +1315,7 @@ privacy tightening and erasure, expiry and exact temporal boundaries, same-insta
 source versions, read-only audit/watermark behavior, People intersection and historical
 reassignment. Owner operation inspection/undo and derived-memory controls are
 implemented below, followed by provider selection and hypotheses. Comparative
-activation evidence remains open. Production processing remains disabled.
+activation evidence remains open. Unattended production processing remains disabled.
 
 The owner-control foundation adds `PublicReconsolidationService`, typed operation
 views and bounded operation paging to both storage adapters. It validates current

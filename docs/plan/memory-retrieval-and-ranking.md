@@ -443,7 +443,8 @@ results rather than delaying the turn.
   where paraphrased preferences are found ("keep it brief" vs "prefers concise
   writing") — the case lexical genuinely misses. It is built behind the fusion
   interface as a config flip and enabled only when the eval harness shows lift, per
-  Milestone 9.
+  Milestone 9. ADR-0179 built it (`retrieval.semantic_enabled`, default false) and ADR-0290
+  admits it on the owner's standing decision; see [general-memory-recall.md](general-memory-recall.md).
 - **Graph expansion** (later). One-hop expansion over entity relationships, handed to
   the entity-graph spec. Until then, alias expansion in the query former covers the
   cheap part of the same need.
@@ -512,14 +513,14 @@ Below a **relevance floor**, candidates are dropped even if the budget is unspen
 Filling the budget is not the objective.
 
 [ADR-0352](../adr/0352-scale-multiword-recall-to-available-evidence.md)
-proposes scaling multi-word lexical coverage to the strongest permitted match
-within admitted hybrid relevance reranking. A single shared term keeps its
+scales multi-word lexical coverage to the strongest permitted match within
+admitted hybrid relevance reranking (`+relative-lexical@1`). A single shared term keeps its
 absolute query coverage. The comparison preserves the existing item and token
 limits on both paths.
 
 ### 6. Collapse and diversify
 
-[ADR-0351](../adr/0351-ground-inferred-state-in-the-requested-subject.md) proposes
+[ADR-0351](../adr/0351-ground-inferred-state-in-the-requested-subject.md) adds
 a subject check for current yes-or-no state questions. An inferred provisional
 recurring state that answers the same predicate about a differently qualified
 subject is withheld when only the final noun matches. The assertion must name
