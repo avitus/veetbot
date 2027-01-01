@@ -230,7 +230,10 @@ df -h
 free -h
 ```
 
-Confirm port 8000 is free, choose a free loopback PostgreSQL port, and record all
+Confirm ports 8000 (API) and 8081 (browser-profile service; the committed Nginx
+virtual host proxies to 8081, so keep `BROWSER_PROFILE_PORT` at its default) are
+free, and 8002 and 8003 if the WhatsApp webhook or call ingress will be enabled.
+Choose a free loopback PostgreSQL port, and record all
 existing Docker containers. Reuse the existing Docker and Nginx installations;
 do not replace services used by other applications on the Droplet.
 
@@ -307,8 +310,11 @@ with `visudo -c -f /etc/sudoers.d/veetbot-deploy`. The contract is the exact
 union of the sudo commands `deploy/app/release.sh` and `deploy/nginx/deploy.sh`
 invoke, and a repository test reconciles the scripts against it, so a script
 gaining a sudo command without a rule fails CI rather than the production
-release. That authority is effectively host administration; do not reuse the
-key for application clients or interactive users.
+release. The one exception is the optional recall handoff verifier, whose sudo
+rules are installed with it
+([recall-production-trial.md](recall-production-trial.md)). That authority is
+effectively host administration; do not reuse the key for application clients
+or interactive users.
 
 Install stable `runsc` if it is not already registered. Preserve the existing
 Docker configuration before the required daemon restart and verify all previous
@@ -351,21 +357,29 @@ Fable on 2026-09-11 in its
 | Claude Fable 5.1 | USD 10 | USD 0.25 | USD 12.50 | USD 50 |
 
 Anthropic cache writes are priced at the adapter's default five-minute TTL.
+Scheduled runs write their prefix for one hour (ADR-0132), priced at USD 8 for
+Opus 5.5 and USD 20 for Fable 5.1.
 Astra retains the 272,000-token window required by ADR-0039's single-tier
 pricing rule, because OpenAI prices a larger request at a higher tier; Opus and
 Fable use 1,000,000 tokens. All three allow up to 128,000 output tokens.
 
 Changing these profiles changes the registry version. Drain active and
 suspended runs before deploying: existing provider pins fail closed when
-their registry version is unavailable. Provider-assisted memory also requires
-evaluation evidence for the exact selected model and model-policy name;
-the GPT-5.6 Sol artifacts do not authorize Astra or Fable. Without matching
-evidence, `auto` uses deterministic formation and `required` refuses startup.
+their registry version is unavailable. With People enabled (the default) and
+no formation pin, provider-assisted memory selects `formation@11` without
+reading evaluation evidence, in `auto` and in `required` mode (ADR-0101). The
+evidenced policies apply only with People off or with
+`AGENT_MEMORY_FORMATION_POLICY_PIN` naming `formation@8`, `formation@9` or
+`formation@10`. They require evaluation evidence for the exact selected model
+and model-policy name; the GPT-5.6 Sol artifacts do not authorize Astra or
+Fable. Without matching evidence there, `auto` uses deterministic formation and
+`required` refuses startup.
 
 Memory formation deliberately remains on GPT-5.6 Sol while chat uses the new
 defaults (ADR-0093). `formation.model_policy: balanced` in
-`memory/profiles.yaml` independently selects its evidenced tuple, so the
-bundled `formation@9` evidence still activates and `formation@10` remains its
+`memory/profiles.yaml` independently selects that model, so `formation@11`
+forms memories on it. For a pinned or People-off deployment the bundled
+`formation@9` evidence still activates and `formation@10` remains its
 evidenced fallback. An `AGENT_CONFIG_DIR` overlay may change that reference,
 but the replacement still needs its own exact evidence. Selection audits name
 both `chat_model_policy` and the memory `model_policy`. The memory evaluators'
@@ -438,10 +452,13 @@ does not move. Enforcing is the policy-profile value `advisory.enabled: true`,
 set in an operator overlay at `policy/default.yaml` under `AGENT_CONFIG_DIR`.
 That changes `policy_version`: a pending approval whose re-evaluation is not an
 allow is voided, and the bundled memory-formation, People and email-People
-release evidence no longer matches the running composition, so
-provider-assisted formation falls back to deterministic until the evidence is
-regenerated on the new version. Observe first, read the
-`agent.policy.advisory.*` metrics, and enforce only when no approval is pending.
+release evidence no longer matches the running composition. Default formation
+(`formation@11`) reads no evidence and is unaffected; a deployment pinned to an
+evidenced policy, or with People off, falls back to deterministic formation
+until the evidence is regenerated on the new version. Observe first, read the
+`policy_advisory_consulted` and `policy_advisory_abstained` log lines described
+below (the `agent.policy.advisory.*` metrics carry the same counts where a
+metrics exporter is configured), and enforce only when no approval is pending.
 
 The client's model settings (ADR-0119) need `settings.read,settings.write`.
 Deployment provisions both automatically and requires an authenticated HTTP
@@ -464,8 +481,8 @@ application environment; the `run.delegate` scope alone enables nothing. The
 other default-off switches without a section of their own on this page are
 `AGENT_TRAJECTORY_EXPORT_ENABLED` (governed trajectory export,
 [events.md](events.md)), `AGENT_RUN_STEERING_ENABLED` (a follow-up joins the
-working run, ADR-0324; leave off until an Apple client that supports it is
-released), `AGENT_MEMORY_API_ENABLED` (the `/v1/memories`
+working run, ADR-0324; turn it on once every device runs an Apple client that
+supports it), `AGENT_MEMORY_API_ENABLED` (the `/v1/memories`
 routes), `AGENT_PERSONA_API_ENABLED` (the persona routes),
 `AGENT_THREAD_FOLDERS_API_ENABLED` (the chat-folder routes),
 `AGENT_SKILL_AUTHORING_ENABLED` (offers `skill.manage` in general chat for owner-requested skill creation and revision),
@@ -477,7 +494,12 @@ release's source, ADR-0281) and `AGENT_CODE_MODE_ENABLED` (code mode, ADR-0342);
 (`AGENT_JOBS_ENABLED`, [jobs.md](jobs.md)), Calendar (`AGENT_CALENDAR_ENABLED`,
 [calendar-setup.md](calendar-setup.md)) and integration keys
 (`AGENT_INTEGRATION_SECRETS_ENABLED`, [integration-keys.md](integration-keys.md))
-have their own pages.
+have their own pages. So do the Email switches (`AGENT_EMAIL_MODE_ENABLED`,
+`AGENT_EMAIL_UNSUBSCRIBE_ENABLED` and `AGENT_EMAIL_BACKGROUND_CHECKS_ENABLED`,
+[Gmail integration runbook](gmail-integration-runbook.md)),
+`AGENT_CALL_NOTIFICATIONS_ENABLED` ([bland-setup.md](bland-setup.md)) and
+`AGENT_SURFACE_API_ENABLED`
+([Telegram surface runbook](telegram-surface-runbook.md)).
 
 With code mode on, the API and workers register `sandbox.run_code`, and new
 chats are offered it in place of `sandbox.run_command`: a script in the run's
@@ -578,6 +600,15 @@ schedule child-table isolation depends on the forced row-level-security policy
 on `schedules` applying inside each child-policy lookup. Reserve `BYPASSRLS`
 roles for explicit administration and never use one for API, worker, or
 scheduler tenant access.
+
+When notifications are enabled, copy `deploy/veetbot-notify.env.example` to
+`/etc/veetbot/veetbot-notify.env`, replace its required database, identity and
+APNs values, and protect it with the same ownership and mode. Set
+`AGENT_NOTIFICATION_API_ENABLED` and `AGENT_NOTIFICATION_DISPATCH_ENABLED`
+together in the application environment. The release refuses them when they
+differ ("notification API and dispatch flags must be enabled or disabled
+together") and refuses dispatch without that file ("notification worker
+environment does not exist").
 
 Provision the `veetbot_schedule` login independently with a generated password,
 then grant only the tables its materialization transaction and schema-head check
@@ -1051,7 +1082,7 @@ initially used `https://www.duolingo.com/lesson`), and set
 settings require `BROWSER_PROVIDER=hosted`.
 
 After the ADR-0141 migration, the enabled server seeds the owner's persisted
-list only when no policy exists. Thereafter use **Settings → Website Access →
+list only when no policy exists. Thereafter use **Settings → Website access →
 Task approval websites** on any client to add or remove entries. Changes are
 shared across clients and workers immediately; no deployment, environment
 edit or restart is needed. Clearing the list persists an empty policy, so
@@ -1073,8 +1104,11 @@ ssh-keygen -lf veetbot-circleci.pub
 Install only the public key for the `veetbot-deploy` account, using the restricted
 `authorized_keys` options described above. Add the private key to the Veetbot
 CircleCI project's SSH keys and do not add the Mankunku key or any personal key
-to this project. The deployment jobs intentionally load the project's attached
-keys, so the dedicated Veetbot key must be the only one present. Store and
+to this project. The `deploy-app` and `deploy-nginx` jobs load one key, by the
+SHA-256 fingerprint pinned under `add_ssh_keys` in `.circleci/config.yml`.
+After generating or rotating the key, put the fingerprint `ssh-keygen -lf`
+printed above into both jobs and into the matching assertion in
+`tests/unit/test_toolchain.py`; until then the jobs cannot log in. Store and
 rotate it independently from every other application on the Droplet.
 
 Create a restricted CircleCI context named `veetbot-production` with:
@@ -1164,6 +1198,10 @@ For PR #196, ADR-0252 applies the same temporary exact-commit procedure to
 `codex/dreaming-candidate-evidence-release`. Restore the original restrictions
 immediately after its signing attempt, including failure or cancellation.
 
+Both one-time releases are finished: the recall release merged as PR #178 on
+2026-10-19 and the dreaming evidence release as PR #196 on 2026-10-25. Neither
+branch exists any longer, and the original restrictions apply.
+
 Second, create a restricted context named `veetbot-apple-testflight` with:
 
 | Variable | Value |
@@ -1220,7 +1258,8 @@ commit whose tree nothing verified is verified in full (ADR-0114). After all
 ten release verification statuses pass:
 
 - `public-site` installs the locked Node dependencies, builds, tests, and lints
-  the static export, and exposes only that output to downstream packaging;
+  the static export and the Cockpit kit, builder and realm, and exposes only
+  the website output to downstream packaging;
 - `package-release` archives the exact tested commit, builds MkDocs in strict
   mode, stamps the website output, and records all three artifacts' SHA-256
   values;
@@ -1338,18 +1377,24 @@ all application units return.
 
 ## Mac folder access
 
-Apply the database migration and deploy the Mac client. Enable
+Apply the database migrations and deploy the Mac client. Enable
 `AGENT_DEVICE_FOLDER_ENABLED=1` and `AGENT_DEVICE_CHANNEL_ENABLED=1` in the
 API and worker environment with notification API and dispatch enabled. SMS is
 optional. Enabling folder support changes the compiled policy version. Verify
 any provider-backed memory evidence pinned to that version before activation.
 
-The owner chooses **Settings → Folder access** separately on each Mac. Verify
-delivery with a new file and a replacement in the selected folder. Removing
-access on one Mac revokes that Mac's grant immediately. The client keeps the
+The owner shares up to eight folders on each Mac under **Settings → Folder
+access → Choose folder…** (ADR-0406). A new folder starts with Read access; its
+menu raises it to Write or Admin, or removes it. Verify Read with a listing,
+then set one folder to Write and verify delivery with a new file and a
+replacement. **Remove access** revokes that folder's grant on that Mac
+immediately. The client keeps the
 folder path and security-scoped bookmark on that Mac. Before a manual database
-downgrade, remove folder access on each registered Mac and let it sync. The
-downgrade refuses to proceed while a device still advertises a folder grant.
+downgrade, remove folder access on each registered Mac and let it sync.
+Downgrading the folder-permissions migration (`da730f2b9a41`) refuses while a
+stored Mac read response remains ("Export and clear Mac read responses before
+downgrade."); downgrading the earlier folder migration (`b4e8c1a7d924`)
+refuses while a device still advertises a folder grant.
 The previous binary requires the previous schema revision even when folder
 access was never enabled. Use the manual rollback procedure below.
 A Mac that reaches a server with folder access disabled or unsupported keeps
@@ -1381,8 +1426,8 @@ verification, rather than something CI or the server can perform for them.
    the device already paired to Veetbot and push-verified through
    `POST /v1/devices` and the authenticated
    `POST /v1/devices/{device_id}/test-notification` route; and, in the app's
-   connection settings, the "SMS Integration" toggle
-   (`sms-integration.enabled`) turned on. That one toggle both opens the
+   Settings under **SMS integration**, the **Send texts from this iPhone**
+   toggle (`sms-integration.enabled`) turned on. That one toggle both opens the
    compose-sheet send path and adds `device.sms.send` to this device's
    registered capabilities — turning it off later removes the capability and
    the App Intent silently stops forwarding.
@@ -1435,6 +1480,12 @@ For a rollback from `f51e92b047c3` to its immediate predecessor
 same database. This preserves imported catalogs and catalogs created in chat,
 including their object identities, contents, grants and row policies. The old
 release cannot serve project-table requests while the schema is parked.
+
+This procedure applies only while the database is at `f51e92b047c3`. The
+current head is `da730f2b9a41` (Mac folder permissions); take a release at
+that head back to `f51e92b047c3` first, as
+[Mac folder access](#mac-folder-access) describes. The catalog preflight
+refuses any other pair of revisions.
 
 1. In a dedicated Bash maintenance shell, acquire the deployment lock before
    stopping application or import writers. Use this same shell for the database
@@ -1628,9 +1679,12 @@ Keep incompatible maintenance workers
 stopped during the transition. A matching schema cannot protect a pending
 publication, and switching back cannot undo a public branch commit.
 
-This block does not replace or check the browser-service container. A worker and
+For an ordinary code-only rollback this block does not replace or check the
+browser-service container. It reconciles that container only when it abandons
+an unfinished selection or runs the catalog procedure above. A worker and
 a browser service from different sides of the release that dropped older lease
-peers (ADR-0387, amended 2026-12-20) cannot work together. When the target is on
+peers (ADR-0387, amended 2026-12-20) cannot work together. When an ordinary
+rollback's target is on
 the other side, restore the matching browser-service image too, then open a page
 with a saved login before calling the rollback complete. A login change whose save
 was still outstanding across the switch is unconfirmed, even when cleanup reports
@@ -2894,11 +2948,16 @@ alerts; cleanup and viewed-result acknowledgement require the updated client.
 
 ## Optional owner records (ADR-0239)
 
-`AGENT_RECORDS_ENABLED` (default `0`) registers the six `records.*` tools and
+`AGENT_RECORDS_ENABLED` (default `0`) registers the six numeric-series
+`records.*` tools and, on PostgreSQL, the project-table tools
+`records.read_table` and `records.write_table` (ADR-0374). It also
 puts the records catalog in the request body
-([owner records](plan/owner-records.md)). The migration that adds
-`record_series` and `record_entries` applies with every release whether or
-not the flag is on. To enable records, set `AGENT_RECORDS_ENABLED=1` in the
+([owner records](plan/owner-records.md)). The migrations that add
+`record_series`, `record_entries` and the private `veetbot_projects` schema
+apply with every release whether or
+not the flag is on. A worker whose database role fails the startup catalog
+check logs `project_table_tools_unavailable` and starts without the two
+project-table tools. To enable records, set `AGENT_RECORDS_ENABLED=1` in the
 application environment file for the API and the workers and restart the
 API and the workers. The `records.read` and `records.write` grants ship in
 `deploy/veetbot.env.example`, so every release provisions them (ADR-0149);
@@ -2987,6 +3046,11 @@ revert it from its details.
 2. Add the exact-name `cockpit.widget.write` `tool_rules` entry to
    `policy/default.yaml`, and regenerate the formation release evidence on the
    new policy version (the owner deferred this to activation on 2026-10-24).
+   This is a repository change that needs the owner's approval, not a host
+   step, and it was still open when production was activated
+   ([Milestones](status/milestones.md), Milestone 35, Cockpit). Until it
+   lands, every widget write asks the owner first; the steps below do not
+   depend on it.
 3. Set `AGENT_COCKPIT_ENABLED=1` in the application environment and in
    `/etc/veetbot/veetbot-schedule.env`. Restart the API, both run workers,
    the maintenance unit and `veetbot-schedule`. The scheduler needs the flag
@@ -3237,9 +3301,10 @@ To activate the optional application alarm after review and deployment:
    and principal IDs, and notification dispatch flag from the protected
    deployment configuration. Preserve the approved thresholds and verify the
    notification destination. Set `AGENT_RELIABILITY_MONITOR_ENABLED=1` for
-   the trial check. Install the matching release's
-   `deploy/systemd/veetbot-reliability.service` and
-   `deploy/systemd/veetbot-reliability.timer` in `/etc/systemd/system/`.
+   the trial check. Every release installs the `.service` files under
+   `deploy/systemd/` itself, and a later release overwrites a hand-edited
+   one. Install the matching release's
+   `deploy/systemd/veetbot-reliability.timer` in `/etc/systemd/system/` by hand.
    The service process receives host-wide journal read access through
    `systemd-journal`. Enable it only on a host where that access is approved.
    The fixed unit list and owner filtering apply to the report.
@@ -3270,8 +3335,10 @@ The optional MCP replay uses the same owner and database settings from
 image tag. Install `deploy/systemd/veetbot-mcp-cleanup-replay.{service,timer}`
 in the system unit directory, reload systemd, and enable and start
 `veetbot-mcp-cleanup-replay.timer` to opt in. Disable and stop the timer to end
-future checks. A tick runs `agent run replay-mcp-cleanup` and prints its verdict,
-`idle` or `busy`. Infrastructure failure exits unsuccessfully and leaves the
+future checks. A tick runs `agent run replay-mcp-cleanup`. It prints `idle`
+when no case is pending, `busy` when another tick holds the lock, and otherwise
+the replay's verdict: `reproduced`, `not_reproduced` or `inconclusive`.
+Infrastructure failure exits unsuccessfully and leaves the
 case pending. The owner can inspect the receipt using `run.inspect` with
 the `incidents` operation. The service needs the execution socket and a working
 release-tagged code image. It runs independently of notification delivery.

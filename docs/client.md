@@ -20,8 +20,10 @@ Build the artifact locally with:
 make client-build
 ```
 
-The result is `build/veetbot-client.pyz`. CircleCI's static job runs the same
-target and publishes `veetbot-client.pyz` as a downloadable job artifact.
+The result is `build/veetbot-client.pyz`. CircleCI's `static` job runs the same
+target and publishes `veetbot-client.pyz` as a downloadable job artifact, on
+one of its parallel nodes. A run skipped because its tree was already verified
+publishes none.
 
 Run the downloaded file directly on Unix-like systems or through Python on any
 supported platform:
@@ -59,21 +61,23 @@ no URL flag is required once those services are running:
 python veetbot-client.pyz
 ```
 
-Configure a deployed API and let the interactive client request its token
-without echoing it:
+Configure a deployed API and supply its token in the process environment,
+typed without echo or provided by a secret manager:
 
 ```bash
 export VEETBOT_API_URL=https://agent.example.com
+read -rs VEETBOT_API_TOKEN && export VEETBOT_API_TOKEN
 python veetbot-client.pyz
 ```
 
 The token has deliberately no command-line option, so it is not exposed in the
-process list. If a token-mode API returns `401` and the client has an interactive
-terminal, the client prompts without echoing and keeps the token in memory only.
-For non-interactive use, a secret manager may supply `VEETBOT_API_TOKEN` in the
-process environment. It never writes the token to disk. The client refuses a
+process list. The client keeps it in memory only and never writes it to disk.
+On an interactive terminal the client also prompts without echoing when the
+API's readiness check answers `401`. Veetbot's own readiness route needs no
+token, so against it the prompt does not appear, and a missing token ends the
+first request with an error. The client refuses a
 bearer token over plain HTTP unless the API host is loopback. TLS verification
-always uses the operating system's default trust store. The client never follows
+always uses Python's default trust store and cannot be disabled. The client never follows
 HTTP redirects.
 Remote text is stripped of terminal control sequences before display, including
 ANSI color commands and OSC clipboard operations.

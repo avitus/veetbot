@@ -1,4 +1,5 @@
 # Evaluation cases
 
-Authored deterministic case YAML begins here in Milestone 1. This directory
-contains fixture data; the runner belongs under `agent_core.evals`.
+Authored deterministic evaluation cases, one YAML file per case, added since
+Milestone 1, In-memory vertical slice. This directory contains fixture data;
+the runner lives under `agent_core.evals`.
