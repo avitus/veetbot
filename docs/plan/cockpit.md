@@ -312,7 +312,7 @@ importer, release preflight or a developer's checkout. In order:
    - The slug matches the directory.
    - Files are on the allowlist and within the size caps.
    - The fixtures exist and satisfy the declared feed and settings schemas.
-   - No path is absolute, contains `..`, or is a symlink.
+   - No path is absolute, contains `..`, or is a symlink or other special file.
 2. **Imports and lint.**
    - Imports come only from `react` and the kit.
    - These references are rejected: `fetch`, `XMLHttpRequest`, `WebSocket`,
