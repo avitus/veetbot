@@ -172,6 +172,176 @@ if run_deploy "$TEST_ROOT/missing.conf" >/dev/null 2>&1; then
   exit 1
 fi
 
+# What a refused deployment must leave exactly as it found it.
+host_state() {
+  {
+    cat "$AVAILABLE" 2>/dev/null || printf 'no configuration\n'
+    readlink "$ENABLED" 2>/dev/null || printf 'not enabled\n'
+    readlink "$DOCS_ROOT/current" 2>/dev/null || printf 'no documentation\n'
+    readlink "$WEBSITE_ROOT/current" 2>/dev/null || printf 'no website\n'
+  } | "$GNU_SHA256SUM"
+}
+
+# expect_refused NAME MESSAGE [VARIABLE=value ...] [deploy.sh arguments ...]
+# The deployment must fail with exactly this message and change nothing. The
+# assignments override the harness's own environment for this one invocation.
+expect_refused() {
+  local name="$1" message="$2" before
+  shift 2
+  before="$(host_state)"
+  : >"$LOG_FILE"
+  if (
+    export \
+      VEETBOT_ROOT="$DEPLOY_ROOT" \
+      VEETBOT_NGINX_AVAILABLE="$AVAILABLE" \
+      VEETBOT_NGINX_ENABLED="$ENABLED" \
+      VEETBOT_NGINX_BACKUP_DIR="$BACKUPS" \
+      VEETBOT_WEBSITE_ROOT="$WEBSITE_ROOT" \
+      VEETBOT_TEST_LOG="$LOG_FILE" \
+      VEETBOT_TEST_FAIL_MARKER="$FAIL_MARKER" \
+      VEETBOT_TEST_SYSTEMCTL_FAIL_MARKER="$SYSTEMCTL_FAIL_MARKER" \
+      VEETBOT_TEST_INSTALL_FAIL_MARKER="$INSTALL_FAIL_MARKER" \
+      VEETBOT_TEST_SYMLINK_FAIL_MARKER="$SYMLINK_FAIL_MARKER"
+    while [[ "${1:-}" == *=* ]]; do
+      export "$1"
+      shift
+    done
+    "$DEPLOY_SCRIPT" "$@"
+  ) >"$TEST_ROOT/refused.out" 2>&1; then
+    printf '%s unexpectedly succeeded\n' "$name" >&2
+    exit 1
+  fi
+  if ! grep -Fqx "nginx deployment failed: $message" "$TEST_ROOT/refused.out"; then
+    printf '%s did not report: %s\n' "$name" "$message" >&2
+    cat "$TEST_ROOT/refused.out" >&2
+    exit 1
+  fi
+  if [[ "$(host_state)" != "$before" ]]; then
+    printf '%s changed the host before refusing\n' "$name" >&2
+    exit 1
+  fi
+}
+
+# A refusal that must come before the first privileged command.
+expect_refused_unprivileged() {
+  expect_refused "$@"
+  if [[ -s "$LOG_FILE" ]]; then
+    printf '%s ran a privileged command before refusing:\n' "$1" >&2
+    cat "$LOG_FILE" >&2
+    exit 1
+  fi
+}
+
+# pack SOURCE_DIRECTORY ARCHIVE writes the archive and its checksum beside it.
+pack() {
+  "$GNU_TAR" -czf "$2" -C "$1" .
+  (
+    cd "$(dirname "$2")"
+    "$GNU_SHA256SUM" "$(basename "$2")" >"$(basename "$2").sha256"
+  )
+}
+
+# The whole invocation is validated before the lock is taken or the host is
+# touched: a missing or malformed setting stops the deployment at once.
+VALID_CONFIG="$TEST_ROOT/valid.conf"
+VALID_RELEASE_ID=20260810-152233-abcdef0
+printf 'server { return 204; }\n' >"$VALID_CONFIG"
+expect_refused_unprivileged 'deployment without a configuration argument' \
+  'pass the repository Nginx configuration as the first argument'
+expect_refused_unprivileged 'relative deployment root' \
+  'VEETBOT_ROOT must be a non-root absolute path' \
+  VEETBOT_ROOT=opt/veetbot "$VALID_CONFIG"
+expect_refused_unprivileged 'filesystem root as the deployment root' \
+  'VEETBOT_ROOT must be a non-root absolute path' \
+  VEETBOT_ROOT=/ "$VALID_CONFIG"
+expect_refused_unprivileged 'relative available-site path' \
+  'VEETBOT_NGINX_AVAILABLE must be a non-root absolute path' \
+  VEETBOT_NGINX_AVAILABLE=sites-available/veetbot "$VALID_CONFIG"
+expect_refused_unprivileged 'filesystem root as the enabled-site path' \
+  'VEETBOT_NGINX_ENABLED must be a non-root absolute path' \
+  VEETBOT_NGINX_ENABLED=/ "$VALID_CONFIG"
+expect_refused_unprivileged 'relative backup directory' \
+  'VEETBOT_NGINX_BACKUP_DIR must be a non-root absolute path' \
+  VEETBOT_NGINX_BACKUP_DIR=backups "$VALID_CONFIG"
+expect_refused_unprivileged 'relative documentation root' \
+  'VEETBOT_DOCS_ROOT must be a non-root absolute path' \
+  VEETBOT_DOCS_ROOT=docs "$VALID_CONFIG"
+expect_refused_unprivileged 'documentation root over the deployment root' \
+  'VEETBOT_DOCS_ROOT must not replace VEETBOT_ROOT' \
+  VEETBOT_DOCS_ROOT="$DEPLOY_ROOT" "$VALID_CONFIG"
+expect_refused_unprivileged 'relative website root' \
+  'VEETBOT_WEBSITE_ROOT must be a non-root absolute path' \
+  VEETBOT_WEBSITE_ROOT=website "$VALID_CONFIG"
+expect_refused_unprivileged 'website root over the deployment root' \
+  'VEETBOT_WEBSITE_ROOT must not replace VEETBOT_ROOT' \
+  VEETBOT_WEBSITE_ROOT="$DEPLOY_ROOT" "$VALID_CONFIG"
+expect_refused_unprivileged 'website root over the documentation root' \
+  'VEETBOT_WEBSITE_ROOT must differ from VEETBOT_DOCS_ROOT' \
+  VEETBOT_WEBSITE_ROOT="$DOCS_ROOT" "$VALID_CONFIG"
+for lock_wait in 0 soon 1.5; do
+  expect_refused_unprivileged "lock wait of $lock_wait" \
+    'VEETBOT_DEPLOY_LOCK_WAIT_SECS must be a positive integer' \
+    VEETBOT_DEPLOY_LOCK_WAIT_SECS="$lock_wait" "$VALID_CONFIG"
+done
+expect_refused_unprivileged 'documentation retention of zero' \
+  'VEETBOT_KEEP_DOCS_RELEASES must be a positive integer' \
+  VEETBOT_KEEP_DOCS_RELEASES=0 "$VALID_CONFIG"
+expect_refused_unprivileged 'negative website retention' \
+  'VEETBOT_KEEP_WEBSITE_RELEASES must be a positive integer' \
+  VEETBOT_KEEP_WEBSITE_RELEASES=-1 "$VALID_CONFIG"
+for malformed_release in latest 20260810-152233 20260810-152233-ABCDEF0 ../20260810-152233-abcdef0; do
+  expect_refused_unprivileged "release identity $malformed_release" \
+    'VEETBOT_EXPECTED_RELEASE_ID is malformed' \
+    VEETBOT_EXPECTED_RELEASE_ID="$malformed_release" "$VALID_CONFIG"
+done
+expect_refused_unprivileged 'documentation archive without its checksum' \
+  'pass the documentation checksum as the third argument' \
+  VEETBOT_EXPECTED_RELEASE_ID="$VALID_RELEASE_ID" "$VALID_CONFIG" "$DOCS_ARCHIVE"
+expect_refused_unprivileged 'documentation checksum without its archive' \
+  'pass the documentation archive as the second argument' \
+  VEETBOT_EXPECTED_RELEASE_ID="$VALID_RELEASE_ID" "$VALID_CONFIG" '' "$DOCS_CHECKSUM"
+expect_refused_unprivileged 'documentation archive that does not exist' \
+  'pass the documentation archive as the second argument' \
+  VEETBOT_EXPECTED_RELEASE_ID="$VALID_RELEASE_ID" \
+  "$VALID_CONFIG" "$TEST_ROOT/absent-docs.tar.gz" "$DOCS_CHECKSUM"
+expect_refused_unprivileged 'documentation without a release identity' \
+  'VEETBOT_EXPECTED_RELEASE_ID is required when publishing documentation' \
+  "$VALID_CONFIG" "$DOCS_ARCHIVE" "$DOCS_CHECKSUM"
+expect_refused_unprivileged 'website archive without its checksum' \
+  'pass the website checksum as the fifth argument' \
+  VEETBOT_EXPECTED_RELEASE_ID="$VALID_RELEASE_ID" "$VALID_CONFIG" '' '' "$WEBSITE_ARCHIVE"
+expect_refused_unprivileged 'website checksum without its archive' \
+  'pass the website archive as the fourth argument' \
+  VEETBOT_EXPECTED_RELEASE_ID="$VALID_RELEASE_ID" "$VALID_CONFIG" '' '' '' "$WEBSITE_CHECKSUM"
+expect_refused_unprivileged 'website without a release identity' \
+  'VEETBOT_EXPECTED_RELEASE_ID is required when publishing the website' \
+  "$VALID_CONFIG" '' '' "$WEBSITE_ARCHIVE" "$WEBSITE_CHECKSUM"
+expect_refused_unprivileged 'deployment root without its shared directory' \
+  "deployment shared directory does not exist: $TEST_ROOT/opt/absent/shared" \
+  VEETBOT_ROOT="$TEST_ROOT/opt/absent" "$VALID_CONFIG"
+[[ ! -e "$TEST_ROOT/opt/absent" ]]
+
+# A deployment that names a release needs the active application release to
+# compare with; without one it stops under the lock, before touching Nginx.
+expect_refused_unprivileged 'release-bound deployment before any application release' \
+  "active release identity is missing: $DEPLOY_ROOT/current/.release.env" \
+  VEETBOT_EXPECTED_RELEASE_ID="$VALID_RELEASE_ID" "$VALID_CONFIG"
+
+# Another deployment holds the lock: this one waits its budget and gives up
+# without having changed anything.
+"$GNU_FLOCK" "$DEPLOY_ROOT/shared/deploy.lock" sleep 4 &
+lock_holder=$!
+for _ in $(seq 1 100); do
+  if ! "$GNU_FLOCK" -n "$DEPLOY_ROOT/shared/deploy.lock" true 2>/dev/null; then
+    break
+  fi
+  sleep 0.05
+done
+expect_refused_unprivileged 'deployment behind a held lock' \
+  'timed out waiting for the deployment lock' \
+  VEETBOT_DEPLOY_LOCK_WAIT_SECS=1 "$VALID_CONFIG"
+wait "$lock_holder"
+
 printf 'server { return 204; }\n' >"$SOURCE_CONFIG"
 run_deploy
 cmp -s "$SOURCE_CONFIG" "$AVAILABLE"
@@ -257,6 +427,97 @@ fi
 sed -i.bak 's/AGENT_CALL_INGRESS_ENABLED=0/AGENT_CALL_INGRESS_ENABLED=1/' "$DEPLOY_ROOT/current/.release.env"
 VEETBOT_EXPECTED_RELEASE_ID=20260810-152233-abcdef0 run_deploy "$CALL_CONFIG"
 grep -Fq 'location = /webhooks/bland' "$AVAILABLE"
+
+# A release that exists must state each optional route exactly once, as 0 or 1,
+# and the repository configuration must mark each route block exactly once.
+# Every such refusal precedes the first privileged command and leaves no
+# rendered candidate behind.
+ACTIVE_RELEASE_ENV="$DEPLOY_ROOT/current/.release.env"
+cp "$ACTIVE_RELEASE_ENV" "$TEST_ROOT/admitted-release.env"
+BOTH_ROUTES_CONFIG="$TEST_ROOT/both-routes.conf"
+cp "$TEST_ROOT/first-host.conf" "$BOTH_ROUTES_CONFIG"
+expect_route_refusal() {
+  local name="$1" message="$2" config="$3"
+  expect_refused_unprivileged "$name" "$message" \
+    VEETBOT_EXPECTED_RELEASE_ID=20260810-152233-abcdef0 "$config"
+  if compgen -G "$config.*rendered.conf" >/dev/null; then
+    printf '%s left a rendered configuration behind\n' "$name" >&2
+    exit 1
+  fi
+  cp "$TEST_ROOT/admitted-release.env" "$ACTIVE_RELEASE_ENV"
+}
+grep -v '^AGENT_SURFACE_WHATSAPP_ENABLED=' "$TEST_ROOT/admitted-release.env" >"$ACTIVE_RELEASE_ENV"
+expect_route_refusal 'release without a WhatsApp routing flag' \
+  'active release has no singular WhatsApp routing flag' "$SURFACE_CONFIG"
+printf 'AGENT_SURFACE_WHATSAPP_ENABLED=0\n' >>"$ACTIVE_RELEASE_ENV"
+expect_route_refusal 'release with two WhatsApp routing flags' \
+  'active release has no singular WhatsApp routing flag' "$SURFACE_CONFIG"
+sed -i.bak 's/^AGENT_SURFACE_WHATSAPP_ENABLED=.*/AGENT_SURFACE_WHATSAPP_ENABLED=yes/' "$ACTIVE_RELEASE_ENV"
+expect_route_refusal 'release with a non-binary WhatsApp routing flag' \
+  'active release WhatsApp routing flag must be 0 or 1' "$SURFACE_CONFIG"
+TWO_WHATSAPP_BLOCKS="$TEST_ROOT/two-whatsapp-blocks.conf"
+cat "$SURFACE_CONFIG" "$SURFACE_CONFIG" >"$TWO_WHATSAPP_BLOCKS"
+expect_route_refusal 'configuration with two WhatsApp route blocks' \
+  'repository Nginx configuration must contain one WhatsApp route block' "$TWO_WHATSAPP_BLOCKS"
+UNCLOSED_WHATSAPP_BLOCK="$TEST_ROOT/unclosed-whatsapp-block.conf"
+grep -v 'VEETBOT_WHATSAPP_ROUTE_END' "$SURFACE_CONFIG" >"$UNCLOSED_WHATSAPP_BLOCK"
+expect_route_refusal 'configuration with an unclosed WhatsApp route block' \
+  'repository Nginx configuration must contain one WhatsApp route block' "$UNCLOSED_WHATSAPP_BLOCK"
+grep -v '^AGENT_CALL_INGRESS_ENABLED=' "$TEST_ROOT/admitted-release.env" >"$ACTIVE_RELEASE_ENV"
+expect_route_refusal 'release without a calling routing flag' \
+  'active release has no singular calling routing flag' "$BOTH_ROUTES_CONFIG"
+sed -i.bak 's/^AGENT_CALL_INGRESS_ENABLED=.*/AGENT_CALL_INGRESS_ENABLED=2/' "$ACTIVE_RELEASE_ENV"
+expect_route_refusal 'release with a non-binary calling routing flag' \
+  'active release calling routing flag must be 0 or 1' "$BOTH_ROUTES_CONFIG"
+TWO_CALL_BLOCKS="$TEST_ROOT/two-call-blocks.conf"
+cat "$CALL_CONFIG" "$CALL_CONFIG" >"$TWO_CALL_BLOCKS"
+expect_route_refusal 'configuration with two calling route blocks' \
+  'repository Nginx configuration must contain one calling route block' "$TWO_CALL_BLOCKS"
+cmp -s "$TEST_ROOT/admitted-release.env" "$ACTIVE_RELEASE_ENV"
+
+# A hand-made file or directory where a managed symlink belongs is never replaced.
+enabled_target="$(readlink "$ENABLED")"
+rm -f -- "$ENABLED"
+printf 'hand-written site\n' >"$ENABLED"
+expect_refused 'enabled site that is a regular file' \
+  "refusing to replace a non-symlink enabled site: $ENABLED" "$CALL_CONFIG"
+grep -Fqx 'hand-written site' "$ENABLED"
+rm -f -- "$ENABLED"
+ln -s "$enabled_target" "$ENABLED"
+mkdir -p "$DOCS_ROOT/current"
+expect_refused 'documentation pointer that is a directory' \
+  "refusing to replace a non-symlink documentation release: $DOCS_ROOT/current" \
+  VEETBOT_EXPECTED_RELEASE_ID=20260810-152233-abcdef0 \
+  "$CALL_CONFIG" "$DOCS_ARCHIVE" "$DOCS_CHECKSUM"
+rmdir "$DOCS_ROOT/current"
+mkdir -p "$WEBSITE_ROOT/current"
+expect_refused 'website pointer that is a directory' \
+  "refusing to replace a non-symlink website release: $WEBSITE_ROOT/current" \
+  VEETBOT_EXPECTED_RELEASE_ID=20260810-152233-abcdef0 \
+  "$CALL_CONFIG" '' '' "$WEBSITE_ARCHIVE" "$WEBSITE_CHECKSUM"
+rmdir "$WEBSITE_ROOT/current"
+[[ ! -e "$DOCS_ROOT/releases" && ! -e "$WEBSITE_ROOT/releases" ]]
+
+# The very first publication has no earlier release to return to: when Nginx
+# rejects the candidate, both new pointers are removed instead of left behind.
+printf 'server { return 599; }\n' >"$TEST_ROOT/rejected.conf"
+rm -f -- "$FAIL_MARKER"
+expect_refused 'first publication with a rejected configuration' \
+  'nginx -t rejected the candidate; the previous configuration was restored' \
+  VEETBOT_EXPECTED_RELEASE_ID=20260810-152233-abcdef0 VEETBOT_TEST_NGINX_FAIL_ONCE=1 \
+  "$TEST_ROOT/rejected.conf" "$DOCS_ARCHIVE" "$DOCS_CHECKSUM" "$WEBSITE_ARCHIVE" "$WEBSITE_CHECKSUM"
+rm -f -- "$FAIL_MARKER"
+[[ ! -e "$DOCS_ROOT/current" && ! -L "$DOCS_ROOT/current" ]]
+[[ ! -e "$WEBSITE_ROOT/current" && ! -L "$WEBSITE_ROOT/current" ]]
+grep -Fq 'install -m 0644' "$LOG_FILE"
+assert_no_reload() {
+  if grep -Fq 'systemctl reload' "$LOG_FILE"; then
+    printf '%s reloaded Nginx\n' "$1" >&2
+    exit 1
+  fi
+}
+assert_no_reload 'a candidate Nginx rejected'
+[[ -z "$(find "$DOCS_ROOT" "$WEBSITE_ROOT" -maxdepth 1 \( -name '.staging-*' -o -name '.current-*' \))" ]]
 VEETBOT_EXPECTED_RELEASE_ID=20260810-152233-abcdef0 run_deploy \
   "$SOURCE_CONFIG" "$DOCS_ARCHIVE" "$DOCS_CHECKSUM" \
   "$WEBSITE_ARCHIVE" "$WEBSITE_CHECKSUM"
@@ -282,6 +543,61 @@ cmp -s \
 VEETBOT_EXPECTED_RELEASE_ID=20260810-152233-abcdef0 run_deploy \
   "$SOURCE_CONFIG" "$DOCS_ARCHIVE" "$DOCS_CHECKSUM" \
   "$WEBSITE_ARCHIVE" "$WEBSITE_CHECKSUM" >/dev/null
+
+# A published release is immutable: different content under the same release
+# identity is refused, and the release already published is left as it was.
+CHANGED_DOCS_SOURCE="$TEST_ROOT/changed-docs-source"
+CHANGED_WEBSITE_SOURCE="$TEST_ROOT/changed-website-source"
+cp -R "$DOCS_SOURCE" "$CHANGED_DOCS_SOURCE"
+cp -R "$WEBSITE_SOURCE" "$CHANGED_WEBSITE_SOURCE"
+printf '<h1>Rewritten documentation</h1>\n' >"$CHANGED_DOCS_SOURCE/index.html"
+printf '<h1>Rewritten website</h1>\n' >"$CHANGED_WEBSITE_SOURCE/index.html"
+pack "$CHANGED_DOCS_SOURCE" "$TEST_ROOT/changed-docs.tar.gz"
+pack "$CHANGED_WEBSITE_SOURCE" "$TEST_ROOT/changed-website.tar.gz"
+expect_refused 'different documentation under a published release identity' \
+  'existing documentation release is incomplete or has a different identity or checksum' \
+  VEETBOT_EXPECTED_RELEASE_ID=20260810-152233-abcdef0 \
+  "$SOURCE_CONFIG" "$TEST_ROOT/changed-docs.tar.gz" "$TEST_ROOT/changed-docs.tar.gz.sha256"
+expect_refused 'a different website under a published release identity' \
+  'existing website release is incomplete or has a different identity or checksum' \
+  VEETBOT_EXPECTED_RELEASE_ID=20260810-152233-abcdef0 \
+  "$SOURCE_CONFIG" '' '' "$TEST_ROOT/changed-website.tar.gz" "$TEST_ROOT/changed-website.tar.gz.sha256"
+cmp -s "$DOCS_SOURCE/index.html" "$DOCS_ROOT/releases/20260810-152233-abcdef0/index.html"
+cmp -s "$WEBSITE_SOURCE/index.html" "$WEBSITE_ROOT/releases/20260810-152233-abcdef0/index.html"
+
+# The checksum file is one line: a lowercase SHA-256 digest and this archive's name.
+digest_of() {
+  "$GNU_SHA256SUM" "$1" | awk '{print $1}'
+}
+strict_checksum() {
+  local label="$1" archive="$2" checksum="$TEST_ROOT/strict-$1.sha256"
+  local digest name
+  shift 2
+  digest="$(digest_of "$archive")"
+  name="$(basename "$archive")"
+  printf '%s  %s\n%s  %s\n' "$digest" "$name" "$digest" "$name" >"$checksum"
+  expect_refused "$label checksum with two entries" \
+    "$label checksum must contain exactly one entry" \
+    VEETBOT_EXPECTED_RELEASE_ID=20260810-152233-abcdef0 "$@" "$checksum"
+  printf '%s  %s\n' "$(tr '[:lower:]' '[:upper:]' <<<"$digest")" "$name" >"$checksum"
+  expect_refused "$label checksum in upper case" \
+    "$label checksum must contain a lowercase SHA-256 digest" \
+    VEETBOT_EXPECTED_RELEASE_ID=20260810-152233-abcdef0 "$@" "$checksum"
+  printf '%s  %s\n' "${digest:0:40}" "$name" >"$checksum"
+  expect_refused "$label checksum with a shorter digest" \
+    "$label checksum must contain a lowercase SHA-256 digest" \
+    VEETBOT_EXPECTED_RELEASE_ID=20260810-152233-abcdef0 "$@" "$checksum"
+  printf '%s  other-%s\n' "$digest" "$name" >"$checksum"
+  expect_refused "$label checksum for another archive" \
+    "$label checksum must name exactly $name" \
+    VEETBOT_EXPECTED_RELEASE_ID=20260810-152233-abcdef0 "$@" "$checksum"
+  printf '%s  %s extra\n' "$digest" "$name" >"$checksum"
+  expect_refused "$label checksum with a trailing field" \
+    "$label checksum must name exactly $name" \
+    VEETBOT_EXPECTED_RELEASE_ID=20260810-152233-abcdef0 "$@" "$checksum"
+}
+strict_checksum documentation "$DOCS_ARCHIVE" "$SOURCE_CONFIG" "$DOCS_ARCHIVE"
+strict_checksum website "$WEBSITE_ARCHIVE" "$SOURCE_CONFIG" '' '' "$WEBSITE_ARCHIVE"
 
 printf 'server { return 418; }\n' >"$SOURCE_CONFIG"
 if VEETBOT_EXPECTED_RELEASE_ID=20260810-152244-bcdef01 run_deploy \
@@ -497,6 +813,80 @@ grep -Fqx \
 [[ "$(readlink "$WEBSITE_ROOT/current")" == \
   "$WEBSITE_ROOT/releases/20260810-152233-abcdef0" ]]
 
+# The website archive is verified as strictly as the documentation archive:
+# its checksum, its member paths and types, its pages and its release identity.
+refuse_website() {
+  local name="$1" message="$2" archive="$3" checksum="${4:-$3.sha256}"
+  expect_refused "$name" "$message" VEETBOT_EXPECTED_RELEASE_ID="$next_release_id" \
+    "$SOURCE_CONFIG" '' '' "$archive" "$checksum"
+  if [[ -e "$WEBSITE_ROOT/releases/$next_release_id" ]]; then
+    printf '%s left a website release behind\n' "$name" >&2
+    exit 1
+  fi
+  [[ -z "$(find "$WEBSITE_ROOT" -maxdepth 1 \( -name '.staging-*' -o -name '.current-*' \))" ]]
+}
+website_variant() {
+  local directory="$TEST_ROOT/website-variant-$1"
+  rm -rf -- "$directory"
+  cp -R "$NEXT_WEBSITE_SOURCE" "$directory"
+  printf '%s\n' "$directory"
+}
+printf '%064d  %s\n' 0 "$(basename "$NEXT_WEBSITE_ARCHIVE")" >"$TEST_ROOT/mismatched-website.sha256"
+refuse_website 'website archive with a mismatched checksum' \
+  'website archive checksum verification failed' \
+  "$NEXT_WEBSITE_ARCHIVE" "$TEST_ROOT/mismatched-website.sha256"
+variant="$(website_variant symlink)"
+ln -s /etc/passwd "$variant/external-link"
+pack "$variant" "$TEST_ROOT/symlink-website.tar.gz"
+refuse_website 'website archive with a symlink' \
+  'website archive contains a non-file entry' "$TEST_ROOT/symlink-website.tar.gz"
+variant="$(website_variant no-index)"
+rm -f -- "$variant/index.html"
+pack "$variant" "$TEST_ROOT/no-index-website.tar.gz"
+refuse_website 'website archive without index.html' \
+  'website archive does not contain index.html' "$TEST_ROOT/no-index-website.tar.gz"
+variant="$(website_variant no-privacy)"
+rm -f -- "$variant/privacy.html"
+pack "$variant" "$TEST_ROOT/no-privacy-website.tar.gz"
+refuse_website 'website archive without privacy.html' \
+  'website archive does not contain privacy.html' "$TEST_ROOT/no-privacy-website.tar.gz"
+variant="$(website_variant no-release)"
+rm -f -- "$variant/release.txt"
+pack "$variant" "$TEST_ROOT/no-release-website.tar.gz"
+refuse_website 'website archive without release.txt' \
+  'website archive release.txt does not match expected release' "$TEST_ROOT/no-release-website.tar.gz"
+variant="$(website_variant other-release)"
+printf '20260810-152255-cdef012\n' >"$variant/release.txt"
+pack "$variant" "$TEST_ROOT/other-release-website.tar.gz"
+refuse_website 'website archive for another release' \
+  'website archive release.txt does not match expected release' "$TEST_ROOT/other-release-website.tar.gz"
+variant="$(website_variant two-line-release)"
+printf '%s\n%s\n' "$next_release_id" "$next_release_id" >"$variant/release.txt"
+pack "$variant" "$TEST_ROOT/two-line-release-website.tar.gz"
+refuse_website 'website archive whose release.txt has two lines' \
+  'website archive release.txt does not match expected release' \
+  "$TEST_ROOT/two-line-release-website.tar.gz"
+(
+  cd "$PARENT_DOCS_WORK"
+  tar -czPf "$TEST_ROOT/parent-website.tar.gz" ../parent-entry
+)
+(
+  cd "$TEST_ROOT"
+  sha256sum parent-website.tar.gz >parent-website.tar.gz.sha256
+)
+if VEETBOT_EXPECTED_RELEASE_ID="$next_release_id" run_deploy \
+  "$SOURCE_CONFIG" '' '' "$TEST_ROOT/parent-website.tar.gz" \
+  "$TEST_ROOT/parent-website.tar.gz.sha256" >"$TEST_ROOT/parent-website.out" 2>&1; then
+  printf 'website archive with a parent path unexpectedly succeeded\n' >&2
+  exit 1
+fi
+grep -Fq \
+  'nginx deployment failed: website archive contains an unsafe path:' \
+  "$TEST_ROOT/parent-website.out"
+[[ "$(readlink "$WEBSITE_ROOT/current")" == \
+  "$WEBSITE_ROOT/releases/20260810-152233-abcdef0" ]]
+[[ ! -e "$WEBSITE_ROOT/parent-entry" ]]
+
 printf 'server { return 200; }\n' >"$AVAILABLE"
 printf 'server { return 503; }\n' >"$SOURCE_CONFIG"
 rm -f -- "$FAIL_MARKER"
@@ -613,6 +1003,55 @@ fi
 [[ -d "$DOCS_ROOT/releases/$rollback_retained_release" ]]
 [[ ! -e "$DOCS_ROOT/releases/$first_retained_release" ]]
 [[ ! -e "$DOCS_ROOT/releases/20260810-152233-abcdef0" ]]
+[[ "$(find "$DOCS_ROOT/releases" -mindepth 1 -maxdepth 1 -type d | wc -l | tr -d ' ')" \
+  == 2 ]]
+
+# Website releases are retained like documentation releases: the newest, the
+# one before it for rollback, and never fewer than the release being served.
+publish_retained_website_release() {
+  local release_id="$1"
+  local application_release="$DEPLOY_ROOT/releases/$release_id"
+  local website_source="$TEST_ROOT/retained-website-$release_id-source"
+  local website_archive="$TEST_ROOT/retained-website-$release_id.tar.gz"
+
+  mkdir -p "$application_release"
+  printf 'VEETBOT_RELEASE_ID=%s\n' "$release_id" >"$application_release/.release.env"
+  ln -sfn "$application_release" "$DEPLOY_ROOT/current"
+  cp -R "$WEBSITE_SOURCE" "$website_source"
+  printf '<h1>Retained website %s</h1>\n' "$release_id" >"$website_source/index.html"
+  printf '%s\n' "$release_id" >"$website_source/release.txt"
+  pack "$website_source" "$website_archive"
+  VEETBOT_EXPECTED_RELEASE_ID="$release_id" \
+    VEETBOT_KEEP_WEBSITE_RELEASES=2 \
+    run_deploy "$SOURCE_CONFIG" '' '' "$website_archive" "$website_archive.sha256" \
+    >"$TEST_ROOT/retained-website.out"
+}
+
+first_retained_website=20260810-152400-4444444
+rollback_retained_website=20260810-152401-5555555
+current_retained_website=20260810-152402-6666666
+publish_retained_website_release "$first_retained_website"
+publish_retained_website_release "$rollback_retained_website"
+: >"$LOG_FILE"
+publish_retained_website_release "$current_retained_website"
+if grep -Fq 'systemctl reload' "$LOG_FILE"; then
+  printf 'website publish reloaded an unchanged Nginx configuration\n' >&2
+  exit 1
+fi
+grep -Fqx "Website release published: $WEBSITE_ROOT/releases/$current_retained_website" \
+  "$TEST_ROOT/retained-website.out"
+grep -Eq '^Pruned [1-9][0-9]* superseded website release\(s\)\.$' "$TEST_ROOT/retained-website.out"
+[[ "$(readlink "$WEBSITE_ROOT/current")" == \
+  "$WEBSITE_ROOT/releases/$current_retained_website" ]]
+grep -Fqx "<h1>Retained website $current_retained_website</h1>" "$WEBSITE_ROOT/current/index.html"
+[[ -d "$WEBSITE_ROOT/releases/$rollback_retained_website" ]]
+[[ ! -e "$WEBSITE_ROOT/releases/$first_retained_website" ]]
+[[ ! -e "$WEBSITE_ROOT/releases/20260810-152233-abcdef0" ]]
+[[ "$(find "$WEBSITE_ROOT/releases" -mindepth 1 -maxdepth 1 -type d | wc -l | tr -d ' ')" \
+  == 2 ]]
+# Publishing the website alone leaves the documentation releases as they were.
+[[ "$(readlink "$DOCS_ROOT/current")" == \
+  "$DOCS_ROOT/releases/$current_retained_release" ]]
 [[ "$(find "$DOCS_ROOT/releases" -mindepth 1 -maxdepth 1 -type d | wc -l | tr -d ' ')" \
   == 2 ]]
 
