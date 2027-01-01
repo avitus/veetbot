@@ -419,7 +419,9 @@ Each pass expires calls before it reads receipts. A failed expiry logs the
 fixed `calling.retention_failed` and moves on, so erasure faults never hold
 back new results, and the next pass retries the erasure. A receipt that cannot
 be recorded logs the fixed `calling.receipt_failed`, backs off as it does after
-a provider failure, and leaves the pass to the receipts behind it.
+a provider failure, and leaves the pass to the receipts behind it. These fixed
+codes and the worker's `calling.reconciliation_failed` carry the error's class
+as a structured field, never its text.
 
 `agent call-ingress` uses a separate Linux user, receipt-only database role,
 loopback port 8003 and a 256-KiB raw-body limit. The main owner API exposes

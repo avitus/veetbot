@@ -20,9 +20,12 @@ class CallWorker:
         while not self.stopped.is_set():
             try:
                 await self.service.reconcile()
-            except Exception:
-                # Exceptions can include provider bodies or credentials; emit only a fixed code.
-                logger.warning("calling.reconciliation_failed")
+            except Exception as error:
+                # Exceptions can include provider bodies or credentials; emit only a
+                # fixed code and the error's class, which names the cause.
+                logger.warning(
+                    "calling.reconciliation_failed", extra={"error_class": type(error).__name__}
+                )
             try:
                 await asyncio.wait_for(self.stopped.wait(), timeout=10)
             except TimeoutError:

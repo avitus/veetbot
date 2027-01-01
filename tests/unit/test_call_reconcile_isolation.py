@@ -12,7 +12,9 @@ from uuid import UUID
 
 import pytest
 
+from agent_core.adapters.determinism import FixedClock
 from agent_core.adapters.persistence.calls import InMemoryCallStore
+from agent_core.application.call_worker import CallWorker
 from agent_core.application.calling import CallService
 from agent_core.domain.mcp import MCPCallResult
 from tests.contract.support import NOW, memory_uow_factory, principal
@@ -55,6 +57,15 @@ async def _service_with_receipts(*keys: str) -> tuple[CallService, Any]:
     return service, factory
 
 
+def _error_classes(caplog: pytest.LogCaptureFixture, code: str) -> list[object]:
+    """The error class each record of this fixed code names for the operator."""
+    return [
+        getattr(record, "error_class", None)
+        for record in caplog.records
+        if record.getMessage() == code
+    ]
+
+
 async def test_a_failed_expiry_scan_does_not_hold_back_new_results(
     monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
@@ -73,7 +84,7 @@ async def test_a_failed_expiry_scan_does_not_hold_back_new_results(
     assert await service.reconcile() == 1
 
     assert (await service.get_call(principal(), FIRST))["status"] == "completed"
-    assert "calling.retention_failed" in [record.getMessage() for record in caplog.records]
+    assert _error_classes(caplog, "calling.retention_failed") == ["RuntimeError"]
     assert "permission denied" not in caplog.text
 
 
@@ -103,8 +114,8 @@ async def test_a_receipt_that_cannot_be_recorded_backs_off_alone(
     assert stuck is not None and stuck.payload["active"] is True
     assert stuck.payload["attempts"] == 1
     assert stuck.payload["retry_at"] == (NOW + timedelta(seconds=120)).isoformat()
-    assert "calling.receipt_failed" in [record.getMessage() for record in caplog.records]
-    # Exceptions can quote call content; the log carries only the fixed code.
+    assert _error_classes(caplog, "calling.receipt_failed") == ["RuntimeError"]
+    # Exceptions can quote call content; the log carries only the fixed code and the class.
     assert "please call me back" not in caplog.text and FIRST not in caplog.text
 
 
@@ -123,3 +134,47 @@ async def test_a_receipt_that_cannot_back_off_still_leaves_the_pass_running(
 
     assert await service.reconcile() == 1
     assert (await service.get_call(principal(), SECOND))["status"] == "completed"
+
+
+async def test_one_erasure_that_fails_names_its_error_class(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    from agent_core.adapters.persistence.session_deletions import (
+        InMemorySessionDeletionRepository,
+    )
+
+    service, _factory = await _service_with_receipts(FIRST)
+    assert await service.reconcile() == 1
+    clock = service.clock
+    assert isinstance(clock, FixedClock)
+    clock.advance(timedelta(days=31))
+
+    async def denied(*args: Any, **kwargs: Any) -> dict[str, int]:
+        raise PermissionError("permission denied for table sessions")
+
+    monkeypatch.setattr(InMemorySessionDeletionRepository, "erase_call_source", denied)
+    caplog.set_level(logging.WARNING, logger="agent_core.application.calling")
+
+    await service.reconcile()
+
+    assert _error_classes(caplog, "calling.retention_failed") == ["PermissionError"]
+    assert "permission denied" not in caplog.text
+
+
+async def test_the_worker_names_the_error_class_of_a_failed_pass(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """A fixed code alone left a nine-day outage without a cause in the log."""
+
+    class FailingService:
+        async def reconcile(self) -> int:
+            worker.stop()
+            raise ConnectionError("caller said: please call me back")
+
+    worker = CallWorker(FailingService())  # type: ignore[arg-type]
+    caplog.set_level(logging.WARNING, logger="agent_core.application.call_worker")
+
+    await worker.run_forever()
+
+    assert _error_classes(caplog, "calling.reconciliation_failed") == ["ConnectionError"]
+    assert "please call me back" not in caplog.text

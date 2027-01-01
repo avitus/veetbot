@@ -56,6 +56,11 @@ CALL_IN_FLIGHT = frozenset({"uncertain", "accepted", "active"})
 _LEDGER_PAGE = 100
 
 
+def _failed(code: str, error: Exception) -> None:
+    """Log a fixed code and the error's class; its text can carry call content or SQL."""
+    logger.warning(code, extra={"error_class": type(error).__name__})
+
+
 def _rejected(reason: str) -> bool:
     logger.warning("calling.callback_rejected reason=%s", reason)
     return False
@@ -412,10 +417,9 @@ class CallService:
     async def reconcile(self) -> int:
         try:
             await self.expire()
-        except Exception:
+        except Exception as error:
             # The expiry's own page or cursor can fail, not only one call's erasure.
-            # Exceptions can carry call content or SQL, so log only a fixed code.
-            logger.warning("calling.retention_failed")
+            _failed("calling.retention_failed", error)
         if self.provider is None:
             return 0
         await self._scan()
@@ -427,15 +431,15 @@ class CallService:
         for receipt in receipts:
             try:
                 count += await self._record(receipt)
-            except Exception:
+            except Exception as error:
                 # Due receipts are read in the same order every pass, so a receipt
                 # that cannot be recorded waits like one the provider failed and
-                # leaves the pass to the receipts behind it. Fixed codes only.
-                logger.warning("calling.receipt_failed")
+                # leaves the pass to the receipts behind it.
+                _failed("calling.receipt_failed", error)
                 try:
                     await self._retry(receipt.key)
-                except Exception:
-                    logger.warning("calling.receipt_backoff_failed")
+                except Exception as retry_error:
+                    _failed("calling.receipt_backoff_failed", retry_error)
         await self._cancel_requested()
         return count
 
@@ -677,10 +681,9 @@ class CallService:
                     count += 1
                 except ConflictError:
                     continue
-                except Exception:
+                except Exception as error:
                     # Expired content is already hidden; never let erasure stop new results.
-                    # Exceptions can carry call content or SQL, so log only a fixed code.
-                    logger.warning("calling.retention_failed")
+                    _failed("calling.retention_failed", error)
                     continue
         async with self.uow_factory() as uow, uow.calls.lock(self.owner):
             await self._put(
