@@ -3,7 +3,8 @@
 In a turn the owner opened, a script starts without a card whatever the turn
 has read. That covers starting a script and nothing else: each call a script
 makes is still decided by itself. A card an earlier release offered "Allow for
-this request" on can still be resolved that way while it is pending.
+this request" on no longer accepts it (ADR-0411; see
+``test_stored_script_offer_fails_closed.py``).
 """
 
 from __future__ import annotations
@@ -21,7 +22,6 @@ from agent_core.application.public_services import PublicApprovalService
 from agent_core.application.script_request_grants import (
     OWNER_CHAT_SCRIPT_AUTHORIZATION_KIND,
     OwnerChatScriptAuthorizer,
-    ScriptRequestGrantResolution,
 )
 from agent_core.domain.agents import Principal
 from agent_core.domain.approvals import (
@@ -47,11 +47,7 @@ from agent_core.domain.policies import (
     TrustLevel,
 )
 from agent_core.domain.runs import Run, RunKind, RunStatus
-from agent_core.domain.script_request_grants import (
-    SCRIPT_REQUEST_GRANT_CREATED_EVENT,
-    SCRIPT_REQUEST_GRANT_SUMMARY,
-    ScriptRequestGrantOffer,
-)
+from agent_core.domain.script_request_grants import ScriptRequestGrantOffer
 from agent_core.domain.sessions import (
     SESSION_DEVICE_TRIAGE_METADATA_KEY,
     Session,
@@ -73,6 +69,8 @@ from tests.unit.test_job_request_grant import (
 )
 
 SCRIPT: Final = SANDBOX_RUN_CODE_TOOL_NAME
+# The grant event releases before ADR-0342 decision 14 wrote; nothing reads it.
+STORED_SCRIPT_GRANT_EVENT: Final = "script.request_grant.created"
 ECHO = RequestGrantEcho(tool_name=SCRIPT)
 
 
@@ -92,7 +90,7 @@ def decision(
 
 
 def offer() -> ScriptRequestGrantOffer:
-    return ScriptRequestGrantOffer(summary=SCRIPT_REQUEST_GRANT_SUMMARY)
+    return ScriptRequestGrantOffer(summary="Allow for this request: run this request's scripts.")
 
 
 def approval(**update: Any) -> ApprovalRequest:
@@ -152,7 +150,7 @@ class World:
     clock: list[datetime]
     dispatcher: Dispatcher
 
-    def service(self, *, composed: bool = True) -> PublicApprovalService:
+    def service(self) -> PublicApprovalService:
         async def resume_waiting_run(uow: Any, run: Run) -> Run:
             del uow
             return run
@@ -162,9 +160,7 @@ class World:
             dispatcher=self.dispatcher,
             resume_waiting_run=resume_waiting_run,
             self_approval_enabled=True,
-            script_request_grants=(
-                ScriptRequestGrantResolution(clock=_Clock(self.clock)) if composed else None
-            ),
+            magicpath_request_grants=_Clock(self.clock),
         )
 
     async def authorize(
@@ -261,7 +257,7 @@ async def world(
         await uow.approvals.create(stored)
     subject = World(uow_factory=uow_factory, clock=[WHEN], dispatcher=Dispatcher([]))
     if granted:
-        await subject.append(SCRIPT_REQUEST_GRANT_CREATED_EVENT, {"approval_id": str(APPROVAL)})
+        await subject.append(STORED_SCRIPT_GRANT_EVENT, {"approval_id": str(APPROVAL)})
     return subject
 
 
@@ -345,43 +341,11 @@ async def test_every_other_script_still_needs_its_own_authority(case: str) -> No
 # Resolution.
 
 
-async def test_a_stored_offer_approves_its_script_and_leaves_no_wider_grant() -> None:
-    """ADR-0342 decision 14: an earlier release would read the grant event as
-    permission for every later script, so a rollback must not find one."""
-    subject = await world()
-
-    view = await subject.service().resolve(
-        owner("approval.resolve"),
-        APPROVAL,
-        ApprovalResolutionType.APPROVE_FOR_REQUEST,
-        None,
-        request_grant=ECHO,
-    )
-
-    assert view.status == "APPROVED"
-    assert view.decision is ApprovalResolutionType.APPROVE_FOR_REQUEST
-    assert view.script_request_grant_offer == offer()
-    assert await subject.events(SCRIPT_REQUEST_GRANT_CREATED_EVENT) == []
-    [resolved] = await subject.events("approval.resolved")
-    assert resolved["approval_id"] == str(APPROVAL)
-    assert subject.dispatcher.resumed == [RUN]
-    # A retry of the same allow returns the stored view.
-    again = await subject.service().resolve(
-        owner("approval.resolve"),
-        APPROVAL,
-        ApprovalResolutionType.APPROVE_FOR_REQUEST,
-        None,
-        request_grant=ECHO,
-    )
-    assert again.decision is ApprovalResolutionType.APPROVE_FOR_REQUEST
-    assert len(await subject.events("approval.resolved")) == 1
-
-
 @pytest.mark.parametrize(
     "case",
-    ["no_offer", "not_composed", "profile_echo", "job_echo", "other_tool", "ineligible_session"],
+    ["stored_offer", "no_offer", "profile_echo", "job_echo", "other_tool", "ineligible_session"],
 )
-async def test_a_stale_or_different_script_offer_leaves_the_card_pending(case: str) -> None:
+async def test_no_script_offer_is_accepted_and_the_card_stays_pending(case: str) -> None:
     update: dict[str, Any] | None = None
     if case == "no_offer":
         update = {"script_request_grant_offer": None}
@@ -400,7 +364,7 @@ async def test_a_stale_or_different_script_offer_leaves_the_card_pending(case: s
     )
 
     with pytest.raises(ConflictError) as raised:
-        await subject.service(composed=case != "not_composed").resolve(
+        await subject.service().resolve(
             owner("approval.resolve", "jobs.run", "browser.grant.write"),
             APPROVAL,
             ApprovalResolutionType.APPROVE_FOR_REQUEST,
@@ -410,30 +374,7 @@ async def test_a_stale_or_different_script_offer_leaves_the_card_pending(case: s
 
     assert raised.value.reason == "request_grant_unavailable"
     assert (await subject.stored()).status is ApprovalStatus.PENDING
-    assert await subject.events(SCRIPT_REQUEST_GRANT_CREATED_EVENT) == []
-
-
-async def test_a_script_card_resolved_another_way_refuses_a_later_allow() -> None:
-    subject = await world(
-        approval_update={
-            "status": ApprovalStatus.APPROVED,
-            "resolution": ApprovalResolutionType.APPROVE_ONCE,
-            "resolved_at": NOW,
-            "resolved_by": principal().principal_id,
-        }
-    )
-
-    with pytest.raises(ConflictError) as raised:
-        await subject.service().resolve(
-            owner("approval.resolve"),
-            APPROVAL,
-            ApprovalResolutionType.APPROVE_FOR_REQUEST,
-            None,
-            request_grant=ECHO,
-        )
-
-    assert raised.value.reason == "approval_already_resolved"
-    assert await subject.events(SCRIPT_REQUEST_GRANT_CREATED_EVENT) == []
+    assert await subject.events("approval.resolved") == []
 
 
 def test_the_echo_names_exactly_one_offer() -> None:

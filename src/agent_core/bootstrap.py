@@ -423,10 +423,7 @@ from agent_core.application.schedule_script_approvals import (
     ScheduleScriptOffers,
 )
 from agent_core.application.schedule_service import ScheduleService
-from agent_core.application.script_request_grants import (
-    OwnerChatScriptAuthorizer,
-    ScriptRequestGrantResolution,
-)
+from agent_core.application.script_request_grants import OwnerChatScriptAuthorizer
 from agent_core.application.services import (
     ApprovalService as PublicApprovalServiceContract,
 )
@@ -6710,9 +6707,6 @@ async def _compose(
                 JobRequestGrantResolution(clock=clock) if settings.jobs_enabled else None
             ),
             magicpath_request_grants=clock if magicpath_grants else None,
-            script_request_grants=(
-                ScriptRequestGrantResolution(clock=clock) if settings.code_mode_enabled else None
-            ),
         )
         folder_proposal_pass: FolderProposalPass | None = None
         if settings.thread_folders_api_enabled and folder_profiles.proposals.enabled:

@@ -1,6 +1,8 @@
 # ADR-0202: Forward-only dreaming after legacy attribution loss
 
-- Status: Accepted — explicitly authorized by the owner on 2026-10-13
+- Status: Accepted — explicitly authorized by the owner on 2026-10-13; the
+  recovery command of the 2026-10-22 amendment retired by ADR-0411, which
+  keeps the cutover command
 - Date: 2026-10-13
 - Related: ADR-0171, ADR-0174, ADR-0186
 - Governing design: `docs/plan/memory-reconsolidation.md`

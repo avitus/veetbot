@@ -4,6 +4,17 @@ title: Changelog
 
 # Changelog
 
+## January 1, 2027 — Three more spent one-time repairs retired (ADR-0411)
+
+- Three pieces of code that existed only to bridge a state production no
+  longer has are gone: the `agent memory reconsolidations recover-legacy`
+  command, the "Allow for this request" resolution kept for a script card
+  stored before December 22, and the recovery of a conversation title from
+  its first message when the title was read. Read-only production counts
+  settled each one; the ADR records them.
+- Nothing changes for current chats, approvals or dreaming. A script card
+  restored from an old backup can still be approved once or denied.
+
 ## December 31, 2026 — Mac folder access levels, reusable files and long runs
 
 - Merged in PR 303. Nothing here has been checked in live use yet.

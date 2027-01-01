@@ -198,11 +198,11 @@ added. ADR-0344 also accepts it for a `job.manage`, `job.run` or
 `schedule.update` approval that carries a `job_request_grant_offer`; the
 approval then covers that one job's covered changes for the rest of its run,
 as specified in [cockpit.md](cockpit.md), and requires `jobs.run` instead of
-`browser.grant.write`. ADR-0342 decision 11 also accepts it for a
+`browser.grant.write`. ADR-0342 decision 11 also accepted it for a
 `sandbox.run_code` approval that carries a `script_request_grant_offer`. Only a
-card stored before decision 14 carries one, and the approval covers that
-script, as specified in [tool-system.md](tool-system.md#code-mode-adr-0342). It
-requires `approval.resolve` alone.
+card stored before decision 14 carries one, and since ADR-0411 accepting it is
+refused with `request_grant_unavailable`, as specified in
+[tool-system.md](tool-system.md#code-mode-adr-0342).
 
 `APPROVE_FOR_TASK` (ADR-0129, accepted by the owner 2026-09-25) is valid only
 for a `browser.act` approval that carries a server-authored task-grant offer

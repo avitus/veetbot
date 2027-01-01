@@ -28,29 +28,6 @@ async def test_postgres_generated_title_lifecycle() -> None:
         await assert_generated_title_lifecycle(uow.sessions)
 
 
-async def test_a_recovered_legacy_title_is_regenerable() -> None:
-    legacy = session().model_copy(update={"id": UUID(int=901), "title": None})
-    owner = principal()
-    async with build(settings=database_settings(), principal=owner, storage="postgres") as app:
-        async with app.uow_factory() as uow:
-            await uow.sessions.create(legacy)
-            await uow.events.append(
-                NewEvent(
-                    session_id=legacy.id,
-                    run_id=None,
-                    event_type="user.message.created",
-                    actor_type="principal",
-                    actor_id=owner.principal_id,
-                    payload={"content": [{"kind": "text", "text": "Plan the  garden"}]},
-                )
-            )
-        async with app.uow_factory() as uow:
-            assert (await uow.sessions.get(legacy.id, owner)).title == "Plan the garden"
-            assert await uow.sessions.request_title(legacy.id, owner, NOW)
-            [pending] = await uow.sessions.pending_title_requests(owner, limit=10)
-            assert pending.title_source is SessionTitleSource.FIRST_MESSAGE
-
-
 async def test_the_title_source_backfill_follows_session_metadata() -> None:
     owner = principal()
     rows: dict[str, tuple[UUID, str | None, dict[str, Any]]] = {

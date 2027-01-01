@@ -728,12 +728,12 @@ clearly moves, a model-generated title replaces it in the same field
 ([conversation-titles.md](conversation-titles.md), ADR-0155). Titles that
 other features set when they create a session are never replaced.
 
-Sessions created before this rule may still have a null stored title even
-though their event log contains conversation history. Reads of those rows
-derive the same title from the earliest `user.message.created` event without
-rewriting the immutable event. The list and point-read routes therefore return
-the same authoritative title on a newly installed client as on the client that
-started the conversation.
+Sessions created before this rule had a null stored title even though their
+event log contained conversation history. Reads derived the same title from
+the earliest `user.message.created` event and stored it, until no such row
+remained and ADR-0411 retired the derivation. The list and point-read routes
+return the stored title, the same on a newly installed client as on the client
+that started the conversation.
 
 ### `agent_version` is resolved at creation and frozen
 
@@ -1725,23 +1725,23 @@ not know the field or the decision shows the card without it. Since ADR-0344
 `schedule.update` approval carrying `job_request_grant_offer` (the job `slug`,
 its access `ceilings`, `duration_seconds` 7200 and a `summary`); its
 `request_grant` repeats `job_slug` instead of `profile_id`, and it requires
-`jobs.run` instead of `browser.grant.write`. Since ADR-0342 decision 11 it is
-also valid for a `sandbox.run_code` approval carrying
+`jobs.run` instead of `browser.grant.write`. ADR-0342 decision 11 put
 `script_request_grant_offer` (the `tool_name`, `duration_seconds` 7200 and a
-`summary`); its `request_grant` repeats `tool_name`, and it requires no scope
-beyond `approval.resolve`. A `request_grant` names exactly one of
-`profile_id`, `job_slug` and `tool_name`.
+`summary`) on a `sandbox.run_code` approval; its `request_grant` repeats
+`tool_name`, and it requires no scope beyond `approval.resolve`. A
+`request_grant` names exactly one of `profile_id`, `job_slug` and `tool_name`.
 
 Since ADR-0342 decision 14 (2026-12-22) a new `sandbox.run_code` approval
 carries no `script_request_grant_offer`. The field and its resolution stay for
-MagicPath approvals and for script approvals stored before then.
+MagicPath approvals; a script approval stored before then keeps the field, and
+accepting its offer answers `request_grant_unavailable` (ADR-0411).
 
 ```json
 {"decision": "approve_once"}
 {"decision": "approve_for_task", "task_grant": {"origin": "https://www.example.com", "path_prefix": "/lesson"}}
 {"decision": "approve_for_request", "request_grant": {"profile_id": "6f1c…"}}
 {"decision": "approve_for_request", "request_grant": {"job_slug": "emerging-market-radar"}}
-{"decision": "approve_for_request", "request_grant": {"tool_name": "sandbox.run_code"}}
+{"decision": "approve_for_request", "request_grant": {"tool_name": "mcp.magicpath.get_canvas_context"}}
 {"decision": "deny", "reason": "Do not perform this action."}
 ```
 

@@ -1,6 +1,7 @@
 # ADR-0050: Authoritative conversation history and deletion
 
-- Status: Accepted
+- Status: Accepted; decision 1's read-time title derivation for sessions that
+  predate the stored title retired by ADR-0411 on 2027-01-01
 - Date: 2026-08-14
 - Related: Section 16 (HTTP API), Section 29 (multi-device shared core),
   ADR-0003 (event log and projections), ADR-0009 (run, turn, and session
