@@ -215,8 +215,6 @@ async def test_truncated_region_cannot_prove_completion() -> None:
 
 
 async def test_one_stale_verification_read_is_reconciled_without_repeating_the_action() -> None:
-    from agent_core.domain.browser import BrowserProviderError
-
     class Provider(EvidenceProvider):
         captures = 0
         text = "Pending"

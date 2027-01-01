@@ -88,9 +88,6 @@ class FakeUnitOfWorkFactory:
     def __call__(self) -> FakeUnitOfWork:
         return self.uow
 
-    def is_open(self) -> bool:
-        return False
-
 
 @dataclass
 class FakeAuthenticationControlPlane:

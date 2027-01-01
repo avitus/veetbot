@@ -148,6 +148,31 @@ async def test_a_run_parking_while_read_is_not_read_as_ended() -> None:
     assert await browser_run_state(racing, principal(), found.id) is BrowserRunState.RUNNING
 
 
+async def test_a_run_that_keeps_moving_while_read_keeps_its_page() -> None:
+    # Another process moves the run on every read, so no two reads agree. The
+    # reader gives up after three attempts and keeps the page rather than lose it.
+    found = run(status=RunStatus.WAITING_FOR_APPROVAL)
+    moving = (RunStatus.RUNNING, RunStatus.WAITING_FOR_APPROVAL) * 2 + (RunStatus.RUNNING,)
+    racing = unit_of_work(found, pending=0, later=moving)
+
+    assert await browser_run_state(racing, principal(), found.id) is BrowserRunState.RESUMING
+
+
+async def test_a_run_deleted_between_reads_is_ended() -> None:
+    found = run(status=RunStatus.WAITING_FOR_APPROVAL)
+    shared = _UnitOfWork(found, pending=1)
+
+    class _Deleted(_Approvals):
+        async def list_pending(self, *args: object, **kwargs: object) -> list[object]:
+            shared.runs = _Runs(None)
+            return [object()]
+
+    shared.approvals = _Deleted(1)
+    factory = cast(UnitOfWorkFactory, lambda: shared)
+
+    assert await browser_run_state(factory, principal(), found.id) is BrowserRunState.ENDED
+
+
 @pytest.mark.parametrize(
     ("status", "pending_approvals", "released"),
     [
