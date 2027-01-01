@@ -293,6 +293,7 @@ class MaintenanceWorker:
         poll_interval_seconds: float = 5,
         reclaim_limit: int = 100,
         sweep_approvals: Callable[[], Awaitable[int]] | None = None,
+        sweep_delegation_joins: Callable[[], Awaitable[int]] | None = None,
         sweep_exports: Callable[[], Awaitable[int]] | None = None,
         sweep_artifacts: Callable[[], Awaitable[int]] | None = None,
         sweep_email_cache: Callable[[], Awaitable[int]] | None = None,
@@ -340,6 +341,7 @@ class MaintenanceWorker:
         self._poll_interval = poll_interval_seconds
         self._reclaim_limit = reclaim_limit
         self._sweep_approvals = sweep_approvals
+        self._sweep_delegation_joins = sweep_delegation_joins
         self._sweep_exports = sweep_exports
         self._sweep_artifacts = sweep_artifacts
         self._sweep_email_cache = sweep_email_cache
@@ -456,6 +458,13 @@ class MaintenanceWorker:
                 0 if uow.queue is None else await uow.queue.reclaim_expired(self._reclaim_limit)
             )
             live_run_leases = await uow.maintenance.live_run_leases()
+        # A child the reaper has just failed has no worker left to join it, so
+        # its waiting parent is woken here, before the slower sweeps.
+        if self._sweep_delegation_joins is not None:
+            try:
+                await self._sweep_delegation_joins()
+            except Exception:
+                logger.exception("delegation join sweep failed")
         if self._sweep_sandboxes is not None:
 
             async def lease_is_live(run_id: UUID, lease_epoch: int) -> bool:

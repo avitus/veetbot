@@ -639,6 +639,43 @@ class DelegationJoin:
                 extra={"run_id": str(parent_run_id), "delegation_id": str(delegation_id)},
             )
 
+    async def join_ended(self, limit: int = 100) -> int:
+        """Join delegations whose children all ended where no worker's hook joined them.
+
+        The lease reaper fails a child without running a hook, and a worker can
+        die, or its join can fail, after a child's terminal state is committed.
+        Each leaves a running delegation with nothing but ended children and
+        nobody left to join it; this finds those and returns how many it took up.
+        """
+
+        async with self._uow_factory() as uow:
+            running = await uow.delegations.list_running(self._principal, limit)
+        taken = 0
+        for delegation in running:
+            try:
+                taken += await self._join_if_ended(delegation)
+            except Exception:
+                logger.exception(
+                    "delegation_join_sweep_failed",
+                    extra={"delegation_id": str(delegation.id)},
+                )
+        return taken
+
+    async def _join_if_ended(self, delegation: Delegation) -> int:
+        children: list[Run] = []
+        async with self._uow_factory() as uow:
+            for child in delegation.children:
+                if child.child_run_id is None:
+                    return 0
+                child_run = await uow.runs.get(child.child_run_id, self._principal)
+                if child_run.status not in TERMINAL_RUN_STATUSES:
+                    return 0
+                children.append(child_run)
+        # The first call joins; the rest only record a child end no hook recorded.
+        for child_run in children:
+            await self._child_terminal(child_run)
+        return 1
+
     async def _after_run(self, run_id: UUID) -> None:
         async with self._uow_factory() as uow:
             run = await uow.runs.get(run_id, self._principal)
@@ -684,26 +721,31 @@ class DelegationJoin:
             )
             if delegation is None:
                 return
-            await uow.process_events.append(
-                ProcessEvent(
-                    id=self._ids.new_id(),
-                    event_type="delegation.child_terminal",
-                    actor_type="runtime",
-                    payload={
-                        "delegation_id": str(delegation.id),
-                        "tenant_id": delegation.tenant_id,
-                        "parent_run_id": str(parent_run_id),
-                        "child_run_id": str(child_run.id),
-                        "status": child_run.status.value,
-                        "failure_reason": (
-                            None if child_run.failure is None else child_run.failure.reason.value
-                        ),
-                        "event_time": now.isoformat(),
-                    },
-                    derivation_key=f"delegation.child_terminal:{child_run.id}",
-                    created_at=now,
+            # An earlier attempt may have recorded this end and not reached the
+            # join; the join below is guarded on its own, so it is still tried.
+            with suppress(ConflictError):
+                await uow.process_events.append(
+                    ProcessEvent(
+                        id=self._ids.new_id(),
+                        event_type="delegation.child_terminal",
+                        actor_type="runtime",
+                        payload={
+                            "delegation_id": str(delegation.id),
+                            "tenant_id": delegation.tenant_id,
+                            "parent_run_id": str(parent_run_id),
+                            "child_run_id": str(child_run.id),
+                            "status": child_run.status.value,
+                            "failure_reason": (
+                                None
+                                if child_run.failure is None
+                                else child_run.failure.reason.value
+                            ),
+                            "event_time": now.isoformat(),
+                        },
+                        derivation_key=f"delegation.child_terminal:{child_run.id}",
+                        created_at=now,
+                    )
                 )
-            )
         if delegation.status is not DelegationStatus.RUNNING:
             return
 

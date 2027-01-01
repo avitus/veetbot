@@ -1609,7 +1609,7 @@ without checkpoint content or exception text, and maintenance continues with
 the other runs and later sweeps, including memory consolidation. A terminal
 run missing its final full snapshot retains its checkpoint chain for diagnosis,
 is not selected again, and cannot block memory formation. Cancellation still
-stops the pass. Projection catch-up is isolated the same way, one session or run at a time, and the trajectory export sweep logs any failure and yields to the sweeps after it.
+stops the pass. Projection catch-up is isolated the same way, one session or run at a time, and the trajectory export sweep logs any failure and yields to the sweeps after it. Directly after `reclaim_expired`, every pass also joins a delegation whose children all ended with no worker to run the join hook, such as a child the reaper has just failed ([subagents-and-delegation.md](subagents-and-delegation.md#cancellation-and-recovery)); a failure there is logged and the pass continues.
 
 The lease sweep must exclude suspended invocations by predicate, per the
 tool system: a `tool_invocations` row that is `RUNNING` with
