@@ -542,6 +542,7 @@ nav:
       - "ADR-0400 — Diagnose service failures and verify repairs at their callers": adr/0400-service-errors-and-repair-coverage.md
       - "ADR-0401 — Require values in every extracted browser row": adr/0401-require-values-in-every-browser-row.md
       - "ADR-0402 — Scheduled run deadlines and failure alerts": adr/0402-scheduled-run-deadlines-and-failure-alerts.md
+      - "ADR-0411 — Spent one-time repairs are retired, second pass": adr/0411-spent-one-time-repairs-are-retired-second-pass.md
       - "ADR-0410 — Recheck browser destinations on completion": adr/0410-recheck-browser-destinations-on-completion.md
       - "ADR-0409 — Recheck browser preconditions on completion": adr/0409-recheck-browser-preconditions-on-completion.md
       - "ADR-0408 — Reuse generated files across turns": adr/0408-generated-artifact-reuse.md

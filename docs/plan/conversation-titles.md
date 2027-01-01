@@ -43,7 +43,7 @@ A session records where its title came from in a new internal field,
 
 | Value | Written by |
 | --- | --- |
-| `first_message` | `set_title_if_missing`, from the first top-level user message or its first attachment's name, and the read-time recovery of older sessions from their first `user.message.created` event |
+| `first_message` | `set_title_if_missing`, from the first top-level user message or its first attachment's name; until ADR-0411 retired it, also the read-time recovery of older sessions from their first `user.message.created` event |
 | `generated` | the title pass described below |
 | `fixed` | any session created with a title: an email thread's subject, a schedule's name, a delegated child's objective, device triage, skill background review, people history import |
 | null | a session with no title |

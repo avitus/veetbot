@@ -461,8 +461,8 @@ connecting, whenever it returns to the foreground, and every 30 seconds while
 it remains open. The first top-level user message provides an optimistic local
 title from its first non-empty text block; if that message has no non-empty text
 block, the title remains unset. The server stores the authoritative normalized
-title and recovers titles for older sessions from their first user-message
-event. Moving to a new machine therefore does not turn established
+title; older sessions had theirs recovered from their first user-message
+event (ADR-0411). Moving to a new machine therefore does not turn established
 conversations into `New conversation` rows.
 Server sessions are inserted or refreshed and local rows absent from the
 authoritative index are verified with scoped point reads under a bounded

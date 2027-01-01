@@ -1,6 +1,8 @@
 # ADR-0241: Verified legacy attribution recovery for dreaming
 
-- Status: Accepted — owner authorized implementation on 2026-10-22
+- Status: Accepted — owner authorized implementation on 2026-10-22; the
+  production recovery completed on 2026-10-23 and ADR-0411 retired the
+  command on 2027-01-01
 - Date: 2026-10-22
 - Amends: ADR-0202
 - Related: ADR-0121, ADR-0169, ADR-0174

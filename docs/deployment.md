@@ -3073,6 +3073,9 @@ The next daily run may legitimately report no change until enough suitable new
 evidence exists. Keep supervised review enabled and unattended application off;
 new proposals still require individual approval. Never remove an activated
 boundary or replace unknown legacy attribution with empty metadata to unblock work.
+Run the command only for an owner with erased heads of unknown attribution. No
+current write leaves such a head, an owner without one needs no cutover, and
+since ADR-0411 retired `recover-legacy` no command lifts a cutover again.
 
 ### Owner-reviewed bounded recall rollout (ADR-0220)
 

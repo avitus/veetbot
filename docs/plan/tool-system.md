@@ -3168,16 +3168,16 @@ one approval per request of decision 11:
 - [ADR-0389](../adr/0389-contained-actions-follow-the-owners-request.md)
   extends it to `sandbox.run_command` and `artifact.build`.
 - No new card carries an offer for scripts. A card stored with
-  `script_request_grant_offer` before this change can still be resolved with
-  `approve_for_request` while it is pending, which approves that script and
-  records no grant event.
+  `script_request_grant_offer` before this change keeps it in its view, but
+  ADR-0411 retired its resolution: `approve_for_request` on it answers
+  `request_grant_unavailable`, and the card is approved once, denied or expires.
 - The authorizer is composed only while the sandbox's `egress.mode` is `deny`
   and the profile allows self-approval. With a network, a script could send
   what the turn read, so the card remains.
 
 `tests/unit/test_code_mode_approval.py` covers scripts after outside content
 and a change that still asks. `tests/unit/test_script_request_grant.py` covers
-who is eligible, and the resolution of a stored offer.
+who is eligible; `test_stored_script_offer_fails_closed.py` a stored offer.
 
 The owner decided on 2026-11-24 that a schedule's scripts are approved once,
 when the schedule is set up (ADR-0342 decision 13). A scheduled run has
