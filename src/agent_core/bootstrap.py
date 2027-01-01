@@ -6554,6 +6554,7 @@ async def _compose(
             chat_sessions=session_service,
             offers_websites=isinstance(browser_provider, SessionBoundHostedBrowserProvider),
             run_steering_enabled=settings.run_steering_enabled,
+            on_parked_cancelled=after_parked_cancel,
         )
         follow_up_runs = public_run_service
         browser_continuation = BrowserContinuationService(

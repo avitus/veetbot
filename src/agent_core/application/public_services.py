@@ -886,9 +886,13 @@ class PublicRunService:
         chat_sessions: SessionService | None = None,
         offers_websites: bool = False,
         run_steering_enabled: bool = False,
+        on_parked_cancelled: Callable[[UUID], Awaitable[None]] | None = None,
     ) -> None:
         self._uow_factory = uow_factory
         self._dispatcher = dispatcher
+        # Runs after a parked run's cancellation commits, as RunService does:
+        # a delegated child stopped here still has to join its parent.
+        self._on_parked_cancelled = on_parked_cancelled
         # ADR-0324: off, a message to a working run is the 409 it always was.
         self._run_steering_enabled = run_steering_enabled
         # ADR-0251: only a composition that resolves profiles per chat offers
@@ -1609,6 +1613,7 @@ class PublicRunService:
     async def cancel(self, principal: Principal, run_id: UUID) -> CancelResult:
         require_scope(principal, "run.cancel")
         accepted = False
+        parked = False
         async with self._uow_factory() as uow:
             run = await uow.runs.get(run_id, principal)
             if run.status in TERMINAL_RUN_STATUSES:
@@ -1627,10 +1632,12 @@ class PublicRunService:
                             return CancelResult(run=_run_view(run), accepted=False)
                         raise
                 else:
-                    return CancelResult(run=_run_view(run), accepted=False)
+                    parked = True
             if run.status is RunStatus.RUNNING:
                 run = await uow.runs.request_cancellation(run.id, RunStatus.RUNNING)
                 accepted = True
+        if parked and self._on_parked_cancelled is not None:
+            await self._on_parked_cancelled(run.id)
         if accepted:
             self._cancel_active(run_id)
         return CancelResult(run=_run_view(run), accepted=accepted)
