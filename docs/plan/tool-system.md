@@ -554,7 +554,7 @@ validator sets `additionalProperties: false` by default and honors an explicit
 `true`. Schema dialect is JSON Schema draft 2020-12; `$ref` is resolved only
 within the document; remote refs are rejected at registration, because a
 schema that fetches is a schema that can be changed by someone else between
-registration and validation.
+registration and validation. A refused call logs `tool_arguments_invalid` for the operator with the schema keyword, its path and any absent required names, all read from the declared schema and never from the call; the model still reads only the fixed message.
 
 Step 5 produces the canonical form the hash is taken over. It is not the
 model's JSON; it is the validated document after defaults are applied:
