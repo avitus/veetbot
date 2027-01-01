@@ -1,13 +1,11 @@
 """FastAPI route table over principal-explicit application services."""
 
-import asyncio
 import logging
 import unicodedata
-from collections.abc import AsyncGenerator, Awaitable, Callable
-from contextlib import suppress
+from collections.abc import Awaitable, Callable
 from datetime import datetime
 from enum import StrEnum
-from typing import Annotated, Literal, Protocol, cast
+from typing import Annotated, Literal, Protocol
 from urllib.parse import quote
 from uuid import UUID
 
@@ -38,7 +36,7 @@ from agent_core.api.model_settings import model_settings_router
 from agent_core.api.people import people_router
 from agent_core.api.recall_questions import recall_questions_router
 from agent_core.api.reconsolidation import reconsolidation_router
-from agent_core.api.sse import EventStreamResponse, encode_sse, heartbeat
+from agent_core.api.sse import EventStreamResponse, heartbeat_frames, resume_cursor
 from agent_core.application.errors import (
     BrowserLoginURLValidationError,
     EmailFeedbackTargetError,
@@ -148,7 +146,6 @@ from agent_core.domain.views import (
     RunView,
     SessionMessageView,
     SessionView,
-    StreamFrame,
     SubmitResult,
     SurfacePairingView,
     TestNotificationResult,
@@ -157,6 +154,7 @@ from agent_core.ports.determinism import Clock
 
 logger = logging.getLogger(__name__)
 IDEMPOTENCY_KEY_MAX_LENGTH = 255
+STREAM_HEARTBEAT_SECONDS = 15.0
 APPROVAL_REASON_MAX_LENGTH = 4096
 # What a principal-scoped body carrying user content tells caches to do with it.
 PRIVATE_NO_STORE = "private, no-store"
@@ -978,49 +976,16 @@ def create_app(
         last_event_id: Annotated[str | None, Header(alias="Last-Event-ID")] = None,
     ) -> EventStreamResponse:
         """Validate stream access and replay position before sending any event bytes."""
-        try:
-            after = None if last_event_id is None else int(last_event_id)
-        except ValueError as exc:
-            raise MalformedRequestError("Last-Event-ID must be an integer") from exc
-        if after is not None and after < 0:
-            raise MalformedRequestError("Last-Event-ID must not be negative")
+        after = resume_cursor(last_event_id)
         # Complete all checks before the response sends its first byte.
         await services.runs.get(authenticated, run_id)
-
-        async def frames() -> AsyncGenerator[bytes, None]:
-            """Emit events and idle heartbeats, cleaning up the stream on disconnect."""
-            iterator = cast(
-                AsyncGenerator[StreamFrame, None],
-                services.runs.stream(authenticated, run_id, after).__aiter__(),
-            )
-            pending: asyncio.Task[StreamFrame] | None = None
-
-            async def next_frame() -> StreamFrame:
-                """Await one source event without restarting its iterator during a heartbeat."""
-                return await iterator.__anext__()
-
-            try:
-                while True:
-                    if pending is None:
-                        pending = asyncio.create_task(next_frame())
-                    done, _ = await asyncio.wait({pending}, timeout=15.0)
-                    if not done:
-                        yield heartbeat()
-                        continue
-                    try:
-                        frame = pending.result()
-                    except StopAsyncIteration:
-                        return
-                    pending = None
-                    yield encode_sse(frame)
-            finally:
-                if pending is not None:
-                    pending.cancel()
-                    with suppress(asyncio.CancelledError, StopAsyncIteration):
-                        await pending
-                await iterator.aclose()
-
-        return EventStreamResponse(frames(), headers={"Cache-Control": "no-cache"})
+        return EventStreamResponse(
+            heartbeat_frames(
+                lambda: services.runs.stream(authenticated, run_id, after),
+                STREAM_HEARTBEAT_SECONDS,
+            ),
+            headers={"Cache-Control": "no-cache"},
+        )
 
     @app.post(
         "/v1/runs/{run_id}/cancel",
