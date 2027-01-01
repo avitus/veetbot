@@ -442,7 +442,7 @@ CONNECT to valid public DNS hostnames on port 443, checks all resolved addresses
 and dials a checked address. It blocks plaintext HTTP, IP literals, loopback,
 link-local, private, metadata, and single-label destinations. The sandbox and
 ordinary worker proxy retain their exact allowlists. This adapter holds no
-durable authentication state and is not the hosted-profile topology.
+durable authentication state and is not the hosted-profile topology. A start that fails or is cancelled releases its proxy and browser.
 
 The hosted-profile provider additionally runs in OS/container isolation with
 resource limits, no host filesystem access, and encrypted profile storage.
@@ -634,7 +634,7 @@ pending lease, so none can be overwritten by it. The close runs as the
 service's own task, so a cancelled request leaves it running and a retried
 close waits for it. Reading the storage state is bounded to thirty seconds; a
 close that cannot read it in time closes the lease unsealed. The write and the
-browser's shutdown are never cut short: each that outlasts thirty seconds is
+browser's shutdown are never cut short, and the runtime finishes a release its caller was cancelled out of: each that outlasts thirty seconds is
 logged as stalled, and the profile stays reserved, its browser counted against
 capacity, until the browser has stopped (ADR-0387). A close, release or
 revocation still waiting after twenty-five seconds is answered `503
@@ -688,7 +688,7 @@ lease answers to at most 32 names, all kept for reporting a failed save, and a
 worker reports a release it gives up on after two hours unanswered as not
 saved. A browser that has not started in sixty seconds is stopped and its
 acquisition fails as retryable (ADR-0387). The service owns the shutdown of a
-browser that published no lease, so a cancelled acquisition never cuts it
+browser that published no lease or sign-in, so a cancelled acquisition or sign-in start never cuts it
 short, and revocation waits for it. The orchestration caller can never upload,
 download, or name a filesystem path for profile material.
 
