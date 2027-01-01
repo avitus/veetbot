@@ -849,13 +849,20 @@ export UV_CACHE_DIR="$SHARED_DIR/uv-cache"
 # never cache bytecode at run time. Compile it here, dependencies and the
 # editable project alike, or every service start and every MCP server spawn
 # recompiles its imports from source.
-uv sync --frozen --no-dev --compile-bytecode
-"$STAGE/.venv/bin/python" -m compileall -q src
-docker build -f deploy/postgres.Dockerfile -t veetbot-postgres:16-alpine-vector0.8.7 .
-docker build -f execution/sandbox.Dockerfile -t "$RELEASE_IMAGE" .
-docker build -f execution/cockpit-builder.Dockerfile -t "$BUILDER_RELEASE_IMAGE" .
-docker build -f execution/code-sandbox.Dockerfile -t "$CODE_SANDBOX_RELEASE_IMAGE" .
-docker build -f deploy/browser-profile-service.Dockerfile -t "$PROFILE_RELEASE_IMAGE" .
+uv sync --frozen --no-dev --compile-bytecode || fail \
+  "could not install the release's locked dependencies"
+"$STAGE/.venv/bin/python" -m compileall -q src || fail \
+  "could not compile the release's bytecode"
+docker build -f deploy/postgres.Dockerfile -t veetbot-postgres:16-alpine-vector0.8.7 . || fail \
+  "could not build the PostgreSQL image"
+docker build -f execution/sandbox.Dockerfile -t "$RELEASE_IMAGE" . || fail \
+  "could not build the sandbox image"
+docker build -f execution/cockpit-builder.Dockerfile -t "$BUILDER_RELEASE_IMAGE" . || fail \
+  "could not build the Cockpit builder image"
+docker build -f execution/code-sandbox.Dockerfile -t "$CODE_SANDBOX_RELEASE_IMAGE" . || fail \
+  "could not build the code sandbox image"
+docker build -f deploy/browser-profile-service.Dockerfile -t "$PROFILE_RELEASE_IMAGE" . || fail \
+  "could not build the browser profile service image"
 # The Cockpit builder canary: a reference widget must build under gVisor with
 # no network, a read-only root, no credentials and the sandbox's flags, or the
 # release stops here (docs/plan/cockpit.md, gate 3).
@@ -879,8 +886,12 @@ COCKPIT_RUNTIME_DIR="${AGENT_ARTIFACT_ROOT:-/var/lib/veetbot/artifacts}/cockpit-
 COCKPIT_RUNTIME_STAGE="$STAGE/.cockpit-runtime"
 runtime_container="$(docker create "$BUILDER_RELEASE_IMAGE")" || fail \
   "could not open the Cockpit builder image to export its runtime"
-docker cp "$runtime_container:/opt/cockpit/dist/runtime/." "$COCKPIT_RUNTIME_STAGE" || fail \
-  "could not copy the Cockpit runtime out of the builder image"
+# The container exists only to be copied from. Left behind, it would pin this
+# release's builder image against every later image retention pass.
+if ! docker cp "$runtime_container:/opt/cockpit/dist/runtime/." "$COCKPIT_RUNTIME_STAGE"; then
+  docker rm "$runtime_container" >/dev/null || true
+  fail "could not copy the Cockpit runtime out of the builder image"
+fi
 docker rm "$runtime_container" >/dev/null || true
 [[ -f "$COCKPIT_RUNTIME_STAGE/manifest.json" ]] || fail \
   "the Cockpit builder image holds no runtime manifest"
