@@ -2394,9 +2394,9 @@ evidence that the surface is the same one.
    classification for both, which is safe and coarse. Per-tool overrides in
    `mcp_servers` are an obvious extension; they are deferred because the
    configuration surface is a place to be slow.
-5. **Device tools are a reserved seam here.** The transport, attach
-   handshake, and offline behaviour belong with the cross-device work;
-   [device-channel-and-sms.md](device-channel-and-sms.md) now designs them.
+5. **Device tools are a reserved seam, not a design.** The transport, attach
+   handshake, and offline behaviour belong with the cross-device work, which
+   [device-channel-and-sms.md](device-channel-and-sms.md) now designs.
 6. **Six authentication schemes, and no mutual TLS.** A server that
    authenticates its client with a certificate is a real deployment, and the
    reason it is absent is that a client certificate is a property of the
