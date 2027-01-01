@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 from uuid import UUID
 
+import pytest
 from hypothesis import given, settings
 from hypothesis import strategies as st
 
@@ -63,6 +64,30 @@ def test_a_partial_capture_reads_as_utf8_with_invalid_bytes_replaced() -> None:
     text = capture_text(raw)
     assert text.startswith('[{"kind":"text","text":"雪')
     assert text.endswith("\ufffd")
+
+
+def test_a_literal_capture_is_its_own_text_even_when_it_looks_like_tool_output() -> None:
+    """ADR-0294: a downloaded JSON array is a file, never serialized parts."""
+    raw = content_bytes([TextPart(text="First"), TextPart(text="Second")])
+
+    assert capture_text(raw) == "First\n\nSecond"
+    assert capture_text(raw, literal=True) == raw.decode()
+    assert capture_text(b"\xffscore\n", literal=True) == "\ufffdscore\n"
+
+
+def test_json_that_is_not_a_list_of_parts_reads_as_written() -> None:
+    assert capture_text(b'{"kind":"text","text":"whole"}') == '{"kind":"text","text":"whole"}'
+    # Entries that are not text parts add nothing.
+    assert capture_text(b'[{"kind":"text","text":7},"loose",{"kind":"text","text":"kept"}]') == (
+        "kept"
+    )
+
+
+def test_a_lone_surrogate_in_a_captured_part_becomes_encodable_text() -> None:
+    text = capture_text(b'[{"kind":"text","text":"a\\ud800b"}]')
+
+    assert (text[0], text[-1], len(text)) == ("a", "b", 3)
+    assert _sections(text).section_text(1).encode("utf-8")
 
 
 def test_sections_fit_the_section_ceiling_for_escape_heavy_text() -> None:
@@ -139,6 +164,25 @@ def test_find_folds_characters_whose_case_folding_is_longer() -> None:
     result = sections.find("strasse", from_section=1)
     assert result.total == 2
     assert result.matches[0].snippet == "Die Straße ist lang. STRASSE"
+
+
+def test_an_empty_needle_matches_nothing() -> None:
+    assert _sections("one\ntwo\n").find("", from_section=1).total == 0
+
+
+def test_a_section_outside_the_capture_is_an_index_error() -> None:
+    sections = _sections("one\ntwo\n")
+    for number in (0, 2):
+        with pytest.raises(IndexError):
+            sections.body(number)
+        with pytest.raises(IndexError):
+            sections.find("one", from_section=number)
+
+
+def test_a_search_result_with_no_match_says_so_in_one_line() -> None:
+    assert _sections("one\ntwo\n").find_text("three", from_section=1) == (
+        f'artifact:{ARTIFACT}, 1 sections, from web.fetch: 0 matches for "three" from section 1.'
+    )
 
 
 def test_find_patterns_are_literal_text() -> None:

@@ -10,6 +10,7 @@ the two numbers.
 from __future__ import annotations
 
 import json
+from dataclasses import replace
 from typing import Any, cast
 
 import pytest
@@ -24,12 +25,12 @@ from agent_core.domain.messages import (
     TextPart,
 )
 from agent_core.domain.policies import IdempotencyClass, SideEffectClass, TrustLevel
-from agent_core.domain.tools import ToolInvocationStatus, ToolResult
+from agent_core.domain.tools import ToolFailureKind, ToolInvocationStatus, ToolResult
 from agent_core.tools.registry import RegisteredTool, StaticToolRegistry
 from agent_core.tools.web_fetch_json import WebFetchJsonTool
 from tests.contract.support import tool_context
 from tests.unit.test_config import base_environment
-from tests.unit.test_web_tools import FakeWebProvider
+from tests.unit.test_web_tools import FailingWebProvider, FakeWebProvider, HangingWebProvider
 
 COMPARE = {
     "status": "ahead",
@@ -165,6 +166,68 @@ async def test_a_private_url_is_refused_before_the_provider() -> None:
     assert result.failure is not None
     assert result.failure.reason_code == "tool.web.url_disallowed"
     assert provider.fetches == []
+
+
+@pytest.mark.parametrize("fields", [None, "ahead_by", ["ahead_by", 7]])
+async def test_fields_that_are_not_a_list_of_paths_are_refused_before_the_provider(
+    fields: object,
+) -> None:
+    provider = FakeWebProvider(page_content="{}")
+    result = await WebFetchJsonTool(provider).execute(
+        {"url": "https://api.github.com/repos/o/r", "fields": fields}, tool_context()
+    )
+
+    assert result.failure is not None
+    assert result.failure.kind is ToolFailureKind.INVALID_ARGUMENTS
+    assert result.failure.reason_code == "tool.arguments_invalid"
+    assert provider.fetches == []
+
+
+@pytest.mark.parametrize(
+    ("reason_code", "retryable", "kind"),
+    [
+        ("tool.web.auth_failed", False, ToolFailureKind.PERMISSION),
+        ("tool.web.provider_unavailable", True, ToolFailureKind.TRANSPORT),
+        ("tool.web.quota_exceeded", False, ToolFailureKind.UPSTREAM_ERROR),
+    ],
+)
+async def test_a_provider_failure_keeps_its_kind_and_names_the_provider(
+    reason_code: str, retryable: bool, kind: ToolFailureKind
+) -> None:
+    provider = FailingWebProvider(reason_code=reason_code, retryable=retryable)
+
+    result = await WebFetchJsonTool(provider).execute(
+        {"url": "https://api.github.com/repos/o/r", "fields": ["name"]}, tool_context()
+    )
+
+    assert not result.ok
+    assert result.failure is not None
+    assert (result.failure.kind, result.failure.reason_code) == (kind, reason_code)
+    assert result.failure.retryable is retryable
+    assert result.structured == {"provider": "fake-web"}
+    assert result.output_trust is TrustLevel.EXTERNAL_UNTRUSTED
+
+
+async def test_its_deadline_is_a_retryable_outage_of_the_selected_provider() -> None:
+    context = replace(tool_context(), timeout_seconds=0.01)
+
+    result = await WebFetchJsonTool(HangingWebProvider()).execute(
+        {"url": "https://api.github.com/repos/o/r", "fields": ["name"]}, context
+    )
+
+    assert result.failure is not None
+    assert result.failure.kind is ToolFailureKind.TRANSPORT
+    assert result.failure.reason_code == "tool.web.provider_unavailable"
+    assert result.failure.retryable is True
+    assert result.structured == {"provider": "hanging-web"}
+
+
+async def test_an_invalid_document_names_the_provider_that_served_it() -> None:
+    result = await _fetch("# A rendered page", ["ahead_by"])
+
+    assert result.failure is not None
+    assert result.failure.kind is ToolFailureKind.UPSTREAM_ERROR
+    assert result.structured == {"provider": "fake-web"}
 
 
 async def test_the_default_agent_defers_it_and_policy_allows_it() -> None:

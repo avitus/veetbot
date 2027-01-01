@@ -31,9 +31,12 @@ from agent_core.domain.browser_task_grants import (
     BrowserTaskGrantEndReason,
     BrowserTaskGrantOffer,
     BrowserTaskGrantScope,
+    BrowserTaskGrantStatus,
+    BrowserTaskGrantView,
     TaskGrantNotCovered,
     parse_task_grant_scopes,
     task_grant_id_for_approval,
+    task_grant_status,
 )
 from agent_core.domain.policies import AuthorizationTurn, StandingAuthorization, TrustLevel
 from tests.contract.support import NOW
@@ -267,6 +270,80 @@ def test_grant_window_caps_and_end_pairing_are_validated() -> None:
             continue
         accepted.append(name)
     assert accepted == []
+
+
+EXPIRY = NOW + timedelta(minutes=30)
+ENDED = {"ended_at": NOW + timedelta(minutes=1)}
+
+
+@pytest.mark.parametrize(
+    ("changes", "at", "expected"),
+    [
+        ({}, NOW, BrowserTaskGrantStatus.ACTIVE),
+        ({}, EXPIRY - timedelta(microseconds=1), BrowserTaskGrantStatus.ACTIVE),
+        # The window is closed at its last instant, before any sweep records it.
+        ({}, EXPIRY, BrowserTaskGrantStatus.EXPIRED),
+        ({"actions_used": 199}, NOW, BrowserTaskGrantStatus.ACTIVE),
+        ({"actions_used": 200}, NOW, BrowserTaskGrantStatus.EXHAUSTED),
+        ({"max_actions": 2, "actions_used": 2}, NOW, BrowserTaskGrantStatus.EXHAUSTED),
+        ({"actions_used": 200}, EXPIRY, BrowserTaskGrantStatus.EXPIRED),
+        # A recorded end is the status, whatever the clock or the counters say.
+        (
+            {**ENDED, "revoked_at": NOW, "end_reason": BrowserTaskGrantEndReason.REVOKED},
+            EXPIRY,
+            BrowserTaskGrantStatus.REVOKED,
+        ),
+        (
+            {**ENDED, "end_reason": BrowserTaskGrantEndReason.EXHAUSTED},
+            EXPIRY,
+            BrowserTaskGrantStatus.EXHAUSTED,
+        ),
+        (
+            {**ENDED, "end_reason": BrowserTaskGrantEndReason.EXPIRED, "actions_used": 200},
+            NOW,
+            BrowserTaskGrantStatus.EXPIRED,
+        ),
+    ],
+)
+def test_a_grants_status_is_its_recorded_end_then_its_window_then_its_uses(
+    changes: dict[str, Any], at: datetime, expected: BrowserTaskGrantStatus
+) -> None:
+    subject = grant(**changes)
+
+    assert task_grant_status(subject, now=at) is expected
+    assert BrowserTaskGrantView.from_grant(subject, now=at).status is expected
+
+
+@pytest.mark.parametrize(
+    "reason",
+    [
+        BrowserTaskGrantEndReason.SUPERSEDED,
+        BrowserTaskGrantEndReason.PROFILE_CHANGED,
+        BrowserTaskGrantEndReason.PROFILE_REVOKED,
+        BrowserTaskGrantEndReason.POLICY_CHANGED,
+        BrowserTaskGrantEndReason.AGENT_CHANGED,
+        BrowserTaskGrantEndReason.SCOPE_REMOVED,
+    ],
+)
+def test_every_other_end_reads_as_ended_and_keeps_its_reason(
+    reason: BrowserTaskGrantEndReason,
+) -> None:
+    view = BrowserTaskGrantView.from_grant(grant(**ENDED, end_reason=reason), now=NOW)
+
+    assert (view.status, view.end_reason) == (BrowserTaskGrantStatus.ENDED, reason)
+
+
+def test_a_view_carries_the_scope_and_counters_but_no_owner_or_pins() -> None:
+    used = grant(actions_used=3, typed_characters=41, last_used_at=NOW + timedelta(seconds=9))
+
+    view = BrowserTaskGrantView.from_grant(used, now=NOW).model_dump(mode="json")
+
+    assert (view["origin"], view["path_prefix"]) == (ORIGIN, "/lesson")
+    assert (view["actions_used"], view["typed_characters"]) == (3, 41)
+    assert (view["max_actions"], view["max_typed_characters"]) == (200, 4096)
+    assert view["action_kinds"] == [kind.value for kind in TASK_GRANT_ACTION_KINDS]
+    assert not {"tenant_id", "principal_id", "profile_generation", "agent_version"} & set(view)
+    assert "policy_version" not in view and "revoked_at" not in view
 
 
 def test_task_grant_id_is_derived_from_the_approval() -> None:
