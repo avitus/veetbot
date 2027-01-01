@@ -1,26 +1,29 @@
-"""Owner model-settings store contract (ADR-0119)."""
+"""Owner model-settings store contract (ADR-0119).
 
+The in-memory adapter runs here; the PostgreSQL adapter runs the same
+functions in ``tests/integration/test_repository_contracts_postgres.py``.
+"""
+
+from collections.abc import Awaitable, Callable
 from datetime import timedelta
 
 import pytest
 
 from agent_core.adapters.persistence.memory import InMemoryModelSettingsStore
+from agent_core.domain.agents import Principal
 from agent_core.domain.errors import ConflictError
 from agent_core.domain.messages import ReasoningEffort
 from agent_core.domain.model_settings import ModelChoice, ModelSettings
 from agent_core.ports.model_settings import ModelSettingsStore
-from tests.contract.support import NOW, PRINCIPAL_ID, TENANT, principal
+from tests.contract.support import NOW, principal
+
+type Contract = Callable[[ModelSettingsStore, Principal], Awaitable[None]]
 
 
-def settings(
-    *,
-    version: int = 1,
-    chat_policy: str = "astra",
-    principal_id: str = PRINCIPAL_ID,
-) -> ModelSettings:
+def settings(owner: Principal, *, version: int = 1, chat_policy: str = "astra") -> ModelSettings:
     return ModelSettings(
-        tenant_id=TENANT,
-        principal_id=principal_id,
+        tenant_id=owner.tenant_id,
+        principal_id=owner.principal_id,
         version=version,
         chat=ModelChoice(model_policy=chat_policy, reasoning_effort=ReasoningEffort.HIGH),
         memory=ModelChoice(model_policy="balanced", reasoning_effort=None),
@@ -28,43 +31,55 @@ def settings(
     )
 
 
-def subjects() -> list[ModelSettingsStore]:
-    return [InMemoryModelSettingsStore()]
-
-
-@pytest.mark.parametrize("store", subjects())
-async def test_unsaved_settings_read_as_absent_and_the_head_wins(
-    store: ModelSettingsStore,
+async def assert_unsaved_settings_read_as_absent_and_the_head_wins(
+    store: ModelSettingsStore, owner: Principal
 ) -> None:
-    assert await store.current(principal()) is None
+    assert await store.current(owner) is None
 
-    await store.append_version(settings(version=1), expected_version=0)
-    await store.append_version(settings(version=2, chat_policy="fable"), expected_version=1)
+    await store.append_version(settings(owner, version=1), expected_version=0)
+    await store.append_version(settings(owner, version=2, chat_policy="fable"), expected_version=1)
 
-    head = await store.current(principal())
-    assert head is not None
-    assert (head.version, head.chat.model_policy) == (2, "fable")
+    assert await store.current(owner) == settings(owner, version=2, chat_policy="fable")
 
 
-@pytest.mark.parametrize("store", subjects())
-async def test_a_write_must_name_the_current_head(store: ModelSettingsStore) -> None:
-    await store.append_version(settings(version=1), expected_version=0)
+async def assert_a_write_must_name_the_current_head(
+    store: ModelSettingsStore, owner: Principal
+) -> None:
+    first = settings(owner, version=1)
+    await store.append_version(first, expected_version=0)
 
     with pytest.raises(ConflictError):
-        await store.append_version(settings(version=2), expected_version=0)
+        await store.append_version(settings(owner, version=2), expected_version=0)
     with pytest.raises(ConflictError):
-        await store.append_version(settings(version=3), expected_version=1)
+        await store.append_version(settings(owner, version=3), expected_version=1)
+    # A refused write leaves the head where it was.
+    assert await store.current(owner) == first
 
 
-@pytest.mark.parametrize("store", subjects())
-async def test_settings_never_cross_principals(store: ModelSettingsStore) -> None:
-    await store.append_version(settings(version=1), expected_version=0)
+async def assert_settings_never_cross_principals(
+    store: ModelSettingsStore, owner: Principal
+) -> None:
+    await store.append_version(settings(owner, version=1), expected_version=0)
 
-    other = principal().model_copy(update={"principal_id": "other"})
+    other = owner.model_copy(update={"principal_id": f"{owner.principal_id}-other"})
     assert await store.current(other) is None
-    await store.append_version(settings(version=1, principal_id="other"), expected_version=0)
-    mine = await store.current(principal())
-    assert mine is not None and mine.principal_id == PRINCIPAL_ID
+    await store.append_version(settings(other, version=1, chat_policy="fable"), expected_version=0)
+    assert await store.current(owner) == settings(owner, version=1)
+    assert await store.current(other) == settings(other, version=1, chat_policy="fable")
+
+
+CONTRACTS: tuple[Contract, ...] = (
+    assert_unsaved_settings_read_as_absent_and_the_head_wins,
+    assert_a_write_must_name_the_current_head,
+    assert_settings_never_cross_principals,
+)
+
+
+@pytest.mark.parametrize(
+    "contract", CONTRACTS, ids=lambda contract: contract.__name__.removeprefix("assert_")
+)
+async def test_in_memory_model_settings_store(contract: Contract) -> None:
+    await contract(InMemoryModelSettingsStore(), principal())
 
 
 def test_a_choice_rejects_a_malformed_policy_name() -> None:

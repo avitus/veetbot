@@ -7,6 +7,7 @@ from pathlib import Path
 import yaml
 
 from scripts.gate_registry import (
+    DECLARING_SPECS,
     GATE_ID,
     _check_resolves,
     gate_table_arithmetic_errors,
@@ -17,10 +18,23 @@ from scripts.gate_registry import (
 )
 
 ROOT = Path(__file__).resolve().parents[2]
+# The verified gate ceiling when these checks last moved (docs/status/milestones.md).
+# The ceiling in force is project state's; it may pass this floor, never fall below it.
+VERIFIED_CEILING_FLOOR = 14
+GATES_THROUGH_FLOOR = 290
+
+
+def _verified_ceiling() -> int:
+    state = yaml.safe_load(
+        (ROOT / "docs" / "status" / "project-state.yaml").read_text(encoding="utf-8")
+    )
+    ceiling = state["project"]["current_milestone"]
+    assert isinstance(ceiling, int) and ceiling >= VERIFIED_CEILING_FLOOR
+    return ceiling
 
 
 def test_registry_complete() -> None:
-    assert registry_errors(ROOT, current_milestone=11) == []
+    assert registry_errors(ROOT, current_milestone=_verified_ceiling()) == []
 
 
 def test_nested_pytest_method_selector_resolves(tmp_path: Path) -> None:
@@ -38,43 +52,23 @@ def test_nested_pytest_method_selector_resolves(tmp_path: Path) -> None:
 def test_no_stale_active_gate() -> None:
     entries, errors = load_registry(ROOT)
     assert errors == []
-    active = [entry for entry in entries if entry.milestone <= 11]
-    assert len(active) == 228
+    active = [entry for entry in entries if entry.milestone <= _verified_ceiling()]
+    assert len(active) >= GATES_THROUGH_FLOOR
+    assert (
+        len([entry for entry in active if entry.milestone <= VERIFIED_CEILING_FLOOR])
+        == GATES_THROUGH_FLOOR
+    )
     assert all(entry.check != "tests/gates/pending.py::pending_gate" for entry in active)
     assert all(not entry.optional for entry in active)
 
 
 def test_milestone_tokens_present() -> None:
-    for filename in (
-        "runtime-loop.md",
-        "tool-system.md",
-        "builtin-tools.md",
-        "model-gateway.md",
-        "policy-and-approvals.md",
-        "event-log-and-persistence.md",
-        "context-engine.md",
-        "memory-formation-and-consolidation.md",
-        "memory-retrieval-and-ranking.md",
-        "evaluation-harness.md",
-        "http-api-and-streaming.md",
-        "sandbox-isolation.md",
-        "skills.md",
-        "knowledge-documents.md",
-        "web-access.md",
-        "browser-automation.md",
-        "scheduling.md",
-        "notifications-and-devices.md",
-        "subagents-and-delegation.md",
-        "inbound-surfaces.md",
-        "operational-hardening.md",
-        "memory-evaluation-and-lifecycle.md",
-        "memory-read-api-and-browser.md",
-        "email-integration.md",
-        "milestone-map.md",
-    ):
+    # Every specification that declares gates, not a list kept beside the registry's.
+    assert len(DECLARING_SPECS) >= 39
+    for filename in DECLARING_SPECS:
         items = hard_gate_items(ROOT / "docs" / "plan" / filename)
-        assert items
-        assert all(len(re.findall(r"\*\*M\d+\.\*\*", item)) == 1 for item in items)
+        assert items, filename
+        assert all(len(re.findall(r"\*\*M\d+\.\*\*", item)) == 1 for item in items), filename
 
 
 def test_map_bijection() -> None:
