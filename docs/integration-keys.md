@@ -2,7 +2,8 @@
 
 The ADR-0275 MVP stores owner-entered keys in PostgreSQL, encrypted with a
 separate host-held AES-256-GCM key. It adds no production Doppler dependency.
-It is off by default; this implementation does not enable production use.
+It is off by default. Production activation was authorized on 2026-10-31;
+enabling it on the trusted roles is not yet recorded.
 
 ## In the app
 
@@ -44,8 +45,8 @@ synthetic restore. No migration or startup generates a master key.
    `AGENT_INTEGRATION_SECRETS_ENABLED=1`. Leave the flag off in the shared
    environment. Do not place the key bytes or its path in that shared file.
 4. Install `deploy/systemd/integration-secrets.conf` as a systemd drop-in for
-   `veetbot-api.service`. After the separate jobs activation requirements are
-   satisfied, also install it for the interactive and async run workers
+   `veetbot-api.service`. Where jobs are enabled ([jobs.md](jobs.md)), also
+   install it for the interactive and async run workers
    (`veetbot-worker.service`, `veetbot-async-worker.service`). Legacy deployments
    must identify each trusted role that actually executes jobs before enabling
    the consumer. Do not install it on maintenance, schedule, notify, surface,
@@ -86,9 +87,9 @@ URL-encoded, Base64-encoded or Base64url-encoded, including errors and object
 keys. Arbitrary transformations by a malicious provider are outside that
 bounded check: the chosen destination is trusted with its own key.
 
-Keep jobs disabled until ADR-0268's outstanding activation requirements have
-separate evidence. Local secret-store tests do not satisfy those broader gates
-or constitute a live provider smoke test.
+Jobs were activated in production on 2026-10-30 (ADR-0268); their production
+acceptance is still open. Local secret-store tests do not satisfy that
+acceptance or constitute a live provider smoke test.
 
 ## Backup, restore and loss
 
