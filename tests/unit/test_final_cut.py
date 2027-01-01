@@ -1078,3 +1078,68 @@ def test_waiting_delivery_leaves_media_slot_available(
     monkeypatch.setattr(stability, "analysis_idle", wait_for_analysis)
     assert dispatch(editor, request, picker, media_lock=slot)["status"] == "editor_busy"
     assert not (work / "import-requested").exists()
+
+
+@pytest.mark.parametrize("damage", ["edited", "unverified", "missing"])
+def test_a_preview_that_no_longer_matches_its_verification_is_not_delivered(
+    prepared_delivery: tuple[Editor, str, str, Path, Path],
+    monkeypatch: pytest.MonkeyPatch,
+    damage: str,
+) -> None:
+    """ADR-0359: delivery checks the digest of the render the owner approved."""
+    import subprocess
+    from unittest.mock import Mock
+
+    editor, grant, version, work, _ = prepared_delivery
+    launch = Mock()
+    monkeypatch.setattr(subprocess, "Popen", launch)
+    if damage == "edited":
+        (work / "preview.mp4").write_bytes(b"another render")
+    elif damage == "unverified":
+        (work / "verified.json").unlink()
+    else:
+        (work / "preview.mp4").unlink()
+
+    with pytest.raises(ValueError, match="approved preview changed"):
+        editor.deliver(grant, version)
+
+    assert not (work / "movie.mp4").exists()
+    assert not (work / "import-requested").exists()
+    launch.assert_not_called()
+
+
+def test_a_movie_that_is_not_the_approved_render_is_never_handed_to_final_cut(
+    prepared_delivery: tuple[Editor, str, str, Path, Path], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The delivered movie is a hard link to the approved bytes, never a second copy."""
+    import subprocess
+    from unittest.mock import Mock
+
+    editor, grant, version, work, _ = prepared_delivery
+    launch = Mock()
+    monkeypatch.setattr(subprocess, "Popen", launch)
+    (work / "movie.mp4").write_bytes((work / "preview.mp4").read_bytes())
+
+    with pytest.raises(ValueError, match="delivered file changed on disk"):
+        editor.deliver(grant, version)
+
+    assert not (work / "import-requested").exists()
+    launch.assert_not_called()
+
+
+def test_delivery_never_imports_over_a_library_that_already_exists(
+    prepared_delivery: tuple[Editor, str, str, Path, Path], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import subprocess
+    from unittest.mock import Mock
+
+    editor, grant, version, work, _ = prepared_delivery
+    launch = Mock()
+    monkeypatch.setattr(subprocess, "Popen", launch)
+    (work / "Reel.fcpbundle").mkdir()
+
+    with pytest.raises(ValueError, match="library already exists"):
+        editor.deliver(grant, version)
+
+    assert not (work / "import-requested").exists()
+    launch.assert_not_called()

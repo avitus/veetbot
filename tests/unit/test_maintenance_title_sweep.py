@@ -79,17 +79,18 @@ async def test_a_failing_email_check_leaves_the_round_standing(
     async def failing() -> int:
         raise RuntimeError("mail down")
 
-    async def titles() -> int:
-        later.append("titles")
+    async def memory() -> int:
+        later.append("memory")
         return 0
 
     worker = MaintenanceWorker(
         uow_factory=uow_factory,
         clock=clock,
         sweep_email_check=failing,
-        sweep_conversation_titles=titles,
+        sweep_memory=memory,
     )
     await worker.run_once()
 
-    assert later == ["titles"]
+    # Memory expiry runs after the email check in the same round.
+    assert later == ["memory"]
     assert "email arrival check failed" in caplog.text

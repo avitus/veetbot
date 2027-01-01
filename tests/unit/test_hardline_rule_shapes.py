@@ -74,6 +74,10 @@ def test_the_protected_path_rule_governs_only_its_declared_side_effects() -> Non
         ("http://169.254.169.254/latest/meta-data", True),
         ("169.254.170.2", True),
         ("http://[fe80::1]/", True),
+        # sandbox-isolation.md: an IPv4-mapped address is checked as its IPv4 address.
+        ("http://[::ffff:169.254.169.254]/latest/meta-data", True),
+        ("::ffff:169.254.170.2", True),
+        ("http://[::ffff:10.0.0.1]/", False),
         ("https://10.0.0.1/", False),
         ("https://example.com/", False),
     ],

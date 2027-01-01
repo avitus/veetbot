@@ -68,10 +68,14 @@ def hardline_matches(rule: HardlineRule, action: ProposedAction) -> bool:
         for value in values:
             host = urlparse(value).hostname or value
             try:
-                if any(ipaddress.ip_address(host) in network for network in networks):
-                    return True
+                address = ipaddress.ip_address(host)
             except ValueError:
                 continue
+            # An IPv4-mapped address reaches its IPv4 host, so it is checked as one.
+            if isinstance(address, ipaddress.IPv6Address) and address.ipv4_mapped is not None:
+                address = address.ipv4_mapped
+            if any(address in network for network in networks):
+                return True
         return False
     if rule.kind is HardlineRuleKind.TRUST_FLOW:
         credential_shape = re.compile(
