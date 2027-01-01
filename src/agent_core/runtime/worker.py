@@ -6,7 +6,7 @@ import asyncio
 import logging
 from collections.abc import Awaitable, Callable, Coroutine, Sequence
 from datetime import datetime, timedelta
-from time import monotonic, perf_counter
+from time import perf_counter
 from typing import Any
 from uuid import UUID
 
@@ -158,7 +158,7 @@ class DurableWorker:
 
     async def run_once(self) -> bool:
         # Read before the claim commits, so this view of the lease never outlasts the row's.
-        renewed_at = monotonic()
+        renewed_at = self._clock.now()
         missed_heartbeats = 0
         claimed = await self.claim()
         if claimed is None:
@@ -189,7 +189,7 @@ class DurableWorker:
                     sleeper.cancel()
                     await asyncio.gather(sleeper, return_exceptions=True)
                     break
-                attempted_at = monotonic()
+                attempted_at = self._clock.now()
                 try:
                     async with self._uow_factory() as uow:
                         if uow.queue is None:
@@ -205,7 +205,7 @@ class DurableWorker:
                     missed_heartbeats += 1
                     if (
                         missed_heartbeats > self._missed_heartbeats_allowed
-                        or monotonic() - renewed_at >= self._lease_seconds
+                        or (self._clock.now() - renewed_at).total_seconds() >= self._lease_seconds
                     ):
                         raise
                     logger.warning(
