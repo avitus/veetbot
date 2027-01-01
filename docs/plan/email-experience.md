@@ -1753,7 +1753,11 @@ The existing maintenance worker performs mailbox-wide body retention, at most
 once an hour. It scans in pages of at most 100 records outside the mutation
 lock, then re-reads each expired candidate in a separate short locked
 transaction before erasing it. Draft-history deletion also rechecks the current
-parent draft's retention state. Request paths never run this sweep. Instead,
+parent draft's retention state. A record the sweep cannot read or erase is put
+off alone, logged as `email_cache_retention_deferred` with its kind and error
+class only, and the sweep goes on to the records behind it; an empty check that
+cannot be removed is put off the same way (`email_empty_check_removal_deferred`).
+Request paths never run this sweep. Instead,
 every reader of cached content enforces the thirty-day rule on what it reads:
 point reads of a thread or draft, the refresh task's selection of mail to fetch
 again or assess, and an import's comparison with its cached copy. A delayed

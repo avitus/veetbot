@@ -353,7 +353,17 @@ class PeopleErasureService:
                 and receipt.state == "cleanup_pending"
                 and receipt.parent_id is None
             ):
-                await self._advance(principal, receipt.id, ceiling=Sensitivity.RESTRICTED)
+                try:
+                    await self._advance(principal, receipt.id, ceiling=Sensitivity.RESTRICTED)
+                except Exception as exc:
+                    # Pending receipts are read in the same order every pass, so one
+                    # that cannot advance must not hold back the erasures behind it.
+                    # It stays `cleanup_pending` and the next pass tries it again.
+                    logging.getLogger(__name__).warning(
+                        "people_erasure_resume_failed",
+                        extra={"receipt_id": str(receipt.id), "error_class": type(exc).__name__},
+                    )
+                    continue
                 count += 1
         return count
 

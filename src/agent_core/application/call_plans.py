@@ -4,8 +4,9 @@ from __future__ import annotations
 
 import logging
 from collections.abc import Awaitable, Callable
-from datetime import datetime, timedelta
+from datetime import datetime
 
+from agent_core.application.calling import CALL_IN_FLIGHT, call_dispatches, call_ended_at
 from agent_core.domain.agents import Principal
 from agent_core.domain.call_plans import (
     CALL_PLAN_STEP_EVENT,
@@ -33,8 +34,6 @@ from agent_core.ports.persistence import RepositoryUnitOfWork, UnitOfWorkFactory
 logger = logging.getLogger(__name__)
 
 _PAGE = 100
-# Dispatch statuses while a call may still be ringing, connected or unreconciled.
-_IN_FLIGHT = frozenset({"uncertain", "accepted", "active"})
 _NOT_REACHED = {
     "no_answer": CallResult.NO_ANSWER,
     "busy": CallResult.BUSY,
@@ -70,8 +69,17 @@ class CallPlanSweep:
         waiting = await self._waiting_schedules()
         advanced = 0
         for schedule in waiting:
-            if await self._advance(schedule):
-                advanced += 1
+            try:
+                advanced += int(await self._advance(schedule))
+            except Exception as error:
+                # The waiting plans are read in the same order every pass, so one
+                # that cannot advance must not hold back the plans behind it. It
+                # stays waiting and the next pass tries it again. An exception can
+                # quote the plan's instruction, so the log names only its class.
+                logger.warning(
+                    "call_plan.advance_failed",
+                    extra={"schedule_id": str(schedule.id), "error_class": type(error).__name__},
+                )
         if advanced and self._wake_scheduler is not None:
             try:
                 await self._wake_scheduler()
@@ -123,7 +131,7 @@ class CallPlanSweep:
             )
             if not occurrences:
                 return False
-            dispatches = await _dispatches(uow, owner)
+            dispatches = await call_dispatches(uow.calls, owner)
             attempts = [
                 await self._attempt(uow, schedule, index, occurrence, dispatches)
                 for index, occurrence in enumerate(occurrences, start=1)
@@ -212,7 +220,7 @@ class CallPlanSweep:
         for row, status in zip(rows, statuses, strict=True):
             if status == "completed":
                 return CallResult.ANSWERED, await self._ended_at(uow, row)
-        if any(status in _IN_FLIGHT for status in statuses):
+        if any(status in CALL_IN_FLIGHT for status in statuses):
             return CallResult.PENDING, None
         for status in reversed(statuses):
             if status in _NOT_REACHED:
@@ -229,23 +237,4 @@ class CallPlanSweep:
             if isinstance(provider_id, str)
             else None
         )
-        if call is not None:
-            started = call.payload.get("created_at")
-            minutes = call.payload.get("duration_minutes")
-            if isinstance(started, str) and isinstance(minutes, int | float):
-                try:
-                    return datetime.fromisoformat(started) + timedelta(minutes=float(minutes))
-                except ValueError:
-                    pass
-        return dispatch.updated_at
-
-
-async def _dispatches(uow: RepositoryUnitOfWork, owner: Principal) -> list[CallRecord]:
-    rows: list[CallRecord] = []
-    after: str | None = None
-    while True:
-        page = await uow.calls.list(owner, "dispatch", after=after, limit=_PAGE)
-        rows.extend(page)
-        if len(page) < _PAGE:
-            return rows
-        after = page[-1].key
+        return call_ended_at(dispatch, call)
