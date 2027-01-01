@@ -124,7 +124,9 @@ async def test_completing_sends_the_code_and_brings_back_only_the_receipt(tmp_pa
         ("svp.credential_rejected", MCPGrantRejectedError),
         ("svp.response_invalid", MCPGrantRejectedError),
         ("svp.arguments_invalid", MCPGrantRejectedError),
+        ("svp.provider_rejected", MCPGrantRejectedError),
         ("svp.provider_unavailable", MCPServerUnavailableError),
+        ("svp.rate_limited", MCPServerUnavailableError),
         ("svp.credential_invalid", MCPServerUnavailableError),
         ("Traceback: private diagnostic", MCPServerUnavailableError),
     ],
@@ -150,9 +152,22 @@ async def test_a_failed_child_becomes_a_content_free_failure(
         " 'authorization_url': 'https://elsewhere.example/authorize?state=s'}))",
         "print(json.dumps({'client_id': 'c', 'authorization_server': SERVER,"
         " 'authorization_url': 'http://scalevp-mcp.com/authorize?state=s'}))",
+        "print(json.dumps({'client_id': 'c', 'authorization_server': SERVER,"
+        " 'authorization_url': 'https://scalevp-mcp.com/consent?state=s'}))",
+        "print(json.dumps({'client_id': 'c', 'authorization_server': SERVER,"
+        " 'authorization_url': 'https://scalevp-mcp.com:8443/authorize?state=s'}))",
         "print('x' * 70000)",
     ],
-    ids=["not-json", "not-an-object", "incomplete", "another-host", "plain-http", "oversized"],
+    ids=[
+        "not-json",
+        "not-an-object",
+        "incomplete",
+        "another-host",
+        "plain-http",
+        "another-path",
+        "another-port",
+        "oversized",
+    ],
 )
 async def test_an_answer_the_platform_cannot_trust_is_an_outage(
     tmp_path: Path, answer: str
@@ -231,6 +246,16 @@ async def test_a_completion_that_answers_without_its_receipt_is_an_outage(tmp_pa
     """The sweep will ask the bridge instead; the callback does not guess the time."""
     with pytest.raises(MCPServerUnavailableError):
         await _bridge(tmp_path, "print(json.dumps({'status': 'renewed'}))\n").complete(**COMPLETE)
+
+
+async def test_a_receipt_for_another_attempt_does_not_complete_this_one(tmp_path: Path) -> None:
+    """An earlier renewal's receipt says nothing about the code this callback carried."""
+    bridge = _bridge(
+        tmp_path, "print(json.dumps({'attempt': 'attempt-0', 'renewed_at': 1800000000.5}))\n"
+    )
+
+    with pytest.raises(MCPServerUnavailableError):
+        await bridge.complete(**COMPLETE)
 
 
 async def test_a_bridge_that_does_not_answer_is_stopped(tmp_path: Path) -> None:

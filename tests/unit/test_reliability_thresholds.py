@@ -5,6 +5,8 @@ import subprocess
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
+import pytest
+
 from agent_core.observability.reliability import (
     ReliabilityReport,
     ReliabilityThresholds,
@@ -37,6 +39,41 @@ def test_queue_and_internal_error_alarms_do_not_require_high_traffic() -> None:
         "queue_lag",
         "stale_leases",
     }
+
+
+@pytest.mark.parametrize(
+    ("fields", "signals"),
+    [
+        # Nine outcomes are below the ten needed before a rate means anything.
+        ({"failed": 9}, set()),
+        ({"failed": 10}, {"run_failure_rate"}),
+        ({"completed": 9, "failed": 1}, set()),
+        ({"completed": 81, "failed": 19}, set()),
+        ({"completed": 80, "failed": 20}, {"run_failure_rate"}),
+        ({"internal_errors": 2}, set()),
+        ({"oldest_ready_queue_seconds": 119.9}, set()),
+        ({"oldest_ready_queue_seconds": 120}, {"queue_lag"}),
+        # Recovered tool and model failures are reported but are not an alarm by themselves.
+        ({"completed": 50, "nonfatal_tool_failures": 40, "nonfatal_model_failures": 40}, set()),
+        ({"service_errors": {"api": 1}}, {"service_error"}),
+    ],
+)
+def test_each_alarm_fires_at_its_threshold_and_not_below(
+    fields: dict[str, object], signals: set[str]
+) -> None:
+    now = datetime(2026, 10, 14, tzinfo=UTC)
+    report = ReliabilityReport(since=now - timedelta(hours=1), until=now).model_copy(update=fields)
+    assert degraded_signals(report, ReliabilityThresholds()) == signals
+
+
+def test_an_operator_threshold_replaces_the_default() -> None:
+    now = datetime(2026, 10, 14, tzinfo=UTC)
+    report = ReliabilityReport(
+        since=now - timedelta(hours=1), until=now, completed=3, failed=1, internal_errors=1
+    )
+    assert degraded_signals(report, ReliabilityThresholds()) == frozenset()
+    strict = ReliabilityThresholds(minimum_outcomes=4, failure_rate=0.25, internal_errors=1)
+    assert degraded_signals(report, strict) == {"run_failure_rate", "internal_errors"}
 
 
 def test_monitor_script_is_inert_without_explicit_enablement(tmp_path: Path) -> None:
