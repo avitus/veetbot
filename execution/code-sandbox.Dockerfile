@@ -4,10 +4,10 @@
 # credentials. Each COPY names its source, because a release's build context also
 # holds .release.env and the virtual environment. The project itself is not
 # installed: a check imports the draft from its workspace, never a baked copy.
-FROM node:22.23.5-bookworm-slim@sha256:e9f565d32859f0cbfb52125eafe8be39390f24dac302dc3cdf566e8ba3ab21ee AS node_runtime
+FROM node:22.24.0-bookworm-slim@sha256:c88745c2d38bc82ba20d2bdfdb18423b1d2b8968dbcfc6dbae140044ed14b31e AS node_runtime
 RUN npm install --global --no-audit --no-fund npm@12.2.3 && npm cache clean --force
 
-FROM python:3.12-slim-bookworm@sha256:935c3c5b12357a7e10caa9c1e6ca5692344d97cf229832ef584be2cec9fc03df
+FROM python:3.12-slim-bookworm@sha256:632b142d1919e68b62ff253ce73cec78dc0ea7ae7809f096f50e36311ac3d0b2
 
 # tini reaps what a test run orphans, so the PID quota does not retain zombies.
 RUN apt-get update && apt-get install -y --no-install-recommends tini \

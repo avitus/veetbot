@@ -2,9 +2,9 @@
 # (ADR-0236). scripts/run_in_linux_container.sh builds it for linux/amd64, the
 # architecture of the sidecar and hosted CI, and mounts the checkout at run
 # time; nothing here is a release image.
-FROM node:22.23.5-bookworm-slim@sha256:e9f565d32859f0cbfb52125eafe8be39390f24dac302dc3cdf566e8ba3ab21ee AS node
+FROM node:22.24.0-bookworm-slim@sha256:c88745c2d38bc82ba20d2bdfdb18423b1d2b8968dbcfc6dbae140044ed14b31e AS node
 RUN npm install --global --no-audit --no-fund npm@12.2.3 && npm cache clean --force
-FROM python:3.12-slim@sha256:5e2bdb1b0d542d5039cffb8181c65930093949194a65c365dfb1b0fe13a4fa5b
+FROM python:3.12-slim@sha256:df5f432ededef71dda688441d1e57f631b2427541ac6cce5cf65da41745d3f76
 
 ENV PLAYWRIGHT_BROWSERS_PATH=/ms-playwright \
     UV_PROJECT_ENVIRONMENT=/opt/venv \
