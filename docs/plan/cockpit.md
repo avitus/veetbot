@@ -312,7 +312,7 @@ importer, release preflight or a developer's checkout. In order:
    - The slug matches the directory.
    - Files are on the allowlist and within the size caps.
    - The fixtures exist and satisfy the declared feed and settings schemas.
-   - No path is absolute, contains `..`, or is a symlink.
+   - No path is absolute, contains `..`, or is a symlink or other special file.
 2. **Imports and lint.**
    - Imports come only from `react` and the kit.
    - These references are rejected: `fetch`, `XMLHttpRequest`, `WebSocket`,
@@ -346,8 +346,8 @@ importer, release preflight or a developer's checkout. In order:
 5. **Typecheck and bundle.** `tsc --noEmit` runs against the kit's types, then
    `esbuild` produces the IIFE bundle, minified and content-hashed.
 6. **Render.** Each fixture renders through `react-dom/server` at every
-   declared size. A throw, an empty render or an output over the size limit
-   rejects the revision.
+   declared size. A throw of any value, a promise left rejected, an empty
+   render or an output over the size limit rejects the revision.
 7. **Preview** (check tool only, not on the commit path). Playwright WebKit
    renders the fixtures through the real host and realm, and the result is a
    PNG returned as an image reference part.

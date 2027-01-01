@@ -50,7 +50,7 @@ The application, documentation, and website artifacts receive the same release
 identity. The Nginx deployment validates and atomically promotes the website at
 `/opt/veetbot/shared/website/current`; configuration validation or reload
 failure restores both static-site pointers and the prior configuration. ADR-0084
-records the boundary and rationale.
+records the boundary and rationale. A missing page on the website or the documentation site is answered with that site's own `404.html` and a 404 status.
 
 ## Semantic-index database prerequisite
 
