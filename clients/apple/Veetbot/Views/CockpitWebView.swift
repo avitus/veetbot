@@ -134,13 +134,17 @@ final class CockpitWebController: NSObject, WKNavigationDelegate, WKUIDelegate, 
     /// Load the host document once its rule list is installed, then keep it current.
     func show(runtime: CockpitRuntime, allowed: Set<String>, message: JSONValue) {
         schemes.allowed = allowed
+        // SwiftUI calls this on every parent render. The host keeps the last
+        // board it was given and is sent it again whenever it reports ready, so
+        // an unchanged board is not serialized into the page a second time.
+        let changedMessage = pendingMessage != message
         pendingMessage = message
         let changedRuntime = self.runtime != runtime
         self.runtime = runtime
         if changedRuntime {
             hostReady = false
             Task { await self.installRulesThenLoad(runtime) }
-        } else if hostReady {
+        } else if hostReady, changedMessage {
             push(message)
         }
     }
