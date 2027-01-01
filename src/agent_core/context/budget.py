@@ -9,6 +9,17 @@ from agent_core.domain.errors import ContextOverflow
 from agent_core.domain.messages import ResolvedModel
 
 
+def _catalog_caps(classes: Mapping[str, object], name: str) -> tuple[int, int]:
+    raw = classes.get(name)
+    if raw is None:
+        return 0, 0
+    mapping = ContextBudgetAllocator._mapping(raw, f"classes.{name}")
+    return (
+        ContextBudgetAllocator._integer(mapping, "max_items"),
+        ContextBudgetAllocator._integer(mapping, "max_tokens"),
+    )
+
+
 def records_catalog_caps(classes: Mapping[str, object]) -> tuple[int, int]:
     """Read `classes.records_catalog` as (max_items, max_tokens).
 
@@ -16,14 +27,7 @@ def records_catalog_caps(classes: Mapping[str, object]) -> tuple[int, int]:
     overlay without the class yields (0, 0): no catalog is read or rendered.
     """
 
-    raw = classes.get("records_catalog")
-    if raw is None:
-        return 0, 0
-    mapping = ContextBudgetAllocator._mapping(raw, "classes.records_catalog")
-    return (
-        ContextBudgetAllocator._integer(mapping, "max_items"),
-        ContextBudgetAllocator._integer(mapping, "max_tokens"),
-    )
+    return _catalog_caps(classes, "records_catalog")
 
 
 def knowledge_catalog_caps(classes: Mapping[str, object]) -> tuple[int, int]:
@@ -33,14 +37,7 @@ def knowledge_catalog_caps(classes: Mapping[str, object]) -> tuple[int, int]:
     overlay without the class yields (0, 0): no catalog is read or rendered.
     """
 
-    raw = classes.get("knowledge_catalog")
-    if raw is None:
-        return 0, 0
-    mapping = ContextBudgetAllocator._mapping(raw, "classes.knowledge_catalog")
-    return (
-        ContextBudgetAllocator._integer(mapping, "max_items"),
-        ContextBudgetAllocator._integer(mapping, "max_tokens"),
-    )
+    return _catalog_caps(classes, "knowledge_catalog")
 
 
 class ContextBudgetAllocator:

@@ -1466,25 +1466,42 @@ class BudgetedContextBuilder:
             if isinstance(item, ToolResultItem) and index not in kept
         ]
         block = max(1, budget // TOOL_RESULT_TRUNCATION_BLOCKS)
-        truncated: set[int] = set()
-        truncated_tokens = 0
-        target_tokens: int | None = None
-        while indexes:
-            if target_tokens is None:
-                tool_items = [*definitions, *(result[index] for index in indexes)]
-                if self._estimator.estimate(tool_items, plan.model_id) <= budget:
-                    if truncated:
-                        target_tokens = -(-truncated_tokens // block) * block
-                        continue
-                    break
-            elif truncated_tokens >= target_tokens:
-                break
-            index = indexes.pop(0)
+
+        def fits(count: int) -> bool:
+            """Whether the kept answers and all but the oldest `count` results fit."""
+            tool_items = [*definitions, *(result[index] for index in indexes[count:])]
+            return self._estimator.estimate(tool_items, plan.model_id) <= budget
+
+        def tokens(index: int) -> int:
+            return self._estimator.estimate([result[index]], plan.model_id)
+
+        # TokenEstimator estimates are monotonic: removing an item cannot raise
+        # one. So the fewest oldest results whose truncation lets the rest fit
+        # is found by binary search, as history selection finds its cut. A scan
+        # would serialize every remaining result once per truncated result, on
+        # every assembly of a long tool loop.
+        count = 0
+        if indexes and not fits(0):
+            low, high = 1, len(indexes)
+            while low < high:
+                middle = (low + high) // 2
+                if fits(middle):
+                    high = middle
+                else:
+                    low = middle + 1
+            count = low
+            if count < len(indexes):
+                truncated_tokens = sum(tokens(index) for index in indexes[:count])
+                target_tokens = -(-truncated_tokens // block) * block
+                while count < len(indexes) and truncated_tokens < target_tokens:
+                    truncated_tokens += tokens(indexes[count])
+                    count += 1
+        truncated = set(indexes[:count])
+        indexes = indexes[count:]
+        for index in truncated:
             item = result[index]
             assert isinstance(item, ToolResultItem)
-            truncated_tokens += self._estimator.estimate([item], plan.model_id)
             result[index] = _tool_result_pointer(item)
-            truncated.add(index)
         # Once every other result is a pointer, the pointers count as well: if
         # they and the kept answers still pass the budget, the oldest answers
         # give way too.
