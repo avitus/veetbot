@@ -15,6 +15,7 @@ from sqlalchemy import DateTime, Text, and_, case, delete, func, or_, select, te
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.exc import DBAPIError, IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import defer
 from sqlalchemy.sql import cast as sql_cast
 
 from agent_core.adapters.live_events import event_channel
@@ -1299,17 +1300,22 @@ class PostgresCheckpointRepository:
         self._clock = clock
         self._history = history
 
-    async def _rows(self, run_id: UUID) -> list[CheckpointRow]:
-        return list(
-            (
-                await self._session.scalars(
-                    select(CheckpointRow)
-                    .join(RunRow, RunRow.id == CheckpointRow.run_id)
-                    .where(CheckpointRow.run_id == run_id, RunRow.people_erased_at.is_(None))
-                    .order_by(CheckpointRow.version)
-                )
-            ).all()
+    async def _rows(self, run_id: UUID, *, snapshots: bool = False) -> list[CheckpointRow]:
+        """Read a run's chain, oldest first.
+
+        Retention decides from versions alone, so the stored snapshots stay in
+        the database unless the caller rebuilds state from them. Reading an
+        unloaded snapshot raises instead of issuing a hidden query.
+        """
+        statement = (
+            select(CheckpointRow)
+            .join(RunRow, RunRow.id == CheckpointRow.run_id)
+            .where(CheckpointRow.run_id == run_id, RunRow.people_erased_at.is_(None))
+            .order_by(CheckpointRow.version)
         )
+        if not snapshots:
+            statement = statement.options(defer(CheckpointRow.state, raiseload=True))
+        return list((await self._session.scalars(statement)).all())
 
     @staticmethod
     def _stored_state(rows: list[CheckpointRow]) -> dict[str, Any] | None:
@@ -1377,7 +1383,7 @@ class PostgresCheckpointRepository:
         await self._session.execute(
             select(func.pg_advisory_xact_lock(func.hashtextextended(f"checkpoint:{run_id}", 0)))
         )
-        rows = await self._rows(run_id)
+        rows = await self._rows(run_id, snapshots=True)
         previous = self._stored_state(rows)
         expected_version = 1 if not rows else rows[-1].version + 1
         if checkpoint.version != expected_version:
@@ -1425,7 +1431,7 @@ class PostgresCheckpointRepository:
         return checkpoint.version
 
     async def latest(self, run_id: UUID) -> RunCheckpoint | None:
-        return await self._materialize(await self._rows(run_id))
+        return await self._materialize(await self._rows(run_id, snapshots=True))
 
     async def prune(self, run_id: UUID, *, terminal: bool) -> int:
         rows = await self._rows(run_id)
@@ -3672,12 +3678,18 @@ class PostgresMaintenanceRepository:
                 )
                 .join(RunRow, RunRow.id == CheckpointRow.run_id)
                 .group_by(CheckpointRow.run_id, RunRow.status)
-                # Select only chains prune accepts. A terminal chain without a
-                # final full snapshot is retained for diagnosis, not retried.
+                # Select only chains prune accepts and would shorten. A terminal
+                # chain without a final full snapshot is retained for diagnosis,
+                # not retried. A live or parked chain that starts at its latest
+                # full snapshot has nothing older to prune; selecting it on every
+                # pass would reread it and crowd prunable chains out of the limit.
                 .having(
                     func.count(CheckpointRow.id) > 1,
                     latest_full.is_not(None),
-                    or_(~terminal, latest_full == func.max(CheckpointRow.version)),
+                    or_(
+                        and_(~terminal, func.min(CheckpointRow.version) < latest_full),
+                        and_(terminal, latest_full == func.max(CheckpointRow.version)),
+                    ),
                 )
                 .order_by(func.min(CheckpointRow.created_at), CheckpointRow.run_id)
                 .limit(limit)
