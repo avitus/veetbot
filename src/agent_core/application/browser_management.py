@@ -747,6 +747,7 @@ def _decode_browser_cursor(value: str | None) -> tuple[datetime | None, UUID | N
         resource_id = UUID(decoded["id"])
         if created_at.tzinfo is None:
             raise ValueError
-    except (TypeError, ValueError, json.JSONDecodeError) as exc:
+    except (AttributeError, TypeError, ValueError) as exc:
+        # UUID() raises AttributeError for a JSON number, list or object.
         raise ValueError("browser cursor is malformed") from exc
     return created_at, resource_id
