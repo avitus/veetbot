@@ -109,9 +109,9 @@ cross-process.
 ### Device
 
 `Device` is the registry record Section 29.6 names, reduced to what Milestone
-12 consumes. The `capabilities` and `granted_scopes` members of 29.6's model
-are not columns yet: nothing reads them until a device channel exists, and a
-column nothing reads is speculative.
+12 consumes. The `granted_scopes` member of 29.6's model is not a column:
+nothing reads it, and a column nothing reads is speculative. `capabilities`
+arrived with the Milestone 24 device channel (ADR-0081), which reads it.
 
 ```python
 class DeviceKind(StrEnum):
@@ -126,6 +126,7 @@ class DeviceKind(StrEnum):
 class PushProvider(StrEnum):
     APNS = "apns"
     TELEGRAM = "telegram"  # Milestone 14: the token is the chat reference resolved at pairing
+    WHATSAPP = "whatsapp"  # Milestone 25: the same routing, for the WhatsApp business surface
 
 
 class PushEnvironment(StrEnum):
@@ -153,6 +154,7 @@ class Device(BaseModel):
     push_token_updated_at: datetime | None
     push_token_invalidated_at: datetime | None
     muted_kinds: frozenset[NotificationKind]
+    capabilities: frozenset[str]             # Milestone 24 (ADR-0081): the device channel's declared set
     status: DeviceStatus
     revoked_at: datetime | None
     last_seen_at: datetime
@@ -164,14 +166,15 @@ class Device(BaseModel):
 keychain beside the bearer token, and is stable across token rotation and app
 updates; it is unique per principal. A `surface` device is the exception
 Milestone 14 defines: its identity is minted by the surface role, its
-`platform` names the channel, and its `push_provider` is `telegram`, with the
+`platform` names the channel, and its `push_provider` is `telegram` (or
+`whatsapp` since Milestone 25), with the
 paired chat reference as the routing token — declared here so that a Surface
 row is representable by this contract and the dispatcher can partition by
 provider. `push_token` and `push_provider` are present together or absent
 together; an unpaired or revoked Surface may therefore have neither, while a
-routed Surface uses Telegram and no other provider;
+routed Surface uses Telegram or WhatsApp and no other provider;
 `push_environment` is required when `push_provider` is `apns` and must be null
-for any other provider — a Telegram Surface has no sandbox or production host.
+for any other provider — a messaging Surface has no sandbox or production host.
 The token is a secret value: it is returned to no client, appears in no event or log, and
 device views carry a six-character fingerprint of it. `muted_kinds` is the
 per-device preference: a phone can be loud and a laptop quiet without a third
@@ -192,6 +195,8 @@ class NotificationKind(StrEnum):
     OPS_ALERT = "ops_alert"                  # Milestone 15 health check
     OPS_RECOVERED = "ops_recovered"          # Milestone 15 health check
     TEST = "test"
+    DEVICE_INVOCATION = "device_invocation"  # Milestone 24 device channel
+    CALL_FINISHED = "call_finished"          # Milestone 27 call results
 
 
 class NotificationStatus(StrEnum):
@@ -255,6 +260,8 @@ run.failed:{run_id}
 schedule.run_accounted:{occurrence_id}
 schedule.occurrence.skipped:{occurrence_id}
 device.test:{device_id}:{idempotency_key}
+device_invocation:{invocation_id}              # Milestone 24 device channel
+call.finished:{notification_id}                # Milestone 27; the id derives from owner, account and call
 ops.{tenant_id}.{signal}.{episode}             # Milestone 15 alert
 ops.{tenant_id}.{signal}.{episode}.recovered   # Milestone 15 recovery
 ```
@@ -286,6 +293,9 @@ class NotificationPayload(BaseModel):
     question_id: UUID | None
     schedule_id: UUID | None
     occurrence_id: UUID | None
+    invocation_id: UUID | None    # device_invocation only (Milestone 24)
+    device_id: UUID | None        # device_invocation only (Milestone 24)
+    call_id: UUID | None          # call_finished only (Milestone 27)
     notification_id: UUID
     signal: str | None            # ops kinds only: a declared health signal
     severity: Literal["info", "warn", "critical", "recovered"] | None   # ops kinds only
@@ -296,7 +306,7 @@ class NotificationPayload(BaseModel):
 
 `title` is chosen from a fixed template per kind — "Approval needed", "The
 agent has a question", "Run failed", "Scheduled run finished", "Scheduled run skipped", "Production alert", "Production recovered", "Test
-notification" — and `status` is a closed-enum disposition or run status. The
+notification", "Your device has a pending action", "New call result" — and `status` is a closed-enum disposition or run status. The
 four ops fields are null for every kind but the two ops kinds, for which
 `signal` is one of the declared health signals, `severity` is the literal set
 `info | warn | critical | recovered` that the model enforces before enqueue,

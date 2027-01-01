@@ -491,9 +491,9 @@ An update names the widget's newest accepted revision as `expected_revision`:
 the one waiting for its commit, or else the live one. An accepted change is
 therefore never silently overwritten before it lands.
 
-The rate limits and the importer's poll interval are the knobs of
-`cockpit/profiles.yaml` so far; the other knobs join it with the steps that
-read them.
+The rate limits, the importer's poll interval and the commit wait are the
+`publication` knobs of `cockpit/profiles.yaml`; the tuning-document entry
+under configuration lists all ten knobs it ships.
 
 **Commit before activate** holds without exception. During a GitHub outage
 the entry retries with backoff and the previous live revision keeps rendering
@@ -715,7 +715,10 @@ is `started`, `running`, `recent` or `refused`.
 
 The `cockpit` builtin domain registers only under `AGENT_COCKPIT_ENABLED`.
 Its five tools are **deferred** index entries in the default agent's
-configuration, so the thirty-item definition roster is untouched.
+configuration, so the thirty-item definition roster is untouched. With jobs
+and scheduling also enabled, ADR-0270 adds `cockpit.prepare` and
+`cockpit.install`
+([one approval for widget installation](#one-approval-for-widget-installation-adr-0270)).
 
 | Tool | Operations | Side effect | Default decision |
 | --- | --- | --- | --- |
@@ -861,7 +864,11 @@ The routes' other contracts:
 - **Errors.** Settings that fail the live manifest's settings schema, and a
   layout that places a widget that is not live or at a size its manifest does
   not offer, are `malformed_request` (400). A build that reached no verdict
-  is `sandbox_execution_error` (502), and nothing is recorded.
+  is `sandbox_execution_error` (502), and nothing is recorded. A revert or
+  restore past the [commit allowance](#rate-limits) is `rate_limited` (429)
+  with reason `cockpit_widget_rate` or `cockpit_principal_rate`. Reverting a
+  deleted widget is `conflict` (409) with reason `widget_deleted`; restoring
+  one that is not deleted is `conflict` with reason `widget_not_deleted`.
 - **Runtime assets.** The snapshot's runtime and the asset route read the
   manifest a release exports to `artifact_root/cockpit-runtime/`. The release
   copies the runtime out of the builder image there, never rewriting an asset
