@@ -623,7 +623,7 @@ exfiltration — plus the classes Section 9.2 denies outright:
 - Writes to host paths outside the workspace: `/etc`, `/usr`, `~/.ssh`,
   `.git/config`, `.env` and its variants.
 - Any action classified `CREDENTIAL_ACCESS`, `HOST_ACCESS`, or `PRIVILEGED`.
-- Egress to link-local metadata addresses.
+- Egress to link-local metadata addresses, in every spelling a client resolves to one; a target whose authority cannot be parsed is refused with them.
 - Reading a credential-shaped value and passing it to an egress or messaging
   action within the same action.
 
