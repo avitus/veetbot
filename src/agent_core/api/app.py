@@ -702,10 +702,33 @@ def create_app(
         uploads_enabled=settings.attachment_uploads_enabled,
     )
 
+    def internal_failure(request: Request, exc: Exception) -> JSONResponse:
+        """Log only failure identity and return a content-free internal-error response."""
+        # Exception text can contain private request or model content, and the
+        # request id is the only handle support has, so the log must carry it.
+        log_failure(
+            logger,
+            "api_request_failed",
+            exc,
+            phase="api",
+            diagnostic_id=new_request_id(),
+            request_id=_request_id(request),
+            release_id=settings.release_id,
+        )
+        return _error_response(
+            request,
+            code="internal_error",
+            status=500,
+            message="An internal error prevented the request from completing.",
+        )
+
     @app.exception_handler(AgentCoreError)
     async def domain_error(request: Request, exc: AgentCoreError) -> JSONResponse:
         """Map domain failures to public error codes, details, and authentication headers."""
         mapping = mapping_for(exc)
+        if mapping.code == "internal_error":
+            # A typed failure outside the code table is no more public than any other.
+            return internal_failure(request, exc)
         headers = {"WWW-Authenticate": "Bearer"} if mapping.status == 401 else None
         return _error_response(
             request,
@@ -790,23 +813,8 @@ def create_app(
 
     @app.exception_handler(Exception)
     async def internal_error(request: Request, exc: Exception) -> JSONResponse:
-        # Exception text can contain private request or model content.
-        """Log only failure identity and return a content-free internal-error response."""
-        log_failure(
-            logger,
-            "api_request_failed",
-            exc,
-            phase="api",
-            diagnostic_id=new_request_id(),
-            request_id=_request_id(request),
-            release_id=settings.release_id,
-        )
-        return _error_response(
-            request,
-            code="internal_error",
-            status=500,
-            message="An internal error prevented the request from completing.",
-        )
+        """Report any failure outside the taxonomy without its exception text."""
+        return internal_failure(request, exc)
 
     def secured(scope: str) -> object:
         """Build the authentication dependency for one exact route scope."""
@@ -2312,7 +2320,12 @@ def create_app(
     @app.get("/health/ready", openapi_extra={"required_scope": None})
     async def health_ready() -> Response:
         """Run the readiness probe and expose only its availability result."""
-        ready = await readiness_probe()
+        try:
+            ready = await readiness_probe()
+        except Exception as exc:
+            # A probe that cannot answer is an unready service, never a third body.
+            logger.warning("readiness_probe_failed", extra={"error_class": type(exc).__name__})
+            ready = False
         return JSONResponse(
             status_code=200 if ready else 503,
             content={"status": "ready" if ready else "not_ready"},
