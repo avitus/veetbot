@@ -364,7 +364,7 @@ Recovery needs nothing new. A parent invocation `RUNNING` with a
 and the reaper, as the tool system specifies for `user_input`; the resume path
 learns `child_run` the way it knows `user_input`, and a parent whose children
 finished while the parent's worker was away is re-queued by the join and
-resumes from its checkpoint.
+resumes from its checkpoint. One terminal path has no worker to run the hook: the queue's lease reaper fails a child that exhausted its crash allowance, and a worker can die, or its join can fail, after a child's terminal state is committed. The maintenance pass therefore runs the same join, right after `reclaim_expired`, for every running delegation whose children are all terminal (PostgreSQL only; the in-memory store has no reaper and joins inline). The guarded `RUNNING` to `JOINED` transition keeps that pass, a second maintenance node and a late worker hook to one completion and one re-queue, and a `delegation.child_terminal` event an earlier attempt already recorded does not stop the join.
 
 ## The recorded conflict, resolved
 

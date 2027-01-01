@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from datetime import timedelta
 from decimal import Decimal
 from uuid import UUID
 
@@ -169,8 +170,61 @@ async def assert_live_children_are_counted_until_terminal(
         )
 
 
+async def assert_running_delegations_are_listed_oldest_first_for_their_owner(
+    repository: DelegationRepository,
+) -> None:
+    """The join sweep's read: only what still awaits its join, and only the owner's."""
+
+    assert await repository.list_running(principal(), 10) == []
+    older = await repository.create(delegation(status=DelegationStatus.RUNNING))
+    newer = await repository.create(
+        delegation(
+            id=SIBLING_DELEGATION_ID,
+            invocation_id=SIBLING_INVOCATION_ID,
+            status=DelegationStatus.RUNNING,
+            created_at=NOW + timedelta(seconds=1),
+        )
+    )
+
+    assert await repository.list_running(principal(), 10) == [older, newer]
+    assert await repository.list_running(principal(), 1) == [older]
+    for other in (
+        Principal(tenant_id="tenant-b", principal_id=principal().principal_id),
+        Principal(tenant_id=principal().tenant_id, principal_id="principal-b"),
+    ):
+        assert await repository.list_running(other, 10) == []
+
+    await repository.transition(
+        DELEGATION_ID,
+        DelegationStatus.RUNNING,
+        older.model_copy(update={"status": DelegationStatus.CANCELLED}),
+    )
+    assert await repository.list_running(principal(), 10) == [newer]
+    outcome = ChildOutcome(
+        child_run_id=CHILD_RUN_ID,
+        child_session_id=CHILD_SESSION_ID,
+        status=RunStatus.FAILED,
+        failure_reason="max_attempts_exceeded",
+    )
+    await repository.transition(
+        SIBLING_DELEGATION_ID,
+        DelegationStatus.RUNNING,
+        newer.model_copy(
+            update={
+                "status": DelegationStatus.JOINED,
+                "result": DelegationResult(delegation_id=SIBLING_DELEGATION_ID, children=[outcome]),
+                "joined_at": NOW,
+            }
+        ),
+    )
+    assert await repository.list_running(principal(), 10) == []
+
+
 async def test_in_memory_delegation_repository_satisfies_contract() -> None:
     await assert_create_is_unique_by_invocation_and_reads_are_owner_scoped(
         InMemoryDelegationRepository()
     )
     await assert_live_children_are_counted_until_terminal(InMemoryDelegationRepository())
+    await assert_running_delegations_are_listed_oldest_first_for_their_owner(
+        InMemoryDelegationRepository()
+    )

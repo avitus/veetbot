@@ -141,7 +141,7 @@ by the detailed-design document the routing table in `AGENTS.md` names.
 - `agent_core.application.delegations` owns the delegation ledger and the
   one-transaction child-run materializer behind the suspending
   `agent_core.tools.delegate_run` control tool; the runtime added child-run
-  suspension, join, and the downward-only cancel cascade (Milestone 13).
+  suspension, join, and the downward-only cancel cascade (Milestone 13). The maintenance role runs the same join for a delegation whose children all ended with no worker left to run it, such as a child the lease reaper failed.
 - `agent_core.memory` grew Milestone 16's deterministic benchmark arm,
   established-fact admission, decay sweep, and usage feedback, and the
   read-only `/v1/memories` list and detail routes entered `agent_core.api`

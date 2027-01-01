@@ -7016,6 +7016,12 @@ async def _compose(
                     uow_factory=uow_factory,
                     clock=clock,
                     sweep_approvals=approval_service.expire_due,
+                    # The in-memory store has no reaper and runs every join inline.
+                    sweep_delegation_joins=(
+                        None
+                        if delegation_joins is None or storage == "memory"
+                        else delegation_joins.join_ended
+                    ),
                     sweep_exports=trajectory_service.sweep_once,
                     sweep_artifacts=artifact_writers.sweep_expired,
                     sweep_email_cache=sweep_email_cache,

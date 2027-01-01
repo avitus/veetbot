@@ -65,6 +65,15 @@ class InMemoryDelegationRepository:
         rows.sort(key=lambda value: (value.created_at, value.id))
         return [value.model_copy(deep=True) for value in rows]
 
+    async def list_running(self, principal: Principal, limit: int) -> list[Delegation]:
+        rows = [
+            value
+            for value in self._rows.values()
+            if value.status is DelegationStatus.RUNNING and _owned_by(value, principal)
+        ]
+        rows.sort(key=lambda value: (value.created_at, value.id))
+        return [value.model_copy(deep=True) for value in rows[:limit]]
+
     async def live_children_for_parent(self, parent_run_id: UUID) -> int:
         return sum(
             _live_children(value)
@@ -139,6 +148,21 @@ class PostgresDelegationRepository:
                 select(DelegationRow)
                 .where(DelegationRow.parent_run_id == parent_run_id)
                 .order_by(DelegationRow.created_at, DelegationRow.id)
+            )
+        ).all()
+        return [delegation_to_domain(row) for row in rows]
+
+    async def list_running(self, principal: Principal, limit: int) -> list[Delegation]:
+        rows = (
+            await self._session.scalars(
+                select(DelegationRow)
+                .where(
+                    DelegationRow.tenant_id == principal.tenant_id,
+                    DelegationRow.principal_id == principal.principal_id,
+                    DelegationRow.status == DelegationStatus.RUNNING.value,
+                )
+                .order_by(DelegationRow.created_at, DelegationRow.id)
+                .limit(limit)
             )
         ).all()
         return [delegation_to_domain(row) for row in rows]
