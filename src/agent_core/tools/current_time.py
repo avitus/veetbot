@@ -5,8 +5,8 @@ from __future__ import annotations
 import math
 from datetime import timedelta
 from typing import Any
-from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
+from agent_core.domain.instants import known_zone
 from agent_core.domain.messages import TextPart
 from agent_core.domain.policies import IdempotencyClass, RiskLevel, SideEffectClass, TrustLevel
 from agent_core.domain.tools import (
@@ -78,9 +78,8 @@ class CurrentTimeTool:
         name = arguments.get("timezone", "UTC")
         if not isinstance(name, str) or (name != "UTC" and "/" not in name):
             return self._unknown_timezone(name)
-        try:
-            zone = ZoneInfo(name)
-        except (ZoneInfoNotFoundError, ValueError):
+        zone = known_zone(name)
+        if zone is None:
             return self._unknown_timezone(name)
         now = self._clock.now()
         if now.tzinfo is None or now.utcoffset() is None:
