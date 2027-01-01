@@ -3337,7 +3337,8 @@ in the system unit directory, reload systemd, and enable and start
 `veetbot-mcp-cleanup-replay.timer` to opt in. Disable and stop the timer to end
 future checks. A tick runs `agent run replay-mcp-cleanup`. It prints `idle`
 when no case is pending, `busy` when another tick holds the lock, and otherwise
-the replay's verdict: `reproduced`, `not_reproduced` or `inconclusive`. Infrastructure failure exits unsuccessfully and leaves the
+the replay's verdict: `reproduced`, `not_reproduced` or `inconclusive`.
+Infrastructure failure exits unsuccessfully and leaves the
 case pending. The owner can inspect the receipt using `run.inspect` with
 the `incidents` operation. The service needs the execution socket and a working
 release-tagged code image. It runs independently of notification delivery.
