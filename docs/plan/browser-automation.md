@@ -2526,6 +2526,24 @@ leaves the sent action `unverified`. The runner cannot attribute either
 success or rejection to the intended account. This check adds no reads
 or retries and grants no authority to repeat the action.
 
+[ADR-0410](../adr/0410-recheck-browser-destinations-on-completion.md)
+adds the action-only strict boolean `recheck_destination_on_completion`.
+True binds the recipe and requires destination evidence during target
+discovery on every reachable path. Either the action uses `recheck_destination`
+and follows its conditioned navigation directly, or it uses `recheck_branch`
+and every incoming observation uses `recheck_destination`. Reject unreachable
+actions and paths that bypass the corresponding navigation.
+
+Before accepting a direct or reconciled outcome, check the destination
+against the same projected capture under ADR-0350. For a branch, validate
+the checkpointed edge and use its source observation's navigation. The
+action may change the state that selected the branch. Only the destination
+must persist from that decision. Any independent completion precondition
+still applies. Missing or inconsistent routing evidence and any destination
+result other than `satisfied` leave the action `unverified`, without further
+reads, rerouting or replay. Omission and false preserve existing behavior
+and identity.
+
 A successful, uninterrupted same-origin result with a declared positive failure
 condition ends an unbranched observe/action step as `observed_failure`, including
 read-only reconciliation after response loss. An action response already carrying

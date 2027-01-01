@@ -23,6 +23,7 @@ from agent_core.domain.runs import RunStatus
 from tests.unit.test_browser_composition import PROFILE_ID
 from tests.unit.test_browser_runtime_real_chromium import browsing, html
 from tests.unit.test_browser_tools import FakeBrowserProvider
+from tests.unit.test_browser_workflow_destination_recheck import completion_catalog
 from tests.unit.test_browser_workflows import CATALOG
 from tests.unit.test_config import base_environment
 
@@ -44,13 +45,42 @@ from tests.unit.test_config import base_environment
 async def test_rendered_failure_does_not_advance_or_repeat_the_action(
     monkeypatch: pytest.MonkeyPatch, lost_response: bool, markup: str, expected: str, guarded: bool
 ) -> None:
+    await check_receipt(
+        monkeypatch, lost_response, markup, expected, "precondition" if guarded else "none"
+    )
+
+
+@pytest.mark.parametrize("route", ["destination", "branch"])
+@pytest.mark.parametrize("lost_response", [False, True])
+@pytest.mark.parametrize(
+    "markup,expected",
+    [
+        ("<p>Account unavailable</p><p>Report ready</p>", "unverified"),
+        ("<p>Account unavailable</p><p>Report rejected</p>", "unverified"),
+        ("<p>Report ready</p>", "unverified"),
+        ("<p>Account ready</p><p>Report ready</p>", "verified"),
+        ("<p>Account ready</p><p>Report rejected</p>", "observed_failure"),
+    ],
+)
+async def test_rendered_destination_at_completion(
+    monkeypatch: pytest.MonkeyPatch, lost_response: bool, markup: str, expected: str, route: str
+) -> None:
+    await check_receipt(monkeypatch, lost_response, markup, expected, route)
+
+
+async def check_receipt(
+    monkeypatch: pytest.MonkeyPatch, lost_response: bool, markup: str, expected: str, guard: str
+) -> None:
     effects: list[bool] = []
+    destination = guard in {"destination", "branch"}
+    account = "Account ready" if destination else "Account A"
+    initial = "Report closed" if guard == "branch" else "Pending"
 
     async def home(request: Request) -> Response:
         del request
         return html(
             '<button id="open">Open activity</button>'
-            '<section id="status"><p>Account A</p>Pending</section>',
+            f'<section id="status"><p>{account}</p><p>{initial}</p></section>',
             script="document.querySelector('#open').onclick = async () => {"
             "await fetch('/effect', {method:'POST'});"
             f"document.querySelector('#status').innerHTML = '{markup}';"
@@ -66,17 +96,19 @@ async def test_rendered_failure_does_not_advance_or_repeat_the_action(
         site,
         runtime,
     ):
-        catalog = deepcopy(CATALOG)
+        catalog = completion_catalog(guard) if destination else deepcopy(CATALOG)
         recipe = catalog["recipes"][0]
         recipe["origin"] = site.origin
         recipe["steps"][0]["url"] = site.url("/account")
-        action = recipe["steps"][1]
+        action = recipe["steps"][-1]
         action["role"] = "button"
         action["postcondition"]["failure_evidence"] = {"kind": "text", "text": "Report rejected"}
         if expected != "verified":
             # An unguarded next step would request approval if the runner advanced.
-            recipe["steps"].append(deepcopy(action))
-        if guarded:
+            next_action = deepcopy(CATALOG["recipes"][0]["steps"][1])
+            next_action["role"] = "button"
+            recipe["steps"].append(next_action)
+        if guard == "precondition":
             action["precondition"] = {
                 "evidence": {"kind": "text", "text": "Account A"},
                 "failure_evidence": {"kind": "text", "text": "Account B"},
@@ -158,11 +190,10 @@ async def test_rendered_failure_does_not_advance_or_repeat_the_action(
                 saved = await uow.checkpoints.latest(run_id)
             assert saved is not None
             assert saved.working_state["browser_workflow"]["status"] == expected
-            assert saved.working_state["browser_workflow"]["completed_steps"] == 1 + int(
-                expected == "verified"
-            )
+            completed = 1 + int(guard == "branch") + int(expected == "verified")
+            assert saved.working_state["browser_workflow"]["completed_steps"] == completed
             assert saved.working_state["browser_workflow_report_only"]
         assert effects == [True]
         assert len(provider.actions) == 1
         if expected == "observed_failure" and not lost_response:
-            assert provider.observation_count == 1 + int(guarded)
+            assert provider.observation_count == 1 + int(guard != "none") + int(guard == "branch")

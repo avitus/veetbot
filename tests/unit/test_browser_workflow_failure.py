@@ -18,11 +18,16 @@ from agent_core.domain.messages import FakeModelScript, ScriptedTurn, ToolCallIt
 from agent_core.domain.runs import RunStatus
 from tests.unit.test_browser_composition import PROFILE_ID, seed_browser_authority
 from tests.unit.test_browser_tools import FakeBrowserProvider
+from tests.unit.test_browser_workflow_destination_recheck import (
+    completion_catalog,
+    shared_action_catalog,
+)
 from tests.unit.test_browser_workflow_readiness import readiness_catalog
 from tests.unit.test_browser_workflows import CATALOG
 from tests.unit.test_config import base_environment
 
 
+@pytest.mark.parametrize("guard", ["precondition", "destination", "branch"])
 @pytest.mark.parametrize("delivery", ["direct", "lost", "pending"])
 @pytest.mark.parametrize(
     "account,outcome,expected",
@@ -39,11 +44,24 @@ from tests.unit.test_config import base_environment
     ],
 )
 async def test_completion_recheck_uses_the_capture_that_reports_the_outcome(
-    monkeypatch: pytest.MonkeyPatch, delivery: str, account: str, outcome: str, expected: str
+    monkeypatch: pytest.MonkeyPatch,
+    delivery: str,
+    account: str,
+    outcome: str,
+    expected: str,
+    guard: str,
 ) -> None:
-    catalog = readiness_catalog()
-    action = catalog["recipes"][0]["steps"][1]
-    action.update(recheck_precondition=True, recheck_precondition_on_completion=True)
+    if guard == "branch":
+        catalog = shared_action_catalog()
+    elif guard == "destination":
+        catalog = completion_catalog(guard)
+    else:
+        catalog = readiness_catalog()
+    action = catalog["recipes"][0]["steps"][-1]
+    if guard == "precondition":
+        action.update(recheck_precondition=True, recheck_precondition_on_completion=True)
+    reads = 3 if guard == "branch" else 2
+    initial = "Report closed" if guard == "branch" else "Pending"
     action["postcondition"]["failure_evidence"] = {"kind": "text", "text": "Report rejected"}
     monkeypatch.setattr(
         bootstrap,
@@ -57,9 +75,11 @@ async def test_completion_recheck_uses_the_capture_that_reports_the_outcome(
 
     class Provider(FakeBrowserProvider):
         def _observation(self, url: str) -> BrowserObservation:
-            receipt = bool(self.actions) and (delivery == "direct" or self.observation_count > 2)
+            receipt = bool(self.actions) and (
+                delivery == "direct" or self.observation_count > reads
+            )
             marker = account if account not in {"clipped", "no_coverage"} else "Account ready"
-            text = f"{outcome}\n{marker}" if receipt else "Pending\nAccount ready"
+            text = f"{outcome}\n{marker}" if receipt else f"{initial}\nAccount ready"
             coverage = BrowserTextCoverage(
                 scanned_nodes=2,
                 scanned_text_characters=len(text),
@@ -105,15 +125,15 @@ async def test_completion_recheck_uses_the_capture_that_reports_the_outcome(
         assert saved is not None
         state = saved.working_state["browser_workflow"]
         assert state["status"] == expected
-        assert state["completed_steps"] == 1 + int(expected == "verified")
+        assert state["completed_steps"] == 1 + int(guard == "branch") + int(expected == "verified")
+        if guard == "branch":
+            assert state["last_branch"] == {"step": 1, "status": "failed", "next_step": 4}
         assert saved.working_state["browser_workflow_report_only"]
         calls = [item.name for item in saved.conversation if isinstance(item, ToolCallItem)]
-        assert calls == [
-            "browser.navigate",
-            "browser.observe",
-            "browser.observe",
-            "browser.act",
-        ] + ["browser.observe"] * int(delivery != "direct")
+        expected_calls = ["browser.navigate"] + ["browser.observe"] * reads + ["browser.act"]
+        if delivery != "direct":
+            expected_calls.append("browser.observe")
+        assert calls == expected_calls
     assert len(provider.actions) == 1
 
 

@@ -1,3 +1,5 @@
+# ADR-0410: Reviewed actions can require the selected route's destination
+# evidence alongside the receipt. No deployed recipe, authority or gate moves.
 # ADR-0409: Reviewed actions can require fresh precondition evidence alongside
 # the action outcome. No deployed recipe, authority or gate moves.
 # ADR-0408: On 2026-12-31 the owner requested reuse of generated files

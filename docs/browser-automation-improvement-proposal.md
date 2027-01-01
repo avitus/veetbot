@@ -370,6 +370,12 @@ If the marker changes or disappears, the workflow stops as `unverified`
 even when the page reports success or rejection. The same check applies
 when recovering a lost response without sending the action again.
 
+The W4/W6 continuation in [ADR-0410](adr/0410-recheck-browser-destinations-on-completion.md)
+lets a receipt use the account check already defined on navigation.
+When two branches lead to the same action, the runner checks the account
+from the route actually taken. A report can change from closed to ready
+while the account must stay the same, including after a lost response.
+
 The W4/W6 progress repair for the reviewed X briefing distinguishes an empty
 feed from a repeated window. An unchanged unlinked post no longer spends
 six empty-page retries. A changing timestamp on a known post no longer

@@ -75,6 +75,7 @@ def _definition(recipe: BrowserWorkflowRecipe) -> str:
         "wait_before_extract": None,
         "recheck_readiness": False,
         "recheck_destination": False,
+        "recheck_destination_on_completion": False,
         "expected_row": None,
         "failure_row": None,
     }
@@ -315,12 +316,14 @@ def _branch_still_matches(
     index: int,
     branch: object,
     observed: BrowserObservation,
+    *,
+    after_action: bool = False,
 ) -> bool:
-    """Reprove the selected edge without choosing a new route."""
+    """Validate the selected edge and the evidence required at this stage."""
     if not isinstance(branch, dict):
         return False
     source = branch.get("step")
-    status = branch.get("status")
+    status: object = branch.get("status")
     destination = branch.get("next_step")
     if (
         type(source) is not int
@@ -334,11 +337,12 @@ def _branch_still_matches(
     if read.kind != "observe" or read.branches is None or read.postcondition is None:
         return False
     target = read.branches.satisfied if status == "satisfied" else read.branches.failed
-    return (
-        target == index
-        and _read_destination_failure(recipe, source, observed) is None
-        and browser_condition_status(observed, read.postcondition, projected=True) == status
-    )
+    if target != index or _read_destination_failure(recipe, source, observed) is not None:
+        return False
+    if after_action:
+        # Opening a closed report changes its state. Its account must still match.
+        return read.recheck_destination
+    return browser_condition_status(observed, read.postcondition, projected=True) == status
 
 
 def _destination(
@@ -802,6 +806,23 @@ class BrowserWorkflowRunner:
                         )
                         return None
                 completion = state["phase"] in {"action", "verify"}
+                if completion and step.recheck_destination_on_completion:
+                    if step.recheck_branch:
+                        matches = _branch_still_matches(
+                            recipe,
+                            step_index,
+                            state.get("last_branch"),
+                            observed,
+                            after_action=True,
+                        )
+                    else:
+                        matches = (
+                            destination is not None
+                            and _read_destination_failure(recipe, step_index, observed) is None
+                        )
+                    if not matches:
+                        await self._stop(context, state, "unverified")
+                        return None
                 if (target_window and step.recheck_precondition) or (
                     completion and step.recheck_precondition_on_completion
                 ):
