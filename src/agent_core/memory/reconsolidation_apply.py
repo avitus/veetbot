@@ -1,8 +1,11 @@
 """Apply reviewed candidates through existing deterministic store planners."""
 
+import logging
 from collections.abc import Callable
 from typing import Literal
 from uuid import UUID
+
+from pydantic import ValidationError
 
 from agent_core.domain.agents import Principal
 from agent_core.domain.errors import ConflictError, NotFoundError
@@ -18,6 +21,8 @@ from agent_core.memory.reconsolidation_provider import (
 )
 from agent_core.ports.determinism import Clock
 from agent_core.ports.persistence import RepositoryUnitOfWork, UnitOfWorkFactory
+
+logger = logging.getLogger(__name__)
 
 
 def _check_review(
@@ -71,22 +76,39 @@ async def _commit(
         )
         return None if conflict is None else conflict.id
     if operation.kind in {"summarize_related", "infer_connection"}:
-        clauses = tuple(
-            SummaryClause(
-                text=clause.text,
-                source_ids=tuple(sorted({support.belief_id for support in clause.support})),
+        try:
+            clauses = tuple(
+                SummaryClause(
+                    text=clause.text,
+                    source_ids=tuple(sorted({support.belief_id for support in clause.support})),
+                )
+                for clause in operation.clauses
             )
-            for clause in operation.clauses
-        )
-        summary = await store.plan_summary(
-            principal,
-            token,
-            operation.group_id,
-            clauses,
-            clock.now(),
-            source_ids=source_ids,
-            kind="hypothesis" if operation.kind == "infer_connection" else "summary",
-        )
+            summary = await store.plan_summary(
+                principal,
+                token,
+                operation.group_id,
+                clauses,
+                clock.now(),
+                source_ids=source_ids,
+                kind="hypothesis" if operation.kind == "infer_connection" else "summary",
+            )
+        except ValidationError:
+            # The planner builds bounded values from the originals, and an
+            # original may exceed what a derived clause carries (a statement
+            # admits 8,192 characters, a clause 4,000). Planning only reads, so
+            # nothing is written yet: the candidate is refused on its own and
+            # its siblings still apply. The error text can quote the memory, so
+            # only the operation is named.
+            logger.warning(
+                "reconsolidation_candidate_unplannable",
+                extra={
+                    "group_id": str(operation.group_id),
+                    "operation_id": str(operation.id),
+                    "kind": operation.kind,
+                },
+            )
+            return None
         if summary is None:
             return None
         derived = await store.commit_summary(

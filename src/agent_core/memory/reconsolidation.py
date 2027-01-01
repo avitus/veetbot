@@ -14,8 +14,9 @@ from agent_core.ports.persistence import UnitOfWorkFactory
 class ReconsolidationInventoryPass:
     """Queue a bounded inventory slice after explicit admission.
 
-    This foundation is not composed in the production maintenance role until
-    provider processing and matching release evidence are available.
+    The composed pass (`ReconsolidationPass`, reconsolidation_worker.py) extends
+    this inventory step with provider processing; its unattended activation
+    stays bound to matching release evidence.
     """
 
     def __init__(
