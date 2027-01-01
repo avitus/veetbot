@@ -213,10 +213,20 @@ class GitHubAppTokens:
             raise WidgetRepositoryUnavailableError(
                 f"GitHub refused an installation token ({response.status_code})"
             )
-        body = response.json()
-        self._token = str(body["token"])
-        self._expires_at = datetime.fromisoformat(str(body["expires_at"]).replace("Z", "+00:00"))
-        return self._token
+        try:
+            body = response.json()
+            token = body["token"]
+            expires_at = datetime.fromisoformat(str(body["expires_at"]).replace("Z", "+00:00"))
+            if not isinstance(token, str) or not token or expires_at.utcoffset() is None:
+                raise ValueError
+        except (KeyError, TypeError, ValueError):
+            # The body may hold a token, so no parser error that quotes it is chained.
+            # Nothing is cached: a half-read answer would be sent, or compared, forever.
+            raise WidgetRepositoryUnavailableError(
+                "GitHub issued an unreadable installation token"
+            ) from None
+        self._token, self._expires_at = token, expires_at
+        return token
 
 
 class GitHubWidgetRepository:
