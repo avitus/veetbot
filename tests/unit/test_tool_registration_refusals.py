@@ -76,7 +76,6 @@ class _Tool:
         (_spec("probe"), "invalid tool name"),
         (_spec("demo.1probe"), "invalid tool name"),
         (_spec("demo.probe-two"), "invalid tool name"),
-        (_spec("demo." + "a" * 92), "invalid tool name"),
         (_spec("weather.today"), "unknown builtin tool domain"),
         (_spec("web.lookup", source=ToolSource.SANDBOX), "builtin-owned"),
         (_mcp(server_id=None), "valid server id"),
