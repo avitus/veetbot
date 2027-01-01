@@ -485,6 +485,20 @@ async def _capture_regions(
         await capture.dispose()
 
 
+def _established_event_stream(response: Response) -> bool:
+    """Whether a script request's answer is a stream that began, not a body to wait for.
+
+    An HTTP 200 event stream is established at its headers, as with native
+    EventSource; its continuing body is not a pending request (ADR-0147).
+    """
+    return (
+        response.request.resource_type in {"xhr", "fetch"}
+        and response.status == 200
+        and response.headers.get("content-type", "").split(";", 1)[0].strip().lower()
+        == "text/event-stream"
+    )
+
+
 class _ReadinessRequests:
     """Wait only for a snapshot of finite requests; never read response bodies."""
 
@@ -512,13 +526,7 @@ class _ReadinessRequests:
 
     def responded(self, response: Response) -> None:
         request = response.request
-        if (
-            request in self._pending
-            and request.resource_type in {"xhr", "fetch"}
-            and response.status == 200
-            and response.headers.get("content-type", "").split(";", 1)[0].strip().lower()
-            == "text/event-stream"
-        ):
+        if request in self._pending and _established_event_stream(response):
             self.ended(request)
 
     async def drain(self, timeout: float) -> bool:
@@ -1329,7 +1337,7 @@ class PythonPlaywrightRuntime:
                 challenge_visible = await self._verification_challenge(
                     page, wait_for_form=empty_session or challenge_deadline is not None
                 )
-                confirmed_path = (urlsplit(url).path or "/").removesuffix("/") or "/"
+                confirmed_path = _page_path(url)
                 if self._on_confirmed_page(page, confirmed_path) and not challenge_visible:
                     # A challenge or a different path is already negative
                     # evidence. Background work on that page must not hold
@@ -1386,7 +1394,7 @@ class PythonPlaywrightRuntime:
         document starts its own age, so the time spent on the one before never counts.
         """
         page = self._current_page()
-        confirmed_path = (urlsplit(url).path or "/").removesuffix("/") or "/"
+        confirmed_path = _page_path(url)
         challenge_visible = False
         with suppress(PlaywrightError):
             challenge_visible = await self._sign_in_challenge_visible(page)
@@ -1411,7 +1419,7 @@ class PythonPlaywrightRuntime:
 
     def _on_confirmed_page(self, page: Page, confirmed_path: str) -> bool:
         """Whether the page is still on an allowed origin at or below the confirmed path."""
-        current_path = (urlsplit(page.url).path or "/").removesuffix("/") or "/"
+        current_path = _page_path(page.url)
         return _origin_allowed(page.url, self._allowed_origins) and (
             current_path == confirmed_path or current_path.startswith(confirmed_path + "/")
         )
@@ -2472,13 +2480,7 @@ def _verification_requests(page: Page) -> Iterator[Callable[[], Awaitable[None]]
     def responded(response: Response) -> None:
         """Recognize an established event stream without reading its continuing body."""
         request = response.request
-        if (
-            request in pending
-            and request.resource_type in {"xhr", "fetch"}
-            and response.status == 200
-            and response.headers.get("content-type", "").split(";", 1)[0].strip().lower()
-            == "text/event-stream"
-        ):
+        if request in pending and _established_event_stream(response):
             ended(request)
 
     async def wait_until_quiet() -> None:
@@ -2506,6 +2508,12 @@ def _verification_requests(page: Page) -> Iterator[Callable[[], Awaitable[None]]
         page.remove_listener("requestfinished", ended)
         page.remove_listener("requestfailed", ended)
         pending.clear()
+
+
+def _page_path(url: str) -> str:
+    """A URL's path without a trailing slash, the root staying ``/``."""
+
+    return (urlsplit(url).path or "/").removesuffix("/") or "/"
 
 
 def _request_frame(request: Request) -> Frame | None:
