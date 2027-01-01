@@ -236,6 +236,8 @@ public final class EmailSubscriptionsViewModel: ObservableObject {
                 accountID: accountFilter, state: stateFilter, cursor: cursor)
             guard accepts(connection), listRequest == request else { return }
             items = cursor == nil ? page.items : items + page.items
+            // A first page starts the census over, so its cursors are new again.
+            if cursor == nil { seenCursors = [] }
             nextCursor = page.nextCursor
             hasMore = page.nextCursor != nil
             unavailable = false
@@ -248,6 +250,8 @@ public final class EmailSubscriptionsViewModel: ObservableObject {
                 hasMore = false
                 return
             }
+            // A page that failed was not followed; More senders asks for it again.
+            if let cursor { seenCursors.remove(cursor) }
             errorMessage = error.localizedDescription
         }
     }

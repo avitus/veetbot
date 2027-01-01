@@ -2042,7 +2042,9 @@ public final class EmailViewModel: ObservableObject {
         do {
             let result = try await api.emailDiscussion(thread.id, idempotencyKey: UUID().uuidString)
             guard generation == connection else { return nil }
-            if selectedThreadID == thread.id { self.thread = result }
+            // The command returns a summary without messages or the draft.
+            // Keep the open conversation and record only its new session.
+            if self.thread?.id == result.id { self.thread?.sessionID = result.sessionID }
             return result.sessionID
         } catch { if generation == connection { report(error, draft: true) }; return nil }
     }
