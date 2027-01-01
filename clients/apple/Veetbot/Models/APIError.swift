@@ -201,4 +201,12 @@ public struct APIError: Error, Codable, Sendable, LocalizedError {
     }
 
     public var errorDescription: String? { message }
+
+    /// A 502, 503 or 504 that carried no error envelope: the proxy's own page,
+    /// served while the API behind it restarts. The transport names such an
+    /// answer after its status alone.
+    var isServerRestartPage: Bool {
+        guard let statusCode, [502, 503, 504].contains(statusCode) else { return false }
+        return code == .unknown("http_\(statusCode)")
+    }
 }
