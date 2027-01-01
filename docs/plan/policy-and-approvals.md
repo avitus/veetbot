@@ -1600,12 +1600,12 @@ those routes already says.
     `TRUSTED_CONFIGURATION`, and `USER` can authorize anything.
 30. `GET /v1/approvals` and `GET /v1/approvals/{id}` are added so
     `agent approval list` has an endpoint.
-31. The scope vocabulary is one closed set of dotted strings, forty-two at
+31. The scope vocabulary is one closed set of dotted strings, fifteen at
     Milestone 4 and fifty-two today, shared by the API's route checks and by
     this pipeline's tool check.
-    Authorized milestones and ADRs add exact schedule, device, notification,
-    memory, delegation, surface, persona, email, call, People, settings, and
-    media scopes without changing exact matching or the Milestone 4 policy baseline.
+    Authorized milestones and ADRs add exact browser, schedule, device, notification,
+    memory, delegation, surface, persona, email, call, People, settings, media, records,
+    Cockpit, jobs, and code scopes without changing exact matching or the Milestone 4 policy baseline.
 32. An MCP tool may require only scopes whose first segment is `mcp` and
     whose second is the server id, so an operator configuring a server
     cannot borrow a platform scope for a remote capability.

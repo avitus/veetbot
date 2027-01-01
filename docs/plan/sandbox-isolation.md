@@ -719,7 +719,7 @@ Section 22's rule is that a tool needing a credential obtains it from
 a broker during execution and the model receives only a reference.
 The resolver is that broker's tool-facing interface, and it lives
 strictly on the worker's side. A tool whose execution target is the
-sandbox is handed a resolver that raises `CredentialUnavailable` for
+sandbox is handed `UnavailableCredentialResolver`, which refuses
 every reference, because a credential resolved inside a sandbox is a
 credential inside a sandbox no matter how it got there.
 
@@ -942,7 +942,7 @@ independent on purpose:
    requires the `SANDBOX_NETWORK` side-effect class to resolve to
    `ALLOW` — and [policy-and-approvals.md](policy-and-approvals.md)
    puts `SANDBOX_NETWORK` at `DENY` in the `default` profile, so in
-   the default deployment this is an approval.
+   the default deployment this is a denial.
 
 An approved `SANDBOX_NETWORK` grants the allowlist, not the internet.
 That sentence is the one to read twice. The approval widens the
@@ -1211,7 +1211,7 @@ occasionally the evidence.
 ### The storage key is derived, never composed
 
 ```text
-storage_key = f"{tenant_id}/{artifact_id[:2]}/{artifact_id}"
+storage_key = f"objects/{sha256(tenant_id)}/{artifact_id[:2]}/{artifact_id}"
 ```
 
 Two inputs, both platform-generated, neither caller-supplied.
@@ -1868,8 +1868,8 @@ changes what an approved `SANDBOX_NETWORK` grants, and the operator's
 [ADR-0240](../adr/0240-cockpit-mode-and-agent-authored-widgets.md) answers
 the image question above for one platform-owned purpose. The second image is
 `execution/cockpit-builder.Dockerfile`. It is built from a digest-pinned
-Debian Node base rather than this image's Alpine base, because Playwright
-WebKit needs glibc. It installs `python` for the workspace operations and
+Debian Node base rather than this image's Debian Python base, because the
+builder needs Node and Playwright WebKit. It installs `python` for the workspace operations and
 adds the locked `cockpit/` dependencies and the built kit.
 
 It runs through the same execution service under gVisor, with:
@@ -1917,8 +1917,8 @@ the tests a draft concerns.
 ## Agent-written jobs MVP (ADR-0268)
 
 The owner authorized implementation on 2026-10-29. A job is a Python module
-exporting `main(inputs, job)`. Inputs are a JSON object. `job.http.request`,
-`job.model.complete`, `job.feed.publish` and `job.log` use the existing
+exporting `main(inputs, job)`. Inputs are a JSON object. `job.http.request`, `job.mcp.read`
+(ADR-0291), `job.model.complete`, `job.feed.publish` and `job.log` use the existing
 programmatic bridge transport. Code decides which calls occur; execution does
 not automatically plan or summarize with a model. The returned value is bounded
 JSON and remains untrusted. Standard output from the program is diagnostic text,
@@ -1929,7 +1929,7 @@ execution adapter. The adapter sends source and inputs on stdin to
 `python -m agent_core.execution.job_runner` through `SandboxManager`, with a
 run and lease supplied by its caller. Source is at most 64 KiB, inputs at most
 64 KiB, and the JSON result at most 64 KiB. Execution uses the existing deadline,
-output bounds, bridge call cap and cleanup. It dispatches only the four named
+output bounds, bridge call cap and cleanup. It dispatches only the five named
 operations declared by the package. The caller must supply an authorized broker;
 the adapter itself grants no HTTP, model or feed access. No source is executed
 on the worker.
