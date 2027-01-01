@@ -9,6 +9,7 @@ dates, numbers and short searches may be typed.
 from __future__ import annotations
 
 from datetime import UTC, datetime, timedelta
+from typing import Any
 
 import pytest
 
@@ -20,6 +21,7 @@ from agent_core.domain.browser import (
     BrowserDispatchConstraint,
     BrowserElementFacts,
     BrowserFieldKind,
+    BrowserKey,
     BrowserTargetFacts,
 )
 from agent_core.domain.browser_classification import (
@@ -434,3 +436,138 @@ def test_a_task_acts_document_fence_keeps_its_prefix_and_sensitive_paths() -> No
     assert runtime._inside_document_fence(f"{ORIGIN}/lesson/2")
     assert not runtime._inside_document_fence(f"{ORIGIN}/web/auth/statements")
     assert not runtime._inside_document_fence(f"{OTHER}/lesson/2")
+
+
+# Every action kind the grant offers ("choose menus and filters"), and the
+# upload wording it never covers, in every form the classifier reads.
+
+
+def act(kind: BrowserActionKind, **fields: Any) -> BrowserAction:
+    return BrowserAction(kind=kind, expected_revision="r1", ref="r1:0", **fields)
+
+
+def field(kind: BrowserFieldKind, **facts: Any) -> BrowserElementFacts:
+    return BrowserElementFacts(field_kind=kind, **facts)
+
+
+@pytest.mark.parametrize(
+    "name",
+    ["Document uploader", "Open importer", "File uploaders", "Statement importers"],
+)
+def test_every_form_of_an_upload_word_still_asks(name: str) -> None:
+    """The classifier reads "uploader" as a file transfer; the grant must not
+    take it for the inbound download it does cover."""
+
+    coverage = cover(click(), name=name)
+
+    assert (coverage.covered, coverage.reason) == (False, "excluded.file_transfer")
+
+
+@pytest.mark.parametrize("name", ["Statement downloader", "Exported activity", "Downloads"])
+def test_every_form_of_a_download_word_stays_covered(name: str) -> None:
+    coverage = cover(click(), name=name)
+
+    assert coverage.covered, coverage.reason
+    assert coverage.consequence is BrowserActionConsequence.FILE_TRANSFER
+
+
+def test_a_download_control_inside_an_upload_dialog_still_asks() -> None:
+    facts = field(BrowserFieldKind.NONE, context_name="Upload documents")
+
+    coverage = cover(click(), name="Download template", facts=facts)
+
+    assert (coverage.covered, coverage.reason) == (False, "excluded.file_transfer")
+
+
+def test_a_chosen_option_is_covered_and_its_text_is_classified() -> None:
+    menu = field(BrowserFieldKind.SELECT)
+
+    def choose(value: str) -> BrowserCoverage:
+        return cover(
+            act(BrowserActionKind.SELECT, value=value),
+            name="Date range",
+            role="combobox",
+            facts=menu,
+            options=(value,),
+        )
+
+    assert choose("Last 90 days").covered
+    assert choose("Pay bill").reason == "excluded.payment"
+    assert choose("Delete history").reason == "excluded.destructive"
+
+
+@pytest.mark.parametrize(
+    ("action", "field_kind", "reason"),
+    [
+        (act(BrowserActionKind.CHECK), BrowserFieldKind.CHOICE, None),
+        (act(BrowserActionKind.CHECK), BrowserFieldKind.CUSTOM_CHOICE, "field_not_covered"),
+        (act(BrowserActionKind.CHECK), BrowserFieldKind.NONE, "field_not_covered"),
+        (
+            act(BrowserActionKind.SELECT, value="Last 90 days"),
+            BrowserFieldKind.TEXT,
+            "field_not_covered",
+        ),
+        (act(BrowserActionKind.PRESS, key=BrowserKey.TAB), BrowserFieldKind.SEARCH, None),
+        (act(BrowserActionKind.PRESS, key=BrowserKey.ESCAPE), BrowserFieldKind.NONE, None),
+        (act(BrowserActionKind.PRESS, key=BrowserKey.ENTER), BrowserFieldKind.EDITABLE, None),
+        # An arrow key chooses another option or radio whose label nobody read.
+        (
+            act(BrowserActionKind.PRESS, key=BrowserKey.ARROW_DOWN),
+            BrowserFieldKind.SELECT,
+            "field_not_covered",
+        ),
+        (
+            act(BrowserActionKind.PRESS, key=BrowserKey.ARROW_DOWN),
+            BrowserFieldKind.CHOICE,
+            "field_not_covered",
+        ),
+        (act(BrowserActionKind.TYPE, value="12/31/2024"), BrowserFieldKind.MULTILINE, None),
+        (
+            act(BrowserActionKind.TYPE, value="12/31/2024"),
+            BrowserFieldKind.EDITABLE,
+            "field_not_covered",
+        ),
+        (
+            act(BrowserActionKind.TYPE, value="12/31/2024"),
+            BrowserFieldKind.NUMBER,
+            "field_not_covered",
+        ),
+        (
+            act(BrowserActionKind.TYPE, value="12/31/2024"),
+            BrowserFieldKind.URL,
+            "field_not_covered",
+        ),
+        (act(BrowserActionKind.CLICK), BrowserFieldKind.DATE, None),
+    ],
+)
+def test_each_action_kind_is_covered_only_on_the_field_it_acts_on(
+    action: BrowserAction, field_kind: BrowserFieldKind, reason: str | None
+) -> None:
+    coverage = cover(action, name="Filter", role="group", facts=field(field_kind))
+
+    assert (coverage.covered, coverage.reason) == (reason is None, reason)
+
+
+def test_a_key_that_submits_a_form_to_another_origin_still_asks() -> None:
+    facts = field(
+        BrowserFieldKind.TEXT,
+        form_target=BrowserTargetFacts(same_origin=False, first_segment="collect"),
+    )
+
+    def press(key: BrowserKey) -> BrowserCoverage:
+        return cover(
+            act(BrowserActionKind.PRESS, key=key), name="Search", role="textbox", facts=facts
+        )
+
+    assert press(BrowserKey.ENTER).reason == "form_outside_origin"
+    assert press(BrowserKey.SPACE).reason == "form_outside_origin"
+    assert press(BrowserKey.TAB).covered
+
+
+def test_scrolling_needs_no_named_element() -> None:
+    scroll = act(BrowserActionKind.SCROLL, delta_y=400)
+
+    assert cover(scroll, name="", role="document").covered
+    assert cover(
+        act(BrowserActionKind.CHECK), name="", facts=field(BrowserFieldKind.CHOICE)
+    ).reason == ("unnamed_element")
