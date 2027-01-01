@@ -88,10 +88,15 @@ async def request_json(
         raise
     except (httpx.TimeoutException, httpx.TransportError) as exc:
         raise WebProviderError("tool.web.provider_unavailable", retryable=True) from exc
+    except httpx.DecodingError as exc:
+        # A body whose content encoding is corrupt arrived whole and cannot be
+        # read: invalid provider output, like one that is not JSON.
+        raise WebProviderError("tool.web.output_invalid", retryable=False) from exc
 
     try:
         decoded = json.loads(body)
-    except (UnicodeDecodeError, ValueError) as exc:
+    except (UnicodeDecodeError, ValueError, RecursionError) as exc:
+        # The byte bound admits nesting far deeper than the parser recurses.
         raise WebProviderError("tool.web.output_invalid", retryable=False) from exc
     if not isinstance(decoded, dict):
         raise WebProviderError("tool.web.output_invalid", retryable=False)

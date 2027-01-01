@@ -42,7 +42,12 @@ OUTPUT_SCHEMA: dict[str, Any] = {
 def _bounded_content(prefix: str, content: str, maximum_bytes: int) -> tuple[str, TextPart]:
     """Keep the longest character prefix whose serialized part stays in budget."""
 
-    low, high = 0, len(content)
+    # Nearly every page fits whole; only one that does not is searched, which
+    # renders it about twenty times over.
+    whole = TextPart(text=prefix + content)
+    if len(_rendered_parts_bytes([whole])) <= maximum_bytes:
+        return content, whole
+    low, high = 0, len(content) - 1
     selected = ""
     part = TextPart(text=prefix)
     while low <= high:
