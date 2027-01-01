@@ -61,8 +61,8 @@ checks it per commit; no trailer means lane A.
 | Sandbox, egress, artifact store | `sandbox-isolation.md` |
 | Skill packages, catalog, authoring | `skills.md` |
 | Knowledge documents, ingestion, passages | `knowledge-documents.md` |
-| Public-web search and page extraction | `web-access.md` |
-| Authenticated browser automation | `browser-automation.md` |
+| Public-web search, page extraction | `web-access.md` |
+| Browser automation | `browser-automation.md` |
 | Scheduled runs and recurrence | `scheduling.md` |
 | Notifications, device identity, push | `notifications-and-devices.md` |
 | Subagents, delegation, child runs | `subagents-and-delegation.md` |
@@ -74,6 +74,7 @@ checks it per commit; no trailer means lane A.
 | Persona surface, nominations, promotion | `persona-surface.md` |
 | Memory read API and browser | `memory-read-api-and-browser.md` |
 | Gmail MCP servers, email tools, bootstrap | `email-integration.md` |
+| Google Calendar | `calendar-integration.md` |
 | Client modes, foreground email, priority/style, drafts, mail memories | `email-experience.md` |
 | Devices, surfaces, Section 29 seam | `multi-device-and-surfaces.md` |
 | Device channel, SMS via the owner's iPhone | `device-channel-and-sms.md` |

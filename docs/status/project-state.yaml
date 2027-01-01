@@ -3,26 +3,58 @@
 # ADR-0409: Reviewed actions can require fresh precondition evidence alongside
 # the action outcome. No deployed recipe, authority or gate moves.
 # ADR-0408: On 2026-12-31 the owner requested reuse of generated files
-# across turns in the same chat. Live use is unverified. No gate moves.
+# across turns in the same chat. Delivered in pull request 303. Live use is
+# unverified. No gate moves.
 # ADR-0407: On 2026-12-31 the owner requested model-generated summaries
-# and compaction during long autonomous runs. Live use is unverified.
-# No milestone or gate moves.
+# and compaction during long autonomous runs. Delivered in pull request 303.
+# Live use is unverified. No milestone or gate moves.
 # ADR-0406: On 2026-12-31 the owner authorized per-folder Read, Write and
-# Admin access on the Mac. Live use is unverified. No gate moves.
+# Admin access on the Mac. Delivered in pull request 303. Live use is
+# unverified. No gate moves.
 # ADR-0405: Reviewed observations and subsequent branch rechecks can require
 # fresh navigation evidence. No deployed recipe, authority or gate moves.
 # ADR-0404: Reviewed extractions can require typed values on specific records.
 # No deployed recipe, authority or gate moves.
 # ADR-0403: Reviewed extractions can require an exact set of typed keys.
 # No deployed recipe, authority or gate moves.
+# ADR-0402 (Proposed, 2026-12-28): a scheduled job waited past its deadline
+# during a release, published a feed and then failed, and two failure notices
+# reached the same devices. The deadline is checked before a saved job starts
+# and before each broker request, a scheduled sign-in wait ends at the run
+# deadline, and one delivered failure notice covers the other per device.
+# Delivered in pull request 303. No milestone or gate moves.
 # ADR-0401: Reviewed extractions can require specific typed values in every
 # visible row. No deployed recipe, authority or gate moves.
+# ADR-0400 (Proposed): the owner requested broader automatic diagnosis of
+# service errors, tested repairs and verification of publication on the GitHub
+# review branch, extending ADR-0366, ADR-0372 and ADR-0373. Delivered in pull
+# request 302. Live delivery needs a production publication receipt and a
+# matching GitHub commit; neither is recorded. No milestone gate moves.
 # ADR-0399: Reviewed extractions can recheck the navigation destination
 # before requesting and accepting rows. No deployed recipe, authority or gate moves.
 # ADR-0398: Reviewed extractions can recheck their incoming observe branch
 # before requesting and accepting rows. No deployed recipe, authority or gate moves.
+# ADR-0397 (Proposed, 2026-12-27): at the owner's direction, a direct owner
+# instruction naming MagicPath covers its discovery calls and private drafts
+# in that interactive run. Delivered in pull request 302. No gate moves.
+# ADR-0396 (Proposed, 2026-12-27): a sign-in retry for an owner-added MCP
+# server with no stored grant and an unanswered earlier attempt registers a
+# fresh client. Delivered in pull request 302. No gate moves.
 # ADR-0395: Reviewed actions can recheck the focused region before selecting
 # controls or continuing discovery. No deployed recipe, authority or gate moves.
+# ADR-0394 (Proposed): on 2026-12-26 the owner requested the widget
+# installation and loop repairs. Maintenance finishes an approved Cockpit
+# installation after publication and places a new widget on saved boards,
+# extending ADR-0270. Delivered in pull request 300. No milestone, approval
+# threshold or Milestone 35 gate moves.
+# ADR-0393 (Proposed): on 2026-12-24 the owner authorized an opt-in exception
+# to ADR-0128 for Kindle: Remember on this device keeps the sign-in in a
+# dedicated store on that device. A live hosted lease can also save its
+# session when it is extended. Delivered in pull request 299. No gate moves.
+# ADR-0392 (Proposed): on 2026-12-24 the owner requested uninterrupted Kindle
+# imports. An affirmative request to save Kindle highlights covers each new
+# batch of rows in the owner's table. Delivered in pull request 299. No gate
+# moves.
 # ADR-0391: Reviewed actions can require the selected observe branch to hold
 # in every target window. No deployed recipe, authority or gate moves.
 # ADR-0390: Reviewed actions can require the precondition in each target
@@ -54,8 +86,9 @@
 # ADR-0384: On 2026-12-14 the owner asked that the Scale VP token refresh
 # whenever it fails. Production showed the service ends each sign-in after
 # thirty days, which no refresh extends. The owner chose a warning before the
-# end and renewal from Settings. Implemented offline; no renewal has run
-# against the real service. Proposed; no milestone or gate moves.
+# end and renewal from Settings. Pull request 288 carried it to main on
+# 2026-12-15; no renewal against the real service is recorded. Proposed; no
+# milestone or gate moves.
 # ADR-0383: Reviewed extractions can recheck readiness in the returned
 # observation before branching. No deployed recipe, authority or gate moves.
 # ADR-0382: Reviewed browser extractions can wait for readiness on the initial
@@ -250,7 +283,8 @@
 # (ADR-0310's rule, for every relevance recall), and a role-only display name
 # selects nobody. On a production clone of 2026-11-23: 103 of 114 questions
 # pass, up from 99, none lost. Accepted by the owner the same day; sandbox
-# tests only, not yet delivered. No milestone or gate moves.
+# tests only. Pull request 265 delivered it on 2026-11-24. No milestone or
+# gate moves.
 # ADR-0346 (Accepted, 2026-11-23): diagnosing the owner question set found
 # that the probe driver followed only the newest memory containing an expected
 # text, so a later mention in mail hid a delivered fact. The driver now follows
@@ -438,6 +472,17 @@
 # Review of milestones 0 through 35 on 2026-12-22 Pacific time. The API,
 # docs and public site served 20261223-011135-4353278 (PR 295). The registry
 # has 551 concrete checks and 91 placeholders. No milestone changes group.
+# Review of milestones 0 through 35 on 2027-01-01 Pacific time. Main is at
+# pull request 303 (4a011ee0, merged 2026-12-31). Pull requests 292 and 297
+# to 303 each merged with hosted CI passing on the final head and every review
+# thread resolved, and deploy-app, deploy-nginx and apple-testflight succeeded
+# on each merge. Dev is three commits ahead with ADR-0409 and ADR-0410. The
+# served release identity was not read. The registry is unchanged: 551
+# concrete checks and 91 placeholders. In the Linux container 463 bound
+# gate checks outside the PostgreSQL, sandbox and native lanes passed (578
+# cases); the twelve Milestone 33 release checks stopped at setup without
+# their reviewed release bundle, as designed. No milestone changes group and
+# the verified ceiling stays at 14.
 schema_version: 1
 
 project:
@@ -840,7 +885,7 @@ agent_jobs_mvp:
       expected_failure: 'Catching the broker call limit incorrectly returned success instead of JobExecutionError'
       resolution: 'The runner retains the bridge limit failure; the regression and complete contract partition pass'
   remaining_work:
-  - Verify the single-approval widget installation repair in production (ADR-0270; delivered in pull request 212)
+  - Verify the single-approval widget installation repair in production (ADR-0270, delivered in pull request 212; ADR-0394's maintenance continuation, delivered in pull request 300)
   - Adapt the generic collector mapping to the existing live widget feed schema
   - Mixed code/model smoke workflow in production
   - Observe the live widget for a day against ADR-0268 freshness and zero-model-cost criteria
@@ -901,6 +946,18 @@ milestones:
     - A browser or television rendering, WidgetKit, Lock Screen widgets and Live Activities
     - The assistant using MagicPath at runtime, webhook-driven import, and widgets that act
     evidence:
+    - check: Cockpit installation and recovery repairs through hosted CI and review (2026-12-25 to 2026-12-26)
+      outcome: delivered
+      detail: >-
+        Pull request 299 (merged 2026-12-25 as cf6d846d) carried the widget
+        preparation and feed-trial recovery repairs, and pull request 300
+        (merged 2026-12-26 as af08418d) ADR-0394, under which maintenance
+        finishes an approved installation after publication and places a new
+        widget on saved boards. Each passed hosted CI on its final head with
+        all eight review threads resolved, and deploy-app, deploy-nginx and
+        apple-testflight succeeded on each merge. No gate binding changed and
+        no production installation is recorded. Verified from GitHub on
+        2027-01-01.
     - check: Cockpit process configuration on 2026-12-22
       outcome: enabled
       detail: >-
@@ -921,7 +978,12 @@ milestones:
         requests 209 and 227, whose deploy-app jobs failed for causes this
         review did not establish, and pull request 191, whose merge carries no
         deploy-app status; the latest at that review was pull request 264's merge df31c490 on
-        2026-11-23.
+        2026-11-23. Read again from GitHub commit statuses on 2027-01-01:
+        deploy-app succeeded on every main merge from pull request 265
+        (b6457919) through pull request 303 (4a011ee0, 2026-12-31) except pull
+        request 288's merge 1169dee7 (2026-12-15), whose deploy-app job failed
+        for a cause this review did not establish; pull request 289's merge
+        19d4328b released the next day.
         gate.cockpit.builder_offline_under_runsc still names
         tests/gates/pending.py::pending_gate in evals/gates/cockpit.yaml, so
         the gate stays unbound; the lease and reaper half of its statement is
@@ -934,7 +996,9 @@ milestones:
         executable checks. Gates 3, 10 to 13, 19, 20, 22 and 23 name the
         pending check. The shipped src/agent_core/policy/default.yaml carries
         no cockpit.widget.write tool_rules entry, so gate 10 cannot bind yet.
-        Checked on 2026-11-23.
+        Checked on 2026-11-23 and again on 2027-01-01 at c8cac9e2:
+        evals/gates/cockpit.yaml has not changed since 2026-10-24 and the
+        shipped profile since 2026-10-09.
   '32':
     title: Memory reconsolidation (dreaming)
     status: in_progress
@@ -2102,7 +2166,11 @@ milestones:
         Production reports release 20260928-202932-e55551f. The exact-head
         item stays open because the gate bindings and the verification items
         above will change the milestone's head. Verified from GitHub on
-        2026-09-28.
+        2026-09-28. Pull request 298 (merged 2026-12-23 as 0eb59ede)
+        delivered the PostgreSQL identity narrowing that the 2026-12-23 load
+        runs above measured, with hosted CI passing on its final head and all
+        nine review threads resolved; deploy-app succeeded on the merge.
+        Verified from GitHub on 2027-01-01.
   "0":
     title: Repository and engineering foundation
     status: complete
@@ -3418,7 +3486,17 @@ milestones:
         2026-11-14) and pull request 259 (bounded call-erasure memory, merged
         2026-11-19), on the same terms; ADR-0319's publishing and pinning of
         the provider agent and a live call under either decision are not
-        recorded. Verified from GitHub on 2026-11-23.
+        recorded. Verified from GitHub on 2026-11-23. Calling has changed
+        again since: pull request 278 (the call report in the chat that
+        requested it, ADR-0367, merged 2026-12-02), pull request 282 (an
+        explicit call request naming a confirmed recipient, ADR-0375, and
+        the admission, dispatch and recovery fences, merged 2026-12-05),
+        pull request 292 (the security repairs, merged 2026-12-25) and pull
+        request 300 (call history checked before dialing, merged 2026-12-26).
+        Each passed hosted CI on its final head with every review thread
+        resolved. gate.call.admission_bounds and gate.call.live_release
+        still point at the pending check, and no live call under ADR-0367
+        or ADR-0375 is recorded. Verified from GitHub on 2027-01-01.
 
   "33":
     title: General memory search and recall
@@ -3481,6 +3559,7 @@ milestones:
       - evals/observations/general-memory-recall/20261013-native-postgres-load/
       - evals/observations/general-memory-recall/20261013-confirmation-v1/
     limitations:
+      - The twelve gate checks are the reviewed-release cases in tests/gates/general_memory_recall_m33.py, which run only when selected with VEETBOT_M33_GATE_INPUTS naming a complete reviewed release bundle; on 2027-01-01 without one each stopped at setup, as designed, and no passing run is recorded
       - Seeded retrieval is not formation, answer-use or held-out release evidence
       - PostgreSQL development comparisons retain 100 original observations and 120 task-context variants; reader-planned search answers 16 of 20 but predates the type-hint repair and cannot certify release
       - The owner approved the exact 400-scenario corpus on 2026-10-13; its independence receipt is retained under evals/observations/general-memory-recall/20261013-corpus-review/
@@ -3563,6 +3642,15 @@ milestones:
     open_items:
       - 'Owner: review the records approval tool_rules entry and regenerate formation evidence on the accepted policy version'
     evidence:
+      - check: the approval-path revisit ADR-0239 set for around 2026-12-22
+        outcome: due_no_decision_recorded
+        detail: >-
+          ADR-0239's amendment of 2026-10-22 and owner-records.md defer the
+          approval path for untrusted-turn appends, a profile edit that
+          unbinds the formation release evidence until it is regenerated, to
+          a revisit around 2026-12-22. As of 2027-01-01 no decision is
+          recorded in the ADR, the design or this file, and the shipped
+          profile carries no records tool_rules entry.
       - check: Production records configuration on 2026-12-22
         outcome: enabled
         detail: >-
@@ -3807,8 +3895,8 @@ readiness:
     are implemented; runtime verification and comparative release evidence remain
     pending, with no ceiling change. Milestones 33 (ADR-0178, 2026-10-11), 34
     (ADR-0239, 2026-10-22) and 35 (ADR-0240, 2026-10-22) are authorized with
-    design documents and registered gates; Milestone 34 is delivered behind its
-    flag and awaits owner activation.
+    design documents and registered gates; Milestone 34's flag was on in
+    production on 2026-12-22, and its approval rule awaits the owner.
     Model routing remains
     deferred on the plan's roadmap. Every plan subject through Milestone 12 has a
     design document, no milestone carries a named gap, and the gate
@@ -3818,8 +3906,8 @@ readiness:
   implementable_from_corpus: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35]
   documents_required_before_coding_reaches_them: []
 
-last_updated: '2026-12-23T08:34:34Z'
-last_reviewed_commit: 4353278f
+last_updated: '2027-01-01T21:00:00Z'
+last_reviewed_commit: c8cac9e2
 
 # ADR-0363: The owner authorized fewer approval cards in interactive Chat on
 # 2026-11-28, including single-use consent for ordinary sends. No gate moves.
