@@ -302,6 +302,9 @@ test-apple-ui-macos:
 		-only-testing:VeetbotUITests/ConversationNavigationUITests/testEmailBudgetPauseKeepsAccountingCollapsed \
 		-only-testing:VeetbotUITests/ConversationNavigationUITests/testClosedEmailComposerKeepsSendUndoVisible \
 		-only-testing:VeetbotUITests/ConversationNavigationUITests/testFollowUpSentWhileVeetbotWorksWaitsToBeRead \
+		-only-testing:VeetbotUITests/ConversationNavigationUITests/testDeletingAFolderAfterConfirmationReturnsItsConversationsToHistory \
+		-only-testing:VeetbotUITests/ConversationNavigationUITests/testFailedSubmissionRestoresDraftOnMac \
+		-only-testing:VeetbotUITests/ConversationNavigationUITests/testScheduleRunsNowPausesAndResumesOnMac \
 		CODE_SIGN_STYLE=Manual CODE_SIGN_IDENTITY=- CODE_SIGNING_REQUIRED=NO \
 		CODE_SIGN_ENTITLEMENTS= PROVISIONING_PROFILE_SPECIFIER= DEVELOPMENT_TEAM=
 

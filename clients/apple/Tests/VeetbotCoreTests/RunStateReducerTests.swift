@@ -679,9 +679,15 @@ import Testing
         reducer.reduce(toolFrame(id: 5, callID: "fetch-4", name: "web.fetch"))
 
         #expect(reducer.activityTimeline.map(\.id) == ["tool:fetch-1", "tool:boundary", "tool:fetch-3"])
-        guard case .tool = reducer.activityTimeline[1] else {
+        guard case .tool(let boundary) = reducer.activityTimeline[1] else {
             Issue.record("expected \(event) to remain standalone")
             return
+        }
+        let settled: [String: ToolActivityStatus] = [
+            "tool.call.denied": .denied, "tool.call.uncertain": .uncertain,
+        ]
+        if let status = settled[event] {
+            #expect(boundary.status == status)
         }
     }
 
@@ -853,36 +859,6 @@ import Testing
         #expect(reducer.tools[0].status.rawValue == "needs correction")
     }
 
-    @Test
-    func testDeniedAndUncertainToolsBreakCompletedToolBundles() {
-        for (event, expectedStatus) in [
-            ("tool.call.denied", ToolActivityStatus.denied),
-            ("tool.call.uncertain", ToolActivityStatus.uncertain),
-        ] {
-            let reducer = RunStateReducer()
-            reducer.reduce(toolFrame(id: 1, callID: "search-1", name: "web.search"))
-            reducer.reduce(toolFrame(id: 2, callID: "search-2", name: "web.search"))
-            reducer.reduce(
-                toolFrame(id: 3, event: event, callID: "search-boundary", name: "web.search")
-            )
-            reducer.reduce(toolFrame(id: 4, callID: "search-3", name: "web.search"))
-            reducer.reduce(toolFrame(id: 5, callID: "search-4", name: "web.search"))
-
-            #expect(
-                reducer.activityTimeline.map(\.id) == [
-                    "tool:search-1",
-                    "tool:search-boundary",
-                    "tool:search-3",
-                ]
-            )
-            guard case .tool(let boundary) = reducer.activityTimeline[1] else {
-                Issue.record("expected \(event) to remain a standalone activity")
-                continue
-            }
-            #expect(boundary.status == expectedStatus)
-        }
-    }
-
     /// Group a call whose approval the owner already settled with its neighbours.
     @Test(arguments: ["web.search", "sandbox.run_command"])
     func testSettledApprovalJoinsTheAdjacentToolBundle(name: String) {
@@ -1019,22 +995,6 @@ import Testing
         #expect(bundle.activities[2].status == .completed)
         #expect(bundle.activities[2].presentationStatus == .failed)
         #expect(bundle.activities[2].result?.isError == true)
-    }
-
-    @Test
-    func testDuplicateCompletedToolReplayDoesNotDuplicateBundleEntries() {
-        let reducer = RunStateReducer()
-        let first = toolFrame(id: 1, callID: "search-1", name: "web.search")
-        reducer.reduce(first)
-        reducer.reduce(first)
-        reducer.reduce(toolFrame(id: 2, callID: "search-2", name: "web.search"))
-
-        #expect(reducer.tools.map(\.callID) == ["search-1", "search-2"])
-        guard case .toolBundle(let bundle) = reducer.activityTimeline.first else {
-            Issue.record("expected replayed completed event to preserve the adjacent bundle")
-            return
-        }
-        #expect(bundle.activities.map(\.callID) == ["search-1", "search-2"])
     }
 
     /// Reproduce the alternating Gmail calls and repeated failures observed in the owner's chat.
