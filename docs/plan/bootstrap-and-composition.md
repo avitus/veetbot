@@ -264,17 +264,17 @@ dedicated contract suite under `tests/contract/`.
 src/agent_core/
   runtime/loop.py            replaces engine.py, with executor.py
   runtime/executor.py        replaces engine.py, with loop.py
-  runtime/supervisor.py      heartbeat, deadline, cancellation watch
+  runtime/supervisor.py      as built: the heartbeat task is in worker.py
   ports/context.py           context engine ports
   ports/memory.py            memory formation and retrieval ports
   ports/determinism.py       Clock, IdFactory
   ports/knowledge.py         extraction, chunking, the store
   ports/credentials.py       CredentialResolver
   adapters/models/anthropic_messages.py
-  adapters/models/openai_chat.py
-  adapters/models/local_openai.py
+  adapters/models/openai_chat.py   as built: chat_completions.py serves
+  adapters/models/local_openai.py  both OpenAI-compatible shapes
   adapters/memory/           in-memory and Postgres memory stores
-  cli/sessions.py            agent session create
+  cli/sessions.py            as built: every command is in cli/main.py
 tests/
   gates/                     ADDED; the structural gates of Milestone 0
   contract/                  named by the harness; not in the plan tree
@@ -419,7 +419,7 @@ src/agent_core/
   policy/default.yaml      the v0.1 policy profile
   models/policies.yaml     model_policies and provider profiles
   models/catalog.yaml      aliases, limits, context windows, prices
-  context/plan.yaml        region caps, reserves, snapshot caps, the 25,000 ceiling
+  context/plan.yaml        region caps, reserves, snapshot caps, the 26,500 ceiling
   tools/limits.yaml        registry ceilings, breaker thresholds
   runtime/limits.yaml      leases, sweep cadences, priority classes
   memory/profiles.yaml     RRF k, decay and usage knobs
@@ -710,7 +710,7 @@ decisions that can be made from configuration alone, before anything is
 built. Authentication configured or fail. Production refuses the development
 sandbox. Production refuses any policy profile, principal, or tenant name
 beginning with `eval.` or `tenant_eval`. The configured context plan's prefix
-classes sum to at most 25,000 tokens. Nothing has been constructed yet, so
+classes sum to at most 26,500 tokens. Nothing has been constructed yet, so
 nothing has to be torn down, which is the entire reason these checks are
 first rather than convenient.
 
@@ -795,7 +795,7 @@ the probe is built from a `Composition` that has no provider client on it.
 | Production refuses the dev sandbox | ADR-0008 | 1 |
 | Production cannot load an eval identity | eval spec | 1 and 4 |
 | Readiness must not call a provider | plan §16 | 5 |
-| Prefix classes fit the 25,000 ceiling | context spec | 1 and per session |
+| Prefix classes fit the 26,500 ceiling | context spec | 1 and per session |
 | Role-conditional composition | runtime spec | 5 |
 | Migrations upgrade cleanly | plan §25 | not startup |
 | A port with no contract module fails | eval spec | build gate |
@@ -1378,7 +1378,7 @@ the plan's text stands with an annotation rather than a replacement.
     tree names one module; [runtime-loop.md](runtime-loop.md) splits it in
     two and restricts `RunRepository.transition` to one of them. The split
     wins, `engine.py` is retired, and `supervisor.py` joins them.
-2.  **`.env.example` versus 220 file-layer knobs.** The definition of done
+2.  **`.env.example` versus 228 file-layer knobs.** The definition of done
     stands: every newly accepted environment key appears in `.env.example`.
     File-layer paths are not environment keys and remain enumerated and
     documented by their owning committed defaults; moving a key into a default
@@ -1389,8 +1389,8 @@ the plan's text stands with an annotation rather than a replacement.
     Milestone 2. The port is declared once and implemented twice.
 4.  **Transaction hygiene in Milestone 0 versus Milestone 2.** The check is a
     Milestone 0 deliverable; the gate is a Milestone 2 acceptance criterion.
-5.  **`agent run <prompt>` versus `agent run get <id>`.** Five reserved
-    subcommand words, and `--` for the literal.
+5.  **`agent run <prompt>` versus `agent run get <id>`.** Reserved
+    subcommand words (ten today), and `--` for the literal.
 
 ## Decisions
 
@@ -1400,8 +1400,8 @@ the plan's text stands with an annotation rather than a replacement.
    and fake-for-OpenAI configuration changes rather than code changes.
 2. **A value is an environment variable if and only if it differs between
    two deployments of the same revision and cannot be committed.** That
-   sorts all 200 declared knobs into files and leaves ten fields in
-   `Settings`.
+   sorts all 228 declared knobs into files and leaves the core fields and
+   the later deployment controls in `Settings`.
 3. **The environment never overrides a file; it is interpolated into one at
    named non-policy points.** Policy-semantic documents reject interpolation,
    so a deployment cannot change an effective policy rule without changing the
@@ -1771,9 +1771,9 @@ The outbox and the importer require the GitHub App credential delivered with
 `LoadCredential` to the maintenance role. That role refuses to start them
 without it, and no other process receives the credential.
 
-Unset, none of these exists. The flag, the image setting, the App identifiers
-and the `cockpit/profiles.yaml` knobs join the executable inventory when the
-implementation lands. The detailed contract is [cockpit.md](cockpit.md).
+Unset, none of these exists. The flag, the image setting and the App identifiers
+are environment keys in `.env.example`, and the ten `cockpit/profiles.yaml` knobs
+are in the executable inventory. The detailed contract is [cockpit.md](cockpit.md).
 
 ## Integration key composition (ADR-0275)
 
