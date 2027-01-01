@@ -69,6 +69,41 @@ async def test_display_that_exits_before_reporting_a_name_fails_the_start(tmp_pa
         await display.start()
 
 
+async def test_display_that_reports_something_other_than_a_number_is_stopped(
+    tmp_path: Path,
+) -> None:
+    display = XvfbDisplay(
+        executable=_display_server(tmp_path, "os.write(descriptor, b'oops\\n')\ntime.sleep(60)\n")
+    )
+
+    with pytest.raises(OSError, match="virtual display did not start"):
+        await display.start()
+
+    assert not _process_exists(tmp_path)
+
+
+async def test_a_missing_display_server_fails_the_start_and_leaves_nothing_to_close(
+    tmp_path: Path,
+) -> None:
+    display = XvfbDisplay(executable=str(tmp_path / "no-such-Xvfb"))
+
+    with pytest.raises(FileNotFoundError):
+        await display.start()
+
+    await display.close()
+
+
+async def test_closing_a_display_twice_is_safe(tmp_path: Path) -> None:
+    executable = _display_server(tmp_path, "os.write(descriptor, b'9\\n')\ntime.sleep(60)\n")
+    display = XvfbDisplay(executable=executable)
+    await display.start()
+
+    await display.close()
+    await display.close()
+
+    assert not _process_exists(tmp_path)
+
+
 async def test_display_that_never_reports_a_name_is_killed(tmp_path: Path) -> None:
     display = XvfbDisplay(
         executable=_display_server(tmp_path, "time.sleep(60)\n"),
