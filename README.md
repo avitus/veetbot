@@ -31,7 +31,8 @@ box.
   execution path.
 - **Remember with context.** Long-term memory records where information came
   from, supports corrections and deletion, and makes retrieval decisions
-  inspectable.
+  inspectable. The app lets you browse what it remembers and shape its
+  persona.
 - **Keep you in control.** Deterministic policy rules, scoped credentials,
   isolated execution, and approval prompts guard consequential actions.
 - **Work with your mail and the people in it.** The optional Gmail integration
@@ -41,15 +42,26 @@ box.
   write to, with the evidence behind each fact.
 - **Handle work while you are away.** Durable schedules, offline results, and
   notifications let useful work continue beyond an open chat window.
+- **See what matters at a glance.** The optional Cockpit is a board of live
+  widgets in the Apple client. Ask in chat and Veetbot writes one, builds it in
+  an isolated sandbox, and publishes it only after you approve the change.
+- **Keep your own records and files in reach.** Optional owner records hold
+  numeric series and small tables you ask it to track, chats file into
+  folders, and on a Mac you choose it can read or change files only in the
+  folders you share, at the access level you set.
 - **Meet you where you work.** Use the command line, the versioned HTTP API and
   event stream, the downloadable terminal client, the native Apple client, or
-  an optional paired Telegram chat.
+  an optional paired Telegram chat. Phone calls, texting through your own
+  iPhone and a WhatsApp business number are optional channels whose live
+  acceptance is still in progress.
 - **Make behavior testable.** Reproducible evaluations and named release gates
   turn agent quality, safety, and recovery into things a team can verify.
 
 [Milestones](docs/status/milestones.md) lists all 36 workstreams and their
 remaining acceptance checks. Milestones 0 through 14 and seven parallel
-milestones are complete. Operational hardening is next. The production
+milestones are complete. The other fourteen, among them Gmail, People,
+Cockpit, owner records, calling, SMS and WhatsApp, have shipped code and open
+acceptance checks. Operational hardening is next. The production
 application monitor tracks failures and queue health. Independent outage
 alerts and verified backup restoration remain open.
 
@@ -192,7 +204,7 @@ its own [setup guide](clients/apple/README.md).
 | --- | --- |
 | `make check` | Run formatting, lint, types, fast tests, the real-browser partition, deployment, documentation, website, and Cockpit checks with two concurrent jobs |
 | `make format` | Apply Ruff formatting and safe lint fixes |
-| `make test` | Run every non-live Python test |
+| `make test` | Run every Python test except the live and browser-image ones |
 | `make test-static` | Run unit and structural tests with two workers |
 | `make test-contract` | Run shared contracts against in-memory and fake adapters |
 | `make test-integration` | Run tests that need PostgreSQL or another local service, against a scratch database (below) |
@@ -241,7 +253,7 @@ scheduling, notification, email, calendar, trajectory-export, memory API,
 Scale VP, owner-added MCP server, integration-key, records, and Cockpit
 features are disabled by default. Their available environment switches are
 documented in [`.env.example`](.env.example). The switches for calling,
-agent-written jobs, and code mode are described in the
+agent-written jobs, code mode, Mac folder access, and SMS are described in the
 [deployment runbook](docs/deployment.md), and those for messaging surfaces in
 the [Telegram](docs/telegram-surface-runbook.md) and
 [WhatsApp](docs/whatsapp-integration-runbook.md) runbooks.

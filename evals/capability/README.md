@@ -28,10 +28,13 @@ evidence. Generate a real artifact with the checked-in 25-case labeled corpus:
 ```text
 RUN_LIVE_MODEL_TESTS=1 uv run agent eval memory-formation \
   --model-policy balanced --policy-profile default \
+  --formation-policy formation@10 \
   --build-ref <immutable-build-ref> --output <new-evidence-path>
 ```
 
-The command refuses to overwrite an existing path. It resolves the provider and
+Without `--formation-policy` the command evaluates the frozen `formation@8`
+control, which no longer ships an artifact. The command refuses to overwrite an
+existing path. It resolves the provider and
 model, computes the corpus hash, compares isolated deterministic and provider
 arms, and atomically creates the artifact only after the typed activation gate
 passes. Passing requires lift over the deterministic arm, complete support for at

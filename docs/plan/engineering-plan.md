@@ -3485,7 +3485,7 @@ history or artifacts as retrieval sources, belief merge or global
 consolidation, an HTTP memory surface, or experiential and strategy memory.
 Those were left in roadmap item B6, each entering on this milestone's evidence.
 Milestone 32 now authorizes belief merge and whole-store consolidation; its
-detailed design and twenty-four gates are registered; runtime work remains pending.
+twenty-four gates are registered and its runtime is implemented; twenty-two gates remain pending.
 
 ### Milestone 17: Memory read API and browser
 
@@ -4309,8 +4309,8 @@ Requirements and acceptance direction:
   Bind activation to current comparative evidence; authorization alone is not
   a passing quality gate. The detailed design specifies the numeric targets.
 
-Phase 1 specifies contracts and provides evaluation tooling; runtime behavior
-and comparative release evidence remain pending. Embeddings, external
+Phase 1 specified contracts and evaluation tooling. The runtime is implemented except the once and dry-run
+operator commands; its gate bindings and comparative release evidence remain pending. Embeddings, external
 memory providers, learned policies, arbitrary multi-hop graph inference,
 arbitrary history/artifact retrieval and automatic historical re-extraction
 remain outside this milestone. People identity rules remain with Milestone 28.

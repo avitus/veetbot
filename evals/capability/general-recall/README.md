@@ -28,3 +28,8 @@ Actual formation is recorded once; subsequent
 arms verify matching inputs and formed state before executing retrieval and their
 real reader. The exploratory latency and case-cost ceilings are recorded separately
 under `evals/observations/general-memory-recall/20261012-postgres-baselines/`.
+
+The six `postgres-paired-v6-*` arms (sparse, dense, hybrid, reranking, reader
+planning and task context) run over `pilot.task-context.v1.jsonl` and are the
+later task-context comparison. Their observations are under
+`evals/observations/general-memory-recall/20261012-postgres-paired-v6/`.

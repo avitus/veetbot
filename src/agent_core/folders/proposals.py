@@ -23,7 +23,6 @@ from agent_core.domain.folders import (
     FolderProposalKind,
     FolderProposalState,
     FolderWithdrawalReason,
-    ThreadFolder,
     folder_name_key,
     is_chat_session,
     normalize_folder_name,
@@ -432,5 +431,4 @@ __all__ = [
     "FOLDER_PROPOSAL_NEAR_DUPLICATE",
     "FOLDER_PROPOSAL_SNIPPET_CHARS",
     "FolderProposalPass",
-    "ThreadFolder",
 ]

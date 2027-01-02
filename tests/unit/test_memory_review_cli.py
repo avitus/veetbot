@@ -10,6 +10,7 @@ from typer.testing import CliRunner
 
 from agent_core.cli import main as cli_main
 from agent_core.cli.main import app
+from agent_core.domain.errors import ConflictError, NotFoundError
 from tests.contract.memory_fixtures import memory
 
 
@@ -143,3 +144,31 @@ def test_memory_reconcile_conflicts_reports_by_default_and_writes_on_confirm(
     assert committed.exit_code == 0, committed.output
     assert json.loads(committed.stdout)["dry_run"] is False
     assert seen == [False, True]
+
+
+@pytest.mark.parametrize(
+    "refusal",
+    [
+        NotFoundError("memory not found"),
+        ConflictError(
+            "a correction already superseded this memory", reason="memory.already_superseded"
+        ),
+    ],
+)
+def test_a_refused_review_prints_its_reason_and_exits_unsuccessfully(
+    monkeypatch: pytest.MonkeyPatch, refusal: Exception
+) -> None:
+    """ADR-0247: a belief confirm refuses is a one-line refusal, not a traceback."""
+
+    async def refuse(belief_id: UUID, outcome: str, replacement: str | None) -> object:
+        del belief_id, outcome, replacement
+        raise refusal
+
+    monkeypatch.setattr(cli_main, "_memory_review", refuse)
+    result = CliRunner().invoke(
+        app, ["memory", "review", str(UUID(int=501)), "--outcome", "confirm"]
+    )
+
+    assert result.exit_code == 1
+    assert isinstance(result.exception, SystemExit)
+    assert str(refusal) in result.output

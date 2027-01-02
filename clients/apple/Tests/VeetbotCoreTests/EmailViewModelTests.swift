@@ -7721,3 +7721,244 @@ private final class EmailTestURLProtocol: URLProtocol {
     }
     override func stopLoading() {}
 }
+
+// MARK: - The reply the owner saves, discards and approves
+
+/// What a saved reply carries, and what the draft shows when a save, a discard
+/// or the send approval is refused (docs/plan/email-experience.md: the reply
+/// sent is the exact revision the owner reviewed, every draft write is
+/// compare-and-set, and a send is resolved once).
+extension EmailViewModelTests {
+    /// The recipients and subject decide who receives the reply and what it
+    /// says: the save carries them as edited, with blanks dropped.
+    @Test func testSavedReplyCarriesTheEditedRecipientsSubjectAndBody() async throws {
+        let requests = EmailRequestRecorder()
+        let model = try makeModel { request in
+            if request.httpMethod == "PUT" {
+                requests.append(request)
+                return (200, self.draftJSON(revision: 2, body: "See you Thursday."))
+            }
+            return (200, self.threadJSON(draft: self.draftJSON()))
+        }
+        defer { model.resetConnection() }
+        await model.openThread(threadID)
+
+        model.changeEdit(\.to, to: "alex@example.test,  sam@example.test ,")
+        model.changeEdit(\.cc, to: " lee@example.test")
+        model.changeEdit(\.bcc, to: " , ")
+        model.changeEdit(\.subject, to: "Re: Board discussion (Thursday)")
+        model.changeEdit(\.body, to: "See you Thursday.")
+        #expect(await model.saveDraft())
+
+        let request = try #require(requests.snapshot.first)
+        let sent = try Self.archiveRequestBody(request)
+        #expect(request.url?.path == "/v1/email/drafts/\(draftID.uuidString)")
+        #expect(sent["to"] as? [String] == ["alex@example.test", "sam@example.test"])
+        #expect(sent["cc"] as? [String] == ["lee@example.test"])
+        #expect(sent["bcc"] as? [String] == [])
+        #expect(sent["subject"] as? String == "Re: Board discussion (Thursday)")
+        #expect(sent["body"] as? String == "See you Thursday.")
+        #expect(sent["expected_revision"] as? Double == 1)
+        #expect(sent["attachment_ids"] == nil, "A draft without files says nothing about files")
+        #expect(request.value(forHTTPHeaderField: "Idempotency-Key")?.isEmpty == false)
+        #expect(requests.snapshot.count == 1)
+    }
+
+    /// A save the server could not take keeps the owner's words and says so
+    /// beside the draft. The same text is then the same save, under the same
+    /// key, so a save whose answer was lost is not stored twice; changed text
+    /// is a new save.
+    @Test func testFailedSaveKeepsTheEditAndRepeatsItUnderTheSameKey() async throws {
+        let requests = EmailRequestRecorder()
+        let recovered = EmailTestFlag()
+        let model = try makeModel { request in
+            if request.httpMethod == "PUT" {
+                requests.append(request)
+                guard recovered.isSet else { return (500, Self.error("internal", "Mail is unavailable. Try again.")) }
+                let text = try Self.archiveRequestBody(request)["body"] as? String ?? ""
+                return (200, self.draftJSON(revision: text == "First wording" ? 2 : 3, body: text))
+            }
+            return (200, self.threadJSON(draft: self.draftJSON()))
+        }
+        defer { model.resetConnection() }
+        await model.openThread(threadID)
+        model.changeEdit(\.body, to: "First wording")
+
+        #expect(await model.saveDraft() == false)
+        #expect(model.currentEdit?.body == "First wording")
+        #expect(model.currentEdit?.isDirty == true)
+        #expect(model.draftActionMessage == "Mail is unavailable. Try again.")
+        #expect(!model.isSaving)
+
+        recovered.set()
+        #expect(await model.saveDraft())
+        let firstKeys = requests.snapshot.compactMap { $0.value(forHTTPHeaderField: "Idempotency-Key") }
+        #expect(firstKeys.count >= 2)
+        #expect(Set(firstKeys).count == 1, "The same unsaved text is the same save")
+        #expect(model.draftActionMessage == nil)
+        #expect(model.currentEdit?.isDirty == false)
+        #expect(model.draft?.revision == 2)
+
+        model.changeEdit(\.body, to: "Second wording")
+        #expect(await model.saveDraft())
+        let lastKey = try #require(requests.snapshot.last?.value(forHTTPHeaderField: "Idempotency-Key"))
+        #expect(!firstKeys.contains(lastKey), "Changed text is a different save")
+        #expect(model.draft?.revision == 3)
+        #expect(model.draft?.body == "Second wording")
+    }
+
+    /// Discarding names the revision the owner saw, so a draft changed on
+    /// another device is not thrown away unseen.
+    @Test func testDiscardingADraftDeletesTheRevisionOnScreenAndDropsItsEdit() async throws {
+        let requests = EmailRequestRecorder()
+        let model = try makeModel { request in
+            if request.httpMethod == "DELETE" {
+                requests.append(request)
+                return (204, "")
+            }
+            guard requests.snapshot.isEmpty else {
+                // The thread as the server returns it once it has no draft.
+                return (200, self.threadJSON().replacingOccurrences(
+                    of: "\"draft_id\":\"\(self.draftID)\"", with: "\"draft_id\":null"))
+            }
+            return (200, self.threadJSON(draft: self.draftJSON(revision: 4)))
+        }
+        defer { model.resetConnection() }
+        await model.openThread(threadID)
+        model.changeEdit(\.body, to: "Words about to be discarded")
+
+        await model.discardDraft()
+
+        let request = try #require(requests.snapshot.first)
+        #expect(request.url?.path == "/v1/email/drafts/\(draftID.uuidString)")
+        #expect(request.url?.query == "expected_revision=4")
+        #expect(request.value(forHTTPHeaderField: "Idempotency-Key")?.isEmpty == false)
+        #expect(requests.snapshot.count == 1)
+        #expect(model.draft == nil)
+        #expect(model.currentEdit == nil)
+        #expect(model.draftActionMessage == nil)
+    }
+
+    /// A discard the server refuses discards nothing: the draft and the unsaved
+    /// words stay, and the refusal is shown beside them.
+    @Test func testRefusedDiscardKeepsTheDraftAndTheUnsavedWords() async throws {
+        let model = try makeModel { request in
+            if request.httpMethod == "DELETE" {
+                return (409, Self.error("conflict", "This draft changed on another device."))
+            }
+            return (200, self.threadJSON(draft: self.draftJSON()))
+        }
+        defer { model.resetConnection() }
+        await model.openThread(threadID)
+        model.changeEdit(\.body, to: "Words worth keeping")
+
+        await model.discardDraft()
+
+        #expect(model.draft?.id == draftID)
+        #expect(model.currentEdit?.body == "Words worth keeping")
+        #expect(model.draftActionMessage == "This draft changed on another device.")
+    }
+
+    /// The owner's decision on the reviewed send is sent once, as chosen, and
+    /// closes the review. An approved send that went out says nothing more; an
+    /// approved send that did not go out says so; a denied one is silent.
+    @Test(arguments: [
+        (ApprovalDecision.approveOnce, "sent", String?.none),
+        (.approveOnce, "ready", "Nothing was sent: Gmail couldn't be checked, or the reply changed. Your draft is kept; send again."),
+        (.deny, "ready", nil),
+    ])
+    func testResolvingTheReviewedSendSendsTheDecisionOnceAndReportsOnlyAnUnsentReply(
+        decision: ApprovalDecision, draftStatusAfterwards: String, message: String?
+    ) async throws {
+        let requests = EmailRequestRecorder()
+        let model = try makeModel(pollNanoseconds: 1_000) { request in
+            let path = request.url!.path
+            if path.hasSuffix("accounts") { return (200, Self.accountsJSON) }
+            if path.contains("/approvals/") {
+                if request.httpMethod == "POST" {
+                    requests.append(request)
+                    return (200, self.approvalJSON(body: "Thanks, I will review the agenda.")
+                        .replacingOccurrences(of: "\"status\":\"PENDING\"", with: "\"status\":\"APPROVED\""))
+                }
+                return (200, self.approvalJSON(body: "Thanks, I will review the agenda."))
+            }
+            if path.contains("/runs/") { return (200, self.runJSON(status: "COMPLETED")) }
+            let status = requests.snapshot.isEmpty ? "awaiting_approval" : draftStatusAfterwards
+            return (200, self.threadJSON(draft: self.draftJSON(status: status)))
+        }
+        defer { model.resetConnection() }
+        await model.openThread(threadID)
+        await model.loadReview()
+        #expect(model.review?.id == approvalID)
+
+        await model.resolveSend(decision)
+
+        let request = try #require(requests.snapshot.first)
+        #expect(request.url?.path == "/v1/approvals/\(approvalID.uuidString)/resolve")
+        #expect(try Self.archiveRequestBody(request)["decision"] as? String == decision.rawValue)
+        #expect(requests.snapshot.count == 1)
+        #expect(model.review == nil)
+        #expect(model.draftActionMessage == message)
+        #expect(!model.isPreparingSend)
+    }
+
+    /// The answer to the decision was lost, but the decision took. The review
+    /// closes on what the server says, the failure is shown beside the draft,
+    /// and no second decision is sent.
+    @Test func testLostSendDecisionClosesTheReviewOnceTheServerShowsItResolved() async throws {
+        let requests = EmailRequestRecorder()
+        let model = try makeModel { request in
+            let path = request.url!.path
+            if path.hasSuffix("accounts") { return (200, Self.accountsJSON) }
+            if path.contains("/approvals/") {
+                if request.httpMethod == "POST" {
+                    requests.append(request)
+                    return (400, Self.error("malformed_request", "The answer was lost."))
+                }
+                let resolved = !requests.snapshot.isEmpty
+                return (200, self.approvalJSON(body: "Thanks, I will review the agenda.")
+                    .replacingOccurrences(
+                        of: "\"status\":\"PENDING\"", with: "\"status\":\"\(resolved ? "APPROVED" : "PENDING")\""))
+            }
+            return (200, self.threadJSON(draft: self.draftJSON(status: "awaiting_approval")))
+        }
+        defer { model.resetConnection() }
+        await model.openThread(threadID)
+        await model.loadReview()
+        #expect(model.review?.id == approvalID)
+
+        await model.resolveSend(.approveOnce)
+
+        #expect(model.review == nil, "The server shows the decision as made")
+        #expect(model.draftActionMessage == "The answer was lost.")
+        #expect(requests.snapshot.count == 1)
+        #expect(!model.isPreparingSend)
+    }
+
+    /// The same failure while the approval is still pending leaves the review
+    /// open, so the owner can decide again.
+    @Test func testFailedSendDecisionLeavesAPendingReviewOpen() async throws {
+        let requests = EmailRequestRecorder()
+        let model = try makeModel { request in
+            let path = request.url!.path
+            if path.hasSuffix("accounts") { return (200, Self.accountsJSON) }
+            if path.contains("/approvals/") {
+                if request.httpMethod == "POST" {
+                    requests.append(request)
+                    return (400, Self.error("malformed_request", "Not accepted."))
+                }
+                return (200, self.approvalJSON(body: "Thanks, I will review the agenda."))
+            }
+            return (200, self.threadJSON(draft: self.draftJSON(status: "awaiting_approval")))
+        }
+        defer { model.resetConnection() }
+        await model.openThread(threadID)
+        await model.loadReview()
+
+        await model.resolveSend(.approveOnce)
+
+        #expect(model.review?.id == approvalID)
+        #expect(model.draftActionMessage == "Not accepted.")
+        #expect(requests.snapshot.count == 1)
+    }
+}

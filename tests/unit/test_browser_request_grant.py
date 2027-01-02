@@ -398,6 +398,16 @@ async def test_allowing_a_request_needs_the_grant_scope() -> None:
             "request_grant_unavailable",
         ),
         ({"metadata": {}}, None, "request_grant_unavailable"),
+        (
+            {"profile_update": {"allowed_origins": ("https://www.chase.com",)}},
+            None,
+            "request_grant_unavailable",
+        ),
+        (
+            {"metadata": {"browser_profile_id": str(UUID(int=9))}},
+            None,
+            "request_grant_unavailable",
+        ),
     ],
 )
 async def test_an_unavailable_or_mismatched_allow_leaves_the_card_pending(
@@ -416,6 +426,37 @@ async def test_an_unavailable_or_mismatched_allow_leaves_the_card_pending(
 
     assert raised.value.reason == reason
     assert (await subject.stored()).status is ApprovalStatus.PENDING
+
+
+async def test_an_allow_waits_for_an_open_sign_in_to_record_its_outcome() -> None:
+    """ADR-0128 decision 10: no grant pins a login whose sign-in is still open."""
+    subject = await world()
+    async with subject.uow_factory() as uow:
+        await uow.browser_authentications.create(
+            BrowserAuthenticationRecord(
+                id=UUID(int=0xA11),
+                tenant_id=principal().tenant_id,
+                principal_id=principal().principal_id,
+                profile_id=PROFILE,
+                status=BrowserAuthenticationStatus.AUTHENTICATION_REQUIRED,
+                expires_at=WHEN + timedelta(minutes=5),
+                created_at=WHEN,
+                updated_at=WHEN,
+            )
+        )
+
+    with pytest.raises(ConflictError) as raised:
+        await subject.service().resolve(
+            owner("approval.resolve", "browser.grant.write"),
+            APPROVAL,
+            ApprovalResolutionType.APPROVE_FOR_REQUEST,
+            None,
+            request_grant=RequestGrantEcho(profile_id=PROFILE),
+        )
+
+    assert raised.value.reason == "request_grant_unavailable"
+    assert (await subject.stored()).status is ApprovalStatus.PENDING
+    assert await subject.events("browser.request_grant.created") == []
 
 
 async def test_without_request_grants_composed_the_allow_is_unavailable() -> None:

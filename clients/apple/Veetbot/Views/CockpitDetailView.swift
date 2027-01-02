@@ -42,7 +42,8 @@ struct CockpitWidgetDetailView: View {
                     history(detail)
                     if !detail.importFailures.isEmpty { failures(detail) }
                     actions(detail)
-                } else {
+                } else if model.errorMessage == nil {
+                    // A failed read says so above; reopening the widget reads it again.
                     ProgressView().frame(maxWidth: .infinity).padding(.top, VeetSpace.s5)
                 }
             }

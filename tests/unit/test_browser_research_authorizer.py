@@ -515,3 +515,103 @@ async def test_a_navigation_refusal_is_stored_in_words_an_earlier_release_reads(
     assert not result.allowed
     assert result.reason_code == f"browser.research.{expected}"
     assert "not_navigation" not in RESEARCH_NOT_COVERED_REASONS
+
+
+@pytest.mark.parametrize(
+    "change",
+    ["another_tool", "worker_target", "already_allowed", "denied"],
+)
+async def test_an_action_the_permission_could_never_cover_names_no_authority(change: str) -> None:
+    """Only a ``browser.act`` awaiting approval is the permission's to answer; for
+    anything else it names no authorization kind, so no card cites it."""
+    h = await harness(with_grant=False)
+    action = proposed(name="browser.navigate") if change == "another_tool" else proposed()
+    if change == "worker_target":
+        action = action.model_copy(
+            update={"target": action.target.model_copy(update={"kind": "worker"})}
+        )
+    verdict = decision()
+    if change in {"already_allowed", "denied"}:
+        kind = PolicyDecisionType.ALLOW if change == "already_allowed" else PolicyDecisionType.DENY
+        verdict = verdict.model_copy(update={"decision": kind})
+
+    result = await BrowserResearchAuthorizer(
+        bookkeeping_owner=owner(),
+        provider=h.provider,
+        uow_factory=h.uow_factory,
+        policy=h.policy,
+        now=lambda: WHEN,
+    ).authorize(
+        action=action,
+        decision=verdict,
+        principal=owner().model_copy(update={"scopes": {"browser.profile.read"}}),
+        run=run(),
+        agent_version=run().agent_version,
+        action_deadline=WHEN + timedelta(seconds=30),
+        turn=BROWSER_TURN,
+    )
+
+    assert (result.allowed, result.reason_code) == (False, "browser.research.not_applicable")
+    assert (result.authorization_kind, result.dispatch_constraint) == (None, None)
+    assert h.policy.calls == []
+
+
+@pytest.mark.parametrize("problem", ["invalid_action", "scheduled_card_activity"])
+async def test_research_refuses_malformed_actions_and_scheduled_card_activity(
+    problem: str,
+) -> None:
+    """ADR-0300: card activity opens only for the owner's own message, never a
+    schedule's; arguments that are not a browser action are never described."""
+    from tests.unit.test_browser_task_grant_authorizer import PROFILE
+
+    scheduled = problem == "scheduled_card_activity"
+    h = await harness(
+        page=snapshot(
+            url="https://secure.chase.com/web/auth/dashboard#/dashboard/transactions/123/CARD/BAC",
+            name="See all transactions",
+        )
+        if scheduled
+        else snapshot(),
+        metadata={"browser_profile_id": str(PROFILE), "schedule_id": str(UUID(int=9))}
+        if scheduled
+        else None,
+        profile_update={"allowed_origins": ("https://secure.chase.com",)} if scheduled else {},
+        with_grant=False,
+    )
+    principal = owner().model_copy(update={"scopes": {"browser.profile.read"}})
+    current = run()
+    async with h.uow_factory() as uow:
+        await uow.runs.create(current)
+        seed = await uow.events.append(
+            NewEvent(
+                session_id=SESSION,
+                run_id=RUN,
+                event_type="user.message.created",
+                actor_type="scheduler" if scheduled else "principal",
+                actor_id=principal.principal_id,
+                payload={"content": "Review the card activity."},
+            )
+        )
+
+    result = await BrowserResearchAuthorizer(
+        bookkeeping_owner=owner(),
+        provider=h.provider,
+        uow_factory=h.uow_factory,
+        policy=h.policy,
+        now=lambda: WHEN,
+    ).authorize(
+        action=proposed()
+        if scheduled
+        else proposed({"kind": "click", "expected_revision": "revision-7"}),
+        decision=decision(),
+        principal=principal,
+        run=current.model_copy(update={"seed_event_sequence": seed.sequence}),
+        agent_version=current.agent_version,
+        action_deadline=WHEN + timedelta(seconds=30),
+        turn=BROWSER_TURN,
+    )
+
+    expected = "not_owner_seed" if scheduled else "invalid_action"
+    assert (result.allowed, result.reason_code) == (False, f"browser.research.{expected}")
+    assert result.authorization_kind == "browser_research"
+    assert result.dispatch_constraint is None

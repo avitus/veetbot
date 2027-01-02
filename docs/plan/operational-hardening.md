@@ -19,7 +19,7 @@ architectural decisions; ADR-0061 records the authorization.
 The deployment page states the risk plainly: the single-server failure domain
 has "no required cloud firewall, off-host database, backup, restore rehearsal,
 monitoring, load balancer, rolling deployment, or high availability. Loss of
-the Droplet may mean unrecoverable data loss" (deployment.md:2732-2735). ADR-0046
+the Droplet may mean unrecoverable data loss" (deployment.md:2786-2789). ADR-0046
 accepted that at launch as an explicit decision, not a claim that the controls
 lack value. Milestone 15 converts "unrecoverable" into "recoverable within the
 backup window" and makes the owner aware when production degrades, and it
@@ -421,9 +421,9 @@ Metrics carry no secret, path, or environment value.
    the production-refusal guard; wire the CI integration job. **M15.**
 3. Add the backup timer, environment file, release validation, the
    pre-release dump in `release.sh`, and the escrow target. **M15.**
-4. Add `agent ops probe`, `healthcheck.sh`, the `ops_alert` kind on the
-   Milestone 12 outbox with cool-down state, the dead-man pings, and the
-   timer. **M15.**
+4. Add `agent ops probe`, `healthcheck.sh`, the host-signal producer of the
+   existing `ops_alert` kind on the Milestone 12 outbox with cool-down state,
+   the dead-man pings, and the timer. **M15.**
 5. Add `rollback.sh` and its tests, the sudoers reconciliation, and the
    watchdog lines and notify helper for the worker roles. **M15.**
 6. Add the firewall rules and apply script, the host firewall and SSH
@@ -516,14 +516,14 @@ Metrics carry no secret, path, or environment value.
 ## Open questions
 
 1. Whether the backup and restore tranche should be pulled ahead of Milestones
-   12 through 14. It has no dependency on them and the risk it addresses is
-   live; the ordering is the owner's.
+   12 through 14 was settled by events: those milestones completed first. The
+   tranche is still open and the risk it addresses is live.
 2. Whether the age identity should also exist as a root-only copy on the host,
    which would allow a nightly full off-host rehearsal at the cost of the host
    being able to read its own backups.
 3. Retention: seven daily and four weekly, or also a few monthly; and the
    acceptance of erased content surviving up to thirty-five days in backups.
-4. Alert routing: push only, or also Telegram once Milestone 14 exists; the
+4. Alert routing: push only, or also Telegram, which Milestone 14 now provides; the
    outbox makes a second destination a configuration change.
 5. Whether an OTLP exporter is ever worth a credential for a single-owner
    host.

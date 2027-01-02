@@ -63,7 +63,7 @@ def _builder(
     tool_result_budget: int = TOOL_RESULT_BUDGET,
     reader: bool = False,
 ) -> BudgetedContextBuilder:
-    tools = (
+    tools: tuple[ToolSpec, ...] = (
         (UpdateWorkingStateTool.spec, WebFetchTool.spec) if working_state else (WebFetchTool.spec,)
     )
     if reader:

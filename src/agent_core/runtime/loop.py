@@ -431,8 +431,29 @@ async def prepare_recall(
     try:
         async with asyncio.timeout(1):
             queries = tuple(await context.prepare_recall.plan(context.run, context.checkpoint))
-    except Exception:
-        return  # Execution-bound planning failure retains the zero-search permit for this step.
+    except Exception as exc:
+        # Execution-bound planning failure retains the zero-search permit for this
+        # step. The run goes on; planning is part of preparation, so the operator
+        # reads the same two records, told apart by their phase.
+        if isinstance(exc, TimeoutError):
+            logger.warning(
+                "recall_preparation_timed_out",
+                extra={
+                    "run_id": str(context.run.id),
+                    "step_number": context.run.step_count,
+                    "recall_phase": "planning",
+                },
+            )
+        else:
+            log_failure(
+                logger,
+                "recall_preparation_failed",
+                exc,
+                phase="recall_planning",
+                run_id=str(context.run.id),
+                step_number=context.run.step_count,
+            )
+        return
     context.token.raise_if_cancelled()
     remaining = 4 - (0 if budget is None else budget.searches)
     reservation_seconds = (

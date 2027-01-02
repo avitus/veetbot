@@ -229,7 +229,9 @@ The retrieval profile names `semantic_channel: hybrid` by default. The explicit
 prepared semantic query is available, while retaining all visibility, lifecycle,
 trust, rendering and output-budget rules. Its trace identifies the dense channel.
 An unavailable semantic query retains the existing sparse fallback; evaluators
-must record that fallback and cannot count it as a dense observation. The complete
+must record that fallback and cannot count it as a dense observation. A failed
+index slice or query preparation, other than a withdrawn admission, also writes one
+content-free warning naming the error class. The complete
 profile remains part of release identity, and semantic retrieval remains disabled
 by default. [ADR-0191](../adr/0191-experimental-relevance-reranking.md) adds a
 separately admitted, default-off relevance reranking ablation after fusion. It

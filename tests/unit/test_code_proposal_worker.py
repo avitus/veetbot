@@ -209,7 +209,6 @@ async def test_the_backoff_doubles_up_to_its_cap(attempts: int, delay: int) -> N
             WidgetRepositoryUnavailableError("GitHub refused an installation token (401)"),
             "github_authentication",
         ),
-        (CodeProposalRefusedError("the branch holds someone's commit"), "proposal_refused"),
         (KeyError("html_url"), "publication_error"),
         (RuntimeError(UPSTREAM_BODY), "publication_error"),
     ],

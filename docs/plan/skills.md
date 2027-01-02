@@ -171,7 +171,8 @@ agent skill install ~/my-skills/weekly-review --enable
 This requires `skill.write`. Without `--enable`, the command installs the
 package and preserves your current selection. With it, new general chats on
 every client connected to this deployment can select the skill, subject to the
-catalog limits below. Existing chats keep their pins.
+catalog limits below. Existing chats keep their pins. The selection is stored in a
+third table, `chat_skills (tenant_id, principal_id, name, position)`; it holds no package content.
 
 After pulling from Git, rerun the command to import your edits. It reports the
 name, manifest version, revision and owner enablement as JSON. Identical contents
@@ -314,6 +315,7 @@ class SkillSource(str, Enum):
     OPERATOR = "operator"    # installed by a tenant operator
     AGENT = "agent"          # written by skill_manage
     MCP = "mcp"              # a server prompt, seen at session open
+    MANAGED = "managed"      # a server-managed folder package (ADR-0361)
 
 
 class SkillStatus(str, Enum):
@@ -395,8 +397,8 @@ cover every file a run could have read.
 `trust` is derived from `source` at install and stored, rather than
 computed at load. The mapping is two lines and it is the whole of
 `tool-system.md`'s "untrusted unless it is ours" rule:
-`BUILTIN` and `OPERATOR` become `TRUSTED_CONFIGURATION`, `AGENT` and
-`MCP` become `EXTERNAL_UNTRUSTED`. It is stored because a trust label
+`BUILTIN` and `OPERATOR` become `TRUSTED_CONFIGURATION`; `AGENT`, `MCP` and
+`MANAGED` become `EXTERNAL_UNTRUSTED`. It is stored because a trust label
 that is recomputed is a trust label that can be recomputed
 differently after a code change, and every event that referenced the
 old value silently becomes wrong.
@@ -707,7 +709,7 @@ The budget table gains two rows:
 | A | Skill catalog | 20 skills / 1,500 tokens | No | Only at an epoch boundary |
 | B | Skill bodies | 2 loaded / 6,000 tokens | No | Never — the load fails instead |
 
-**The prefix ceiling moves from 13,500 to 15,000 tokens.** The
+**The prefix ceiling moves from 13,500 to 15,000 tokens (26,500 today).** The
 ceiling is the sum of the Region A classes, not an independent
 number, so adding a class raises it; nothing about the failure
 behaviour changes, and a plan that exceeds the new ceiling still
@@ -945,7 +947,7 @@ Section 30.2 at `engineering-plan.md:4973` calls it *"a skill_manage
 control tool"*, and an earlier draft of `tool-system.md` repeated that
 classification while also giving `skill_manage`
 `idempotency: NON_IDEMPOTENT`. The registration rule at
-`tool-system.md:247` requires every control tool to be `READ_ONLY` or
+`tool-system.md:250` requires every control tool to be `READ_ONLY` or
 `IDEMPOTENT` and to carry `side_effect: NONE`. As written,
 `skill_manage` would have been rejected at registration by the spec
 that declared it.
@@ -956,7 +958,7 @@ tool acts on the run. `skill_manage` acts on durable tenant state
 that outlives the run.** It is a capability tool, and it was never in
 `tool-system.md`'s control-tool table — that table has four entries
 and `skill_manage` is not one of them. The table was right and the
-sentence was wrong, and `tool-system.md:1681` carries the corrected
+sentence was wrong, and `tool-system.md:1684` carries the corrected
 sentence now.
 
 ```text
@@ -969,7 +971,7 @@ skill.manage
   scope         skill.write
 ```
 
-The registry name carries the dot the grammar at `tool-system.md:347`
+The registry name carries the dot the grammar at `tool-system.md:350`
 requires of every registry entry; `skill_manage` is Section 30.2's
 spelling and is not a name the registry can hold. Nothing else about the
 tool changes with it, and the rest of this document keeps the plan's
@@ -1039,7 +1041,7 @@ It retries by reading the new current revision and deciding again.
 ### The scope is `skill.write`
 
 An earlier draft used the `skills:write` scope. The current contract at
-`tool-system.md:1685` requires `skill.write`. The earlier string was wrong in
+`tool-system.md:1688` requires `skill.write`. The earlier string was wrong in
 two ways against
 [http-api-and-streaming.md](http-api-and-streaming.md), which
 enumerates the scope vocabulary as dotted `resource.action` strings
@@ -1273,7 +1275,7 @@ something.
 1  skill_manage called a control tool a capability tool
 2  skill_manage NON_IDEMPOTENT        CONDITIONALLY_IDEMPOTENT
 3  the scope spelled skills:write     skill.write, enumerated
-4  "skills have no design at all"     tool-system.md:1639-1686
+4  "skills have no design at all"     tool-system.md:1642-1689
 5  Milestone 8 had zero gates         ten, a new `skill` area
 6  Milestone 10 had zero gates        six, in the same area
 7  no harness case names a skill      case 27, Milestone 8
@@ -1292,7 +1294,7 @@ above, under the heading that calls `skill_manage`
 Row 4 is a correction to a verdict rather than to a design.
 `readiness.md` says skills have no specification at all and that no
 document outside the plan and ADR-0013 mentions `SKILL.md`. The
-second half is true. The first is not: `tool-system.md:1639-1686` is
+second half is true. The first is not: `tool-system.md:1642-1689` is
 forty-eight lines of real design that settles four questions, and
 this document had to be written to fit inside it rather than on top
 of it. The verdict is corrected where it is stated.

@@ -215,7 +215,7 @@ class CalendarClient:
 
     async def list_calendars(self) -> dict[str, Any]:
         """Read metadata only for calendars in the operator selection."""
-        calendars = []
+        calendars: list[dict[str, Any]] = []
         for identifier in self._credential["calendar_ids"]:
             result = await self._get("/users/me/calendarList/" + self._calendar(identifier))
             if not isinstance(result.get("id"), str):

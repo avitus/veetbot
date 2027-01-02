@@ -93,3 +93,45 @@ test('a widget that throws or renders nothing is rejected per fixture and size',
   const blank = await compileWidget(packageWith(nothing));
   assert.deepEqual(rules(await renderFixtures(packageWith(nothing), /** @type {string} */ (blank.bundle), MANIFEST)), Array(6).fill('render.empty'));
 });
+
+test('a bundle over the size cap is rejected without a bundle', async () => {
+  const source = `export default function Big() { return ${JSON.stringify('x'.repeat(300 * 1024))}; }\n`;
+  const { diagnostics, bundle } = await compileWidget(packageWith(source));
+  assert.deepEqual(rules(diagnostics), ['compile.bundle_too_large']);
+  assert.equal(bundle, undefined);
+});
+
+test('the bundler refuses a module the realm does not provide, even with the typecheck off', async () => {
+  for (const module of ['lodash', 'react-dom', './helper', 'node:fs']) {
+    const source = `import * as extra from '${module}';\nexport default function Widget() { return String(extra); }\n`;
+    const { diagnostics, bundle } = await compileWidget(packageWith(source), { typecheck: false });
+    assert.deepEqual(rules(diagnostics), ['compile.bundle'], module);
+    assert.match(diagnostics[0].message, /is not available in the realm/, module);
+    assert.equal(bundle, undefined, module);
+  }
+});
+
+test('a bundle that throws or never finishes while loading is rejected, not run forever', async () => {
+  const thrown = await renderFixtures(packageWith(GOOD), "throw new Error('boom at load');", MANIFEST);
+  assert.deepEqual(thrown.map(({ rule, file, message }) => ({ rule, file, message })), [
+    { rule: 'render.load', file: 'widget.tsx', message: 'boom at load' },
+  ]);
+  const started = Date.now();
+  const spinning = await renderFixtures(packageWith(GOOD), 'for (;;) {}', MANIFEST);
+  assert.deepEqual(rules(spinning), ['render.load']);
+  assert.ok(Date.now() - started < 30_000, 'the load is bounded');
+});
+
+test('a bundle that registers no component is rejected', async () => {
+  for (const bundle of ['void 0;', "VeetbotRealm.register({ not: 'a component' });", 'VeetbotRealm.register(undefined);']) {
+    assert.deepEqual(rules(await renderFixtures(packageWith(GOOD), bundle, MANIFEST)), ['render.no_component'], bundle);
+  }
+});
+
+test('a render over the output limit is rejected per fixture and size', async () => {
+  const bundle = "VeetbotRealm.register(function Big() { return 'x'.repeat(600 * 1024); });";
+  const failures = await renderFixtures(packageWith(GOOD), bundle, MANIFEST);
+  assert.deepEqual(rules(failures), Array(6).fill('render.too_large'));
+  assert.deepEqual([...new Set(failures.map((failure) => failure.file))], ['fixtures/empty.json', 'fixtures/stale.json', 'fixtures/typical.json']);
+  assert.deepEqual([...new Set(failures.map((failure) => failure.size))], ['sm', 'md']);
+});

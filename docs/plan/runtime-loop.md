@@ -207,7 +207,7 @@ document has claimed.
 class Run(BaseModel):
     # ... Section 6.4's existing fields, unchanged ...
 
-    tenant_id: UUID           # every scoped repository requires it
+    tenant_id: str            # every scoped repository requires it
     agent_id: UUID            # denormalized from Session at creation
     agent_version: str        # denormalized from Session at creation
     lease_epoch: int          # asserted in every fenced write
@@ -320,7 +320,7 @@ fields with no column, which is the same defect in the other direction.
 
 ```text
 runs                                 -- Section 15, extended
-  + tenant_id      UUID        NOT NULL
+  + tenant_id      TEXT        NOT NULL
   + agent_id       UUID        NOT NULL
   + agent_version  TEXT        NOT NULL
   + deadline_at    TIMESTAMPTZ NULL
@@ -932,7 +932,7 @@ sleep waits in real time, the system clock included, times it as above.
 `heartbeat` returning `False` rather than raising is deliberate in the event
 log spec, and this is where that pays off: the supervisor's handling of
 being fenced is to set a token and return, which is a statement, not an
-unwind through error paths that might themselves try to write.
+unwind through error paths that might themselves try to write. A renewal that raises because the database could not be reached is a missed heartbeat, not a lost lease: the run keeps working while the lease can still hold (two consecutive misses at the default third), and the next miss, or exhausted connections at once, abandons the attempt to the lease reaper.
 
 ### What happens when the heartbeat fails mid-model-call
 
@@ -1418,7 +1418,7 @@ carrier: it is queryable, it costs nothing at rest, and the invariant it
 supports ("more than one distinct value per epoch in one session is a
 defect") is a query over spans.
 
-### Six counters that do not exist
+### Seven metrics that do not exist
 
 Section 19 has ten loop-named metrics and two of them are lifecycle
 counters. The following are what an operator actually pages on:
@@ -1572,8 +1572,8 @@ broken recovery to pass a documentation example.
 ## Ownership: which process runs what
 
 Six responsibilities in the corpus are attributed to "the runtime" or "the
-worker" and belong to neither. The deployment has three roles and this is
-the assignment.
+worker" and belong to neither. The deployment began with three roles (`agent
+worker --role` now also takes interactive, async, schedule, notify and surface):
 
 ```text
 # role         hosts
@@ -1593,9 +1593,9 @@ every worker runs them and they contend.
 
 ```text
 # sweep                cadence   guard
-reclaim_expired        5s        advisory lock 'sweep.leases'
-approval reaper        30s       advisory lock 'sweep.approvals'
-checkpoint prune       300s      advisory lock 'sweep.checkpoints'
+reclaim_expired        5s        advisory lock 'maintenance.run_reclaim'
+approval reaper        30s       row locks (FOR UPDATE SKIP LOCKED)
+checkpoint prune       300s      advisory lock 'maintenance.checkpoint_prune'
 projection catch-up    1s        advisory lock per projection
 ```
 
@@ -1609,7 +1609,7 @@ without checkpoint content or exception text, and maintenance continues with
 the other runs and later sweeps, including memory consolidation. A terminal
 run missing its final full snapshot retains its checkpoint chain for diagnosis,
 is not selected again, and cannot block memory formation. Cancellation still
-stops the pass.
+stops the pass. Projection catch-up is isolated the same way, one session or run at a time, and the trajectory export sweep logs any failure and yields to the sweeps after it. Directly after `reclaim_expired`, every pass also joins a delegation whose children all ended with no worker to run the join hook, such as a child the reaper has just failed ([subagents-and-delegation.md](subagents-and-delegation.md#cancellation-and-recovery)); a failure there is logged and the pass continues.
 
 The lease sweep must exclude suspended invocations by predicate, per the
 tool system: a `tool_invocations` row that is `RUNNING` with
@@ -1721,7 +1721,7 @@ Suspension APPROVAL, pipeline.resume      M4
 cancellation of a waiting run             M4
 cancel endpoint, points 4-6, sandbox      M5
 Suspension USER, ask_user, input          M5
-Suspension CHILD_RUN, the join            M6
+Suspension CHILD_RUN, the join            M13
 build_with_pressure, Compactor, cap 2     M7
 apply_runtime_carry                       M7
 ```
@@ -1772,7 +1772,7 @@ whether it was seen.
 Three of those need a sentence more than the table gives them.
 
 **Token classes (12).** `RunUsage` has four token fields; the model gateway
-adds `cache_creation_input_tokens` as a fifth class on both `ModelUsage` and
+adds `cache_write_input_tokens` as a fifth class on both `ModelUsage` and
 `RunUsage`; and the event log spec says `runs.usage` is "unchanged in
 shape". The last statement is about the *rollup relationship* — that
 `runs.usage` remains a rollup of `model_calls` maintained in the same
@@ -1920,8 +1920,8 @@ registry with identifiers, like every other gate.
 21. **Post-run hooks are enqueued after the terminal transition commits and
     can never fail the run.** The child-run join is the exception and is part
     of the lifecycle.
-22. **This document adds no event types.** It consolidates fourteen the
-    loop emits and fifteen from subsystems it does not touch, and assigns
+22. **This document adds no event types.** It consolidates sixteen the
+    loop emits and twenty-three from subsystems it does not touch, and assigns
     owners to `run.claimed` and the two `run.waiting_*` events.
 23. **`run.step` is a span and `prefix_sha256` is one of its attributes**,
     which gives the model gateway's "nested under the step span" something
@@ -2057,7 +2057,7 @@ email-source recovery failure from a platform defect. Unexpected failures retain
 a diagnostic UUID, code fingerprint, phase and release in `RunFailure.details`;
 raw exception text stays absent. Public run views expose only the optional UUID.
 
-An unexpected exception in recall preparation emits `recall_preparation_failed`
+An unexpected exception in recall planning or preparation emits `recall_preparation_failed`
 with the run, step and content-free failure fingerprint. Sparse recall continues
 within its existing reservation. Timeouts retain their separate warning.
 

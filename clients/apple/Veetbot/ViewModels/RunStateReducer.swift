@@ -683,11 +683,6 @@ public final class RunStateReducer: ObservableObject {
         }
     }
 
-    public func removeApproval(_ approvalID: UUID) {
-        pendingApprovalIDs.remove(approvalID)
-        approvals.removeAll { $0.id == approvalID }
-    }
-
     private func appendUserMessage(_ frame: SSEFrame) {
         guard let content = frame.data["content"].flatMap({ decode([ContentBlock].self, from: $0) })
         else { return }

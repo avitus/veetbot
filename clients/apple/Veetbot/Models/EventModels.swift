@@ -11,8 +11,6 @@ public struct SSEFrame: Equatable, Sendable {
         self.data = data
     }
 
-    public var isPersisted: Bool { id != nil }
-
     public var isTerminal: Bool {
         event == "run.completed" || event == "run.failed" || event == "run.cancelled"
     }

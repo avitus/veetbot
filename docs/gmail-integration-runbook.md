@@ -242,7 +242,9 @@ Repeat with `VEETBOT_GMAIL_ACCOUNT_ID=work`, selecting the matching Google
 account for all three browser consents. Tagged credential documents are not
 accepted under a different id, but the label cannot independently prove which
 Google identity was selected; the work-only draft smoke below is the identity
-check. Do not edit an existing credential JSON to add the label.
+check. Do not edit an existing credential JSON to add the label. A named
+account's documents also carry `account_id`, so the validation script above
+needs `"account_id"` added to its expected key set for them.
 
 ## Phase 3 — Install and activate production credentials
 
@@ -459,7 +461,7 @@ result.
 
 | Scene | Evidence that must remain visible | Suggested narration |
 | --- | --- | --- |
-| Identity and purpose | `https://www.veetbot.com/`, the `Veetbot` name, and the Gmail capability description | “Veetbot is an AI agent that reads Gmail at the user's request and requires explicit approval before it changes a mailbox or sends mail.” |
+| Identity and purpose | `https://www.veetbot.com/`, the `Veetbot` name, and the Gmail capability description | “Veetbot is an AI agent that reads Gmail at the user's request. It asks for approval before a consequential mailbox change and before sending anything the user did not explicitly instruct.” |
 | Start the grant | A terminal running `python -m gmail_mcp bootstrap`, followed by Veetbot's data-use disclosure and the operator typing `CONTINUE`; keep the client file and output location obscured | “Before Google opens, Veetbot names the exact scope, data accessed, AI-provider transfer, retention and deletion behavior, and requires a separate affirmative action.” |
 | Read consent | The complete Google consent flow for `gmail.readonly`, including `Veetbot`, account selection, every permission panel expanded, and the English language selector | “This separate least-privilege grant lets Veetbot search messages, retrieve message bodies, and list labels.” |
 | Modify consent | The complete Google consent flow for `gmail.modify`, with the same identity and all permission text expanded | “Google's `gmail.modify` grant permits reading, composing, and sending messages. Veetbot restricts this separate write integration to drafts and reversible mailbox changes; sending uses the separate `gmail.send` integration and approval path.” |
@@ -751,7 +753,10 @@ above and needs no new Google permission.
    `veetbot-maintenance`, confirm each is active, then open Email in the app
    and confirm each account reports a completed update.
 
-Set the flag back to `0` and restart the same services to turn it off.
+To turn it off, first set `AGENT_EMAIL_UNSUBSCRIBE_ENABLED=0` and
+`AGENT_EMAIL_BACKGROUND_CHECKS_ENABLED=0`, because configuration refuses either
+without Email mode. Then set this flag back to `0` and restart the same
+services.
 
 A deploy changes no existing email memory. The one-time
 `agent memory merge-email-duplicates` and `agent memory rerate-email` commands
@@ -839,7 +844,7 @@ sender name, an address, or an unsubscribe address.
    named sender. The run must wait for approval; the approval names the sender
    and destination host and never a path. Approve it once.
 7. Over the following two weeks, a sender that keeps mailing after ten days
-   shows *Still sending* and offers Report spam. Nothing is sent on its own.
+   shows *Still sending after unsubscribing* and offers Report spam. Nothing is sent on its own.
 
 A `failed` row with `unsubscribe.redirect_refused` means that sender answered
 with a redirect, which is never followed. Note the count: the design's
@@ -858,9 +863,13 @@ If activation fails before any successful write or send:
 
 1. Set `AGENT_EMAIL_ENABLED=0`, blank all three
    `GMAIL_*_CREDENTIAL_FILE` values, and blank `GMAIL_ACCOUNTS_FILE` in the
-   same edit.
-2. Restart `veetbot-maintenance`, `veetbot-worker`, `veetbot-async-worker`, and
-   `veetbot-api`.
+   same edit. If they were enabled, also set
+   `AGENT_EMAIL_UNSUBSCRIBE_ENABLED=0` and
+   `AGENT_EMAIL_BACKGROUND_CHECKS_ENABLED=0`; configuration refuses either
+   without `AGENT_EMAIL_ENABLED=1`. Set `AGENT_EMAIL_ENABLED=0` and blank
+   `GMAIL_ACCOUNTS_FILE` in `/etc/veetbot/veetbot-schedule.env` as well.
+2. Restart `veetbot-maintenance`, `veetbot-worker`, `veetbot-async-worker`,
+   `veetbot-api` and `veetbot-schedule`.
 3. Confirm readiness and a fresh non-email conversation.
 4. Keep the `0600` credential documents in place while diagnosing; removing a
    file before disabling the feature makes configuration fail closed.

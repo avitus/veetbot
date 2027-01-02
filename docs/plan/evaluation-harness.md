@@ -318,7 +318,7 @@ clock:
   advance_on_step: 1s
 ```
 
-This is more than a testing convenience. A frozen clock makes the twelve-hour
+This is more than a testing convenience. A frozen clock makes the twenty-four-hour
 approval expiry testable in milliseconds, and it is the only way to test the
 memory decay curve at all, since the alternative is a test that waits ninety
 days.
@@ -992,7 +992,7 @@ The table carries no gate column, and the binding runs the other way: a case
 gate names its case in the registry's `check` field, so a gate finds its case
 rather than a case finding its gates. The direction is worth stating because
 the two counts do not match. Four hundred and eighty of the six hundred and
-forty-two registered gates declare kind `case`, against the thirty-one cases
+forty-two registered gates declare kind `case`, against the thirty-three cases
 this document enumerates, so the enumeration is the floor Section 20.3 asks
 for and not the size of the finished suite.
 
@@ -1146,7 +1146,7 @@ them; written as a comparison against a builtin, it cannot.
 
 **Case 30** is the fifth acceptance criterion — *"Disconnecting an MCP server
 produces a structured tool failure"* — and it is the case the mock server was
-listed for. The fixture disconnects at the second call. The case asserts
+listed for. The `docs_disconnect` fixture disconnects at the second call. The case asserts
 `unavailable` with `tool.server_unreachable`, that the run continues rather
 than raising, that the model's next turn receives an outcome it can act on,
 and that `message` carries none of the server's own text. It is a resilience
@@ -1169,7 +1169,7 @@ run a second way — the skill written by the background review instead of by th
 fixture — and a case is not renumbered for changing which fixture supplies its
 skill.
 
-Numbering stops there. A case added later takes the next integer and no case
+The table's numbering stops there. A case added later takes the next integer and no case
 is ever renumbered, because case numbers appear in gate statements, in
 `interventions` fixtures, and in this document's own cross-references.
 
@@ -1861,7 +1861,7 @@ invariants stop being prose.
 
 7. **Whether a case gate should name its case in the registry, or whether the
    case table should gain a gate column.** Four hundred and eighty gates declare
-   kind `case` and thirty-one cases are enumerated, so most case gates have no
+   kind `case` and thirty-three cases are enumerated, so most case gates have no
    named case yet and nothing reconciles the two. The registry's `check`
    field can carry the reference with no schema change, which is the cheaper
    direction and the one the paragraph above assumes. A column in the table

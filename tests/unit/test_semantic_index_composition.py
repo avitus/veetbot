@@ -455,7 +455,7 @@ async def configured_index(
 
 
 async def test_composed_index_sends_only_permitted_sources_and_stops_on_evidence_loss(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path,
 ) -> None:
     from agent_core.domain.memory import Sensitivity
     from agent_core.memory.semantic_deployment import compose_indexing
@@ -483,9 +483,7 @@ async def test_composed_index_sends_only_permitted_sources_and_stops_on_evidence
 
 
 @pytest.mark.parametrize("rejected", ["evidence", "manifest", "policy", "credential"])
-async def test_invalid_admission_does_not_create_provider(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, rejected: str
-) -> None:
+async def test_invalid_admission_does_not_create_provider(tmp_path: Path, rejected: str) -> None:
     from agent_core.memory.semantic_deployment import compose_indexing
 
     kwargs, provider, calls, _, _ = await configured_index(tmp_path, rejected=rejected)

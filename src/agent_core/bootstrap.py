@@ -423,10 +423,7 @@ from agent_core.application.schedule_script_approvals import (
     ScheduleScriptOffers,
 )
 from agent_core.application.schedule_service import ScheduleService
-from agent_core.application.script_request_grants import (
-    OwnerChatScriptAuthorizer,
-    ScriptRequestGrantResolution,
-)
+from agent_core.application.script_request_grants import OwnerChatScriptAuthorizer
 from agent_core.application.services import (
     ApprovalService as PublicApprovalServiceContract,
 )
@@ -1709,16 +1706,15 @@ def _browser_task_limits(
         if value < getattr(defaults, name):
             raise ConfigurationError(f"browser_task.{name} must not be below run_defaults.{name}")
     try:
-        return RunLimits(
-            **(
-                defaults.model_dump()
-                | {name: int(browser_task[name]) for name in _BROWSER_TASK_COUNT_LIMITS}
-                | {
-                    "max_cost": Decimal(str(browser_task["max_cost"])),
-                    "synthesis_reserve_cost": Decimal(str(browser_task["synthesis_reserve_cost"])),
-                }
-            )
+        values: dict[str, Any] = (
+            defaults.model_dump()
+            | {name: int(browser_task[name]) for name in _BROWSER_TASK_COUNT_LIMITS}
+            | {
+                "max_cost": Decimal(str(browser_task["max_cost"])),
+                "synthesis_reserve_cost": Decimal(str(browser_task["synthesis_reserve_cost"])),
+            }
         )
+        return RunLimits(**values)
     except ValueError as exc:
         raise ConfigurationError(f"browser_task limits are invalid: {exc}") from None
 
@@ -6554,6 +6550,7 @@ async def _compose(
             chat_sessions=session_service,
             offers_websites=isinstance(browser_provider, SessionBoundHostedBrowserProvider),
             run_steering_enabled=settings.run_steering_enabled,
+            on_parked_cancelled=after_parked_cancel,
         )
         follow_up_runs = public_run_service
         browser_continuation = BrowserContinuationService(
@@ -6709,9 +6706,6 @@ async def _compose(
                 JobRequestGrantResolution(clock=clock) if settings.jobs_enabled else None
             ),
             magicpath_request_grants=clock if magicpath_grants else None,
-            script_request_grants=(
-                ScriptRequestGrantResolution(clock=clock) if settings.code_mode_enabled else None
-            ),
         )
         folder_proposal_pass: FolderProposalPass | None = None
         if settings.thread_folders_api_enabled and folder_profiles.proposals.enabled:
@@ -7021,6 +7015,12 @@ async def _compose(
                     uow_factory=uow_factory,
                     clock=clock,
                     sweep_approvals=approval_service.expire_due,
+                    # The in-memory store has no reaper and runs every join inline.
+                    sweep_delegation_joins=(
+                        None
+                        if delegation_joins is None or storage == "memory"
+                        else delegation_joins.join_ended
+                    ),
                     sweep_exports=trajectory_service.sweep_once,
                     sweep_artifacts=artifact_writers.sweep_expired,
                     sweep_email_cache=sweep_email_cache,

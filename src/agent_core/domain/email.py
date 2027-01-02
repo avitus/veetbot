@@ -512,10 +512,6 @@ class EmailAssessment(EmailValue):
     semantic_facts: list[EmailSemanticFact] = Field(default_factory=list, max_length=20)
 
 
-class EmailDraftBody(EmailValue):
-    body: str = Field(min_length=1, max_length=20000)
-
-
 class EmailSyncState(EmailValue):
     """Cursors advance only after the corresponding queued projections commit."""
 

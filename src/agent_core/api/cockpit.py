@@ -7,16 +7,13 @@ before its first byte, heartbeats every fifteen seconds and disables proxy
 buffering.
 """
 
-import asyncio
-from collections.abc import AsyncGenerator, Callable
-from contextlib import suppress
-from typing import Annotated, Protocol, cast
+from collections.abc import Callable
+from typing import Annotated, Protocol
 
 from fastapi import APIRouter, Depends, Header, Response
 from fastapi.responses import JSONResponse
 
-from agent_core.api.boundary import MalformedRequestError
-from agent_core.api.sse import EventStreamResponse, encode_sse, heartbeat
+from agent_core.api.sse import EventStreamResponse, heartbeat_frames, resume_cursor
 from agent_core.application.services import CockpitService
 from agent_core.domain.agents import Principal
 from agent_core.domain.cockpit import DeviceClass
@@ -33,7 +30,6 @@ from agent_core.domain.cockpit_views import (
     CockpitWidgetDetailView,
 )
 from agent_core.domain.schedules import ScheduleRefresh
-from agent_core.domain.views import StreamFrame
 
 HEARTBEAT_SECONDS = 15.0
 PRIVATE_NO_STORE = "private, no-store"
@@ -81,46 +77,11 @@ def cockpit_router(
         last_event_id: Annotated[str | None, Header(alias="Last-Event-ID")] = None,
     ) -> EventStreamResponse:
         """Validate the resume point before sending any event bytes."""
-        try:
-            after = None if last_event_id is None else int(last_event_id)
-        except ValueError as exc:
-            raise MalformedRequestError("Last-Event-ID must be an integer") from exc
-        if after is not None and after < 0:
-            raise MalformedRequestError("Last-Event-ID must not be negative")
-
-        async def frames() -> AsyncGenerator[bytes, None]:
-            """Emit events and idle heartbeats, cleaning up the stream when it closes."""
-            iterator = cast(
-                AsyncGenerator[StreamFrame, None],
-                service.stream(authenticated, after).__aiter__(),
-            )
-            pending: asyncio.Task[StreamFrame] | None = None
-
-            async def next_frame() -> StreamFrame:
-                return await iterator.__anext__()
-
-            try:
-                while True:
-                    if pending is None:
-                        pending = asyncio.create_task(next_frame())
-                    done, _ = await asyncio.wait({pending}, timeout=HEARTBEAT_SECONDS)
-                    if not done:
-                        yield heartbeat()
-                        continue
-                    try:
-                        frame = pending.result()
-                    except StopAsyncIteration:
-                        return
-                    pending = None
-                    yield encode_sse(frame)
-            finally:
-                if pending is not None:
-                    pending.cancel()
-                    with suppress(asyncio.CancelledError, StopAsyncIteration):
-                        await pending
-                await iterator.aclose()
-
-        return EventStreamResponse(frames(), headers={"Cache-Control": PRIVATE_NO_STORE})
+        after = resume_cursor(last_event_id)
+        return EventStreamResponse(
+            heartbeat_frames(lambda: service.stream(authenticated, after), HEARTBEAT_SECONDS),
+            headers={"Cache-Control": PRIVATE_NO_STORE},
+        )
 
     @router.get("/v1/cockpit/assets/{sha256}", openapi_extra={"required_scope": "cockpit.read"})
     async def asset(

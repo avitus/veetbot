@@ -227,9 +227,13 @@ unattributed generic tool timeout. Cancellation from outside the deadline
 continues to propagate.
 
 The adapter never returns upstream response text. Stable failures distinguish
-credential rejection, provider quota exhaustion, temporary provider
-unavailability, permanent provider rejection, invalid provider output, and a
-disallowed fetch URL; arguments that fail the tool schema return the platform's
+credential rejection (`tool.web.auth_failed`), provider quota exhaustion
+(`tool.web.quota_exceeded`), temporary provider unavailability
+(`tool.web.provider_unavailable`), permanent provider rejection
+(`tool.web.provider_rejected`), invalid provider output
+(`tool.web.output_invalid`), and a disallowed fetch URL
+(`tool.web.url_disallowed`); photo inspection adds the non-retryable
+`tool.web.image_unavailable`. Arguments that fail the tool schema return the platform's
 ordinary `tool.arguments_invalid`. HTTP 402 and Tavily's documented 432/433
 usage-limit responses become `tool.web.quota_exceeded` with an operator-action
 message and without the upstream body. Keenable's documented malformed-key

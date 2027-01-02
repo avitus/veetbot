@@ -198,11 +198,11 @@ added. ADR-0344 also accepts it for a `job.manage`, `job.run` or
 `schedule.update` approval that carries a `job_request_grant_offer`; the
 approval then covers that one job's covered changes for the rest of its run,
 as specified in [cockpit.md](cockpit.md), and requires `jobs.run` instead of
-`browser.grant.write`. ADR-0342 decision 11 also accepts it for a
+`browser.grant.write`. ADR-0342 decision 11 also accepted it for a
 `sandbox.run_code` approval that carries a `script_request_grant_offer`. Only a
-card stored before decision 14 carries one, and the approval covers that
-script, as specified in [tool-system.md](tool-system.md#code-mode-adr-0342). It
-requires `approval.resolve` alone.
+card stored before decision 14 carries one, and since ADR-0411 accepting it is
+refused with `request_grant_unavailable`, as specified in
+[tool-system.md](tool-system.md#code-mode-adr-0342).
 
 `APPROVE_FOR_TASK` (ADR-0129, accepted by the owner 2026-09-25) is valid only
 for a `browser.act` approval that carries a server-authored task-grant offer
@@ -401,7 +401,7 @@ joined by dots, of which the last is the action. The four `browser.` scopes
 have three; the other forty-eight have exactly two.
 
 A closed list needs no grammar, so the grammar exists for the one
-contributor the list cannot enumerate. `tool-system.md:1470` takes an MCP
+contributor the list cannot enumerate. `tool-system.md:1473` takes an MCP
 tool's `required_scopes` from server configuration — the operator declares
 them, never the server — and an operator-declared string is outside a
 closed set by construction. The rule is therefore that an entry is legal
@@ -623,7 +623,7 @@ exfiltration — plus the classes Section 9.2 denies outright:
 - Writes to host paths outside the workspace: `/etc`, `/usr`, `~/.ssh`,
   `.git/config`, `.env` and its variants.
 - Any action classified `CREDENTIAL_ACCESS`, `HOST_ACCESS`, or `PRIVILEGED`.
-- Egress to link-local metadata addresses.
+- Egress to link-local metadata addresses, in every spelling a client resolves to one; a target whose authority cannot be parsed is refused with them.
 - Reading a credential-shaped value and passing it to an egress or messaging
   action within the same action.
 
@@ -1600,12 +1600,12 @@ those routes already says.
     `TRUSTED_CONFIGURATION`, and `USER` can authorize anything.
 30. `GET /v1/approvals` and `GET /v1/approvals/{id}` are added so
     `agent approval list` has an endpoint.
-31. The scope vocabulary is one closed set of dotted strings, forty-two at
+31. The scope vocabulary is one closed set of dotted strings, fifteen at
     Milestone 4 and fifty-two today, shared by the API's route checks and by
     this pipeline's tool check.
-    Authorized milestones and ADRs add exact schedule, device, notification,
-    memory, delegation, surface, persona, email, call, People, settings, and
-    media scopes without changing exact matching or the Milestone 4 policy baseline.
+    Authorized milestones and ADRs add exact browser, schedule, device, notification,
+    memory, delegation, surface, persona, email, call, People, settings, media, records,
+    Cockpit, jobs, and code scopes without changing exact matching or the Milestone 4 policy baseline.
 32. An MCP tool may require only scopes whose first segment is `mcp` and
     whose second is the server id, so an operator configuring a server
     cannot borrow a platform scope for a remote capability.

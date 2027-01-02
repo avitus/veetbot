@@ -77,6 +77,8 @@ import Testing
         var calls: [String] { lock.withLock { _calls } }
         private func record(_ call: String) { lock.withLock { _calls.append(call) } }
         var failWrites = false
+        /// The server refuses the layout's compare-and-set.
+        var failLayout = false
         var holdSettings = false
         private var settingsContinuation: CheckedContinuation<Void, Never>?
         var settingsPending: Bool { lock.withLock { settingsContinuation != nil } }
@@ -108,6 +110,9 @@ import Testing
             _ deviceClass: CockpitDeviceClass, placements: [CockpitPlacement], expectedRevision: Int?
         ) async throws -> CockpitLayout {
             record("layout \(deviceClass.rawValue) \(placements.map(\.slug)) after \(expectedRevision.map(String.init) ?? "none")")
+            if failLayout {
+                throw HTTPTransportError.api(APIError(code: .conflict, message: "The layout changed on another device.", requestID: "r", statusCode: 409))
+            }
             return CockpitLayout(revision: (expectedRevision ?? 0) + 1, placements: placements)
         }
         func revertCockpitWidget(_ slug: String, to revision: UUID) async throws -> CockpitChange {

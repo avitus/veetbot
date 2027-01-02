@@ -600,22 +600,30 @@ final class RunActivityReplay: ObservableObject {
     @Published private(set) var isLoading = false
     @Published private(set) var errorMessage: String?
 
+    /// Counts loads, so one that a newer load has replaced changes nothing on
+    /// its way out: neither the newer run's identity nor its loading state.
+    private var loadCount = 0
+
+    /// Replays a run once. A run whose replay failed is read again when asked
+    /// again, so reopening the panel retries it.
     func load(runID: UUID, frames: (UUID) -> AsyncThrowingStream<SSEFrame, Error>) async {
-        guard self.runID != runID else { return }
+        guard self.runID != runID || errorMessage != nil else { return }
+        loadCount += 1
+        let current = loadCount
         self.runID = runID
         state.reset()
         errorMessage = nil
         isLoading = true
-        defer { isLoading = false }
+        defer { if loadCount == current { isLoading = false } }
         do {
             for try await frame in frames(runID) {
-                guard self.runID == runID else { return }
+                guard loadCount == current else { return }
                 state.reduce(frame)
             }
         } catch is CancellationError {
-            self.runID = nil
+            if loadCount == current { self.runID = nil }
         } catch {
-            if self.runID == runID { errorMessage = error.localizedDescription }
+            if loadCount == current { errorMessage = error.localizedDescription }
         }
     }
 }

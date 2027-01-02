@@ -131,6 +131,50 @@ async def test_phase_cancellation_and_failure_never_copy_exception_text() -> Non
     assert "secret-cookie-canary" not in report.model_dump_json()
 
 
+@pytest.mark.parametrize(
+    ("reason", "failure"),
+    [
+        ("timeout", "timeout"),
+        ("unexpected", "internal"),
+        ("tool.browser.authentication_required", "login_needed"),
+        ("tool.browser.needs_user", "login_needed"),
+        ("tool.browser.element_not_found", "target_missing"),
+        ("tool.browser.page_changed", "stale_page"),
+        ("tool.browser.provider_unavailable", "browser_unavailable"),
+        ("tool.browser.profile_not_saved", "profile_unavailable"),
+        ("tool.browser.url_disallowed", "access_refused"),
+        ("tool.browser.action_not_allowed", "unsupported"),
+        ("tool.browser.grant_not_applicable", "grant_refused"),
+        ("tool.browser.output_invalid", "output_invalid"),
+        # A reason a later release adds is still a closed category.
+        ("tool.browser.secret-cookie-canary", "internal"),
+    ],
+)
+async def test_a_failed_phase_names_only_a_closed_failure_category(
+    reason: str, failure: str
+) -> None:
+    """ADR-0158: exception text and class names never reach the record."""
+    from agent_core.domain.browser import BrowserProviderError
+    from agent_core.domain.browser_diagnostics import browser_phase, collect_browser_diagnostics
+
+    error: Exception = BrowserProviderError(reason, retryable=False)
+    if reason == "timeout":
+        error = TimeoutError("secret-cookie-canary")
+    if reason == "unexpected":
+        error = KeyError("secret-cookie-canary")
+    with (
+        collect_browser_diagnostics(clock=asyncio.get_running_loop().time) as collector,
+        pytest.raises(type(error)),
+        browser_phase("dispatch"),
+    ):
+        raise error
+
+    [phase] = collector.snapshot().phases
+    assert (phase.outcome, phase.failure) == ("failed", failure)
+    assert "secret-cookie-canary" not in collector.snapshot().model_dump_json()
+    assert "KeyError" not in collector.snapshot().model_dump_json()
+
+
 async def test_hosted_response_includes_validated_phases_on_success_and_refusal(
     tmp_path: Path,
 ) -> None:

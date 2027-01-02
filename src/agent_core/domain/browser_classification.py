@@ -1020,23 +1020,10 @@ def short_typed_value(value: str) -> bool:
     )
 
 
-_UPLOAD_FORMS = frozenset(
-    {
-        "upload",
-        "uploads",
-        "uploaded",
-        "uploading",
-        "attach",
-        "attaches",
-        "attached",
-        "attaching",
-        "attachment",
-        "attachments",
-        "import",
-        "imports",
-        "imported",
-        "importing",
-    }
+# Every form the classifier reads of the words that send a file to the site,
+# so "uploader" asks as "upload" does. "download" and "export" bring one in.
+_UPLOAD_FORMS = frozenset().union(
+    *(_word_forms(word) for word in ("upload", "attach", "attachment", "import"))
 )
 
 

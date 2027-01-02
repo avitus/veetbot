@@ -115,6 +115,13 @@ class HostedBrowserProfileControlPlane:
                 "browser_profile.control_plane_unavailable",
                 retryable=True,
             ) from exc
+        except httpx.DecodingError as exc:
+            # A body whose content encoding is corrupt is as unreadable as one
+            # that is not JSON.
+            raise BrowserProfileControlPlaneError(
+                "browser_profile.control_plane_output_invalid",
+                retryable=False,
+            ) from exc
         try:
             decoded = json.loads(body)
         except (UnicodeDecodeError, ValueError) as exc:

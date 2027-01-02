@@ -4,12 +4,34 @@ title: Current Milestone
 
 # Current milestone
 
-The [December 22 review](../status/milestones.md#at-a-glance) covers all
-36 milestones. Operational hardening remains the next sequential milestone.
+The [January 1, 2027 review](../status/milestones.md#at-a-glance) covers all
+36 milestones and moved none: 22 are complete and 14 are in progress.
+Operational hardening remains the next sequential milestone.
 The application monitor is active. Backups, recovery and an independent alert
-path remain open. Records, Cockpit, run steering and the semantic index were
-enabled on the production API and workers. Their acceptance criteria still
-require evidence for the individual workflows.
+path remain open. On December 22 Records, Cockpit, run steering and the
+semantic index were enabled on the production API and workers. Their
+acceptance criteria still require evidence for the individual workflows.
+
+- **Delivered since December 22.** Pull requests 292 and 297 to 303 reached
+  `main` by 2026-12-31, each with hosted CI passing and every review thread
+  resolved. They carried the owner-requested Kindle import and sign-in changes
+  ([ADR-0392](../adr/0392-private-kindle-imports.md),
+  [ADR-0393](../adr/0393-remember-kindle-sign-in.md)), the maintenance step that
+  finishes an approved widget installation
+  ([ADR-0394](../adr/0394-finish-approved-widget-installations.md)), MagicPath
+  sign-in recovery and owner requests
+  ([ADR-0396](../adr/0396-retry-mcp-registration.md),
+  [ADR-0397](../adr/0397-magicpath-owner-request.md)), broader service-error
+  diagnosis ([ADR-0400](../adr/0400-service-errors-and-repair-coverage.md)),
+  scheduled-run deadlines and single failure alerts
+  ([ADR-0402](../adr/0402-scheduled-run-deadlines-and-failure-alerts.md)),
+  per-folder Mac permissions ([ADR-0406](../adr/0406-mac-folder-permissions.md)),
+  summaries during long runs
+  ([ADR-0407](../adr/0407-autonomous-context-compaction.md)) and reuse of
+  generated files ([ADR-0408](../adr/0408-generated-artifact-reuse.md)), with
+  nine reviewed browser-workflow checks (ADR-0390, ADR-0391, ADR-0395,
+  ADR-0398, ADR-0399, ADR-0401 and ADR-0403 to ADR-0405). No live use of them
+  is recorded here. No milestone or gate moves.
 
 - **Footage catalogs.** The owner authorized the paired catalog-to-preview job in
   [ADR-0377](../adr/0377-automatic-footage-catalog.md).
@@ -199,15 +221,16 @@ require evidence for the individual workflows.
   gate is pending.
 
 - **Milestone 34 — Owner records (ADR-0239):** On 2026-10-22 the owner
-  authorized roadmap item B14. [Owner records](owner-records.md) specifies five
+  authorized roadmap item B14. [Owner records](owner-records.md) specifies six
   `records.*` tools over named numeric series, approval-gated creation and
   deletion, an append refused in untrusted turns, a formation rule that keeps
   readings out of beliefs, and a body-region catalog, with ten registered
   gates. The build sequence is implemented test-first behind
   `AGENT_RECORDS_ENABLED`, off by default, and every gate's check is its test.
   Pull requests 186 (2026-10-23), 193 (2026-10-25) and 202 (2026-10-26)
-  delivered it to production behind the flag; nothing is activated, and the
-  production flag and the approval `tool_rules` entry remain with the owner.
+  delivered it to production behind the flag. On 2026-12-22 the API, both
+  workers and maintenance had the flag set; the approval `tool_rules` entry
+  and its formation-evidence regeneration remain with the owner.
 
 - **Owner-directed source learning — ADR-0233:** On 2026-10-21 the owner
   authorized governed website learning, tentative-memory reinforcement and

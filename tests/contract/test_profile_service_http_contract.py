@@ -1190,7 +1190,7 @@ def _leaks(records: list[logging.LogRecord], secrets: tuple[str, ...]) -> list[s
                 repr({key: value for key, value in vars(record).items() if key != "exc_info"}),
             )
         )
-        if record.exc_info is not None:
+        if record.exc_info:
             rendered += logging.Formatter().formatException(record.exc_info)
         leaks.extend(secret for secret in secrets if secret in rendered)
     return leaks

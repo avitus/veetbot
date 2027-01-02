@@ -106,6 +106,15 @@ share page headers, status counts, rows, fields and edit sheets. The Connection
 page owns Connect or Update Connection. Device-local text-size and font-style controls save
 automatically and apply immediately throughout the client.
 
+On the Mac, **Folder access** shares up to eight folders with Veetbot.
+**Choose folder…** adds one with Read access. The menu beside its path sets
+Read, Write or Admin, or removes access. Read lists the folder and sends file
+contents to your chat. Write adds creating and replacing files. Admin adds
+creating folders, moving items and permanently deleting files or empty
+folders, with approval. Each selection includes its subfolders. Keep the app
+open and connected; **Retry device registration** appears while the server has
+not recorded this Mac's current folders.
+
 Website access and MCP servers put **Needs attention** before **Ready**. Counts
 come from the server's reported states. A ready row does not guarantee that a
 remote service will accept the next request. Expand a row for details and
@@ -160,8 +169,9 @@ once, and clears the window. The window cannot be closed while the sign-in is
 being checked; if it closes anyway, the sign-in stops, nothing is chosen for
 new chats, and a website login the window created is removed. Passkeys and
 sign-in through another website's identity provider do not work in that
-window. Sign in again on a profile row opens the same window for a profile
-that is not revoked; if a remote sign-in is still open for that profile, the
+window. Sign in again on a profile row reopens the sign-in the way that login
+last began (ADR-0297): the same window, or the remote browser for a login last
+signed in there, with Use this device beside it. In the window, if a remote sign-in is still open for that profile, the
 device sign-in cancels it and the app forgets its link, so Start over cannot
 remove the signed-in profile. Use Veetbot's remote
 browser remains available, and the sign-in window offers it when a new
@@ -189,7 +199,7 @@ non-ready profiles are cleared before another conversation can use them. If the
 platform rejects the browser handoff, the app cancels the ceremony and removes
 the unused profile. Start over provides the same recovery for a closed,
 reloaded, or expired one-time link. The installed version and build number are
-shown under Data & Privacy; this recovery release is 0.1.1 (2).
+shown under Data & privacy; this recovery release is 0.1.1 (2).
 
 A `browser.act` approval card names the action, the element and the page,
 and shows the website's own text in quotes, labelled as coming from the

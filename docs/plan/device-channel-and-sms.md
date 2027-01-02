@@ -280,6 +280,19 @@ A crash between the change and the success receipt leaves the outcome
 unconfirmed. Existing hardline checks and untrusted-origin approvals apply.
 See [ADR-0406](../adr/0406-mac-folder-permissions.md).
 
+Each grant is declared as device capabilities named
+`device.folder.<kind>_<32 hex>`, sharing the folder's identifier: `read` for
+Read; `read` and `save` for Write; `read`, `save` and `admin` for Admin; and
+`write` alone for an earlier write-only grant. A registration naming more than
+eight folder identifiers is refused as `device.folder_limit`, and one from a
+device that is not a Mac desktop or laptop as `device.folder_requires_mac`.
+Every capability registers one
+device-scoped tool under the capability's own name. A read tool is `NONE`,
+`MEDIUM` and `READ_ONLY` and requires `device.read`. A `save` or `write` tool is
+`EXTERNAL_WRITE` and an admin tool `EXTERNAL_DELETE`; both are `HIGH` and
+`CONDITIONALLY_IDEMPOTENT` and require `device.write`. None runs in parallel,
+and every result is `EXTERNAL_UNTRUSTED`.
+
 Under [ADR-0363](../adr/0363-owner-approval-boundaries.md), an explicit owner
 instruction for one ordinary text can cover the chat approval after a web
 read. The paired iPhone presents the native compose sheet for the Send tap.

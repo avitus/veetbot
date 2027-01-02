@@ -4,12 +4,11 @@ In a turn the owner opened, a script Veetbot writes starts without asking,
 whatever the turn has read. It runs in the sandbox, which has no network and no
 credentials, and each call it makes over the bridge is still decided by policy
 under its own trust. A card an earlier release offered "Allow for this request"
-on can still be resolved that way while it is pending.
+on keeps the offer in its record; it is no longer accepted (ADR-0411).
 """
 
 from __future__ import annotations
 
-from dataclasses import dataclass
 from datetime import datetime
 
 from agent_core.application.job_request_grants import run_allows_job_request_grant
@@ -27,7 +26,6 @@ from agent_core.domain.policies import (
 )
 from agent_core.domain.runs import Run, RunKind
 from agent_core.domain.sessions import Session
-from agent_core.ports.determinism import Clock
 from agent_core.ports.persistence import RepositoryUnitOfWork, UnitOfWorkFactory
 
 OWNER_CHAT_SCRIPT_AUTHORIZATION_KIND = "owner_chat_script"
@@ -37,14 +35,6 @@ NO_OWNER_CHAT_SCRIPT = "script.owner_chat.not_covered"
 _SANDBOX_CODE_TOOLS = frozenset(
     {SANDBOX_RUN_CODE_TOOL_NAME, "sandbox.run_command", "artifact.build"}
 )
-
-
-@dataclass(frozen=True, slots=True)
-class ScriptRequestGrantResolution:
-    """What the public approval service needs to allow a request's scripts: the
-    clock that stamps the grant's window."""
-
-    clock: Clock
 
 
 def script_card_is_covered(tool_name: str, decision: PolicyDecision) -> bool:

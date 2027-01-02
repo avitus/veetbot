@@ -70,13 +70,15 @@ as an archival record.
 
 - [Apple client](apple-client.md) — the Mac, iPhone, and iPad app: the
   Cockpit, Chat, and Email modes, attachments, Website Access, Memory, People,
-  Schedules, Persona, and settings.
+  Schedules, Persona, and settings, including the Mac's shared folders.
 - [Downloadable client](client.md) — the terminal client's build, connection,
   and security guidance.
 - [Agent-written jobs](jobs.md) — saved Python programs, approved access,
   one-time runs, schedules and the MVP activation procedure.
 - [Production deployment](deployment.md) — host preparation, release,
   feature flags and owner scopes, verification, and rollback.
+- [Security](security.md) — trust boundaries and the controls in each
+  workstream.
 - [Gmail integration runbook](gmail-integration-runbook.md) — connecting
   Gmail, Email mode, and unsubscribe assistance.
 - [Google Calendar setup](calendar-setup.md) — connecting read-only calendar
@@ -89,6 +91,8 @@ as an archival record.
   [WhatsApp integration runbook](whatsapp-integration-runbook.md), and
   [Bland calling setup](bland-setup.md) — the optional messaging and calling
   channels.
+- [Recall production trial](recall-production-trial.md) — reviewing recall
+  in real conversations during a bounded trial; not the current deployment.
 
 ## Current status
 

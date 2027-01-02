@@ -16,12 +16,16 @@ third-party dependencies. The companion Swift package supports command-line
 compilation and transport/reducer tests:
 
 ```bash
-swift build --package-path clients/apple
-make test-apple
-make test-apple-ui
+scripts/run_apple_ui_macos_vm.sh make test-apple
+scripts/run_apple_ui_macos_vm.sh make test-apple-ios-package
+scripts/run_apple_ui_macos_vm.sh /bin/sh -c 'make test-apple-ui-macos && make test-apple-ui-ios'
 ```
 
-`make test-apple` requires full Xcode and guarantees that Swift Testing suites
+Run them from the repository root; the script runs each command inside the
+local Apple VM, so no test drives the desktop
+([local test sandboxes](plan/development-toolchain.md#local-test-sandboxes)).
+`make test-apple-ios-package` runs the four iOS-only Swift Testing suites on an
+iPhone simulator. `make test-apple` requires full Xcode and guarantees that Swift Testing suites
 execute; it fails instead of accepting the Command Line Tools behavior that can
 compile the bundle without running it. `make test-apple-ui` also requires full
 Xcode. It uses a debug-only hook to resize the real macOS SwiftUI window,
@@ -64,8 +68,12 @@ notification authorization and registers with APNs. The client mints one
 beside the bearer credential, and posts the APNs token and build-derived sandbox
 or production environment to `POST /v1/devices`. System registration runs again
 on launch and Apple invokes the same upload path whenever it rotates the token.
-Forgetting a connection attempts to revoke that server device first, but still
-deletes the local bearer and clears the local connection if revocation fails.
+Forget saved connection, under Data & privacy, stops chat at once, then
+attempts to revoke that server device and to cancel any open browser sign-in
+before it deletes the local bearer. The server address stays. It still deletes
+the bearer if revocation fails, and reports the error. It also erases
+remembered Kindle data and, on the Mac, removes the shared-folder grants. If a
+login removal could not be confirmed, Settings says so.
 A `404` from the feature-gated device surface marks notifications unavailable
 without preventing the rest of the client from using an older server.
 
@@ -95,23 +103,39 @@ above the composer with its remaining actions and time and a Stop control
 (ADR-0129).
 
 Settings are A2 pages, one per group: Connection, Models, Website access,
-MCP servers, Integration keys, Notifications, Appearance, iOS's SMS integration,
-and Data & privacy. On the
-Mac and iPad a sidebar on deep paper lists the groups under "Settings" in the
-serif face, the chosen row in the selected tint and Website access marked with
-an amber dot while a login needs the owner; the iPhone lists the groups with a
-short value beside each and pushes the chosen one. Each group is a card on
+Integration keys, MCP servers, Notifications, Appearance, the Mac's Folder
+access, iOS's SMS integration, and Data & privacy. On the
+Mac and iPad a sidebar on deep paper lists the groups under "Settings", the
+chosen row in the selected tint, with an amber count beside Connection while
+the server rejects the token and beside Website access and MCP servers for
+each row that needs the owner; the iPhone lists the groups with a
+short value, or that count, beside each and pushes the chosen one. Each group is a card on
 paper with hairline rows, fields in the `a2Field` well, the one primary action
 as a filled capsule and the rest as
-hairline or quiet capsules. Connection opens with the server, the token
-("Saved in Keychain · verified 2 min ago", from the last authenticated session
-list) and the status, and the token field has a show/hide control.
+hairline or quiet capsules. Connection opens with its status (Connected or
+Needs attention), the server with when the token last worked ("verified 2 min
+ago", from the last authenticated session list) and the token ("Saved in
+Keychain on this device."), and the token field has a show/hide control.
+Website access groups its logins under Needs attention, Setting up and Ready,
+and MCP servers under Needs attention and Ready, each with a count. Add
+website, Add server and Add key open a sheet, and a row expands for its
+details and actions; a row that needs the owner shows them at once.
+Folder access (ADR-0406), on the Mac only, shares up to eight folders with
+Veetbot. Choose folder… adds one with Read access, and the menu beside its
+path sets Read, Write or Admin or removes access; an earlier selection shows
+Write only until the owner changes it. Read lists the folder and sends file
+contents to the chat, Write adds creating and replacing files, and Admin adds
+creating folders, moving items and permanently deleting files or empty
+folders, each with approval. A selection covers its subfolders, and the Mac
+must stay open and connected. Retry device registration appears while the
+server has not yet recorded the Mac's current folders. The server side is in
+[Deployment](deployment.md#mac-folder-access).
 Notifications says whether this device may show them (with Allow
 notifications or Open System Settings), then lists the devices the server
 notifies from `GET /v1/devices`, this one first, each with Send test (a
 content-free test notification) and, for other devices, Remove after a
 confirmation, which revokes it; both need `device.write`, and a server without
-the routes says so. Muting kinds per device has no update route and is not
+the routes says so; a surface of a provider this client does not know is still listed. Muting kinds per device has no update route and is not
 offered. Appearance adds a System, Light or Dark theme, applied to every window.
 Data & privacy adds Clear local cache, which asks first and then empties this
 device's cached chat list and artifacts and reloads them from the server; chats
@@ -123,7 +147,7 @@ or from a pasted configuration; signs in to it in the app through
 `POST /v1/mcp-servers/{id}/sign-in` and an authentication session that returns
 on the `veetbot://mcp-sign-in` callback; signs out; and removes it after a
 confirmation. A Built in row that signs in, the Scale VP bridge (ADR-0384),
-offers only Sign in again: it shows a data-use notice, and Continue starts the
+offers only Sign in, or Sign in again once it is ready: it shows a data-use notice, and Continue starts the
 same sign-in with `data_use_confirmed`. A `superseded` outcome says that
 another sign-in finished later and is the one in use. New chats use a server once it is ready. The group needs
 `settings.read` and `settings.write`; a server without the routes says the
@@ -301,19 +325,25 @@ single-use capability and never with the Veetbot API credential. It then
 clears the window's data. No cookie, storage value, capability, or confirmed
 page address is persisted, logged, or kept in view state. The service filters
 and verifies the session and decides the outcome. Passkeys and identity
-providers on other origins do not work in that window. Every profile row that
-is not revoked has Sign in again, which opens the same window for that
-profile. Use Veetbot's remote browser is also available there, before a sign-in
+providers on other origins do not work in that window. The one exception to
+keeping nothing is a saved Kindle login (ADR-0393): Remember on this device,
+chosen before signing in, keeps that website's data in a separate WebKit store
+in this app, even after Cancel, and Forget on this device, in the window or on
+the login's row, clears it. Every profile row that
+is not revoked has Sign in again once it is expanded, or at once when it needs
+the owner. It signs in the way that login last began (ADR-0297): the device
+window, or Veetbot's remote browser for a login last signed in there, whose
+row then also offers Use this device. Use Veetbot's remote browser is also available there, before a sign-in
 attempt and after a supported failure: it clears the window's data and continues
 with the remote ceremony below. For a saved login, backing out of that ceremony
 keeps the login, and a sign-in started from a chat opens Website Access for its
-link (ADR-0288). While any task permission
-is active (ADR-0129), a compact Task
-permissions row at the end of Website Access shows how many, and its menu
-stops any one of them at once. A Task approval websites disclosure at the top
-of Website Access lists the website addresses that may offer a task permission, kept on the server for
+link (ADR-0288). A Task approvals group at the end of Website Access holds the
+Task approval websites disclosure, which lists the website addresses that may
+offer a task permission, kept on the server for
 every device (`/v1/browser-task-scopes`): Add website asks for confirmation,
 up to sixteen addresses, and removing one ends its active task permissions.
+While any task permission is active (ADR-0129), a compact Task permissions row
+beneath it shows how many, and its menu stops any one of them at once.
 
 Use Veetbot's remote browser remains the alternative. It sends the exact
 public-HTTPS primary origin, optional `additionalOrigins` included in
@@ -336,7 +366,7 @@ server connection changes or credentials are forgotten, and is included only
 when the client creates a new session. The server revalidates ownership and
 readiness before persisting that binding.
 
-Data & Privacy displays the installed marketing version and build number. The
+Data & privacy displays the installed marketing version and build number. The
 first build with recoverable Website Access is version 0.1.1 (2), so an older
 installed binary can be identified without comparing source revisions.
 
@@ -346,9 +376,9 @@ The `apple-testflight` CircleCI job archives the generic macOS destination from
 each tested `main` revision after the production API deploy succeeds. It uses
 CircleCI's project-scoped pipeline number as the build number without editing
 the tracked Xcode project, verifies the archived build number, bundle identifier,
-and code signature, and uploads directly to App Store Connect. Xcode's automatic
-build-number management is disabled during export so Apple receives the value
-the job inspected. The signed archive is not retained as a CircleCI artifact.
+and code signature, and uploads directly to App Store Connect. The installer package is built
+from that archive with `productbuild`, with no `xcodebuild -exportArchive`
+step, so Apple receives the value the job inspected. The signed archive is not retained as a CircleCI artifact.
 
 The job installs the CircleCI-managed `veetbot-app-store` application-signing
 bundle, imports the installer identity from the restricted
@@ -428,7 +458,7 @@ platforms. Only persisted session sequences advance the replay cursor;
 transient deltas are best effort. It does not infer a gap from non-contiguous
 sequence values. Disconnects and overflow reconnect with `Last-Event-ID`,
 suspension keeps the logical stream alive, and only completed, failed, or
-cancelled run events close it. Raw reasoning text is discarded at the reducer
+cancelled run events close it; a reconnect that meets the proxy's restart page waits it out for the same three minutes. Raw reasoning text is discarded at the reducer
 boundary and represented by a compact activity indicator. A reasoning summary
 contributes only the heading of its latest part, which the indicator shows as
 "Thinking: <heading>" until the answer starts (ADR-0144). A failed run renders
@@ -442,7 +472,8 @@ only when the subject moves (ADR-0155), so the client reads the session list
 once more ten seconds after a reply it watched ends, besides its 30-second
 poll. Beneath it, a
 status names only what the run needs from the owner: Needs your approval while
-an unanswered approval is pending, and Needs your answer for a question. A run
+an unanswered approval is pending, Needs your answer for a question, and Needs
+you to sign in while a website sign-in is waiting. A run
 still parked as waiting for approval with nothing left to decide, because an
 answered approval is resuming or a delegated child is working, shows Working…
 in the activity indicator instead. Website Access, People and Stop sit in the
@@ -461,8 +492,8 @@ connecting, whenever it returns to the foreground, and every 30 seconds while
 it remains open. The first top-level user message provides an optimistic local
 title from its first non-empty text block; if that message has no non-empty text
 block, the title remains unset. The server stores the authoritative normalized
-title and recovers titles for older sessions from their first user-message
-event. Moving to a new machine therefore does not turn established
+title; older sessions had theirs recovered from their first user-message
+event (ADR-0411). Moving to a new machine therefore does not turn established
 conversations into `New conversation` rows.
 Server sessions are inserted or refreshed and local rows absent from the
 authoritative index are verified with scoped point reads under a bounded
@@ -755,9 +786,10 @@ compares the exported bytes.
 
 ### The Mac right panel
 
-On the Mac each mode has a right panel (ADR-0237; MagicPath merry-moon-8243 and
-clever-village-5022), a column on `paperDeep` behind a hairline the owner can
-drag between 260 and 440 points. One toolbar button, contributed only by the
+On the Mac, Chat and Email each have a right panel (ADR-0237; MagicPath
+merry-moon-8243 and clever-village-5022), a column on `paperDeep` behind a
+hairline the owner can drag between 260 and 440 points; Cockpit's details
+panel, 280 to 440 points, is its own column (below). One toolbar button, contributed only by the
 active mode, shows or hides it (⌥⌘I), and the panel has its own hide button.
 Each mode's width and the owner's open-or-closed choice are kept on this Mac
 (`veetbot.inspector.<mode>.width`, `.open`). A window narrower than 1,100
@@ -886,7 +918,9 @@ offers Run now (a one-off run that leaves the cadence alone, under
 `schedule.run`), Pause or Resume (Pause's toast offers Undo), and Stop behind an
 inline confirmation, which cancels future runs and keeps the record in Recent
 History for thirty days; it is never called Delete. A Delivery group holds
-"Only notify when something needs you" and the per-run spending limit, and
+"Only notify when something needs you" and the per-run spending limit, a
+Website access group picks the signed-in site its runs may use (ADR-0154), a
+Scripts group holds Run scripts without asking (ADR-0342), and
 Recent runs lists the latest occurrences with their outcome and Open report in
 Chat, which closes the sheet and opens that conversation.
 
@@ -917,6 +951,15 @@ summary, shortcuts, three-step appearance, Arrange and details toggle; a left
 pane of Needs you, Widgets with their freshness and This screen; and a
 details panel. Both side columns resize and keep their widths on this Mac
 (`veetbot.cockpit.sidebarWidth`, `veetbot.cockpit.panelWidth`).
+The board is one web view inside that chrome. An empty board says "Your board
+is empty" and points to Chat; a server that has not exported its runtime says
+"The board isn't ready on this server". Choosing a widget opens its details,
+the right panel on the Mac and a sheet elsewhere: its Feed, Private settings
+with Save settings, History with Revert, import failures, Remove from this
+screen, Delete widget… and Restore. A widget that stopped the board is held
+out as Paused with Try it again. The Board options menu holds Night watch,
+the iPad's Keep screen on, and Arrange board, which sets each widget's size
+and order for this device class.
 `uv run pytest tests/native/test_cockpit_m35.py -q` is the native bridge for
 the Cockpit acceptance checks. Email uses the Chat connection's authenticated
 transport. Its compact navigation opens a thread from the inbox; regular iPad
@@ -1237,7 +1280,11 @@ After a call the owner asked for in an ordinary chat ends, the server adds a
 report to that conversation saying how the call went, usually a minute or two
 later; the New call result notification and this sheet are unchanged (ADR-0325).
 
-The SMS sheet adds the recipient and an explanation that the text comes from
+Texting is off until the owner turns on Send texts from this iPhone under
+Settings → SMS integration; while it is off the device never declares the
+capability. The Forward Message to Veetbot Shortcuts action, set up as the
+[deployment guide](deployment.md#the-sms-capture-ceremony) describes, passes an
+incoming text to Veetbot under the same switch. The SMS sheet adds the recipient and an explanation that the text comes from
 this iPhone, above the system Messages composer. The system's Send tap and
 compose delegate remain the sole send confirmation. The prototype's timer and
 manual "I sent it" control are not completion evidence and are not implemented;
@@ -1303,7 +1350,7 @@ for the `testSuspectedSpamNotSpamClearsTheFlag` and
 bridge runs beside the Subscriptions journeys.
 
 Run `uv run pytest tests/native/test_email_unsubscribe_native_m31.py -q` for the
-executable native unsubscribe gate check. This integration-marked bridge runs
+two executable native unsubscribe gate checks. This integration-marked bridge runs
 the real `EmailSubscriptionModelTests`, `EmailSubscriptionsViewModelTests` and
 `EmailSubscriptionViewStructureTests` Swift suites, plus the named spam cases
 in `EmailArchiveModelTests` and `EmailViewModelTests`, and verifies each case

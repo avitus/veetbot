@@ -47,7 +47,6 @@ from agent_core.application.job_request_grants import (
 )
 from agent_core.application.magicpath_request_grants import magicpath_login
 from agent_core.application.memory_evidence import memory_evidence
-from agent_core.application.script_request_grants import ScriptRequestGrantResolution
 from agent_core.application.session_service import SessionService, bootstrap_session
 from agent_core.application.surfaces import PreparedSurfaceSubmission
 from agent_core.domain.agents import (
@@ -118,6 +117,7 @@ from agent_core.domain.events import (
     conversation_items,
     is_context_only_seed_event,
 )
+from agent_core.domain.execution import SANDBOX_RUN_CODE_TOOL_NAME
 from agent_core.domain.hazards import contains_injection_pattern, contains_secret_material
 from agent_core.domain.job_request_grants import (
     JOB_REQUEST_GRANT_CREATED_EVENT,
@@ -886,9 +886,13 @@ class PublicRunService:
         chat_sessions: SessionService | None = None,
         offers_websites: bool = False,
         run_steering_enabled: bool = False,
+        on_parked_cancelled: Callable[[UUID], Awaitable[None]] | None = None,
     ) -> None:
         self._uow_factory = uow_factory
         self._dispatcher = dispatcher
+        # Runs after a parked run's cancellation commits, as RunService does:
+        # a delegated child stopped here still has to join its parent.
+        self._on_parked_cancelled = on_parked_cancelled
         # ADR-0324: off, a message to a working run is the 409 it always was.
         self._run_steering_enabled = run_steering_enabled
         # ADR-0251: only a composition that resolves profiles per chat offers
@@ -1609,6 +1613,7 @@ class PublicRunService:
     async def cancel(self, principal: Principal, run_id: UUID) -> CancelResult:
         require_scope(principal, "run.cancel")
         accepted = False
+        parked = False
         async with self._uow_factory() as uow:
             run = await uow.runs.get(run_id, principal)
             if run.status in TERMINAL_RUN_STATUSES:
@@ -1627,10 +1632,12 @@ class PublicRunService:
                             return CancelResult(run=_run_view(run), accepted=False)
                         raise
                 else:
-                    return CancelResult(run=_run_view(run), accepted=False)
+                    parked = True
             if run.status is RunStatus.RUNNING:
                 run = await uow.runs.request_cancellation(run.id, RunStatus.RUNNING)
                 accepted = True
+        if parked and self._on_parked_cancelled is not None:
+            await self._on_parked_cancelled(run.id)
         if accepted:
             self._cancel_active(run_id)
         return CancelResult(run=_run_view(run), accepted=accepted)
@@ -2110,7 +2117,6 @@ class PublicApprovalService:
         task_grants: TaskGrantResolution | None = None,
         request_grants: RequestGrantResolution | None = None,
         job_request_grants: JobRequestGrantResolution | None = None,
-        script_request_grants: ScriptRequestGrantResolution | None = None,
         magicpath_request_grants: Clock | None = None,
     ) -> None:
         self._uow_factory = uow_factory
@@ -2121,7 +2127,6 @@ class PublicApprovalService:
         self._task_grants = task_grants
         self._request_grants = request_grants
         self._job_request_grants = job_request_grants
-        self._script_request_grants = script_request_grants
         self._magicpath_request_grants = magicpath_request_grants
 
     async def list(
@@ -2176,10 +2181,13 @@ class PublicApprovalService:
             and request_grant is not None
             and request_grant.tool_name is not None
         ):
-            if request_grant.tool_name == "sandbox.run_code":
-                clock = self._script_request_grants.clock if self._script_request_grants else None
-            else:
-                clock = self._magicpath_request_grants
+            # ADR-0411: no card has offered this for a script since ADR-0342
+            # decision 14, so only a MagicPath offer is accepted by tool name.
+            clock = (
+                None
+                if request_grant.tool_name == SANDBOX_RUN_CODE_TOOL_NAME
+                else self._magicpath_request_grants
+            )
             if clock is None:
                 raise _request_grant_unavailable(approval_id)
             return await self._resolve_for_tool_request(
@@ -2571,7 +2579,7 @@ class PublicApprovalService:
             self._require_owner_may_allow(visible, principal)
             offer = visible.script_request_grant_offer
             if (
-                offer is None
+                not isinstance(offer, MagicPathRequestGrantOffer)
                 or visible.tool_name != offer.tool_name
                 or tool_name != offer.tool_name
             ):
@@ -2590,13 +2598,8 @@ class PublicApprovalService:
                 or not run_allows_job_request_grant(run, session, principal)
             ):
                 raise _request_grant_unavailable(approval_id)
-            # A script card approves only its script. An earlier release would read
-            # its grant event as permission for later ones (ADR-0342 decision 14).
-            created_event: str | None = None
-            if isinstance(offer, MagicPathRequestGrantOffer):
-                if await magicpath_login(uow, principal) != offer.signed_in_at:
-                    raise _request_grant_unavailable(approval_id)
-                created_event = MAGICPATH_GRANT_CREATED
+            if await magicpath_login(uow, principal) != offer.signed_in_at:
+                raise _request_grant_unavailable(approval_id)
             now = clock.now()
             outcome = await uow.approvals.resolve(
                 approval_id,
@@ -2612,7 +2615,7 @@ class PublicApprovalService:
                 principal,
                 run,
                 approval_id,
-                created_event,
+                MAGICPATH_GRANT_CREATED,
                 {
                     "approval_id": str(approval_id),
                     "tool_name": offer.tool_name,

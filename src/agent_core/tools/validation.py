@@ -95,3 +95,38 @@ def validate_output(structured: dict[str, Any] | None, schema: dict[str, Any] | 
         Draft202012Validator(schema).validate(structured)
     except ValidationError as exc:
         raise ToolValidationError("tool result does not match the declared schema") from exc
+
+
+_LOCATION_FIELD_CHARACTERS = 256
+
+
+def argument_failure_fields(error: ToolValidationError) -> dict[str, str]:
+    """Locate a refused call in the tool's schema, for the operator's log only.
+
+    Every value comes from the declared schema: the keyword that refused, its
+    path, and the required names that were absent. Nothing is read from the
+    arguments, so neither a value nor a key the model wrote can reach a log,
+    and the model-facing message stays the fixed one for its reason code.
+    """
+
+    cause = error.__cause__
+    if not isinstance(cause, ValidationError):
+        return {}
+    fields = {
+        "schema_keyword": str(cause.validator)[:_LOCATION_FIELD_CHARACTERS],
+        "schema_path": "/".join(str(part) for part in cause.absolute_schema_path)[
+            :_LOCATION_FIELD_CHARACTERS
+        ],
+    }
+    if (
+        cause.validator == "required"
+        and isinstance(cause.validator_value, list)
+        and isinstance(cause.instance, dict)
+    ):
+        missing = [
+            name
+            for name in cause.validator_value
+            if isinstance(name, str) and name not in cause.instance
+        ]
+        fields["missing_arguments"] = ",".join(missing)[:_LOCATION_FIELD_CHARACTERS]
+    return fields

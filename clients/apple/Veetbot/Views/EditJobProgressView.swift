@@ -10,6 +10,9 @@ struct EditJobReceipt: Hashable {
     )
 
     static func find(in text: String) -> [Self] {
+        // Every finished reply is searched on each render; the pattern cannot
+        // match without this literal prefix.
+        guard text.contains("http://127.0.0.1:59381/") else { return [] }
         let source = text as NSString
         var seen = Set<URL>()
         return linkPattern.matches(in: text, range: NSRange(location: 0, length: source.length))

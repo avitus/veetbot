@@ -1905,6 +1905,45 @@ final class ConversationNavigationUITests: XCTestCase {
         XCTAssertEqual(work.frame.minY, travel.frame.maxY, accuracy: 1, geometry)
     }
 
+    /// Deleting a folder asks first and removes only the folder: Cancel keeps
+    /// it, and once confirmed its conversation is back in the unfiled history
+    /// with the other folders untouched.
+    func testDeletingAFolderAfterConfirmationReturnsItsConversationsToHistory() {
+        addFolderFixture()
+        app.launch()
+        let travel = folderHeader(Self.folderID)
+        XCTAssertTrue(travel.waitForExistence(timeout: 10))
+        XCTAssertTrue(waitForFolder(travel, label: "Travel", expanded: false))
+        let filed = sessionRow(Self.secondSessionID)
+        XCTAssertFalse(filed.exists, "A collapsed folder hides its conversation")
+
+        let delete = app.menuItems["Delete Folder"]
+        let confirm = app.sheets.buttons["Delete Folder"].firstMatch
+        travel.rightClick()
+        XCTAssertTrue(delete.waitForExistence(timeout: 5))
+        delete.click()
+        XCTAssertTrue(confirm.waitForExistence(timeout: 5), app.debugDescription)
+        XCTAssertTrue(
+            texts("The conversations in this folder return to History. Nothing is deleted.").firstMatch.exists,
+            app.debugDescription
+        )
+        attachFolderScreenshot("Delete folder confirmation")
+        app.sheets.buttons["Cancel"].firstMatch.click()
+        waitForDisappearance(of: confirm)
+        XCTAssertTrue(waitForFolder(travel, label: "Travel", expanded: false), "Cancel keeps the folder")
+
+        travel.rightClick()
+        XCTAssertTrue(delete.waitForExistence(timeout: 5))
+        delete.click()
+        XCTAssertTrue(confirm.waitForExistence(timeout: 5), app.debugDescription)
+        confirm.click()
+        waitForDisappearance(of: travel, timeout: 10)
+        XCTAssertTrue(filed.waitForExistence(timeout: 10), "The folder's conversation returns to the unfiled history")
+        XCTAssertTrue(waitForFolder(folderHeader(Self.workFolderID), label: "Work", expanded: false))
+        XCTAssertFalse(app.sheets.firstMatch.exists, "Deleting a folder reports no error")
+        attachFolderScreenshot("Sidebar after deleting a folder")
+    }
+
     /// The sidebar list row that holds a folder's header.
     private func folderListRow(_ id: String) -> XCUIElement {
         app.outlineRows
@@ -4602,6 +4641,81 @@ final class ConversationNavigationUITests: XCTestCase {
         XCTAssertTrue(relaunched, "the application did not expose its window after relaunch")
         XCTAssertEqual(restoredFrame.width, resizedFrame.width, accuracy: 3)
         XCTAssertEqual(restoredFrame.height, resizedFrame.height, accuracy: 3)
+    }
+
+    /// A message the server refuses is not lost on the Mac: the refusal is
+    /// reported in the server's words, the message returns to the message box
+    /// and Send works again.
+    func testFailedSubmissionRestoresDraftOnMac() {
+        app.launchArguments += ["--ui-testing-chat-slow-send", "--ui-testing-chat-send-failure"]
+        app.launch()
+        let row = sessionRow("00000000-0000-0000-0000-000000000123")
+        XCTAssertTrue(row.waitForExistence(timeout: 10))
+        row.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.25)).click()
+        let composer = element("chat.composer")
+        let send = app.buttons["Send"]
+        XCTAssertTrue(composer.waitForExistence(timeout: 5))
+        composer.click()
+        composer.typeText("Follow up")
+        XCTAssertTrue(send.wait(for: \.isEnabled, toEqual: true, timeout: 5))
+        send.click()
+        XCTAssertTrue(app.staticTexts["Sending…"].waitForExistence(timeout: 2))
+
+        // The alert's button is mirrored in the Touch Bar, which cannot be
+        // clicked, so ask for the one in the alert itself.
+        let sheetButton = app.sheets.buttons["OK"].firstMatch
+        let dismiss = sheetButton.waitForExistence(timeout: 12) ? sheetButton : app.dialogs.buttons["OK"].firstMatch
+        XCTAssertTrue(dismiss.waitForExistence(timeout: 5), app.debugDescription)
+        XCTAssertTrue(texts("Submission rejected").firstMatch.exists, app.debugDescription)
+        dismiss.click()
+
+        // On a Mac `chat.composer` marks the scroll view; the words are in its text view.
+        let restored = XCTNSPredicateExpectation(
+            predicate: NSPredicate(format: "value == %@", "Follow up"),
+            object: composer.textViews.firstMatch
+        )
+        XCTAssertEqual(XCTWaiter.wait(for: [restored], timeout: 12), .completed, app.debugDescription)
+        XCTAssertFalse(app.staticTexts["Sending…"].exists)
+        XCTAssertFalse(app.staticTexts["Working…"].exists, "A refused message starts no run")
+        XCTAssertTrue(send.wait(for: \.isEnabled, toEqual: true, timeout: 5), "The restored message can be sent again")
+    }
+
+    /// ADR-0225 on the Mac: Run now says a run has started, Pause says nothing
+    /// runs until the schedule is resumed, and Resume makes it active again.
+    /// The Mac reads a toast as one element whose label is its text.
+    func testScheduleRunsNowPausesAndResumesOnMac() {
+        app.launch()
+        openA2Destination("sidebar.schedules")
+        let row = element("schedule.row.00000000-0000-0000-0000-000000000654")
+        XCTAssertTrue(row.waitForExistence(timeout: 10))
+        activate(row)
+        XCTAssertTrue(element("schedule.detail").waitForExistence(timeout: 5))
+        let toast = element("toast")
+        func waitForToast(_ text: String) -> Bool {
+            let shown = XCTNSPredicateExpectation(
+                predicate: NSPredicate(format: "exists == true AND (label == %@ OR value == %@)", text, text),
+                object: toast
+            )
+            return XCTWaiter().wait(for: [shown], timeout: 5) == .completed
+        }
+
+        let runNow = app.buttons["schedule.run-now"]
+        XCTAssertTrue(runNow.waitForExistence(timeout: 5), app.debugDescription)
+        runNow.click()
+        XCTAssertTrue(waitForToast("Running now. The report arrives in Chat."), app.debugDescription)
+
+        let pause = app.buttons["schedule.pause"]
+        let resume = app.buttons["schedule.resume"]
+        XCTAssertTrue(pause.waitForExistence(timeout: 5), app.debugDescription)
+        pause.click()
+        XCTAssertTrue(resume.waitForExistence(timeout: 5), app.debugDescription)
+        attachEmailScreenshot("Mac schedule paused")
+        XCTAssertTrue(waitForToast("Paused. Nothing runs until you resume it."), app.debugDescription)
+        XCTAssertTrue(pause.waitForNonExistence(timeout: 5), "A paused schedule offers Resume, not Pause")
+
+        resume.click()
+        XCTAssertTrue(pause.waitForExistence(timeout: 5), "Resume makes the schedule active again")
+        XCTAssertTrue(resume.waitForNonExistence(timeout: 5))
     }
 
     private func waitForFrame(

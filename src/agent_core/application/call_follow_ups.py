@@ -6,7 +6,13 @@ import logging
 from datetime import datetime, timedelta
 from uuid import UUID
 
-from agent_core.application.calling import CALL_FOLLOW_UP_WANTED, pending_content
+from agent_core.application.calling import (
+    CALL_FOLLOW_UP_WANTED,
+    CALL_IN_FLIGHT,
+    call_dispatches,
+    call_ended_at,
+    pending_content,
+)
 from agent_core.domain.agents import Principal, run_limits_for_session
 from agent_core.domain.calls import CallRecord, call_identifier, call_reference
 from agent_core.domain.errors import NotFoundError
@@ -26,10 +32,8 @@ from agent_core.ports.persistence import (
 
 logger = logging.getLogger(__name__)
 
-_PAGE = 100
 # The unattended run reads the call and nothing else. It holds no calling scope.
 FOLLOW_UP_SCOPES = frozenset({"mcp.bland_read.use"})
-_IN_FLIGHT = frozenset({"uncertain", "accepted", "active"})
 # The provider's summary can trail the end of the call; wait this long for it.
 CONTENT_WAIT = timedelta(minutes=3)
 # After this long the push is the owner's only notice: a stale report helps nobody.
@@ -111,7 +115,7 @@ class CallResultFollowUps:
             if dispatch is None or dispatch.payload.get("follow_up") != CALL_FOLLOW_UP_WANTED:
                 return None
             status = str(dispatch.payload.get("status"))
-            if status in _IN_FLIGHT:
+            if status in CALL_IN_FLIGHT:
                 if now - dispatch.created_at > GIVE_UP + timedelta(minutes=15):
                     await _settle(uow, dispatch, "expired")
                 return None
@@ -126,7 +130,7 @@ class CallResultFollowUps:
                 await _settle(uow, dispatch, "skipped")
                 return None
             call = await uow.calls.get(owner, "call", provider_id)
-            ended_at = _ended_at(dispatch, call)
+            ended_at = call_ended_at(dispatch, call)
             if now - ended_at > GIVE_UP:
                 await _settle(uow, dispatch, "expired")
                 return None
@@ -213,19 +217,6 @@ class CallResultFollowUps:
             return run.id
 
 
-def _ended_at(dispatch: CallRecord, call: CallRecord | None) -> datetime:
-    """When the call ended: its start plus its length, else when its status settled."""
-    if call is not None:
-        started = call.payload.get("created_at")
-        minutes = call.payload.get("duration_minutes")
-        if isinstance(started, str) and isinstance(minutes, int | float):
-            try:
-                return datetime.fromisoformat(started) + timedelta(minutes=float(minutes))
-            except ValueError:
-                pass
-    return dispatch.updated_at
-
-
 async def _settle(
     uow: RepositoryUnitOfWork,
     dispatch: CallRecord,
@@ -244,11 +235,8 @@ async def _settle(
 
 
 async def _wanted(uow: RepositoryUnitOfWork, owner: Principal) -> list[CallRecord]:
-    rows: list[CallRecord] = []
-    after: str | None = None
-    while True:
-        page = await uow.calls.list(owner, "dispatch", after=after, limit=_PAGE)
-        rows.extend(row for row in page if row.payload.get("follow_up") == CALL_FOLLOW_UP_WANTED)
-        if len(page) < _PAGE:
-            return rows
-        after = page[-1].key
+    return [
+        row
+        for row in await call_dispatches(uow.calls, owner)
+        if row.payload.get("follow_up") == CALL_FOLLOW_UP_WANTED
+    ]

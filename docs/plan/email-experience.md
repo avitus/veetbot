@@ -1375,7 +1375,7 @@ Repeated same-state requests are idempotent. A stale source revision conflicts
 without changing state. Clients derive Handled from the existing
 `dismissed_revision == revision` projection, so new source material reopens it
 and the same state is visible on every device. This command changes no Gmail
-labels, importance feedback, reply-need judgment, or draft content.
+labels, importance feedback, reply-need judgment, or draft content. Its response is the thread as the collections show it, under the owner's surviving importance feedback.
 
 `POST /v1/email/threads/{id}/archive` accepts an expected source revision, a
 strict `archived` boolean, and an idempotency key. The server fixes the action
@@ -1753,7 +1753,11 @@ The existing maintenance worker performs mailbox-wide body retention, at most
 once an hour. It scans in pages of at most 100 records outside the mutation
 lock, then re-reads each expired candidate in a separate short locked
 transaction before erasing it. Draft-history deletion also rechecks the current
-parent draft's retention state. Request paths never run this sweep. Instead,
+parent draft's retention state. A record the sweep cannot read or erase is put
+off alone, logged as `email_cache_retention_deferred` with its kind and error
+class only, and the sweep goes on to the records behind it; an empty check that
+cannot be removed is put off the same way (`email_empty_check_removal_deferred`).
+Request paths never run this sweep. Instead,
 every reader of cached content enforces the thirty-day rule on what it reads:
 point reads of a thread or draft, the refresh task's selection of mail to fetch
 again or assess, and an import's comparison with its cached copy. A delayed

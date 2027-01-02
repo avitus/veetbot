@@ -84,6 +84,39 @@ def test_an_unloaded_empty_or_oversized_copy_is_not_inspected() -> None:
     assert inspected_use_references(document(use("/lesson/icons.svg#a", oversized))) == set()
 
 
+def test_a_copy_at_the_walk_bound_is_inspected() -> None:
+    largest = element("symbol", *(element("path") for _ in range(MAXIMUM_COPY_NODES - 1)))
+
+    assert inspected_use_references(document(use("/lesson/icons.svg#a", largest))) == {
+        f"{SPRITE}#a"
+    }
+
+
+def test_a_copy_holding_a_document_is_not_inspected() -> None:
+    """Chromium leaves frames out of a copy; the check does not depend on it."""
+    holder = element("g")
+    holder["contentDocument"] = document()
+
+    assert inspected_use_references(document(use("/lesson/icons.svg#a", holder))) == frozenset()
+
+
+def test_both_spellings_of_one_reference_are_one_witness() -> None:
+    same = element(
+        "use", href=" /lesson/icons.svg#menu ", **{"xlink:href": "/lesson/icons.svg#menu"}
+    )
+    same["shadowRoots"] = [copy(icon())]
+
+    assert inspected_use_references(document(same)) == {f"{SPRITE}#menu"}
+
+
+def test_a_reference_resolves_against_the_base_and_must_stay_on_the_page_origin() -> None:
+    tree = document(use("icons.svg#menu", icon()))
+    assert inspected_use_references(tree) == {f"{SPRITE}#menu"}
+
+    tree["baseURL"] = "https://cdn.test/assets/"
+    assert inspected_use_references(tree) == frozenset()
+
+
 def test_one_unsafe_witness_refuses_its_reference() -> None:
     """Every element naming a reference must show an inert copy."""
     tree = document(

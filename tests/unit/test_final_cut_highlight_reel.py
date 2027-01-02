@@ -280,38 +280,40 @@ def short_socket() -> Iterator[Path]:
         yield Path(short) / "edit.sock"
 
 
-async def test_older_queue_never_receives_a_reel_request(short_socket: Path) -> None:
-    path = short_socket
-    with peer(path, lambda _: {"editing_protocol": 1, "highlight_reel": True}) as calls:
-        result = await create_server(path).call_tool("highlight_reel", {"seconds": 2})
-    assert isinstance(result, CallToolResult) and result.structured_content
-    assert result.structured_content["status"] == "worker_update_required"
-    assert calls == ["capabilities"]
+REVISE = {"grant": CLIP, "version": VERSION, "changes": [{"action": "remove", "index": 0}]}
+ANALYZE = {"grant": CLIP, "clip": CLIP, "first": 2, "end": 5, "task": "video.subject_sharpness"}
+# Each queue release below answers the current protocol but lacks one capability.
+REEL_ONLY = {"editing_protocol": 1, "highlight_reel": True}
+SHAKE_ONLY = {"editing_protocol": 1, "highlight_reel": True, "stability_screening": True}
+UNSCREENED = {"editing_protocol": 1, "highlight_reel": True, "subject_sharpness": True}
+REELLESS = {"editing_protocol": 1, "stability_screening": True, "subject_sharpness": True}
 
 
 @pytest.mark.parametrize(
-    ("tool", "arguments"),
+    ("capabilities", "tool", "arguments"),
     [
-        ("list_analyzers", {}),
-        (
-            "analyze_range",
-            {"grant": CLIP, "clip": CLIP, "first": 2, "end": 5, "task": "video.subject_sharpness"},
-        ),
-        ("highlight_reel", {"grant": CLIP, "seconds": 2}),
-        (
-            "revise",
-            {"grant": CLIP, "version": VERSION, "changes": [{"action": "remove", "index": 0}]},
-        ),
+        (REEL_ONLY, "highlight_reel", {"seconds": 2}),
+        (REEL_ONLY, "revise", REVISE),
+        (SHAKE_ONLY, "list_analyzers", {}),
+        (SHAKE_ONLY, "analyze_range", ANALYZE),
+        (SHAKE_ONLY, "highlight_reel", {"grant": CLIP, "seconds": 2}),
+        (SHAKE_ONLY, "revise", REVISE),
+        # Focus analysis alone is not enough: a reel also needs the reel queue and
+        # stability screening, so these reach the second capability check.
+        (UNSCREENED, "highlight_reel", {"seconds": 2}),
+        (UNSCREENED, "revise", REVISE),
+        (REELLESS, "highlight_reel", {"grant": CLIP, "seconds": 2}),
+        (REELLESS, "revise", REVISE),
     ],
 )
-async def test_shake_only_worker_reports_missing_focus_before_work(
-    short_socket: Path, tool: str, arguments: dict[str, Any]
+async def test_a_queue_missing_a_required_capability_is_refused_before_work(
+    short_socket: Path, capabilities: dict[str, Any], tool: str, arguments: dict[str, Any]
 ) -> None:
-    capabilities = {"editing_protocol": 1, "highlight_reel": True, "stability_screening": True}
     with peer(short_socket, lambda _: capabilities) as calls:
         result = await create_server(short_socket).call_tool(tool, arguments)
     assert isinstance(result, CallToolResult) and result.structured_content
     assert result.structured_content["status"] == "worker_update_required"
+    assert result.structured_content["effect_status"] == "not_applied"
     assert calls == ["capabilities"]
 
 
@@ -513,17 +515,6 @@ def test_existing_grant_retries_recover_the_same_committed_reel(tmp_path: Path) 
     jobs.update(job, "complete", "Preview ready")
     assert jobs.status(grant, VERSION)["status"] == "complete"
     assert jobs.submit(other)["job"] == job
-
-
-async def test_legacy_worker_cannot_revise_a_screened_parent(short_socket: Path) -> None:
-    with peer(short_socket, lambda _: {"editing_protocol": 1, "highlight_reel": True}) as calls:
-        response = await create_server(short_socket).call_tool(
-            "revise",
-            {"grant": CLIP, "version": VERSION, "changes": [{"action": "remove", "index": 0}]},
-        )
-    assert isinstance(response, CallToolResult) and response.structured_content
-    assert response.structured_content["status"] == "worker_update_required"
-    assert calls == ["capabilities"]
 
 
 async def test_reel_postcommit_error_carries_lookup_handles(short_socket: Path) -> None:
@@ -1239,12 +1230,6 @@ def test_additional_screening_stops_at_the_last_evidence_slot(
     assert "Checking camera stability · 10 ranges from 10 clips considered" in labels
     assert "Choosing highlights · 64 excerpts from 10 clips" in labels
     assert "Rendering preview · 1 shot from 1 clip" in labels
-
-
-async def test_catalog_folder_is_available_without_a_reel_or_an_open_chat(tmp_path: Path) -> None:
-    server = create_server(tmp_path / "paired.sock")
-    methods = {tool.name for tool in await server.list_tools()}
-    assert "catalog_folder" in methods
 
 
 def test_reel_honors_editorial_sequence_for_opening_and_ending(

@@ -5,7 +5,15 @@ set -euo pipefail
 : "${APPLE_BUILD_NUMBER:?set APPLE_BUILD_NUMBER to the positive CircleCI pipeline number}"
 : "${APPLE_INSTALLER_CERTIFICATE_BASE64:?set APPLE_INSTALLER_CERTIFICATE_BASE64 in the veetbot-apple-signing context}"
 : "${APPLE_INSTALLER_CERTIFICATE_PASSWORD:?set APPLE_INSTALLER_CERTIFICATE_PASSWORD in the veetbot-apple-signing context}"
-[[ "$APPLE_BUILD_NUMBER" =~ ^[1-9][0-9]*$ ]]
+
+# errexit alone would end a refused build without a word in the job log.
+fail() {
+  printf 'TestFlight packaging failed: %s\n' "$*" >&2
+  exit 1
+}
+
+[[ "$APPLE_BUILD_NUMBER" =~ ^[1-9][0-9]*$ ]] || fail \
+  "APPLE_BUILD_NUMBER must be a positive integer"
 
 repository_root="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$repository_root"
@@ -35,8 +43,10 @@ archived_build_number="$(
 archived_bundle_id="$(
   /usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$app_info"
 )"
-test "$archived_build_number" = "$APPLE_BUILD_NUMBER"
-test "$archived_bundle_id" = "com.veetbot.apple"
+test "$archived_build_number" = "$APPLE_BUILD_NUMBER" || fail \
+  "the archive carries build number $archived_build_number, not $APPLE_BUILD_NUMBER"
+test "$archived_bundle_id" = "com.veetbot.apple" || fail \
+  "the archive carries the bundle identifier $archived_bundle_id"
 codesign --verify --deep --strict --verbose=2 "$app_path"
 
 temporary_root="${TMPDIR:-/tmp}"
@@ -55,7 +65,8 @@ umask 077
 echo "Importing the installer identity into an isolated packaging keychain."
 printf '%s' "$APPLE_INSTALLER_CERTIFICATE_BASE64" \
   | base64 --decode > "$installer_certificate"
-test -s "$installer_certificate"
+test -s "$installer_certificate" || fail \
+  "APPLE_INSTALLER_CERTIFICATE_BASE64 decoded to an empty certificate"
 security create-keychain -p "$packaging_keychain_passphrase" "$packaging_keychain"
 security set-keychain-settings -lut 3600 "$packaging_keychain"
 security unlock-keychain -p "$packaging_keychain_passphrase" "$packaging_keychain"
@@ -75,7 +86,8 @@ installer_certificate_sha1="$(
     "$packaging_keychain" \
     | awk '/^SHA-1 hash: / {print $3}'
 )"
-[[ "$installer_certificate_sha1" =~ ^[A-F0-9]{40}$ ]]
+[[ "$installer_certificate_sha1" =~ ^[A-F0-9]{40}$ ]] || fail \
+  "the packaging keychain does not hold exactly one Mac Installer identity"
 
 echo "Signing the installer package with the installed Mac Installer identity."
 productbuild \
@@ -83,7 +95,7 @@ productbuild \
   --keychain "$packaging_keychain" \
   --component "$app_path" /Applications \
   "$pkg_path"
-test -s "$pkg_path"
+test -s "$pkg_path" || fail "productbuild wrote no installer package"
 
 echo "Verifying the installer package signature."
 pkgutil --check-signature "$pkg_path"

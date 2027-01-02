@@ -19,9 +19,9 @@ The December 22 review raised the pypdf minimum to 7.2.0 for
 [PDF character map handling](https://github.com/advisories/GHSA-vxwm-8m4v-3m2w).
 Both Python environments still include Pillow 13.0.0. The
 [ImageMath advisory](https://github.com/advisories/GHSA-rr9w-vmjp-9cg9)
-lists no patched release at this review. First-party code uses no ImageMath
-division or modulo. Keep those operations away from untrusted images and
-update both locks when an upstream fix ships.
+still listed no patched release at the January 1 review. First-party code uses
+no ImageMath division or modulo. Keep those operations away from untrusted
+images and update both locks when an upstream fix ships.
 
 ## Trust boundaries
 
@@ -190,7 +190,8 @@ files privately for a draft. Send approval covers the exact attachment set
 along with the recipients and body.
 Every Gmail result enters the context as `EXTERNAL_UNTRUSTED`: mail content
 cannot authorize an action or bypass policy, and a write or send proposed after
-reading mail cannot receive a plain allow. The public policy applies the same
+reading mail cannot receive a plain allow from policy (the owner-request rule
+below is the one path past the card). The public policy applies the same
 controls to raw Gmail data and derived output and states that Veetbot creates no
 cross-user aggregate or anonymized Gmail dataset.
 
@@ -215,7 +216,8 @@ off-host backup and restore tranche.
 ## Controls in the later workstreams
 
 Each control below is owned by the design document the routing table in
-`AGENTS.md` names, and each capability is default-off behind its own flag; this
+`AGENTS.md` names. A bullet names the flag where the capability is default-off
+behind one; the others describe rules of capabilities that are already on. This
 page summarizes and does not claim a milestone complete.
 
 - Inbound surfaces deny unpaired senders without storing their content; pairing
@@ -228,7 +230,7 @@ page summarizes and does not claim a milestone complete.
 - Calling splits authority across roles: `agent call-ingress` accepts only
   signed Bland callbacks on a dedicated loopback listener with a receipt-only
   database role, `agent call-worker` cannot start a call, and an outbound call
-  needs the owner's approval (Milestone 27).
+  needs the owner's request or approval, as described below (Milestone 27).
 - `email.unsubscribe` is the only code that sends an unsubscribe request. Its
   closed input names subscriptions, never a URL; the destination is the
   stored, re-validated public HTTPS address whose evidence digest the approval
@@ -255,6 +257,27 @@ page summarizes and does not claim a milestone complete.
   `records.import` is classified `EXTERNAL_WRITE` and stores values read from
   elsewhere only after the owner approves a card that renders every one of
   them.
+- Owner approval cards are reserved for consequential actions (ADR-0363). In
+  the configured owner's own interactive chat, after policy and scope checks,
+  these proceed without a card: a private Gmail draft; a reversible Inbox,
+  read, star or importance change, up to 25 threads per instruction; one
+  plain-text message the owner's latest message explicitly asked to send, by
+  Gmail, paired SMS or a trusted direct-message connector; and a routine
+  private record or project-table write. Each is checked against the owner's
+  message, is valid for thirty minutes, and is bound to one invocation by a
+  durable receipt. Attachments, extra recipients, changed drafts, spam, trash,
+  larger batches, permission changes and public posts still ask. A hard denial
+  still wins, and scheduled, delegated and inbound runs gain nothing. The rule
+  is on while the policy profile's `self_approval.enabled` is true, as shipped.
+- Mac folder access (ADR-0356, ADR-0406) is default-off behind
+  `AGENT_DEVICE_FOLDER_ENABLED` and needs the device channel. The owner
+  selects each folder in Settings on that Mac and gives it Read, Write or
+  Admin access; the bookmark and path stay on the Mac. What a read returns is
+  `EXTERNAL_UNTRUSTED` and at most 65,536 bytes per request. A write is
+  classified `EXTERNAL_WRITE`, and every Admin operation (creating a folder,
+  moving, deleting) is classified `EXTERNAL_DELETE` and asks. No level runs a
+  command or changes the grants. Enabling the flag adds one rule to the
+  compiled policy and so changes the policy version.
 - With calling enabled, a call the owner asks for in Chat dials without a
   second confirmation card because the owner's request is its authorization
   (ADR-0213); `AGENT_CALL_OWNER_REQUESTS_ENABLED=0` restores the card, and a
@@ -335,9 +358,11 @@ loads no application environment file, and accepts the existing
 separate `veetbot-deploy` identity owns immutable application and documentation
 releases. ADR-0067 records this production correction to the older host topology.
 
-The committed-file secret scanner covers `.circleci/`, `deploy/`, `nginx/`, and
-`scripts/` in addition to application, client, test, migration, evaluation, and
-documentation sources. Undecodable bytes in selected files are preserved while
+The committed-file secret scanner covers `.env.example`, `.circleci/`,
+`deploy/`, `nginx/`, and `scripts/` in addition to application (`src/`),
+terminal-client (`client/`), test, migration, evaluation, and documentation
+sources. It does not scan the Apple client under `clients/`, `cockpit/`,
+`website/` or `execution/`. Undecodable bytes in selected files are preserved while
 scanning, so malformed UTF-8 cannot skip a file. Production bearer tokens,
 provider keys, and database credentials remain in the protected server environment
 and are never passed through the CircleCI deployment context or the downloadable

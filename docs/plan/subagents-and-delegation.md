@@ -33,9 +33,9 @@ eighth run state (runtime-loop.md:304-312); the child-run join is the one
 post-terminal hook that is genuinely part of the run lifecycle
 (runtime-loop.md:1313-1324); a child's result enters the parent labelled
 `EXTERNAL_UNTRUSTED` and the child's tool set is resolved with the child's
-principal (tool-system.md:1127-1133); the child seeds from the parent's concise
+principal (tool-system.md:1130-1136); the child seeds from the parent's concise
 instruction and recalls under its own, smaller, recall class
-(context-engine.md:596-599, memory-retrieval-and-ranking.md:96); and the
+(context-engine.md:597-600, memory-retrieval-and-ranking.md:96); and the
 background-review child run of Milestone 10A already materializes a dedicated
 child session and child run with a restricted tool allow-list and
 failure isolation ([skills.md](skills.md#the-background-review-is-a-child-run-with-four-restrictions)).
@@ -125,7 +125,7 @@ The plan's "explicit objective" requirement had a carrier and no schema. One
 because independent parallel work — the first of the gate's five reasons — is
 exactly fan-out from one invocation, and a parent that suspends on the call
 cannot fan out any other way. Each brief is structured, because the child
-seeds from its brief and from nothing else (context-engine.md:596-599), so
+seeds from its brief and from nothing else (context-engine.md:597-600), so
 everything the child needs to stop correctly has to be in it:
 
 ```python
@@ -179,7 +179,7 @@ platform scope. The tool's output is the join result below.
 ## The child
 
 Materialization generalizes two things the corpus already has: the
-background-review child run (skills.md:1112) and the scheduling materializer's
+background-review child run (skills.md:1114) and the scheduling materializer's
 one-transaction session-plus-run creation ([scheduling.md](scheduling.md#materialization-transaction)).
 In one unit of work, `DelegationMaterializer` does the following:
 
@@ -200,14 +200,14 @@ In one unit of work, `DelegationMaterializer` does the following:
    ordinary queue.
 5. Appends the seed `user.message.created` carrying the brief as enveloped
    data — objective, success condition, and inline context wrapped exactly as
-   the review child wraps its transcript — and sets the session's seed event
+   the review child wraps its transcript — and sets the child run's seed event
    sequence.
 6. Appends `run.queued` with `parent_run_id`, `run_kind`, and `delegation_id`,
    and seeds the child's checkpoint through the injected checkpoint seeder.
 7. Inserts one `delegations` row carrying every child and marks the parent's
    `tool_invocations` row `RUNNING` with `suspended_kind = child_run` and
    `suspended_ref` equal to the delegation identifier (the nullable columns
-   tool-system.md:1115-1118 already declares). Steps 3 through 6 repeat per
+   tool-system.md:1118-1121 already declares). Steps 3 through 6 repeat per
    brief inside the one transaction.
 8. Commits, then dispatches the child through the existing run dispatcher.
 
@@ -226,13 +226,13 @@ recall class, never the parent's conversation.
 ## Suspension and join
 
 No new run status. The parent's step ends when the pipeline raises a
-`ChildRunRequired` outcome; the loop and the executor produce
+`ChildRunRequiredError`; the loop and the executor produce
 `RunOutcome(SUSPENDED)` with `Suspension(kind = CHILD_RUN, invocation_id,
 child_run_ids)`, the executor writes `WAITING_FOR_APPROVAL` and the
 `run.waiting_for_approval` event whose payload carries the suspension kind and
 child identifiers, and releases the lease exactly once, as
 runtime-loop.md:1134-1164 specifies for all three suspension kinds. The single
-terminal writer's finalize path, which today treats every non-user suspension
+terminal writer's finalize path, which once treated every non-user suspension
 as an approval, branches on the kind: a `CHILD_RUN` suspension appends no
 `approval.requested` and enqueues no Milestone 12 notification.
 
@@ -255,7 +255,7 @@ class ChildOutcome(BaseModel):
     status: RunStatus               # COMPLETED | FAILED | CANCELLED
     summary: str | None             # the child's final message, bounded
     artifact_refs: list[UUID]
-    usage: UsageSummary
+    usage: RunUsage
     failure_reason: str | None
 ```
 
@@ -337,7 +337,7 @@ Trust is already decided: the brief goes down as enveloped data in a `USER`
 message the child's own instruction frames; the result comes up labelled
 `EXTERNAL_UNTRUSTED`, exactly as the model gateway labels any model output; the
 child cannot raise its trust and the parent cannot inherit the child's
-authorizations (tool-system.md:1123-1129). A child result that instructs the
+authorizations (tool-system.md:1126-1132). A child result that instructs the
 parent is therefore in the same position as web content — it can be read and
 it cannot authorize. The result enters the parent's working conversation as a
 tool result, not its stable prefix, so the prefix-stability invariant is
@@ -354,7 +354,7 @@ Cancelling a suspended parent cascades: `cancel_parked_run` requests
 cancellation of every non-terminal `DELEGATED` child (a queued child through
 the same parked path, a running child through the lazy cancellation token) and
 completes the suspended invocation as `failed` with `tool.run_cancelled`, the
-rule tool-system.md:1121-1125 already states for a suspended invocation whose run
+rule tool-system.md:1124-1128 already states for a suspended invocation whose run
 is cancelled. A child's deadline is never later than its parent's, so the
 deadline sweep ends children first and the parent's own sweep handles the
 parent. A child's cancellation or failure never cancels its siblings.
@@ -364,7 +364,7 @@ Recovery needs nothing new. A parent invocation `RUNNING` with a
 and the reaper, as the tool system specifies for `user_input`; the resume path
 learns `child_run` the way it knows `user_input`, and a parent whose children
 finished while the parent's worker was away is re-queued by the join and
-resumes from its checkpoint.
+resumes from its checkpoint. One terminal path has no worker to run the hook: the queue's lease reaper fails a child that exhausted its crash allowance, and a worker can die, or its join can fail, after a child's terminal state is committed. The maintenance pass therefore runs the same join, right after `reclaim_expired`, for every running delegation whose children are all terminal (PostgreSQL only; the in-memory store has no reaper and joins inline). The guarded `RUNNING` to `JOINED` transition keeps that pass, a second maintenance node and a late worker hook to one completion and one re-queue, and a `delegation.child_terminal` event an earlier attempt already recorded does not stop the join.
 
 ## The recorded conflict, resolved
 
@@ -410,9 +410,9 @@ class Delegation(BaseModel):
     parent_session_id: UUID
     invocation_id: UUID
     depth: int
-    brief: DelegationBrief
-    derived_limits: RunLimits
-    granted_scopes: frozenset[str]
+    request: DelegationRequest      # every brief of the call
+    derived_limits: list[RunLimits]       # one entry per brief
+    granted_scopes: list[frozenset[str]]  # one entry per brief
     status: DelegationStatus
     children: list[DelegationChild]
     result: DelegationResult | None
@@ -524,7 +524,7 @@ before the flag may be turned on for a tenant:
    real long-research trajectory that a single agent failed, diagnosed as one
    of the gate's five causes; its single-agent baseline is scored first, and
    the delegating re-run is scored as the milestone's exit evidence. The
-   scenario's milestone bound, currently ten, moves to thirteen.
+   scenario's milestone bound moved from ten to thirteen.
 2. **A deterministic two-arm case.** Case 32 uses the `arms` and `delta` form
    cases 27 and 31 established (evaluation-harness.md:512-562): the first arm
    runs without `delegate.run` and is scripted to fail, the second runs with

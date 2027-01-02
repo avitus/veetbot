@@ -211,7 +211,13 @@ async def test_real_sdk_startup_cancellation_unwinds_owned_contexts(
         try:
             await asyncio.Event().wait()
         finally:
-            await original_exit(sdk_client, None, None, None)
+            try:
+                await original_exit(sdk_client, None, None, None)
+            except asyncio.CancelledError:
+                # AnyIO 4.16 and later re-raise the owner's own cancellation once
+                # the SDK's scopes have unwound; any other failure stays a leak.
+                closed.set()
+                raise
             closed.set()
         return sdk_client
 

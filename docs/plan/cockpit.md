@@ -96,8 +96,8 @@ The owner decided these on 2026-10-22:
   untrusted origin or untrusted arguments. The credential-to-egress hardline
   rule covers `publication` arguments.
 - **The deferred tool index.** Definitions are capped at thirty items, and
-  that cap already binds the owner's roster (`context-engine.md:405-409`).
-  The deferred index (`context-engine.md:436-441`) admits a tool as a
+  that cap already binds the owner's roster (`context-engine.md:406-410`).
+  The deferred index (`context-engine.md:437-442`) admits a tool as a
   one-line entry reached through `tool.call`.
 - **Durable live delivery.** The run event stream already works this way: a
   row is written, then NOTIFY sends its sequence inside the same transaction,
@@ -312,7 +312,7 @@ importer, release preflight or a developer's checkout. In order:
    - The slug matches the directory.
    - Files are on the allowlist and within the size caps.
    - The fixtures exist and satisfy the declared feed and settings schemas.
-   - No path is absolute, contains `..`, or is a symlink.
+   - No path is absolute, contains `..`, or is a symlink or other special file.
 2. **Imports and lint.**
    - Imports come only from `react` and the kit.
    - These references are rejected: `fetch`, `XMLHttpRequest`, `WebSocket`,
@@ -346,8 +346,8 @@ importer, release preflight or a developer's checkout. In order:
 5. **Typecheck and bundle.** `tsc --noEmit` runs against the kit's types, then
    `esbuild` produces the IIFE bundle, minified and content-hashed.
 6. **Render.** Each fixture renders through `react-dom/server` at every
-   declared size. A throw, an empty render or an output over the size limit
-   rejects the revision.
+   declared size. A throw of any value, a promise left rejected, an empty
+   render or an output over the size limit rejects the revision.
 7. **Preview** (check tool only, not on the commit path). Playwright WebKit
    renders the fixtures through the real host and realm, and the result is a
    PNG returned as an image reference part.
@@ -491,9 +491,9 @@ An update names the widget's newest accepted revision as `expected_revision`:
 the one waiting for its commit, or else the live one. An accepted change is
 therefore never silently overwritten before it lands.
 
-The rate limits and the importer's poll interval are the knobs of
-`cockpit/profiles.yaml` so far; the other knobs join it with the steps that
-read them.
+The rate limits, the importer's poll interval and the commit wait are the
+`publication` knobs of `cockpit/profiles.yaml`; the tuning-document entry
+under configuration lists all ten knobs it ships.
 
 **Commit before activate** holds without exception. During a GitHub outage
 the entry retries with backoff and the previous live revision keeps rendering
@@ -715,7 +715,10 @@ is `started`, `running`, `recent` or `refused`.
 
 The `cockpit` builtin domain registers only under `AGENT_COCKPIT_ENABLED`.
 Its five tools are **deferred** index entries in the default agent's
-configuration, so the thirty-item definition roster is untouched.
+configuration, so the thirty-item definition roster is untouched. With jobs
+and scheduling also enabled, ADR-0270 adds `cockpit.prepare` and
+`cockpit.install`
+([one approval for widget installation](#one-approval-for-widget-installation-adr-0270)).
 
 | Tool | Operations | Side effect | Default decision |
 | --- | --- | --- | --- |
@@ -861,7 +864,11 @@ The routes' other contracts:
 - **Errors.** Settings that fail the live manifest's settings schema, and a
   layout that places a widget that is not live or at a size its manifest does
   not offer, are `malformed_request` (400). A build that reached no verdict
-  is `sandbox_execution_error` (502), and nothing is recorded.
+  is `sandbox_execution_error` (502), and nothing is recorded. A revert or
+  restore past the [commit allowance](#rate-limits) is `rate_limited` (429)
+  with reason `cockpit_widget_rate` or `cockpit_principal_rate`. Reverting a
+  deleted widget is `conflict` (409) with reason `widget_deleted`; restoring
+  one that is not deleted is `conflict` with reason `widget_not_deleted`.
 - **Runtime assets.** The snapshot's runtime and the asset route read the
   manifest a release exports to `artifact_root/cockpit-runtime/`. The release
   copies the runtime out of the builder image there, never rewriting an asset

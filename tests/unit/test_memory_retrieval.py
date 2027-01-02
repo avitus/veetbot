@@ -215,10 +215,6 @@ async def test_recall_is_ordered_by_score_then_id_and_byte_stable() -> None:
         UUID(int=602),
     ]
     assert first.rendered == second.rendered
-    assert (
-        hashlib.sha256(first.rendered.encode()).hexdigest()
-        == hashlib.sha256(second.rendered.encode()).hexdigest()
-    )
 
 
 async def test_recall_item_budget_records_what_was_dropped() -> None:

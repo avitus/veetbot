@@ -1,4 +1,4 @@
-FROM python:3.12-slim@sha256:5e2bdb1b0d542d5039cffb8181c65930093949194a65c365dfb1b0fe13a4fa5b
+FROM python:3.12-slim@sha256:df5f432ededef71dda688441d1e57f631b2427541ac6cce5cf65da41745d3f76
 
 RUN groupadd --gid 65532 browser-profile \
     && useradd --uid 65532 --gid 65532 --no-create-home --shell /usr/sbin/nologin browser-profile \
@@ -13,7 +13,7 @@ ENV PLAYWRIGHT_BROWSERS_PATH=/ms-playwright
 # so they stay above the application source and every release image shares
 # them instead of snapshotting them again.
 COPY pyproject.toml uv.lock /opt/veetbot/
-RUN python -m pip install --no-cache-dir pip==26.3 uv==0.13.9 \
+RUN python -m pip install --no-cache-dir pip==26.3.1 uv==0.13.9 \
     && uv sync --frozen --no-dev --no-editable --no-install-project \
     && rm -rf /root/.cache
 # The user's login ceremony runs headed Chromium on a private Xvfb display

@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { access, readFile } from "node:fs/promises";
+import { access, readdir, readFile } from "node:fs/promises";
 import test from "node:test";
 
 async function htmlFor(pathname) {
@@ -9,6 +9,16 @@ async function htmlFor(pathname) {
 
 const origin = "https://www.veetbot.com";
 const publicPages = ["/", "/privacy", "/tos"];
+
+/** Every HTML document the export would publish, as paths under `out/`. */
+async function exportedDocuments() {
+  const entries = await readdir(new URL("../out/", import.meta.url), { recursive: true });
+  return entries.map((entry) => entry.split("\\").join("/")).filter((entry) => entry.endsWith(".html")).sort();
+}
+
+function textOf(markup) {
+  return markup.replace(/<[^>]+>/g, " ").replace(/\s+/g, " ").trim();
+}
 
 function attributeValues(html, name) {
   return [...html.matchAll(new RegExp(`\\s${name}="([^"]*)"`, "g"))].map((match) => match[1]);
@@ -145,9 +155,14 @@ test("each public page describes itself and names its own canonical address", as
 });
 
 /** The privacy policy says the site has no forms, analytics, or advertising. */
-test("public pages load only their own code and collect nothing, as the privacy policy states", async () => {
+test("every exported document loads only its own code and collects nothing, as the privacy policy states", async () => {
+  const documents = await exportedDocuments();
   for (const pathname of publicPages) {
-    const html = await htmlFor(pathname);
+    assert.ok(documents.includes(exportedFile(pathname)), `${pathname} is missing from the export`);
+  }
+  // The not-found document is published too, so the same promise covers it.
+  for (const pathname of documents) {
+    const html = await readFile(new URL(`../out/${pathname}`, import.meta.url), "utf8");
     const loaded = [
       ...attributeValues(html, "src"),
       ...[...html.matchAll(/<link rel="(?:stylesheet|preload|icon|shortcut icon|modulepreload)"[^>]*\shref="([^"]*)"/g)]
@@ -176,5 +191,100 @@ test("each legal page is dated and reachable from every page's footer", async ()
     assert.match(footer, /href="\/privacy"/, `${pathname} footer omits the privacy policy`);
     assert.match(footer, /href="\/tos"/, `${pathname} footer omits the terms`);
     assert.match(footer, /href="https:\/\/github\.com\/avitus\/veetbot"/, `${pathname} footer omits the source repository`);
+  }
+});
+
+/** A page added to the site must be added to `publicPages`, so every assertion above covers it. */
+test("the export publishes only the pages under test and documents kept out of search", async () => {
+  const pages = publicPages.map(exportedFile);
+  const others = (await exportedDocuments()).filter((file) => !pages.includes(file));
+  for (const file of others) {
+    const html = await readFile(new URL(`../out/${file}`, import.meta.url), "utf8");
+    assert.match(html, /<meta name="robots" content="noindex"\/>/, `${file} is not a page under test, so it must not be indexed`);
+    assert.match(html, /<html lang="en"/, `${file} must state its language`);
+  }
+  for (const pathname of publicPages) {
+    assert.doesNotMatch(await htmlFor(pathname), /<meta name="robots" content="[^"]*noindex/, `${pathname} must stay indexable`);
+  }
+});
+
+/** The Nginx deployment refuses a website archive without these documents (deploy/nginx/deploy.sh). */
+test("the export contains every file the deployment requires", async () => {
+  const deployment = await readFile(new URL("../../deploy/nginx/deploy.sh", import.meta.url), "utf8");
+  const required = [...deployment.matchAll(/"website archive does not contain ([\w.-]+\.html)"/g)].map((match) => match[1]);
+  assert.ok(required.includes("index.html"), "the deployment script no longer names its required documents");
+  const documents = await exportedDocuments();
+  for (const file of required) {
+    assert.ok(documents.includes(file), `the deployment requires ${file}, which the export does not contain`);
+  }
+  // Nginx serves `/privacy` from `privacy.html`, so a page exported as a directory would answer 404.
+  for (const pathname of publicPages) {
+    await access(new URL(`../out/${exportedFile(pathname)}`, import.meta.url));
+    assert.ok(!documents.includes(`${pathname.slice(1)}/index.html`) || pathname === "/", `${pathname} was exported as a directory`);
+  }
+});
+
+test("every page's wordmarks lead home and the home page's navigation names its own sections", async () => {
+  for (const pathname of publicPages) {
+    const html = await htmlFor(pathname);
+    const header = html.match(/<header class="site-header[\s\S]*?<\/header>/)?.[0] ?? "";
+    const footer = html.match(/<footer[\s\S]*?<\/footer>/)?.[0] ?? "";
+    for (const [region, markup] of [["header", header], ["footer", footer]]) {
+      assert.match(markup, /<a [^>]*aria-label="Veetbot home"[^>]*href="\/"/, `${pathname} ${region} wordmark does not lead home`);
+    }
+    const primary = header.match(/<nav[^>]*aria-label="Primary navigation"[^>]*>([\s\S]*?)<\/nav>/)?.[1] ?? "";
+    const links = [...primary.matchAll(/<a [^>]*href="([^"]*)"[^>]*>([\s\S]*?)<\/a>/g)].map((match) => [match[1], textOf(match[2])]);
+    assert.ok(links.length >= 2, `${pathname} has no primary navigation`);
+    for (const [href, label] of links) {
+      assert.notEqual(label, "", `${pathname} has an unlabelled navigation link to ${href}`);
+      if (href.startsWith("#")) {
+        assert.match(html, new RegExp(`<section[^>]* id="${href.slice(1)}"`), `${pathname} navigation points at a missing section ${href}`);
+      } else {
+        assert.ok(publicPages.includes(href), `${pathname} navigation leaves the site for ${href}`);
+      }
+    }
+  }
+  const home = await htmlFor("/");
+  assert.deepEqual(
+    [...(home.match(/<nav[^>]*aria-label="Primary navigation"[^>]*>([\s\S]*?)<\/nav>/)?.[1] ?? "").matchAll(/href="([^"]*)"/g)].map((match) => match[1]),
+    ["#features", "#how"],
+  );
+});
+
+test("each public page meets the accessibility basics a screen reader relies on", async () => {
+  for (const pathname of publicPages) {
+    const html = await htmlFor(pathname);
+    const body = html.match(/<body[\s\S]*<\/body>/)?.[0] ?? "";
+    assert.equal((body.match(/<main[\s>]/g) ?? []).length, 1, `${pathname} needs exactly one main landmark`);
+    const levels = [...body.matchAll(/<h([1-6])[\s>]/g)].map((match) => Number(match[1]));
+    assert.equal(levels.filter((level) => level === 1).length, 1, `${pathname} needs exactly one top-level heading`);
+    assert.equal(levels[0], 1, `${pathname} must open with its top-level heading`);
+    levels.reduce((previous, level) => {
+      assert.ok(level <= previous + 1, `${pathname} skips from h${previous} to h${level}`);
+      return level;
+    });
+    for (const heading of body.matchAll(/<h[1-6][^>]*>([\s\S]*?)<\/h[1-6]>/g)) {
+      assert.notEqual(textOf(heading[1]), "", `${pathname} has an empty heading`);
+    }
+    const images = body.match(/<img\b[^>]*>/g) ?? [];
+    assert.ok(images.length > 0);
+    for (const image of images) assert.match(image, /\salt="[^"]*"/, `${pathname} has an image without alternative text: ${image}`);
+    for (const drawing of body.match(/<svg\b[^>]*>/g) ?? []) {
+      assert.match(drawing, /aria-hidden="true"|role="img"/, `${pathname} has a drawing that is neither hidden nor named: ${drawing}`);
+    }
+    for (const target of attributeValues(body, "aria-labelledby")) {
+      assert.match(body, new RegExp(` id="${target}"`), `${pathname} labels a region with a missing ${target}`);
+    }
+    const navigations = body.match(/<nav\b[^>]*>/g) ?? [];
+    const labels = navigations.map((navigation) => navigation.match(/aria-label="([^"]+)"/)?.[1]);
+    assert.ok(labels.every(Boolean), `${pathname} has an unnamed navigation landmark`);
+    assert.equal(new Set(labels).size, labels.length, `${pathname} has two navigation landmarks with one name`);
+    for (const link of body.matchAll(/<a\b([^>]*)>([\s\S]*?)<\/a>/g)) {
+      const name = link[1].match(/aria-label="([^"]+)"/)?.[1] ?? textOf(link[2]);
+      assert.notEqual(name, "", `${pathname} has a link without an accessible name: ${link[0]}`);
+      assert.doesNotMatch(link[1], /target="_blank"/, `${pathname} opens a link in a new window without saying so`);
+    }
+    assert.doesNotMatch(body, /\stabindex="[1-9]/i, `${pathname} overrides the keyboard order`);
+    assert.doesNotMatch(html, /user-scalable=no|maximum-scale=1/, `${pathname} blocks zoom`);
   }
 });

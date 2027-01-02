@@ -6,6 +6,8 @@ from contextlib import asynccontextmanager
 from types import SimpleNamespace
 from typing import Any
 
+import pytest
+
 from agent_core.adapters.determinism import FixedClock, SequenceIdFactory
 from agent_core.domain.policies import PolicyDecision, PolicyDecisionType
 from agent_core.tools.executor import ToolPipeline
@@ -129,3 +131,43 @@ async def test_one_engine_behaves_exactly_as_before_with_no_extra_lookup() -> No
 
     assert decision.decision is PolicyDecisionType.ALLOW
     assert primary.calls == 1
+
+
+# policy-and-approvals.md: restrictiveness is the total order allow, modify, approve, deny.
+_ORDER = [
+    PolicyDecisionType.ALLOW,
+    PolicyDecisionType.ALLOW_WITH_MODIFICATIONS,
+    PolicyDecisionType.REQUIRE_APPROVAL,
+    PolicyDecisionType.DENY,
+]
+
+
+@pytest.mark.parametrize("persisted", _ORDER, ids=lambda kind: f"persisted-{kind.value}")
+@pytest.mark.parametrize("recovered", _ORDER, ids=lambda kind: f"recovered-{kind.value}")
+async def test_a_resume_keeps_the_more_restrictive_of_the_two_decisions(
+    persisted: PolicyDecisionType, recovered: PolicyDecisionType
+) -> None:
+    """A resume can tighten a recorded decision, and can never loosen it."""
+    primary = _Engine(_decision(PolicyDecisionType.ALLOW))
+    recovery = _Engine(_decision(recovered))
+    pipeline = _pipeline(primary, recovery, persisted=_decision(persisted), row=True)
+
+    decision = await pipeline._evaluate_once(web_action(), principal(), run(), "key")
+
+    assert decision.decision is max(persisted, recovered, key=_ORDER.index)
+    assert (primary.calls, recovery.calls) == (0, 1)
+
+
+@pytest.mark.parametrize("recovered", _ORDER, ids=lambda kind: kind.value)
+async def test_a_row_written_before_its_decision_takes_the_recovery_verdict(
+    recovered: PolicyDecisionType,
+) -> None:
+    """A crash between the row and its decision leaves nothing to keep, and nothing to trust."""
+    primary = _Engine(_decision(PolicyDecisionType.ALLOW))
+    recovery = _Engine(_decision(recovered))
+    pipeline = _pipeline(primary, recovery, persisted=None, row=True)
+
+    decision = await pipeline._evaluate_once(web_action(), principal(), run(), "key")
+
+    assert decision.decision is recovered
+    assert (primary.calls, recovery.calls) == (0, 1)

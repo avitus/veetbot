@@ -11,30 +11,38 @@ requires-python = ">=3.12"
 license = { text = "Proprietary" }
 dependencies = [
   "alembic>=1.14,<2",
+  # Held: 1.x moves the SDK to httpx2 and 2.x changes the default API version and
+  # the credential header; both need live provider verification.
   "anthropic>=0.79,<1",
   "asyncpg>=0.30,<1",
-  "cryptography>=46,<51",
+  "cryptography>=46,<52",
   "fastapi>=0.115,<1",
   "httpx[http2]>=0.28,<1",
   "jsonschema>=4.23,<5",
   "referencing>=0.36,<1",
   "opentelemetry-api>=1.29,<2",
   "opentelemetry-sdk>=1.29,<2",
+  # Held: 3.x moves the SDK to httpx2 and the operating system trust store.
   "openai>=2.0,<3",
   "pydantic>=2.12,<3",
-  "playwright>=1.55,<2",
+  # Held: the version selects the browser builds in the images and hosted CI, and
+  # moves together with the Cockpit package pin.
+  "playwright>=1.55,<1.63",
   "pyyaml>=6.0,<7",
   "python-dotenv>=1.0,<2",
-  "sqlalchemy[asyncio]>=2.0,<3",
-  "structlog>=24.4,<26",
+  # Held: 2.1 retypes Select and Row across the persistence adapters.
+  "sqlalchemy[asyncio]>=2.0,<2.1",
+  "structlog>=24.4,<27",
   "typer>=0.15,<1",
   "tzdata>=2025.2",
   "uvicorn>=0.34,<1",
   "mcp>=2.0,<3",
-  "zstandard==0.25.0",
+  "zstandard==0.26.0",
   "pypdf>=7.2.0,<8",
-  "publicsuffixlist==1.0.2.20260925",
-  "pgvector>=0.4,<0.5",
+  "publicsuffixlist==1.1.2.20261224",
+  "pgvector>=0.4,<0.6",
+  # Exact: the embedding space revision does not name the inference runtime or
+  # the tokenizer, so either one changes only with a measured tuple (ADR-0188).
   "onnxruntime==1.31.0",
   "tokenizers==0.23.3",
   "numpy>=2.1,<3",
@@ -48,7 +56,7 @@ browser-profile-service = "agent_core.browser_control_plane.main:main"
 
 [dependency-groups]
 dev = [
-  "mypy>=1.14,<2",
+  "mypy>=1.14,<3",
   "ruff>=0.9,<1",
   "types-jsonschema>=4.23,<5",
 ]
@@ -62,7 +70,7 @@ test = [
 docs = [
   "mkdocs>=1.6,<2",
   "mkdocs-material>=9.5,<10",
-  "pymdown-extensions>=11.0.1,<12",
+  "pymdown-extensions>=11.0.1,<15",
 ]
 
 [tool.hatch.build.targets.wheel]
@@ -97,11 +105,11 @@ ignore_missing_imports = true
 module = ["alembic.*"]
 ignore_missing_imports = true
 
-# The public suffix list ships untyped; only the isolated profile service's
-# handoff filter imports it (ADR-0128).
+# NumPy 2.6 types array shapes. This task's source is content-addressed: its
+# digest is a shipped assessment key, so the reassignment stays as written.
 [[tool.mypy.overrides]]
-module = ["publicsuffixlist", "publicsuffixlist.*"]
-ignore_missing_imports = true
+module = ["task_library.video.camera_stability.task"]
+disable_error_code = ["assignment"]
 
 [tool.pytest.ini_options]
 addopts = "--strict-markers --strict-config"

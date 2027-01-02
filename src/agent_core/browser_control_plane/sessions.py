@@ -1465,12 +1465,19 @@ class HostedProfileSessionService:
         if runtime is None:
             return None
         state.runtime = None
+        return self._stop_sign_in_browser_locked(state.id, state.profile_id, runtime)
+
+    def _stop_sign_in_browser_locked(
+        self, ceremony_id: UUID, profile_id: UUID, runtime: BrowserSessionRuntime
+    ) -> asyncio.Task[None]:
+        """Stop one sign-in browser as the service's own task; under the lock."""
+
         reserving = object()
-        self._pending_acquisitions.setdefault(state.profile_id, reserving)
+        self._pending_acquisitions.setdefault(profile_id, reserving)
         stopping = asyncio.create_task(
-            self._stop_ceremony(state.id, state.profile_id, runtime, reserving)
+            self._stop_ceremony(ceremony_id, profile_id, runtime, reserving)
         )
-        self._ceremony_stops[state.id] = (state.profile_id, stopping, reserving)
+        self._ceremony_stops[ceremony_id] = (profile_id, stopping, reserving)
         return stopping
 
     async def _stop_ceremony(
@@ -1582,23 +1589,30 @@ class HostedProfileSessionService:
             runtime = self._runtime_factory(principal.tenant_id)
             runtime.set_interactive_authentication()
             try:
-                await runtime.start(
-                    await self._store.load(identity),
-                    metadata.allowed_origins,
-                    headed=True,
-                )
-                await runtime.open_for_sign_in(login_url)
-            except BrowserProviderError:
-                with suppress(Exception):
-                    await runtime.close()
+                try:
+                    await runtime.start(
+                        await self._store.load(identity),
+                        metadata.allowed_origins,
+                        headed=True,
+                    )
+                    await runtime.open_for_sign_in(login_url)
+                except BrowserProviderError:
+                    with suppress(Exception):
+                        await runtime.close()
+                    raise
+                except Exception as exc:
+                    with suppress(Exception):
+                        await runtime.close()
+                    raise BrowserProviderError(
+                        "tool.browser.provider_unavailable",
+                        retryable=True,
+                    ) from exc
+            except asyncio.CancelledError:
+                # The request left while its browser was starting, or while a
+                # failed start was being closed. No ceremony holds the browser
+                # yet, so the service stops it as it stops a sign-in's.
+                self._stop_sign_in_browser_locked(ceremony_id, profile_id, runtime)
                 raise
-            except Exception as exc:
-                with suppress(Exception):
-                    await runtime.close()
-                raise BrowserProviderError(
-                    "tool.browser.provider_unavailable",
-                    retryable=True,
-                ) from exc
             self._ceremonies[ceremony_id] = _CeremonyState(
                 id=ceremony_id,
                 profile_id=profile_id,
@@ -1896,7 +1910,7 @@ class HostedProfileSessionService:
                 view = _terminal_ceremony_view(terminal)
             # A retried cancel waits for the same browsers to stop.
             stopping = self._ceremony_stops.get(ceremony_id)
-            waits = () if stopping is None else (stopping[1],)
+            waits: tuple[asyncio.Task[None], ...] = () if stopping is None else (stopping[1],)
             verification = self._verifications.get(ceremony_id)
             if verification is not None:
                 verification.ended.set()

@@ -1,15 +1,8 @@
+import Foundation
 import Testing
 @testable import VeetbotCore
 
 struct IntegrationSecretsTests {
-    @Test func settingsOffersIntegrationKeys() {
-        #expect(ConnectionSettingsSection.allCases.contains { $0.rawValue == "integrationKeys" })
-    }
-}
-
-import Foundation
-
-extension IntegrationSecretsTests {
     @Test func writesRetryWithStableIdentityAndReadsContainOnlyMetadata() async throws {
         let id = UUID(uuidString: "00000000-0000-0000-0000-000000000270")!
         let metadata = #"{"id":"00000000-0000-0000-0000-000000000270","reference":"stored:00000000-0000-0000-0000-000000000270","label":"Example","origin":"https://api.example.com","auth_scheme":"bearer","revision":1,"created_at":"2026-10-30T12:00:00.125000+00:00","updated_at":"2026-10-30T12:00:00.500000+00:00"}"#

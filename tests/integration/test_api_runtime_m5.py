@@ -10,7 +10,7 @@ from typing import cast
 from uuid import UUID
 
 import httpx
-from sqlalchemy import func, select, update
+from sqlalchemy import func, select
 
 from agent_core.adapters.artifacts.local import LocalTrajectoryArtifactStore
 from agent_core.adapters.determinism import FixedClock
@@ -170,7 +170,7 @@ async def test_deleted_chat_retry_is_private_and_cannot_resurrect_the_run() -> N
         assert not await run_worker_once(restarted, "deleted-chat")
 
 
-async def test_postgres_session_titles_persist_and_legacy_rows_derive_from_history() -> None:
+async def test_postgres_session_titles_persist_with_the_first_message() -> None:
     async with (
         build(settings=database_settings(), storage="postgres") as composition,
         api_client(composition) as client,
@@ -184,16 +184,6 @@ async def test_postgres_session_titles_persist_and_legacy_rows_derive_from_histo
 
         stored = await client.get(f"/v1/sessions/{session_id}")
         assert stored.json()["title"] == "Restore this conversation"
-
-        async with composition.uow_factory() as uow:
-            database_session = cast(PostgresUnitOfWork, uow)._session
-            assert database_session is not None
-            await database_session.execute(
-                update(SessionRow).where(SessionRow.id == session_id).values(title=None)
-            )
-
-        recovered = await client.get(f"/v1/sessions/{session_id}")
-        assert recovered.json()["title"] == "Restore this conversation"
         async with composition.uow_factory() as uow:
             database_session = cast(PostgresUnitOfWork, uow)._session
             assert database_session is not None

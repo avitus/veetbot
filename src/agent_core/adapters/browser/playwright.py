@@ -215,6 +215,9 @@ _POPUP_DENIAL_POLICY = (
 # One document at a time per runtime, including the copy sent to Chromium.
 _MAX_DOCUMENT_BYTES = 8 * 1024 * 1024
 _DOCUMENT_FETCH_SECONDS = 30
+# How long a close waits for a Playwright driver that was still starting when
+# its start was cancelled, so that it can stop the driver's process.
+_DRIVER_START_SECONDS = 30.0
 # A zstd block can expand four bytes to 128 KiB, so a slice expands to at most 8 MiB.
 _ZSTD_INPUT_SLICE = 256
 # Empty frames decode to nothing, so the byte limits alone never end a run of them.
@@ -485,6 +488,20 @@ async def _capture_regions(
         await capture.dispose()
 
 
+def _established_event_stream(response: Response) -> bool:
+    """Whether a script request's answer is a stream that began, not a body to wait for.
+
+    An HTTP 200 event stream is established at its headers, as with native
+    EventSource; its continuing body is not a pending request (ADR-0147).
+    """
+    return (
+        response.request.resource_type in {"xhr", "fetch"}
+        and response.status == 200
+        and response.headers.get("content-type", "").split(";", 1)[0].strip().lower()
+        == "text/event-stream"
+    )
+
+
 class _ReadinessRequests:
     """Wait only for a snapshot of finite requests; never read response bodies."""
 
@@ -512,13 +529,7 @@ class _ReadinessRequests:
 
     def responded(self, response: Response) -> None:
         request = response.request
-        if (
-            request in self._pending
-            and request.resource_type in {"xhr", "fetch"}
-            and response.status == 200
-            and response.headers.get("content-type", "").split(";", 1)[0].strip().lower()
-            == "text/event-stream"
-        ):
+        if request in self._pending and _established_event_stream(response):
             self.ended(request)
 
     async def drain(self, timeout: float) -> bool:
@@ -651,6 +662,10 @@ class PythonPlaywrightRuntime:
         # A reference names its revision, so a stale entry can never match.
         self._export_controls: frozenset[str] = frozenset()
         self._file_controls: frozenset[str] = frozenset()
+        # The release a close() began, owned by the runtime until it ends.
+        self._closing: asyncio.Future[None] | None = None
+        # The Playwright driver's start, which a cancelled start leaves running.
+        self._driver: asyncio.Future[Playwright] | None = None
 
     @browser_phase_call("launch")
     async def start(
@@ -662,6 +677,11 @@ class PythonPlaywrightRuntime:
         headed: bool = False,
     ) -> None:
         """Launch the isolated browser context with origin interception and audited egress."""
+        closing = self._closing
+        if closing is not None and not closing.done():
+            # A release its caller was cancelled out of still owns these
+            # handles, and clears them when it ends.
+            await asyncio.wait({closing})
         if self._browser is not None:
             return
         self._allowed_origins = allowed_origins
@@ -682,7 +702,10 @@ class PythonPlaywrightRuntime:
             display_name = await self._start_virtual_display()
             if display_name is not None:
                 environment["DISPLAY"] = display_name
-        self._playwright = await async_playwright().start()
+        # The driver is a process as soon as its start begins, and only what
+        # the start returns can stop it: a cancellation here must not end it.
+        self._driver = asyncio.ensure_future(async_playwright().start())
+        self._playwright = await asyncio.shield(self._driver)
         await self._playwright.selectors.register(
             "veetbot_controls", script=_CONTROL_SELECTOR, content_script=True
         )
@@ -1329,7 +1352,7 @@ class PythonPlaywrightRuntime:
                 challenge_visible = await self._verification_challenge(
                     page, wait_for_form=empty_session or challenge_deadline is not None
                 )
-                confirmed_path = (urlsplit(url).path or "/").removesuffix("/") or "/"
+                confirmed_path = _page_path(url)
                 if self._on_confirmed_page(page, confirmed_path) and not challenge_visible:
                     # A challenge or a different path is already negative
                     # evidence. Background work on that page must not hold
@@ -1386,7 +1409,7 @@ class PythonPlaywrightRuntime:
         document starts its own age, so the time spent on the one before never counts.
         """
         page = self._current_page()
-        confirmed_path = (urlsplit(url).path or "/").removesuffix("/") or "/"
+        confirmed_path = _page_path(url)
         challenge_visible = False
         with suppress(PlaywrightError):
             challenge_visible = await self._sign_in_challenge_visible(page)
@@ -1411,7 +1434,7 @@ class PythonPlaywrightRuntime:
 
     def _on_confirmed_page(self, page: Page, confirmed_path: str) -> bool:
         """Whether the page is still on an allowed origin at or below the confirmed path."""
-        current_path = (urlsplit(page.url).path or "/").removesuffix("/") or "/"
+        current_path = _page_path(page.url)
         return _origin_allowed(page.url, self._allowed_origins) and (
             current_path == confirmed_path or current_path.startswith(confirmed_path + "/")
         )
@@ -1974,8 +1997,21 @@ class PythonPlaywrightRuntime:
             # which never loaded; the page now shows the browser's error page.
             await self._forget_observation()
             raise BrowserProviderError("tool.browser.outcome_unknown", retryable=False)
-        observation = await self._observation(page)
+        observation = await self._observation_after_dispatch(page)
         return observation.model_copy(update={"readiness": readiness, "download": download})
+
+    async def _observation_after_dispatch(self, page: Page) -> BrowserObservation:
+        """Read the page an action was already sent to.
+
+        A read that fails here, as when the document changes under it, says
+        nothing about whether the action landed. It is reported as uncertain,
+        never with a code an unsent action gets, such as the stale reference's
+        ``page_changed``, which would invite sending the action again.
+        """
+        try:
+            return await self._observation(page)
+        except BrowserProviderError as error:
+            raise BrowserProviderError("tool.browser.outcome_unknown", retryable=False) from error
 
     async def upload(self, action: BrowserAction, image: BrowserImageFile) -> BrowserObservation:
         """Select approved bytes in one main-document file control (ADR-0148)."""
@@ -2018,7 +2054,7 @@ class PythonPlaywrightRuntime:
         except PlaywrightError as exc:
             raise BrowserProviderError("tool.browser.outcome_unknown", retryable=False) from exc
         await self._settle(page, after_document=self._main_frame_navigations != documents_before)
-        return await self._observation(page)
+        return await self._observation_after_dispatch(page)
 
     @browser_phase_call("dispatch")
     async def _dispatch(
@@ -2365,7 +2401,19 @@ class PythonPlaywrightRuntime:
 
     @browser_phase_call("cleanup")
     async def close(self) -> None:
-        """Release the browser and proxy resources owned by this session."""
+        """Release the browser and proxy resources owned by this session.
+
+        The release runs as the runtime's own task. Only this object holds the
+        browser, its driver, its display and its temporary home, so a caller
+        that is cancelled stops waiting at once while the release runs to its
+        end, and a later close() waits for that same release (ADR-0387).
+        """
+        closing = self._closing
+        if closing is None or closing.done():
+            closing = self._closing = asyncio.ensure_future(self._release())
+        await asyncio.shield(closing)
+
+    async def _release(self) -> None:
         try:
             await self._forget_draft()
             if self._context is not None:
@@ -2377,6 +2425,11 @@ class PythonPlaywrightRuntime:
             if self._browser is not None:
                 with suppress(Exception):
                     await self._browser.close()
+            if self._playwright is None and self._driver is not None:
+                # The start was cancelled while the driver was starting.
+                with suppress(Exception):
+                    async with asyncio.timeout(_DRIVER_START_SECONDS):
+                        self._playwright = await asyncio.shield(self._driver)
             if self._playwright is not None:
                 with suppress(Exception):
                     await self._playwright.stop()
@@ -2391,6 +2444,7 @@ class PythonPlaywrightRuntime:
             self._context = None
             self._browser = None
             self._playwright = None
+            self._driver = None
             self._page = None
             self._temporary_home = None
             self._revision = None
@@ -2459,13 +2513,7 @@ def _verification_requests(page: Page) -> Iterator[Callable[[], Awaitable[None]]
     def responded(response: Response) -> None:
         """Recognize an established event stream without reading its continuing body."""
         request = response.request
-        if (
-            request in pending
-            and request.resource_type in {"xhr", "fetch"}
-            and response.status == 200
-            and response.headers.get("content-type", "").split(";", 1)[0].strip().lower()
-            == "text/event-stream"
-        ):
+        if request in pending and _established_event_stream(response):
             ended(request)
 
     async def wait_until_quiet() -> None:
@@ -2493,6 +2541,12 @@ def _verification_requests(page: Page) -> Iterator[Callable[[], Awaitable[None]]
         page.remove_listener("requestfinished", ended)
         page.remove_listener("requestfailed", ended)
         pending.clear()
+
+
+def _page_path(url: str) -> str:
+    """A URL's path without a trailing slash, the root staying ``/``."""
+
+    return (urlsplit(url).path or "/").removesuffix("/") or "/"
 
 
 def _request_frame(request: Request) -> Frame | None:
@@ -3385,6 +3439,14 @@ def _default_role(tag: str, input_type: str | None) -> str:
     return "generic"
 
 
+async def _release_unstarted(runtime: BrowserRuntime, proxy: BrowserProxy | None) -> None:
+    with suppress(Exception):
+        await runtime.close()
+    if proxy is not None:
+        with suppress(Exception):
+            await proxy.close()
+
+
 class PlaywrightBrowserProvider:
     """Serialize access to one ephemeral browser and its mutable page state."""
 
@@ -3414,6 +3476,8 @@ class PlaywrightBrowserProvider:
         self._started = False
         self._start_lock = asyncio.Lock()
         self._operation_lock = asyncio.Lock()
+        # Releases of starts that did not finish, each kept until it has ended.
+        self._abandoned_starts: set[asyncio.Future[None]] = set()
 
     def allows(self, url: str) -> bool:
         return _origin_allowed(url, self._allowed_origins)
@@ -3424,6 +3488,9 @@ class PlaywrightBrowserProvider:
         async with self._start_lock:
             if self._started:
                 return
+            if self._abandoned_starts:
+                # A start never overlaps the release of the one before it.
+                await asyncio.wait(set(self._abandoned_starts))
             destinations = tuple(
                 EgressDestination(
                     host=urlsplit(origin).hostname or "",
@@ -3438,17 +3505,25 @@ class PlaywrightBrowserProvider:
                 )
                 await self._runtime.start(self._proxy.url, self._allowed_origins)
             except Exception as exc:
-                with suppress(Exception):
-                    await self._runtime.close()
-                if self._proxy is not None:
-                    with suppress(Exception):
-                        await self._proxy.close()
-                    self._proxy = None
+                await self._abandon_start()
                 raise BrowserProviderError(
                     "tool.browser.provider_unavailable",
                     retryable=True,
                 ) from exc
+            except BaseException:
+                # A deadline reaches a start as a cancellation. The next
+                # operation starts again and would replace this proxy unclosed.
+                await self._abandon_start()
+                raise
             self._started = True
+
+    async def _abandon_start(self) -> None:
+        """Release what an unfinished start acquired, even if the caller is cancelled again."""
+        proxy, self._proxy = self._proxy, None
+        releasing = asyncio.ensure_future(_release_unstarted(self._runtime, proxy))
+        self._abandoned_starts.add(releasing)
+        releasing.add_done_callback(self._abandoned_starts.discard)
+        await asyncio.shield(releasing)
 
     async def navigate(self, url: str) -> BrowserObservation:
         """Navigate serially so another dispatch cannot consume cancellation state."""

@@ -599,6 +599,24 @@ async def test_reinforcement_targets_the_requested_belief_and_never_reduces_conf
             assert (await uow.memories.get(target.id, app.principal)).confidence == 0.7
 
 
+async def test_a_request_made_in_one_chat_cannot_authorize_learning_in_another() -> None:
+    """ADR-0233: the owner's request and the read belong to the same run and chat."""
+    async with read_archive() as (app, context, run):
+        async with app.uow_factory() as uow:
+            other = (await uow.sessions.get(run.session_id, app.principal)).model_copy(
+                update={"id": uuid4()}
+            )
+            await uow.sessions.create(other)
+
+        (refused,) = await learn(app, replace(context, session_id=other.id), observation())
+
+        assert (refused["status"], refused["reason"]) == ("rejected", "owner_intent_required")
+        assert "interactive owner request" in refused["guidance"]
+        assert await app.memory.list_memories() == []
+        # The same observation inside the chat that asked is admitted.
+        assert (await learn(app, context, observation()))[0]["status"] == "committed"
+
+
 async def test_same_claim_from_another_website_does_not_create_duplicate_memory() -> None:
     second = "https://second.example.org/albums"
     async with read_archive(message=f"Learn from {URL} and {second}.", second_url=second) as (

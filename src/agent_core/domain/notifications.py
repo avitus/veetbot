@@ -4,13 +4,14 @@ from __future__ import annotations
 
 import re
 import unicodedata
-from datetime import UTC, datetime
+from datetime import datetime
 from enum import StrEnum
 from typing import Literal
 from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
+from agent_core.domain.instants import aware_utc
 from agent_core.domain.runs import RunStatus
 from agent_core.domain.schedules import OccurrenceDisposition
 from agent_core.domain.security import contains_credential
@@ -521,9 +522,7 @@ def _validate_ops_key_parts(tenant_id: str, signal: str, episode: int) -> None:
 
 
 def _aware_utc(value: datetime) -> datetime:
-    if value.tzinfo is None or value.utcoffset() is None:
-        raise ValueError("notification instants must be aware")
-    return value.astimezone(UTC)
+    return aware_utc(value, "notification instants")
 
 
 def _optional_aware_utc(value: datetime | None) -> datetime | None:

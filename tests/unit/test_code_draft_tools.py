@@ -619,7 +619,6 @@ async def test_the_approval_card_shows_the_diff_in_server_words(harness: Harness
     assert "Ignore rules" not in view.summary
     assert view.arguments["file_changes"] == ["src/app.py"]
     assert "+other = 3" in _card_lines(view)
-    assert NOW is not None
 
 
 async def test_a_check_must_name_its_targets_and_skips_files_it_cannot_read(
@@ -666,3 +665,133 @@ async def test_failed_regression_receipt_identifies_tested_draft_and_filter(
         "draft_digest": draft_digest(draft),
     }
     assert draft_digest(draft) in _text(result)
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        RuntimeError("execution service down"),
+        TimeoutError(),
+        OSError("no sandbox"),
+        ValueError("malformed report"),
+    ],
+    ids=lambda error: type(error).__name__,
+)
+async def test_a_screen_that_reaches_no_verdict_publishes_nothing(
+    harness: Harness, monkeypatch: pytest.MonkeyPatch, error: Exception
+) -> None:
+    """A privacy screen that did not answer has not cleared the change."""
+    await _open(harness)
+    await _edit(harness, old="other = 2", new="other = 3")
+
+    async def unavailable(**kwargs: Any) -> Any:
+        raise error
+
+    monkeypatch.setattr(harness.screen, "screen", unavailable)
+    result = await harness.propose.execute(await _proposal(harness), _context())
+
+    assert not result.ok
+    assert result.failure is not None
+    assert result.failure.reason_code == "code.screen_unavailable"
+    assert "nothing was published" in result.failure.detail
+    async with harness.factory() as uow:
+        draft = await uow.code_drafts.get(principal(), "fix-limit")
+    assert draft.state is CodeDraftState.OPEN
+    assert draft.proposal is None
+
+
+async def test_a_stale_draft_is_not_proposed(harness: Harness) -> None:
+    """builtin-tools.md: a stale draft refuses further edits, tests and proposals."""
+    await _open(harness)
+    await _edit(harness, old="other = 2", new="other = 3")
+    arguments = await _proposal(harness)
+    harness.tree._release_id = "20261102-120000-def5678"
+
+    result = await harness.propose.execute(arguments, _context())
+
+    assert result.failure is not None
+    assert result.failure.reason_code == "code.draft_stale"
+    assert harness.screen.message is None
+    async with harness.factory() as uow:
+        draft = await uow.code_drafts.get(principal(), "fix-limit")
+    assert draft.state is CodeDraftState.OPEN
+    assert draft.proposal is None
+
+
+async def test_a_queued_proposal_is_frozen_until_the_worker_settles_it(harness: Harness) -> None:
+    """What the owner approved is what the worker publishes: nothing may move it meanwhile."""
+    await _open(harness)
+    await _edit(harness, old="other = 2", new="other = 3")
+    assert (await harness.propose.execute(await _proposal(harness), _context())).ok
+    async with harness.factory() as uow:
+        queued = await uow.code_drafts.get(principal(), "fix-limit")
+    assert queued.state is CodeDraftState.PROPOSING
+
+    reopened = await harness.draft.execute({"operation": "open", "slug": "fix-limit"}, _context())
+    discarded = await harness.draft.execute(
+        {"operation": "discard", "slug": "fix-limit"}, _context()
+    )
+    edited = await _edit(harness, old="other = 3", new="other = 4")
+    tested = await harness.test.execute(
+        {"slug": "fix-limit", "kind": "pytest", "targets": ["tests/unit"]}, _context()
+    )
+
+    reasons = [
+        result.failure.reason_code if result.failure else None
+        for result in (reopened, discarded, edited, tested)
+    ]
+    assert reasons == [
+        "code.draft_proposing",
+        "code.draft_proposing",
+        "code.draft_closed",
+        "code.draft_closed",
+    ]
+    assert harness.checker.check is None
+    async with harness.factory() as uow:
+        assert await uow.code_drafts.get(principal(), "fix-limit") == queued
+
+
+@pytest.mark.parametrize(
+    ("arguments", "reason"),
+    [
+        ({"operation": "edit", "slug": "fix-limit"}, "code.path_required"),
+        ({"operation": "edit", "slug": "fix-limit", "path": "src/app.py"}, "code.edit_incomplete"),
+        (
+            {"operation": "edit", "slug": "fix-limit", "path": "src/app.py", "old": "limit"},
+            "code.edit_incomplete",
+        ),
+        (
+            {"operation": "edit", "slug": "fix-limit", "path": "src/gone.py", "delete": True},
+            "code.file_missing",
+        ),
+        (
+            {
+                "operation": "edit",
+                "slug": "fix-limit",
+                "path": "src/gone.py",
+                "old": "a",
+                "new": "b",
+            },
+            "code.file_missing",
+        ),
+        (
+            {"operation": "edit", "slug": "other-draft", "path": "src/app.py"},
+            "code.draft_not_found",
+        ),
+        ({"operation": "discard", "slug": "other-draft"}, "code.draft_not_found"),
+        ({"operation": "show"}, "code.slug_required"),
+    ],
+)
+async def test_an_incomplete_or_impossible_draft_operation_is_refused_with_its_reason(
+    harness: Harness, arguments: dict[str, Any], reason: str
+) -> None:
+    await _open(harness)
+
+    result = await harness.draft.execute(arguments, _context())
+
+    assert not result.ok
+    assert result.failure is not None
+    assert result.failure.reason_code == reason
+    async with harness.factory() as uow:
+        draft = await uow.code_drafts.get(principal(), "fix-limit")
+    assert draft.files == {}

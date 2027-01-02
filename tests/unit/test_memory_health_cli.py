@@ -119,3 +119,17 @@ def test_health_dependency_failure_is_unsuccessful_and_content_free(
     result = CliRunner().invoke(main.app, ["memory", "health"])
     assert result.exit_code == 1
     assert "PRIVATE" not in result.output and "ConnectionError" in result.output
+
+
+def test_health_without_configuration_exits_with_the_configuration_code(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from agent_core.config import ConfigurationError
+
+    async def unconfigured(_hours: int) -> Any:
+        raise ConfigurationError("DATABASE_URL is not configured")
+
+    monkeypatch.setattr(main, "operator_memory_health", unconfigured)
+    result = CliRunner().invoke(main.app, ["memory", "health"])
+    assert result.exit_code == 4
+    assert "DATABASE_URL is not configured" in result.output

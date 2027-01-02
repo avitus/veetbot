@@ -442,7 +442,7 @@ CONNECT to valid public DNS hostnames on port 443, checks all resolved addresses
 and dials a checked address. It blocks plaintext HTTP, IP literals, loopback,
 link-local, private, metadata, and single-label destinations. The sandbox and
 ordinary worker proxy retain their exact allowlists. This adapter holds no
-durable authentication state and is not the hosted-profile topology.
+durable authentication state and is not the hosted-profile topology. A start that fails or is cancelled releases its proxy and browser.
 
 The hosted-profile provider additionally runs in OS/container isolation with
 resource limits, no host filesystem access, and encrypted profile storage.
@@ -634,7 +634,7 @@ pending lease, so none can be overwritten by it. The close runs as the
 service's own task, so a cancelled request leaves it running and a retried
 close waits for it. Reading the storage state is bounded to thirty seconds; a
 close that cannot read it in time closes the lease unsealed. The write and the
-browser's shutdown are never cut short: each that outlasts thirty seconds is
+browser's shutdown are never cut short, and the runtime finishes a release its caller was cancelled out of: each that outlasts thirty seconds is
 logged as stalled, and the profile stays reserved, its browser counted against
 capacity, until the browser has stopped (ADR-0387). A close, release or
 revocation still waiting after twenty-five seconds is answered `503
@@ -688,7 +688,7 @@ lease answers to at most 32 names, all kept for reporting a failed save, and a
 worker reports a release it gives up on after two hours unanswered as not
 saved. A browser that has not started in sixty seconds is stopped and its
 acquisition fails as retryable (ADR-0387). The service owns the shutdown of a
-browser that published no lease, so a cancelled acquisition never cuts it
+browser that published no lease or sign-in, so a cancelled acquisition or sign-in start never cuts it
 short, and revocation waits for it. The orchestration caller can never upload,
 download, or name a filesystem path for profile material.
 
@@ -2514,6 +2514,36 @@ Declared failure alone stops as `observed_failure`. Missing, conflicting or
 ambiguous evidence stops as `unverified`. This adds no reads, retries or
 authority and leaves post-dispatch reconciliation unchanged.
 
+[ADR-0409](../adr/0409-recheck-browser-preconditions-on-completion.md)
+adds the action-only strict boolean `recheck_precondition_on_completion`.
+True requires `recheck_precondition: true` and binds the recipe definition.
+Omission or false preserves existing behavior and identity. Use this for
+evidence expected to persist through the action, such as an account name.
+Require the same projected precondition to be satisfied in the capture
+that supplies the action outcome, whether returned directly or read during
+ordinary reconciliation. Even positive precondition failure at this point
+leaves the sent action `unverified`. The runner cannot attribute either
+success or rejection to the intended account. This check adds no reads
+or retries and grants no authority to repeat the action.
+
+[ADR-0410](../adr/0410-recheck-browser-destinations-on-completion.md)
+adds the action-only strict boolean `recheck_destination_on_completion`.
+True binds the recipe and requires destination evidence during target
+discovery on every reachable path. Either the action uses `recheck_destination`
+and follows its conditioned navigation directly, or it uses `recheck_branch`
+and every incoming observation uses `recheck_destination`. Reject unreachable
+actions and paths that bypass the corresponding navigation.
+
+Before accepting a direct or reconciled outcome, check the destination
+against the same projected capture under ADR-0350. For a branch, validate
+the checkpointed edge and use its source observation's navigation. The
+action may change the state that selected the branch. Only the destination
+must persist from that decision. Any independent completion precondition
+still applies. Missing or inconsistent routing evidence and any destination
+result other than `satisfied` leave the action `unverified`, without further
+reads, rerouting or replay. Omission and false preserve existing behavior
+and identity.
+
 A successful, uninterrupted same-origin result with a declared positive failure
 condition ends an unbranched observe/action step as `observed_failure`, including
 read-only reconciliation after response loss. An action response already carrying
@@ -2932,7 +2962,12 @@ their context for changed bindings even when permission scopes are unchanged.
 A complete affirmative request to follow one X handle records a server-resolved
 target on its owner message. Pronouns resolve only to one unique X profile URL
 in the latest assistant answer; quotes, negations, ambiguous or compound requests
-do not grant this specific consent. One matching owned account may be reused;
+do not grant this specific consent. A direct “Approve” or “Approved” reply to a
+scheduled Friday follow recommendation also identifies the target when the
+linked name and handle match the single approve-or-deny Follow question and
+there is one unique X profile. The latest user event must still be the scheduler
+seed for that answer. The owner reply supplies consent for one click.
+One matching owned account may be reused;
 multiple matches require selection. Missing access creates a durable preflight
 question. Connecting a READY X profile resolves that question and resumes the
 same run with fresh capability pins, without inventing another user message.

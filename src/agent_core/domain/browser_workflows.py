@@ -54,10 +54,12 @@ class BrowserWorkflowStep(BaseModel):
     postcondition: BrowserCondition | None = None
     precondition: BrowserCondition | None = None
     recheck_precondition: bool = Field(default=False, strict=True)
+    recheck_precondition_on_completion: bool = Field(default=False, strict=True)
     recheck_branch: bool = Field(default=False, strict=True)
     target_region: BrowserRegionEvidence | None = None
     recheck_region: bool = Field(default=False, strict=True)
     recheck_destination: bool = Field(default=False, strict=True)
+    recheck_destination_on_completion: bool = Field(default=False, strict=True)
     collection_kind: Literal["table", "list", "form"] | None = None
     index: int = Field(default=0, ge=0, le=15)
     fields: list[BrowserExtractionField] = Field(default_factory=list, max_length=8)
@@ -100,10 +102,12 @@ class BrowserWorkflowStep(BaseModel):
                 "postcondition",
                 "precondition",
                 "recheck_precondition",
+                "recheck_precondition_on_completion",
                 "recheck_branch",
                 "target_region",
                 "recheck_region",
                 "recheck_destination",
+                "recheck_destination_on_completion",
             },
             "extract": {
                 "kind",
@@ -151,6 +155,12 @@ class BrowserWorkflowStep(BaseModel):
                 raise ValueError("actions require a unique semantic target and postcondition")
             if self.recheck_region and self.target_region is None:
                 raise ValueError("rechecking a region requires a target region")
+            if self.recheck_precondition_on_completion and not self.recheck_precondition:
+                raise ValueError("completion rechecks require recheck_precondition")
+            if self.recheck_destination_on_completion and not (
+                self.recheck_destination or self.recheck_branch
+            ):
+                raise ValueError("completion requires a destination check during target discovery")
             if self.recheck_precondition:
                 if self.precondition is None:
                     raise ValueError("rechecking action readiness requires a precondition")
@@ -348,6 +358,8 @@ class BrowserWorkflowRecipe(BaseModel):
                     read = self.steps[source]
                     if read.kind != "observe" or read.branches is None:
                         raise ValueError("every path must branch directly from an observation")
+                    if step.recheck_destination_on_completion and not read.recheck_destination:
+                        raise ValueError("every incoming branch must verify its destination")
                     assert read.postcondition is not None
                     evidence = read.postcondition.evidence
                     if evidence is not None and evidence.kind == "row":
@@ -367,10 +379,10 @@ class BrowserWorkflowRecipe(BaseModel):
                     and previous.postcondition.evidence.kind == "row"
                 ):
                     raise ValueError("destination rechecks require capture-local evidence")
-                if step.kind in {"observe", "extract"} and self.branch_sources(index) != {
-                    index - 1
-                }:
-                    raise ValueError("every path to the read must verify the destination")
+                if (
+                    step.kind in {"observe", "extract"} or step.recheck_destination_on_completion
+                ) and self.branch_sources(index) != {index - 1}:
+                    raise ValueError("every path to the step must verify the destination")
             if step.branches is not None and any(
                 not index < target <= len(self.steps)
                 for target in (step.branches.satisfied, step.branches.failed)

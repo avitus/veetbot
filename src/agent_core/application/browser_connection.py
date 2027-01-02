@@ -63,7 +63,7 @@ async def bind_chat_website(
 async def prepare_follow_request(
     uow: RepositoryUnitOfWork, principal: Principal, session: Session, text: str
 ) -> tuple[Session, str | None]:
-    from agent_core.domain.browser_follow import follow_request
+    from agent_core.domain.browser_follow import follow_request, friday_follow_approval
     from agent_core.domain.events import conversation_items
     from agent_core.domain.messages import AssistantMessage, TextPart
 
@@ -83,6 +83,19 @@ async def prepare_follow_request(
             if isinstance(part, TextPart)
         )
     handle = follow_request(text, answer)
+    if handle is None and previous is not None and previous.run_id is not None:
+        candidate = friday_follow_approval(text, answer)
+        if candidate is not None:
+            latest = await uow.events.latest_before(
+                session.id, (1 << 63) - 1, "user.message.created", principal
+            )
+            if (
+                latest is not None
+                and latest.actor_type == "scheduler"
+                and latest.run_id == previous.run_id
+                and latest.sequence < previous.sequence
+            ):
+                handle = candidate
     if handle is None:
         return session, None
     selected = session.metadata.get("browser_profile_id")

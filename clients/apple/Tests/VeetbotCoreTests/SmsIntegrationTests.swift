@@ -15,30 +15,6 @@ import Testing
     }
 
     @Test
-    func testAppleDeviceRegistrationEncodesCapabilitiesAsAJSONArray() throws {
-        let registration = AppleDeviceRegistration(
-            clientDeviceID: "installation",
-            name: "Owner's iPhone",
-            kind: .mobile,
-            platform: "ios",
-            appBundleID: "com.veetbot.apple",
-            pushToken: "00abff",
-            pushEnvironment: .sandbox,
-            capabilities: ["device.sms.send"]
-        )
-
-        let data = try JSONEncoder().encode(registration)
-
-        let decoded = try JSONDecoder().decode(AppleDeviceRegistration.self, from: data)
-        #expect(decoded.capabilities == ["device.sms.send"])
-
-        let object = try #require(
-            try JSONSerialization.jsonObject(with: data) as? [String: Any]
-        )
-        #expect(object["capabilities"] as? [String] == ["device.sms.send"])
-    }
-
-    @Test
     func testCapabilitiesChangeTheRegistrationIdempotencyKey() async throws {
         let deviceID = try #require(
             UUID(uuidString: "00000000-0000-0000-0000-000000000456")

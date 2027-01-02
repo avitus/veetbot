@@ -9,6 +9,7 @@ floor fails at plan time instead of producing a request that cannot answer.
 from __future__ import annotations
 
 import copy
+from collections.abc import Callable, Mapping
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -184,16 +185,25 @@ def test_optional_persona_snapshot_and_catalog_classes_default_to_zero() -> None
     assert budget.retrieved_context_tokens == 2_000
 
 
-def test_records_catalog_caps_are_parsed_in_one_place() -> None:
+@pytest.mark.parametrize(
+    ("caps", "name", "shipped"),
+    [
+        pytest.param(records_catalog_caps, "records_catalog", (16, 600), id="records"),
+        pytest.param(knowledge_catalog_caps, "knowledge_catalog", (12, 400), id="knowledge"),
+    ],
+)
+def test_catalog_caps_are_parsed_in_one_place(
+    caps: Callable[[Mapping[str, object]], tuple[int, int]], name: str, shipped: tuple[int, int]
+) -> None:
     config = _config()
 
-    assert records_catalog_caps(config["classes"]) == (16, 600)
-    del config["classes"]["records_catalog"]
-    assert records_catalog_caps(config["classes"]) == (0, 0)
-    with pytest.raises(ValueError, match=r"classes\.records_catalog must be a mapping"):
-        records_catalog_caps({"records_catalog": 16})
+    assert caps(config["classes"]) == shipped
+    del config["classes"][name]
+    assert caps(config["classes"]) == (0, 0)
+    with pytest.raises(ValueError, match=rf"classes\.{name} must be a mapping"):
+        caps({name: shipped[0]})
     with pytest.raises(ValueError, match="max_items must be a nonnegative integer"):
-        records_catalog_caps({"records_catalog": {"max_items": -1, "max_tokens": 600}})
+        caps({name: {"max_items": -1, "max_tokens": shipped[1]}})
 
 
 def _with(path: tuple[str, ...], value: object) -> dict[str, Any]:
@@ -232,15 +242,3 @@ def test_malformed_budget_configuration_is_refused(
 
     with pytest.raises(ValueError, match=message):
         allocator.allocate(_model(), prefix_tokens=10_000)
-
-
-def test_knowledge_catalog_caps_are_parsed_in_one_place() -> None:
-    config = _config()
-
-    assert knowledge_catalog_caps(config["classes"]) == (12, 400)
-    del config["classes"]["knowledge_catalog"]
-    assert knowledge_catalog_caps(config["classes"]) == (0, 0)
-    with pytest.raises(ValueError, match=r"classes\.knowledge_catalog must be a mapping"):
-        knowledge_catalog_caps({"knowledge_catalog": 12})
-    with pytest.raises(ValueError, match="max_items must be a nonnegative integer"):
-        knowledge_catalog_caps({"knowledge_catalog": {"max_items": -1, "max_tokens": 400}})

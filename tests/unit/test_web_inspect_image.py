@@ -2,6 +2,7 @@
 
 import base64
 import io
+from dataclasses import replace
 from pathlib import Path
 from typing import cast
 from uuid import UUID
@@ -19,6 +20,8 @@ from agent_core.bootstrap import build
 from agent_core.config import load_settings
 from agent_core.domain.artifacts import AttachmentRead
 from agent_core.domain.messages import FakeModelScript, ScriptedToolCall, ScriptedTurn, StopReason
+from agent_core.domain.policies import TrustLevel
+from agent_core.domain.tools import ToolFailureKind
 from agent_core.tools.registry import RegisteredTool
 from agent_core.tools.web_inspect_image import WebInspectImageTool
 from tests.contract.support import tool_context
@@ -170,6 +173,44 @@ async def test_missing_artifact_scope_refuses_before_network() -> None:
         {"url": "https://photos.example.com/photo.jpg"}, tool_context()
     )
     assert result.failure and result.failure.reason_code == "policy.scope.missing"
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        ValueError("no photo is selected"),
+        OSError("address is not public"),
+        httpx.ConnectError("connection refused"),
+        httpx.InvalidURL("malformed"),
+        Image.DecompressionBombError("too many pixels"),
+    ],
+    ids=["unusable", "unsafe", "transport", "invalid_url", "decompression_bomb"],
+)
+async def test_an_unreadable_photo_is_one_stable_failure_and_stores_nothing(
+    error: Exception,
+) -> None:
+    class UnusedWriter:
+        async def create(self, *args: object, **kwargs: object) -> None:
+            pytest.fail("a photo that could not be read must not be stored")
+
+    async def read(url: str) -> bytes:
+        raise error
+
+    reader = tool_context().principal.model_copy(update={"scopes": {"artifact.read"}})
+    result = await WebInspectImageTool(read).execute(
+        {"url": "https://photos.example.com/private-album/photo.jpg"},
+        replace(tool_context(), principal=reader, artifacts=UnusedWriter()),
+    )
+
+    assert not result.ok and result.failure is not None
+    assert result.failure.kind is ToolFailureKind.UPSTREAM_ERROR
+    assert result.failure.reason_code == "tool.web.image_unavailable"
+    assert result.failure.retryable is False
+    assert result.output_trust is TrustLevel.EXTERNAL_UNTRUSTED
+    # Neither the URL nor the reader's diagnostic reaches the model.
+    assert "private-album" not in result.failure.model_dump_json()
+    assert str(error) not in result.failure.model_dump_json()
+    assert result.content == [] and result.structured is None
 
 
 async def test_email_image_failure_is_typed_and_never_exposes_the_url() -> None:

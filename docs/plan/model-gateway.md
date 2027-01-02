@@ -672,7 +672,7 @@ not.
 The context engine decides where the cache boundaries are. It has the only
 complete view of what is stable and what is volatile, it computes
 `prefix_sha256`, and it populates `CacheHints` on the `ContextPlan`
-(`context-engine.md:1310-1312`). The gateway translates those hints into
+(`context-engine.md:1311-1313`). The gateway translates those hints into
 provider syntax and nothing more. It does not add breakpoints, it does not
 move them, and it does not decide that a request would cache better a
 different way.
@@ -772,7 +772,7 @@ they move every step, and a shorter entry after a longer one is valid.
 
 ### Measuring it
 
-The cached-prefix ratio is defined in `context-engine.md:1284-1286` and the
+The cached-prefix ratio is defined in `context-engine.md:1285-1287` and the
 gateway supplies its numerator and denominator, not its interpretation.
 Every completed attempt records `input_tokens`, `cached_input_tokens` and
 `cache_write_input_tokens` on the `model_calls` row and on the
@@ -791,7 +791,7 @@ the events section, because the gateway is what emits them.
 `ModelRequest.model_policy` is a bare string in the plan (Section 10.1) and
 several documents need things that a string cannot answer: whether the model
 supports images, what its context window is, what it costs, whether it does
-native tool calling, how much output to reserve. `context-engine.md:403`
+native tool calling, how much output to reserve. `context-engine.md:404`
 wants "8,192 or the model's default" and has no carrier for the second half.
 Section 10.5's YAML defines only a `balanced` policy. There is no port that
 turns a policy name into any of this.
@@ -1151,8 +1151,8 @@ anthropic@8c41f0b2e7d9+r5a3c1e04
 
 `profile_sha256` is over the merged profile document, after overlay and
 before interpolation, which is the point `policy_version` is taken at and
-for the same reason. `registry_sha256` is over the sorted list of every
-enabled profile's hash together with the hash of `policies.yaml`. The left
+for the same reason. `registry_sha256` is over the sorted list of every enabled
+profile's hash together with the hashes of `policies.yaml` and `catalog.yaml`. The left
 half says what this attempt resolved to; the right half says what the router
 was choosing among when it resolved.
 
@@ -1712,7 +1712,7 @@ one, still gets the request without a summary.
 Section 10.4 specifies the turn shape and does not say what the gateway
 rejects. Several other documents depend on it rejecting things.
 `policy-and-approvals.md`'s denial-as-tool-result requires that every tool call
-be answerable by a tool result; `context-engine.md:772-776` requires that a
+be answerable by a tool result; `context-engine.md:773-777` requires that a
 call and its result never be separated by compaction. Both assume a pairing
 invariant that no document states. The gateway states and enforces it, because
 it is the last thing to touch the message list before it becomes a provider
@@ -1875,9 +1875,9 @@ Import boundaries, enforced by the boundary tests Section 5 requires:
 | Module | May import | Must not import |
 | --- | --- | --- |
 | `agent_core.model` | domain types only | any provider SDK |
-| `adapters.openai` | `openai`, core types | `anthropic`, runtime |
-| `adapters.anthropic` | `anthropic`, core types | `openai`, runtime |
-| `adapters.chat_completions` | `httpx`, core types | either vendor SDK |
+| `adapters.models.openai_responses` | `openai`, core types | `anthropic`, runtime |
+| `adapters.models.anthropic_messages` | `anthropic`, core types | `openai`, runtime |
+| `adapters.models.chat_completions` | `httpx`, core types | either vendor SDK |
 | runtime | `agent_core.model` | any adapter package |
 
 Milestone 1's "No provider-specific code exists in the runtime" and Milestone
@@ -1944,9 +1944,9 @@ class FakeModelScript(BaseModel):
     on_exhausted: Literal["error", "repeat_last"] = "error"
 ```
 
-`ToolCallTurn` and `FinalTurn` in the plan are constructor helpers over
-`ScriptedTurn`, retained as functions so the plan's example code still reads
-correctly. `arguments` accepting a raw string is what lets the suite test the
+`ToolCallTurn` and `FinalTurn` in the plan were not built as helpers over
+`ScriptedTurn`; a script writes both shapes as `ScriptedTurn` values
+directly. `arguments` accepting a raw string is what lets the suite test the
 malformed-JSON path deterministically.
 
 Private summary requests use only the canonical script's `compaction_turns`

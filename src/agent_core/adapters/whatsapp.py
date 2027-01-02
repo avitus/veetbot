@@ -117,7 +117,8 @@ def _normalized_messages(
                     raise ValueError("whatsapp message identity is invalid")
                 try:
                     received_at = datetime.fromtimestamp(int(timestamp), tz=UTC)
-                except (OverflowError, ValueError) as exc:
+                except (OverflowError, OSError, ValueError) as exc:
+                    # The C calendar refuses some second counts Python's integer accepts.
                     raise ValueError("whatsapp message timestamp is invalid") from exc
                 text: str | None = None
                 kind = SurfaceMessageKind.MEDIA

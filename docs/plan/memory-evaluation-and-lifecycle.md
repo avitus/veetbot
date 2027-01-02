@@ -20,19 +20,19 @@ resurrect a rejection, never cross a scope, never render above a ceiling — and
 not one of them says how well it works. The two memory specifications name the
 measurements that would settle that question, consequential recall@k, noise
 ratio, transfer precision and lift, and end-to-end lift over multi-session
-scenarios (memory-retrieval-and-ranking.md:995), and formation precision and
-recall of consequential facts (memory-formation-and-consolidation.md:861-863).
+scenarios (memory-retrieval-and-ranking.md:996), and formation precision and
+recall of consequential facts (memory-formation-and-consolidation.md:864-866).
 Nothing computes any of them. Every change to formation or ranking has
 therefore been argued from reading the diff.
 
 The same two specifications describe a lifecycle the code does not have.
 Decay over unused provisional and low-confidence beliefs
 (memory-formation-and-consolidation.md:358-360), usage that resets decay and raises
-utility without ever raising confidence (memory-retrieval-and-ranking.md:1037-1040),
+utility without ever raising confidence (memory-retrieval-and-ranking.md:1038-1041),
 the recall delta and its correction lines over a frozen snapshot
 (memory-retrieval-and-ranking.md:102), conflicts surfaced rather than silently
-resolved at read time (memory-retrieval-and-ranking.md:1032), and re-derivation
-that is opt-in per principal (memory-formation-and-consolidation.md:888) are
+resolved at read time (memory-retrieval-and-ranking.md:1033), and re-derivation
+that is opt-in per principal (memory-formation-and-consolidation.md:891) are
 all written down, and none of them runs.
 
 Milestone 16 closes both halves, in that order: the yardstick first and the
@@ -77,7 +77,7 @@ as Milestone 17 (ADR-0070), and the persona surface as Milestone 22
 than silently assumed here. On 2026-10-02 the owner also authorized belief
 merge and whole-store consolidation as Milestone 32;
 [memory-reconsolidation.md](memory-reconsolidation.md) defines its contracts
-and twenty-four registered gates; runtime and offline comparisons are implemented; verification and supervised deployment remain pending.
+and twenty-four registered gates; runtime and offline comparisons are implemented and supervised owner review is deployed (ADR-0174, ADR-0202); comparative quality and unattended activation remain pending.
 
 ## The boundary: the yardstick is built before the thing it measures moves
 
@@ -126,7 +126,7 @@ Four load-bearing invariants:
 ## The corpus
 
 The corpus is one checked-in file, `evals/capability/memory-benchmark.v1.json`,
-loaded with the digest semantics `evals/memory_formation.py` already uses for
+loaded with the digest semantics `agent_core/evals/memory_formation.py` already uses for
 its case file: the loader returns the parsed document and its `sha256`, and the
 digest travels with every result and every artifact. Every model is frozen and
 forbids unknown fields.
@@ -189,8 +189,8 @@ least three probes in every category, at least four scenarios that carry
 `protected_statements` together with an abstention probe whose forbidden
 statements intersect them, and a non-empty normalized `abstain_phrase`.
 
-Corpus v1 is sixteen scenarios with three to five probes each — about
-sixty-four probes against a cap of eighty, which is what keeps a full
+Corpus v1 is sixteen scenarios with four to five probes each —
+sixty-six probes against a cap of eighty, which is what keeps a full
 deterministic run inside a CI test's patience. At least four scenarios use two
 project scopes so that transfer has both a positive and a negative case, at
 least four span forty-five days or more and at least one spans more than
@@ -620,8 +620,8 @@ package.
 
 ## Memory profiles become configuration
 
-`src/agent_core/memory/profiles.yaml` exists and is loaded by nothing. Phase 2
-makes it a validated configuration document with frozen, unknown-key-rejecting
+`src/agent_core/memory/profiles.yaml` existed and was loaded by nothing. Phase 2
+made it a validated configuration document with frozen, unknown-key-rejecting
 models behind it:
 
 ```text
@@ -858,7 +858,7 @@ first time they move; lifecycle decisions read these counters, never the legacy
 `utility`, which two months of per-run snapshot charges depressed and no wait can
 reset. The `memory.cited` payload names the delivered traces. Neither ever touches
 `confidence`, which restates the retrieval specification's decision
-(memory-retrieval-and-ranking.md:1037-1040): otherwise a wrong belief that ranks well
+(memory-retrieval-and-ranking.md:1038-1041): otherwise a wrong belief that ranks well
 entrenches itself by being retrieved. One `memory.cited` event per run carries
 a derivation key on the run identifier, so the re-entrant completion path
 cannot double-count.
@@ -1004,7 +1004,7 @@ assembles three things instead of one: the base recall, a delta recall run with
 the core profile and no query text over positions past the watermark, and the
 correction lines as a separate memory-trust user message inserted before the
 current user turn. The two recall blocks share the one in-turn recall class the
-context engine caps (context-engine.md:399): the delta is issued for what the
+context engine caps (context-engine.md:400): the delta is issued for what the
 base block left of both the token and item budgets, excluding its already
 returned belief identifiers before candidate limits. It is not issued when either
 allowance is exhausted, so a session with a frozen snapshot cannot carry twice the recall a
@@ -1086,7 +1086,7 @@ Nothing is resolved by guessing; that is the point.
 ## Re-derivation is an operator action
 
 Re-derivation is opt-in per principal
-(memory-formation-and-consolidation.md:888), so it is a command and it demands
+(memory-formation-and-consolidation.md:891), so it is a command and it demands
 an explicit confirmation. ADR-0068 supplied that command — `agent memory replay
 --session <id> --confirm` reprocesses one session's original evidence through
 the governed formation service — and this milestone verifies it as the
@@ -1110,7 +1110,7 @@ designed here and built when a policy upgrade needs it.
 ADR-0068 (retryable formation and governed replay) moved deterministic formation
 to `formation@5` and provider-assisted formation to `formation@6` before this
 milestone began; the moves below start from those values. Three versions move,
-each exactly once, in the change that alters the semantics it names:
+each exactly once, in the change that alters the semantics it names (two later relevance moves follow them):
 
 ```text
 formation@5 -> formation@7   deterministic formation, when established facts

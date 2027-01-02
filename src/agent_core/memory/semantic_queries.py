@@ -2,6 +2,7 @@
 
 import asyncio
 import hashlib
+import logging
 from collections import OrderedDict
 from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass
@@ -31,6 +32,8 @@ from agent_core.memory.reconsolidation_provider import unsafe_provider_text
 from agent_core.ports.determinism import Clock
 from agent_core.ports.embeddings import EmbeddingProvider
 from agent_core.ports.persistence import UnitOfWorkFactory
+
+logger = logging.getLogger(__name__)
 
 
 class SemanticQueryContext(SemanticValue):
@@ -377,7 +380,17 @@ class SemanticQueryPreparation:
             if spend is not None:
                 await self._unknown(spend)
             raise
-        except Exception:
+        except Exception as exc:
             if spend is not None:
                 await self._unknown(spend)
-            return QueryPreparation("provider_failed" if spend is not None else "admission_failed")
+            reason = "provider_failed" if spend is not None else "admission_failed"
+            if not isinstance(exc, ConflictError):
+                # Recall continues sparse either way, and the runtime keeps only
+                # the prepared count. A withdrawn admission or changed context
+                # is ordinary; anything else is an outage or a defect. The
+                # query and any provider message stay out of the line.
+                logger.warning(
+                    "semantic_query_preparation_failed",
+                    extra={"reason": reason, "error": type(exc).__name__},
+                )
+            return QueryPreparation(reason)

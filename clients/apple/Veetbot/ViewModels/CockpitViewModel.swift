@@ -200,6 +200,9 @@ public final class CockpitViewModel: ObservableObject {
 
     /// The selected widget's revisions, import failures and settings schema.
     public func openDetail(_ slug: String) async {
+        // What the panel last said belongs to the widget it showed; a widget
+        // whose own details are loaded keeps the outcome of its last action.
+        if detail?.slug != slug { clearMessages() }
         selectedSlug = slug
         guard let client = makeClient() else { return }
         let epoch = connectionEpoch
@@ -214,6 +217,7 @@ public final class CockpitViewModel: ObservableObject {
     public func closeDetail() {
         selectedSlug = nil
         detail = nil
+        clearMessages()
     }
 
     /// Replace a live widget's private settings; they never leave the owner's own clients.
@@ -266,7 +270,7 @@ public final class CockpitViewModel: ObservableObject {
         await change(slug) { try await $0.restoreCockpitWidget(slug) }
     }
 
-    public func clearMessages() {
+    private func clearMessages() {
         actionMessage = nil
         errorMessage = nil
     }

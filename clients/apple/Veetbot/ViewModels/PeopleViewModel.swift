@@ -120,8 +120,11 @@ public final class PeopleViewModel: ObservableObject {
             await reload()
         } catch {
             guard isConnectionValid else { return }
-            errorMessage = error.localizedDescription
+            // The reload brings the pair's current revision and clears the
+            // message as it succeeds, so the failure is stated afterwards.
+            let message = error.localizedDescription
             await reload()
+            if isConnectionValid { errorMessage = message }
         }
     }
 
@@ -162,9 +165,17 @@ public final class PeopleViewModel: ObservableObject {
             guard let api = await makeAPIClient() else { throw HTTPTransportError.notConfigured }
             guard isConnectionValid else { return }
             if collection == .duplicates {
-                // A server without duplicate handling answers with an error;
-                // the page then simply shows no pairs.
-                let duplicates = (try? await api.listMergeSuggestions())?.items ?? []
+                // A server without duplicate handling has no such route; the
+                // page then simply shows no pairs. Any other failure is
+                // reported, and the pairs already on screen stay.
+                let duplicates: [PeopleMergeSuggestionView]
+                do {
+                    duplicates = try await api.listMergeSuggestions().items
+                } catch HTTPTransportError.api(let apiError)
+                    where apiError.statusCode == 404 || apiError.statusCode == 405
+                {
+                    duplicates = []
+                }
                 guard isConnectionValid, listRequest == request else { return }
                 suggestions = duplicates
                 items = []

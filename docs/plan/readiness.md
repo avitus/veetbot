@@ -20,7 +20,7 @@ reached `main` in October 2026. Milestones 16, 17, 19, 20, 22, 23, and 29 comple
 as separately authorized parallel workstreams; Milestones 18, 21, 24 through 28,
 and 30 through 35 are authorized parallel workstreams in progress, each with a
 complete design and registered gates (Milestone 32 since 2026-10-02, 33 since
-2026-10-11, 34 and 35 since 2026-10-22). Milestone 34 is delivered behind its flag.
+2026-10-11, 34 and 35 since 2026-10-22). Milestone 34's flag is on in production.
 
 Milestone 5 crossed that boundary after this review was written, and
 it crossed because of it. The finding was that the API had a plan
@@ -64,7 +64,7 @@ Three things are deliberately not treated as evidence of absence.
     still owes. That is a smaller and better-understood hole than an
     item nobody has looked at, and it is scored separately.
 3.  **A reserved seam is not an omission** where the document says so.
-    `tool-system.md:2394` states that device tools are *"a reserved
+    `tool-system.md:2397` states that device tools are *"a reserved
     seam, not a design"*. The seam is the decision.
 
 The gate census in [milestone-map.md](milestone-map.md) was used as an
@@ -111,7 +111,7 @@ rather than smoothed.
 | 31 | Email unsubscribe assistance | Authorized | 23 | Nothing in the corpus; the real-mailbox smoke is an owner action outside it |
 | 32 | Memory reconsolidation (dreaming) | Implemented; verification incomplete | 24 | Nothing in the corpus; twenty-two runtime and release gates await executable bindings and supervised production evidence |
 | 33 | General memory search and recall | Authorized; implementation in progress | 12 | Nothing in the corpus; optional-channel activation and production delivery need evidence |
-| 34 | Owner records | Implemented behind its flag | 10 | Nothing in the corpus; activation of `AGENT_RECORDS_ENABLED` is an owner action outside it |
+| 34 | Owner records | Implemented; its flag is on in production | 10 | Nothing in the corpus; accepting the records approval rule and regenerating formation evidence are owner actions outside it |
 | 35 | Cockpit mode and agent-authored widgets | Authorized; implementation in progress | 23 | Nothing in the corpus; nine gate bindings await executable implementation evidence |
 
 The gate column is the count of registry entries whose `milestone`
@@ -580,7 +580,7 @@ Section 28 of the plan is not empty — `engineering-plan.md:4793-4870`
 states a six-item threat model that assumes model-generated code is
 hostile, and is recorded as ADR-0008. But it was not expanded, and
 two specifications pointed at the expansion as though it already
-existed. `tool-system.md:1166` constrains MCP server URLs by *"the
+existed. `tool-system.md:1169` constrains MCP server URLs by *"the
 egress allowlist the sandbox spec establishes"*, and there was no
 sandbox spec.
 `bootstrap-and-composition.md:205` and `:183` assign ownership of
@@ -589,8 +589,8 @@ itself, which is the corpus recording that nothing below the plan owns
 them.
 
 Two bullets are covered. Output truncation and artifactization are
-specified at `tool-system.md:806`, and the programmatic orchestration
-bridge Section 8.5 requires is specified from `tool-system.md:1708`.
+specified at `tool-system.md:809`, and the programmatic orchestration
+bridge Section 8.5 requires is specified from `tool-system.md:1711`.
 
 Two further items deserved naming.
 
@@ -599,7 +599,7 @@ Two further items deserved naming.
     a security test. The twenty-five-case table contains no such case
     and no Milestone 6 security row.
 2.  **`sandbox.run_command` was placed at two milestones.**
-    `builtin-tools.md` said Milestone 5 where `builtin-tools.md:1592`
+    `builtin-tools.md` said Milestone 5 where `builtin-tools.md:1602`
     now says Milestone 6; the plan's Milestone 6 implement list
     contains it. The map follows the plan. This was reported rather
     than resolved, because the right answer depended on a sandbox
@@ -628,7 +628,7 @@ The eight types the corpus referenced and never declared are declared:
 `ArtifactWriter`, and `CredentialResolver` from
 `ToolExecutionContext`. That removes the last of the
 referenced-and-undeclared types the API specification named as
-remaining. The egress allowlist `tool-system.md:1166` depends on by
+remaining. The egress allowlist `tool-system.md:1169` depends on by
 name gets a grammar, an owner, and two enforcement points, of which
 the address denylist runs first and no allowlist entry can waive it.
 Workspace lifecycle is settled by a rule rather than a mechanism —
@@ -749,7 +749,7 @@ criteria" and the acceptance criteria say nothing about mocks.
 **Skills had no specification below the tool system.** The stronger
 claim this review first made — that skills have no specification at
 all — was wrong, and the correction matters because it changes what
-had to be written. `tool-system.md:1639-1686` draws the line between
+had to be written. `tool-system.md:1642-1689` draws the line between
 a skill and a tool, fixes the metadata block at four fields, puts
 `required_tools` checking at load rather than at authoring, assigns
 trust by author, and classifies `skill_manage`. That is real design.
@@ -1005,20 +1005,20 @@ review that later documents overtook. Re-measured against the corpus
 as it stands, five of the nine are supplied. `parent_run_id` is a
 Section 15 column at `engineering-plan.md:1824`, and the sibling join
 at `runtime-loop.md:1316` reads it. Restricted context is
-`context-engine.md:596`, where `runs.seed_event_sequence` is nullable
+`context-engine.md:597`, where `runs.seed_event_sequence` is nullable
 for child runs because they *"seed from a parent's concise
 instruction rather than from session history"*, together with the
 child-run recall class at `memory-retrieval-and-ranking.md:96`, which
 gets fifteen beliefs against an interactive run's forty. The
-restricted tool set is `tool-system.md:1132`: *"the registry resolves
+restricted tool set is `tool-system.md:1135`: *"the registry resolves
 the child's set through `specs_for_session` with the child's
 principal, not the parent's"*. The child deadline is
 `runtime-loop.md:1324`: *"the parent's `deadline_at` is copied onto
 every child at creation"*. The concise return is the sibling join
 plus the `EXTERNAL_UNTRUSTED` label the returned result carries at
-`tool-system.md:1128`. Two are partial: the explicit objective has a
+`tool-system.md:1131`. Two are partial: the explicit objective has a
 carrier but no schema, since `delegate.run` is a control tool at
-`tool-system.md:1065` and no input type for it exists anywhere, and
+`tool-system.md:1068` and no input type for it exists anywhere, and
 the child budget is additive by `engineering-plan.md:679` while no
 rule derives a child's own `limits`. Two still have none — the
 separate trace and the artifact references, stated at
@@ -1595,8 +1595,8 @@ new mechanism. What it introduces beyond that is the `Device` concept
 and four named ports for capabilities that are inherently local to one
 machine, and none of the four has a contract.
 
-`tool-system.md:1824` does open a *"Device-scoped tools"* section, and
-`tool-system.md:2394` states that device tools are *"a reserved seam,
+`tool-system.md:1827` does open a *"Device-scoped tools"* section, and
+`tool-system.md:2397` states that device tools are *"a reserved seam,
 not a design"*. That is an explicit deferral rather than an oversight,
 and it is the right call for a Milestone 10-adjacent concern. What it
 left behind was a model with no home.
@@ -1636,7 +1636,7 @@ rewriting the fifteen-string grammar and the gate that asserts it,
 and the `device.` that already exists is a tool-name domain rather
 than a scope prefix. Three conflicts between Section 29 and later
 specifications are named and resolved in the specifications' favour,
-one of them the question `tool-system.md:1838` reserved by name —
+one of them the question `tool-system.md:1841` reserved by name —
 whether a device tool may be advertised in a session opened while the
 device was absent — which resolves against the pinned prefix on the
 same precedent that governs an MCP catalog change mid-session. None
@@ -1788,7 +1788,7 @@ under the conflict it settles.
     mechanism refuses to start in production, so a tool that only
     works against it is not a milestone deliverable, and the spec's
     Milestone 5 was an off-by-one against a list in which 5 is the
-    HTTP API. `builtin-tools.md:1592` now says Milestone 6.
+    HTTP API. `builtin-tools.md:1602` now says Milestone 6.
 2.  **Usage token classes and cost-source precedence at Milestone 2 or
     Milestone 3.** `engineering-plan.md:2663` against
     `model-gateway.md:2038` and `milestone-map.md:1987`. The map
@@ -1851,7 +1851,7 @@ under the conflict it settles.
     settles it on evidence rather than on the prediction.
 2.  **Does the sandbox specification precede Milestone 5, or follow
     it?** Milestone order says it follows. Two arguments say it should
-    come first: `tool-system.md:1166` already depends on an egress
+    come first: `tool-system.md:1169` already depends on an egress
     allowlist it establishes, and it is the only undesigned area whose
     failure mode is a security boundary rather than a missing feature.
     Writing it early costs nothing except the order in which two
@@ -2028,15 +2028,17 @@ unchanged; optional-channel activation and production delivery remain pending.
 ## Milestone 34: Owner records, implemented behind its flag
 
 The owner authorized roadmap item B14 on 2026-10-22 under ADR-0239.
-[Owner records](owner-records.md) defines ten gates over five `records.*`
+[Owner records](owner-records.md) defines ten gates over six `records.*`
 tools, approval by class for series creation and deletion with a service
 refusal of untrusted-turn appends (no policy profile change), two tables with
 forced row-level security, four events, the `recorded_elsewhere` formation
 rule and the body-region catalog item. The build sequence is implemented and
-every gate's check in `evals/gates/records.yaml` is its test; the five tools
+every gate's check in `evals/gates/records.yaml` is its test; the six tools
 and the catalog stay off until `AGENT_RECORDS_ENABLED` is set. Pull requests
-186, 193 and 202 delivered it to production behind the flag by 2026-10-26;
-setting the flag and accepting the records approval rule remain with the owner.
+186, 193 and 202 delivered it to production behind the flag by 2026-10-26. On
+2026-12-22 the API, both workers and maintenance had the flag set; accepting
+the records approval rule and regenerating formation evidence remain with the
+owner.
 
 ## Milestone 35: Cockpit mode and agent-authored widgets
 

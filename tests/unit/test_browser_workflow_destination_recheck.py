@@ -8,11 +8,17 @@ from pydantic import ValidationError
 import agent_core.bootstrap as bootstrap
 from agent_core.config import load_config_document, load_settings
 from agent_core.domain.approvals import ApprovalResolutionType
-from agent_core.domain.browser import BrowserConditionResult, BrowserObservation
+from agent_core.domain.browser import (
+    BrowserConditionResult,
+    BrowserObservation,
+    BrowserTextCoverage,
+)
 from agent_core.domain.browser_workflows import BrowserWorkflowRecipe, BrowserWorkflowStep
 from agent_core.domain.messages import FakeModelScript, ScriptedTurn
 from agent_core.domain.runs import RunStatus
+from agent_core.runtime.browser_workflows import _branch_still_matches, _definition
 from tests.unit.test_browser_composition import PROFILE_ID, seed_browser_authority
+from tests.unit.test_browser_workflow_branches import branch_catalog
 from tests.unit.test_browser_workflow_navigation import navigation_catalog
 from tests.unit.test_browser_workflow_target_discovery import WindowProvider
 from tests.unit.test_config import base_environment
@@ -21,6 +27,28 @@ from tests.unit.test_config import base_environment
 def recheck_catalog() -> dict[str, Any]:
     catalog = navigation_catalog()
     catalog["recipes"][0]["steps"][1]["recheck_destination"] = True
+    return catalog
+
+
+def completion_catalog(route: str) -> dict[str, Any]:
+    catalog = recheck_catalog()
+    if route == "branch":
+        steps = catalog["recipes"][0]["steps"]
+        steps[1:] = branch_catalog()["recipes"][0]["steps"][1:]
+        steps[1]["recheck_destination"] = True
+        steps[2]["recheck_branch"] = True
+    catalog["recipes"][0]["steps"][-1]["recheck_destination_on_completion"] = True
+    return catalog
+
+
+def shared_action_catalog() -> dict[str, Any]:
+    """Two guarded branches lead to one action, each under a different account."""
+    catalog = completion_catalog("branch")
+    steps = catalog["recipes"][0]["steps"]
+    steps[1]["branches"] = {"satisfied": 2, "failed": 4}
+    steps[2:] = completion_catalog("branch")["recipes"][0]["steps"]
+    steps[2]["postcondition"]["evidence"]["text"] = "Second account"
+    steps[3]["branches"] = {"satisfied": 5, "failed": 4}
     return catalog
 
 
@@ -40,6 +68,82 @@ def test_reviewed_action_accepts_explicit_destination_recheck() -> None:
     assert recipe.steps[1].recheck_destination
 
 
+def test_completion_destination_binds_only_enabled_actions() -> None:
+    recipe = recheck_catalog()["recipes"][0]
+    navigation, action = recipe["steps"]
+    legacy = _definition(BrowserWorkflowRecipe.model_validate(recipe))
+    action["recheck_destination_on_completion"] = False
+    assert _definition(BrowserWorkflowRecipe.model_validate(recipe)) == legacy
+    action["recheck_destination_on_completion"] = True
+    assert _definition(BrowserWorkflowRecipe.model_validate(recipe)) != legacy
+    del action["recheck_destination"]
+    with pytest.raises(ValidationError):
+        BrowserWorkflowRecipe.model_validate(recipe)
+    for step in (navigation, {"kind": "observe"}):
+        with pytest.raises(ValidationError):
+            BrowserWorkflowStep.model_validate({**step, "recheck_destination_on_completion": False})
+
+
+@pytest.mark.parametrize("value", [0, 1, "true", None])
+def test_completion_destination_is_strict(value: object) -> None:
+    action = recheck_catalog()["recipes"][0]["steps"][1]
+    with pytest.raises(ValidationError):
+        BrowserWorkflowStep.model_validate({**action, "recheck_destination_on_completion": value})
+
+
+def test_completion_destination_rejects_a_jump_past_navigation() -> None:
+    recipe = branch_catalog()["recipes"][0]
+    steps = recipe["steps"]
+    steps[1]["branches"] = {"satisfied": 2, "failed": 3}
+    steps[2:] = recheck_catalog()["recipes"][0]["steps"]
+    BrowserWorkflowRecipe.model_validate(recipe)
+    steps[3]["recheck_destination_on_completion"] = True
+    with pytest.raises(ValidationError):
+        BrowserWorkflowRecipe.model_validate(recipe)
+
+
+def test_completion_destination_requires_every_incoming_branch_to_check_its_account() -> None:
+    recipe = shared_action_catalog()["recipes"][0]
+    steps = recipe["steps"]
+    BrowserWorkflowRecipe.model_validate(recipe)
+    for index, key in (
+        (1, "recheck_destination"),
+        (3, "recheck_destination"),
+        (4, "recheck_branch"),
+    ):
+        steps[index][key] = False
+        with pytest.raises(ValidationError):
+            BrowserWorkflowRecipe.model_validate(recipe)
+        steps[index][key] = True
+
+
+@pytest.mark.parametrize(
+    "branch,accepted",
+    [
+        ({"step": 3, "status": "failed", "next_step": 4}, True),
+        ({"step": 1, "status": "failed", "next_step": 4}, False),
+        ({"step": 3, "status": "satisfied", "next_step": 4}, False),
+        ({"step": 3, "status": "failed", "next_step": 5}, False),
+        (None, False),
+    ],
+)
+def test_completion_destination_uses_only_the_selected_route(
+    branch: object, accepted: bool
+) -> None:
+    recipe = BrowserWorkflowRecipe.model_validate(shared_action_catalog()["recipes"][0])
+    text = "Second account\nReport ready"
+    receipt = BrowserObservation(
+        revision="current",
+        title="Report",
+        url="https://example.org/account",
+        text=text,
+        elements=(),
+        text_coverage=BrowserTextCoverage(scanned_nodes=2, scanned_text_characters=len(text)),
+    )
+    assert _branch_still_matches(recipe, 4, branch, receipt, after_action=True) is accepted
+    assert not _branch_still_matches(recipe, 4, branch, receipt)
+
+
 @pytest.mark.parametrize("value", [1, "true", None])
 def test_recheck_is_a_strict_boolean(value: object) -> None:
     step = recheck_catalog()["recipes"][0]["steps"][1]
@@ -57,8 +161,6 @@ def test_recheck_is_bound_to_a_conditioned_navigation_and_action() -> None:
 
 
 def test_recheck_preserves_legacy_identity_and_binds_opt_in() -> None:
-    from agent_core.runtime.browser_workflows import _definition
-
     document = navigation_catalog()["recipes"][0]
     legacy = _definition(BrowserWorkflowRecipe.model_validate(document))
     # Checkpoints created before ADR-0350 carry this digest for the default recipe.

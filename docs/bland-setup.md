@@ -1,9 +1,12 @@
 # Bland calling setup
 
-The Milestone 27 implementation is disabled by default. The owner approved public
-message-taking, answers from a reviewed public profile, individually approved
-outbound briefs, and owner-visible transcripts and summaries. Account activation
-still needs the owner's number, profile, credentials and a live test recipient.
+The Milestone 27, Bland calling and public reception, implementation is disabled
+by default in a new installation. The owner approved public
+message-taking, answers from a reviewed public profile, outbound calls the
+owner asks for or approves, and owner-visible transcripts and summaries. The
+owner's production deployment has had calling active since 2026-09-17; a new
+installation still needs its own number, profile, credentials and a live test
+recipient.
 This guide does not authorize a purchase, account change, publication or test call.
 
 ## Save the API key privately
@@ -127,7 +130,8 @@ scopes, so their environments leave `AUTH_SCOPES` empty. The separate
 database access. It verifies the raw bytes before parsing, queues only a call ID,
 and listens at `127.0.0.1:8003`; the public proxy exposes only `/webhooks/bland`.
 Neither role starts while its environment sets a model key (any `*_API_KEY`),
-`VEETBOT_OPENAI_KEY` or `BROWSER_PROFILE_CONTROL_PLANE_CREDENTIAL_FILE`, and the
+`VEETBOT_OPENAI_KEY`, `BROWSER_PROFILE_CONTROL_PLANE_CREDENTIAL_FILE` or
+`SVP_CREDENTIAL_FILE`, and the
 listener also refuses `BLAND_API_KEY_FILE`; remove the variable rather than
 leaving it unread.
 
@@ -399,7 +403,10 @@ stop only `veetbot-call.service` and verify ingress and the API remain healthy.
 Keep the worker held across any release rollback or reboot. The fix requires
 no database migration. Preserve committed tombstones and queued receipts.
 
-Milestone 27 remains in progress until live admission, signed delivery and the
-authorized review/release evidence pass. See the
-[canonical design](plan/bland-calling.md) and
-[project state](status/project-state.yaml).
+Milestone 27, Bland calling and public reception, remains in progress. Calling
+is active in production and the signed post-call webhook has been verified
+against the raw bytes. Still open are the provider-side admission and
+account-attachment check in the Bland dashboard, the live approval-denial,
+no-answer, post-dispatch cancellation and owner-deletion checks, and exact-head
+review evidence. See the [canonical design](plan/bland-calling.md) and
+[milestones](status/milestones.md).

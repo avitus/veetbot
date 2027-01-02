@@ -186,11 +186,11 @@ single-session provenance shape of `MemoryRecord`:
 | --- | --- |
 | `ReconsolidationJob` | id, owner, policy version, due day, state, lease owner/token/expiry, attempt count, full-scan generation and cursor, changed-scan cursor, revision; unique owner/due day/policy |
 | `ReconsolidationGroup` | id, job id, sorted source IDs and content revisions, input digest, fence generation, state, retry count, reason; unique owner/policy/input digest; no source text in queued work |
-| `ReconsolidationOperation` | id, owner, kind, state, revision, group id, input digest, policy/model/evidence identities, created/committed/invalidated/undone instants, reason; immutable kind and original input identities |
-| `ReconsolidationDependency` | operation id, source belief id, content revision, source session/event identity and evidence instant; owner-bound composite foreign keys; complete support, never a provider-chosen source |
-| `ReconsolidationMember` | merge operation id, canonical belief id, member belief id; member belongs to at most one active equivalence set; original beliefs survive |
-| `ReconsolidatedMemory` | id, operation id, kind `summary` or `hypothesis`, ordered grounded clauses, subject/type, sensitivity, scope constraints, confidence, evidence and validity instants, status, store position; no fabricated single source session |
-| `ReconsolidationBlock` | owner, stable claim/source signature, reason `owner_undo` or `owner_rejection`, created time; independent of model/policy version, contains no deleted prose |
+| `ReconsolidationOperation` (built as `StoredMerge`, `StoredSummary`, `StoredConflict`; table `reconsolidation_operations`) | id, owner, kind, state, revision, group id, input digest, policy/model/evidence identities, created/committed/invalidated/undone instants, reason; immutable kind and original input identities |
+| `ReconsolidationDependency` (built as `MergeDependency`; table `reconsolidation_dependencies`) | operation id, source belief id, content revision, source session/event identity and evidence instant; owner-bound composite foreign keys; complete support, never a provider-chosen source |
+| `ReconsolidationMember` (table `reconsolidation_members`) | merge operation id, canonical belief id, member belief id; member belongs to at most one active equivalence set; original beliefs survive |
+| `ReconsolidatedMemory` (built as `SummaryMemory`; table `reconsolidation_summaries`) | id, operation id, kind `summary` or `hypothesis`, ordered grounded clauses, subject/type, sensitivity, scope constraints, confidence, evidence and validity instants, status, store position; no fabricated single source session |
+| `ReconsolidationBlock` (table `reconsolidation_blocks`) | owner, stable claim/source signature, reason `owner_undo` or `owner_rejection`, created time; independent of model/policy version, contains no deleted prose |
 | `ReconsolidationSpend` | owner, UTC day, reservation id, request digest, maximum reserved and settled amount, state; one reservation per attempt; totals are shared across jobs/workers |
 
 Operations have `proposed -> committed|rejected|stale` and
@@ -231,6 +231,7 @@ list_operations(principal, ceiling, cursor, limit) -> OperationPage
 undo(principal, operation_id, expected_revision, idempotency_key) -> OperationView
 ```
 
+As built (`ports/reconsolidation.py`), `commit` is `commit_merge`, `commit_summary` and `commit_conflict`; `undo` is `undo_merge`; `list_operations` is `operation_page`; and `checkpoint`, `release` and `plan_merge` stand in for `queue_group` and `invalidate`.
 Read results are domain values; adapters translate ORM rows by hand. Exhausted
 leases, revision mismatches and lost fences fail as conflicts without mutation.
 `commit` checks visibility, source validity, all outstanding rejections, budgets,
@@ -465,7 +466,8 @@ or provider-selected authority is accepted. The second batch verifies entailment
 and reports `supported|unsupported|uncertain` per clause plus finite reason codes.
 Unknown keys/kinds, duplicate operation IDs, malformed envelopes or missing
 verification refuse the affected batch. A candidate-local failure after valid
-structure rejects only that candidate. Timeouts and unavailable providers leave
+structure rejects only that candidate; that includes a candidate the local planner
+cannot represent within its own bounds, which is logged without content. Timeouts and unavailable providers leave
 original memories intact, with no synthetic fallback claims. Content-free audit
 records calls, usage, reasons and stage outcomes; it stores no chain of thought.
 
@@ -1020,7 +1022,7 @@ while running. The maintenance worker has a separately awaited, cancellable
 120-second background slot that yields admission while runs hold live leases.
 Production composition now supplies the bounded processing callback only when
 explicitly enabled with matching release evidence. The default remains disabled.
-Eighteen shared maintenance scenarios run against both adapters; further checks
+Nineteen shared maintenance scenarios run against both adapters; further checks
 exercise 100000-record coverage, PostgreSQL concurrent admission, rollback and
 late commits, migration preservation, and independent maintenance sweeps.
 
@@ -1148,7 +1150,7 @@ PostgreSQL checks inspect mutation state before any operation read, enforce the
 foreign-owner and active-member constraints and exercise every new table under a
 non-bypass RLS role. Subsequent components below add recall, provider-derived
 operations and public surfaces. No complete runtime gate is bound by these
-foundational checks and production remains inactive pending release evidence.
+foundational checks and unattended production remains inactive pending release evidence.
 
 
 The next Phase 3 foundation connects deterministic membership to opt-in **live**
@@ -1314,7 +1316,7 @@ privacy tightening and erasure, expiry and exact temporal boundaries, same-insta
 source versions, read-only audit/watermark behavior, People intersection and historical
 reassignment. Owner operation inspection/undo and derived-memory controls are
 implemented below, followed by provider selection and hypotheses. Comparative
-activation evidence remains open. Production processing remains disabled.
+activation evidence remains open. Unattended production processing remains disabled.
 
 The owner-control foundation adds `PublicReconsolidationService`, typed operation
 views and bounded operation paging to both storage adapters. It validates current
@@ -1815,23 +1817,19 @@ and inventory completion is still distinct from completed provider analysis.
 
 ## Verified legacy attribution recovery (ADR-0241)
 
-The owner-authorized `agent memory reconsolidations recover-legacy --owner
-TENANT/PRINCIPAL --manifest PATH` command previews a bounded metadata-only proof
-manifest; `--confirm` applies it. Complete, deterministic proofs restore missing
-attribution for erased legacy heads. Revision-one memory-link identities bind
-owner-owned beliefs and people; deleted beliefs require retained applied receipts.
-Revision-one source identities require exact deleted-session tombstones and applied
-source-cleanup receipts. Mention identities bind exact source/span tuples to those
-proved erased sources. Unsupported kinds, later attribution-bearing revisions,
-unknown live heads, changed cutover digests, missing or conflicting proofs refuse.
-Non-attribution record kinds receive only their schema-defined empty footprint.
+The owner-authorized `agent memory reconsolidations recover-legacy` command
+restored missing attribution for erased legacy heads from a bounded,
+metadata-only proof manifest. It ran in production on 2026-10-23 and validated
+all 469 proofs. ADR-0411 retired it on 2027-01-01: no head lacks attribution,
+no current write leaves one without it, and every retained backup post-dates
+the recovery. The command exported no source content, made no provider calls
+and changed no unattended activation or evaluation requirement.
 
-The owner/People transaction refuses active leases and validates every proof before
-writing. It retains the original cutover with a recovery timestamp and manifest
-digest, restarts full inventory at zero and preserves change progress, budgets,
-retry counters, daily schedules, groups, original content and all review history.
-Exact retries do nothing. Once attribution is complete, retained older memories
-follow the same supervised admission as newer memories. Existing erasure and
-source suppression still apply, and new unknown attribution blocks admission.
-This recovery exports no source content, makes no provider calls and does not
-change unattended activation or evaluation requirements.
+The recovery kept the original cutover with a recovery timestamp and manifest
+digest, restarted full inventory at zero and preserved change progress,
+budgets, retry counters, daily schedules, groups, original content and all
+review history. Both repositories still read a cutover that carries that
+receipt as history, not as an active cutoff: retained older memories follow
+the same supervised admission as newer memories, existing erasure and source
+suppression still apply, and new unknown attribution blocks admission. No
+command lifts a cutover established after the retirement.

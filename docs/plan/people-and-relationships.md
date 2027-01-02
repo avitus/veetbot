@@ -1472,7 +1472,9 @@ authorize policy activation or production delivery.
   Owner-bound export and offline restore commands validate complete receipt pages
   and the verified manifest digest, preserve unrelated people, and retry safely.
   The operator still verifies the manifest signature and supplies the complete
-  newer receipt set. Ordinary maintenance retries cleanup with People disabled.
+  newer receipt set. Ordinary maintenance retries cleanup with People disabled;
+  a receipt that cannot advance stays pending, is logged as
+  `people_erasure_resume_failed`, and does not hold back the other receipts.
   Pending ordinary beliefs are hidden from recall, browsing, historical reads,
   and mutation; pending People revisions remain hidden while bounded physical
   cleanup and receipt cursors commit together. Source suppression also applies

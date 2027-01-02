@@ -1260,8 +1260,13 @@ async def test_record_usage_marks_cited_raises_utility_and_reinforcement_not_con
     assert used.status is cited.status
     assert used.corroboration_count == cited.corroboration_count
     unused = await service.get_memory(uncited.id)
+    assert unused.utility == pytest.approx(-0.05)
     assert unused.confidence == uncited.confidence
     assert unused.last_reinforced_at == uncited.last_reinforced_at
+    # Usage moves utility, and a utility move is not news for the recall delta:
+    # a position above the session's watermark reads as a belief formed or
+    # corrected since the snapshot, so neither side of the feedback may move it.
+    assert unused.store_position == uncited.store_position
     assert (await service.get_recall_trace(result.trace_id)).cited == [cited.id]
     assert (await _memory_event_types(factory)).count("memory.cited") == 1
 
@@ -1590,52 +1595,6 @@ async def test_record_usage_counts_deliveries_and_citations_per_belief() -> None
     assert used.usage_accounting_version == unused.usage_accounting_version == "usage-accounting@2"
     assert used.store_position == cited.store_position
     assert unused.store_position == uncited.store_position
-
-
-async def test_record_usage_leaves_store_positions_where_it_found_them() -> None:
-    """Usage moves utility, and a utility move is not news for the recall delta.
-
-    The delta query treats a position above the session's watermark as a
-    belief formed or corrected since the snapshot, so handing a belief a fresh
-    position for having been read would republish it to the next turn as
-    though it had changed. Neither side of the feedback may do that.
-    """
-
-    clock, factory, _stack, retriever = await formation_stack()
-    service = GovernedMemoryService(factory, clock, _citable_ids(), principal())
-    cited = await _form(
-        factory,
-        service,
-        "User prefers concise answers",
-        subject="answer style",
-        belief_type=BeliefType.PREFERENCE,
-    )
-    uncited = await _form(
-        factory,
-        service,
-        "User prefers dark themes",
-        subject="theme",
-        belief_type=BeliefType.PREFERENCE,
-    )
-    run_id = UUID(int=9_601)
-    await _delivered_turn(factory, retriever, run_id)
-
-    clock.advance(timedelta(days=1))
-    await service.record_usage(
-        session_id=SESSION_ID,
-        run_id=run_id,
-        final_text=f"[m:{str(cited.id)[:8]}] it is.",
-    )
-
-    moved = await service.get_memory(cited.id)
-    fallen = await service.get_memory(uncited.id)
-    assert moved.utility == pytest.approx(0.1)
-    assert moved.last_used_at == clock.now()
-    assert moved.last_evidence_at == cited.last_evidence_at
-    assert moved.last_reinforced_at == cited.last_reinforced_at
-    assert moved.store_position == cited.store_position
-    assert fallen.utility == pytest.approx(-0.05)
-    assert fallen.store_position == uncited.store_position
 
 
 def _twin_prefixed_ids() -> SequenceIdFactory:

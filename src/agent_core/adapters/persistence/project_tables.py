@@ -109,7 +109,11 @@ async def serving_project_catalogs_ready(database_url: str, owner: Principal | N
     except TimeoutError:
         logging.getLogger(__name__).warning("project_catalog_probe_timed_out")
         return False
-    except (OSError, SQLAlchemyError):
+    except (OSError, SQLAlchemyError) as exc:
+        # Only the class: a driver message can carry the database address.
+        logging.getLogger(__name__).warning(
+            "project_catalog_probe_failed", extra={"error_type": type(exc).__name__}
+        )
         return False
     finally:
         await engine.dispose()

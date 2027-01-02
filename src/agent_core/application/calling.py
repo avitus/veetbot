@@ -51,6 +51,14 @@ _HEX = frozenset("0123456789abcdef")
 logger = logging.getLogger(__name__)
 
 CALL_FOLLOW_UP_WANTED = "wanted"
+# Dispatch statuses while a call may still be ringing, connected or unreconciled.
+CALL_IN_FLIGHT = frozenset({"uncertain", "accepted", "active"})
+_LEDGER_PAGE = 100
+
+
+def _failed(code: str, error: Exception) -> None:
+    """Log a fixed code and the error's class; its text can carry call content or SQL."""
+    logger.warning(code, extra={"error_class": type(error).__name__})
 
 
 def _rejected(reason: str) -> bool:
@@ -63,6 +71,31 @@ def pending_content(payload: dict[str, Any]) -> bool:
         not payload.get(field) and payload.get(field + "_complete") is False
         for field in ("summary", "transcript")
     )
+
+
+def call_ended_at(dispatch: CallRecord, call: CallRecord | None) -> datetime:
+    """When the call ended: its start plus its length, else when its status settled."""
+    if call is not None:
+        started = call.payload.get("created_at")
+        minutes = call.payload.get("duration_minutes")
+        if isinstance(started, str) and isinstance(minutes, int | float):
+            try:
+                return datetime.fromisoformat(started) + timedelta(minutes=float(minutes))
+            except ValueError:
+                pass
+    return dispatch.updated_at
+
+
+async def call_dispatches(store: CallStore, owner: Principal) -> list[CallRecord]:
+    """Every dispatch in the owner's call ledger, read a page at a time."""
+    rows: list[CallRecord] = []
+    after: str | None = None
+    while True:
+        page = await store.list(owner, "dispatch", after=after, limit=_LEDGER_PAGE)
+        rows.extend(page)
+        if len(page) < _LEDGER_PAGE:
+            return rows
+        after = page[-1].key
 
 
 def result(value: dict[str, Any]) -> MCPCallResult:
@@ -382,7 +415,11 @@ class CallService:
         return True
 
     async def reconcile(self) -> int:
-        await self.expire()
+        try:
+            await self.expire()
+        except Exception as error:
+            # The expiry's own page or cursor can fail, not only one call's erasure.
+            _failed("calling.retention_failed", error)
         if self.provider is None:
             return 0
         await self._scan()
@@ -392,132 +429,146 @@ class CallService:
             )
         count = 0
         for receipt in receipts:
-            response = await self._provider(
-                "bland_read", "provider_get_call", {"provider_call_id": receipt.key}
-            )
-            if response.is_error:
-                await self._retry(receipt.key)
-                continue
             try:
-                call = ProviderCall.model_validate(response.structured)
-                created = datetime.fromisoformat(call.created_at)
-                if (
-                    call.provider_call_id != receipt.key
-                    or call.number != self.configuration.phone_number
-                    or not self.clock.now() - RETENTION
-                    <= created
-                    <= self.clock.now() + timedelta(minutes=5)
-                ):
-                    raise ValueError("call binding or retention mismatch")
-            except ValueError:
-                async with self.uow_factory() as uow, uow.calls.lock(self.owner):
-                    await self._put(
-                        uow.calls, "receipt", receipt.key, {"active": False, "status": "rejected"}
-                    )
-                continue
-            async with self.uow_factory() as uow, uow.calls.lock(self.owner):
-                previous = await uow.calls.get(self.owner, "call", receipt.key)
-                if previous is not None and previous.payload.get("status") != "active":
-                    if not pending_content(previous.payload):
-                        continue
-                    # Fill only content that had not arrived. Preserve accepted source text,
-                    # identity and terminal state even if a later provider view changes them.
-                    merged = {key: previous.payload[key] for key in call.model_dump()}
-                    for field in ("summary", "transcript"):
-                        if not merged[field] and merged[field + "_complete"] is False:
-                            merged[field] = getattr(call, field)
-                            merged[field + "_complete"] = getattr(call, field + "_complete")
-                    call = ProviderCall.model_validate(merged)
-                dispatch = (
-                    None
-                    if call.request_id is None
-                    else await uow.calls.get(self.owner, "dispatch", call.request_id)
-                )
-                if call.direction == "outbound" and (
-                    dispatch is None
-                    or dispatch.payload.get("account_id") != self.configuration.account_id
-                    or dispatch.payload.get("recipient_hash")
-                    != hashlib.sha256(call.counterparty.encode()).hexdigest()
-                ):
-                    await self._put(
-                        uow.calls, "receipt", receipt.key, {"active": False, "status": "rejected"}
-                    )
-                    continue
-                terminal = call.status != "active"
-                await self._put(
-                    uow.calls,
-                    "call",
-                    receipt.key,
-                    {
-                        **call.model_dump(),
-                        "call_id": receipt.key,
-                        "trust": "EXTERNAL_UNTRUSTED",
-                        "account_id": self.configuration.account_id,
-                        "source": "bland",
-                        "caller_identity_verified": False,
-                    },
-                )
-                await self._put(
-                    uow.calls,
-                    "receipt",
-                    receipt.key,
-                    {
-                        "active": not terminal or pending_content(call.model_dump()),
-                        "status": "received"
-                        if terminal and not pending_content(call.model_dump())
-                        else "pending",
-                        "retry_at": (self.clock.now() + timedelta(seconds=60)).isoformat(),
-                    },
-                )
-                if dispatch is not None:
-                    await self._put(
-                        uow.calls,
-                        "dispatch",
-                        dispatch.key,
-                        {
-                            **dispatch.payload,
-                            "active": not terminal,
-                            "status": call.status,
-                            "provider_call_id": call.provider_call_id,
-                        },
-                    )
-                notification_time = self.clock.now()
-                notification_expiry = datetime.fromisoformat(call.created_at) + RETENTION
-                if terminal and self.notifications and notification_time < notification_expiry:
-                    notification_id = uuid5(
-                        NAMESPACE_URL,
-                        json.dumps(
-                            [
-                                "veetbot.call.finished",
-                                self.owner.tenant_id,
-                                self.owner.principal_id,
-                                self.configuration.account_id,
-                                receipt.key,
-                            ]
-                        ),
-                    )
-                    await uow.notification_outbox.enqueue(
-                        NewNotification(
-                            id=notification_id,
-                            tenant_id=self.owner.tenant_id,
-                            principal_id=self.owner.principal_id,
-                            kind=NotificationKind.CALL_FINISHED,
-                            dedupe_key="call.finished:" + str(notification_id),
-                            payload=NotificationPayload(
-                                kind=NotificationKind.CALL_FINISHED,
-                                title="New call result",
-                                notification_id=notification_id,
-                                call_id=UUID(receipt.key),
-                            ),
-                            priority=10,
-                            next_attempt_at=notification_time,
-                            created_at=notification_time,
-                            expires_at=notification_expiry,
-                        )
-                    )
-                count += int(previous is None)
+                count += await self._record(receipt)
+            except Exception as error:
+                # Due receipts are read in the same order every pass, so a receipt
+                # that cannot be recorded waits like one the provider failed and
+                # leaves the pass to the receipts behind it.
+                _failed("calling.receipt_failed", error)
+                try:
+                    await self._retry(receipt.key)
+                except Exception as retry_error:
+                    _failed("calling.receipt_backoff_failed", retry_error)
         await self._cancel_requested()
         return count
+
+    async def _record(self, receipt: CallRecord) -> int:
+        """Verify one due receipt with the provider; return 1 when it recorded a new call."""
+        response = await self._provider(
+            "bland_read", "provider_get_call", {"provider_call_id": receipt.key}
+        )
+        if response.is_error:
+            await self._retry(receipt.key)
+            return 0
+        try:
+            call = ProviderCall.model_validate(response.structured)
+            created = datetime.fromisoformat(call.created_at)
+            if (
+                call.provider_call_id != receipt.key
+                or call.number != self.configuration.phone_number
+                or not self.clock.now() - RETENTION
+                <= created
+                <= self.clock.now() + timedelta(minutes=5)
+            ):
+                raise ValueError("call binding or retention mismatch")
+        except ValueError:
+            async with self.uow_factory() as uow, uow.calls.lock(self.owner):
+                await self._put(
+                    uow.calls, "receipt", receipt.key, {"active": False, "status": "rejected"}
+                )
+            return 0
+        async with self.uow_factory() as uow, uow.calls.lock(self.owner):
+            previous = await uow.calls.get(self.owner, "call", receipt.key)
+            if previous is not None and previous.payload.get("status") != "active":
+                if not pending_content(previous.payload):
+                    return 0
+                # Fill only content that had not arrived. Preserve accepted source text,
+                # identity and terminal state even if a later provider view changes them.
+                merged = {key: previous.payload[key] for key in call.model_dump()}
+                for field in ("summary", "transcript"):
+                    if not merged[field] and merged[field + "_complete"] is False:
+                        merged[field] = getattr(call, field)
+                        merged[field + "_complete"] = getattr(call, field + "_complete")
+                call = ProviderCall.model_validate(merged)
+            dispatch = (
+                None
+                if call.request_id is None
+                else await uow.calls.get(self.owner, "dispatch", call.request_id)
+            )
+            if call.direction == "outbound" and (
+                dispatch is None
+                or dispatch.payload.get("account_id") != self.configuration.account_id
+                or dispatch.payload.get("recipient_hash")
+                != hashlib.sha256(call.counterparty.encode()).hexdigest()
+            ):
+                await self._put(
+                    uow.calls, "receipt", receipt.key, {"active": False, "status": "rejected"}
+                )
+                return 0
+            terminal = call.status != "active"
+            await self._put(
+                uow.calls,
+                "call",
+                receipt.key,
+                {
+                    **call.model_dump(),
+                    "call_id": receipt.key,
+                    "trust": "EXTERNAL_UNTRUSTED",
+                    "account_id": self.configuration.account_id,
+                    "source": "bland",
+                    "caller_identity_verified": False,
+                },
+            )
+            await self._put(
+                uow.calls,
+                "receipt",
+                receipt.key,
+                {
+                    "active": not terminal or pending_content(call.model_dump()),
+                    "status": "received"
+                    if terminal and not pending_content(call.model_dump())
+                    else "pending",
+                    "retry_at": (self.clock.now() + timedelta(seconds=60)).isoformat(),
+                },
+            )
+            if dispatch is not None:
+                await self._put(
+                    uow.calls,
+                    "dispatch",
+                    dispatch.key,
+                    {
+                        **dispatch.payload,
+                        "active": not terminal,
+                        "status": call.status,
+                        "provider_call_id": call.provider_call_id,
+                    },
+                )
+            notification_time = self.clock.now()
+            notification_expiry = datetime.fromisoformat(call.created_at) + RETENTION
+            if terminal and self.notifications and notification_time < notification_expiry:
+                notification_id = uuid5(
+                    NAMESPACE_URL,
+                    json.dumps(
+                        [
+                            "veetbot.call.finished",
+                            self.owner.tenant_id,
+                            self.owner.principal_id,
+                            self.configuration.account_id,
+                            receipt.key,
+                        ]
+                    ),
+                )
+                await uow.notification_outbox.enqueue(
+                    NewNotification(
+                        id=notification_id,
+                        tenant_id=self.owner.tenant_id,
+                        principal_id=self.owner.principal_id,
+                        kind=NotificationKind.CALL_FINISHED,
+                        dedupe_key="call.finished:" + str(notification_id),
+                        payload=NotificationPayload(
+                            kind=NotificationKind.CALL_FINISHED,
+                            title="New call result",
+                            notification_id=notification_id,
+                            call_id=UUID(receipt.key),
+                        ),
+                        priority=10,
+                        next_attempt_at=notification_time,
+                        created_at=notification_time,
+                        expires_at=notification_expiry,
+                    )
+                )
+            return int(previous is None)
 
     async def list_calls(
         self, principal: Principal, *, limit: int = 10, cursor: str | None = None
@@ -630,10 +681,9 @@ class CallService:
                     count += 1
                 except ConflictError:
                     continue
-                except Exception:
+                except Exception as error:
                     # Expired content is already hidden; never let erasure stop new results.
-                    # Exceptions can carry call content or SQL, so log only a fixed code.
-                    logger.warning("calling.retention_failed")
+                    _failed("calling.retention_failed", error)
                     continue
         async with self.uow_factory() as uow, uow.calls.lock(self.owner):
             await self._put(

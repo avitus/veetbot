@@ -17,6 +17,7 @@
   setting that day, and the owner turned it on in production. On 2026-12-22
   the owner decided that a script in the owner's own turn needs no approval
   at all (decision 14), which ends the request approval of decision 11.
+  ADR-0411 retired the resolution decision 14 kept for a stored offer.
 - Date: 2026-11-21
 - Amends: ADR-0015 (names the tool of decision 1, defines the
   "orchestration-only turn" of decision 3, counts bridged calls against the

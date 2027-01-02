@@ -78,3 +78,52 @@ test('fixture props are what a widget receives', () => {
     'agent.flight-status': { observedAt: null, expectedIntervalSec: 0, error: null, data: null, history: [] },
   });
 });
+
+test('a feed envelope is bounded: a positive interval, a short error, and nothing undeclared', () => {
+  const feed = TYPICAL.feeds['agent.flight-status'];
+  const withFeed = (changes) => ({ ...TYPICAL, feeds: { 'agent.flight-status': { ...feed, ...changes } } });
+  for (const changes of [
+    { expectedIntervalSec: 0 },
+    { expectedIntervalSec: 1.5 },
+    { observedAt: 1761156000000 },
+    { error: 'x'.repeat(201) },
+    { url: 'https://evil.example/feed' },
+    { history: [{ observedAt: 'yesterday', data: null }] },
+    { history: [{ observedAt: '2026-10-22T17:54:30Z' }] },
+  ]) {
+    assert.deepEqual(rules(checkFixtures(files(withFeed(changes)), MANIFEST)), ['fixture.shape'], JSON.stringify(changes));
+  }
+  assert.deepEqual(checkFixtures(files(withFeed({ observedAt: null, error: 'The source did not answer.' })), MANIFEST), []);
+  for (const missing of ['now', 'settings', 'feeds']) {
+    const partial = { ...TYPICAL };
+    delete partial[missing];
+    assert.deepEqual(rules(checkFixtures(files(partial), MANIFEST)), ['fixture.shape'], missing);
+  }
+  for (const value of [null, [], 'text', 7]) {
+    assert.deepEqual(rules(checkFixtures(files(JSON.stringify(value)), MANIFEST)), ['fixture.shape'], JSON.stringify(value));
+  }
+});
+
+test('fixture settings may not carry a field the manifest does not declare', () => {
+  assert.deepEqual(rules(checkFixtures(files({ ...TYPICAL, settings: { flight: 'EX 100', seat: '12A' } }), MANIFEST)), ['fixture.settings']);
+  assert.deepEqual(rules(checkFixtures(files({ ...TYPICAL, settings: { flight: 100 } }), MANIFEST)), ['fixture.settings']);
+});
+
+test('every failing fixture is reported under its own file', () => {
+  const broken = new Map([
+    ['fixtures/typical.json', '{not json'],
+    ['fixtures/empty.json', JSON.stringify({ now: TYPICAL.now, settings: {}, feeds: {} })],
+    ['fixtures/stale.json', JSON.stringify(TYPICAL)],
+  ]);
+  assert.deepEqual(
+    checkFixtures(broken, MANIFEST).map(({ rule, file }) => ({ rule, file })),
+    [{ rule: 'fixture.settings', file: 'fixtures/empty.json' }, { rule: 'fixture.invalid_json', file: 'fixtures/typical.json' }],
+  );
+});
+
+test('a feed error and an unobserved feed reach the widget as given', () => {
+  const failing = { ...TYPICAL, feeds: { 'agent.flight-status': { observedAt: null, expectedIntervalSec: 300, error: 'The source did not answer.' } } };
+  assert.deepEqual(fixtureProps(failing, MANIFEST).feeds['agent.flight-status'], {
+    observedAt: null, expectedIntervalSec: 300, error: 'The source did not answer.', data: null, history: [],
+  });
+});

@@ -161,7 +161,8 @@ def test_region_records_refuse_lost_coverage_aliased_references_and_overbound_ev
     elif malformation == "text_bound":
         raw["regions"][0]["text"] = "x" * 513
     elif malformation == "count_bound":
-        raw["regions"].append(raw["regions"][0])
+        # A distinct reference, so only the 32-region bound can refuse it.
+        raw["regions"].append({**raw["regions"][0], "ref": "revision:region:32"})
     else:
         raw["region_coverage"]["scanned_nodes"] = 8193
     with pytest.raises(ValidationError):

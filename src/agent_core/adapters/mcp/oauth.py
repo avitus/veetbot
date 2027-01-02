@@ -48,10 +48,17 @@ def _opaque(value: object) -> bool:
 def _https(value: object) -> str:
     if not isinstance(value, str) or len(value) > 2048:
         raise MCPServerUnavailableError
-    parsed = urlsplit(value)
+    try:
+        parsed = urlsplit(value)
+        port = parsed.port
+        # The client that will dial this address must accept it too.
+        httpx.URL(value)
+    except (ValueError, httpx.InvalidURL):
+        # A published address that does not parse is one Veetbot cannot trust.
+        raise MCPServerUnavailableError from None
     if parsed.scheme != "https" or not parsed.hostname or parsed.username or parsed.fragment:
         raise MCPServerUnavailableError
-    if parsed.port not in {None, 443}:
+    if port not in {None, 443}:
         raise MCPServerUnavailableError
     return value
 
@@ -135,7 +142,8 @@ class HTTPMCPOAuthGateway:
                         raise MCPServerUnavailableError
                     body.extend(chunk)
                 return response.status_code, response.headers, bytes(body)
-        except httpx.HTTPError:
+        except (httpx.HTTPError, httpx.InvalidURL):
+            # InvalidURL is not an HTTPError: stored metadata the client refuses to dial.
             raise MCPServerUnavailableError from None
 
     @staticmethod

@@ -130,12 +130,17 @@ enum ServerDates {
         return formatter
     }
 
+    // Every date in every response passes through here, and setting a
+    // formatter's options rebuilds it, so the two are made once. They are only
+    // read afterwards, which `ISO8601DateFormatter` allows from any thread.
+    private static let fractional = formatter(fractionalSeconds: true)
+    private static let whole = formatter(fractionalSeconds: false)
+
     static func date(from value: String) -> Date? {
-        formatter(fractionalSeconds: true).date(from: value)
-            ?? formatter(fractionalSeconds: false).date(from: value)
+        fractional.date(from: value) ?? whole.date(from: value)
     }
 
     static func string(from date: Date) -> String {
-        formatter(fractionalSeconds: true).string(from: date)
+        fractional.string(from: date)
     }
 }

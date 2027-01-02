@@ -5,6 +5,7 @@ import logging
 import secrets
 from datetime import timedelta
 from pathlib import Path
+from uuid import UUID
 
 import pytest
 from pydantic import ValidationError
@@ -110,6 +111,45 @@ def test_control_definition_is_bounded_and_declarative(change: dict[str, str]) -
     data["sites"][0]["account"].update(change)
     with pytest.raises(ValidationError):
         BrowserVerificationCatalog.model_validate(data)
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"id": "Fixture Menu"},
+        {"version": 0},
+        {"profile_id": "not-a-profile"},
+        {"origin": "http://example.org"},
+        {"origin": "https://example.org/app"},
+        {"origin": "https://example.org?next=/home"},
+        {"protected_path": "home"},
+        {"protected_path": "/home?next=/elsewhere"},
+        {"protected_path": "/home/../settings"},
+        {"protected_path": "/home timeline"},
+        {"selector": "#timeline"},
+    ],
+)
+def test_site_definition_is_an_exact_origin_and_a_plain_path(change: dict[str, object]) -> None:
+    data = catalog().model_dump(mode="json")
+    data["sites"][0].update(change)
+    with pytest.raises(ValidationError):
+        BrowserVerificationCatalog.model_validate(data)
+
+
+def test_a_profile_has_one_definition_and_the_catalog_holds_at_most_32() -> None:
+    first = catalog().model_dump(mode="json")["sites"][0]
+    sites = [
+        {**first, "id": f"site-{index}", "profile_id": str(UUID(int=index + 1))}
+        for index in range(33)
+    ]
+
+    assert len(BrowserVerificationCatalog.model_validate({"sites": sites[:32]}).sites) == 32
+    with pytest.raises(ValidationError):
+        BrowserVerificationCatalog.model_validate({"sites": sites})
+    with pytest.raises(ValidationError, match="one verification definition"):
+        BrowserVerificationCatalog.model_validate(
+            {"sites": [first, {**first, "id": "second-definition"}]}
+        )
 
 
 def test_profile_service_loads_control_catalog_only_from_private_file(tmp_path: Path) -> None:

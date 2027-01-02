@@ -20,7 +20,7 @@ from collections.abc import Mapping
 from datetime import UTC, datetime, time, timedelta
 from decimal import Decimal
 from typing import Literal
-from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+from zoneinfo import ZoneInfo
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
@@ -29,6 +29,7 @@ from agent_core.domain.errors import RateLimitedError, ScheduleValidationError
 from agent_core.domain.events import ProcessEvent
 from agent_core.domain.execution import SANDBOX_EXECUTE_SCOPE, SANDBOX_RUN_CODE_TOOL_NAME
 from agent_core.domain.hazards import contains_injection_pattern, contains_secret_material
+from agent_core.domain.instants import known_zone
 from agent_core.domain.messages import (
     Capability,
     ModelAttempt,
@@ -381,14 +382,12 @@ def _check_usage(usage: ModelUsage) -> None:
 
 
 def _zone(timezone: str) -> ZoneInfo:
-    try:
-        if not timezone or timezone != timezone.strip():
-            raise ZoneInfoNotFoundError(timezone)
-        return ZoneInfo(timezone)
-    except (ZoneInfoNotFoundError, ValueError) as exc:
+    zone = known_zone(timezone) if timezone and timezone == timezone.strip() else None
+    if zone is None:
         raise ScheduleValidationError(
             "schedule.timezone_invalid", "the time zone is not a known IANA zone"
-        ) from exc
+        )
+    return zone
 
 
 def _local_time(value: str) -> time:
