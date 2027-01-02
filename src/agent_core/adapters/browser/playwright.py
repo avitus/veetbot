@@ -215,6 +215,9 @@ _POPUP_DENIAL_POLICY = (
 # One document at a time per runtime, including the copy sent to Chromium.
 _MAX_DOCUMENT_BYTES = 8 * 1024 * 1024
 _DOCUMENT_FETCH_SECONDS = 30
+# How long a close waits for a Playwright driver that was still starting when
+# its start was cancelled, so that it can stop the driver's process.
+_DRIVER_START_SECONDS = 30.0
 # A zstd block can expand four bytes to 128 KiB, so a slice expands to at most 8 MiB.
 _ZSTD_INPUT_SLICE = 256
 # Empty frames decode to nothing, so the byte limits alone never end a run of them.
@@ -659,6 +662,10 @@ class PythonPlaywrightRuntime:
         # A reference names its revision, so a stale entry can never match.
         self._export_controls: frozenset[str] = frozenset()
         self._file_controls: frozenset[str] = frozenset()
+        # The release a close() began, owned by the runtime until it ends.
+        self._closing: asyncio.Future[None] | None = None
+        # The Playwright driver's start, which a cancelled start leaves running.
+        self._driver: asyncio.Future[Playwright] | None = None
 
     @browser_phase_call("launch")
     async def start(
@@ -670,6 +677,11 @@ class PythonPlaywrightRuntime:
         headed: bool = False,
     ) -> None:
         """Launch the isolated browser context with origin interception and audited egress."""
+        closing = self._closing
+        if closing is not None and not closing.done():
+            # A release its caller was cancelled out of still owns these
+            # handles, and clears them when it ends.
+            await asyncio.wait({closing})
         if self._browser is not None:
             return
         self._allowed_origins = allowed_origins
@@ -690,7 +702,10 @@ class PythonPlaywrightRuntime:
             display_name = await self._start_virtual_display()
             if display_name is not None:
                 environment["DISPLAY"] = display_name
-        self._playwright = await async_playwright().start()
+        # The driver is a process as soon as its start begins, and only what
+        # the start returns can stop it: a cancellation here must not end it.
+        self._driver = asyncio.ensure_future(async_playwright().start())
+        self._playwright = await asyncio.shield(self._driver)
         await self._playwright.selectors.register(
             "veetbot_controls", script=_CONTROL_SELECTOR, content_script=True
         )
@@ -2386,7 +2401,19 @@ class PythonPlaywrightRuntime:
 
     @browser_phase_call("cleanup")
     async def close(self) -> None:
-        """Release the browser and proxy resources owned by this session."""
+        """Release the browser and proxy resources owned by this session.
+
+        The release runs as the runtime's own task. Only this object holds the
+        browser, its driver, its display and its temporary home, so a caller
+        that is cancelled stops waiting at once while the release runs to its
+        end, and a later close() waits for that same release (ADR-0387).
+        """
+        closing = self._closing
+        if closing is None or closing.done():
+            closing = self._closing = asyncio.ensure_future(self._release())
+        await asyncio.shield(closing)
+
+    async def _release(self) -> None:
         try:
             await self._forget_draft()
             if self._context is not None:
@@ -2398,6 +2425,11 @@ class PythonPlaywrightRuntime:
             if self._browser is not None:
                 with suppress(Exception):
                     await self._browser.close()
+            if self._playwright is None and self._driver is not None:
+                # The start was cancelled while the driver was starting.
+                with suppress(Exception):
+                    async with asyncio.timeout(_DRIVER_START_SECONDS):
+                        self._playwright = await asyncio.shield(self._driver)
             if self._playwright is not None:
                 with suppress(Exception):
                     await self._playwright.stop()
@@ -2412,6 +2444,7 @@ class PythonPlaywrightRuntime:
             self._context = None
             self._browser = None
             self._playwright = None
+            self._driver = None
             self._page = None
             self._temporary_home = None
             self._revision = None
@@ -3406,6 +3439,14 @@ def _default_role(tag: str, input_type: str | None) -> str:
     return "generic"
 
 
+async def _release_unstarted(runtime: BrowserRuntime, proxy: BrowserProxy | None) -> None:
+    with suppress(Exception):
+        await runtime.close()
+    if proxy is not None:
+        with suppress(Exception):
+            await proxy.close()
+
+
 class PlaywrightBrowserProvider:
     """Serialize access to one ephemeral browser and its mutable page state."""
 
@@ -3435,6 +3476,8 @@ class PlaywrightBrowserProvider:
         self._started = False
         self._start_lock = asyncio.Lock()
         self._operation_lock = asyncio.Lock()
+        # Releases of starts that did not finish, each kept until it has ended.
+        self._abandoned_starts: set[asyncio.Future[None]] = set()
 
     def allows(self, url: str) -> bool:
         return _origin_allowed(url, self._allowed_origins)
@@ -3445,6 +3488,9 @@ class PlaywrightBrowserProvider:
         async with self._start_lock:
             if self._started:
                 return
+            if self._abandoned_starts:
+                # A start never overlaps the release of the one before it.
+                await asyncio.wait(set(self._abandoned_starts))
             destinations = tuple(
                 EgressDestination(
                     host=urlsplit(origin).hostname or "",
@@ -3459,17 +3505,25 @@ class PlaywrightBrowserProvider:
                 )
                 await self._runtime.start(self._proxy.url, self._allowed_origins)
             except Exception as exc:
-                with suppress(Exception):
-                    await self._runtime.close()
-                if self._proxy is not None:
-                    with suppress(Exception):
-                        await self._proxy.close()
-                    self._proxy = None
+                await self._abandon_start()
                 raise BrowserProviderError(
                     "tool.browser.provider_unavailable",
                     retryable=True,
                 ) from exc
+            except BaseException:
+                # A deadline reaches a start as a cancellation. The next
+                # operation starts again and would replace this proxy unclosed.
+                await self._abandon_start()
+                raise
             self._started = True
+
+    async def _abandon_start(self) -> None:
+        """Release what an unfinished start acquired, even if the caller is cancelled again."""
+        proxy, self._proxy = self._proxy, None
+        releasing = asyncio.ensure_future(_release_unstarted(self._runtime, proxy))
+        self._abandoned_starts.add(releasing)
+        releasing.add_done_callback(self._abandoned_starts.discard)
+        await asyncio.shield(releasing)
 
     async def navigate(self, url: str) -> BrowserObservation:
         """Navigate serially so another dispatch cannot consume cancellation state."""
