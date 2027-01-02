@@ -13,7 +13,9 @@ title: Changelog
   holds a WhatsApp entry.
 - A page action in a hosted browser that failed after it was sent is reported
   as an unknown outcome, so Veetbot checks the page before trying again
-  instead of assuming nothing happened.
+  instead of assuming nothing happened. A browser whose start or shutdown is
+  interrupted, for a website sign-in or a task, is stopped and released
+  instead of being left running.
 - One bad item no longer stops a background pass. Call follow-up, call plans,
   People erasure, email retention and the maintenance sweeps each record the
   failure and continue with the next item.
