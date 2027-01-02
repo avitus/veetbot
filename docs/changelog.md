@@ -4,6 +4,41 @@ title: Changelog
 
 # Changelog
 
+## January 1, 2027 — Maintenance pass: failure handling, speed and upgrades
+
+- Not yet merged or checked in live use.
+- The apps wait out a short server restart. A chat reply that is streaming
+  when the server returns 502, 503 or 504 reconnects for up to three minutes
+  instead of ending with an error, and the device list still loads when it
+  holds a WhatsApp entry.
+- A page action in a hosted browser that failed after it was sent is reported
+  as an unknown outcome, so Veetbot checks the page before trying again
+  instead of assuming nothing happened.
+- One bad item no longer stops a background pass. Call follow-up, call plans,
+  People erasure, email retention and the maintenance sweeps each record the
+  failure and continue with the next item.
+- A child task you cancel from a public surface now reports back to the run
+  that started it, and maintenance finishes the hand-back for a child that
+  ended while its parent was not running.
+- Server errors no longer include internal exception text. A request whose
+  sign-in fails while it sends a body returns the documented
+  `authentication_error` code, and `/health/ready` reports `not_ready` when a
+  probe fails instead of returning a server error.
+- Requests for cloud-metadata addresses are refused in more spellings
+  (decimal, hexadecimal, octal, IPv4-mapped IPv6, percent-encoded and
+  full-width), and a malformed address is denied instead of failing the step.
+- Memories formed from email and messages now keep the context they were
+  drawn from, so beliefs that depend on earlier messages in a thread form as
+  designed.
+- A schedule, the current-time tool and the server configuration accept only
+  time-zone names the server knows, and say so when a name is unknown.
+- Recall, People saves, checkpoint clean-up, context assembly and page fetches
+  do less repeated work.
+- The public site has its own "page not found" page.
+- Python, Node and npm packages are upgraded; npm reports no known
+  vulnerabilities in any workspace. Pillow 13.0.0 has one advisory with no
+  fixed release yet.
+
 ## January 1, 2027 — Three more spent one-time repairs retired (ADR-0411)
 
 - Three pieces of code that existed only to bridge a state production no

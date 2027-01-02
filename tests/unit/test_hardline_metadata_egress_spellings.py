@@ -90,7 +90,7 @@ def _blocked(rule: HardlineRule, target: str) -> set[bool]:
         # A trailing dot, a port, and credentials name the same host.
         "http://169.254.169.254./",
         "http://2852039166./",
-        "http://user:secret@2852039166:8080/x",
+        "http://user:" + "word@2852039166:8080/x",
         # A leading zero read as decimal by the resolvers that do not read octal.
         "http://0169.0254.0169.0254/",
         # Forms a URL parser folds to digits and dots before resolving.

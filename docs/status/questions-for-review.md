@@ -7123,3 +7123,123 @@ policy version.
 
 **Reversal cost:** cheap in code; expensive if done through the YAML, because
 the memory-formation evidence would have to be regenerated.
+
+## Maintenance pass of 2027-01-01
+
+Andy asked for one pass over tests, documentation, milestone state, one-time
+code, simplification, efficiency, error handling, branches and packages. The
+entries below are the decisions that pass took without review and the
+questions it leaves open. Nothing in the first group changed a requirement,
+an acceptance criterion, a policy YAML file, release evidence or an existing
+migration.
+
+### Decisions taken
+
+- **ADR-0411 is marked Accepted (moderate):** it retires the
+  `agent memory reconsolidations recover-legacy` command, the stored script
+  card's "Allow for this request" branch and the title recovery on read. The
+  acceptance rests on the general instruction to remove spent one-time code
+  and on read-only production counts taken that day, not on a review of the
+  ADR itself. Reversal is a revert of one commit per item.
+- **`authentication_failed` became `authentication_error` on body-carrying
+  requests (cheap):** `http-api-and-streaming.md` names only the second code;
+  the middleware returned the first on POST, PUT and PATCH. The repair is its
+  own commit so it can be dropped alone. No shipped client branches on either
+  string.
+- **Contextual memory formation now receives its context (moderate):**
+  `memory/communication_sources.py` dropped `context_event_ids` between the
+  wrapper and the delegated source, so the formation revision's contextual
+  beliefs never formed in production. The repair follows the specification
+  and will raise the number of memories formed from mail and messages.
+  Formation evidence is unaffected; the policy profile hash did not move.
+- **Hardline metadata egress reads a host the way a resolver does (cheap):**
+  the matcher in `policy/hardline.py` now blocks decimal, hexadecimal, octal,
+  short-dotted, trailing-dot, percent-encoded, full-width and IPv4-mapped
+  spellings, and denies a malformed authority instead of raising. The YAML
+  and therefore `policy_version` are unchanged. One deliberate
+  over-approximation: a bare integer in 2851995648-2852061183 given as a host
+  to a network-class action is refused.
+- **A post-dispatch browser failure is `tool.browser.outcome_unknown`
+  (cheap):** it was reported as `page_changed`, which let a caller assume the
+  action had not happened.
+- **Upload controls named "uploader" or "importer" classify as uploads
+  (cheap):** a stricter reading of the existing classification rule.
+- **Background passes isolate one item's failure (cheap):** calling, call
+  plans, People erasure, email retention and the maintenance sweeps log and
+  continue. The worker heartbeat tolerates two missed renewals before it
+  gives up its lease, measured on the injected clock.
+- **Delegation join gained a maintenance path (moderate):**
+  `DelegationRepository.list_running` was added to the existing port and both
+  adapters so maintenance can join a child that ended with no worker hook;
+  `subagents-and-delegation.md` no longer says recovery needs nothing new.
+- **Nginx serves the site's own 404 page (cheap):** the next application
+  deploy reloads Nginx once, which restarts the Passenger applications on the
+  same host.
+- **Dependency upgrades without a cooldown (cheap):** thirty-nine locked
+  Python packages moved, fourteen of them to releases less than a week old
+  (`pycparser` the same day; `fastapi` and `typer` one day; `anyio` three;
+  `numpy` four). `uv lock --upgrade --exclude-newer 2026-12-25` reproduces the
+  lock with a one-week cooldown. Held back: `anthropic` below 1, `openai`
+  below 3, SQLAlchemy below 2.1, Playwright 1.62, `onnxruntime`, `tokenizers`,
+  uv 0.13.9. Not taken: ESLint 10, TypeScript 6, PostgreSQL 17 and pgvector
+  1.0.
+  Pillow 13.0.0 carries CVE-2026-137940 and has no fixed release.
+- **Four landed remote branches and twenty local branches were deleted
+  (cheap while reflogs last):** every one was merged into `main`. Seven
+  unlanded branches were kept; see the first question below.
+
+### Questions for you
+
+- **Seven unlanded branches:** `origin/claude/awesome-edison-rs1v3e`,
+  `origin/dev-veetbot`, and local `x-acquisition-budget-dev`,
+  `codex/amazon-verification`, `claude/agent-security-approvals-5e1966`,
+  `claude/cockpit-write-rule` and `codex/google-oauth-compliance`. Land,
+  keep or delete each?
+- **API behavior the specification and the code disagree on, left as found:**
+  `DELETE /v1/devices/{id}` fails on PostgreSQL when the device has delivery
+  records; session delete returns `conflict` where the specification says
+  `invalid_state`; a stale `question_id` returns 202 where the specification
+  says 409; database capacity has no 503 code; no retry backoff or
+  `Retry-After` is sent; CLI exit codes 4 and 5 are not used where
+  `bootstrap-and-composition.md` assigns them.
+- **Runtime gaps against the specification:** `stream_idle_seconds` is
+  enforced only by the chat-completions adapter; a failed model attempt
+  records zero usage; `run.fenced` is never emitted; browser page operations
+  have no service-side time bound; the checkpoint sweep does not run at the
+  300-second cadence the specification gives; the database has no
+  `statement_timeout`; `approval_service.expire_due` expires every due
+  approval in one transaction.
+- **A query that needs a migration:** `trajectory_runs` scans the whole
+  `events` table every five seconds. An index is the repair; no migration was
+  written in this pass.
+- **Security review items:** the standing-grant ceiling ignores a cross-origin
+  form post; the hardline rule does not cover a DNS name that resolves to a
+  metadata address or a URL embedded in an argument; the secret scanner skips
+  `clients/`, `cockpit/`, `website/` and `execution/`; the list of
+  unauthenticated surfaces should be read against hard gate 5;
+  `agent memory edit` can bring back a retired belief.
+- **Client defects found and not repaired:** the Mac memory detail has no
+  Review menu; the Mac Schedules sheet crushes its buttons; a stream started
+  by `ChatViewModel.send` can attach to the wrong chat after a quick switch.
+- **Legal text:** the privacy policy and the terms contain statements that no
+  longer match the product. They were not edited.
+- **Operations:** the Gmail Phase 3 preflight and the `veetbot-deploy` host
+  runbooks probably fail as written; `.circleci/config.yml` names branches
+  that no longer exist; `.chunk/config.json` pins an older Node; PR 288's
+  deploy-app failure was never explained; `superpowers/` holds stale planning
+  files.
+- **Larger removals that need your word:** the ADR-0212 checkpoint collector,
+  the bounded recall trial machinery, `agent people link-existing`, about
+  thirty-four retained legacy tool versions, and the owner-memory experiment.
+- **Milestone bookkeeping:** Milestone 33, General memory recall, has twelve
+  gate cases that no run collects; the Milestone 34, Owner records, ADR-0239
+  revisit date has passed; ADR-0400 sits outside the scope of Milestone 15,
+  Operational hardening; several normative items that are not built are
+  missing from the open-items list.
+- **Tests that do not run:** 91 of 642 gates are unbound (Milestone 15, Operational
+  hardening: 16; Milestone 26, Client modes and email: 5; Milestone 27, Bland
+  calling: 2; Milestone 28, People memory: 36; Milestone 31, Email
+  unsubscribe: 1; Milestone 32, Memory reconsolidation: 22; Milestone 35,
+  Cockpit: 9); 21 bound gates run in no hosted
+  job; `tests/native/*.py` is skipped in every hosted job; 29 tests are gated
+  on an environment variable, 26 cases run only on demand and 22 are dormant.

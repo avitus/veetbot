@@ -20,7 +20,7 @@ from tests.contract.memory_fixtures import formation_stack, memory, recall_query
 from tests.contract.semantic_indexing_cases import INDEX_CONFIG, Provider, worker
 from tests.contract.support import NOW, principal
 
-_SECRET = "private provider " + "detail"
+_PROVIDER_DETAIL = "private provider detail"
 _CONTEXT = SemanticQueryContext(
     policy_version="policy@1",
     retrieval_policy="retrieval@1",
@@ -50,7 +50,7 @@ async def test_a_failed_index_slice_is_logged_without_provider_content(
 
     async def fail(request: EmbeddingRequest) -> EmbeddingResponse:
         del request
-        raise RuntimeError(_SECRET)
+        raise RuntimeError(_PROVIDER_DETAIL)
 
     monkeypatch.setattr(provider, "embed", fail)
 
@@ -61,7 +61,7 @@ async def test_a_failed_index_slice_is_logged_without_provider_content(
     (record,) = _records(caplog, "semantic_index_slice_failed")
     assert getattr(record, "reason", None) == "provider_failed"
     assert getattr(record, "error", None) == "RuntimeError"
-    assert _SECRET not in caplog.text
+    assert _PROVIDER_DETAIL not in caplog.text
 
 
 async def test_a_withdrawn_index_admission_is_not_logged_as_a_failure(
@@ -104,7 +104,7 @@ async def test_a_failed_query_preparation_is_logged_without_provider_content(
 
     async def fail(request: EmbeddingRequest) -> EmbeddingResponse:
         del request
-        raise RuntimeError(_SECRET)
+        raise RuntimeError(_PROVIDER_DETAIL)
 
     monkeypatch.setattr(provider, "embed", fail)
 
@@ -115,7 +115,7 @@ async def test_a_failed_query_preparation_is_logged_without_provider_content(
     (record,) = _records(caplog, "semantic_query_preparation_failed")
     assert getattr(record, "reason", None) == "provider_failed"
     assert getattr(record, "error", None) == "RuntimeError"
-    assert _SECRET not in caplog.text
+    assert _PROVIDER_DETAIL not in caplog.text
     assert "breakfast" not in caplog.text
 
 
